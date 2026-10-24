@@ -1,9 +1,9 @@
-# Hive · Agent Workspace
+# hive-deck · Agent Workspace
 
-> 多 Agent 终端工作台。Agent 跑在 Linux 服务器上，Windows / macOS / 浏览器里操作。
+> **hive-deck** 是一个多 Agent 终端工作台。Agent 跑在 Linux 服务器上，Windows / macOS / 浏览器里操作。
 > 这是根据 `PRD.md` 落地的第一版可运行原型：先把交互和状态模型跑通，再看效果。
 
-![Hive overview](docs/overview.png)
+![hive-deck overview](docs/overview.png)
 
 ## 它是什么
 
@@ -23,9 +23,9 @@
 
 这版**没有「新建 Agent」按钮**。入口只有 shell：
 
-1. 打开 Settings → Agents，Hive 自动扫描 `PATH`、`~/.local/bin`、`%APPDATA%\npm` 和项目 `bin/`，把已安装的 Agent 自动注册（可单独关闭）。
+1. 打开 Settings → Agents，hive-deck 自动扫描 `PATH`、`~/.local/bin`、`%APPDATA%\npm` 和项目 `bin/`，把已安装的 Agent 自动注册（可单独关闭）。
 2. 点 `+` 或分屏打开一个 shell，直接输入 `claude`、`codex`、`aider` 等命令。
-3. 命令回车后，Hive 识别到这是已注册 Agent，会把会话自动命名（如果还是默认的 `shell` 名字）并打上 Agent 标记；左侧、窗格标题、状态面板都能看到。
+3. 命令回车后，hive-deck 识别到这是已注册 Agent，会把会话自动命名（如果还是默认的 `shell` 名字）并打上 Agent 标记；左侧、窗格标题、状态面板都能看到。
 4. Agent 退出后可以右键「清除 Agent 识别」，也可以让标记留着做历史提示。
 
 仓库内置了一个 `hive-demo`（`bin/hive-demo`）脚本化演示 Agent，用来在没有安装任何真实 Agent 的机器上验证发现/识别链路；它不会调用模型。
@@ -71,7 +71,7 @@ Agent 服务器（Linux）只需要 Node 20+，不需要图形库、不需要浏
 
 ```bash
 # Linux 服务器
-git clone <repo> hive && cd hive
+git clone <repo> hive-deck && cd hive-deck
 pnpm install && pnpm build
 HIVE_HOST=127.0.0.1 HIVE_PORT=7420 HIVE_WORKSPACE=/srv/my-project pnpm start
 ```

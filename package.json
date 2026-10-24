@@ -1,9 +1,9 @@
 {
-  "name": "hive",
+  "name": "hive-deck",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Hive — an agent-native terminal workspace. Linux agent server + browser client.",
+  "description": "hive-deck — an agent-native terminal workspace. Linux agent server + browser client.",
   "license": "MIT",
   "scripts": {
     "dev": "concurrently -k -n server,web -c green,cyan \"pnpm dev:server\" \"pnpm dev:web\"",

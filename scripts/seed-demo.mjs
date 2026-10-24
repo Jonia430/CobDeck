@@ -45,7 +45,7 @@ async function request(method, url, body) {
 const workspaces = await request('GET', '/api/workspaces');
 let workspace = workspaces[0];
 if (!workspace) {
-  workspace = await request('POST', '/api/workspaces', { path: process.cwd(), name: 'myaiterminal' });
+  workspace = await request('POST', '/api/workspaces', { path: process.cwd(), name: 'hive-deck' });
   console.log('created workspace', workspace.id);
 }
 console.log('workspace', workspace.id, workspace.root);
