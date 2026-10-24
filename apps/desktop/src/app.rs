@@ -587,7 +587,6 @@ pub struct HiveApp {
     recording_shortcut: Option<String>,
     last_window_size: Option<(f32, f32)>,
     last_window_save: Instant,
-    window_maximized: bool,
 }
 
 impl HiveApp {
@@ -676,7 +675,6 @@ impl HiveApp {
             recording_shortcut: None,
             last_window_size: None,
             last_window_save: Instant::now() - Duration::from_secs(1),
-            window_maximized: false,
         };
         if !app.restore_active_layout(window, cx) {
             app.spawn_local_tab(window, cx);
@@ -7918,13 +7916,6 @@ impl HiveApp {
 
 impl Render for HiveApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.window_maximized {
-            if window.is_maximized() {
-                self.window_maximized = true;
-            } else {
-                window.zoom_window();
-            }
-        }
         self.remember_window_size(window);
         self.sync_palette(cx);
         let (root_width, root_height) = logical_window_size(window);
@@ -7965,12 +7956,7 @@ impl Render for HiveApp {
         let sidebar = self.sidebar(window, cx).into_any_element();
         let sidebar_gutter = self.sidebar_gutter(cx);
         let tab_bar = self.tab_bar(window, cx).into_any_element();
-        let status = div()
-            .h(px(50.0))
-            .w_full()
-            .bg(rgba(PANEL))
-            .child(self.status_bar(cx))
-            .into_any_element();
+        let status = self.status_bar(cx).into_any_element();
         let editor_panel = (!self.editors.is_empty() && !self.editor_fullscreen)
             .then(|| self.render_editor_panel(window, cx).into_any_element());
         let editor_overlay = (self.editor_fullscreen && !self.editors.is_empty())
@@ -8021,7 +8007,7 @@ impl Render for HiveApp {
             .child(
                 div()
                     .relative()
-                    .h(px((root_height - 50.0).max(0.0)))
+                    .h(px((root_height - 26.0).max(0.0)))
                     .w(px(root_width))
                     .flex_shrink_0()
                     .flex()
@@ -8072,15 +8058,7 @@ impl Render for HiveApp {
 
 fn logical_window_size(window: &Window) -> (f32, f32) {
     let size = window.viewport_size();
-    let scale = if cfg!(windows) {
-        window.scale_factor().max(1.0)
-    } else {
-        1.0
-    };
-    (
-        f32::from(size.width) / scale,
-        f32::from(size.height) / scale,
-    )
+    (f32::from(size.width), f32::from(size.height))
 }
 
 fn rgba(hex: u32) -> Rgba {
