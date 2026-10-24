@@ -171,7 +171,30 @@ test('existing targets are reported with EXISTS', async (t) => {
 test('invalid names are rejected with BAD_NAME', async (t) => {
   const { root } = await makeWorkspace(t);
 
-  for (const bad of ['CON', 'con.txt', 'PRN', 'aux', 'NUL.log', 'COM1', 'lpt9.txt', '..', '.', 'a/b', 'a\\b', '  ', 'trailing.', 'trailing ', 'x\0y']) {
+  for (const bad of [
+    'CON',
+    'con.txt',
+    'PRN',
+    'aux',
+    'NUL.log',
+    'COM1',
+    'lpt9.txt',
+    '..',
+    '.',
+    'a/b',
+    'a\\b',
+    '  ',
+    'trailing.',
+    'trailing ',
+    'x\0y',
+    // Windows alternate data streams and invalid filename characters.
+    'a:b.txt',
+    'a<b.txt',
+    'a|b.txt',
+    'a?b.txt',
+    'a*b.txt',
+    'a"b.txt',
+  ]) {
     assert.throws(() => validateEntryName(bad), isCode('BAD_NAME'), `expected ${JSON.stringify(bad)} to be rejected`);
   }
   assert.equal(validateEntryName('normal-file_1.md'), 'normal-file_1.md');

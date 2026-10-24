@@ -65,6 +65,10 @@ export function validateEntryName(name: string): string {
   if (name === '.' || name === '..') throw new HttpError(400, '文件名不合法', 'BAD_NAME');
   if (name.length > 255) throw new HttpError(400, '文件名过长', 'BAD_NAME');
   if (/[\\/\0]/.test(name)) throw new HttpError(400, '文件名不能包含路径分隔符', 'BAD_NAME');
+  // Windows treats `name:stream` as an alternate data stream (the visible file
+  // becomes `name`), and `< > " | ? *` are invalid there too. Reject them on
+  // every platform so a workspace stays portable.
+  if (/[<>:"|?*]/.test(name)) throw new HttpError(400, '文件名包含非法字符', 'BAD_NAME');
   if (/[\x00-\x1f\x7f]/.test(name)) throw new HttpError(400, '文件名包含非法字符', 'BAD_NAME');
   if (/[. ]$/.test(name)) throw new HttpError(400, '文件名不能以点或空格结尾', 'BAD_NAME');
   if (WINDOWS_RESERVED_NAME.test(name)) throw new HttpError(400, '文件名是系统保留名', 'BAD_NAME');
