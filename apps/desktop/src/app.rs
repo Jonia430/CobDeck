@@ -19,6 +19,7 @@ use hive_config::{AppSettings, Language};
 use hive_fs::{Entry, EntryKind, FileContent, FsError, LocalFs};
 use hive_git::{GitRepo, GitStatus};
 use hive_layout::{Layout, PaneNode, SplitDirection, TabLayout};
+use hive_remote::{RemoteEntry, RemoteFile, RemoteFs, RemoteKind};
 use hive_search::SearchOptions;
 use hive_session::{SessionConfig, SessionHandle, SessionKind, spawn_local};
 use hive_ssh::{SshAuth, SshConfig, SshControl};
@@ -46,6 +47,8 @@ struct PaneRuntime {
     program: Option<String>,
     args: Vec<String>,
     ssh_control: Option<SshControl>,
+    remote_fs: Option<RemoteFs>,
+    remote_root: Option<String>,
 }
 
 struct SpaceRuntime {
@@ -78,6 +81,36 @@ struct FileTreeState {
     show_hidden: bool,
     error: Option<String>,
     selected: Option<String>,
+}
+
+#[derive(Clone)]
+struct RemoteNode {
+    entry: RemoteEntry,
+    expanded: bool,
+    loaded: bool,
+    children: Vec<RemoteNode>,
+}
+
+impl RemoteNode {
+    fn new(entry: RemoteEntry) -> Self {
+        Self {
+            entry,
+            expanded: false,
+            loaded: false,
+            children: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RemoteTreeState {
+    nodes: Vec<RemoteNode>,
+    show_hidden: bool,
+    error: Option<String>,
+    selected: Option<String>,
+    loading: bool,
+    generation: u64,
+    root: Option<String>,
 }
 
 #[derive(Clone)]
@@ -164,6 +197,7 @@ struct OpenFile {
     error: Option<String>,
     conflict: Option<ConflictState>,
     close_confirm: bool,
+    remote: Option<RemoteFs>,
 }
 
 impl OpenFile {
@@ -185,6 +219,36 @@ impl OpenFile {
             error: None,
             conflict: None,
             close_confirm: false,
+            remote: None,
+        }
+    }
+
+    fn from_remote(content: RemoteFile, fs: RemoteFs) -> Self {
+        let language = hive_fs::language_for(
+            std::path::Path::new(&content.path)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or(""),
+        )
+        .to_string();
+        Self {
+            path: content.path,
+            abs_path: PathBuf::from(&content.abs_path),
+            original: content.text.clone(),
+            text: content.text,
+            etag: String::new(),
+            mtime: content.mtime,
+            size: content.size,
+            language,
+            binary: content.binary,
+            image: content.image,
+            truncated: content.truncated,
+            read_only: false,
+            cursor: 0,
+            error: None,
+            conflict: None,
+            close_confirm: false,
+            remote: Some(fs),
         }
     }
 
@@ -210,6 +274,7 @@ impl OpenFile {
             error: None,
             conflict: None,
             close_confirm: false,
+            remote: None,
         }
     }
 
@@ -342,6 +407,8 @@ pub struct HiveApp {
     file_tree: FileTreeState,
     file_dialog: Option<FileDialog>,
     file_error: Option<String>,
+    remote_tree: RemoteTreeState,
+    focus_editor_pending: bool,
     show_dock: bool,
     dock_tab: DockTab,
     editors: Vec<OpenFile>,
@@ -416,6 +483,8 @@ impl HiveApp {
             file_tree: FileTreeState::default(),
             file_dialog: None,
             file_error: None,
+            remote_tree: RemoteTreeState::default(),
+            focus_editor_pending: false,
             show_dock: true,
             dock_tab: DockTab::Files,
             editors: Vec::new(),
@@ -530,6 +599,11 @@ impl HiveApp {
         Some((tab.id.clone(), pane))
     }
 
+    fn active_remote(&self) -> Option<RemoteFs> {
+        let (_, pane_id) = self.active_ids()?;
+        self.panes.get(&pane_id)?.remote_fs.clone()
+    }
+
     fn spawn_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let cwd = self
             .workspaces
@@ -607,6 +681,8 @@ impl HiveApp {
                 program,
                 args,
                 ssh_control: None,
+                remote_fs: None,
+                remote_root: None,
             },
         );
         Ok(pane_id)
@@ -697,6 +773,7 @@ impl HiveApp {
                 self.focus_pending = Some(pane_id);
             }
             self.focus_active(window, cx);
+            self.sync_remote_tree(cx);
             self.persist_layouts();
             cx.notify();
         }
@@ -713,6 +790,7 @@ impl HiveApp {
             if let Some(pane) = self.panes.get(pane_id) {
                 pane.view.read(cx).focus(window);
             }
+            self.sync_remote_tree(cx);
             self.persist_layouts();
             cx.notify();
         }
@@ -1056,6 +1134,7 @@ impl HiveApp {
         let kind = handle.kind;
         let view = cx.new(|cx| TerminalView::new(handle.clone(), cx));
         let pane_id = self.next_id("p");
+        let remote_control = control.clone();
         self.panes.insert(
             pane_id.clone(),
             PaneRuntime {
@@ -1067,13 +1146,59 @@ impl HiveApp {
                 program: None,
                 args: Vec::new(),
                 ssh_control: Some(control),
+                remote_fs: None,
+                remote_root: None,
             },
         );
         let tab_id = self.next_id("t");
         self.layout
             .add_tab(TabLayout::new(tab_id, title, pane_id.clone()));
-        self.focus_pending = Some(pane_id);
+        self.focus_pending = Some(pane_id.clone());
         self.error = None;
+        self.start_remote_workspace(pane_id, remote_control, cx);
+    }
+
+    fn start_remote_workspace(
+        &mut self,
+        pane_id: String,
+        control: SshControl,
+        cx: &mut Context<Self>,
+    ) {
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let pwd = control
+                .exec("pwd", Duration::from_secs(6), 4096)
+                .await
+                .map(|output| output.stdout_text().trim().to_string())
+                .unwrap_or_default();
+            if pwd.is_empty() || !pwd.starts_with('/') {
+                let _ = tx
+                    .send((
+                        pwd,
+                        Err("remote pwd did not return an absolute path".to_string()),
+                    ))
+                    .await;
+                return;
+            }
+            let fs = RemoteFs::connect(control, pwd.clone())
+                .await
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send((pwd, fs)).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((root, fs)) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(pane) = this.panes.get_mut(&pane_id) {
+                    pane.remote_root = Some(root);
+                    pane.remote_fs = fs.ok();
+                }
+                this.sync_remote_tree(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn scan_agents(&mut self, cx: &mut Context<Self>) {
@@ -1277,6 +1402,8 @@ impl HiveApp {
                             program: pane.program.clone(),
                             args: pane.args.clone(),
                             ssh_control: None,
+                            remote_fs: None,
+                            remote_root: None,
                         },
                     );
                 }
@@ -1626,6 +1753,151 @@ impl HiveApp {
         self.refresh_git(cx);
     }
 
+    fn sync_remote_tree(&mut self, cx: &mut Context<Self>) {
+        let Some(fs) = self.active_remote() else {
+            self.remote_tree = RemoteTreeState::default();
+            return;
+        };
+        let root = fs.root().to_string();
+        if self.remote_tree.root.as_deref() != Some(root.as_str()) {
+            self.remote_tree = RemoteTreeState {
+                root: Some(root),
+                ..RemoteTreeState::default()
+            };
+            self.reload_remote_tree(cx);
+        } else if self.remote_tree.nodes.is_empty()
+            && !self.remote_tree.loading
+            && self.remote_tree.error.is_none()
+        {
+            self.reload_remote_tree(cx);
+        }
+    }
+
+    fn reload_remote_tree(&mut self, cx: &mut Context<Self>) {
+        let Some(fs) = self.active_remote() else {
+            return;
+        };
+        let show_hidden = self.remote_tree.show_hidden;
+        self.remote_tree.generation += 1;
+        let generation = self.remote_tree.generation;
+        self.remote_tree.loading = true;
+        self.remote_tree.error = None;
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result = fs.list("", show_hidden).await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.remote_tree.generation != generation {
+                    return;
+                }
+                this.remote_tree.loading = false;
+                match result {
+                    Ok(listing) => {
+                        this.remote_tree.nodes =
+                            listing.entries.into_iter().map(RemoteNode::new).collect();
+                        this.remote_tree.error = None;
+                    }
+                    Err(error) => {
+                        this.remote_tree.nodes.clear();
+                        this.remote_tree.error = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn toggle_remote_dir(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(node) = find_remote_node_mut(&mut self.remote_tree.nodes, path) {
+            if node.expanded {
+                node.expanded = false;
+                cx.notify();
+                return;
+            }
+            if node.loaded {
+                node.expanded = true;
+                cx.notify();
+                return;
+            }
+        }
+        let Some(fs) = self.active_remote() else {
+            return;
+        };
+        let show_hidden = self.remote_tree.show_hidden;
+        let generation = self.remote_tree.generation;
+        let path_owned = path.to_string();
+        let path_for_update = path.to_string();
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result = fs.list(&path_owned, show_hidden).await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.remote_tree.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(listing) => {
+                        if let Some(node) =
+                            find_remote_node_mut(&mut this.remote_tree.nodes, &path_for_update)
+                        {
+                            node.children =
+                                listing.entries.into_iter().map(RemoteNode::new).collect();
+                            node.loaded = true;
+                            node.expanded = true;
+                        }
+                        this.remote_tree.error = None;
+                    }
+                    Err(error) => this.remote_tree.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_remote_path(&mut self, path: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(fs) = self.active_remote() else {
+            return;
+        };
+        let fs_for_open = fs.clone();
+        let path_owned = path.to_string();
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result = fs.read_file(&path_owned).await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(content) => {
+                        this.set_active_file(OpenFile::from_remote(content, fs_for_open));
+                        this.dock_tab = DockTab::Editor;
+                        this.show_dock = true;
+                        this.focus_editor_pending = true;
+                    }
+                    Err(error) => this.remote_tree.error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn reload_tree(&mut self) {
         let Some(fs) = self.fs.as_ref() else {
             self.file_tree.nodes.clear();
@@ -1809,6 +2081,25 @@ impl HiveApp {
     }
 
     fn insert_selected_path(&mut self, cx: &mut Context<Self>) {
+        if let Some(remote) = self.active_remote() {
+            if let Some(path) = self.remote_tree.selected.clone() {
+                let text = format!(
+                    "{}/{}",
+                    remote.root().trim_end_matches('/'),
+                    path.trim_start_matches('/')
+                );
+                let quoted = hive_agent::quote_shell_token(&text, ShellKind::Posix);
+                if let Some((_, pane_id)) = self.active_ids() {
+                    if let Some(pane) = self.panes.get(&pane_id) {
+                        if pane.kind == SessionKind::Ssh {
+                            pane.session.write(format!("{quoted} "));
+                        }
+                    }
+                }
+                cx.notify();
+                return;
+            }
+        }
         let Some(path) = self.file_tree.selected.clone() else {
             return;
         };
@@ -2030,15 +2321,50 @@ impl HiveApp {
     }
 
     fn save_open_file(&mut self, force: bool, cx: &mut Context<Self>) {
-        let (path, text, etag) = {
+        let (path, text, etag, remote) = {
             let Some(file) = self.active_file() else {
                 return;
             };
             if file.binary || file.read_only {
                 return;
             }
-            (file.path.clone(), file.text.clone(), file.etag.clone())
+            (
+                file.path.clone(),
+                file.text.clone(),
+                file.etag.clone(),
+                file.remote.clone(),
+            )
         };
+        if let Some(remote) = remote {
+            let saved_text = text.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let result = remote
+                    .write_file(&path, text.as_bytes())
+                    .await
+                    .map_err(|error| error.to_string());
+                let _ = tx.send(result).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(file) = this.active_file_mut() {
+                        match result {
+                            Ok(()) => {
+                                file.original = saved_text;
+                                file.error = None;
+                            }
+                            Err(error) => file.error = Some(error),
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
         let Some(fs) = self.fs.as_ref() else {
             return;
         };
@@ -2219,6 +2545,164 @@ impl HiveApp {
         }
     }
 
+    fn render_remote_nodes(
+        &self,
+        nodes: &[RemoteNode],
+        depth: usize,
+        rows: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        for node in nodes {
+            let path = node.entry.path.clone();
+            let name = node.entry.name.clone();
+            let is_dir = node.entry.kind == RemoteKind::Dir;
+            let expanded = node.expanded;
+            let selected = self.remote_tree.selected.as_deref() == Some(path.as_str());
+            let icon = if is_dir {
+                if expanded { "▾" } else { "▸" }
+            } else {
+                "·"
+            };
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("remote-file-{path}")))
+                    .h(px(22.0))
+                    .pl(px(6.0 + depth as f32 * 12.0))
+                    .pr_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .when(selected, |this| this.bg(rgba(0x1b2735)))
+                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.remote_tree.selected = Some(path.clone());
+                        if is_dir {
+                            this.toggle_remote_dir(&path, cx);
+                        } else {
+                            this.open_remote_path(&path, window, cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .w(px(12.0))
+                            .text_xs()
+                            .text_color(rgba(if is_dir { 0x8b95a5 } else { 0x4f5b6a }))
+                            .child(icon),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .text_sm()
+                            .text_color(rgba(if is_dir { 0xc2c8d2 } else { 0xaeb8c5 }))
+                            .child(name),
+                    )
+                    .into_any_element(),
+            );
+            if is_dir && expanded {
+                self.render_remote_nodes(&node.children, depth + 1, rows, cx);
+            }
+        }
+    }
+
+    fn render_remote_files(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(fs) = self.active_remote() else {
+            return div()
+                .flex_1()
+                .p_3()
+                .text_xs()
+                .text_color(rgba(MUTED))
+                .child("remote workspace is connecting…")
+                .into_any_element();
+        };
+        let root = fs.root().to_string();
+        let mut rows = Vec::new();
+        self.render_remote_nodes(&self.remote_tree.nodes, 0, &mut rows, cx);
+        div()
+            .flex_1()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(rgba(BORDER))
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .text_xs()
+                            .text_color(rgba(0x7cc4ff))
+                            .child(format!("REMOTE {root}")),
+                    )
+                    .child(
+                        div()
+                            .id("refresh-remote-files")
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(MUTED))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(TEXT)))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.remote_tree.nodes.clear();
+                                this.reload_remote_tree(cx);
+                            }))
+                            .child("↻"),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-remote-hidden")
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(if self.remote_tree.show_hidden {
+                                ACCENT
+                            } else {
+                                MUTED
+                            }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.remote_tree.show_hidden = !this.remote_tree.show_hidden;
+                                this.remote_tree.nodes.clear();
+                                this.reload_remote_tree(cx);
+                            }))
+                            .child(".*"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .children(rows)
+                    .when(self.remote_tree.loading, |this| {
+                        this.child(
+                            div()
+                                .p_2()
+                                .text_xs()
+                                .text_color(rgba(MUTED))
+                                .child("loading…"),
+                        )
+                    })
+                    .when(self.remote_tree.error.is_some(), |this| {
+                        this.child(
+                            div()
+                                .p_2()
+                                .text_xs()
+                                .text_color(rgba(DANGER))
+                                .child(self.remote_tree.error.clone().unwrap_or_default()),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn render_dock(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let editor_tab_active = self.dock_tab == DockTab::Editor;
         let git_tab_active = self.dock_tab == DockTab::Git;
@@ -2236,6 +2720,8 @@ impl HiveApp {
             self.render_editor(cx)
         } else if git_tab_active {
             self.render_git(cx)
+        } else if self.active_remote().is_some() {
+            self.render_remote_files(cx)
         } else {
             let mut rows = Vec::new();
             self.render_file_nodes(&self.file_tree.nodes, 0, &mut rows, cx);
@@ -2977,7 +3463,7 @@ impl HiveApp {
             );
 
         let body = if file.binary {
-            if file.image {
+            if file.image && file.remote.is_none() {
                 div()
                     .flex_1()
                     .flex()
@@ -5158,6 +5644,10 @@ impl Render for HiveApp {
                 pane.view.read(cx).focus(window);
             }
         }
+        if self.focus_editor_pending {
+            self.focus_editor_pending = false;
+            window.focus(&self.editor_focus);
+        }
 
         let active_root = self
             .layout
@@ -5373,6 +5863,18 @@ fn find_file_node_mut<'a>(nodes: &'a mut [FileNode], path: &str) -> Option<&'a m
             return Some(node);
         }
         if let Some(found) = find_file_node_mut(&mut node.children, path) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_remote_node_mut<'a>(nodes: &'a mut [RemoteNode], path: &str) -> Option<&'a mut RemoteNode> {
+    for node in nodes {
+        if node.entry.path == path {
+            return Some(node);
+        }
+        if let Some(found) = find_remote_node_mut(&mut node.children, path) {
             return Some(found);
         }
     }

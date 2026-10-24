@@ -24,6 +24,7 @@ hive-config.workspace = true
 hive-workspace.workspace = true
 hive-fs.workspace = true
 hive-git.workspace = true
+hive-remote.workspace = true
 hive-search.workspace = true
 serde.workspace = true
 serde_json.workspace = true

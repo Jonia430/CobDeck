@@ -145,7 +145,7 @@ cargo run -p hive-deck
 - 左下角 **+ New shell** 新开 tab；窗格标题栏有左右/上下分屏和关闭按钮；
 - 左侧 **WORKSPACES**：一个 workspace 就是一个本地目录；`+` 添加目录，点击切换，`×` 移除。每个 workspace 有独立的 tab/窗格/会话；新建 shell 从 workspace 根目录启动；
 - 左侧 **AGENTS** 会扫描 PATH 并列出已安装 Agent；点击即在新 tab 中启动。仓库自带 `Hive Demo`（`target/debug/hive-demo.exe`），不调用模型，用来演示 `working → waiting → idle` 状态；
-- 右侧 **FILES** 是当前 workspace 的文件树：点目录展开、点文件在 **EDITOR** 中打开；编辑器支持多 tab、隐藏文件、刷新、文本编辑、`Ctrl+S` 保存、外部修改冲突提示、图片/二进制只读预览；FILES 工具栏可新建文件/目录、重命名、删除、把选中路径插入当前终端；`Ctrl+Shift+E` 折叠/展开右侧栏；
+- 右侧 **FILES** 是当前 workspace 的文件树：本地 workspace 用本地文件系统；选中 SSH 窗格时自动切换为远程 SFTP 文件树，支持浏览、打开文本、保存回远端；本地模式还支持新建/重命名/删除、把选中路径插入终端；`Ctrl+Shift+E` 折叠/展开右侧栏；
 - 右侧 **GIT** 显示分支、ahead/behind、staged/changes；逐文件 `+` stage、`−` unstage、`↺` discard，支持 stage all/unstage all、commit、点击文件查看 unified diff；点分支可切换本地分支，`F/P/↑` 分别 fetch/pull/push；
 - 每个 workspace 的 tab/分屏比例/窗格标题/本地 cwd 会写入 `layouts.json`，下次启动自动恢复（SSH 窗格暂不自动重连；含 SSH 窗格的布局会回退成新的本地 shell）；窗口尺寸写入 `settings.json`；
 - `Ctrl+K` / `Ctrl+P` 打开命令面板：输入文件名快速打开，或输入 `?关键词` 做全文搜索（结果显示 `path:line`，Enter 跳到对应行）；命令面板也提供 new shell / split / git / SSH 等动作；
@@ -196,7 +196,7 @@ cargo test --workspace
 
 - 还没有文件拖拽、上传/下载、Git 状态装饰；
 - Git 还没有 hunk 级 stage、历史提交列表；
-- 还没有 SSH pane 恢复、窗口位置持久化、偏好/主题；
+- 还没有远程文件操作（新建/重命名/删除）、远程 Git/搜索/Agent、远程图片预览；SSH pane 恢复；
 - 还没有链接打开、IME 预编辑、sixel/kitty graphics；搜索只覆盖可见屏幕，不跨 scrollback；
 - 还没有 TUI 鼠标上报、IME 预编辑、sixel/kitty graphics；
 - 还没有快捷键录制重绑、自定义 Agent 编辑表单、完整中英文文案覆盖；

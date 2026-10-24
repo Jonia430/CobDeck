@@ -2621,6 +2621,7 @@ dependencies = [
  "hive-fs",
  "hive-git",
  "hive-layout",
+ "hive-remote",
  "hive-search",
  "hive-session",
  "hive-ssh",
