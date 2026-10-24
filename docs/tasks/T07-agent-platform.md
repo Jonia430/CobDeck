@@ -54,14 +54,25 @@
 
 ## 验收标准
 
-- [ ] 能添加一个自定义 Agent（name/bin/alias/color），保存后 Settings 和侧栏出现；
-- [ ] 在终端输入自定义 alias，会话自动识别并改名为该 Agent；
-- [ ] 重启服务端后自定义 Agent 仍在；
-- [ ] 用户定义可覆盖内置同 id 的展示名/颜色/别名；
-- [ ] 禁用后命令不再识别；
-- [ ] 探测失败显示明确状态，不阻塞页面；
-- [ ] 旧 `disabledAgents` 设置可迁移/兼容；
-- [ ] `pnpm typecheck`、`pnpm test`、`pnpm build` 通过。
+- [x] 能添加一个自定义 Agent（name/bin/alias/color），保存后 Settings 和侧栏出现；
+- [x] 在终端输入自定义 alias，会话自动识别并改名为该 Agent；
+- [x] 重启服务端后自定义 Agent 仍在；
+- [x] 用户定义可覆盖内置同 id 的展示名/颜色/别名；
+- [x] 禁用后命令不再识别；
+- [x] 探测失败显示明确状态，不阻塞页面；
+- [x] 旧 `disabledAgents` 设置可迁移/兼容；
+- [x] `pnpm typecheck`、`pnpm test`、`pnpm build` 通过。
+
+## 实现说明（已完成）
+
+- `shared/agents.ts`：纯函数层（定义校验、argv tokenizer、shell token 转义、env 合并、sanitize）。id/bin/alias/args/launch/env 全部限制长度和字符，拒绝控制字符与 `HIVE_*` 环境变量。
+- `AppSettings.agents: AgentDefinition[]` 持久化在 `state.json`；`Store.load()` 对旧 state（只有 `disabledAgents`）补 `agents: []`，非法条目丢弃而不是崩溃。env 值只留在服务端：`getSettings()` 返回 `envKeys`，`getInternalSettings()` 仅供匹配/启动使用。
+- `resolveRegistry(settings)` 合并内置 catalog 和用户定义：同 id 覆盖展示字段并合并别名；用户新增条目 `source: 'user'`。禁用状态继续复用 `disabledAgents`，旧设置无需迁移。
+- 版本/路径探测缓存 5 分钟（`?refresh=1` 强制刷新）；探测超时/非零退出记为 `probe-failed`（仍 installed）；纯内置 demo 返回 `built-in`；launch 模板只探测首个 token，不执行 `--version`。
+- 启动：`POST /api/sessions { agentId }` → `resolveAgentLaunch()` 用 `buildLaunchCommand()` 逐 token 转义后写入 PTY，env 注入 `buildEnv`。新增 `PersistedSession.agentId`，重启后仍能恢复 Agent 标记。
+- 识别：自定义 Agent 只匹配显式别名（或注册时默认的 bin 别名），避免 `node` 之类的通用 bin 吞掉普通命令；内置 Agent 仍要求实际安装。
+- UI：Settings → Agents 拆成「内置 / 自定义」两组，支持添加/编辑/删除/覆盖、健康状态、路径/版本、env 键名；侧栏 Agents 区域新增快捷启动 chip。
+- 测试：`shared/agents.test.ts`（校验/argv/转义/env 合并/sanitize）、`server/agents.test.ts`（别名识别、禁用、覆盖内置、旧设置）、`server/state.test.ts`（迁移与 env 不回显）。手工验证：Settings 创建 Agent、侧栏启动、服务端重启后仍在、env 写入文件确认、禁用后 alias 不识别。
 
 ## 测试
 

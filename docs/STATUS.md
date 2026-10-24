@@ -19,12 +19,14 @@ hive-deck 是一个 **Web-first 的多 Agent 终端工作台**：Agent 跑在 Li
 | 终端 | 可用 | `node-pty` + `@xterm/headless`，断线重连 ANSI 快照，2 MB ring buffer |
 | 布局 | 可用 | tab、递归分屏、拖拽分隔条、拖动窗格交换；tab/窗格可重命名 |
 | 右键菜单 | 可用 | tab 重命名/关闭；窗格右键重命名/分屏/交换/清屏/重启/结束/关闭 |
-| Agent | 可用 | 扫描 PATH 和常见目录，自动发现已安装 Agent；命令回车后按命令识别 |
+| Agent | 可用 | 内置 catalog + 用户自定义注册表；扫描 PATH 和常见目录；别名识别、argv 启动、env 注入、路径/版本健康状态 |
 | 文件 | 可用 | 文件树浏览、文件名搜索、拖拽路径到终端、打开即编辑 |
-| 编辑器 | 可用 | CodeMirror 6、保存、冲突检测、全屏、unified diff、二进制/图片预览 |
+| 搜索 | 可用 | 命令面板 `?` 全文搜索；异步扫描、忽略目录/二进制/大文件、100 条上限、2s 预算、取消旧请求 |
+| 编辑器 | 可用 | CodeMirror 6、多文件 tab、未保存标记、保存、冲突检测、全屏、unified diff、二进制/图片预览、跳转到行/列并高亮 |
 | Git | 可用 | 状态、暂存/取消暂存、提交、放弃修改；Git 面板显示 diff |
-| 设置 | 可用 | Agent 开关、快捷键录制、界面语言、服务器信息 |
-| 多语言 | 可用 | 中文 / English；语言文件在 `src/locales/`，自动发现 |
+| 设置 | 可用 | Agent 注册表（新增/编辑/删除/覆盖内置）、快捷键、界面语言、服务器信息 |
+| 多语言 | 可用 | 中文 / English；语言文件和错误码在 `shared/locales/`，客户端/服务端自动发现；按浏览器保存并同步服务器默认 |
+| 错误 i18n | 可用 | 服务端返回 `{code, params, error}`；客户端按 code 本地翻译，`x-hive-language` 优先于 `Accept-Language` |
 | 认证 | 基础 | 单 token；HTTP 和 WebSocket 都校验 |
 | 远程 | 可用 | 服务端只监听 `127.0.0.1`，通过 SSH 端口转发访问 |
 | 状态 | 可用 | OSC 7501 / 133、输出活跃度、静默时间、确认提示正则 |
@@ -41,16 +43,18 @@ http://127.0.0.1:7420/?token=demo-token
 
 ```text
 Browser (React + xterm.js + CodeMirror)
-  │ HTTP REST：工作区 / 会话 / 文件 / Git / 布局 / 设置
+  │ HTTP REST：工作区 / 会话 / 文件 / 搜索 / Git / 布局 / 设置 / Agent
   │ WebSocket：PTY 字节流 + 会话状态事件
   ▼
 Node.js 24 server
   ├── node-pty × N
   ├── @xterm/headless + serialize   重连快照
   ├── status tracker                OSC + 活跃度 + 等待正则
-  ├── agent registry                PATH 扫描 + 命令识别 + 自动命名
+  ├── agent registry                catalog + 用户定义合并 + 版本/健康探测 + argv 启动
+  ├── content search                异步扫描、忽略目录/二进制/大文件、结果与时间上限
   ├── files / git                   realpath 校验、porcelain v2、args 数组
-  └── JSON state                    工作区、布局、会话元信息、settings
+  ├── error i18n                    code + params + shared/locales 字典
+  └── JSON state                    工作区、布局、会话元信息、settings、用户 Agent
 ```
 
 关键约束：
@@ -59,7 +63,9 @@ Node.js 24 server
 - **布局和会话元信息持久化**，但 PTY 进程不会跨服务端重启保留。
 - **路径必须经过 realpath containment**，不能通过 `..` 跳出工作区。
 - **Git 操作不接受任意 shell 字符串**，只使用 argv 数组。
-- **服务端设置是全局的**，当前没有多用户/每用户设置。
+- **自定义 Agent 的 launch/args 只做 argv 拆分**，每个 token 转义后才写入 PTY；env 只注入 PTY，值不回传浏览器。
+- **服务端错误必须带稳定 code**；客户端按 code 本地翻译，`x-hive-language` 优先。
+- **服务端设置是全局的**；语言偏好按浏览器保存在 localStorage，同时同步服务器默认。
 
 ## 质量状态
 
@@ -67,14 +73,21 @@ Node.js 24 server
 
 - `pnpm typecheck`（`tsc --noEmit`）
 - `pnpm build`（Vite 生产构建）
-- `pnpm test`：10 个 Node 单元测试（路径、引用、token 比较、状态机、Agent 匹配、快捷键归一化）
-- 手工 Playwright 回归：tab/窗格右键菜单、重命名、语言切换、刷新恢复、布局持久化
+- `pnpm test`：41 个 Node 单元测试（路径、引用、token 比较、状态机、Agent 匹配/注册表/argv、错误 i18n/语言协商、state 迁移、全文搜索）
+- `pnpm locales:check`：所有 `t('…')` 字面量都有 en-US 翻译，两种语言的错误码一致
+- 手工 Playwright 回归（本次 T06/T07/T08）：
+  - `?hive-deck` 内容搜索、命中高亮、跳转到行；
+  - 3 个文件 tab、切换保留 dirty buffer、关闭前确认；
+  - 英文界面 + `BAD_REGEX` 错误显示英文；
+  - Settings 创建自定义 Agent、侧栏 chip 启动会话；
+  - 刷新后语言保持；
+  - 直接 HTTP 验证：错误码语言协商、env 注入（写文件确认）、alias 自动识别、禁用后不识别、重启后自定义 Agent 仍在。
 
 尚未具备：
 
-- 没有提交到仓库的端到端测试；
+- 没有提交到仓库的端到端测试（本次用手工 Playwright 脚本验证，脚本在 `.scratch/`，未入库）；
 - 没有 CI/CD；
-- 没有 API 层的自动化测试；
+- 没有 HTTP 层的自动化测试（错误码/路由只有单元测试 + 手工 curl）；
 - 没有移动端/触摸屏回归；
 - 没有真实 Linux 上的 `claude` / `codex` / `vim` / `htop` 长跑回归记录。
 
@@ -87,18 +100,20 @@ Node.js 24 server
 | P1 | tab/窗格的重命名和关闭只支持右键 | 触摸屏/键盘用户不可用 | [T05](tasks/T05-touch-a11y.md) |
 | P1 | 文件树只读，不能新建/重命名/删除/上传/下载 | 不能完全替代 IDE 文件管理 | [T02](tasks/T02-file-operations.md) |
 | P1 | Git 只有 stage/commit/discard，没有分支/拉取/推送/历史/hunk 级操作 | 复杂工作流要回终端 | [T03](tasks/T03-git-workflow.md) |
-| P1 | 只能按文件名搜索，没有工作区内容全文搜索 | 大仓库定位代码效率低 | [T06](tasks/T06-search-navigation.md) |
-| P1 | Agent 目录是静态表，识别是命令级启发式 | 新 Agent/包装脚本需要改代码 | [T07](tasks/T07-agent-platform.md) |
-| P1 | 服务端错误只有中文；语言设置是全局的 | 英文界面会出现中文错误；多用户不能各自选语言 | [T08](tasks/T08-server-i18n.md) |
 | P1 | 没有 CI，没有提交的 E2E | 回归靠手工，合并风险高 | [T09](tasks/T09-testing-ci.md) |
 | P1 | 部署只有手动 `pnpm start` | 没有 systemd/Docker/TLS/备份方案 | [T10](tasks/T10-deployment.md) |
-| P2 | 编辑器一次只开一个文件/diff | 多文件来回切换效率低 | [T06](tasks/T06-search-navigation.md) |
+| P2 | 全文搜索是纯 Node 扫描，没有符号索引/LSP、搜索结果替换 | 大仓库定位仍不如 IDE，超大仓库受 2s 预算限制 | T06 后续 |
+| P2 | 编辑器切换 tab 会重建 CodeMirror 视图，撤销历史不跨 tab；未保存内容不跨刷新 | 长时间编辑体验受限 | T06 后续 |
+| P2 | 自定义 Agent 只按显式别名识别，包装脚本的首个 token 可能识别不到 | 特殊包装器需要在别名里声明 | T07 后续 |
+| P2 | 服务端语言只覆盖错误消息，UI 文案按浏览器语言；RTL 只预留 `dir` | 新语言需要补 `errors` 字典 | T08 后续 |
 | P2 | 多个客户端尺寸以最后一次 resize 为准 | 小窗口可能挤压其他观察者 | T01 附带处理 |
 | P2 | Windows 用 ConPTY，部分 TUI 鼠标模式受限 | Windows 只建议做演示端 | T09 回归覆盖 |
 
 ## 任务拆分
 
 完整任务索引、并行建议和共享文件冲突说明在 [docs/tasks/README.md](tasks/README.md)。
+
+> ✅ **T06 / T07 / T08 已在本版本完成**：全文搜索 + 编辑器多标签、Agent 注册表、服务端错误 i18n。对应任务文档的验收项已勾选，实现说明见各任务文件底部。
 
 | 任务 | 主题 | 优先级 | 适合并行 |
 | --- | --- | --- | --- |
@@ -107,9 +122,9 @@ Node.js 24 server
 | [T03](tasks/T03-git-workflow.md) | 分支、历史、拉取/推送、hunk | P1 | 是 |
 | [T04](tasks/T04-auth-hardening.md) | token 硬化、限流、安全头 | P0 | 是（先做） |
 | [T05](tasks/T05-touch-a11y.md) | 触摸/键盘/响应式/可访问性 | P1 | 是（样式为主） |
-| [T06](tasks/T06-search-navigation.md) | 全文搜索、编辑器多文件、跳转 | P1 | 第二阶段 |
-| [T07](tasks/T07-agent-platform.md) | Agent 注册表、包装器、版本探测 | P1 | 第二阶段 |
-| [T08](tasks/T08-server-i18n.md) | 服务端错误 i18n、按用户语言 | P1 | 第二阶段 |
+| [T06](tasks/T06-search-navigation.md) | 全文搜索、编辑器多文件、跳转 | P1 | ✅ 已完成 |
+| [T07](tasks/T07-agent-platform.md) | Agent 注册表、包装器、版本探测 | P1 | ✅ 已完成 |
+| [T08](tasks/T08-server-i18n.md) | 服务端错误 i18n、按用户语言 | P1 | ✅ 已完成 |
 | [T09](tasks/T09-testing-ci.md) | E2E、API 测试、CI | P1 | 建议贯穿 |
 | [T10](tasks/T10-deployment.md) | Docker/systemd/TLS/备份/观测 | P1 | 最后 |
 
@@ -117,7 +132,7 @@ Node.js 24 server
 
 1. **一个任务一个分支/worktree**：`task/T01-pty-recovery`。
 2. 第一批并行做 **T01 / T02 / T03 / T04 / T05**；它们的主要文件基本分离。
-3. 第二批做 **T06 / T07 / T08**；这三个都会改 `server/api.ts`、`src/store.ts` 或 Settings，需要按顺序合并。
+3. 第二批 **T06 / T07 / T08 已完成**（本次在 `task/T06-T08` 上串行实现，按 T08 → T07 → T06 的顺序避免共享文件冲突）。
 4. **T09 贯穿**：每合并一个任务，补对应测试；最后统一 CI。
 5. **T10 最后**：部署形态确定后再写 Docker/systemd，避免反复改。
 
@@ -136,9 +151,12 @@ cd D:\workspace\hive-deck
 pnpm install
 pnpm typecheck
 pnpm test
+pnpm locales:check
 pnpm build
 pnpm dev
 ```
+
+> 升级到本版本后需要重启已在运行的服务端：新增了 `/api/fs/search`、`POST/DELETE /api/agents`、`agentId` 会话参数和错误码格式，旧进程不会自动加载这些路由。
 
 生产/演示：
 

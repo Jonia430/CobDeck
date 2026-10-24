@@ -11,24 +11,28 @@
 
 - **多工作区**：每个工作区是 agent 服务器上的一个目录，文件、Git、终端都以它为根。
 - **多 Agent**：一个工作区里同时跑多个 CLI Agent，每个会话绑定独立 PTY。
-- **Agent 自动发现**：Settings 扫描 PATH / 常见安装目录 / 项目 `bin`，自动注册已安装的 Claude Code、Codex、Aider、Gemini、OpenCode 等；在终端里直接输入命令启动，会话会被识别并打上 Agent 标记。
+- **Agent 自动发现 + 自定义注册表**：Settings 扫描 PATH / 常见安装目录 / 项目 `bin`，自动注册已安装的 Claude Code、Codex、Aider、Gemini、OpenCode 等；也可以注册自己的 CLI / 包装脚本，配置别名、参数、启动模板和环境变量。
 - **可拖拽分屏**：tab + 递归 split 树，拖动分隔条调整比例；拖动窗格标题可交换。分屏只打开新的 shell，Agent 由你自己在 shell 里启动。
 - **状态跟踪**：运行中 / 思考中 / 等待确认 / 需要你 / 空闲 / 已退出，左侧列表和状态面板实时更新。
 - **断线不丢**：关掉浏览器、断网、刷新，Agent 进程继续运行；重连时服务端把无头终端序列化成 ANSI 快照，画面立刻恢复。
 - **文件与 Git**：懒加载文件树、像 VS Code 一样直接编辑、全屏查看、unified diff、暂存/取消暂存/提交/放弃修改。
+- **内容搜索**：命令面板输入 `?` 搜索工作区全文，结果带路径 / 行号 / 命中预览，回车跳到对应行列并高亮。
+- **编辑器多标签**：同时打开多个文件或 diff，可切换、关闭；未保存的 tab 显示标记，关闭前确认。
 - **路径拖拽**：把文件树节点拖到终端窗格，插入服务端计算好的绝对路径（带 shell 引号，不回车）。
 - **远程访问**：服务端只需要 Node.js，浏览器通过 SSH 隧道访问 `127.0.0.1`，不需要在 Windows 上装 Linux 工具链。
 
-## Agent 发现与识别
+## Agent 发现、注册与识别
 
-这版**没有「新建 Agent」按钮**。入口只有 shell：
+1. 打开 Settings → Agents，hive-deck 自动扫描 `PATH`、`~/.local/bin`、`%APPDATA%\npm` 和项目 `bin/`，把已安装的 Agent 自动注册（可单独关闭），并显示可执行路径、版本和健康状态；探测失败不会把 Agent 标成不可用。
+2. 内置 Agent 只允许启用 / 禁用；点击铅笔可以覆盖展示名、颜色、别名、参数和启动模板。
+3. 「添加自定义 Agent」可以注册私有 CLI / 包装脚本：`name`、`bin`、`aliases`、默认参数、`launch` 模板（如 `npx -y @scope/agent`）和环境变量。服务端只把参数拆成 argv 并逐个转义，不拼 shell；环境变量的值只保存在服务器，界面只显示键名，留空表示保持原值。
+4. 侧栏 Agents 区域会出现已启用 Agent 的快捷启动 chip；点击它以该 Agent 直接启动新会话。你也可以继续点 `+` 打开普通 shell，输入 `claude`、`codex`、自定义别名等命令。
+5. 命令回车后，hive-deck 识别到这是已注册 Agent，会把会话自动命名（如果还是默认的 `shell` 名字）并打上 Agent 标记；左侧、窗格标题、状态面板都能看到。
+6. Agent 退出后可以右键「清除 Agent 识别」，也可以让标记留着做历史提示。
 
-1. 打开 Settings → Agents，hive-deck 自动扫描 `PATH`、`~/.local/bin`、`%APPDATA%\npm` 和项目 `bin/`，把已安装的 Agent 自动注册（可单独关闭）。
-2. 点 `+` 或分屏打开一个 shell，直接输入 `claude`、`codex`、`aider` 等命令。
-3. 命令回车后，hive-deck 识别到这是已注册 Agent，会把会话自动命名（如果还是默认的 `shell` 名字）并打上 Agent 标记；左侧、窗格标题、状态面板都能看到。
-4. Agent 退出后可以右键「清除 Agent 识别」，也可以让标记留着做历史提示。
+识别规则：内置 Agent 必须实际安装才会匹配；自定义 Agent 只匹配显式别名（避免 `node` 这类通用 bin 吞掉所有命令）。版本探测缓存 5 分钟，Settings 里的「重新扫描」会强制刷新。
 
-仓库内置了一个 `hive-demo`（`bin/hive-demo`）脚本化演示 Agent，用来在没有安装任何真实 Agent 的机器上验证发现/识别链路；它不会调用模型。
+仓库内置了一个 `hive-demo`（`bin/hive-demo`）脚本化演示 Agent，用来在没有安装任何真实 Agent 的机器上验证发现/识别/启动链路；它不会调用模型。
 
 ![Agent discovery](docs/settings-agents.png)
 
@@ -103,10 +107,11 @@ ssh -N -L 7420:127.0.0.1:7420 you@linux-box
 - 中间：tab + 分屏树；每个窗格标题带状态、耗时、当前标题。分屏/新标签都打开 shell，不弹窗。tab 上不再放编辑/关闭按钮，窗格标题栏也不再放 `...`。
 - 重命名与关闭：双击 tab、右键 tab →「重命名 / 关闭标签页」；双击窗格标题，或右键窗格任意位置 →「重命名」。名字随布局持久化，命令面板里可以直接搜到并跳转。
 - 右侧：文件 / Git / Agent 状态三个面板，宽度可拖。
-- 编辑器：打开即可编辑，像 VS Code 一样；`Ctrl+S` 保存；保存前比对 `mtime + size + sha1`，冲突会提示「重新载入 / 强制覆盖」。
-- 全屏：编辑器右上角或 `Ctrl+B z`。
+- 编辑器：打开即可编辑，像 VS Code 一样；顶部是文件 tab，可同时打开多个文件/diff，`Ctrl+S` 保存；未保存的 tab 带标记，关闭前会确认。保存前比对 `mtime + size + sha1`，冲突会提示「重新载入 / 强制覆盖」。
+- 全屏：编辑器右上角或 `Ctrl+B z`；全屏作用于整个编辑器面板，切换 tab 不退出全屏。
 - 文件树节点 `draggable`，拖到任意终端窗格松手，路径写入该会话的 PTY（不回车）。
-- Settings（左下角齿轮或 `Ctrl+,`）：界面语言、Agents 自动发现、快捷键自定义、服务器信息。
+- 命令面板（`Ctrl+K`）：默认搜文件名 / tab / 窗格 / 命令；输入 `?` 切换为工作区内容搜索，支持 `Aa` 大小写与 `.*` 正则开关，回车打开命中文件并滚动到行/列、短暂高亮。
+- Settings（左下角齿轮或 `Ctrl+,`）：界面语言、Agent 注册表、快捷键自定义、服务器信息。
 
 ### 界面细节
 
@@ -142,15 +147,17 @@ ssh -N -L 7420:127.0.0.1:7420 you@linux-box
   <img src="docs/editor-fullscreen.png" width="49%" alt="全屏阅读" />
 </p>
 
-### 多语言
+### 多语言与错误消息
 
-界面文案放在 `src/locales/` 下，每个语言一个文件：
+界面文案和错误码字典都放在 `shared/locales/` 下，客户端与服务端共用：
 
-- `zh-CN.ts`：中文源文案（键就是中文本身）。
-- `en-US.ts`：英文翻译，`messages` 用同一组键。
-- 新增语言时复制 `en-US.ts`，改 `meta.code / meta.name` 和翻译值即可；前端用 `import.meta.glob` 自动发现，新增文件后重新构建即可出现在 Settings → 常规 → 语言里。
-- 缺少的键会回退到中文，所以可以分批翻译，不会出现空白界面。
-- 语言选择保存在服务端 Settings，切换后立即生效，并同步给同一服务器的其他浏览器。
+- `zh-CN.ts`：中文源文案（`messages` 的键就是中文本身；`errors` 是中文错误模板）。
+- `en-US.ts`：英文翻译，`messages` / `errors` 使用同一组键。
+- 新增语言时复制 `en-US.ts`，改 `meta.code / meta.name / meta.dir` 和翻译值即可；前端用 `import.meta.glob`、服务端启动时扫描目录自动发现，新增文件后重新构建即可出现在 Settings → 常规 → 语言里。
+- 缺少的 `messages` 键回退中文；服务端错误先按 `code` 查本地 `errors` 字典，查不到再用服务端返回的 `message`，不会显示原始 key。
+- 语言选择按浏览器保存在 localStorage，并同步为服务器默认；Settings 里可以清除本机覆盖，重新跟随服务器默认。请求会带 `x-hive-language`，其次才是 `Accept-Language`，代理改写不会影响响应语言。
+- `locale.meta.dir` 已预留 `rtl`，新增阿拉伯语等语言时只需设置该字段；布局逐步改用 logical properties。
+- `pnpm locales:check` 会扫描源码里的 `t('…')`，报告 en-US 缺失的 key，并检查两种语言的错误码是否对齐（`--strict` 可作为 CI 门禁）。
 
 ### 快捷键
 
@@ -167,8 +174,8 @@ ssh -N -L 7420:127.0.0.1:7420 you@linux-box
 | `Ctrl+B` `z` | 编辑器全屏 |
 | `Ctrl+F` | 终端内查找 |
 | `Ctrl+Shift+C/V` | 终端复制 / 粘贴 |
-| `Ctrl+P` / `Ctrl+K` | 快速打开文件 / 命令面板（也可搜 tab / 窗格名称） |
-| `Ctrl+S` | 保存编辑中的文件 |
+| `Ctrl+P` / `Ctrl+K` | 快速打开文件 / 命令面板（也可搜 tab / 窗格名称；输入 `?` 搜内容） |
+| `Ctrl+S` | 保存当前编辑文件 |
 | `Ctrl+,` | 打开 Settings |
 | `Ctrl+Shift+B` | 收起 / 展开侧栏 |
 
@@ -189,15 +196,17 @@ PTY 层能拿到的信息只有四层，按可信度合并：
 
 ```
 Browser (React + xterm.js + CodeMirror)
-   │  HTTP REST：工作区 / 会话 / 文件 / Git / 布局
+   │  HTTP REST：工作区 / 会话 / 文件 / 搜索 / Git / 布局 / 设置 / Agent
    │  WebSocket：PTY 字节流、会话状态事件
    ▼
 Node.js server (Linux / macOS / Windows)
    ├── node-pty × N        每个会话一个 PTY
    ├── @xterm/headless     服务端无头终端，重连时序列化 ANSI 快照
    ├── status tracker      OSC 扫描 + 活跃度 + 确认提示
-   ├── agent registry      Agent 发现 + 命令级识别 + 自动命名
+   ├── agent registry      内置 catalog + 用户定义合并、版本/健康探测、argv 启动
+   ├── search              异步工作区内容扫描（忽略目录 / 二进制 / 大文件 / 时间预算）
    ├── files / git         路径 realpath 校验、porcelain v2、args 数组
+   ├── i18n                错误码 + 客户端语言协商（shared/locales 共用字典）
    └── JSON state          工作区、布局、会话元信息、Settings（默认 ~/.local/state/hive）
 ```
 
@@ -207,8 +216,11 @@ Node.js server (Linux / macOS / Windows)
 - **PTY 在服务端**：浏览器断开关闭 WebSocket，PTY 继续跑，输出进 2 MB 环形缓冲。
 - **路径安全**：所有文件 API 先 `realpath`，再判断是否落在已注册工作区内，不做字符串前缀比较。
 - **Git 安全**：`LANG=C`、`--no-optional-locks`、`GIT_LITERAL_PATHSPECS`、路径走 stdin + NUL 分隔、commit 走 `-F -`，从不拼 shell 字符串。
+- **搜索安全**：结果路径只来自工作区相对路径；默认跳过 `.git`、`.hive`、`node_modules`、`dist` 等目录、二进制和超过 1 MB 的文件；命中上限 100（可调）、扫描预算 2 秒，客户端输入变化会 abort 旧请求，服务端检测到断连后提前停止。
+- **Agent 启动**：用户定义的 `launch` / `args` 只做 argv 拆分，每个 token 按目标 shell 转义后再写入 PTY；env 只注入 PTY 环境，`HIVE_*` 保留，值不会回传浏览器。
+- **错误 i18n**：`HttpError` 携带稳定的 `code` 与可选 `params`，响应体是 `{ code, params, error }`；客户端优先用共享 `errors` 字典翻译，服务端只按 `x-hive-language` 生成回退消息。
 - **布局持久化**：服务端保存 tabs / split 树 / 比例 / 会话绑定；跨设备打开会先 reconcile 已失效的会话。
-- **Agent 识别**：Settings 发现已安装的可执行文件，终端回车后按 shell 命令的首个可执行名匹配；只标记已安装且未被禁用的 Agent，不改写输入。
+- **Agent 识别**：Settings 发现已安装的可执行文件，终端回车后按 shell 命令的首个可执行名匹配；内置 Agent 只标记已安装且未被禁用的，自定义 Agent 匹配显式别名，不改写输入。
 
 ## 与 `TECH_DESIGN.md` 的关系
 
@@ -227,10 +239,12 @@ Node.js server (Linux / macOS / Windows)
 ## 已知限制
 
 - **服务端重启不保留 PTY**：客户端断开不影响 Agent；但服务端进程重启后，会话变成离线记录，可一键重启命令（布局和名称保留）。
-- **Agent 识别是命令级启发式**：覆盖常见 Agent 的已安装可执行文件；通过别名、`npx`、`cd x && ...` 启动也能识别，但不会解析 Agent 内部的工具调用，也不覆盖所有自定义包装脚本。
+- **Agent 识别是命令级启发式**：只解析输入行本身，不解析 Agent 内部的工具调用；自定义 Agent 只匹配显式别名。不同 shell / 包装脚本的首个 token 仍可能识别不到。
+- **内容搜索不是 IDE 索引**：纯 Node 流式扫描（不依赖 ripgrep），没有符号索引 / LSP、没有替换、没有跨文件全局替换；超大仓库会受命中上限和 2 秒预算限制。
 - **多客户端尺寸**：同一会话多个观察者时，PTY 尺寸以最后一次 resize 为准。
-- **编辑器单文件**：一次只开一个文件/一个 diff；没有编辑器 tab 组。
+- **编辑器多标签是轻量实现**：切换 tab 会重建 CodeMirror 视图，撤销历史不跨 tab 保留；未保存内容在刷新页面后丢失（服务端只持久化布局和会话）。
 - **无账号体系**：单 token；token 泄露等于全部权限。不要监听公网地址。
+- **服务端语言只覆盖错误消息**：UI 语言按浏览器保存；新语言需要同时提供 `errors` 字典才能本地化服务端错误，RTL 只预留了 `dir` 入口。
 - **Windows 演示 shell**：默认用系统 PowerShell；ConPTY 下部分 TUI 的鼠标模式支持有限，生产建议在 Linux 上跑。
 
 ## 开发
@@ -239,18 +253,20 @@ Node.js server (Linux / macOS / Windows)
 pnpm dev          # 服务端 watch + Vite dev server
 pnpm typecheck    # tsc
 pnpm build        # 产物在 web/dist
-pnpm test         # 单元测试（node:test）
+pnpm test         # 单元测试（node:test，41 个）
+pnpm locales:check # 报告未翻译的 key / 错误码差集
 pnpm screenshot   # 用本机 Edge 生成 docs/overview.png
 ```
 
 目录：
 
 ```
-server/        HTTP / WS / PTY / 状态 / 文件 / Git / Agent 发现 / 持久化
-shared/        前后端共享类型、默认快捷键
+server/        HTTP / WS / PTY / 状态 / 文件 / 搜索 / Git / Agent 注册表 / 错误 i18n / 持久化
+shared/        前后端共享类型、默认快捷键、Agent 定义校验、语言与错误码字典
+shared/locales/  zh-CN / en-US 语言文件（客户端与服务端共用）
 src/           React 客户端（store、组件、样式）
 bin/           hive-demo 演示 Agent 启动器
-scripts/       demo agent、seed、截图
+scripts/       demo agent、seed、截图、locale 检查
 web/dist/      构建产物
 ```
 
@@ -264,8 +280,9 @@ web/dist/      构建产物
 路线图摘要：
 
 - **P0 收尾**：PTY 快照持久化 / crash recovery、认证硬化、Linux 真实 Agent 回归。
-- **P1**：文件树写操作、Git 分支/历史/拉取/推送、全文搜索、Agent 注册表、服务端错误 i18n、触摸/可访问性、CI。
-- **P2**：编辑器多文件 tab、并排 diff、文件树多选、hunk 级暂存、移动端体验。
+- **P1 已完成**：全文搜索、编辑器多标签、Agent 注册表、服务端错误 i18n。
+- **P1 待办**：文件树写操作、Git 分支/历史/拉取/推送、触摸/可访问性、CI。
+- **P2**：并排 diff、文件树多选、hunk 级暂存、移动端体验、符号索引。
 - **P3**：多主机管理、TLS、systemd/Docker 自启、可选桌面壳（Tauri / Electron）。
 
 ## License

@@ -76,10 +76,12 @@ pnpm screenshot -- docs/overview.png
 - TypeScript `strict`；不要用 `any` 绕过类型错误。
 - 服务端 import 要带 `.ts` 后缀（Node ESM）。
 - 客户端共享类型使用 `@shared/types`，不要复制一份。
-- 新增客户端可见文案用 `t('中文源 key')`，同时更新 `src/locales/en-US.ts`。
+- 新增客户端可见文案用 `t('中文源 key')`，同时更新 `shared/locales/en-US.ts`。
 - 新增 API 路由放在 `server/api.ts` 对应功能段，避免重排无关代码。
+- 服务端错误用 `new HttpError(status, message, code, extra?, params?)`，`code` 必须先在 `shared/locales/zh-CN.ts` / `en-US.ts` 的 `errors` 里登记；客户端按 code 翻译，不依赖中文 message。
+- 新增 Agent 相关逻辑放 `shared/agents.ts`（纯校验/转换）或 `server/agents.ts`（发现/匹配），不要在 UI 里重复校验。
 - Store action 命名清晰，不重写现有 action 的行为。
-- 样式用现有 CSS 变量；新增 class 加任务前缀（例如 `.file-ops-*`）。
+- 样式用现有 CSS 变量；新增 class 加任务前缀（例如 `.file-ops-*`）；新组件尽量用 logical properties。
 - 单个文件改动尽量小；任务相关的重构要和功能分开提交。
 
 ## 任务分支与 worktree
@@ -129,9 +131,10 @@ pnpm build
 - 没有服务端 PTY crash recovery；
 - 没有文件上传/下载、文件树写操作；
 - 没有 Git 分支/推送/历史面板；
-- 没有工作区内容全文搜索；
 - 没有移动端专用交互；
 - 没有 CI；
 - 没有容器化。
+
+已经具备（T06/T07/T08 之后）：工作区内容全文搜索、编辑器多文件 tab、可持久化的自定义 Agent 注册表、服务端错误码 i18n 与按浏览器语言。
 
 对应任务见 [TASKS](README.md)。

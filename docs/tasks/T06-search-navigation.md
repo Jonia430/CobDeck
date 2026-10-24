@@ -48,14 +48,24 @@
 
 ## 验收标准
 
-- [ ] 搜索 `hive-deck` 能找到 README/代码中的命中并显示行号；
-- [ ] 默认忽略 `.git`、`node_modules`、`dist`；
-- [ ] 打开搜索结果跳到正确行（至少滚动到该行并高亮）；
-- [ ] 空查询、特殊字符、无结果、超大文件都不崩；
-- [ ] 搜索有结果上限和超时；
-- [ ] 多文件编辑器可打开 3 个文件、切换、关闭、保留 dirty 状态；
-- [ ] 关闭 dirty tab 有确认；
-- [ ] `pnpm typecheck`、`pnpm test`、`pnpm build` 通过。
+- [x] 搜索 `hive-deck` 能找到 README/代码中的命中并显示行号；
+- [x] 默认忽略 `.git`、`node_modules`、`dist`；
+- [x] 打开搜索结果跳到正确行（至少滚动到该行并高亮）；
+- [x] 空查询、特殊字符、无结果、超大文件都不崩；
+- [x] 搜索有结果上限和超时；
+- [x] 多文件编辑器可打开 3 个文件、切换、关闭、保留 dirty 状态；
+- [x] 关闭 dirty tab 有确认；
+- [x] `pnpm typecheck`、`pnpm test`、`pnpm build` 通过。
+
+## 实现说明（已完成）
+
+- 服务端新增 `server/search.ts` + `GET /api/fs/search`：复用 `listAllFiles` 的文件清单（git 可用时走 `git ls-files -co`），再显式过滤 `.git/.hg/.svn`、`.hive`、`node_modules`、`dist` 等目录；跳过二进制和 >1 MB 文件；默认上限 100 条（最大 200）、2s 时间预算、最多 5000 个文件；返回 `{ path, line, column, preview, matchStart, matchLength }`，`timedOut` / `truncated` 单独标记。
+- 固定字符串模式用 `indexOf`（不解析特殊字符），正则模式服务端编译并返回 `BAD_REGEX`；`now` 可注入，便于测试超时分支。
+- 客户端在命令面板输入 `?` 进入内容模式，180ms 防抖 + `AbortController` 取消旧请求；服务端检测到响应提前关闭时通过 `shouldStop` 停止扫描。结果分组为「内容」，回车调用 `openFile(path, {line,column,length})`。
+- 编辑器从单个 `editor` 迁移到 `editors: EditorTab[] + activeEditorId`；每个 tab 保存自己的 buffer（`text`）、dirty、滚动跳转目标和 diff 状态，未保存内容切 tab 不丢。
+- `CodeEditor` 新增 `reveal` effect：跳到行列、`scrollIntoView({y:'center'})`，用临时 `Decoration.mark` 高亮命中 ~2.4s。
+- 新增 `.editor-tabs`、`.palette-search-note`、`.palette-toggle` 等样式；测试见 `server/search.test.ts`（忽略目录/二进制/大文件、特殊字符、正则校验、上限、超时、长行窗口、真实仓库命中）。
+- 手工 Playwright：`?hive-deck` 命中、跳转高亮、3 个 tab、dirty buffer 切换保留、关闭确认。
 
 ## 测试
 

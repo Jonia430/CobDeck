@@ -18,9 +18,9 @@
 | [T03](T03-git-workflow.md) | Git 分支/历史/拉取/推送/hunk | P1 | 无 | `server/git.ts`、`src/components/GitPanel.tsx` | 低 |
 | [T04](T04-auth-hardening.md) | token 硬化、限流、安全头 | P0 | 无 | `server/api.ts` 认证段、`server/state.ts`、`server/config.ts` | 中（api） |
 | [T05](T05-touch-a11y.md) | 触摸/键盘/响应式/可访问性 | P1 | 无 | `src/styles.css`、`TabStrip.tsx`、`TerminalPane.tsx`、`Menu.tsx` | 低 |
-| [T06](T06-search-navigation.md) | 全文搜索、编辑器多文件、跳转 | P1 | T01 的建议 | `server/api.ts`（搜索）、`CommandPalette.tsx`、`EditorPanel.tsx`、`store.ts` | 高（api/store） |
-| [T07](T07-agent-platform.md) | Agent 注册表、包装器、版本探测 | P1 | T08 的建议 | `server/agents.ts`、`Settings.tsx`、`shared/types.ts` | 高（Settings） |
-| [T08](T08-server-i18n.md) | 服务端错误 i18n、按用户语言 | P1 | 无 | `server/api.ts` 错误段、`src/locales/*`、`store.ts` | 中（api） |
+| [T06](T06-search-navigation.md) | 全文搜索、编辑器多文件、跳转 | P1 | T01 的建议 | `server/api.ts`（搜索）、`CommandPalette.tsx`、`EditorPanel.tsx`、`store.ts` | ✅ 已完成 |
+| [T07](T07-agent-platform.md) | Agent 注册表、包装器、版本探测 | P1 | T08 的建议 | `server/agents.ts`、`Settings.tsx`、`shared/types.ts` | ✅ 已完成 |
+| [T08](T08-server-i18n.md) | 服务端错误 i18n、按用户语言 | P1 | 无 | `server/api.ts` 错误段、`shared/locales/*`、`store.ts` | ✅ 已完成 |
 | [T09](T09-testing-ci.md) | API/E2E 测试与 CI | P1 | 所有任务的接口 | `server/*.test.ts`、`tests/`、`package.json`、CI 配置 | 中 |
 | [T10](T10-deployment.md) | Docker/systemd/TLS/备份/观测 | P1 | T01/T04 的建议 | `Dockerfile`、`deploy/`、`docs/` | 低 |
 
@@ -40,13 +40,13 @@
 git worktree add ../hive-deck-t01 -b task/T01-pty-recovery
 ```
 
-### 第二波（第一批合并后）
+### 第二波（已完成）
 
 - **T06** 搜索与编辑器多文件
 - **T07** Agent 平台
 - **T08** 服务端错误 i18n
 
-T06/T07/T08 都会改 `server/api.ts`、`store.ts` 或 Settings，建议串行合并，不要三个 Agent 同时改同一个文件。
+T06/T07/T08 都会改 `server/api.ts`、`store.ts` 或 Settings。本次按 **T08 → T07 → T06** 的顺序在同一个 `task/T06-T08` 分支上串行实现，避免三个 Agent 同时改同一个文件；每个任务的验收项和实现说明见对应文件。
 
 ### 第三波
 
