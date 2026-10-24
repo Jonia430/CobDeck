@@ -177,7 +177,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       if (!workspace) throw new HttpError(404, '工作区不存在', 'NOT_FOUND');
       for (const session of ctx.sessions.list(id)) {
         try {
-          ctx.sessions.remove(session.id);
+          await ctx.sessions.remove(session.id);
         } catch {
           /* ignore */
         }
@@ -218,7 +218,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       }
     }
 
-    const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)(?:\/(restart|kill|input|clear-agent))?$/);
+    const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)(?:\/(restart|kill|input|clear-agent|snapshot))?$/);
     if (sessionMatch) {
       const id = decodeURIComponent(sessionMatch[1]);
       const action = sessionMatch[2];
@@ -235,10 +235,17 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
         return true;
       }
       if (!action && method === 'DELETE') {
-        const { workspaceId } = ctx.sessions.remove(id);
+        const { workspaceId } = await ctx.sessions.remove(id);
         const layout = ctx.store.getLayout(workspaceId);
         ctx.hub.broadcast({ t: 'layout:update', layout });
         json(res, 200, { ok: true });
+        return true;
+      }
+      if (action === 'snapshot' && method === 'GET') {
+        const session = ctx.sessions.get(id);
+        if (!session) throw new HttpError(404, '会话不存在', 'NOT_FOUND');
+        const snapshot = await session.snapshot(session.cols, session.rows);
+        json(res, 200, { ...snapshot, meta: session.meta() });
         return true;
       }
       if (action === 'restart' && method === 'POST') {

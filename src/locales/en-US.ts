@@ -102,6 +102,8 @@ export default {
     '进程已退出': 'Process exited',
     '退出码 {code}': 'Exit code {code}',
     '服务器重启后，这个会话变为离线状态': 'This session is offline after a server restart',
+    '已恢复历史画面，进程在服务端重启时结束':
+      'Restored the last screen; the process ended when the server restarted',
     '重新启动': 'Restart',
     '与下一个窗格交换': 'Swap with next pane',
     '清屏': 'Clear screen',

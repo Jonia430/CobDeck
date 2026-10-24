@@ -67,6 +67,13 @@ export interface SessionMeta {
   agentSince: number | null;
   /** Set when the process is gone but the record is kept for restart. */
   endedAt: number | null;
+  /**
+   * Set when the screen was restored from a persisted snapshot after a server
+   * restart. `null`/absent means the terminal is live or was never recovered.
+   */
+  recovery?: 'snapshot' | null;
+  /** Timestamp of the snapshot file used for recovery. */
+  recoveredAt?: number | null;
 }
 
 export interface AgentRef {

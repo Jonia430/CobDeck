@@ -23,7 +23,7 @@ const sessions = new SessionManager(store, {
     hub.broadcast({ t: 'layout:update', layout: store.getLayout(workspaceId) });
   },
 });
-sessions.init();
+await sessions.init();
 
 const ctx: ApiContext = { store, sessions, hub, startedAt };
 
@@ -162,6 +162,7 @@ async function shutdown(signal: string): Promise<void> {
   closing = true;
   log(`收到 ${signal}，正在关闭…`);
   try {
+    await sessions.flushSnapshots();
     sessions.disposeAll();
     hub.closeAll();
     wss.close();

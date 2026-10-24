@@ -719,17 +719,19 @@ export function TerminalPane({
           </div>
         ) : null}
         {isExited ? (
-          <div className="pane-exit">
+          <div className={`pane-exit ${session.recovery === 'snapshot' ? 'snapshot-exit' : ''}`}>
             <div className="pane-exit-card">
               <div className={`exit-icon ${session.status === 'error' ? 'error' : ''}`}>
                 <Power size={16} />
               </div>
               <div>
                 <strong>{session.status === 'error' ? t('进程异常退出') : t('进程已退出')}</strong>
-                <p>
-                  {session.exitCode !== null && session.exitCode !== undefined
-                    ? t('退出码 {code}', { code: session.exitCode })
-                    : t('服务器重启后，这个会话变为离线状态')}
+                <p className={session.recovery === 'snapshot' ? 'snapshot-recovered' : undefined}>
+                  {session.recovery === 'snapshot'
+                    ? t('已恢复历史画面，进程在服务端重启时结束')
+                    : session.exitCode !== null && session.exitCode !== undefined
+                      ? t('退出码 {code}', { code: session.exitCode })
+                      : t('服务器重启后，这个会话变为离线状态')}
                   <span className="exit-elapsed"> · {duration(elapsed)}</span>
                 </p>
               </div>

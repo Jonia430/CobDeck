@@ -7,6 +7,7 @@ import type { AgentRef, SessionMeta, SessionStatus, TermServerMessage } from '..
 import { config } from './config.ts';
 import { matchAgentCommand } from './agents.ts';
 import type { PersistedSession, Store } from './state.ts';
+import { SnapshotStore, type SnapshotRecord } from './snapshots.ts';
 import { StatusTracker } from './status.ts';
 import {
   HttpError,
@@ -14,6 +15,7 @@ import {
   detectShellKind,
   findGit,
   isInside,
+  log,
   normalizeRel,
   resolveInWorkspace,
   rid,
@@ -152,8 +154,25 @@ export class Session {
   private autoName: boolean;
   private inputLine = '';
   private escState: 0 | 1 | 2 = 0;
+  private snapshots: SnapshotStore;
+  private recovery: 'snapshot' | null = null;
+  private recoveredAt: number | null = null;
+  private snapshotAt: number | null = null;
+  private snapshotFile: string | null = null;
+  private snapshotTimer: NodeJS.Timeout | null = null;
+  private snapshotDirty = false;
+  private snapshotSaving = false;
+  private snapshotGeneration = 0;
+  private snapshotMetaSaved = false;
 
-  constructor(record: PersistedSession, store: Store, hooks: SessionHooks, dead = false) {
+  constructor(
+    record: PersistedSession,
+    store: Store,
+    hooks: SessionHooks,
+    dead = false,
+    snapshots?: SnapshotStore,
+    snapshot: SnapshotRecord | null = null,
+  ) {
     this.id = record.id;
     this.workspaceId = record.workspaceId;
     this.name = record.name;
@@ -166,6 +185,9 @@ export class Session {
     this.rows = clamp(record.rows || 32, 5, 300);
     this.store = store;
     this.hooks = hooks;
+    this.snapshots = snapshots ?? new SnapshotStore(store.dir);
+    this.snapshotFile = record.snapshotFile ?? null;
+    this.snapshotAt = record.snapshotAt ?? null;
     this.dead = dead;
     this.deadSince = Date.now();
     this.autoName = /^shell( #\d+)?$/i.test(record.name) || !record.name.trim();
@@ -177,6 +199,22 @@ export class Session {
     });
     this.serialize = new SerializeAddonCtor();
     this.term.loadAddon(this.serialize as never);
+    if (snapshot) {
+      // A snapshot means the previous process is gone. Replay the last frame
+      // into the headless terminal so reconnects get history instead of blank.
+      this.recovery = 'snapshot';
+      this.recoveredAt = snapshot.at;
+      if (snapshot.corrupted) {
+        log(`会话 ${this.id} 的快照损坏，已回退为空终端`);
+      } else if (snapshot.data) {
+        try {
+          this.term.write(snapshot.data);
+          this.appendRing(snapshot.data);
+        } catch {
+          /* headless terminal rejected the payload; keep an empty screen */
+        }
+      }
+    }
     this.tracker = new StatusTracker(this.command, () => {
       if (this.disposed) return;
       const meta = this.meta();
@@ -216,11 +254,15 @@ export class Session {
       endedAt: isDead ? this.deadSince : snap.endedAt,
       agent: this.agent,
       agentSince: this.agentSince,
+      recovery: this.recovery,
+      recoveredAt: this.recoveredAt,
     };
   }
 
   start(): void {
     if (this.disposed) throw new HttpError(410, '会话已关闭', 'DISPOSED');
+    this.recovery = null;
+    this.recoveredAt = null;
     const spec = resolveShell();
     this.shellSpec = spec;
     let child: IPty;
@@ -240,7 +282,7 @@ export class Session {
     this.dead = false;
     this.tracker.reset(this.command);
     child.onData((data) => this.onData(data));
-    child.onExit(({ exitCode }) => this.onExit(exitCode));
+    child.onExit(({ exitCode }) => this.onExit(child, exitCode));
     if (process.platform === 'win32') {
       // Windows conhost defaults to the OEM code page (often 936); force UTF-8 so
       // Agent output, box drawing and CJK text survive the ConPTY round trip.
@@ -285,10 +327,14 @@ export class Session {
     }
     this.tracker.feed(data);
     this.broadcast({ t: 'data', data });
+    this.snapshotDirty = true;
+    this.scheduleSnapshot();
   }
 
-  private onExit(code: number): void {
-    if (this.disposed) return;
+  private onExit(child: IPty, code: number): void {
+    // A restart/kill may have replaced this PTY already; ignore stale exits so
+    // they cannot null out the fresh process or snapshot its screen.
+    if (this.disposed || this.pty !== child) return;
     this.pty = null;
     if (this.commandTimer) {
       clearTimeout(this.commandTimer);
@@ -298,6 +344,9 @@ export class Session {
     const meta = this.meta();
     this.hooks.onUpdate(meta);
     this.broadcast({ t: 'exit', code, meta });
+    // Capture the final frame (prompt, error output) shortly after exit.
+    this.snapshotDirty = true;
+    this.scheduleSnapshot(120);
   }
 
   private appendRing(data: string): void {
@@ -328,6 +377,32 @@ export class Session {
     }
   }
 
+  private serializeTerm(): Promise<string> {
+    const serializeNow = (): string => {
+      try {
+        return this.serialize.serialize({ scrollback: 2000 }) || this.ringText();
+      } catch {
+        return this.ringText();
+      }
+    };
+    return new Promise<string>((resolve) => {
+      let settled = false;
+      const finish = (value: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish(serializeNow()), 700);
+      try {
+        // An empty write flushes the terminal's pending write queue first.
+        this.term.write('', () => finish(serializeNow()));
+      } catch {
+        finish(serializeNow());
+      }
+    });
+  }
+
   async snapshot(cols: number, rows: number): Promise<{ data: string; cols: number; rows: number }> {
     this.cols = clamp(Math.round(cols), 20, 500);
     this.rows = clamp(Math.round(rows), 5, 300);
@@ -336,41 +411,64 @@ export class Session {
     } catch {
       /* ignore */
     }
-    const applyPtySize = () => {
-      if (!this.pty) return;
+    if (this.pty) {
       try {
         this.pty.resize(this.cols, this.rows);
       } catch {
         /* ignore */
       }
-    };
-    applyPtySize();
+    }
+    const data = await this.serializeTerm();
+    return { data, cols: this.cols, rows: this.rows };
+  }
 
-    type Serialized = { data: string; cols: number; rows: number };
-    const fallback = (): Serialized => ({ data: this.ringText(), cols: this.cols, rows: this.rows });
-    const serializeNow = (): Serialized => {
-      try {
-        const data = this.serialize.serialize({ scrollback: 2000 });
-        return { data: data || this.ringText(), cols: this.cols, rows: this.rows };
-      } catch {
-        return fallback();
+  /** Debounced snapshot flush: at most one serialize+write per ~800 ms. */
+  private scheduleSnapshot(delay = 800): void {
+    if (this.disposed || this.snapshotTimer) return;
+    const timer = setTimeout(() => {
+      this.snapshotTimer = null;
+      void this.flushSnapshot();
+    }, Math.max(0, Math.round(delay)));
+    timer.unref?.();
+    this.snapshotTimer = timer;
+  }
+
+  private async flushSnapshot(): Promise<void> {
+    if (this.disposed || !this.snapshotDirty || this.snapshotSaving) return;
+    this.snapshotDirty = false;
+    this.snapshotSaving = true;
+    const generation = this.snapshotGeneration;
+    try {
+      const data = await this.serializeTerm();
+      if (this.disposed || generation !== this.snapshotGeneration) return;
+      if (this.snapshotDirty) this.scheduleSnapshot();
+      if (!data) return;
+      const ok = await this.snapshots.save(this.id, data);
+      if (!ok) return;
+      this.snapshotAt = Date.now();
+      // Record only the small pointer in state.json, never the ANSI payload.
+      if (!this.snapshotMetaSaved && !this.recovery) {
+        this.snapshotMetaSaved = true;
+        this.snapshotFile = this.snapshots.relativePath(this.id);
+        this.store.upsertSession(this.record());
       }
-    };
-    return await new Promise<Serialized>((resolve) => {
-      let settled = false;
-      const finish = (value: Serialized) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(value);
-      };
-      const timer = setTimeout(() => finish(serializeNow()), 700);
-      try {
-        this.term.write('', () => finish(serializeNow()));
-      } catch {
-        finish(serializeNow());
-      }
-    });
+    } catch (err) {
+      // Snapshot persistence must never take a PTY down with it.
+      log(`保存会话 ${this.id} 快照失败:`, err);
+    } finally {
+      this.snapshotSaving = false;
+      if (this.snapshotDirty && !this.disposed && !this.snapshotTimer) this.scheduleSnapshot();
+    }
+  }
+
+  /** Force a final write, used on graceful shutdown. */
+  async flushSnapshotNow(): Promise<void> {
+    if (this.disposed || !this.pty) return;
+    for (let attempt = 0; attempt < 40 && this.snapshotSaving; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    this.snapshotDirty = true;
+    await this.flushSnapshot();
   }
 
   writeInput(data: string): boolean {
@@ -478,6 +576,9 @@ export class Session {
         /* ignore */
       }
     }
+    // Reflow changes the serialized screen; persist it after the resize settles.
+    this.snapshotDirty = true;
+    this.scheduleSnapshot();
   }
 
   tick(): void {
@@ -498,6 +599,18 @@ export class Session {
 
   async restart(): Promise<SessionMeta> {
     if (this.disposed) throw new HttpError(410, '会话已关闭', 'DISPOSED');
+    // Invalidate any in-flight snapshot write before clearing the file.
+    this.snapshotGeneration += 1;
+    this.snapshotDirty = false;
+    if (this.snapshotTimer) {
+      clearTimeout(this.snapshotTimer);
+      this.snapshotTimer = null;
+    }
+    this.recovery = null;
+    this.recoveredAt = null;
+    this.snapshotAt = null;
+    this.snapshotFile = null;
+    this.snapshotMetaSaved = false;
     this.agent = null;
     this.agentSince = null;
     this.inputLine = '';
@@ -518,6 +631,7 @@ export class Session {
       clearTimeout(this.encodingTimer);
       this.encodingTimer = null;
     }
+    await this.snapshots.remove(this.id);
     this.ring = [];
     this.ringSize = 0;
     try {
@@ -528,12 +642,13 @@ export class Session {
     this.broadcast({ t: 'reset' });
     this.start();
     const meta = this.meta();
+    this.store.upsertSession(this.record());
     this.hooks.onUpdate(meta);
     return meta;
   }
 
   record(): PersistedSession {
-    return {
+    const record: PersistedSession = {
       id: this.id,
       workspaceId: this.workspaceId,
       name: this.name,
@@ -544,11 +659,18 @@ export class Session {
       cols: this.cols,
       rows: this.rows,
     };
+    if (this.snapshotFile) record.snapshotFile = this.snapshotFile;
+    if (this.snapshotAt) record.snapshotAt = this.snapshotAt;
+    return record;
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.snapshotGeneration += 1;
+    this.snapshotDirty = false;
+    if (this.snapshotTimer) clearTimeout(this.snapshotTimer);
+    this.snapshotTimer = null;
     if (this.commandTimer) clearTimeout(this.commandTimer);
     this.commandTimer = null;
     if (this.encodingTimer) clearTimeout(this.encodingTimer);
@@ -576,10 +698,12 @@ export class SessionManager {
   private store: Store;
   private events: SessionEvents;
   private hooks: SessionHooks;
+  private snapshots: SnapshotStore;
 
-  constructor(store: Store, events: SessionEvents) {
+  constructor(store: Store, events: SessionEvents, snapshots = new SnapshotStore(store.dir)) {
     this.store = store;
     this.events = events;
+    this.snapshots = snapshots;
     this.hooks = {
       ...events,
       resolveAgent: (line) => matchAgentCommand(line, this.store),
@@ -601,9 +725,23 @@ export class SessionManager {
     return session.meta();
   }
 
-  init(): void {
-    for (const record of this.store.listPersistedSessions()) {
-      const session = new Session(record, this.store, this.hooks, true);
+  async init(): Promise<void> {
+    const records = this.store.listPersistedSessions();
+    try {
+      await this.snapshots.ensureDir();
+      await this.snapshots.prune(records.map((record) => record.id));
+    } catch (err) {
+      // A broken snapshots directory must not stop the server from starting.
+      log('初始化快照目录失败:', err);
+    }
+    for (const record of records) {
+      let snapshot: SnapshotRecord | null = null;
+      try {
+        snapshot = await this.snapshots.load(record.id);
+      } catch (err) {
+        log(`读取会话 ${record.id} 的快照失败:`, err);
+      }
+      const session = new Session(record, this.store, this.hooks, true, this.snapshots, snapshot);
       this.sessions.set(session.id, session);
     }
     this.ticker = setInterval(() => {
@@ -659,7 +797,7 @@ export class SessionManager {
       cols: clamp(Math.round(input.cols || 120), 20, 500),
       rows: clamp(Math.round(input.rows || 32), 5, 300),
     };
-    const session = new Session(record, this.store, this.hooks);
+    const session = new Session(record, this.store, this.hooks, false, this.snapshots);
     try {
       session.start();
     } catch (err) {
@@ -691,7 +829,7 @@ export class SessionManager {
     if (session.isRunning()) {
       session.dispose();
       // Keep the record visible as an exited session by constructing a dead shell.
-      const replacement = new Session(session.record(), this.store, this.hooks, true);
+      const replacement = new Session(session.record(), this.store, this.hooks, true, this.snapshots);
       this.sessions.set(id, replacement);
       const meta = replacement.meta();
       this.hooks.onUpdate(meta);
@@ -700,7 +838,7 @@ export class SessionManager {
     return session.meta();
   }
 
-  remove(id: string): { workspaceId: string } {
+  async remove(id: string): Promise<{ workspaceId: string }> {
     const session = this.sessions.get(id);
     if (!session) throw new HttpError(404, '会话不存在', 'NOT_FOUND');
     const workspaceId = session.workspaceId;
@@ -708,8 +846,24 @@ export class SessionManager {
     this.sessions.delete(id);
     this.store.removeSession(id);
     this.store.removeSessionFromLayouts(id);
+    try {
+      await this.snapshots.remove(id);
+    } catch (err) {
+      log(`清理会话 ${id} 的快照失败:`, err);
+    }
     this.hooks.onRemoved(id, workspaceId);
     return { workspaceId };
+  }
+
+  /** Flush the last frame of every live session, used on graceful shutdown. */
+  async flushSnapshots(): Promise<void> {
+    await Promise.all(
+      [...this.sessions.values()].map((session) =>
+        session.flushSnapshotNow().catch((err: unknown) => {
+          log(`关闭前保存会话 ${session.id} 快照失败:`, err);
+        }),
+      ),
+    );
   }
 
   disposeAll(): void {
