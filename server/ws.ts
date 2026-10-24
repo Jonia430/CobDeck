@@ -8,7 +8,7 @@ import type { EventHub } from './events.ts';
 import { errorMessage, negotiateLanguage } from './i18n.ts';
 import type { SessionManager, TermConnection } from './sessions.ts';
 import type { Store } from './state.ts';
-import { clamp, timingSafeEqual } from './util.ts';
+import { clamp, HttpError, timingSafeEqual } from './util.ts';
 
 interface AliveSocket extends WebSocket {
   isAlive?: boolean;
@@ -216,13 +216,22 @@ function handleTerm(ws: WebSocket, sessionId: string, sessions: SessionManager, 
         const ok = session.writeInput(String(msg.data ?? ''));
         if (!ok) sendRaw({ t: 'error', code: 'SESSION_EXITED', message: errorMessage(language, 'SESSION_EXITED') });
       } catch (err) {
-        sendRaw({
-          t: 'error',
-          code: 'WRITE_FAILED',
-          message: errorMessage(language, 'WRITE_FAILED', {
-            detail: err instanceof Error ? err.message : String(err),
-          }),
-        });
+        if (err instanceof HttpError) {
+          sendRaw({
+            t: 'error',
+            code: err.code,
+            params: err.params,
+            message: errorMessage(language, err.code, err.params, err.message),
+          });
+        } else {
+          sendRaw({
+            t: 'error',
+            code: 'WRITE_FAILED',
+            message: errorMessage(language, 'WRITE_FAILED', {
+              detail: err instanceof Error ? err.message : String(err),
+            }),
+          });
+        }
       }
       return;
     }

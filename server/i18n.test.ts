@@ -61,11 +61,22 @@ test('sendError serializes a localized message, code and params', () => {
   assert.deepEqual(sized.params, { limit: '30 MB' });
 
   chunks.length = 0;
-  sendError(res, new Error('secret user input that should not leak'), 'en-US');
+  const logs: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => {
+    logs.push(args.map((value) => String(value)).join(' '));
+  };
+  try {
+    sendError(res, new Error('secret user input that should not leak'), 'en-US');
+  } finally {
+    console.error = original;
+  }
   const internal = JSON.parse(chunks.join('')) as Record<string, unknown>;
   assert.equal(internal.code, 'INTERNAL');
   assert.equal(internal.error, 'Internal server error');
   assert.equal(JSON.stringify(internal).includes('secret user input'), false);
+  // The server log must not repeat the untrusted error message either.
+  assert.equal(logs.join(' ').includes('secret user input'), false);
 });
 
 test('a discovered locale can be registered at runtime', () => {

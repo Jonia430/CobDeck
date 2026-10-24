@@ -1136,6 +1136,7 @@ export const useApp = create<AppState>()((set, get) => ({
     const state = get();
     const editor = state.editors.find((tab) => tab.id === id);
     if (!editor || editor.kind !== 'file' || !editor.file || !state.activeWorkspaceId) return;
+    const sentText = text;
     const result = await api<{ etag: string; mtime: number; size: number; lineCount: number }>('/api/fs/write', {
       method: 'PUT',
       json: {
@@ -1147,23 +1148,26 @@ export const useApp = create<AppState>()((set, get) => ({
       },
     });
     set((current) => ({
-      editors: current.editors.map((tab) =>
-        tab.id === id && tab.file
-          ? {
-              ...tab,
-              text,
-              file: {
-                ...tab.file,
-                text,
-                etag: result.etag,
-                mtime: result.mtime,
-                size: result.size,
-                lineCount: result.lineCount,
-              },
-              dirty: false,
-            }
-          : tab,
-      ),
+      editors: current.editors.map((tab) => {
+        if (tab.id !== id || !tab.file) return tab;
+        // Typing may have continued while the PUT was in flight. Keep that newer
+        // buffer (and its dirty flag) instead of overwriting it with the snapshot
+        // that was sent to disk.
+        const unchanged = tab.text === sentText;
+        return {
+          ...tab,
+          text: unchanged ? sentText : tab.text,
+          dirty: unchanged ? false : true,
+          file: {
+            ...tab.file,
+            text: sentText,
+            etag: result.etag,
+            mtime: result.mtime,
+            size: result.size,
+            lineCount: result.lineCount,
+          },
+        };
+      }),
     }));
     get().bumpTree();
     get().bumpGit();

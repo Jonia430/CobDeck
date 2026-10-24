@@ -332,7 +332,7 @@ export function TerminalPane({
           return;
         }
         if (message.t === 'error') {
-          toast('error', translateError(getLanguage(), message.code) ?? message.message);
+          toast('error', translateError(getLanguage(), message.code, message.params) ?? message.message);
         }
       };
       ws.onclose = () => {

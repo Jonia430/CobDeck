@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { HttpError } from './util.ts';
+import { HttpError, findGit } from './util.ts';
 import { searchWorkspace } from './search.ts';
 
 async function fixture(): Promise<string> {
@@ -147,4 +148,75 @@ test('searching the real workspace finds hive-deck in README', async () => {
   assert.equal(result.timedOut, false);
   assert.ok(result.hits.length > 0);
   assert.ok(result.hits.some((hit) => hit.path === 'README.md'));
+});
+
+test('NaN/Infinity limits fall back to the safe defaults', async () => {
+  const root = await fixture();
+  try {
+    const result = await searchWorkspace(root, { query: 'hive-deck', limit: Number.NaN, timeoutMs: Number.NaN });
+    assert.equal(result.limit, 100);
+    assert.equal(Number.isNaN(result.elapsedMs), false);
+    assert.ok(result.hits.length <= 100);
+  } finally {
+    await fsp.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('whitespace-only queries short-circuit instead of scanning', async () => {
+  const root = await fixture();
+  try {
+    const result = await searchWorkspace(root, { query: '   ' });
+    assert.deepEqual(result.hits, []);
+    assert.equal(result.filesScanned, 0);
+  } finally {
+    await fsp.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('regex mode rejects catastrophic backtracking shapes', async () => {
+  const root = await fixture();
+  try {
+    for (const pattern of ['(a+)+$', '(a|aa)+$', '[a-z]**', '(a{1,})*']) {
+      await assert.rejects(
+        () => searchWorkspace(root, { query: pattern, regex: true }),
+        (err: unknown) => err instanceof HttpError && err.code === 'BAD_REGEX',
+        pattern,
+      );
+    }
+  } finally {
+    await fsp.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('tracked symlinks/junctions cannot escape the workspace', async (t) => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'hive-search-escape-'));
+  const outside = await fsp.mkdtemp(path.join(os.tmpdir(), 'hive-search-outside-'));
+  try {
+    await fsp.writeFile(path.join(outside, 'secret.txt'), 'TOPSECRET_MARKER\n');
+    await fsp.writeFile(path.join(root, 'normal.txt'), 'normal\n');
+    try {
+      await fsp.symlink(outside, path.join(root, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+    } catch {
+      t.skip('symlink/junction creation is not permitted on this platform');
+      return;
+    }
+    const git = findGit();
+    if (git) {
+      try {
+        execFileSync(git, ['init', '-q'], { cwd: root, stdio: 'ignore' });
+        execFileSync(git, ['add', '-A'], { cwd: root, stdio: 'ignore' });
+      } catch {
+        /* fall back to the directory walker */
+      }
+    }
+    const result = await searchWorkspace(root, { query: 'TOPSECRET_MARKER' });
+    assert.equal(
+      result.hits.some((hit) => hit.path.startsWith('linked/')),
+      false,
+      'search must not follow a junction/symlink outside the workspace',
+    );
+  } finally {
+    await fsp.rm(root, { recursive: true, force: true });
+    await fsp.rm(outside, { recursive: true, force: true });
+  }
 });

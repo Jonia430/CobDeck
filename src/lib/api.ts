@@ -106,8 +106,8 @@ export async function api<T>(path: string, init: RequestInit & { json?: unknown 
     const serverMessage = typeof bodyObj.error === 'string' && bodyObj.error ? bodyObj.error : '';
     const message =
       translated ??
-      serverMessage ??
-      (typeof payload === 'string' && payload ? payload : t('请求失败 ({status})', { status: res.status }));
+      (serverMessage ||
+        (typeof payload === 'string' && payload.trim() ? payload.trim() : t('请求失败 ({status})', { status: res.status })));
     throw new ApiError(res.status, message, bodyObj);
   }
   return payload as T;

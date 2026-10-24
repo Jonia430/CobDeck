@@ -279,6 +279,7 @@ export default {
     '已上传 {name}': 'Uploaded {name}',
     '已上传 {count} 个文件': 'Uploaded {count} files',
     '下载': 'Download',
+    '下载失败': 'Download failed',
     '下载失败 ({status})': 'Download failed ({status})',
     '下载失败：{error}': 'Download failed: {error}',
     '已下载 {name}': 'Downloaded {name}',
@@ -582,6 +583,8 @@ export default {
   errors: {
     UNAUTHORIZED: 'Unauthorized',
     RATE_LIMIT: 'Too many attempts. Try again later.',
+    NETWORK: 'Network error. Check the connection.',
+    ABORTED: 'Request cancelled',
     BAD_JSON: 'Malformed JSON',
     PAYLOAD_TOO_LARGE: 'Request body is too large',
     BAD_PATH: 'Invalid path or path outside the workspace',

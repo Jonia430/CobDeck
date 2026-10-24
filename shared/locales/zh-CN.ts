@@ -11,6 +11,8 @@ export default {
   errors: {
     UNAUTHORIZED: '未授权',
     RATE_LIMIT: '尝试次数过多，请稍后再试',
+    NETWORK: '网络错误，请检查连接',
+    ABORTED: '请求已取消',
     BAD_JSON: 'JSON 格式错误',
     PAYLOAD_TOO_LARGE: '请求内容过大',
     BAD_PATH: '路径无效或越界',

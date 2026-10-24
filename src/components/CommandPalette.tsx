@@ -49,6 +49,7 @@ export function CommandPalette() {
   const sessions = useApp((s) => s.sessions);
   const workspace = useApp((s) => activeWorkspace(s));
   const workspaceId = useApp((s) => s.activeWorkspaceId);
+  const showHidden = useApp((s) => s.showHidden);
   const editor = useApp(activeEditor);
   const openFile = useApp((s) => s.openFile);
   const openSession = useApp((s) => s.openSession);
@@ -122,13 +123,17 @@ export function CommandPalette() {
       return;
     }
     const controller = new AbortController();
+    setHits([]);
     setSearchMeta({ loading: true, truncated: false, timedOut: false, elapsedMs: 0, error: null });
+    let cancelled = false;
     const timer = setTimeout(() => {
       const params = new URLSearchParams({ workspace: workspaceId, q: contentQuery, limit: '60' });
       if (caseSensitive) params.set('case', '1');
       if (regexMode) params.set('regex', '1');
+      if (showHidden) params.set('hidden', '1');
       void api<SearchResponse>(`/api/fs/search?${params.toString()}`, { signal: controller.signal })
         .then((result) => {
+          if (cancelled) return;
           setHits(result.hits);
           setSearchMeta({
             loading: false,
@@ -139,7 +144,7 @@ export function CommandPalette() {
           });
         })
         .catch((err: unknown) => {
-          if (controller.signal.aborted) return;
+          if (cancelled || controller.signal.aborted) return;
           setHits([]);
           setSearchMeta({
             loading: false,
@@ -151,10 +156,11 @@ export function CommandPalette() {
         });
     }, 180);
     return () => {
+      cancelled = true;
       controller.abort();
       clearTimeout(timer);
     };
-  }, [contentQuery, contentMode, workspaceId, caseSensitive, regexMode]);
+  }, [contentQuery, contentMode, workspaceId, caseSensitive, regexMode, showHidden]);
 
   const items = useMemo<PaletteItem[]>(() => {
     const q = query.trim().toLowerCase();
@@ -298,7 +304,7 @@ export function CommandPalette() {
     });
     const filter = (item: PaletteItem) =>
       !q || item.label.toLowerCase().includes(q) || (item.sub || '').toLowerCase().includes(q);
-    if (contentMode) return contentItems.slice(0, 40);
+    if (contentMode) return contentItems.slice(0, 60);
     return [
       ...commands.filter(filter),
       ...layoutItems.filter(filter),
@@ -423,7 +429,7 @@ export function CommandPalette() {
               </div>
             );
           })}
-          {!items.length && !busy ? (
+          {!items.length && !busy && (!contentMode || contentQuery.trim().length >= 2) ? (
             <div className="palette-empty">{contentMode ? t('没有匹配的内容') : t('没有结果')}</div>
           ) : null}
         </div>

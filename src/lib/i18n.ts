@@ -69,7 +69,10 @@ export function translateError(
   const locale = resolveLocale(language);
   const template = locale.errors?.[code] ?? zhCN.errors?.[code];
   if (template === undefined) return null;
-  return interpolate(template, vars);
+  const text = interpolate(template, vars);
+  // If a placeholder was not supplied, keep the server-provided message (which
+  // may contain the detail) instead of showing a literal `{detail}`.
+  return /\{\w+\}/.test(text) ? null : text;
 }
 
 export function localeLabel(code: string): string {

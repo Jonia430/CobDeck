@@ -9,7 +9,7 @@ import { EventHub } from './events.ts';
 import { discoverLocales, errorMessage, negotiateLanguage } from './i18n.ts';
 import { SessionManager } from './sessions.ts';
 import { Store } from './state.ts';
-import { isInside, json, log, mimeFor } from './util.ts';
+import { isInside, json, log, logError, mimeFor } from './util.ts';
 import { closeAllWebSockets, setupWebSockets } from './ws.ts';
 
 // Populate the server-side error dictionaries from shared/locales. New locale
@@ -96,7 +96,7 @@ const server = http.createServer((req, res) => {
     }
     await serveStatic(req, res, url, language);
   })().catch((err) => {
-    console.error('[hive] unhandled request error:', err);
+    logError('unhandled request error', err);
     if (!res.headersSent) json(res, 500, { error: '服务器错误', code: 'INTERNAL' });
     else res.end();
   });
@@ -188,7 +188,7 @@ server.on('error', (err: NodeJS.ErrnoException) => {
   if (err.code === 'EADDRINUSE') {
     console.error(`\n[hive] 端口 ${config.port} 已被占用。用 --port 指定其他端口，或停止占用进程。\n`);
   } else {
-    console.error('[hive] server error:', err);
+    logError('server error', err);
   }
   process.exit(1);
 });
@@ -234,7 +234,7 @@ async function shutdown(signal: string): Promise<void> {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await store.flush();
   } catch (err) {
-    console.error('[hive] shutdown error:', err);
+    logError('shutdown error', err);
   }
   process.exit(0);
 }
@@ -242,8 +242,8 @@ async function shutdown(signal: string): Promise<void> {
 process.on('SIGINT', () => void shutdown('SIGINT'));
 process.on('SIGTERM', () => void shutdown('SIGTERM'));
 process.on('uncaughtException', (err) => {
-  console.error('[hive] uncaught exception:', err);
+  logError('uncaught exception', err);
 });
 process.on('unhandledRejection', (err) => {
-  console.error('[hive] unhandled rejection:', err);
+  logError('unhandled rejection', err);
 });

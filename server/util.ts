@@ -62,6 +62,28 @@ export async function readJson<T = Record<string, unknown>>(req: IncomingMessage
   }
 }
 
+export function errorSummaryForLog(err: unknown): string {
+  if (err instanceof HttpError) return `${err.code}(${err.status})`;
+  const name = err instanceof Error ? err.name : typeof err;
+  const code = (err as NodeJS.ErrnoException)?.code;
+  const frames =
+    err instanceof Error && err.stack
+      ? err.stack
+          .split('\n')
+          .filter((line) => /^\s+at /.test(line))
+          .slice(0, 8)
+          .join(' | ')
+          .replace(/\s+/g, ' ')
+          .slice(0, 800)
+      : '';
+  // Never include err.message: a failing command can echo user input or secrets.
+  return [name, code, frames].filter(Boolean).join(' ');
+}
+
+export function logError(context: string, err: unknown): void {
+  console.error(`[hive] ${context}:`, errorSummaryForLog(err));
+}
+
 export function sendError(res: ServerResponse, err: unknown, language = DEFAULT_LANGUAGE): void {
   if (err instanceof HttpError) {
     json(res, err.status, {
@@ -72,16 +94,7 @@ export function sendError(res: ServerResponse, err: unknown, language = DEFAULT_
     });
     return;
   }
-  const message = err instanceof Error ? err.message : String(err);
-  // Keep diagnostics short: a failing command can echo user content. The stack
-  // location is useful, but its first line repeats the (untrusted) message, so
-  // only keep the frames.
-  const summary = message.replace(/\s+/g, ' ').slice(0, 300);
-  const frames =
-    err instanceof Error && err.stack
-      ? err.stack.split('\n').slice(1, 8).join(' | ').replace(/\s+/g, ' ').slice(0, 800)
-      : '';
-  console.error('[hive] request failed:', summary, frames);
+  console.error('[hive] request failed:', errorSummaryForLog(err));
   json(res, 500, {
     error: errorMessage(language, 'INTERNAL', undefined, '服务器内部错误'),
     code: 'INTERNAL',
@@ -258,18 +271,20 @@ export function execCollect(
   options: {
     cwd?: string;
     env?: NodeJS.ProcessEnv;
+    /** Use exactly `env` instead of merging it over process.env (for probes). */
+    replaceEnv?: boolean;
     input?: string | Buffer;
     timeoutMs?: number;
     maxBytes?: number;
   } = {},
 ): Promise<ExecResult> {
-  const { cwd, env, input, timeoutMs = 20_000, maxBytes = 12 * 1024 * 1024 } = options;
+  const { cwd, env, replaceEnv, input, timeoutMs = 20_000, maxBytes = 12 * 1024 * 1024 } = options;
   return new Promise((resolve, reject) => {
     let child;
     try {
       child = spawn(bin, args, {
         cwd,
-        env: env ? { ...process.env, ...env } : process.env,
+        env: env ? (replaceEnv ? env : { ...process.env, ...env }) : process.env,
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
@@ -337,7 +352,8 @@ export async function sleep(ms: number): Promise<void> {
 }
 
 export function clamp(n: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, n));
+  const value = Number.isFinite(n) ? n : min;
+  return Math.max(min, Math.min(max, value));
 }
 
 const EXT_LANG: Record<string, string> = {

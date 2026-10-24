@@ -353,7 +353,7 @@ export type TermServerMessage =
   | { t: 'reset' }
   | { t: 'status'; meta: SessionMeta }
   | { t: 'exit'; code: number | null; signal?: string | null; meta: SessionMeta }
-  | { t: 'error'; message: string; code?: string };
+  | { t: 'error'; message: string; code?: string; params?: Record<string, string | number> };
 
 export type EventMessage =
   | { t: 'session:created'; session: SessionMeta }
