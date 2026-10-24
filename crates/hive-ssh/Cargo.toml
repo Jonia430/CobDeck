@@ -11,6 +11,7 @@ hive-session.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 russh.workspace = true
+russh-sftp = "2.4"
 dirs.workspace = true
 
 [dev-dependencies]

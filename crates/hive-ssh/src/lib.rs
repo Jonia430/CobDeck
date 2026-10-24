@@ -1,22 +1,27 @@
-//! SSH transport.
+//! SSH transport and control channel.
 //!
-//! The SSH side is deliberately a byte pipe: it opens a session channel,
-//! requests a PTY and a shell, then forwards bytes and resize events to the
-//! same ordered session actor that local PTYs use. Terminal correctness does
-//! not depend on the transport.
+//! The terminal side is deliberately a byte pipe: one session channel carries
+//! the PTY and resize events. The same connection can open independent exec and
+//! SFTP channels through [`SshControl`], which is what the remote workspace
+//! uses. All channels must be drained; russh's per-channel queue is bounded.
 
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use hive_session::{SessionHandle, spawn_stream};
 use russh::client::{self, Handle};
 use russh::keys::known_hosts;
 use russh::keys::{PrivateKeyWithHashAlg, load_secret_key, ssh_key};
-use russh::{Channel, ChannelMsg, Disconnect};
-use tokio::sync::Mutex;
+use russh::{Channel, ChannelMsg};
+use russh_sftp::client::SftpSession;
+use tokio::sync::{Mutex, Semaphore};
 
-#[derive(Clone, Debug)]
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
 pub enum SshAuth {
     Password(String),
     Key {
@@ -25,7 +30,20 @@ pub enum SshAuth {
     },
 }
 
-#[derive(Clone, Debug)]
+impl fmt::Debug for SshAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Password(_) => f.write_str("Password(***)"),
+            Self::Key { path, passphrase } => f
+                .debug_struct("Key")
+                .field("path", path)
+                .field("passphrase", &passphrase.as_ref().map(|_| "***"))
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct SshConfig {
     pub host: String,
     pub port: u16,
@@ -39,6 +57,22 @@ pub struct SshConfig {
     pub accept_unknown_host_key: bool,
     /// Override the known_hosts file (tests / portable installs).
     pub known_hosts_path: Option<PathBuf>,
+}
+
+impl fmt::Debug for SshConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("auth", &self.auth)
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .field("scrollback", &self.scrollback)
+            .field("accept_unknown_host_key", &self.accept_unknown_host_key)
+            .field("known_hosts_path", &self.known_hosts_path)
+            .finish()
+    }
 }
 
 impl SshConfig {
@@ -104,10 +138,208 @@ impl client::Handler for ClientHandler {
     }
 }
 
-/// Connect, authenticate, request a PTY and a shell, then hand the channel to
-/// the session actor. Must be called from inside a Tokio runtime; the spawned
-/// channel task lives as long as that runtime.
+/// A connected SSH session: the terminal pipe plus a control handle that can
+/// open exec/SFTP channels on the same transport.
+pub struct SshSession {
+    pub terminal: SessionHandle,
+    pub control: SshControl,
+}
+
+#[derive(Clone)]
+pub struct SshControl {
+    inner: Arc<ControlInner>,
+}
+
+struct ControlInner {
+    config: SshConfig,
+    handle: Mutex<Option<Handle<ClientHandler>>>,
+    sftp: Mutex<Option<Arc<SftpSession>>>,
+    channels: Semaphore,
+}
+
+impl SshControl {
+    fn new(config: SshConfig, handle: Handle<ClientHandler>) -> Self {
+        Self {
+            inner: Arc::new(ControlInner {
+                config,
+                handle: Mutex::new(Some(handle)),
+                sftp: Mutex::new(None),
+                channels: Semaphore::new(6),
+            }),
+        }
+    }
+
+    pub fn config(&self) -> &SshConfig {
+        &self.inner.config
+    }
+
+    pub async fn is_connected(&self) -> bool {
+        self.inner
+            .handle
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|handle| !handle.is_closed())
+    }
+
+    /// Open one session channel, bounded by a timeout.
+    pub async fn open_session(&self) -> anyhow::Result<Channel<russh::client::Msg>> {
+        let _permit = self
+            .inner
+            .channels
+            .acquire()
+            .await
+            .context("SSH channel limit closed")?;
+        let guard = self.inner.handle.lock().await;
+        let handle = guard
+            .as_ref()
+            .context("SSH connection is closed; reconnect required")?;
+        tokio::time::timeout(OPEN_TIMEOUT, handle.channel_open_session())
+            .await
+            .context("timed out opening SSH channel")?
+            .context("server refused an SSH session channel")
+    }
+
+    /// Execute a one-shot remote command. Output is capped and the channel is
+    /// closed on timeout so a hung command cannot block the connection.
+    pub async fn exec(
+        &self,
+        command: &str,
+        timeout: Duration,
+        max_output: usize,
+    ) -> anyhow::Result<ExecOutput> {
+        let mut channel = self.open_session().await?;
+        channel
+            .exec(true, command)
+            .await
+            .context("failed to request remote exec")?;
+        let mut output = ExecOutput::default();
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => {
+                    output.timed_out = true;
+                    break;
+                }
+                message = channel.wait() => {
+                    match message {
+                        Some(ChannelMsg::Data { data }) => {
+                            if !output.push_stdout(&data, max_output) {
+                                output.truncated = true;
+                                break;
+                            }
+                        }
+                        Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
+                            if !output.push_stderr(&data, max_output) {
+                                output.truncated = true;
+                                break;
+                            }
+                        }
+                        Some(ChannelMsg::ExitStatus { exit_status }) => {
+                            output.exit_status = Some(exit_status);
+                        }
+                        Some(ChannelMsg::ExitSignal { .. }) => {}
+                        Some(ChannelMsg::Failure) => {
+                            output.rejected = true;
+                        }
+                        Some(ChannelMsg::Close) | None => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let _ = channel.close().await;
+        Ok(output)
+    }
+
+    /// Lazily open an SFTP subsystem over the shared connection.
+    pub async fn sftp(&self) -> anyhow::Result<Arc<SftpSession>> {
+        if let Some(sftp) = self.inner.sftp.lock().await.clone() {
+            return Ok(sftp);
+        }
+        let mut channel = self.open_session().await?;
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .context("failed to request the SFTP subsystem")?;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match channel.wait().await {
+                    Some(ChannelMsg::Success) => return Ok::<(), anyhow::Error>(()),
+                    Some(ChannelMsg::Failure) => bail!("server refused the SFTP subsystem"),
+                    Some(ChannelMsg::Close) | None => bail!("channel closed during SFTP handshake"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .context("timed out waiting for the SFTP subsystem")??;
+        let sftp = SftpSession::new(channel.into_stream())
+            .await
+            .context("failed to initialize SFTP")?;
+        sftp.set_timeout(30);
+        let sftp = Arc::new(sftp);
+        *self.inner.sftp.lock().await = Some(sftp.clone());
+        Ok(sftp)
+    }
+
+    pub async fn shutdown(&self) {
+        let handle = self.inner.handle.lock().await.take();
+        if let Some(handle) = handle {
+            let _ = handle
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+        }
+    }
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct ExecOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_status: Option<u32>,
+    pub timed_out: bool,
+    pub truncated: bool,
+    pub rejected: bool,
+}
+
+impl ExecOutput {
+    pub fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).to_string()
+    }
+
+    pub fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).to_string()
+    }
+
+    fn push_stdout(&mut self, data: &[u8], max: usize) -> bool {
+        if self.stdout.len() >= max {
+            return false;
+        }
+        let take = data.len().min(max - self.stdout.len());
+        self.stdout.extend_from_slice(&data[..take]);
+        take == data.len()
+    }
+
+    fn push_stderr(&mut self, data: &[u8], max: usize) -> bool {
+        if self.stderr.len() >= max {
+            return false;
+        }
+        let take = data.len().min(max - self.stderr.len());
+        self.stderr.extend_from_slice(&data[..take]);
+        take == data.len()
+    }
+}
+
+/// Connect and start a shell. This keeps the old convenience signature; the
+/// control handle lives inside the channel task for the terminal's lifetime.
 pub async fn connect(config: SshConfig) -> anyhow::Result<SessionHandle> {
+    Ok(connect_session(config).await?.terminal)
+}
+
+/// Connect and return both the terminal and the shared control channel.
+pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
     let home = dirs::home_dir().context("cannot locate home directory")?;
     let known_hosts_path = config
         .known_hosts_path
@@ -123,7 +355,9 @@ pub async fn connect(config: SshConfig) -> anyhow::Result<SessionHandle> {
         error: error.clone(),
     };
     let ssh_config = Arc::new(client::Config {
-        inactivity_timeout: Some(std::time::Duration::from_secs(60 * 60)),
+        inactivity_timeout: Some(Duration::from_secs(60 * 60)),
+        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_max: 3,
         nodelay: true,
         ..Default::default()
     });
@@ -131,7 +365,6 @@ pub async fn connect(config: SshConfig) -> anyhow::Result<SessionHandle> {
     let mut session = client::connect(ssh_config, (config.host.as_str(), config.port), handler)
         .await
         .map_err(|connect_error| {
-            // The handler stores a more useful host-key message when it rejects.
             let detail = error.try_lock().ok().and_then(|guard| guard.clone());
             match detail {
                 Some(detail) => anyhow::anyhow!(detail),
@@ -141,10 +374,8 @@ pub async fn connect(config: SshConfig) -> anyhow::Result<SessionHandle> {
 
     authenticate(&mut session, &config).await?;
 
-    let channel = session
-        .channel_open_session()
-        .await
-        .context("failed to open SSH session channel")?;
+    let control = SshControl::new(config.clone(), session);
+    let channel = control.open_session().await?;
     channel
         .request_pty(
             true,
@@ -165,11 +396,15 @@ pub async fn connect(config: SshConfig) -> anyhow::Result<SessionHandle> {
     let label = config.label();
     let (handle, peer) = spawn_stream(config.cols, config.rows, config.scrollback, label)?;
 
+    let task_control = control.clone();
     tokio::spawn(async move {
-        run_channel(session, channel, peer).await;
+        run_channel(task_control, channel, peer).await;
     });
 
-    Ok(handle)
+    Ok(SshSession {
+        terminal: handle,
+        control,
+    })
 }
 
 async fn authenticate(
@@ -214,7 +449,7 @@ async fn authenticate(
 }
 
 async fn run_channel(
-    session: Handle<ClientHandler>,
+    _control: SshControl,
     mut channel: Channel<russh::client::Msg>,
     mut peer: hive_session::StreamPeer,
 ) {
@@ -264,10 +499,6 @@ async fn run_channel(
             }
         }
     }
-
-    let _ = session
-        .disconnect(Disconnect::ByApplication, "", "en")
-        .await;
 }
 
 #[cfg(test)]
@@ -288,5 +519,16 @@ mod tests {
             known_hosts_path: None,
         };
         assert_eq!(config.label(), "dev@example.com");
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("x\""));
+        assert!(debug.contains("Password(***)"));
+    }
+
+    #[test]
+    fn output_caps() {
+        let mut output = ExecOutput::default();
+        assert!(!output.push_stdout(b"hello", 3));
+        assert_eq!(output.stdout.len(), 3);
+        assert!(!output.push_stdout(b"more", 3));
     }
 }

@@ -60,7 +60,7 @@ hive-deck/
 │   ├── hive-search/             # 全文搜索（literal/regex、大小写、忽略规则）
 │   ├── hive-term/               # 纯终端核心：VT、颜色、Frame、按键编码
 │   ├── hive-session/            # 单写者 actor、本地 PTY、stream 传输桥
-│   └── hive-ssh/                # SSH 连接、认证、PTY/shell、known_hosts
+│   └── hive-ssh/                # SSH 连接、共享 control、exec/SFTP、PTY/shell
 ├── docs/                        # 架构、resize 说明、截图
 ├── scripts/                     # Windows GNU 构建脚本
 ├── Cargo.toml                   # workspace

@@ -21,7 +21,7 @@ use hive_git::{GitRepo, GitStatus};
 use hive_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use hive_search::SearchOptions;
 use hive_session::{SessionConfig, SessionHandle, SessionKind, spawn_local};
-use hive_ssh::{SshAuth, SshConfig};
+use hive_ssh::{SshAuth, SshConfig, SshControl};
 use hive_workspace::WorkspaceSet;
 
 use crate::runtime;
@@ -45,6 +45,7 @@ struct PaneRuntime {
     cwd: Option<PathBuf>,
     program: Option<String>,
     args: Vec<String>,
+    ssh_control: Option<SshControl>,
 }
 
 struct SpaceRuntime {
@@ -605,6 +606,7 @@ impl HiveApp {
                 cwd,
                 program,
                 args,
+                ssh_control: None,
             },
         );
         Ok(pane_id)
@@ -1021,7 +1023,7 @@ impl HiveApp {
 
         let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
-            let result = hive_ssh::connect(config)
+            let result = hive_ssh::connect_session(config)
                 .await
                 .map_err(|error| format!("{error:#}"));
             let _ = tx.send(result).await;
@@ -1034,8 +1036,8 @@ impl HiveApp {
             let _ = this.update(cx, |this, cx| {
                 this.ssh.busy = false;
                 match result {
-                    Ok(handle) => {
-                        this.add_ssh_tab(handle, cx);
+                    Ok(session) => {
+                        this.add_ssh_tab(session.terminal, session.control, cx);
                         this.show_ssh = false;
                     }
                     Err(error) => {
@@ -1048,7 +1050,7 @@ impl HiveApp {
         .detach();
     }
 
-    fn add_ssh_tab(&mut self, handle: SessionHandle, cx: &mut Context<Self>) {
+    fn add_ssh_tab(&mut self, handle: SessionHandle, control: SshControl, cx: &mut Context<Self>) {
         let handle = Arc::new(handle);
         let title = self.unique_title(&handle.label);
         let kind = handle.kind;
@@ -1064,6 +1066,7 @@ impl HiveApp {
                 cwd: None,
                 program: None,
                 args: Vec::new(),
+                ssh_control: Some(control),
             },
         );
         let tab_id = self.next_id("t");
@@ -1273,6 +1276,7 @@ impl HiveApp {
                             cwd: pane.cwd.clone(),
                             program: pane.program.clone(),
                             args: pane.args.clone(),
+                            ssh_control: None,
                         },
                     );
                 }
@@ -3952,6 +3956,10 @@ impl HiveApp {
         let title_for_label = title.clone();
         let title_for_rename = title.clone();
         let kind = pane.kind;
+        let ssh_label = pane
+            .ssh_control
+            .as_ref()
+            .map(|control| control.config().label());
         let meta = pane.view.read(cx).meta.clone();
         let status = meta.status;
         let child_task = meta.task.clone().unwrap_or_default();
@@ -4055,6 +4063,16 @@ impl HiveApp {
                         SessionKind::Ssh => "ssh",
                     }),
             )
+            .when(ssh_label.is_some(), |this| {
+                this.child(
+                    div()
+                        .max_w(px(160.0))
+                        .overflow_hidden()
+                        .text_xs()
+                        .text_color(rgba(0x7cc4ff))
+                        .child(ssh_label.clone().unwrap_or_default()),
+                )
+            })
             .child(div().flex_1())
             .child(
                 div()
