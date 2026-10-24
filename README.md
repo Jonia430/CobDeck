@@ -91,6 +91,14 @@ ssh -N -L 7420:127.0.0.1:7420 you@linux-box
 
 > 局域网直连可以设 `HIVE_HOST=0.0.0.0`，但请放在受控网络里，或自己加 TLS 反向代理。当前版本没有账号体系，token 等同于全部权限。
 
+## 第一波新增（T01–T05）
+
+- **终端快照恢复（T01）**：每个会话把最后一帧 ANSI 画面写到 `<状态目录>/snapshots/<sessionId>.ansi`（单文件上限 2 MB、原子写、启动清理）。服务端重启后，会话仍显示为已退出，但重连能看到最后一帧，并标注「已恢复历史画面，进程在服务端重启时结束」；点「重新启动」会清掉旧快照并起新 PTY。PTY 进程本身不会被复活。
+- **文件管理（T02）**：文件树右键菜单和工具栏支持新建文件/目录、重命名、删除（二次确认）、上传、下载。所有写操作做工作区 realpath containment，拒绝 `..`、绝对路径、符号链接/junction 逃逸和 Windows 保留名/ADS 字符；上传默认上限 20 MB，可用 `HIVE_MAX_UPLOAD_MB` 调整；写入与上传都走临时文件 + rename。
+- **Git 工作流（T03）**：Git 面板显示当前分支、ahead/behind、最近 20 条提交，可切换本地分支（脏工作区会拒绝）、按 hunk 暂存/取消暂存、查看某次提交的 diff；配置远端后可 fetch / pull `--ff-only` / push。所有 Git 操作走 argv 数组并串行化，hunk patch 由服务端生成并校验，不接受客户端任意 patch，也不保存凭据。
+- **认证硬化（T04）**：Settings 可轮换访问 token，旧 token 的 HTTP 和 WS 立即失效（在线 WS 以 4401 关闭）；新增 Origin/Host 校验、写操作限流、安全响应头（CSP 目前 Report-Only）、脱敏审计日志；`HIVE_ALLOWED_ORIGINS` 配置白名单，默认不信任 `X-Forwarded-For`，只有 `HIVE_TRUST_PROXY=1` 才读取。
+- **触摸 / 键盘 / 响应式（T05）**：tab 和窗格标题支持长按（约 500 ms）打开右键菜单，触摸设备有「更多」热区；`F2` 重命名、`Shift+F10`/菜单键打开上下文菜单、方向键/Home/End/Enter 操作菜单、`Esc` 关闭并把焦点还给触发元素；`<900px` 侧栏收成 rail、右侧面板改为可关闭覆盖层、编辑器全宽、tab 横向滚动；补齐 icon-only 按钮的 `aria-label` 和 `prefers-reduced-motion`。
+
 ## 界面与交互
 
 ```
@@ -238,14 +246,15 @@ Node.js server (Linux / macOS / Windows)
 
 ## 已知限制
 
-- **服务端重启不保留 PTY**：客户端断开不影响 Agent；但服务端进程重启后，会话变成离线记录，可一键重启命令（布局和名称保留）。
+- **服务端重启不保留 PTY 进程**：客户端断开不影响 Agent；服务端进程重启后，会话仍会变成离线记录，但最后一帧终端画面会从快照恢复（T01），布局和名称保留，可一键重启命令。
 - **Agent 识别是命令级启发式**：只解析输入行本身，不解析 Agent 内部的工具调用；自定义 Agent 只匹配显式别名。不同 shell / 包装脚本的首个 token 仍可能识别不到。
 - **内容搜索不是 IDE 索引**：纯 Node 流式扫描（不依赖 ripgrep），没有符号索引 / LSP、没有替换、没有跨文件全局替换；超大仓库会受命中上限和 2 秒预算限制。
 - **多客户端尺寸**：同一会话多个观察者时，PTY 尺寸以最后一次 resize 为准。
 - **编辑器多标签是轻量实现**：切换 tab 会重建 CodeMirror 视图，撤销历史不跨 tab 保留；未保存内容在刷新页面后丢失（服务端只持久化布局和会话）。
-- **无账号体系**：单 token；token 泄露等于全部权限。不要监听公网地址。
+- **无账号体系**：单 token；已支持轮换、Origin/Host 校验、限流、安全头和脱敏审计，但仍不要直接监听公网地址（T04）。
 - **服务端语言只覆盖错误消息**：UI 语言按浏览器保存；新语言需要同时提供 `errors` 字典才能本地化服务端错误，RTL 只预留了 `dir` 入口。
 - **Windows 演示 shell**：默认用系统 PowerShell；ConPTY 下部分 TUI 的鼠标模式支持有限，生产建议在 Linux 上跑。
+- **Windows 文件权限**：token/快照/state 在 Unix 上设置为 0600，Windows 只能依赖目录 ACL，需自行确认状态目录权限。
 
 ## 开发
 
@@ -253,7 +262,7 @@ Node.js server (Linux / macOS / Windows)
 pnpm dev          # 服务端 watch + Vite dev server
 pnpm typecheck    # tsc
 pnpm build        # 产物在 web/dist
-pnpm test         # 单元测试（node:test，41 个）
+pnpm test         # 单元测试（node:test，86 个）
 pnpm locales:check # 报告未翻译的 key / 错误码差集
 pnpm screenshot   # 用本机 Edge 生成 docs/overview.png
 ```
@@ -279,10 +288,9 @@ web/dist/      构建产物
 
 路线图摘要：
 
-- **P0 收尾**：PTY 快照持久化 / crash recovery、认证硬化、Linux 真实 Agent 回归。
-- **P1 已完成**：全文搜索、编辑器多标签、Agent 注册表、服务端错误 i18n。
-- **P1 待办**：文件树写操作、Git 分支/历史/拉取/推送、触摸/可访问性、CI。
-- **P2**：并排 diff、文件树多选、hunk 级暂存、移动端体验、符号索引。
+- **已完成**：T01–T08（快照恢复、文件管理、Git 工作流、认证硬化、触摸/键盘/响应式、全文搜索+多文件编辑器、Agent 注册表、服务端错误 i18n）。
+- **P1 待办**：E2E/CI（T09）、Docker/systemd/TLS/备份（T10）、Linux 真实 Agent 长跑回归。
+- **P2**：并排 diff、文件树多选、编辑器撤销历史、符号索引、移动端体验打磨。
 - **P3**：多主机管理、TLS、systemd/Docker 自启、可选桌面壳（Tauri / Electron）。
 
 ## License
