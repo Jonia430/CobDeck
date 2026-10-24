@@ -79,8 +79,9 @@ export function CodeEditor({
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
+    const normalizedValue = value.replace(/\r\n/g, '\n');
     const state = EditorState.create({
-      doc: value,
+      doc: normalizedValue,
       extensions: [
         basicSetup,
         oneDark,
@@ -141,10 +142,11 @@ export function CodeEditor({
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
+    const normalizedValue = value.replace(/\r\n/g, '\n');
     const current = view.state.doc.toString();
-    if (current === value) return;
+    if (current === normalizedValue) return;
     view.dispatch({
-      changes: { from: 0, to: view.state.doc.length, insert: value },
+      changes: { from: 0, to: view.state.doc.length, insert: normalizedValue },
     });
   }, [value]);
 

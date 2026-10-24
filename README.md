@@ -22,6 +22,8 @@
 
 要求：Node.js ≥ 20，Linux / macOS / Windows 均可运行服务端。
 
+> Linux 上 `node-pty` 没有内置预编译包时会用 `node-gyp` 编译，需要 `python3 make g++`。如果目标机完全没有编译工具，可以先把 `node_modules` 一起打包上传，或等后续换成预编译分支。
+
 ```bash
 pnpm install
 pnpm dev
@@ -29,7 +31,7 @@ pnpm dev
 
 - 前端：http://127.0.0.1:5173
 - 服务端：http://127.0.0.1:7420
-- 首次启动会在 `.hive/token` 生成访问 token，终端里也会打印。登录页粘贴 token 即可。
+- 首次启动会在状态目录生成访问 token（默认 `~/.local/state/hive/token`，Windows 为 `%LOCALAPPDATA%\hive\token`；可用 `HIVE_STATE_DIR` 覆盖），终端里也会打印。登录页粘贴 token 即可。
 - 默认把启动目录注册为第一个工作区（可用 `HIVE_WORKSPACE=/path/to/project` 覆盖）。
 
 生产模式（单进程同时提供 API 和前端）：
@@ -37,15 +39,17 @@ pnpm dev
 ```bash
 pnpm build
 HIVE_PORT=7420 pnpm start
-# 打开 http://127.0.0.1:7420（token 在启动日志或 ~/.local/state/hive/token）
+# 打开 http://127.0.0.1:7420（token 在启动日志或状态目录的 token 文件）
 ```
 
-想直接看演示效果：
+想直接看演示效果（需要服务端已启动）：
 
 ```bash
-node scripts/seed-demo.mjs        # 三个 demo Agent + 双 tab 布局
-open http://127.0.0.1:7420/?token=demo-token
+node scripts/seed-demo.mjs
+# 脚本会打印带 token 的 URL；三个 demo Agent + 双 tab 布局
 ```
+
+> 演示脚本只用于展示交互：`scripts/demo-agent.mjs` 是一个脚本化的假 Agent，不会调用任何模型。
 
 ## 远程 Linux：核心使用方式
 
@@ -87,6 +91,20 @@ ssh -N -L 7420:127.0.0.1:7420 you@linux-box
 - 编辑器：默认只读打开，点铅笔进入编辑；`Ctrl+S` 保存；保存前比对 `mtime + size + sha1`，冲突会提示「重新载入 / 强制覆盖」。
 - 全屏：编辑器右上角或 `Ctrl+B z`。
 - 文件树节点 `draggable`，拖到任意终端窗格松手，路径写入该会话的 PTY（不回车）。
+
+### 界面细节
+
+**Git diff 与暂存**
+
+![Git diff](docs/git-diff.png)
+
+**登录 / 全屏阅读 / 新建 Agent**
+
+<p>
+  <img src="docs/login.png" width="32%" alt="登录" />
+  <img src="docs/editor-fullscreen.png" width="32%" alt="全屏阅读" />
+  <img src="docs/new-agent.png" width="32%" alt="新建 Agent" />
+</p>
 
 ### 快捷键
 

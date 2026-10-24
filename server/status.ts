@@ -2,7 +2,10 @@ import type { SessionStatus } from '../shared/types.ts';
 import { stripAnsi } from './util.ts';
 
 const ACTIVITY_BUCKETS = 48;
-const WAIT_WINDOW = 20_000;
+// Keep the approval hint alive long enough for the 45s "blocked" escalation to
+// be reachable. 20s was shorter than the escalation threshold, so blocked could
+// never fire.
+const WAIT_WINDOW = 5 * 60_000;
 
 const WAIT_PATTERNS: RegExp[] = [
   /\[[yY]\/[nN]\]/,

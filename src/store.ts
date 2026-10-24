@@ -262,16 +262,19 @@ function addSessionToLayout(
   const tab = base.tabs[tabIndex];
   if (context.mode === 'split') {
     const targetPane = context.paneId || activePaneId || (tab.root ? collectPanes(tab.root)[0]?.id : null);
-    if (targetPane && tab.root && findLeaf(tab.root, targetPane)) {
+    const targetLeaf = targetPane && tab.root ? findLeaf(tab.root, targetPane) : null;
+    if (targetLeaf && tab.root) {
+      // Split the leaf itself. Using the whole tab root here would duplicate the
+      // existing subtree inside the new split.
       const split: LayoutNode = {
         type: 'split',
         id: randomId('split'),
         dir: context.dir || 'row',
         ratio: 0.5,
-        a: tab.root,
+        a: targetLeaf,
         b: leaf,
       };
-      base.tabs[tabIndex] = { ...tab, root: replaceLeaf(tab.root, targetPane, split) };
+      base.tabs[tabIndex] = { ...tab, root: replaceLeaf(tab.root, targetLeaf.id, split) };
       return { layout: { ...base, activeTabId: tab.id }, paneId: leaf.id };
     }
   }

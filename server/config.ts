@@ -65,7 +65,7 @@ export const config: Config = {
   stateDir: path.resolve(arg('state') || defaultStateDir()),
   shell: resolveShellDefault(),
   serveStatic: flag('serve') || process.env.HIVE_SERVE === '1',
-  seedRoot: path.resolve(process.env.HIVE_WORKSPACE || projectRoot),
+  seedRoot: path.resolve(process.env.HIVE_WORKSPACE || process.cwd()),
   tokenOverride: process.env.HIVE_TOKEN,
   remote: host !== '127.0.0.1' && host !== 'localhost' && host !== '::1',
 };

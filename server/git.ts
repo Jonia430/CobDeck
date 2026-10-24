@@ -230,7 +230,9 @@ function assertPaths(paths: unknown): string[] {
   if (paths.length > 500) throw new HttpError(400, '一次操作的文件过多', 'BAD_PATHS');
   return paths.map((p) => {
     if (typeof p !== 'string') throw new HttpError(400, '非法路径', 'BAD_PATH');
-    return normalizeRel(p);
+    const rel = normalizeRel(p);
+    if (!rel) throw new HttpError(400, '非法路径', 'BAD_PATH');
+    return rel;
   });
 }
 
@@ -289,9 +291,9 @@ export async function gitDiscard(workspaceRoot: string, paths: unknown): Promise
     if (res.code !== 0) throw new HttpError(400, res.stderr.trim() || 'git restore 失败', 'GIT_FAILED');
   }
   if (remove.length) {
-    const res = await runGit(workspaceRoot, ['clean', '-f', '-d', '--pathspec-from-file=-', '--pathspec-file-nul'], {
-      input: nulInput(remove),
-    });
+    // git clean has no --pathspec-from-file on older Git versions; pass paths as
+    // argv (no shell) after `--`, with GIT_LITERAL_PATHSPECS disabling glob magic.
+    const res = await runGit(workspaceRoot, ['clean', '-f', '-d', '--', ...remove]);
     if (res.code !== 0) throw new HttpError(400, res.stderr.trim() || 'git clean 失败', 'GIT_FAILED');
   }
   invalidateGit(workspaceRoot);

@@ -15,7 +15,6 @@ const C = {
   reset: esc(0),
   bold: esc(1),
   dim: esc(90),
-  gray: esc('38;5;245'),
   green: esc('38;5;114'),
   blue: esc('38;5;111'),
   cyan: esc('38;5;116'),
@@ -60,11 +59,11 @@ process.on('SIGINT', () => {
 });
 
 async function intro() {
-  setTitle(`${name} 路 hive demo`);
+  setTitle(`${name} · hive demo`);
   line();
-  line(`${C.accent}  鉁?${C.bold}${name}${C.reset}${C.dim}  路  hive demo session${C.reset}`);
+  line(`${C.accent}  ✻ ${C.bold}${name}${C.reset}${C.dim}  ·  hive demo session${C.reset}`);
   line(`${C.dim}  workspace  ${process.cwd()}${C.reset}`);
-  line(`${C.dim}  model      claude-sonnet-4.6  路  simulated${C.reset}`);
+  line(`${C.dim}  model      claude-sonnet-4.6  ·  simulated${C.reset}`);
   line();
   line(`${C.dim}  This is a scripted demo agent. It exercises status, output and input,${C.reset}`);
   line(`${C.dim}  without calling any model. Replace it with a real CLI in production.${C.reset}`);
@@ -73,33 +72,33 @@ async function intro() {
 
 async function think(text, ms = 600) {
   setState('working', text);
-  write(`${C.dim}  鉁?${text}鈥?{C.reset}\r\n`);
+  write(`${C.dim}  ✻ ${text}…${C.reset}\r\n`);
   await sleep(ms);
 }
 
 async function tool(kind, body) {
   const color = kind === 'Edit' ? C.amber : kind === 'Bash' ? C.green : C.blue;
-  line(`  ${C.dim}鈼?{C.reset} ${color}${kind.padEnd(6)}${C.reset} ${body}`);
+  line(`  ${C.dim}●${C.reset} ${color}${kind.padEnd(6)}${C.reset} ${body}`);
   await sleep(280);
 }
 
 async function task() {
   setState('working', 'fix responsive login layout');
-  line(`${C.lime}鈥?{C.reset} ${C.bold}淇鐧诲綍椤靛湪绐勫睆涓嬬殑甯冨眬婧㈠嚭${C.reset}`);
+  line(`${C.lime}›${C.reset} ${C.bold}修复登录页在窄屏下的布局溢出${C.reset}`);
   line();
   await think('inspecting workspace', 700);
   await tool('Read', 'src/components/Login.tsx');
   await tool('Read', 'src/styles.css');
-  await tool('Grep', '"login-card"  路  3 matches');
-  await tool('Edit', 'src/components/Login.tsx  路  +12 鈭?');
+  await tool('Grep', '"login-card"  ·  3 matches');
+  await tool('Edit', 'src/components/Login.tsx  ·  +12 −4');
   line();
   line(`${C.dim}  The card had a fixed 430px width. I changed it to min(430px, calc(100vw - 40px)),${C.reset}`);
   line(`${C.dim}  and made the preset grid collapse to two columns under 640px.${C.reset}`);
   line();
-  line(`${C.dim}  鈹屸攢 diff 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€${C.reset}`);
+  line(`${C.dim}  ┌─ diff ──────────────────────────────────────────────${C.reset}`);
   line(`${C.green}  + width: min(430px, calc(100vw - 40px));${C.reset}`);
-  line(`${C.red}  鈭?width: 430px;${C.reset}`);
-  line(`${C.dim}  鈹斺攢鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€${C.reset}`);
+  line(`${C.red}  − width: 430px;${C.reset}`);
+  line(`${C.dim}  └─────────────────────────────────────────────────────${C.reset}`);
   line();
   setState('waiting', 'waiting for approval');
   line(`  ${C.amber}Allow this edit and run pnpm typecheck?${C.reset} ${C.dim}[y/N]${C.reset}`);
@@ -113,8 +112,8 @@ async function task() {
   setState('working', 'running typecheck');
   await tool('Bash', 'pnpm typecheck');
   await sleep(780);
-  line(`  ${C.green}鉁?{C.reset} typecheck passed  ${C.dim}(1.8s, 0 errors)${C.reset}`);
-  line(`  ${C.green}鉁?{C.reset} 1 file changed  ${C.dim}(+12 鈭?)${C.reset}`);
+  line(`  ${C.green}✓${C.reset} typecheck passed  ${C.dim}(1.8s, 0 errors)${C.reset}`);
+  line(`  ${C.green}✓${C.reset} 1 file changed  ${C.dim}(+12 −4)${C.reset}`);
   line();
   setState('idle', 'waiting for next task');
 }
@@ -123,7 +122,7 @@ async function promptLoop() {
   for (;;) {
     if (stopped) return;
     setState('idle', 'waiting for next task');
-    write(`\r\n${C.lime}鈥?{C.reset} `);
+    write(`\r\n${C.lime}›${C.reset} `);
     const input = (await readLine()).trim();
     if (!input) continue;
     if (input === '/exit' || input === 'exit') {
@@ -133,11 +132,11 @@ async function promptLoop() {
     setState('working', input.slice(0, 80));
     line();
     await think('thinking', 650);
-    line(`  ${C.dim}鈼?{C.reset} ${C.blue}Plan  ${C.reset}鏀跺埌锛?{input}`);
+    line(`  ${C.dim}●${C.reset} ${C.blue}Plan  ${C.reset}收到：${input}`);
     await sleep(450);
-    line(`  ${C.dim}鈼?{C.reset} ${C.green}Bash  ${C.reset}echo "demo-only, no command executed"`);
+    line(`  ${C.dim}●${C.reset} ${C.green}Bash  ${C.reset}echo "demo-only, no command executed"`);
     await sleep(400);
-    line(`  ${C.green}鉁?{C.reset} done  ${C.dim}(simulated)${C.reset}`);
+    line(`  ${C.green}✓${C.reset} done  ${C.dim}(simulated)${C.reset}`);
     line();
   }
 }
@@ -152,4 +151,3 @@ main().catch((error) => {
   console.error(error);
   process.exit(1);
 });
-

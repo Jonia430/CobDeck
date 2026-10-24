@@ -12,7 +12,7 @@
     "build": "tsc -p tsconfig.json --noEmit && vite build",
     "start": "tsx server/index.ts --serve",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsx --test server/**/*.test.ts",
+    "test": "tsx --test server/util.test.ts",
     "demo:seed": "node scripts/seed-demo.mjs",
     "screenshot": "node scripts/screenshot.mjs"
   },

@@ -30,7 +30,7 @@ export function Login() {
         </div>
         <h1>连接你的 Agent 服务器</h1>
         <p className="login-lead">
-          输入服务端启动时打印的 token。它保存在服务器的 <code>state/token</code>，不会随请求发送到第三方。
+          输入服务端启动时打印的 token。它保存在状态目录的 <code>token</code> 文件里，不会发往第三方。
         </p>
         <label className="field">
           <span>Token</span>

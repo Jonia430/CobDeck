@@ -602,8 +602,6 @@ a {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  direction: rtl;
-  text-align: left;
 }
 
 .workspace-meta {
@@ -711,6 +709,31 @@ a {
 .status-dot.status-waiting,
 .status-dot.status-blocked {
   animation: dot-pulse 2s ease-in-out infinite;
+}
+
+.status-text-starting {
+  color: #8a94a3;
+}
+.status-text-working {
+  color: var(--accent);
+}
+.status-text-thinking {
+  color: var(--amber);
+}
+.status-text-waiting {
+  color: var(--blue);
+}
+.status-text-blocked {
+  color: var(--red);
+}
+.status-text-idle {
+  color: var(--text-faint);
+}
+.status-text-exited {
+  color: #78818d;
+}
+.status-text-error {
+  color: var(--red);
 }
 
 @keyframes dot-pulse {
@@ -2663,8 +2686,6 @@ a {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  direction: rtl;
-  text-align: left;
 }
 
 .agent-card-metrics {

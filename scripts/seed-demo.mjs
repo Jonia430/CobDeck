@@ -4,6 +4,7 @@
  * Usage: node scripts/seed-demo.mjs [baseUrl]
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 const base = process.argv[2] || 'http://127.0.0.1:7420';
@@ -11,11 +12,22 @@ const token = process.env.HIVE_TOKEN || readToken();
 const headers = { 'x-hive-token': token, 'content-type': 'application/json' };
 
 function readToken() {
-  try {
-    return fs.readFileSync(path.join(process.cwd(), '.hive', 'token'), 'utf8').trim();
-  } catch {
-    return 'demo-token';
+  const candidates = [
+    path.join(process.cwd(), '.hive', 'token'),
+    path.join(os.homedir(), '.local', 'state', 'hive', 'token'),
+    path.join(process.env.LOCALAPPDATA || '', 'hive', 'token'),
+    path.join(os.homedir(), 'AppData', 'Local', 'hive', 'token'),
+  ];
+  for (const file of candidates) {
+    try {
+      const value = fs.readFileSync(file, 'utf8').trim();
+      if (value) return value;
+    } catch {
+      /* try next */
+    }
   }
+  console.error('找不到 token。请设置 HIVE_TOKEN，或先启动一次服务端。');
+  process.exit(1);
 }
 
 async function request(method, url, body) {
@@ -53,7 +65,7 @@ const claude = await request('POST', '/api/sessions', {
 const shell = await request('POST', '/api/sessions', {
   workspaceId: workspace.id,
   name: 'shell',
-  command: '',
+  command: 'git status --short; git log --oneline -3',
   cwdRel: '',
 });
 const build = await request('POST', '/api/sessions', {

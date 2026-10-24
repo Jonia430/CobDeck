@@ -139,7 +139,20 @@ export default function App() {
           return;
         }
         if (state.editor) {
-          state.closeEditor();
+          if (state.editor.dirty) {
+            void state
+              .askConfirm({
+                title: '放弃未保存的修改？',
+                message: '当前文件有未保存的编辑，关闭后这些修改会丢失。',
+                confirmLabel: '放弃并关闭',
+                danger: true,
+              })
+              .then((ok) => {
+                if (ok) state.closeEditor();
+              });
+          } else {
+            state.closeEditor();
+          }
         }
       }
       if (event.key === '?' && event.shiftKey && !isEditable(event.target)) {

@@ -25,7 +25,7 @@ export function AgentsPanel() {
           <span className="panel-count">{sessions.length}</span>
         </div>
         <div className="agent-summary">
-          <span className="summary-live">{working} 运行</span>
+          <span className="summary-live">{working} 活跃</span>
           {attention ? <span className="summary-attention">{attention} 待确认</span> : null}
         </div>
       </div>

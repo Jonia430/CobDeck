@@ -97,6 +97,10 @@ export function EditorPanel() {
     if (!editor) return;
     const handler = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+        // CodeMirror owns Mod-s while it has focus; handling it here too would
+        // fire two PUTs with the same etag and turn the second one into a 409.
+        const target = event.target as HTMLElement | null;
+        if (target?.closest('.cm-editor')) return;
         event.preventDefault();
         saveRef.current();
       }
@@ -281,7 +285,8 @@ export function EditorPanel() {
                 readonly={editor.readonly}
                 onChange={(text) => {
                   textRef.current = text;
-                  markDirty(text !== file.text);
+                  const normalize = (value: string) => value.replace(/\r\n/g, '\n');
+                  markDirty(normalize(text) !== normalize(file.text));
                 }}
                 onSave={() => void save()}
               />

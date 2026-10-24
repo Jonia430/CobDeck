@@ -38,7 +38,7 @@ export function StatusBar() {
       <div className="status-right">
         {editor ? <span className="status-chip">{editor.kind === 'diff' ? 'DIFF' : editor.readonly ? 'READ' : 'EDIT'}</span> : null}
         {waiting ? <span className="status-chip attention">{waiting} 待确认</span> : null}
-        {working ? <span className="status-chip live">{working} 运行中</span> : null}
+        {working ? <span className="status-chip live">{working} 活跃</span> : null}
         <span className="font-controls">
           <button className="icon-btn tiny" title="缩小字号" onClick={() => setFontSize(fontSize - 1)}>
             <Minus size={11} />

@@ -72,9 +72,16 @@ function buildEnv(sessionId: string, workspaceRoot: string): NodeJS.ProcessEnv {
     path.dirname(process.execPath),
     path.join(config.projectRoot, 'node_modules', '.bin'),
     git ? path.dirname(git) : '',
-    env.PATH || '',
+    env.PATH || env.Path || '',
   ].filter(Boolean);
-  env.PATH = parts.join(path.delimiter);
+  // Windows treats environment names case-insensitively but Node's env object is
+  // a plain object. Avoid keeping both "Path" and "PATH": the child may use the
+  // original one and silently drop our Git/Node entries.
+  const pathKey = Object.keys(env).find((key) => key.toUpperCase() === 'PATH') || 'PATH';
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === 'PATH' && key !== pathKey) delete env[key];
+  }
+  env[pathKey] = parts.join(path.delimiter);
   env.TERM = 'xterm-256color';
   env.COLORTERM = 'truecolor';
   env.TERM_PROGRAM = 'Hive';
@@ -124,6 +131,7 @@ export class Session {
   private ringSize = 0;
   private readonly ringMax = 2 * 1024 * 1024;
   private commandTimer: NodeJS.Timeout | null = null;
+  private encodingTimer: NodeJS.Timeout | null = null;
   private disposed = false;
   private dead: boolean;
   private deadSince: number;
@@ -214,8 +222,27 @@ export class Session {
     this.tracker.reset(this.command);
     child.onData((data) => this.onData(data));
     child.onExit(({ exitCode }) => this.onExit(exitCode));
+    if (process.platform === 'win32') {
+      // Windows conhost defaults to the OEM code page (often 936); force UTF-8 so
+      // Agent output, box drawing and CJK text survive the ConPTY round trip.
+      const encodingCommand =
+        spec.kind === 'cmd'
+          ? 'chcp 65001>nul\r'
+          : 'chcp 65001 > $null; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [Console]::OutputEncoding\r';
+      const encodingTimer = setTimeout(() => {
+        if (this.pty && !this.disposed) {
+          try {
+            this.pty.write(encodingCommand);
+          } catch {
+            /* ignore */
+          }
+        }
+      }, 180);
+      encodingTimer.unref?.();
+      this.encodingTimer = encodingTimer;
+    }
     if (this.command.trim()) {
-      const delay = spec.kind === 'posix' ? 280 : 480;
+      const delay = spec.kind === 'posix' ? 320 : 760;
       this.commandTimer = setTimeout(() => {
         this.commandTimer = null;
         if (this.pty && !this.disposed) {
@@ -386,6 +413,10 @@ export class Session {
       clearTimeout(this.commandTimer);
       this.commandTimer = null;
     }
+    if (this.encodingTimer) {
+      clearTimeout(this.encodingTimer);
+      this.encodingTimer = null;
+    }
     this.ring = [];
     this.ringSize = 0;
     try {
@@ -419,6 +450,8 @@ export class Session {
     this.disposed = true;
     if (this.commandTimer) clearTimeout(this.commandTimer);
     this.commandTimer = null;
+    if (this.encodingTimer) clearTimeout(this.encodingTimer);
+    this.encodingTimer = null;
     if (this.pty) {
       try {
         this.pty.kill();

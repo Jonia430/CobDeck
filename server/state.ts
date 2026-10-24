@@ -79,7 +79,7 @@ export class Store {
     } else if (this.state.token) {
       this.token = this.state.token;
     } else {
-      this.token = crypto.randomBytes(24).toString('base64url');
+      this.token = crypto.randomBytes(32).toString('base64url');
     }
     this.state.token = this.token;
 
@@ -96,6 +96,7 @@ export class Store {
     }
 
     await this.writeTokenFile();
+    this.dirty = true;
     await this.flush();
   }
 
