@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, Context, CursorStyle, Entity, KeyDownEvent, MouseButton,
-    MouseClickEvent, Render, Rgba, SharedString, Window, div, px, relative, rgb,
+    MouseClickEvent, PathPromptOptions, Render, Rgba, SharedString, Window, div, px, relative, rgb,
 };
 use hive_agent::{
     AgentDefinition, AgentHealth, AgentView, DiscoveryOptions, SessionStatus, ShellKind,
@@ -2429,6 +2429,122 @@ impl HiveApp {
         .detach();
     }
 
+    fn upload_remote_file(&mut self, cx: &mut Context<Self>) {
+        let Some(fs) = self.active_remote() else {
+            return;
+        };
+        let selected = self.remote_tree.selected.clone().unwrap_or_default();
+        let directory = if !selected.is_empty() && self.remote_is_dir(&selected) {
+            selected
+        } else {
+            selected
+                .rsplit_once('/')
+                .map(|(parent, _)| parent.to_string())
+                .unwrap_or_default()
+        };
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Upload file".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = receiver.await else {
+                return;
+            };
+            let Some(paths) = result.ok().flatten() else {
+                return;
+            };
+            let Some(source) = paths.into_iter().next() else {
+                return;
+            };
+            let Some(name) = source.file_name().and_then(|name| name.to_str()) else {
+                return;
+            };
+            let target = if directory.is_empty() {
+                name.to_string()
+            } else {
+                format!("{directory}/{name}")
+            };
+            let target_for_task = target.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let result = match std::fs::read(&source) {
+                    Ok(bytes) => fs
+                        .write_file(&target_for_task, &bytes)
+                        .await
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                let _ = tx.send(result).await;
+            });
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.remote_tree.selected = Some(target);
+                        this.reload_remote_tree(cx);
+                    }
+                    Err(error) => this.remote_tree.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn download_remote_file(&mut self, cx: &mut Context<Self>) {
+        let Some(fs) = self.active_remote() else {
+            return;
+        };
+        let Some(path) = self.remote_tree.selected.clone() else {
+            return;
+        };
+        if self.remote_is_dir(&path) {
+            return;
+        }
+        let Some(root) = self.workspaces.active_root() else {
+            return;
+        };
+        let name = path.rsplit('/').next().unwrap_or("download").to_string();
+        let target = root.join(&name);
+        if target.exists() {
+            self.remote_tree.error =
+                Some(format!("local target already exists: {}", target.display()));
+            return;
+        }
+        let path_for_task = path.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result = fs
+                .read_file(&path_for_task)
+                .await
+                .map_err(|error| error.to_string());
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(file) => match std::fs::write(&target, &file.bytes) {
+                        Ok(()) => {
+                            this.remote_tree.selected = Some(path);
+                            this.remote_tree.error = None;
+                        }
+                        Err(error) => this.remote_tree.error = Some(error.to_string()),
+                    },
+                    Err(error) => this.remote_tree.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn open_remote_path(&mut self, path: &str, _window: &mut Window, cx: &mut Context<Self>) {
         self.open_remote_at(path, None, cx);
     }
@@ -3601,6 +3717,31 @@ impl HiveApp {
                                 this.open_file_dialog(FileAction::NewDir, window, cx);
                             }))
                             .child("▣"),
+                    )
+                    .child(
+                        div()
+                            .id("remote-upload")
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(MUTED))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(TEXT)))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.upload_remote_file(cx);
+                            }))
+                            .child("↑"),
+                    )
+                    .child(
+                        div()
+                            .id("remote-download")
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(if selected.is_some() { MUTED } else { 0x3a4452 }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.download_remote_file(cx);
+                            }))
+                            .child("↓"),
                     )
                     .child(
                         div()

@@ -145,7 +145,7 @@ cargo run -p hive-deck
 - 左下角 **+ New shell** 新开 tab；窗格标题栏有左右/上下分屏和关闭按钮；
 - 左侧 **WORKSPACES**：一个 workspace 就是一个本地目录；`+` 添加目录，点击切换，`×` 移除。每个 workspace 有独立的 tab/窗格/会话；新建 shell 从 workspace 根目录启动；
 - 左侧 **AGENTS** 会扫描 PATH 并列出已安装 Agent；点击即在新 tab 中启动。仓库自带 `Hive Demo`（`target/debug/hive-demo.exe`），不调用模型，用来演示 `working → waiting → idle` 状态；
-- 右侧 **FILES** 是当前 workspace 的文件树：本地 workspace 用本地文件系统；选中 SSH 窗格时自动切换为远程 SFTP 文件树，支持浏览、打开文本/图片、保存回远端、新建/重命名/删除；文件树会显示 Git 状态字母（M/A/U…）；GIT 面板在同一 SSH 连接上通过 `git -C` 执行远程状态/暂存/提交/分支/拉取；AGENTS 会在 SSH 窗格下列出远端 PATH 上的 Agent，点击后直接在当前 SSH shell 启动；本地模式同样支持这些操作；`Ctrl+Shift+E` 折叠/展开右侧栏；
+- 右侧 **FILES** 是当前 workspace 的文件树：本地 workspace 用本地文件系统；选中 SSH 窗格时自动切换为远程 SFTP 文件树，支持浏览、打开文本/图片、保存回远端、新建/重命名/删除、`↑` 上传、`↓` 下载到 workspace；文件树会显示 Git 状态字母（M/A/U…）；GIT 面板在同一 SSH 连接上通过 `git -C` 执行远程状态/暂存/提交/分支/拉取；AGENTS 会在 SSH 窗格下列出远端 PATH 上的 Agent，点击后直接在当前 SSH shell 启动；本地模式同样支持这些操作；`Ctrl+Shift+E` 折叠/展开右侧栏；
 - 右侧 **GIT** 显示分支、ahead/behind、staged/changes；逐文件 `+` stage、`−` unstage、`↺` discard，`▤` 查看并按 hunk 暂存/取消暂存，支持 stage all/unstage all、commit、点击文件查看 unified diff；点分支可切换分支，`F/P/↑` 分别 fetch/pull/push；下方 **RECENT** 列出最近 15 个提交，点击查看只读 `git show` diff；编辑器支持 `Ctrl+Z` / `Ctrl+Y` 撤销/重做；
 - 每个 workspace 的 tab/分屏比例/窗格标题/本地 cwd/SSH 主机与公钥路径会写入 `layouts.json`，下次启动自动恢复；SSH 使用公钥认证时会重新连接（密码/带 passphrase 的私钥暂不自动重连，会回退成新的本地 shell）；窗口尺寸写入 `settings.json`；
 - `Ctrl+K` / `Ctrl+P` 打开命令面板：输入文件名快速打开，或输入 `?关键词` 做全文搜索（结果显示 `path:line`，Enter 跳到对应行；SSH 窗格下改为远端 `grep`）；命令面板也提供 new shell / split / git / SSH 等动作；
@@ -196,7 +196,7 @@ cargo test --workspace
 
 - 还没有文件拖拽、上传/下载、Git 状态装饰；
 - Git 还没有 hunk 级 stage、历史提交列表；
-- 还没有密码/加密私钥 SSH 的自动重连、远程 hunk 级暂存、文件上传/下载/拖拽、IME 预编辑；
+- 还没有密码/加密私钥 SSH 的自动重连、远程 hunk 级暂存、文件拖拽、IME 预编辑；
 - 还没有链接打开、IME 预编辑、sixel/kitty graphics；搜索只覆盖可见屏幕，不跨 scrollback；
 - 还没有 TUI 鼠标上报、IME 预编辑、sixel/kitty graphics；
 - 还没有快捷键录制重绑、自定义 Agent 编辑表单、完整中英文文案覆盖；
