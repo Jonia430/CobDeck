@@ -13,7 +13,7 @@ use gpui::{
 };
 use hive_agent::{
     AgentDefinition, AgentHealth, AgentView, DiscoveryOptions, SessionStatus, ShellKind,
-    build_launch_command, discover_local, resolve_registry, tokenize_args, validate_definition,
+    discover_local, resolve_registry, tokenize_args, validate_definition,
 };
 use hive_config::{AppSettings, Language};
 use hive_fs::{Entry, EntryKind, FileContent, FsError, LocalFs};
@@ -445,6 +445,16 @@ struct ContextMenuState {
     target: ContextMenuTarget,
 }
 
+struct SidebarSession {
+    workspace_id: String,
+    tab_id: String,
+    pane_id: String,
+    title: String,
+    status: SessionStatus,
+    kind: String,
+    active: bool,
+}
+
 #[derive(Clone, Debug)]
 struct SplitDrag {
     tab_id: String,
@@ -466,6 +476,52 @@ impl Render for DragGhost {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div().w(px(2.0)).h(px(28.0)).bg(rgba(ACCENT))
     }
+}
+
+fn collect_sidebar_sessions(
+    workspace_id: &str,
+    layout: &Layout,
+    panes: Option<&HashMap<String, PaneRuntime>>,
+    stored: Option<&StoredSpace>,
+    active_workspace: bool,
+    cx: &Context<HiveApp>,
+) -> Vec<SidebarSession> {
+    let mut sessions = Vec::new();
+    for tab in &layout.tabs {
+        for pane_id in tab.leaves() {
+            let (title, status, kind) =
+                if let Some(pane) = panes.and_then(|panes| panes.get(pane_id)) {
+                    (
+                        pane.title.clone(),
+                        pane.view.read(cx).meta.status,
+                        match pane.kind {
+                            SessionKind::Local => "local",
+                            SessionKind::Ssh => "ssh",
+                        },
+                    )
+                } else if let Some(pane) = stored.and_then(|space| space.panes.get(pane_id)) {
+                    (
+                        pane.title.clone(),
+                        SessionStatus::Idle,
+                        if pane.local { "local" } else { "ssh" },
+                    )
+                } else {
+                    continue;
+                };
+            sessions.push(SidebarSession {
+                workspace_id: workspace_id.to_string(),
+                tab_id: tab.id.clone(),
+                pane_id: pane_id.to_string(),
+                title,
+                status,
+                kind: kind.to_string(),
+                active: active_workspace
+                    && layout.active_tab.as_deref() == Some(tab.id.as_str())
+                    && tab.active_pane.as_deref() == Some(pane_id),
+            });
+        }
+    }
+    sessions
 }
 
 pub struct HiveApp {
@@ -503,6 +559,7 @@ pub struct HiveApp {
     editors: Vec<OpenFile>,
     active_editor: usize,
     editor_focus: gpui::FocusHandle,
+    editor_fullscreen: bool,
     autosave_generation: u64,
     git: Option<GitRepo>,
     git_status: Option<GitStatus>,
@@ -590,6 +647,7 @@ impl HiveApp {
             editors: Vec::new(),
             active_editor: 0,
             editor_focus,
+            editor_fullscreen: false,
             autosave_generation: 0,
             git: None,
             git_status: None,
@@ -654,6 +712,7 @@ impl HiveApp {
             self.editors.push(file);
             self.active_editor = self.editors.len() - 1;
         }
+        self.focus_editor_pending = true;
     }
 
     fn close_editor_at(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -667,6 +726,9 @@ impl HiveApp {
         }
         self.editors.remove(index);
         self.active_editor = self.active_editor.min(self.editors.len().saturating_sub(1));
+        if self.editors.is_empty() {
+            self.editor_fullscreen = false;
+        }
         cx.notify();
     }
 
@@ -1026,6 +1088,22 @@ impl HiveApp {
             return;
         }
 
+        if self.editor_fullscreen
+            && key == "escape"
+            && !self.palette_open
+            && !self.show_settings
+            && !self.show_ssh
+            && self.rename.is_none()
+            && self.workspace_input.is_none()
+            && self.file_dialog.is_none()
+        {
+            self.editor_fullscreen = false;
+            self.focus_editor_pending = true;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         if self.palette_open {
             let handled = match key.as_str() {
                 "escape" => {
@@ -1215,9 +1293,9 @@ impl HiveApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let viewport = window.viewport_size();
-        let max_x = (f32::from(viewport.width) - 198.0).max(8.0);
-        let max_y = (f32::from(viewport.height) - 154.0).max(8.0);
+        let (viewport_width, viewport_height) = logical_window_size(window);
+        let max_x = (viewport_width - 198.0).max(8.0);
+        let max_y = (viewport_height - 154.0).max(8.0);
         self.context_menu = Some(ContextMenuState {
             x: x.clamp(8.0, max_x),
             y: y.clamp(8.0, max_y),
@@ -2258,6 +2336,7 @@ impl HiveApp {
     fn sync_workspace_fs(&mut self) {
         self.editors.clear();
         self.active_editor = 0;
+        self.editor_fullscreen = false;
         self.dock_tab = DockTab::Files;
         self.file_tree.selected = None;
         self.file_dialog = None;
@@ -3953,7 +4032,13 @@ impl HiveApp {
             return;
         }
         if keystroke.key == "escape" {
-            self.close_open_file(cx);
+            if self.editor_fullscreen {
+                self.editor_fullscreen = false;
+                self.focus_editor_pending = true;
+                cx.notify();
+            } else {
+                self.close_open_file(cx);
+            }
             cx.stop_propagation();
             return;
         }
@@ -4393,7 +4478,7 @@ impl HiveApp {
 
     fn render_dock(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let git_tab_active = self.show_dock && self.dock_tab == DockTab::Git;
-        let viewport_width = f32::from(window.viewport_size().width);
+        let viewport_width = logical_window_size(window).0;
         let width = self.dock_panel_width(viewport_width);
 
         let body = if git_tab_active {
@@ -4577,7 +4662,7 @@ impl HiveApp {
                 .on_drag_move::<DockResizeDrag>(cx.listener(
                     |this, event: &gpui::DragMoveEvent<DockResizeDrag>, window, cx| {
                         let width = f32::from(event.bounds.right() - event.event.position.x);
-                        let max = this.dock_width_max(f32::from(window.viewport_size().width));
+                        let max = this.dock_width_max(logical_window_size(window).0);
                         this.settings.dock_width = width.clamp(240.0, max);
                         cx.notify();
                     },
@@ -5212,8 +5297,23 @@ impl HiveApp {
             .into_any_element()
     }
 
+    fn render_editor_fullscreen(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("editor-fullscreen-panel")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(rgba(BG))
+            .child(self.render_editor(cx))
+            .into_any_element()
+    }
+
     fn render_editor_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let viewport_width = f32::from(window.viewport_size().width);
+        let viewport_width = logical_window_size(window).0;
         let width = self.editor_panel_width(viewport_width);
 
         div()
@@ -5259,8 +5359,7 @@ impl HiveApp {
                     .on_drag_move::<EditorResizeDrag>(cx.listener(
                         |this, event: &gpui::DragMoveEvent<EditorResizeDrag>, window, cx| {
                             let width = f32::from(event.bounds.right() - event.event.position.x);
-                            let max =
-                                this.editor_width_max(f32::from(window.viewport_size().width));
+                            let max = this.editor_width_max(logical_window_size(window).0);
                             this.settings.editor_width = width.clamp(320.0, max);
                             cx.notify();
                         },
@@ -5308,6 +5407,7 @@ impl HiveApp {
                     .hover(|style| style.bg(rgba(0x151d27)))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.active_editor = index;
+                        this.focus_editor_pending = true;
                         cx.notify();
                     }))
                     .child(
@@ -5373,6 +5473,27 @@ impl HiveApp {
                     self.tr("saved", "已保存")
                 }
             )))
+            .child(
+                div()
+                    .id("editor-fullscreen")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgba(ACCENT))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(0x1d2a1c)))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.editor_fullscreen = !this.editor_fullscreen;
+                        this.focus_editor_pending = true;
+                        cx.notify();
+                    }))
+                    .child(if self.editor_fullscreen {
+                        self.tr("Restore", "还原")
+                    } else {
+                        self.tr("Fullscreen", "全屏")
+                    }),
+            )
             .child(
                 div()
                     .id("close-file")
@@ -5602,77 +5723,6 @@ impl HiveApp {
             .into_any_element()
     }
 
-    fn launch_agent(&mut self, view: AgentView, window: &mut Window, cx: &mut Context<Self>) {
-        if !view.installed {
-            self.error = Some(format!(
-                "{} is not installed. Put it on PATH, then refresh agents.",
-                view.agent.definition.name
-            ));
-            cx.notify();
-            return;
-        }
-        if !view.agent.enabled {
-            self.error = Some(format!("{} is disabled.", view.agent.definition.name));
-            cx.notify();
-            return;
-        }
-        if self.active_remote_git().is_some() {
-            let Some((tab_id, pane_id)) = self.active_ids() else {
-                return;
-            };
-            let Some(pane) = self.panes.get_mut(&pane_id) else {
-                return;
-            };
-            if pane.kind != SessionKind::Ssh {
-                self.error = Some("Select an SSH pane before launching a remote agent.".into());
-                cx.notify();
-                return;
-            }
-            let title = view.agent.definition.name.clone();
-            let command = build_launch_command(&view.agent.definition, ShellKind::Posix);
-            let agent = view.agent.agent_ref();
-            pane.title = title.clone();
-            pane.session.set_agent(Some(agent));
-            pane.session.write(format!("{command}\r"));
-            self.layout.rename_tab(&tab_id, title);
-            self.focus_pending = Some(pane_id);
-            self.error = None;
-            cx.notify();
-            return;
-        }
-        if !self.spawn_local_tab(window, cx) {
-            return;
-        }
-        let Some((tab_id, pane_id)) = self.active_ids() else {
-            return;
-        };
-        let title = view.agent.definition.name.clone();
-        let shell = if cfg!(windows) {
-            ShellKind::PowerShell
-        } else {
-            ShellKind::Posix
-        };
-        let command = if view.agent.demo {
-            view.path
-                .as_deref()
-                .and_then(|path| path.to_str())
-                .map(|path| hive_agent::quote_shell_token(path, shell))
-                .unwrap_or_else(|| build_launch_command(&view.agent.definition, shell))
-        } else {
-            build_launch_command(&view.agent.definition, shell)
-        };
-        let agent = view.agent.agent_ref();
-        if let Some(pane) = self.panes.get_mut(&pane_id) {
-            pane.title = title.clone();
-            pane.session.set_agent(Some(agent));
-            pane.session.write(format!("{command}\r"));
-        }
-        self.layout.rename_tab(&tab_id, title);
-        self.focus_pending = Some(pane_id);
-        self.error = None;
-        cx.notify();
-    }
-
     fn sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut workspace_items = Vec::new();
         let active_workspace = self.workspaces.active_id().map(str::to_string);
@@ -5750,86 +5800,113 @@ impl HiveApp {
         }
         let workspaces_empty = workspace_items.is_empty();
 
-        let mut agent_items = Vec::new();
-        let remote_agents_active = self.active_remote().is_some();
-        let agents = if remote_agents_active {
-            &self.remote_agents
-        } else {
-            &self.agents
-        };
-        for agent in agents
-            .iter()
-            .filter(|agent| agent.installed && agent.agent.enabled)
-            .take(8)
-        {
-            let definition = &agent.agent.definition;
-            let color = definition
-                .color
-                .as_deref()
-                .and_then(parse_hex_color)
-                .unwrap_or(MUTED);
-            let name = definition.name.clone();
-            let version = agent
-                .version
-                .as_deref()
-                .map(|version| version.chars().take(18).collect::<String>())
-                .unwrap_or_default();
-            let view = agent.clone();
-            agent_items.push(
+        let active_workspace_id = self.workspaces.active_id().map(str::to_string);
+        let mut session_groups = Vec::new();
+        for workspace in self.workspaces.workspaces() {
+            let is_active = active_workspace_id.as_deref() == Some(workspace.id.as_str());
+            let sessions = if is_active {
+                collect_sidebar_sessions(
+                    &workspace.id,
+                    &self.layout,
+                    Some(&self.panes),
+                    None,
+                    true,
+                    cx,
+                )
+            } else if let Some(space) = self.spaces.get(&workspace.id) {
+                collect_sidebar_sessions(
+                    &workspace.id,
+                    &space.layout,
+                    Some(&space.panes),
+                    None,
+                    false,
+                    cx,
+                )
+            } else if let Some(stored) = self.stored_layouts.spaces.get(&workspace.id) {
+                collect_sidebar_sessions(
+                    &workspace.id,
+                    &stored.layout,
+                    None,
+                    Some(stored),
+                    false,
+                    cx,
+                )
+            } else {
+                Vec::new()
+            };
+            let session_count = sessions.len();
+            let workspace_id_for_group = workspace.id.clone();
+            let workspace_name = workspace.name.clone();
+            session_groups.push(
                 div()
-                    .id(SharedString::from(format!("agent-{}", definition.id)))
-                    .mx_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
+                    .id(SharedString::from(format!(
+                        "session-group-{}",
+                        workspace.id
+                    )))
+                    .px_4()
+                    .pt_2()
+                    .pb_1()
                     .flex()
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
                     .hover(|style| style.bg(rgba(0x151d27)))
                     .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.launch_agent(view.clone(), window, cx);
+                        if this.workspaces.active_id() != Some(workspace_id_for_group.as_str()) {
+                            this.switch_workspace(&workspace_id_for_group, window, cx);
+                        }
                     }))
-                    .child(div().size(px(6.0)).rounded_full().bg(rgba(color)))
-                    .child(div().flex_1().text_sm().child(name))
-                    .child(div().text_xs().text_color(rgba(0x5f6a7a)).child(version)),
+                    .child(div().size(px(5.0)).rounded_full().bg(if is_active {
+                        rgba(ACCENT)
+                    } else {
+                        rgba(0x4a5565)
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .text_xs()
+                            .text_color(if is_active {
+                                rgba(TEXT)
+                            } else {
+                                rgba(0x8b95a5)
+                            })
+                            .child(workspace_name),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(0x5f6a7a))
+                            .child(session_count.to_string()),
+                    )
+                    .into_any_element(),
             );
-        }
-
-        let mut items = Vec::new();
-        let agents_empty = agent_items.is_empty();
-        let agents_scanning = if remote_agents_active {
-            self.remote_agents_scanning
-        } else {
-            self.agents_scanning
-        };
-        let active_tab = self.layout.active().map(|tab| tab.id.clone());
-        for tab in &self.layout.tabs {
-            for pane_id in tab.leaves() {
-                let Some(pane) = self.panes.get(pane_id) else {
-                    continue;
-                };
-                let active = active_tab.as_deref() == Some(tab.id.as_str())
-                    && tab.active_pane.as_deref() == Some(pane_id);
-                let meta = pane.view.read(cx).meta.clone();
-                let status = meta.status;
-                let title = pane.title.clone();
-                let agent_tag = meta.agent.as_ref().and_then(|agent| {
-                    (agent.name != title).then(|| {
-                        (
-                            agent.name.clone(),
-                            parse_hex_color(&agent.color).unwrap_or(MUTED),
-                        )
-                    })
-                });
-                let kind = pane.kind;
-                let tab_id_owned = tab.id.clone();
-                let pane_id_owned = pane_id.to_string();
-                items.push(
+            if sessions.is_empty() {
+                session_groups.push(
                     div()
-                        .id(SharedString::from(format!("session-{pane_id}")))
+                        .px_6()
+                        .py_1()
+                        .text_xs()
+                        .text_color(rgba(0x5f6a7a))
+                        .child(self.tr("no sessions", "没有会话"))
+                        .into_any_element(),
+                );
+                continue;
+            }
+            for session in sessions {
+                let session_id = format!("{}:{}", session.workspace_id, session.pane_id);
+                let workspace_id = session.workspace_id.clone();
+                let tab_id = session.tab_id.clone();
+                let pane_id = session.pane_id.clone();
+                let active = session.active;
+                let status = session.status;
+                let status_label = self.tr_status(status);
+                session_groups.push(
+                    div()
+                        .id(SharedString::from(format!("session-{session_id}")))
                         .mx_2()
-                        .px_2()
+                        .pl(px(14.0))
+                        .pr_2()
                         .py_2()
                         .rounded_md()
                         .flex()
@@ -5839,8 +5916,12 @@ impl HiveApp {
                         .when(active, |this| this.bg(rgba(0x1a2330)))
                         .hover(|style| style.bg(rgba(0x151d27)))
                         .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.layout.activate_tab(&tab_id_owned);
-                            this.activate_pane(&tab_id_owned, &pane_id_owned, window, cx);
+                            if this.workspaces.active_id() != Some(workspace_id.as_str()) {
+                                this.switch_workspace(&workspace_id, window, cx);
+                            }
+                            if this.layout.activate_tab(&tab_id) {
+                                this.activate_pane(&tab_id, &pane_id, window, cx);
+                            }
                         }))
                         .child(
                             div()
@@ -5854,36 +5935,23 @@ impl HiveApp {
                                 .overflow_hidden()
                                 .text_sm()
                                 .text_color(if active { rgba(TEXT) } else { rgba(0xb8c0cc) })
-                                .child(title),
+                                .child(session.title),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(rgba(status_color(status)))
-                                .child(self.tr_status(status)),
+                                .child(status_label),
                         )
-                        .when(agent_tag.is_some(), |this| {
-                            let (name, color) = agent_tag.clone().unwrap_or_default();
-                            this.child(
-                                div()
-                                    .max_w(px(90.0))
-                                    .overflow_hidden()
-                                    .text_xs()
-                                    .text_color(rgba(color))
-                                    .child(name),
-                            )
-                        })
                         .child(
                             div()
                                 .px_1()
                                 .rounded_sm()
                                 .text_xs()
                                 .text_color(rgba(MUTED))
-                                .child(match kind {
-                                    SessionKind::Local => "local",
-                                    SessionKind::Ssh => "ssh",
-                                }),
-                        ),
+                                .child(session.kind),
+                        )
+                        .into_any_element(),
                 );
             }
         }
@@ -5978,60 +6046,6 @@ impl HiveApp {
                     .px_5()
                     .pt_3()
                     .pb_1()
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(rgba(0x667080))
-                            .child(self.tr("AGENTS", "Agent")),
-                    )
-                    .child(
-                        div()
-                            .id("refresh-agents")
-                            .px_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(rgba(MUTED))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgba(0x151d27)).text_color(rgba(TEXT)))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.scan_agents(cx);
-                            }))
-                            .child(if self.agents_scanning { "…" } else { "↻" }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .children(agent_items)
-                    .when(agents_empty, |this| {
-                        this.child(
-                            div()
-                                .px_5()
-                                .py_1()
-                                .text_xs()
-                                .text_color(rgba(0x5f6a7a))
-                                .child(if agents_scanning {
-                                    self.tr("scanning PATH…", "正在扫描 PATH…")
-                                } else if remote_agents_active {
-                                    self.tr(
-                                        "no agent found on remote PATH",
-                                        "远程 PATH 没有发现 Agent",
-                                    )
-                                } else {
-                                    self.tr("no agent found on PATH", "PATH 上没有发现 Agent")
-                                }),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .px_5()
-                    .pt_3()
-                    .pb_1()
                     .text_xs()
                     .text_color(rgba(0x667080))
                     .child(self.tr("SESSIONS", "会话")),
@@ -6044,7 +6058,7 @@ impl HiveApp {
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .children(items),
+                    .children(session_groups),
             )
             .when(self.error.is_some(), |this| {
                 this.child(
@@ -7900,6 +7914,7 @@ impl Render for HiveApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.remember_window_size(window);
         self.sync_palette(cx);
+        let (root_width, root_height) = logical_window_size(window);
         if let Some(pane_id) = self.focus_pending.take() {
             if let Some(pane) = self.panes.get(&pane_id) {
                 pane.view.read(cx).focus(window);
@@ -7907,7 +7922,8 @@ impl Render for HiveApp {
         }
         if self.focus_editor_pending {
             self.focus_editor_pending = false;
-            window.focus(&self.editor_focus);
+            let focus = self.editor_focus.clone();
+            window.on_next_frame(move |window, _cx| window.focus(&focus));
         }
 
         let active_root = self
@@ -7933,9 +7949,18 @@ impl Render for HiveApp {
         let sidebar = self.sidebar(window, cx).into_any_element();
         let sidebar_gutter = self.sidebar_gutter(cx);
         let tab_bar = self.tab_bar(window, cx).into_any_element();
-        let status = self.status_bar(cx).into_any_element();
-        let editor_panel = (!self.editors.is_empty())
+        let status = div()
+            .absolute()
+            .left_0()
+            .bottom_0()
+            .w(px(root_width))
+            .h(px(26.0))
+            .child(self.status_bar(cx))
+            .into_any_element();
+        let editor_panel = (!self.editors.is_empty() && !self.editor_fullscreen)
             .then(|| self.render_editor_panel(window, cx).into_any_element());
+        let editor_overlay = (self.editor_fullscreen && !self.editors.is_empty())
+            .then(|| self.render_editor_fullscreen(cx));
         let dock = self.render_dock(window, cx);
         let ssh_modal = self.show_ssh.then(|| self.ssh_modal(cx).into_any_element());
         let rename_modal = self.rename.is_some().then(|| self.rename_modal(cx));
@@ -7964,8 +7989,8 @@ impl Render for HiveApp {
             .relative()
             .flex()
             .flex_col()
-            .w_full()
-            .h_full()
+            .w(px(root_width))
+            .h(px(root_height))
             .bg(rgba(BG))
             .text_color(rgba(TEXT))
             .font_family("Segoe UI")
@@ -7982,10 +8007,10 @@ impl Render for HiveApp {
             .child(
                 div()
                     .relative()
-                    .flex_grow()
-                    .flex_shrink()
-                    .flex_basis(px(0.0))
-                    .min_h(px(0.0))
+                    .h(px(root_height))
+                    .w(px(root_width))
+                    .flex_shrink_0()
+                    .pb(px(26.0))
                     .flex()
                     .flex_row()
                     .overflow_hidden()
@@ -8019,6 +8044,7 @@ impl Render for HiveApp {
                     .child(dock),
             )
             .child(status)
+            .children(editor_overlay)
             .children(ssh_modal)
             .children(rename_modal)
             .children(workspace_modal)
@@ -8029,6 +8055,19 @@ impl Render for HiveApp {
             .children(palette_modal)
             .children(context_menu)
     }
+}
+
+fn logical_window_size(window: &Window) -> (f32, f32) {
+    let size = window.viewport_size();
+    let scale = if cfg!(target_os = "windows") {
+        window.scale_factor().max(1.0)
+    } else {
+        1.0
+    };
+    (
+        f32::from(size.width) / scale,
+        f32::from(size.height) / scale,
+    )
 }
 
 fn rgba(hex: u32) -> Rgba {

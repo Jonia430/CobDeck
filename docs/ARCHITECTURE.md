@@ -121,9 +121,11 @@ UI 不做增量 patch，也不假设两帧之间的差异。这样即使 UI 掉�
 ```
 
 - 左侧栏、编辑器、右侧 FILES/GIT 面板左侧各有 6px 拖动条，宽度分别持久化到 `settings.json`；
-- 点击文件只在终端和右侧栏之间展开编辑器，不会替换 FILES/GIT；编辑器停止输入约 350ms 自动保存，关闭文件前先落盘；
+- 侧栏只有 WORKSPACES / SESSIONS；会话按 workspace 分组，切换分组会切换 workspace；
+- 点击文件只在终端和右侧栏之间展开编辑器，不会替换 FILES/GIT；编辑器停止输入约 350ms 自动保存，关闭文件前先落盘；全屏按钮把编辑器覆盖到整个内容区域；
 - 最右侧 rail 始终存在，点击 FILES/GIT 切换面板，点击已激活项收起；SSH 连接入口在底部状态栏左侧；
-- 终端 pane 内部仍是递归 split，拖动分隔条修改 ratio。
+- 终端 pane 内部仍是递归 split，拖动分隔条修改 ratio；
+- Windows 高 DPI：`Window::viewport_size()` 当前返回物理像素，布局入口统一除以 `scale_factor()`（`logical_window_size`），避免 150% 缩放时右侧栏和状态栏被裁到窗口外。
 
 ## SSH
 

@@ -10,9 +10,11 @@
 | SSH（密码/私钥、known_hosts、PTY/shell/resize） | ✅ | `crates/hive-ssh` |
 | 多 tab、新建/关闭/切换 | ✅ | `crates/hive-layout`, `apps/desktop` |
 | 递归 split、拖拽 ratio、双击 50%、窗格关闭 | ✅ | `hive-layout`, `app.rs` |
-| 标签/窗格双击重命名 | ✅ | `app.rs` + `TextField` |
+| 标签/窗格双击或右键菜单重命名 | ✅ | `app.rs` + `TextField` |
 | 前缀快捷键 + 侧栏折叠 | ✅ | `app.rs` |
-| Agent catalog / 本地发现 / 启动按钮 | ✅ | `hive-agent` + sidebar |
+| Agent catalog / 本地发现 / Settings 管理 | ✅ | `hive-agent` + Settings → Agents |
+| 侧栏按 workspace 分组会话 | ✅ | `collect_sidebar_sessions` |
+| 编辑器全屏 / 还原 | ✅ | fullscreen editor overlay |
 | OSC 7501 / 133 / 等待正则 / activity / 状态机 | ✅ | `hive-agent` + session actor |
 | Agent 自动识别（Enter 命令行） | ✅ | `hive-agent` + session actor |
 | 工作区（本地） | ✅ | `hive-workspace` + sidebar |
