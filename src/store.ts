@@ -4,6 +4,7 @@ import type {
   DiscoveredAgent,
   EventMessage,
   FileContent,
+  GitCommitDiff,
   GitDiff,
   LayoutNode,
   SessionMeta,
@@ -21,6 +22,14 @@ export type DialogKind = 'add-workspace' | 'palette' | null;
 export type SettingsSection = 'general' | 'agents' | 'shortcuts' | 'about';
 export type SocketState = 'connecting' | 'online' | 'offline';
 
+export interface EditorCommitInfo {
+  hash: string;
+  shortHash: string;
+  author: string;
+  date: string;
+  subject: string;
+}
+
 export interface EditorFileState {
   kind: 'file' | 'diff';
   path: string;
@@ -28,6 +37,8 @@ export interface EditorFileState {
   error: string | null;
   file: FileContent | null;
   diff: GitDiff | null;
+  /** Set when the diff belongs to a historical commit instead of the index. */
+  commit?: EditorCommitInfo | null;
   readonly: boolean;
   dirty: boolean;
   fullscreen: boolean;
@@ -157,6 +168,7 @@ export interface AppState {
 
   openFile: (path: string) => Promise<void>;
   openDiff: (path: string, staged: boolean) => Promise<void>;
+  openCommitDiff: (rev: string) => Promise<void>;
   reloadEditor: () => Promise<void>;
   closeEditor: () => void;
   saveEditor: (text: string, force?: boolean) => Promise<void>;
@@ -909,10 +921,64 @@ export const useApp = create<AppState>()((set, get) => ({
     }
   },
 
+  async openCommitDiff(rev) {
+    const state = get();
+    if (!state.activeWorkspaceId) return;
+    const fullscreen = state.editor?.fullscreen ?? false;
+    set({
+      editor: {
+        kind: 'diff',
+        path: rev,
+        loading: true,
+        error: null,
+        file: null,
+        diff: null,
+        commit: null,
+        readonly: true,
+        dirty: false,
+        fullscreen,
+      },
+    });
+    try {
+      const show = await api<GitCommitDiff>(
+        `/api/git/show?workspace=${encodeURIComponent(state.activeWorkspaceId)}&rev=${encodeURIComponent(rev)}`,
+      );
+      if (get().editor?.kind !== 'diff' || get().editor?.path !== rev) return;
+      set((s) => ({
+        editor: s.editor
+          ? {
+              ...s.editor,
+              loading: false,
+              diff: {
+                path: rev,
+                staged: false,
+                diff: show.diff,
+                binary: show.binary,
+                truncated: show.truncated,
+              },
+              commit: {
+                hash: show.hash,
+                shortHash: show.shortHash,
+                author: show.author,
+                date: show.date,
+                subject: show.subject,
+              },
+            }
+          : s.editor,
+      }));
+    } catch (err) {
+      set((s) => ({ editor: s.editor ? { ...s.editor, loading: false, error: describeError(err) } : s.editor }));
+    }
+  },
+
   async reloadEditor() {
     const editor = get().editor;
     if (!editor) return;
     if (editor.kind === 'diff') {
+      if (editor.commit) {
+        await get().openCommitDiff(editor.commit.hash);
+        return;
+      }
       await get().openDiff(editor.path, editor.diff?.staged ?? false);
       return;
     }

@@ -8,7 +8,24 @@ import { AGENT_CATALOG, discoverAgents } from './agents.ts';
 import { config } from './config.ts';
 import type { EventHub } from './events.ts';
 import { findFiles, invalidateFileList, listDirectory, readFileContent, writeFileContent } from './files.ts';
-import { gitCommit, gitDiff, gitDiscard, gitStage, gitStatus, gitUnstage } from './git.ts';
+import {
+  gitBranches,
+  gitCommit,
+  gitDiff,
+  gitDiscard,
+  gitFetch,
+  gitHunks,
+  gitLog,
+  gitPull,
+  gitPush,
+  gitShow,
+  gitStage,
+  gitStageHunk,
+  gitStatus,
+  gitSwitch,
+  gitUnstage,
+  gitUnstageHunk,
+} from './git.ts';
 import type { SessionManager } from './sessions.ts';
 import type { Store } from './state.ts';
 import {
@@ -360,8 +377,43 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       return true;
     }
 
+    if (pathname === '/api/git/branches' && method === 'GET') {
+      const workspace = requireWorkspace(ctx, url.searchParams.get('workspace'));
+      json(res, 200, await gitBranches(workspace.root));
+      return true;
+    }
+
+    if (pathname === '/api/git/log' && method === 'GET') {
+      const workspace = requireWorkspace(ctx, url.searchParams.get('workspace'));
+      const limit = Number(url.searchParams.get('limit') || 20);
+      json(res, 200, await gitLog(workspace.root, limit));
+      return true;
+    }
+
+    if (pathname === '/api/git/show' && method === 'GET') {
+      const workspace = requireWorkspace(ctx, url.searchParams.get('workspace'));
+      json(res, 200, await gitShow(workspace.root, url.searchParams.get('rev')));
+      return true;
+    }
+
+    if (pathname === '/api/git/hunks' && method === 'GET') {
+      const workspace = requireWorkspace(ctx, url.searchParams.get('workspace'));
+      const rel = url.searchParams.get('path') || '';
+      const staged = url.searchParams.get('staged') === '1';
+      json(res, 200, await gitHunks(workspace.root, rel, staged));
+      return true;
+    }
+
     if (pathname.startsWith('/api/git/') && method === 'POST') {
-      const body = await readJson<{ workspace?: string; paths?: unknown; message?: string }>(req);
+      const body = await readJson<{
+        workspace?: string;
+        paths?: unknown;
+        message?: string;
+        branch?: unknown;
+        path?: unknown;
+        index?: unknown;
+        patch?: unknown;
+      }>(req);
       const workspace = requireWorkspace(ctx, body.workspace || null);
       if (pathname === '/api/git/stage') {
         await gitStage(workspace.root, body.paths);
@@ -373,6 +425,26 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
         return true;
       } else if (pathname === '/api/git/discard') {
         await gitDiscard(workspace.root, body.paths);
+      } else if (pathname === '/api/git/switch') {
+        const status = await gitSwitch(workspace.root, body.branch);
+        json(res, 200, { ok: true, status });
+        return true;
+      } else if (pathname === '/api/git/stage-hunk') {
+        await gitStageHunk(workspace.root, body.path, { index: body.index, patch: body.patch });
+      } else if (pathname === '/api/git/unstage-hunk') {
+        await gitUnstageHunk(workspace.root, body.path, { index: body.index, patch: body.patch });
+      } else if (pathname === '/api/git/fetch') {
+        const output = await gitFetch(workspace.root);
+        json(res, 200, { ok: true, output, status: await gitStatus(workspace.root, true) });
+        return true;
+      } else if (pathname === '/api/git/pull') {
+        const output = await gitPull(workspace.root);
+        json(res, 200, { ok: true, output, status: await gitStatus(workspace.root, true) });
+        return true;
+      } else if (pathname === '/api/git/push') {
+        const output = await gitPush(workspace.root);
+        json(res, 200, { ok: true, output, status: await gitStatus(workspace.root, true) });
+        return true;
       } else {
         return false;
       }
