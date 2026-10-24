@@ -17,7 +17,9 @@ use hive_agent::{
 };
 use hive_config::{AppSettings, Language};
 use hive_fs::{Entry, EntryKind, FileContent, FsError, LocalFs};
-use hive_git::{GitCommit, GitDiff, GitRepo, GitStatus, parse_branches, parse_log, parse_status};
+use hive_git::{
+    GitCommit, GitDiff, GitHunk, GitRepo, GitStatus, parse_branches, parse_log, parse_status,
+};
 use hive_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use hive_remote::{RemoteEntry, RemoteFile, RemoteFs, RemoteKind};
 use hive_search::SearchOptions;
@@ -60,6 +62,12 @@ struct SpaceRuntime {
 struct RemoteGit {
     control: SshControl,
     root: String,
+}
+
+struct HunkView {
+    path: String,
+    staged: bool,
+    hunks: Vec<GitHunk>,
 }
 
 #[derive(Clone)]
@@ -482,6 +490,7 @@ pub struct HiveApp {
     show_branches: bool,
     remote_git: Option<RemoteGit>,
     remote_git_generation: u64,
+    hunks: Option<HunkView>,
     palette_open: bool,
     palette_input: Entity<TextField>,
     palette_query: String,
@@ -565,6 +574,7 @@ impl HiveApp {
             show_branches: false,
             remote_git: None,
             remote_git_generation: 0,
+            hunks: None,
             palette_open: false,
             palette_input,
             palette_query: String::new(),
@@ -2063,6 +2073,50 @@ impl HiveApp {
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    fn open_hunks(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
+        if self.remote_git.is_some() {
+            return;
+        }
+        let Some(repo) = self.git.as_ref() else {
+            return;
+        };
+        match repo.diff_hunks(&path, staged) {
+            Ok(hunks) => {
+                self.hunks = Some(HunkView {
+                    path,
+                    staged,
+                    hunks,
+                });
+                self.git_error = None;
+            }
+            Err(error) => self.git_error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn apply_hunk(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(view) = self.hunks.as_ref() else {
+            return;
+        };
+        let Some(hunk) = view.hunks.get(index).cloned() else {
+            return;
+        };
+        let path = view.path.clone();
+        let staged = view.staged;
+        let Some(repo) = self.git.as_ref() else {
+            return;
+        };
+        match repo.stage_hunk(&path, &hunk, staged) {
+            Ok(()) => {
+                self.hunks = None;
+                self.git_error = None;
+                self.refresh_git(cx);
+            }
+            Err(error) => self.git_error = Some(error.to_string()),
+        }
         cx.notify();
     }
 
@@ -4093,6 +4147,7 @@ impl HiveApp {
         for file in &staged {
             let path = file.path.clone();
             let open_path = file.path.clone();
+            let hunk_path = file.path.clone();
             rows.push(
                 div()
                     .id(SharedString::from(format!("git-staged-{}", file.path)))
@@ -4134,6 +4189,20 @@ impl HiveApp {
                             }))
                             .child("−"),
                     )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("git-hunks-{}", file.path)))
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(MUTED))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(TEXT)))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.open_hunks(hunk_path.clone(), true, cx);
+                            }))
+                            .child("▤"),
+                    )
                     .into_any_element(),
             );
         }
@@ -4169,6 +4238,7 @@ impl HiveApp {
             let path = file.path.clone();
             let discard_path = file.path.clone();
             let open_path = file.path.clone();
+            let hunk_path = file.path.clone();
             rows.push(
                 div()
                     .id(SharedString::from(format!("git-changed-{}", file.path)))
@@ -4208,6 +4278,23 @@ impl HiveApp {
                                 this.git_stage(path.clone(), cx);
                             }))
                             .child("+"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "git-hunks-changed-{}",
+                                file.path
+                            )))
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(MUTED))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(TEXT)))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.open_hunks(hunk_path.clone(), false, cx);
+                            }))
+                            .child("▤"),
                     )
                     .child(
                         div()
@@ -6199,6 +6286,136 @@ impl HiveApp {
             .into_any_element()
     }
 
+    fn hunk_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(view) = self.hunks.as_ref() else {
+            return div().into_any_element();
+        };
+        let mut rows = Vec::new();
+        for (index, hunk) in view.hunks.iter().enumerate() {
+            let body = hunk
+                .body
+                .lines()
+                .take(12)
+                .map(|line| {
+                    let color = if line.starts_with('+') {
+                        ACCENT
+                    } else if line.starts_with('-') {
+                        DANGER
+                    } else {
+                        MUTED
+                    };
+                    div()
+                        .text_xs()
+                        .text_color(rgba(color))
+                        .child(line.to_string())
+                })
+                .collect::<Vec<_>>();
+            let action = if view.staged {
+                self.tr("Unstage hunk", "取消暂存此 hunk")
+            } else {
+                self.tr("Stage hunk", "暂存此 hunk")
+            };
+            rows.push(
+                div()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgba(BORDER))
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(rgba(TEXT))
+                                    .child(hunk.header.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("apply-hunk-{index}")))
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(rgba(0x1d2a1c))
+                                    .text_xs()
+                                    .text_color(rgba(ACCENT))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        this.apply_hunk(index, cx);
+                                    }))
+                                    .child(action),
+                            ),
+                    )
+                    .child(div().flex().flex_col().children(body))
+                    .into_any_element(),
+            );
+        }
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x05070bcc))
+            .child(
+                div()
+                    .w(px(720.0))
+                    .max_h(px(620.0))
+                    .overflow_hidden()
+                    .rounded_lg()
+                    .bg(rgba(0x0d1117))
+                    .border_1()
+                    .border_color(rgba(0x263241))
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child(format!("{} · {}", view.path, self.tr("hunks", "hunk"))),
+                            )
+                            .child(
+                                div()
+                                    .id("close-hunks")
+                                    .px_2()
+                                    .text_sm()
+                                    .text_color(rgba(MUTED))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.hunks = None;
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .overflow_hidden()
+                            .children(rows),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn custom_agent_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(form) = self.custom_agent_form.as_ref() else {
             return div().into_any_element();
@@ -6845,6 +7062,7 @@ impl Render for HiveApp {
             .custom_agent_form
             .is_some()
             .then(|| self.custom_agent_modal(cx));
+        let hunk_modal = self.hunks.is_some().then(|| self.hunk_modal(cx));
         let settings_modal = self.show_settings.then(|| self.settings_modal(cx));
 
         div()
@@ -6882,6 +7100,7 @@ impl Render for HiveApp {
             .children(workspace_modal)
             .children(file_dialog_modal)
             .children(custom_agent_modal)
+            .children(hunk_modal)
             .children(settings_modal)
             .children(palette_modal)
     }

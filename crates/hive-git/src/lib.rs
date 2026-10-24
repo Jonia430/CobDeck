@@ -63,6 +63,16 @@ pub struct GitDiff {
 }
 
 #[derive(Clone, Debug)]
+pub struct GitHunk {
+    pub header: String,
+    pub old_start: usize,
+    pub old_lines: usize,
+    pub new_start: usize,
+    pub new_lines: usize,
+    pub body: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct GitCommit {
     pub hash: String,
     pub author: String,
@@ -126,6 +136,38 @@ impl GitRepo {
 
     pub fn stage(&self, paths: &[String]) -> Result<(), GitError> {
         self.mutate_paths("add", paths)
+    }
+
+    pub fn diff_hunks(&self, path: &str, staged: bool) -> Result<Vec<GitHunk>, GitError> {
+        check_rel(path)?;
+        let mut args = vec![
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--unified=3",
+            "--relative",
+        ];
+        if staged {
+            args.push("--cached");
+        }
+        args.push("--");
+        args.push(path);
+        let output = self.run(&args)?;
+        Ok(parse_hunks(&output))
+    }
+
+    pub fn stage_hunk(&self, path: &str, hunk: &GitHunk, reverse: bool) -> Result<(), GitError> {
+        check_rel(path)?;
+        let patch = format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{}\n{}",
+            hunk.header, hunk.body
+        );
+        let mut args = vec!["apply", "--cached", "--whitespace=nowarn"];
+        if reverse {
+            args.push("--reverse");
+        }
+        args.push("-");
+        self.run_stdin(&args, &patch).map(|_| ())
     }
 
     pub fn unstage(&self, paths: &[String]) -> Result<(), GitError> {
@@ -337,6 +379,66 @@ impl GitRepo {
                 stderr
             }))
         }
+    }
+}
+
+pub fn parse_hunks(text: &str) -> Vec<GitHunk> {
+    let mut hunks = Vec::new();
+    let mut current: Option<GitHunk> = None;
+    for line in text.lines() {
+        if line.starts_with("@@") {
+            if let Some(hunk) = current.take() {
+                hunks.push(hunk);
+            }
+            let (old_start, old_lines, new_start, new_lines) = parse_hunk_range(line);
+            current = Some(GitHunk {
+                header: line.to_string(),
+                old_start,
+                old_lines,
+                new_start,
+                new_lines,
+                body: String::new(),
+            });
+        } else if let Some(hunk) = current.as_mut() {
+            if line.starts_with(' ')
+                || line.starts_with('+')
+                || line.starts_with('-')
+                || line.starts_with('\\')
+            {
+                hunk.body.push_str(line);
+                hunk.body.push('\n');
+            }
+        }
+    }
+    if let Some(hunk) = current {
+        hunks.push(hunk);
+    }
+    hunks
+}
+
+fn parse_hunk_range(header: &str) -> (usize, usize, usize, usize) {
+    let mut old_start = 0;
+    let mut old_lines = 1;
+    let mut new_start = 0;
+    let mut new_lines = 1;
+    for token in header.split_whitespace() {
+        if let Some(value) = token.strip_prefix('-') {
+            let (start, count) = parse_range(value);
+            old_start = start;
+            old_lines = count;
+        } else if let Some(value) = token.strip_prefix('+') {
+            let (start, count) = parse_range(value);
+            new_start = start;
+            new_lines = count;
+        }
+    }
+    (old_start, old_lines, new_start, new_lines)
+}
+
+fn parse_range(value: &str) -> (usize, usize) {
+    match value.split_once(',') {
+        Some((start, count)) => (start.parse().unwrap_or(0), count.parse().unwrap_or(1)),
+        None => (value.parse().unwrap_or(0), 1),
     }
 }
 
@@ -575,6 +677,33 @@ mod tests {
         std::fs::write(dir.join("new.txt"), "new").unwrap();
         repo.discard(&["new.txt".to_string()]).unwrap();
         assert!(!dir.join("new.txt").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stage_single_hunk() {
+        let Some((dir, repo)) = temp_repo("hunks") else {
+            return;
+        };
+        let original = (1..=20)
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>();
+        std::fs::write(dir.join("a.txt"), &original).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.commit("base").unwrap();
+        let changed = original
+            .replace("line 2", "line two")
+            .replace("line 18", "line eighteen");
+        std::fs::write(dir.join("a.txt"), changed).unwrap();
+        let hunks = repo.diff_hunks("a.txt", false).unwrap();
+        assert_eq!(hunks.len(), 2);
+        repo.stage_hunk("a.txt", &hunks[0], false).unwrap();
+        let cached = repo.run(&["diff", "--cached"]).unwrap();
+        assert!(cached.contains("+line two"));
+        assert!(!cached.contains("+line eighteen"));
+        repo.stage_hunk("a.txt", &hunks[0], true).unwrap();
+        let cached = repo.run(&["diff", "--cached"]).unwrap();
+        assert!(!cached.contains("+line two"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
