@@ -32,7 +32,8 @@
 | Git hunk stage / 历史提交列表 | ⏳ | `hive-git` |
 | Settings（语言/字号/Agent 禁用/快捷键展示） | ✅ | `hive-config` |
 | 快捷键录制重绑 / 完整中英文文案 / 自定义 Agent 表单 | ⏳ | UI |
-| SSH 远程文件 / Git / 搜索 / Agent | ⏳ | `SshControl` + SFTP/exec 已就绪，UI 待接 |
+| SSH 远程文件（SFTP 引擎 + e2e） | ✅ | `hive-remote` |
+| SSH 远程文件/Git/Agent（UI 接入） | ⏳ | app + `hive-remote` |
 
 ## 不可丢的语义（来自旧实现）
 

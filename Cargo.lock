@@ -2653,6 +2653,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hive-remote"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "getrandom 0.4.3",
+ "hive-ssh",
+ "russh",
+ "russh-sftp",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "hive-search"
 version = "0.1.0"
 dependencies = [
