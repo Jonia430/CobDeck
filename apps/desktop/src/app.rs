@@ -15,6 +15,7 @@ use hive_agent::{
     AgentView, DiscoveryOptions, SessionStatus, ShellKind, build_launch_command, discover_local,
     resolve_registry,
 };
+use hive_fs::{Entry, EntryKind, FileContent, FsError, LocalFs};
 use hive_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use hive_session::{SessionConfig, SessionHandle, SessionKind, spawn_local};
 use hive_ssh::{SshAuth, SshConfig};
@@ -44,6 +45,102 @@ struct PaneRuntime {
 struct SpaceRuntime {
     layout: Layout,
     panes: HashMap<String, PaneRuntime>,
+}
+
+#[derive(Clone)]
+struct FileNode {
+    entry: Entry,
+    expanded: bool,
+    loaded: bool,
+    children: Vec<FileNode>,
+}
+
+impl FileNode {
+    fn new(entry: Entry) -> Self {
+        Self {
+            entry,
+            expanded: false,
+            loaded: false,
+            children: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct FileTreeState {
+    nodes: Vec<FileNode>,
+    show_hidden: bool,
+    error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DockTab {
+    Files,
+    Editor,
+}
+
+#[derive(Clone, Debug)]
+struct ConflictState {
+    current_etag: String,
+    mtime: u64,
+    size: u64,
+}
+
+struct OpenFile {
+    path: String,
+    abs_path: PathBuf,
+    text: String,
+    original: String,
+    etag: String,
+    mtime: u64,
+    size: u64,
+    language: String,
+    binary: bool,
+    image: bool,
+    truncated: bool,
+    cursor: usize,
+    error: Option<String>,
+    conflict: Option<ConflictState>,
+    close_confirm: bool,
+}
+
+impl OpenFile {
+    fn from_content(content: FileContent) -> Self {
+        Self {
+            path: content.path,
+            abs_path: content.abs_path,
+            original: content.text.clone(),
+            text: content.text,
+            etag: content.etag,
+            mtime: content.mtime,
+            size: content.size,
+            language: content.language,
+            binary: content.binary,
+            image: content.image,
+            truncated: content.truncated,
+            cursor: 0,
+            error: None,
+            conflict: None,
+            close_confirm: false,
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.text != self.original
+    }
+
+    fn cursor_line_column(&self) -> (usize, usize) {
+        let clamped = self.cursor.min(self.text.len());
+        let before = &self.text[..clamped];
+        let line = before.matches('\n').count();
+        let column = before
+            .rsplit('\n')
+            .next()
+            .map(str::chars)
+            .map(Iterator::count)
+            .unwrap_or(0);
+        (line, column)
+    }
 }
 
 struct SshForm {
@@ -102,6 +199,12 @@ pub struct HiveApp {
     state_path: PathBuf,
     workspace_input: Option<Entity<TextField>>,
     workspace_error: Option<String>,
+    fs: Option<LocalFs>,
+    file_tree: FileTreeState,
+    show_dock: bool,
+    dock_tab: DockTab,
+    open_file: Option<OpenFile>,
+    editor_focus: gpui::FocusHandle,
 }
 
 impl HiveApp {
@@ -121,6 +224,7 @@ impl HiveApp {
             error: None,
             busy: false,
         };
+        let editor_focus = cx.focus_handle();
         let mut app = Self {
             layout: Layout::new(),
             panes: HashMap::new(),
@@ -140,8 +244,15 @@ impl HiveApp {
             state_path,
             workspace_input: None,
             workspace_error: None,
+            fs: None,
+            file_tree: FileTreeState::default(),
+            show_dock: true,
+            dock_tab: DockTab::Files,
+            open_file: None,
+            editor_focus,
         };
         app.spawn_local_tab(window, cx);
+        app.sync_workspace_fs();
         app.persist_state();
         app.scan_agents(cx);
         app
@@ -485,6 +596,12 @@ impl HiveApp {
             self.sidebar_open = !self.sidebar_open;
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+        if ctrl && shift && key == "e" {
+            self.show_dock = !self.show_dock;
+            cx.stop_propagation();
+            cx.notify();
         }
     }
 
@@ -684,6 +801,9 @@ impl HiveApp {
             if self.layout.tabs.is_empty() {
                 self.spawn_local_tab(window, cx);
             }
+            if self.fs.is_none() {
+                self.sync_workspace_fs();
+            }
             return;
         }
         let Some(current) = self.workspaces.active_id().map(str::to_string) else {
@@ -691,6 +811,7 @@ impl HiveApp {
                 self.layout = Layout::new();
                 self.panes = HashMap::new();
                 self.spawn_local_tab(window, cx);
+                self.sync_workspace_fs();
                 self.persist_state();
                 cx.notify();
             }
@@ -725,6 +846,7 @@ impl HiveApp {
             self.focus_active(window, cx);
         }
         self.error = None;
+        self.sync_workspace_fs();
         self.persist_state();
         self.scan_agents(cx);
         cx.notify();
@@ -744,6 +866,7 @@ impl HiveApp {
             self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
             self.focus_active(window, cx);
         }
+        self.sync_workspace_fs();
     }
 
     fn remove_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -771,6 +894,7 @@ impl HiveApp {
                 self.panes.clear();
             }
         }
+        self.sync_workspace_fs();
         self.persist_state();
         self.scan_agents(cx);
         cx.notify();
@@ -810,6 +934,770 @@ impl HiveApp {
                 cx.notify();
             }
         }
+    }
+
+    fn sync_workspace_fs(&mut self) {
+        self.open_file = None;
+        self.dock_tab = DockTab::Files;
+        self.fs = self
+            .workspaces
+            .active_root()
+            .and_then(|root| LocalFs::new(root).ok());
+        self.reload_tree();
+    }
+
+    fn reload_tree(&mut self) {
+        let Some(fs) = self.fs.as_ref() else {
+            self.file_tree.nodes.clear();
+            self.file_tree.error = Some("No workspace root available.".to_string());
+            return;
+        };
+        let show_hidden = self.file_tree.show_hidden;
+        match fs.list("", show_hidden) {
+            Ok(listing) => {
+                self.file_tree.nodes = listing.entries.into_iter().map(FileNode::new).collect();
+                self.file_tree.error = None;
+            }
+            Err(error) => {
+                self.file_tree.nodes.clear();
+                self.file_tree.error = Some(error.to_string());
+            }
+        }
+    }
+
+    fn toggle_dir(&mut self, path: &str) {
+        let Some(fs) = self.fs.as_ref() else {
+            return;
+        };
+        let show_hidden = self.file_tree.show_hidden;
+        let listing = match fs.list(path, show_hidden) {
+            Ok(listing) => listing,
+            Err(error) => {
+                self.file_tree.error = Some(error.to_string());
+                return;
+            }
+        };
+        let Some(node) = find_file_node_mut(&mut self.file_tree.nodes, path) else {
+            return;
+        };
+        if node.expanded {
+            node.expanded = false;
+            return;
+        }
+        if !node.loaded {
+            node.children = listing.entries.into_iter().map(FileNode::new).collect();
+            node.loaded = true;
+        }
+        node.expanded = true;
+        self.file_tree.error = None;
+    }
+
+    fn open_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(fs) = self.fs.as_ref() else {
+            return;
+        };
+        match fs.read_file(path) {
+            Ok(content) => {
+                self.open_file = Some(OpenFile::from_content(content));
+                self.dock_tab = DockTab::Editor;
+                self.show_dock = true;
+                window.focus(&self.editor_focus);
+            }
+            Err(error) => {
+                self.file_tree.error = Some(error.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_open_file(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(file) = self.open_file.as_mut() else {
+            return;
+        };
+        if file.binary {
+            return;
+        }
+        let Some(fs) = self.fs.as_ref() else {
+            return;
+        };
+        let result = fs.write_file(&file.path, &file.text, Some(&file.etag), force);
+        match result {
+            Ok(written) => {
+                file.etag = written.etag;
+                file.mtime = written.mtime;
+                file.size = written.size;
+                file.original = file.text.clone();
+                file.error = None;
+                file.conflict = None;
+            }
+            Err(FsError::Conflict {
+                current_etag,
+                mtime,
+                size,
+            }) => {
+                file.conflict = Some(ConflictState {
+                    current_etag,
+                    mtime,
+                    size,
+                });
+            }
+            Err(error) => file.error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn close_open_file(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.open_file.as_ref() else {
+            return;
+        };
+        if file.dirty() && !file.close_confirm {
+            if let Some(file) = self.open_file.as_mut() {
+                file.close_confirm = true;
+            }
+            cx.notify();
+            return;
+        }
+        self.open_file = None;
+        self.dock_tab = DockTab::Files;
+        cx.notify();
+    }
+
+    fn editor_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.is_held {
+            return;
+        }
+        let keystroke = &event.keystroke;
+        let ctrl = keystroke.modifiers.control || keystroke.modifiers.platform;
+        if ctrl && keystroke.key.eq_ignore_ascii_case("s") {
+            self.save_open_file(false, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if keystroke.key == "escape" {
+            self.close_open_file(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if ctrl {
+            cx.stop_propagation();
+            return;
+        }
+        let Some(file) = self.open_file.as_mut() else {
+            return;
+        };
+        if file.binary {
+            return;
+        }
+        match keystroke.key.as_str() {
+            "left" => {
+                if let Some((index, _)) = file.text[..file.cursor].char_indices().next_back() {
+                    file.cursor = index;
+                }
+            }
+            "right" => {
+                if let Some(ch) = file.text[file.cursor..].chars().next() {
+                    file.cursor += ch.len_utf8();
+                }
+            }
+            "up" | "down" => {
+                move_cursor_line(file, keystroke.key == "down");
+            }
+            "home" => {
+                file.cursor = file.text[..file.cursor]
+                    .rfind('\n')
+                    .map(|index| index + 1)
+                    .unwrap_or(0);
+            }
+            "end" => {
+                file.cursor = file.text[file.cursor..]
+                    .find('\n')
+                    .map(|offset| file.cursor + offset)
+                    .unwrap_or(file.text.len());
+            }
+            "backspace" => {
+                if let Some((index, _)) = file.text[..file.cursor].char_indices().next_back() {
+                    file.text.remove(index);
+                    file.cursor = index;
+                }
+            }
+            "enter" => {
+                file.text.insert(file.cursor, '\n');
+                file.cursor += 1;
+            }
+            "tab" => {
+                file.text.insert_str(file.cursor, "  ");
+                file.cursor += 2;
+            }
+            _ => {
+                if let Some(text) = &keystroke.key_char {
+                    if !text.is_empty() && text.chars().all(|ch| !ch.is_control()) {
+                        file.text.insert_str(file.cursor, text);
+                        file.cursor += text.len();
+                    }
+                }
+            }
+        }
+        file.error = None;
+        cx.notify();
+        let _ = window;
+        cx.stop_propagation();
+    }
+
+    fn render_file_nodes(
+        &self,
+        nodes: &[FileNode],
+        depth: usize,
+        rows: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        for node in nodes {
+            let entry = &node.entry;
+            let path = entry.path.clone();
+            let name = entry.name.clone();
+            let is_dir = entry.kind == EntryKind::Dir;
+            let expanded = node.expanded;
+            let icon = if is_dir {
+                if expanded { "▾" } else { "▸" }
+            } else {
+                "·"
+            };
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("file-{}", entry.path)))
+                    .h(px(22.0))
+                    .pl(px(6.0 + depth as f32 * 12.0))
+                    .pr_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        if is_dir {
+                            this.toggle_dir(&path);
+                        } else {
+                            this.open_path(&path, window, cx);
+                        }
+                    }))
+                    .child(
+                        div()
+                            .w(px(12.0))
+                            .text_xs()
+                            .text_color(rgba(if is_dir { 0x8b95a5 } else { 0x4f5b6a }))
+                            .child(icon),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .text_sm()
+                            .text_color(rgba(if is_dir { 0xc2c8d2 } else { 0xaeb8c5 }))
+                            .child(name),
+                    )
+                    .into_any_element(),
+            );
+            if is_dir && expanded {
+                self.render_file_nodes(&node.children, depth + 1, rows, cx);
+            }
+        }
+    }
+
+    fn render_dock(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let editor_tab_active = self.dock_tab == DockTab::Editor;
+        let has_editor = self.open_file.is_some();
+        let files_active = self.dock_tab == DockTab::Files;
+        let width = if editor_tab_active { 560.0 } else { 280.0 };
+
+        let body = if editor_tab_active {
+            self.render_editor(cx)
+        } else {
+            let mut rows = Vec::new();
+            self.render_file_nodes(&self.file_tree.nodes, 0, &mut rows, cx);
+            let root = self
+                .workspaces
+                .active_root()
+                .map(|root| display_path(&root))
+                .unwrap_or_else(|| "no workspace".to_string());
+            div()
+                .flex_1()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .border_b_1()
+                        .border_color(rgba(BORDER))
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .text_xs()
+                                .text_color(rgba(0x667080))
+                                .child(root),
+                        )
+                        .child(
+                            div()
+                                .id("refresh-files")
+                                .px_1()
+                                .text_xs()
+                                .text_color(rgba(MUTED))
+                                .cursor_pointer()
+                                .hover(|style| style.text_color(rgba(TEXT)))
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.reload_tree();
+                                    cx.notify();
+                                }))
+                                .child("↻"),
+                        )
+                        .child(
+                            div()
+                                .id("toggle-hidden")
+                                .px_1()
+                                .text_xs()
+                                .text_color(rgba(if self.file_tree.show_hidden {
+                                    ACCENT
+                                } else {
+                                    MUTED
+                                }))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.file_tree.show_hidden = !this.file_tree.show_hidden;
+                                    this.reload_tree();
+                                    cx.notify();
+                                }))
+                                .child(".*"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .children(rows)
+                        .when(self.file_tree.nodes.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .p_3()
+                                    .text_xs()
+                                    .text_color(rgba(0x667080))
+                                    .child("empty folder"),
+                            )
+                        })
+                        .when(self.file_tree.error.is_some(), |this| {
+                            this.child(
+                                div()
+                                    .p_2()
+                                    .text_xs()
+                                    .text_color(rgba(DANGER))
+                                    .child(self.file_tree.error.clone().unwrap_or_default()),
+                            )
+                        }),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .w(px(width))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgba(PANEL))
+            .border_l_1()
+            .border_color(rgba(BORDER))
+            .child(
+                div()
+                    .h(px(34.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(rgba(BORDER))
+                    .child(
+                        div()
+                            .id("dock-files")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(rgba(if files_active { TEXT } else { MUTED }))
+                            .when(files_active, |this| this.bg(rgba(0x1a2330)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.dock_tab = DockTab::Files;
+                                cx.notify();
+                            }))
+                            .child("FILES"),
+                    )
+                    .child(
+                        div()
+                            .id("dock-editor")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(rgba(if editor_tab_active {
+                                TEXT
+                            } else if has_editor {
+                                MUTED
+                            } else {
+                                0x3f4958
+                            }))
+                            .when(editor_tab_active, |this| this.bg(rgba(0x1a2330)))
+                            .when(has_editor, |this| {
+                                this.cursor_pointer().on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        this.dock_tab = DockTab::Editor;
+                                        cx.notify();
+                                    },
+                                ))
+                            })
+                            .child("EDITOR"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("dock-close")
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(MUTED))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(TEXT)))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.show_dock = false;
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    ),
+            )
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_editor(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(file) = self.open_file.as_ref() else {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgba(MUTED))
+                .child("No file open")
+                .into_any_element();
+        };
+        let dirty = file.dirty();
+        let header = div()
+            .px_2()
+            .py_1()
+            .flex()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(rgba(BORDER))
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .text_sm()
+                    .text_color(rgba(TEXT))
+                    .child(file.path.clone()),
+            )
+            .child(div().text_xs().text_color(rgba(MUTED)).child(format!(
+                "{} · {} B{}",
+                file.language,
+                file.size,
+                if dirty { " · modified" } else { "" }
+            )))
+            .child(
+                div()
+                    .id("save-file")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgba(ACCENT))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(0x1d2a1c)))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.save_open_file(false, cx);
+                    }))
+                    .child("Save"),
+            )
+            .child(
+                div()
+                    .id("close-file")
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgba(MUTED))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgba(TEXT)))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.close_open_file(cx);
+                    }))
+                    .child("×"),
+            );
+
+        let body = if file.binary {
+            if file.image {
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(MUTED))
+                            .child(format!("image · {} B", file.size)),
+                    )
+                    .child(
+                        div()
+                            .max_w_full()
+                            .max_h_full()
+                            .child(gpui::img(file.abs_path.clone())),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(rgba(MUTED))
+                    .child(format!(
+                        "binary file · {} B · {}",
+                        file.size,
+                        display_path(&file.abs_path)
+                    ))
+                    .into_any_element()
+            }
+        } else {
+            let (cursor_line, cursor_col) = file.cursor_line_column();
+            let mut lines = Vec::new();
+            for (index, line) in file.text.split('\n').take(5000).enumerate() {
+                let active = index == cursor_line;
+                let line_no = (index + 1).to_string();
+                if active {
+                    let chars: Vec<char> = line.chars().collect();
+                    let before: String = chars.iter().take(cursor_col).collect();
+                    let after: String = chars.iter().skip(cursor_col).collect();
+                    lines.push(
+                        div()
+                            .flex()
+                            .h(px(18.0))
+                            .child(
+                                div()
+                                    .w(px(44.0))
+                                    .pr_2()
+                                    .text_right()
+                                    .text_xs()
+                                    .text_color(rgba(0x4f5b6a))
+                                    .child(line_no),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .text_xs()
+                                    .text_color(rgba(0xd6dbe2))
+                                    .whitespace_nowrap()
+                                    .child(before)
+                                    .child(div().w(px(2.0)).h(px(15.0)).bg(rgba(ACCENT)))
+                                    .child(after),
+                            )
+                            .into_any_element(),
+                    );
+                } else {
+                    lines.push(
+                        div()
+                            .flex()
+                            .h(px(18.0))
+                            .child(
+                                div()
+                                    .w(px(44.0))
+                                    .pr_2()
+                                    .text_right()
+                                    .text_xs()
+                                    .text_color(rgba(0x4f5b6a))
+                                    .child(line_no),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(0xc2c8d2))
+                                    .whitespace_nowrap()
+                                    .child(line.to_string()),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+            div()
+                .id("editor-body")
+                .flex_1()
+                .overflow_hidden()
+                .p_2()
+                .flex()
+                .flex_col()
+                .font_family("Cascadia Mono")
+                .track_focus(&self.editor_focus)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, window, _cx| {
+                        window.focus(&this.editor_focus);
+                    }),
+                )
+                .on_key_down(cx.listener(Self::editor_key))
+                .children(lines)
+                .into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .when(file.truncated, |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(rgba(0xf0b866))
+                        .child("file is larger than 5 MB; showing the first 5 MB"),
+                )
+            })
+            .child(header)
+            .child(body)
+            .when(file.error.is_some(), |this| {
+                this.child(
+                    div()
+                        .p_2()
+                        .bg(rgba(0x3a1518))
+                        .text_xs()
+                        .text_color(rgba(0xffb4b4))
+                        .child(file.error.clone().unwrap_or_default()),
+                )
+            })
+            .when(file.conflict.is_some(), |this| {
+                let conflict = file.conflict.clone().unwrap_or(ConflictState {
+                    current_etag: String::new(),
+                    mtime: 0,
+                    size: 0,
+                });
+                this.child(
+                    div()
+                        .p_2()
+                        .border_t_1()
+                        .border_color(rgba(BORDER))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .bg(rgba(0x2a2114))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(rgba(0xf0b866))
+                                .child(format!(
+                                    "changed on disk ({} B, mtime {}, etag {})",
+                                    conflict.size, conflict.mtime, conflict.current_etag
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("conflict-reload")
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    if let Some(path) =
+                                        this.open_file.as_ref().map(|file| file.path.clone())
+                                    {
+                                        if let Some(fs) = this.fs.as_ref() {
+                                            if let Ok(content) = fs.read_file(&path) {
+                                                this.open_file =
+                                                    Some(OpenFile::from_content(content));
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Reload"),
+                        )
+                        .child(
+                            div()
+                                .id("conflict-force")
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(rgba(DANGER))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.save_open_file(true, cx);
+                                }))
+                                .child("Force"),
+                        ),
+                )
+            })
+            .when(file.close_confirm, |this| {
+                this.child(
+                    div()
+                        .p_2()
+                        .border_t_1()
+                        .border_color(rgba(BORDER))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(rgba(0xf0b866))
+                                .child("Discard unsaved changes?"),
+                        )
+                        .child(
+                            div()
+                                .id("discard-file")
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(rgba(DANGER))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.open_file = None;
+                                    this.dock_tab = DockTab::Files;
+                                    cx.notify();
+                                }))
+                                .child("Discard"),
+                        )
+                        .child(
+                            div()
+                                .id("keep-file")
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    if let Some(file) = this.open_file.as_mut() {
+                                        file.close_confirm = false;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Cancel"),
+                        ),
+                )
+            })
+            .into_any_element()
     }
 
     fn launch_agent(&mut self, view: AgentView, window: &mut Window, cx: &mut Context<Self>) {
@@ -2173,6 +3061,7 @@ impl Render for HiveApp {
         let sidebar = self.sidebar(window, cx).into_any_element();
         let tab_bar = self.tab_bar(window, cx).into_any_element();
         let status = self.status_bar(cx).into_any_element();
+        let dock = self.show_dock.then(|| self.render_dock(window, cx));
         let ssh_modal = self.show_ssh.then(|| self.ssh_modal(cx).into_any_element());
         let rename_modal = self.rename.is_some().then(|| self.rename_modal(cx));
         let workspace_modal = self
@@ -2209,6 +3098,7 @@ impl Render for HiveApp {
                     )
                     .child(status),
             )
+            .children(dock)
             .children(ssh_modal)
             .children(rename_modal)
             .children(workspace_modal)
@@ -2288,6 +3178,35 @@ fn display_path(path: &Path) -> String {
     } else {
         text
     }
+}
+
+fn find_file_node_mut<'a>(nodes: &'a mut [FileNode], path: &str) -> Option<&'a mut FileNode> {
+    for node in nodes {
+        if node.entry.path == path {
+            return Some(node);
+        }
+        if let Some(found) = find_file_node_mut(&mut node.children, path) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn move_cursor_line(file: &mut OpenFile, down: bool) {
+    let (line, column) = file.cursor_line_column();
+    let lines: Vec<&str> = file.text.split('\n').collect();
+    let target = if down {
+        line + 1
+    } else {
+        line.saturating_sub(1)
+    };
+    if target >= lines.len() {
+        return;
+    }
+    let offset: usize = lines.iter().take(target).map(|line| line.len() + 1).sum();
+    let column = column.min(lines[target].chars().count());
+    let within: usize = lines[target].chars().take(column).map(char::len_utf8).sum();
+    file.cursor = offset + within;
 }
 
 fn parse_hex_color(value: &str) -> Option<u32> {

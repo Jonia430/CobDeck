@@ -2575,6 +2575,7 @@ dependencies = [
  "env_logger",
  "gpui",
  "hive-agent",
+ "hive-fs",
  "hive-layout",
  "hive-session",
  "hive-ssh",
@@ -2582,6 +2583,14 @@ dependencies = [
  "hive-workspace",
  "log",
  "tokio",
+]
+
+[[package]]
+name = "hive-fs"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "sha1",
 ]
 
 [[package]]

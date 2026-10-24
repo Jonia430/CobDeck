@@ -1,0 +1,11 @@
+[package]
+name = "hive-fs"
+description = "Workspace-scoped local filesystem operations for hive-deck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+sha1.workspace = true

@@ -18,8 +18,9 @@
 | 工作区（本地） | ✅ | `hive-workspace` + sidebar |
 | 工作区（SSH） | ⏳ | `hive-workspace` + `SshControl` |
 | 布局/窗口/偏好持久化 | ⏳ | config crate（目前只持久化 workspace 列表） |
-| 文件树（懒加载、忽略规则、Git 装饰、操作） | ⏳ | `hive-fs` + UI |
-| 原生编辑器（多 tab、dirty、保存、冲突、图片、diff） | ⏳ | `hive-editor` + UI |
+| 文件树（基础浏览/打开） | ✅ | `hive-fs` + right dock |
+| 原生编辑器（单 tab、保存、冲突、图片/二进制） | ✅ | `app.rs` editor |
+| 编辑器多 tab / 新建/重命名/删除文件 | ⏳ | `hive-fs` + UI |
 | 全文搜索 / 命令面板 / 路径插入 | ⏳ | `hive-search` + UI |
 | Git（status/diff/stage/unstage/commit/discard/hunks） | ⏳ | `hive-git` |
 | Settings / 快捷键录制 / 中英文 | ⏳ | `hive-config` + locales |

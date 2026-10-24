@@ -21,6 +21,7 @@ hive-ssh.workspace = true
 hive-layout.workspace = true
 hive-agent.workspace = true
 hive-workspace.workspace = true
+hive-fs.workspace = true
 log.workspace = true
 env_logger.workspace = true
 async-channel.workspace = true

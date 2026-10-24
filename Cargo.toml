@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "apps/desktop",
     "crates/hive-agent",
+    "crates/hive-fs",
     "crates/hive-layout",
     "crates/hive-term",
     "crates/hive-session",
@@ -22,6 +23,7 @@ anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 regex = "1.13"
+sha1 = "0.11"
 crossbeam-channel = "0.5"
 async-channel = "2.5"
 parking_lot = "0.12"
@@ -39,6 +41,7 @@ hive-ssh = { path = "crates/hive-ssh" }
 hive-layout = { path = "crates/hive-layout" }
 hive-agent = { path = "crates/hive-agent" }
 hive-workspace = { path = "crates/hive-workspace" }
+hive-fs = { path = "crates/hive-fs" }
 
 [profile.dev]
 opt-level = 1
