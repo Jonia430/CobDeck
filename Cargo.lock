@@ -2628,6 +2628,7 @@ dependencies = [
  "hive-term",
  "hive-workspace",
  "log",
+ "regex",
  "serde",
  "serde_json",
  "tokio",

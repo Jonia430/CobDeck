@@ -28,6 +28,7 @@ hive-remote.workspace = true
 hive-search.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+regex.workspace = true
 log.workspace = true
 env_logger.workspace = true
 async-channel.workspace = true

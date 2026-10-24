@@ -1,7 +1,7 @@
 //! A terminal pane view: owns the session handle, consumes frames, and routes
 //! keyboard, wheel and clipboard events to the session actor.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use gpui::prelude::*;
 use gpui::{
@@ -13,6 +13,10 @@ use hive_session::{SessionEvent, SessionHandle};
 use hive_term::{
     Frame, Key, Modifiers, MouseKind, Palette, encode_key, encode_mouse, encode_paste,
 };
+use regex::Regex;
+
+static LINK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"https?://[^\s<>()\[\]{}"']+"#).expect("url regex"));
 
 use crate::ui::terminal::{Selection, TerminalElement, metrics};
 
@@ -319,6 +323,16 @@ impl TerminalView {
         let Some((row, col)) = self.cell_at(event.position, window) else {
             return;
         };
+        if event.modifiers.control || event.modifiers.platform {
+            if let Some(url) = self
+                .frame
+                .as_ref()
+                .and_then(|frame| link_at(frame, row, col))
+            {
+                cx.open_url(&url);
+                return;
+            }
+        }
         if modes.mouse_reporting {
             if let Some(button) = translate_mouse_button(event.button) {
                 if let Some(bytes) =
@@ -576,6 +590,23 @@ fn translate_mouse_button(button: gpui::MouseButton) -> Option<hive_term::MouseB
         MouseButton::Right => Some(hive_term::MouseButton::Right),
         _ => None,
     }
+}
+
+fn link_at(frame: &Frame, row: usize, col: usize) -> Option<String> {
+    let text = frame.row_text(row);
+    for found in LINK_RE.find_iter(&text) {
+        let start = text[..found.start()].chars().count();
+        let end = text[..found.end()].chars().count();
+        if col >= start && col < end {
+            return Some(
+                found
+                    .as_str()
+                    .trim_end_matches(['.', ',', ';', ':', ')', ']', '}'])
+                    .to_string(),
+            );
+        }
+    }
+    None
 }
 
 fn selected_text(frame: &Frame, selection: Selection) -> Option<String> {
