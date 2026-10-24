@@ -563,12 +563,18 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       try {
         const limitParam = url.searchParams.get('limit');
         const timeoutParam = url.searchParams.get('timeout');
+        const numberParam = (raw: string | null): number | undefined => {
+          if (raw === null || raw.trim() === '') return undefined;
+          const value = Number(raw);
+          return Number.isFinite(value) ? value : undefined;
+        };
         const response = await searchWorkspace(workspace.root, {
           query: url.searchParams.get('q') || '',
           caseSensitive: url.searchParams.get('case') === '1',
           regex: url.searchParams.get('regex') === '1',
-          limit: limitParam === null ? undefined : Number(limitParam),
-          timeoutMs: timeoutParam === null ? undefined : Number(timeoutParam),
+          includeHidden: url.searchParams.get('hidden') === '1',
+          limit: numberParam(limitParam),
+          timeoutMs: numberParam(timeoutParam),
           shouldStop: () => aborted,
         });
         json(res, 200, response);
