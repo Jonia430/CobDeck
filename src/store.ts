@@ -188,6 +188,8 @@ export interface AppState {
   resolveConfirm: (value: boolean) => void;
   patchSession: (meta: SessionMeta) => void;
   updateWorkspaceCount: () => void;
+  /** Keep the editor in sync after a tree rename/delete; returns null when unaffected. */
+  handleFileTreeChange: (from: string, to: string | null, absPath?: string) => 'updated' | 'closed' | null;
 }
 
 /* ------------------------------ layout helpers ----------------------------- */
@@ -1146,6 +1148,28 @@ export const useApp = create<AppState>()((set, get) => ({
         w.id === state.activeWorkspaceId ? { ...w, sessionCount: state.sessions.length } : w,
       ),
     });
+  },
+
+  handleFileTreeChange(from, to, absPath) {
+    const editor = get().editor;
+    if (!editor || editor.kind !== 'file') return null;
+    if (editor.path !== from && !editor.path.startsWith(`${from}/`)) return null;
+    if (!to) {
+      set({ editor: null });
+      return 'closed';
+    }
+    const suffix = editor.path.slice(from.length);
+    const nextPath = to + suffix;
+    const sep = absPath && absPath.includes('\\') ? '\\' : '/';
+    const nextAbs = absPath ? absPath + suffix.split('/').join(sep) : editor.file?.absPath;
+    set({
+      editor: {
+        ...editor,
+        path: nextPath,
+        file: editor.file ? { ...editor.file, path: nextPath, absPath: nextAbs || editor.file.absPath } : null,
+      },
+    });
+    return 'updated';
   },
 }));
 

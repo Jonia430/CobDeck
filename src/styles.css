@@ -2371,6 +2371,63 @@ a {
   color: var(--text-faint);
 }
 
+/* ------------------------------ file operations ----------------------------- */
+.file-ops-progress {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 7px 4px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+  background: #0d1116;
+  color: var(--text-dim);
+  font-size: 9.5px;
+  font-family: var(--mono);
+}
+
+.file-ops-progress-name {
+  min-width: 0;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.file-ops-progress-count {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+}
+
+.file-ops-progress-track {
+  flex: 1;
+  min-width: 30px;
+  height: 3px;
+  border-radius: 2px;
+  background: #1a212a;
+  overflow: hidden;
+}
+
+.file-ops-progress-track > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.15s ease-out;
+}
+
+.file-ops-progress-pct {
+  flex: 0 0 auto;
+  width: 30px;
+  text-align: right;
+  color: var(--text-faint);
+}
+
+.file-ops-dialog .dialog-desc {
+  margin-top: 0;
+}
+
 .panel-empty h3 {
   margin: 0;
   font-size: 13px;

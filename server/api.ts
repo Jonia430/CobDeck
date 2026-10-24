@@ -8,7 +8,20 @@ import { AGENT_CATALOG, discoverAgents } from './agents.ts';
 import { SlidingWindowLimiter, audit, clientIp, type AuditResult } from './auth.ts';
 import { config } from './config.ts';
 import type { EventHub } from './events.ts';
-import { findFiles, invalidateFileList, listDirectory, readFileContent, writeFileContent } from './files.ts';
+import {
+  deleteEntry,
+  findFiles,
+  invalidateFileList,
+  listDirectory,
+  makeDirectory,
+  maxUploadBytes,
+  readFileContent,
+  renameEntry,
+  resolveDownloadTarget,
+  touchFile,
+  uploadFile,
+  writeFileContent,
+} from './files.ts';
 import { gitCommit, gitDiff, gitDiscard, gitStage, gitStatus, gitUnstage } from './git.ts';
 import type { SessionManager } from './sessions.ts';
 import type { Store } from './state.ts';
@@ -396,6 +409,76 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       return true;
     }
 
+    if (pathname === '/api/fs/mkdir' && method === 'POST') {
+      const body = await readJson<{ workspace?: string; path?: string }>(req, 64 * 1024);
+      const workspace = requireWorkspace(ctx, body.workspace || null);
+      if (typeof body.path !== 'string') throw new HttpError(400, '缺少路径', 'BAD_PATH');
+      json(res, 200, { ok: true, ...(await makeDirectory(workspace.root, body.path)) });
+      return true;
+    }
+
+    if (pathname === '/api/fs/touch' && method === 'POST') {
+      const body = await readJson<{ workspace?: string; path?: string }>(req, 64 * 1024);
+      const workspace = requireWorkspace(ctx, body.workspace || null);
+      if (typeof body.path !== 'string') throw new HttpError(400, '缺少路径', 'BAD_PATH');
+      json(res, 200, { ok: true, ...(await touchFile(workspace.root, body.path)) });
+      return true;
+    }
+
+    if (pathname === '/api/fs/rename' && method === 'POST') {
+      const body = await readJson<{ workspace?: string; from?: string; to?: string }>(req, 64 * 1024);
+      const workspace = requireWorkspace(ctx, body.workspace || null);
+      if (typeof body.from !== 'string' || typeof body.to !== 'string') {
+        throw new HttpError(400, '缺少路径', 'BAD_PATH');
+      }
+      json(res, 200, { ok: true, ...(await renameEntry(workspace.root, body.from, body.to)) });
+      return true;
+    }
+
+    if (pathname === '/api/fs' && method === 'DELETE') {
+      const body = await readJson<{ workspace?: string; path?: string; recursive?: boolean }>(req, 64 * 1024);
+      const workspace = requireWorkspace(ctx, body.workspace || null);
+      if (typeof body.path !== 'string') throw new HttpError(400, '缺少路径', 'BAD_PATH');
+      json(res, 200, { ok: true, ...(await deleteEntry(workspace.root, body.path, body.recursive === true)) });
+      return true;
+    }
+
+    if (pathname === '/api/fs/upload' && method === 'POST') {
+      const workspace = requireWorkspace(ctx, url.searchParams.get('workspace'));
+      const dir = url.searchParams.get('path') || '';
+      const declaredRaw = getHeader(req, 'content-length');
+      const declared = declaredRaw ? Number(declaredRaw) : NaN;
+      const limit = maxUploadBytes();
+      if (Number.isFinite(declared) && declared > limit) {
+        res.setHeader('connection', 'close');
+        throw new HttpError(413, '文件超过上传大小限制', 'TOO_LARGE', { maxBytes: limit });
+      }
+      const result = await uploadFile(workspace.root, dir, url.searchParams.get('name') || '', req, {
+        maxBytes: limit,
+        overwrite: url.searchParams.get('overwrite') === '1',
+      });
+      json(res, 200, { ok: true, ...result });
+      return true;
+    }
+
+    if (pathname === '/api/fs/download' && method === 'GET') {
+      const workspace = requireWorkspace(ctx, url.searchParams.get('workspace'));
+      const target = await resolveDownloadTarget(workspace.root, url.searchParams.get('path') || '');
+      res.writeHead(200, {
+        'content-type': target.mime,
+        'content-length': String(target.size),
+        'last-modified': new Date(target.mtime).toUTCString(),
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+        'content-disposition': contentDisposition(target.name),
+      });
+      const stream = fs.createReadStream(target.abs);
+      stream.on('error', () => res.destroy());
+      res.on('close', () => stream.destroy());
+      stream.pipe(res);
+      return true;
+    }
+
     if (pathname === '/api/fs/find' && method === 'GET') {
       const workspace = requireWorkspace(ctx, url.searchParams.get('workspace'));
       const q = url.searchParams.get('q') || '';
@@ -447,6 +530,14 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
 }
 
 const MAX_WRITE_BODY = 12 * 1024 * 1024;
+
+function contentDisposition(filename: string): string {
+  const ascii = filename
+    .replace(/[\r\n]/g, '_')
+    .replace(/[^\x20-\x7e]/g, '_')
+    .replace(/["\\]/g, '_');
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
+}
 
 function requireWorkspace(ctx: ApiContext, id: string | null) {
   if (!id) throw new HttpError(400, '缺少工作区', 'BAD_WORKSPACE');
