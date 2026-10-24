@@ -25,7 +25,7 @@
 | 文件拖拽 / 上传/下载 / Git 装饰 | ⏳ | UI |
 | 全文搜索 / 命令面板 | ✅ | `hive-search` + palette |
 | 终端鼠标选择 / 复制选中 / TUI 鼠标上报 | ✅ | `terminal_view` |
-| 终端内搜索 / 链接打开 / IME | ⏳ | UI |
+| 终端内搜索（可见区域） / 链接 / IME | ✅ / ⏳ / ⏳ | `terminal_view` |
 | Git（status/stage/unstage/commit/discard/diff） | ✅ | `hive-git` + right dock |
 | Git 分支切换 / fetch / pull / push | ✅ | `hive-git` |
 | Git hunk stage / 历史提交列表 | ⏳ | `hive-git` |

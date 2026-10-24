@@ -159,7 +159,7 @@ cargo run -p hive-deck
   - 第一次连接未知主机时，需要勾选 **Trust a new host key**，才会追加到 `~/.ssh/known_hosts`；key 变化永远拒绝；
   - 密码不会持久化，只存在当前连接的内存里；
   - SSH Agent 认证暂未接入。
-- 终端支持滚轮回看 scrollback、鼠标拖选（`Ctrl+Shift+C/V` 复制粘贴；Windows/Linux；macOS 用 `Cmd+C/V`）；TUI 声明鼠标模式时，滚轮/点击/拖动会转成 xterm 鼠标序列发送给程序；
+- 终端支持滚轮回看 scrollback、鼠标拖选（`Ctrl+Shift+C/V` 复制粘贴；Windows/Linux；macOS 用 `Cmd+C/V`）；`Ctrl+F` 打开可见区域搜索，Enter/Shift+Enter 跳转；TUI 声明鼠标模式时，滚轮/点击/拖动会转成 xterm 鼠标序列发送给程序；
 - 左侧 **WORKSPACES**：一个 workspace 就是一个本地目录；`+` 添加目录，点击切换，`×` 移除。每个 workspace 有独立的 tab/窗格/会话；新建 shell 从 workspace 根目录启动；
 
 ## 验证
@@ -196,7 +196,7 @@ cargo test --workspace
 - 还没有文件拖拽、上传/下载、Git 状态装饰；
 - Git 还没有 hunk 级 stage、历史提交列表；
 - 还没有窗口尺寸/偏好持久化；workspace 列表已保存到用户配置目录（不可写时回退到可执行文件旁的 `.hive-deck/state.json`）；
-- 还没有终端内搜索、链接打开、IME 预编辑、sixel/kitty graphics；
+- 还没有链接打开、IME 预编辑、sixel/kitty graphics；搜索只覆盖可见屏幕，不跨 scrollback；
 - 还没有 TUI 鼠标上报、IME 预编辑、sixel/kitty graphics；
 - 还没有快捷键录制重绑、自定义 Agent 编辑表单、完整中英文文案覆盖；
 - SSH 还没有 Agent 认证、SFTP、多跳 ProxyJump；

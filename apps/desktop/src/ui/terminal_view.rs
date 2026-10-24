@@ -28,6 +28,10 @@ pub struct TerminalView {
     pub selection: Option<Selection>,
     selecting: bool,
     bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    search_open: bool,
+    search_query: String,
+    search_matches: Vec<Selection>,
+    search_index: usize,
 }
 
 impl TerminalView {
@@ -87,6 +91,10 @@ impl TerminalView {
             selection: None,
             selecting: false,
             bounds: Arc::new(Mutex::new(None)),
+            search_open: false,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_index: 0,
         }
     }
 
@@ -111,6 +119,44 @@ impl TerminalView {
         };
 
         // Clipboard shortcuts are app-level, not terminal input.
+        if mods.ctrl && !mods.shift && keystroke.key == "f" {
+            if self.search_open {
+                self.close_search(cx);
+            } else {
+                self.open_search(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.search_open {
+            match keystroke.key.as_str() {
+                "escape" => self.close_search(cx),
+                "enter" => {
+                    self.step_search(!mods.shift);
+                    cx.notify();
+                }
+                "backspace" => {
+                    self.search_query.pop();
+                    self.update_search();
+                    cx.notify();
+                }
+                _ => {
+                    if !mods.ctrl && !mods.alt {
+                        if let Some(text) = &keystroke.key_char {
+                            if text.chars().count() == 1 && text.chars().all(|ch| !ch.is_control())
+                            {
+                                self.search_query.push_str(text);
+                                self.update_search();
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         let copy_chord = (mods.ctrl && mods.shift) || (cfg!(target_os = "macos") && mods.meta);
         if copy_chord {
             match keystroke.key.as_str() {
@@ -169,6 +215,71 @@ impl TerminalView {
                 .unwrap_or_default();
             self.session.write(encode_paste(&text, modes));
         }
+    }
+
+    fn open_search(&mut self, cx: &mut Context<Self>) {
+        self.search_open = true;
+        self.search_query.clear();
+        self.search_matches.clear();
+        self.search_index = 0;
+        self.selection = None;
+        cx.notify();
+    }
+
+    fn close_search(&mut self, cx: &mut Context<Self>) {
+        self.search_open = false;
+        self.search_query.clear();
+        self.search_matches.clear();
+        cx.notify();
+    }
+
+    fn update_search(&mut self) {
+        self.search_matches.clear();
+        self.search_index = 0;
+        if self.search_query.is_empty() {
+            self.selection = None;
+            return;
+        }
+        let Some(frame) = self.frame.as_ref() else {
+            return;
+        };
+        let needle = self.search_query.to_lowercase();
+        for row in 0..frame.rows as usize {
+            let text = frame.row_text(row);
+            let lower = text.to_lowercase();
+            let mut offset = 0;
+            while offset < lower.len() {
+                let Some(found) = lower[offset..].find(&needle) else {
+                    break;
+                };
+                let start_byte = offset + found;
+                let start_col = text[..start_byte].chars().count();
+                let length = needle.chars().count().max(1);
+                self.search_matches.push(Selection {
+                    start: (row, start_col),
+                    end: (row, start_col + length - 1),
+                });
+                offset = start_byte + length.max(1);
+            }
+        }
+        if self.search_matches.is_empty() {
+            self.selection = None;
+        } else {
+            self.selection = Some(self.search_matches[0]);
+        }
+    }
+
+    fn step_search(&mut self, forward: bool) {
+        if self.search_matches.is_empty() {
+            return;
+        }
+        if forward {
+            self.search_index = (self.search_index + 1) % self.search_matches.len();
+        } else {
+            self.search_index =
+                (self.search_index + self.search_matches.len() - 1) % self.search_matches.len();
+        }
+        self.selection = Some(self.search_matches[self.search_index]);
     }
 
     fn cell_at(&self, position: gpui::Point<Pixels>, window: &Window) -> Option<(usize, usize)> {
@@ -369,6 +480,48 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll_wheel(cx.listener(Self::on_wheel))
             .child(element)
+            .when(self.search_open, |this| {
+                let query = if self.search_query.is_empty() {
+                    "search…".to_string()
+                } else {
+                    self.search_query.clone()
+                };
+                let count = if self.search_matches.is_empty() {
+                    "0/0".to_string()
+                } else {
+                    format!("{}/{}", self.search_index + 1, self.search_matches.len())
+                };
+                this.child(
+                    div()
+                        .absolute()
+                        .top_2()
+                        .right_2()
+                        .w(px(250.0))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(gpui::rgba(0x0d1117f0))
+                        .border_1()
+                        .border_color(gpui::rgb(0x263241))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .text_color(gpui::rgb(0xd6dbe2))
+                                .child(query),
+                        )
+                        .child(div().text_color(gpui::rgb(0x8b95a5)).child(count))
+                        .child(
+                            div()
+                                .text_color(gpui::rgb(0x5f6a7a))
+                                .child("Enter next · Esc"),
+                        ),
+                )
+            })
             .when(self.error.is_some(), |this| {
                 this.child(
                     div()
