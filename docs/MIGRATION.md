@@ -20,8 +20,8 @@
 | 布局持久化 / 启动恢复（本地 pane） | ✅ | `layouts.json` |
 | 窗口尺寸 / 偏好持久化 / SSH pane 恢复 | ⏳ | config crate |
 | 文件树（基础浏览/打开） | ✅ | `hive-fs` + right dock |
-| 原生编辑器（单 tab、保存、冲突、图片/二进制） | ✅ | `app.rs` editor |
-| 编辑器多 tab / 新建/重命名/删除文件 | ⏳ | `hive-fs` + UI |
+| 原生编辑器（多 tab、保存、冲突、图片/二进制） | ✅ | `app.rs` editor |
+| 文件新建/重命名/删除 / 路径插入 | ⏳ | `hive-fs` + UI |
 | 全文搜索 / 命令面板 | ✅ | `hive-search` + palette |
 | 文件路径插入终端 / 拖拽 | ⏳ | UI |
 | Git（status/stage/unstage/commit/discard/diff） | ✅ | `hive-git` + right dock |

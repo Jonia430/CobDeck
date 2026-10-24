@@ -115,6 +115,7 @@ struct LayoutStore {
     spaces: HashMap<String, StoredSpace>,
 }
 
+#[derive(Clone)]
 struct OpenFile {
     path: String,
     abs_path: PathBuf,
@@ -309,7 +310,8 @@ pub struct HiveApp {
     file_tree: FileTreeState,
     show_dock: bool,
     dock_tab: DockTab,
-    open_file: Option<OpenFile>,
+    editors: Vec<OpenFile>,
+    active_editor: usize,
     editor_focus: gpui::FocusHandle,
     git: Option<GitRepo>,
     git_status: Option<GitStatus>,
@@ -370,7 +372,8 @@ impl HiveApp {
             file_tree: FileTreeState::default(),
             show_dock: true,
             dock_tab: DockTab::Files,
-            open_file: None,
+            editors: Vec::new(),
+            active_editor: 0,
             editor_focus,
             git: None,
             git_status: None,
@@ -399,6 +402,46 @@ impl HiveApp {
     fn next_id(&mut self, prefix: &str) -> String {
         self.next_id += 1;
         format!("{prefix}{}", self.next_id)
+    }
+
+    fn active_file(&self) -> Option<&OpenFile> {
+        self.editors.get(self.active_editor)
+    }
+
+    fn active_file_mut(&mut self) -> Option<&mut OpenFile> {
+        self.editors.get_mut(self.active_editor)
+    }
+
+    fn set_active_file(&mut self, file: OpenFile) {
+        if let Some(index) = self
+            .editors
+            .iter()
+            .position(|existing| existing.path == file.path)
+        {
+            self.editors[index] = file;
+            self.active_editor = index;
+        } else {
+            self.editors.push(file);
+            self.active_editor = self.editors.len() - 1;
+        }
+    }
+
+    fn close_editor_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.editors.len() {
+            return;
+        }
+        if self.editors[index].dirty() && !self.editors[index].close_confirm {
+            self.editors[index].close_confirm = true;
+            self.active_editor = index;
+            cx.notify();
+            return;
+        }
+        self.editors.remove(index);
+        self.active_editor = self.active_editor.min(self.editors.len().saturating_sub(1));
+        if self.editors.is_empty() {
+            self.dock_tab = DockTab::Files;
+        }
+        cx.notify();
     }
 
     fn unique_title(&self, base: &str) -> String {
@@ -1289,7 +1332,8 @@ impl HiveApp {
     }
 
     fn sync_workspace_fs(&mut self) {
-        self.open_file = None;
+        self.editors.clear();
+        self.active_editor = 0;
         self.dock_tab = DockTab::Files;
         self.fs = self
             .workspaces
@@ -1455,7 +1499,7 @@ impl HiveApp {
         };
         match fs.read_file(path) {
             Ok(content) => {
-                self.open_file = Some(OpenFile::from_content(content));
+                self.set_active_file(OpenFile::from_content(content));
                 self.dock_tab = DockTab::Editor;
                 self.show_dock = true;
                 window.focus(&self.editor_focus);
@@ -1475,7 +1519,7 @@ impl HiveApp {
         };
         match repo.diff(path, staged) {
             Ok(diff) => {
-                self.open_file = Some(OpenFile::from_diff(path, diff));
+                self.set_active_file(OpenFile::from_diff(path, diff));
                 self.dock_tab = DockTab::Editor;
                 self.show_dock = true;
                 window.focus(&self.editor_focus);
@@ -1645,7 +1689,7 @@ impl HiveApp {
         cx: &mut Context<Self>,
     ) {
         self.open_path(path, window, cx);
-        if let (Some(line), Some(file)) = (line, self.open_file.as_mut()) {
+        if let (Some(line), Some(file)) = (line, self.active_file_mut()) {
             let mut offset = 0;
             for _ in 1..line {
                 let Some(index) = file.text[offset..].find('\n') else {
@@ -1659,16 +1703,22 @@ impl HiveApp {
     }
 
     fn save_open_file(&mut self, force: bool, cx: &mut Context<Self>) {
-        let Some(file) = self.open_file.as_mut() else {
-            return;
+        let (path, text, etag) = {
+            let Some(file) = self.active_file() else {
+                return;
+            };
+            if file.binary || file.read_only {
+                return;
+            }
+            (file.path.clone(), file.text.clone(), file.etag.clone())
         };
-        if file.binary || file.read_only {
-            return;
-        }
         let Some(fs) = self.fs.as_ref() else {
             return;
         };
-        let result = fs.write_file(&file.path, &file.text, Some(&file.etag), force);
+        let result = fs.write_file(&path, &text, Some(&etag), force);
+        let Some(file) = self.active_file_mut() else {
+            return;
+        };
         match result {
             Ok(written) => {
                 file.etag = written.etag;
@@ -1695,19 +1745,8 @@ impl HiveApp {
     }
 
     fn close_open_file(&mut self, cx: &mut Context<Self>) {
-        let Some(file) = self.open_file.as_ref() else {
-            return;
-        };
-        if file.dirty() && !file.close_confirm {
-            if let Some(file) = self.open_file.as_mut() {
-                file.close_confirm = true;
-            }
-            cx.notify();
-            return;
-        }
-        self.open_file = None;
-        self.dock_tab = DockTab::Files;
-        cx.notify();
+        let index = self.active_editor;
+        self.close_editor_at(index, cx);
     }
 
     fn editor_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1730,7 +1769,7 @@ impl HiveApp {
             cx.stop_propagation();
             return;
         }
-        let Some(file) = self.open_file.as_mut() else {
+        let Some(file) = self.active_file_mut() else {
             return;
         };
         if file.binary || file.read_only {
@@ -1853,7 +1892,7 @@ impl HiveApp {
     fn render_dock(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let editor_tab_active = self.dock_tab == DockTab::Editor;
         let git_tab_active = self.dock_tab == DockTab::Git;
-        let has_editor = self.open_file.is_some();
+        let has_editor = !self.editors.is_empty();
         let files_active = self.dock_tab == DockTab::Files;
         let width = if editor_tab_active {
             560.0
@@ -2338,7 +2377,7 @@ impl HiveApp {
     }
 
     fn render_editor(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(file) = self.open_file.as_ref() else {
+        let Some(file) = self.active_file().cloned() else {
             return div()
                 .flex_1()
                 .flex()
@@ -2349,6 +2388,67 @@ impl HiveApp {
                 .into_any_element();
         };
         let dirty = file.dirty();
+        let mut editor_tabs = Vec::new();
+        for (index, tab) in self.editors.iter().enumerate() {
+            let active = index == self.active_editor;
+            let label = tab
+                .path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&tab.path)
+                .to_string();
+            let modified = tab.dirty();
+            let close_index = index;
+            editor_tabs.push(
+                div()
+                    .id(SharedString::from(format!("editor-tab-{index}")))
+                    .h_full()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .border_r_1()
+                    .border_color(rgba(BORDER))
+                    .cursor_pointer()
+                    .when(active, |this| this.bg(rgba(0x1a2330)))
+                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.active_editor = index;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(if active { TEXT } else { MUTED }))
+                            .child(label),
+                    )
+                    .when(modified, |this| {
+                        this.child(div().text_xs().text_color(rgba(ACCENT)).child("●"))
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("editor-tab-close-{index}")))
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(MUTED))
+                            .hover(|style| style.text_color(rgba(TEXT)))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.close_editor_at(close_index, cx);
+                            }))
+                            .child("×"),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let tabs = div()
+            .h(px(26.0))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(rgba(BORDER))
+            .children(editor_tabs);
         let header = div()
             .px_2()
             .py_1()
@@ -2534,6 +2634,7 @@ impl HiveApp {
                         .child("file is larger than 5 MB; showing the first 5 MB"),
                 )
             })
+            .child(tabs)
             .child(header)
             .child(body)
             .when(file.error.is_some(), |this| {
@@ -2580,12 +2681,13 @@ impl HiveApp {
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     if let Some(path) =
-                                        this.open_file.as_ref().map(|file| file.path.clone())
+                                        this.active_file().map(|file| file.path.clone())
                                     {
                                         if let Some(fs) = this.fs.as_ref() {
                                             if let Ok(content) = fs.read_file(&path) {
-                                                this.open_file =
-                                                    Some(OpenFile::from_content(content));
+                                                this.set_active_file(OpenFile::from_content(
+                                                    content,
+                                                ));
                                             }
                                         }
                                     }
@@ -2633,9 +2735,8 @@ impl HiveApp {
                                 .text_color(rgba(DANGER))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.open_file = None;
-                                    this.dock_tab = DockTab::Files;
-                                    cx.notify();
+                                    let index = this.active_editor;
+                                    this.close_editor_at(index, cx);
                                 }))
                                 .child("Discard"),
                         )
@@ -2647,7 +2748,7 @@ impl HiveApp {
                                 .text_xs()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _event, _window, cx| {
-                                    if let Some(file) = this.open_file.as_mut() {
+                                    if let Some(file) = this.active_file_mut() {
                                         file.close_confirm = false;
                                     }
                                     cx.notify();
