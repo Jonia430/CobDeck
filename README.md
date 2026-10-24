@@ -56,6 +56,7 @@ hive-deck/
 │   ├── hive-workspace/          # workspace 列表、root 校验、state.json
 │   ├── hive-fs/                 # workspace 相对路径、原子写、etag、文件树数据
 │   ├── hive-git/                # status/diff/stage/unstage/commit/discard
+│   ├── hive-config/             # settings：语言、字号、Agent 禁用、快捷键
 │   ├── hive-search/             # 全文搜索（literal/regex、大小写、忽略规则）
 │   ├── hive-term/               # 纯终端核心：VT、颜色、Frame、按键编码
 │   ├── hive-session/            # 单写者 actor、本地 PTY、stream 传输桥
@@ -147,6 +148,7 @@ cargo run -p hive-deck
 - 右侧 **GIT** 显示分支、ahead/behind、staged/changes；逐文件 `+` stage、`−` unstage、`↺` discard，支持 stage all/unstage all、commit 和点击文件查看 unified diff；
 - 每个 workspace 的 tab/分屏比例/窗格标题/本地 cwd 会写入 `layouts.json`，下次启动自动恢复（SSH 窗格暂不自动重连；含 SSH 窗格的布局会回退成新的本地 shell）；
 - `Ctrl+K` / `Ctrl+P` 打开命令面板：输入文件名快速打开，或输入 `?关键词` 做全文搜索（结果显示 `path:line`，Enter 跳到对应行）；命令面板也提供 new shell / split / git / SSH 等动作；
+- `Ctrl+,` 或侧栏 **⚙ Settings**：切换 English/中文、调整终端字号、禁用/启用 Agent、查看快捷键；设置写入 `settings.json`；
 - 会话状态来自 OSC 7501/133 + 输出/静默启发式：`starting / working / thinking / waiting / blocked / idle / exited / error`，会显示在侧栏、窗格标题和状态栏；
 - 拖动分隔条调整比例，双击分隔条恢复 50%；
 - 标签/窗格标题双击改名；
@@ -195,7 +197,7 @@ cargo test --workspace
 - 还没有窗口尺寸/偏好持久化；workspace 列表已保存到用户配置目录（不可写时回退到可执行文件旁的 `.hive-deck/state.json`）；
 - 还没有终端内文本选择/搜索；复制目前是“复制可见区域”；
 - 还没有 TUI 鼠标上报、IME 预编辑、sixel/kitty graphics；
-- 还没有 Agent 自定义设置/管理界面；
+- 还没有快捷键录制重绑、自定义 Agent 编辑表单、完整中英文文案覆盖；
 - SSH 还没有 Agent 认证、SFTP、多跳 ProxyJump；
 - 还没有安装包、签名、自动更新；
 - Linux/macOS 的 GPUI 构建尚未在真实机器上回归。

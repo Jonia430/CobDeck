@@ -20,6 +20,7 @@ hive-session.workspace = true
 hive-ssh.workspace = true
 hive-layout.workspace = true
 hive-agent.workspace = true
+hive-config.workspace = true
 hive-workspace.workspace = true
 hive-fs.workspace = true
 hive-git.workspace = true

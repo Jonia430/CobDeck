@@ -2567,6 +2567,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hive-config"
+version = "0.1.0"
+dependencies = [
+ "hive-agent",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hive-deck"
 version = "0.1.0"
 dependencies = [
@@ -2575,6 +2585,7 @@ dependencies = [
  "env_logger",
  "gpui",
  "hive-agent",
+ "hive-config",
  "hive-fs",
  "hive-git",
  "hive-layout",

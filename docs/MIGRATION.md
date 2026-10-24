@@ -27,7 +27,8 @@
 | 文件路径插入终端 / 拖拽 | ⏳ | UI |
 | Git（status/stage/unstage/commit/discard/diff） | ✅ | `hive-git` + right dock |
 | Git hunk stage / branch switch / fetch/pull/push / log | ⏳ | `hive-git` |
-| Settings / 快捷键录制 / 中英文 | ⏳ | `hive-config` + locales |
+| Settings（语言/字号/Agent 禁用/快捷键展示） | ✅ | `hive-config` |
+| 快捷键录制重绑 / 完整中英文文案 / 自定义 Agent 表单 | ⏳ | UI |
 | SSH 远程文件 / Git / 搜索 / Agent | ⏳ | `SshControl` + `WorkspaceFs` |
 
 ## 不可丢的语义（来自旧实现）

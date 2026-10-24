@@ -15,6 +15,7 @@ use hive_agent::{
     AgentView, DiscoveryOptions, SessionStatus, ShellKind, build_launch_command, discover_local,
     resolve_registry,
 };
+use hive_config::{AppSettings, Language};
 use hive_fs::{Entry, EntryKind, FileContent, FsError, LocalFs};
 use hive_git::{GitRepo, GitStatus};
 use hive_layout::{Layout, PaneNode, SplitDirection, TabLayout};
@@ -96,6 +97,14 @@ enum DockTab {
     Files,
     Editor,
     Git,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsTab {
+    General,
+    Agents,
+    Shortcuts,
+    About,
 }
 
 #[derive(Clone, Debug)]
@@ -223,6 +232,7 @@ enum PaletteCommand {
     Git,
     ConnectSsh,
     RefreshAgents,
+    Settings,
 }
 
 #[derive(Clone, Debug)]
@@ -342,6 +352,10 @@ pub struct HiveApp {
     palette_generation: u64,
     palette_busy: bool,
     stored_layouts: LayoutStore,
+    settings: AppSettings,
+    settings_path: PathBuf,
+    show_settings: bool,
+    settings_tab: SettingsTab,
 }
 
 impl HiveApp {
@@ -350,6 +364,8 @@ impl HiveApp {
         let fallback_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let workspaces = WorkspaceSet::load_or_default(&state_path, fallback_root);
         let stored_layouts = load_layout_store(&state_path);
+        let settings_path = hive_config::settings_path(&state_path);
+        let settings = AppSettings::load_or_default(&settings_path);
 
         let ssh = SshForm {
             host: cx.new(|cx| TextField::new("", "hostname or IP", false, cx)),
@@ -406,10 +422,15 @@ impl HiveApp {
             palette_generation: 0,
             palette_busy: false,
             stored_layouts,
+            settings,
+            settings_path,
+            show_settings: false,
+            settings_tab: SettingsTab::General,
         };
         if !app.restore_active_layout(window, cx) {
             app.spawn_local_tab(window, cx);
         }
+        app.apply_font_size(cx);
         app.sync_workspace_fs();
         app.persist_state();
         app.persist_layouts();
@@ -552,6 +573,11 @@ impl HiveApp {
         let title = self.unique_title(&handle.label);
         let kind = handle.kind;
         let view = cx.new(|cx| TerminalView::new(handle.clone(), cx));
+        let font_size = self.settings.font_size;
+        view.update(cx, |view, cx| {
+            view.font_size = font_size;
+            cx.notify();
+        });
         view.read(cx).focus(window);
         let pane_id = self.next_id("p");
         self.panes.insert(
@@ -791,6 +817,19 @@ impl HiveApp {
             cx.stop_propagation();
             return;
         }
+        if ctrl && key == "," {
+            if self.show_settings {
+                self.show_settings = false;
+            } else {
+                self.open_settings(cx);
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.show_settings {
+            return;
+        }
 
         if self.show_ssh
             || self.rename.is_some()
@@ -1024,7 +1063,7 @@ impl HiveApp {
             return;
         }
         self.agents_scanning = true;
-        let registry = resolve_registry(&[], &[]);
+        let registry = resolve_registry(&self.settings.agents, &self.settings.disabled_agents);
         let root = self
             .workspaces
             .active_root()
@@ -1053,6 +1092,43 @@ impl HiveApp {
         })
         .detach();
         cx.notify();
+    }
+
+    fn apply_font_size(&mut self, cx: &mut Context<Self>) {
+        let size = self.settings.font_size;
+        for pane in self.panes.values() {
+            pane.view.update(cx, |view, cx| {
+                view.font_size = size;
+                cx.notify();
+            });
+        }
+        for space in self.spaces.values() {
+            for pane in space.panes.values() {
+                pane.view.update(cx, |view, cx| {
+                    view.font_size = size;
+                    cx.notify();
+                });
+            }
+        }
+    }
+
+    fn save_settings(&mut self) {
+        if let Err(error) = self.settings.save(&self.settings_path) {
+            self.error = Some(format!("cannot save settings: {error}"));
+        }
+    }
+
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.show_settings = true;
+        self.settings_tab = SettingsTab::General;
+        cx.notify();
+    }
+
+    fn tr(&self, en: &'static str, zh: &'static str) -> String {
+        match self.settings.language {
+            Language::En => en.to_string(),
+            Language::Zh => zh.to_string(),
+        }
     }
 
     fn persist_state(&mut self) {
@@ -1264,6 +1340,7 @@ impl HiveApp {
         }
         self.error = None;
         self.sync_workspace_fs();
+        self.apply_font_size(cx);
         self.persist_state();
         self.persist_layouts();
         self.scan_agents(cx);
@@ -1281,6 +1358,7 @@ impl HiveApp {
             self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
             self.focus_active(window, cx);
         }
+        self.apply_font_size(cx);
         self.sync_workspace_fs();
     }
 
@@ -1839,6 +1917,9 @@ impl HiveApp {
                 }
                 PaletteCommand::RefreshAgents => {
                     self.scan_agents(cx);
+                }
+                PaletteCommand::Settings => {
+                    self.open_settings(cx);
                 }
             },
             PaletteItem::File { path, line } => {
@@ -3292,7 +3373,7 @@ impl HiveApp {
                             .flex_1()
                             .text_xs()
                             .text_color(rgba(0x667080))
-                            .child("WORKSPACES"),
+                            .child(self.tr("WORKSPACES", "工作区")),
                     )
                     .child(
                         div()
@@ -3339,7 +3420,7 @@ impl HiveApp {
                             .flex_1()
                             .text_xs()
                             .text_color(rgba(0x667080))
-                            .child("AGENTS"),
+                            .child(self.tr("AGENTS", "Agent")),
                     )
                     .child(
                         div()
@@ -3383,7 +3464,7 @@ impl HiveApp {
                     .pb_1()
                     .text_xs()
                     .text_color(rgba(0x667080))
-                    .child("SESSIONS"),
+                    .child(self.tr("SESSIONS", "会话")),
             )
             .child(
                 div()
@@ -3437,9 +3518,28 @@ impl HiveApp {
                     .py_3()
                     .border_t_1()
                     .border_color(rgba(BORDER))
-                    .text_xs()
-                    .text_color(rgba(0x5f6a7a))
-                    .child("v0.1 · gpui · ghostty-style resize"),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("open-settings")
+                            .text_xs()
+                            .text_color(rgba(MUTED))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(TEXT)))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.open_settings(cx);
+                            }))
+                            .child("⚙ Settings"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(rgba(0x5f6a7a))
+                            .child("v0.1 · gpui"),
+                    ),
             )
     }
 
@@ -3959,6 +4059,314 @@ impl HiveApp {
                         .child("PREFIX  % split · \" split down · x close · c tab"),
                 )
             })
+    }
+
+    fn settings_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.settings_tab;
+        let tab = |label: &'static str, value: SettingsTab| {
+            div()
+                .id(SharedString::from(format!("settings-tab-{label}")))
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .text_xs()
+                .text_color(rgba(if active == value { TEXT } else { MUTED }))
+                .when(active == value, |this| this.bg(rgba(0x1a2330)))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.settings_tab = value;
+                    cx.notify();
+                }))
+                .child(label)
+        };
+
+        let body = match self.settings_tab {
+            SettingsTab::General => {
+                let language = self.settings.language;
+                let font_size = self.settings.font_size;
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(field_label("LANGUAGE"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(seg_button(
+                                        "English",
+                                        language == Language::En,
+                                        cx.listener(|this, _event, _window, cx| {
+                                            this.settings.language = Language::En;
+                                            this.save_settings();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(seg_button(
+                                        "中文",
+                                        language == Language::Zh,
+                                        cx.listener(|this, _event, _window, cx| {
+                                            this.settings.language = Language::Zh;
+                                            this.save_settings();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(field_label("TERMINAL FONT SIZE"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .id("font-smaller")
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .bg(rgba(0x141b24))
+                                            .text_sm()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                                this.settings.font_size =
+                                                    (this.settings.font_size - 1.0).max(10.0);
+                                                this.apply_font_size(cx);
+                                                this.save_settings();
+                                                cx.notify();
+                                            }))
+                                            .child("−"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgba(TEXT))
+                                            .child(format!("{font_size:.0} px")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("font-larger")
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .bg(rgba(0x141b24))
+                                            .text_sm()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                                this.settings.font_size =
+                                                    (this.settings.font_size + 1.0).min(22.0);
+                                                this.apply_font_size(cx);
+                                                this.save_settings();
+                                                cx.notify();
+                                            }))
+                                            .child("+"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div().text_xs().text_color(rgba(0x667080)).child(
+                            "UI language currently covers settings and the main shell labels.",
+                        ),
+                    )
+                    .into_any_element()
+            }
+            SettingsTab::Agents => {
+                let mut rows = Vec::new();
+                for view in &self.agents {
+                    let definition = &view.agent.definition;
+                    let id = definition.id.clone();
+                    let disabled = self.settings.disabled(&id);
+                    let installed = view.installed;
+                    let enabled = installed && !disabled;
+                    rows.push(
+                        div()
+                            .id(SharedString::from(format!("setting-agent-{id}")))
+                            .px_2()
+                            .py_2()
+                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgba(0x151d27)))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                let next = !this.settings.disabled(&id);
+                                this.settings.set_disabled(&id, next);
+                                this.save_settings();
+                                this.scan_agents(cx);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgba(if enabled { ACCENT } else { MUTED }))
+                                    .child(if enabled { "[x]" } else { "[ ]" }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_sm()
+                                    .text_color(rgba(if installed { TEXT } else { 0x5f6a7a }))
+                                    .child(definition.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(if installed { MUTED } else { DANGER }))
+                                    .child(if installed {
+                                        view.version
+                                            .clone()
+                                            .unwrap_or_else(|| "installed".to_string())
+                                    } else {
+                                        "not installed".to_string()
+                                    }),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(rows)
+                    .when(self.agents.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(MUTED))
+                                .child("No agents discovered yet."),
+                        )
+                    })
+                    .into_any_element()
+            }
+            SettingsTab::Shortcuts => {
+                let mut rows = Vec::new();
+                for (key, value) in &self.settings.shortcuts {
+                    rows.push(
+                        div()
+                            .flex()
+                            .items_center()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(rgba(0x1a2230))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(rgba(MUTED))
+                                    .child(key.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(ACCENT))
+                                    .child(value.clone()),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(rows)
+                    .child(
+                        div()
+                            .pt_2()
+                            .text_xs()
+                            .text_color(rgba(0x667080))
+                            .child("Shortcut editing is stored but not yet re-bindable in-app."),
+                    )
+                    .into_any_element()
+            }
+            SettingsTab::About => div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .text_sm()
+                .child(div().child(format!("hive-deck {}", env!("CARGO_PKG_VERSION"))))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(MUTED))
+                        .child("Rust 2024 · GPUI · alacritty_terminal · russh"),
+                )
+                .child(div().text_xs().text_color(rgba(MUTED)).child(format!(
+                    "state: {}\nsettings: {}",
+                    self.state_path.display(),
+                    self.settings_path.display()
+                )))
+                .into_any_element(),
+        };
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x05070bcc))
+            .child(
+                div()
+                    .w(px(620.0))
+                    .max_h(px(560.0))
+                    .rounded_lg()
+                    .bg(rgba(0x0d1117))
+                    .border_1()
+                    .border_color(rgba(0x263241))
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_lg()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .child("Settings"),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-close")
+                                    .px_1()
+                                    .text_xs()
+                                    .text_color(rgba(MUTED))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.show_settings = false;
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(tab("General", SettingsTab::General))
+                            .child(tab("Agents", SettingsTab::Agents))
+                            .child(tab("Shortcuts", SettingsTab::Shortcuts))
+                            .child(tab("About", SettingsTab::About)),
+                    )
+                    .child(div().flex_1().overflow_hidden().pt_2().child(body)),
+            )
+            .into_any_element()
     }
 
     fn file_dialog_modal(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -4617,6 +5025,7 @@ impl Render for HiveApp {
             .file_dialog
             .is_some()
             .then(|| self.file_dialog_modal(cx));
+        let settings_modal = self.show_settings.then(|| self.settings_modal(cx));
 
         div()
             .id("hive-root")
@@ -4652,6 +5061,7 @@ impl Render for HiveApp {
             .children(rename_modal)
             .children(workspace_modal)
             .children(file_dialog_modal)
+            .children(settings_modal)
             .children(palette_modal)
     }
 }
@@ -4849,6 +5259,11 @@ fn palette_commands(query: &str) -> Vec<PaletteItem> {
             PaletteCommand::RefreshAgents,
             "Refresh agents",
             "rescan PATH",
+        ),
+        (
+            PaletteCommand::Settings,
+            "Settings",
+            "language, agents, shortcuts",
         ),
     ];
     commands
