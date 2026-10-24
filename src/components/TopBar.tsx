@@ -45,6 +45,8 @@ export function TopBar() {
 
       <div
         className={`conn-badge ${socket}`}
+        role="status"
+        aria-live="polite"
         title={
           socket === 'online'
             ? t('事件流已连接')
@@ -53,12 +55,12 @@ export function TopBar() {
               : t('事件流已断开，正在重试')
         }
       >
-        {socket === 'online' ? <Wifi size={12} /> : <WifiOff size={12} />}
+        {socket === 'online' ? <Wifi size={12} aria-hidden="true" /> : <WifiOff size={12} aria-hidden="true" />}
         <span>{socket === 'online' ? 'LIVE' : socket === 'connecting' ? 'SYNC' : 'OFF'}</span>
       </div>
       {info ? (
         <div className="host-badge" title={`${info.hostname} · ${info.platform}/${info.arch} · node ${info.node}`}>
-          <span className={`host-dot ${info.remote ? 'remote' : ''}`} />
+          <span className={`host-dot ${info.remote ? 'remote' : ''}`} aria-hidden="true" />
           <span className="mono">{info.hostname}</span>
           <span className="host-plat">{info.platform}/{info.arch}</span>
         </div>

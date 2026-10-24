@@ -6,10 +6,41 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AppSettings, WorkspaceLayout } from '../shared/types.ts';
 import { normalizeAgentDefinition } from '../shared/agents.ts';
 import { AGENT_CATALOG, discoverAgents } from './agents.ts';
+import { SlidingWindowLimiter, audit, clientIp, type AuditResult } from './auth.ts';
 import { config } from './config.ts';
 import type { EventHub } from './events.ts';
-import { findFiles, invalidateFileList, listDirectory, readFileContent, writeFileContent } from './files.ts';
-import { gitCommit, gitDiff, gitDiscard, gitStage, gitStatus, gitUnstage } from './git.ts';
+import {
+  deleteEntry,
+  findFiles,
+  invalidateFileList,
+  listDirectory,
+  makeDirectory,
+  maxUploadBytes,
+  readFileContent,
+  renameEntry,
+  resolveDownloadTarget,
+  touchFile,
+  uploadFile,
+  writeFileContent,
+} from './files.ts';
+import {
+  gitBranches,
+  gitCommit,
+  gitDiff,
+  gitDiscard,
+  gitFetch,
+  gitHunks,
+  gitLog,
+  gitPull,
+  gitPush,
+  gitShow,
+  gitStage,
+  gitStageHunk,
+  gitStatus,
+  gitSwitch,
+  gitUnstage,
+  gitUnstageHunk,
+} from './git.ts';
 import { searchWorkspace } from './search.ts';
 import type { SessionManager } from './sessions.ts';
 import type { Store } from './state.ts';
@@ -32,7 +63,12 @@ export interface ApiContext {
   sessions: SessionManager;
   hub: EventHub;
   startedAt: number;
+  /** Set by index.ts after the WS server exists; closes live sockets on rotation. */
+  closeSockets?: () => void;
 }
+
+const authLimiter = new SlidingWindowLimiter(30, 60_000);
+const writeLimiter = new SlidingWindowLimiter(120, 60_000);
 
 function getHeader(req: IncomingMessage, name: string): string {
   const value = req.headers[name.toLowerCase()];
@@ -55,14 +91,30 @@ function isLoopback(req: IncomingMessage): boolean {
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 }
 
-const authAttempts = new Map<string, number[]>();
-function allowAuth(ip: string): boolean {
-  const now = Date.now();
-  const arr = (authAttempts.get(ip) || []).filter((t) => now - t < 60_000);
-  if (arr.length >= 30) return false;
-  arr.push(now);
-  authAttempts.set(ip, arr);
-  return true;
+function requestIp(req: IncomingMessage): string {
+  return clientIp(req, config.trustProxy);
+}
+
+/** Audit helper: IP/event/result only; the current token is passed as a secret to scrub. */
+function auditApi(
+  req: IncomingMessage,
+  ctx: ApiContext,
+  pathname: string,
+  event: string,
+  result: AuditResult,
+  detail?: string,
+): void {
+  audit(
+    {
+      event,
+      result,
+      ip: requestIp(req),
+      method: (req.method || 'GET').toUpperCase(),
+      path: pathname,
+      detail,
+    },
+    [ctx.store.getToken()],
+  );
 }
 
 export function serverInfo(req: IncomingMessage, ctx: ApiContext) {
@@ -96,19 +148,44 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     }
 
     if (pathname === '/api/auth' && method === 'POST') {
-      const ip = req.socket.remoteAddress || 'unknown';
-      if (!allowAuth(ip)) throw new HttpError(429, '尝试次数过多，请稍后再试', 'RATE_LIMIT');
+      const ip = requestIp(req);
+      if (!authLimiter.allow(ip)) {
+        auditApi(req, ctx, pathname, 'auth.failed', 'denied', 'rate limited');
+        throw new HttpError(429, '尝试次数过多，请稍后再试', 'RATE_LIMIT');
+      }
       const body = await readJson<{ token?: string }>(req, 64 * 1024);
       const token = typeof body.token === 'string' ? body.token.trim() : '';
       if (!token || !timingSafeEqual(token, ctx.store.getToken())) {
+        auditApi(req, ctx, pathname, 'auth.failed', 'denied', 'invalid token');
         throw new HttpError(401, 'Token 不正确', 'UNAUTHORIZED');
       }
+      auditApi(req, ctx, pathname, 'auth.success', 'ok');
       json(res, 200, { ok: true, info: serverInfo(req, ctx) });
       return true;
     }
 
     if (!isAuthed(req, ctx.store)) {
+      auditApi(req, ctx, pathname, 'auth.failed', 'denied', 'missing or invalid token');
       throw new HttpError(401, '未授权', 'UNAUTHORIZED');
+    }
+
+    // Health checks and reads are unlimited; mutations share a per-IP budget.
+    if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS' && !writeLimiter.allow(requestIp(req))) {
+      auditApi(req, ctx, pathname, 'api.write_rate_limited', 'denied', 'rate limited');
+      throw new HttpError(429, '请求过于频繁，请稍后再试', 'RATE_LIMIT');
+    }
+
+    if (pathname === '/api/auth/rotate' && method === 'POST') {
+      try {
+        const token = await ctx.store.rotateToken();
+        ctx.closeSockets?.();
+        auditApi(req, ctx, pathname, 'auth.rotate', 'ok');
+        json(res, 200, { ok: true, token });
+        return true;
+      } catch (err) {
+        auditApi(req, ctx, pathname, 'auth.rotate', 'error', err instanceof Error ? err.message : 'rotate failed');
+        throw err;
+      }
     }
 
     if (pathname === '/api/info' && method === 'GET') {
@@ -143,6 +220,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
         agents: agentDefinitions,
       });
       ctx.hub.broadcast({ t: 'settings:update', settings });
+      auditApi(req, ctx, pathname, 'settings.update', 'ok');
       json(res, 200, { settings });
       return true;
     }
@@ -210,6 +288,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
           throw new HttpError(400, err instanceof Error ? err.message : '无法添加工作区', 'BAD_PATH');
         }
         ctx.hub.broadcast({ t: 'workspace:created', workspace });
+        auditApi(req, ctx, pathname, 'workspace.add', 'ok', workspace.name);
         json(res, 201, workspace);
         return true;
       }
@@ -222,7 +301,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       if (!workspace) throw new HttpError(404, '工作区不存在', 'NOT_FOUND');
       for (const session of ctx.sessions.list(id)) {
         try {
-          ctx.sessions.remove(session.id);
+          await ctx.sessions.remove(session.id);
         } catch {
           /* ignore */
         }
@@ -230,6 +309,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       ctx.store.removeWorkspace(id);
       invalidateFileList(workspace.root);
       ctx.hub.broadcast({ t: 'workspace:removed', workspaceId: id });
+      auditApi(req, ctx, pathname, 'workspace.remove', 'ok', workspace.name);
       json(res, 200, { ok: true });
       return true;
     }
@@ -265,7 +345,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       }
     }
 
-    const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)(?:\/(restart|kill|input|clear-agent))?$/);
+    const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)(?:\/(restart|kill|input|clear-agent|snapshot))?$/);
     if (sessionMatch) {
       const id = decodeURIComponent(sessionMatch[1]);
       const action = sessionMatch[2];
@@ -282,10 +362,18 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
         return true;
       }
       if (!action && method === 'DELETE') {
-        const { workspaceId } = ctx.sessions.remove(id);
+        const { workspaceId } = await ctx.sessions.remove(id);
         const layout = ctx.store.getLayout(workspaceId);
         ctx.hub.broadcast({ t: 'layout:update', layout });
+        auditApi(req, ctx, pathname, 'session.remove', 'ok', id);
         json(res, 200, { ok: true });
+        return true;
+      }
+      if (action === 'snapshot' && method === 'GET') {
+        const session = ctx.sessions.get(id);
+        if (!session) throw new HttpError(404, '会话不存在', 'NOT_FOUND');
+        const snapshot = await session.snapshot(session.cols, session.rows);
+        json(res, 200, { ...snapshot, meta: session.meta() });
         return true;
       }
       if (action === 'restart' && method === 'POST') {
@@ -298,6 +386,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
         return true;
       }
       if (action === 'kill' && method === 'POST') {
+        auditApi(req, ctx, pathname, 'session.kill', 'ok', id);
         json(res, 200, ctx.sessions.kill(id));
         return true;
       }
@@ -384,6 +473,76 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       return true;
     }
 
+    if (pathname === '/api/fs/mkdir' && method === 'POST') {
+      const body = await readJson<{ workspace?: string; path?: string }>(req, 64 * 1024);
+      const workspace = requireWorkspace(ctx, body.workspace || null);
+      if (typeof body.path !== 'string') throw new HttpError(400, '缺少路径', 'BAD_PATH');
+      json(res, 200, { ok: true, ...(await makeDirectory(workspace.root, body.path)) });
+      return true;
+    }
+
+    if (pathname === '/api/fs/touch' && method === 'POST') {
+      const body = await readJson<{ workspace?: string; path?: string }>(req, 64 * 1024);
+      const workspace = requireWorkspace(ctx, body.workspace || null);
+      if (typeof body.path !== 'string') throw new HttpError(400, '缺少路径', 'BAD_PATH');
+      json(res, 200, { ok: true, ...(await touchFile(workspace.root, body.path)) });
+      return true;
+    }
+
+    if (pathname === '/api/fs/rename' && method === 'POST') {
+      const body = await readJson<{ workspace?: string; from?: string; to?: string }>(req, 64 * 1024);
+      const workspace = requireWorkspace(ctx, body.workspace || null);
+      if (typeof body.from !== 'string' || typeof body.to !== 'string') {
+        throw new HttpError(400, '缺少路径', 'BAD_PATH');
+      }
+      json(res, 200, { ok: true, ...(await renameEntry(workspace.root, body.from, body.to)) });
+      return true;
+    }
+
+    if (pathname === '/api/fs' && method === 'DELETE') {
+      const body = await readJson<{ workspace?: string; path?: string; recursive?: boolean }>(req, 64 * 1024);
+      const workspace = requireWorkspace(ctx, body.workspace || null);
+      if (typeof body.path !== 'string') throw new HttpError(400, '缺少路径', 'BAD_PATH');
+      json(res, 200, { ok: true, ...(await deleteEntry(workspace.root, body.path, body.recursive === true)) });
+      return true;
+    }
+
+    if (pathname === '/api/fs/upload' && method === 'POST') {
+      const workspace = requireWorkspace(ctx, url.searchParams.get('workspace'));
+      const dir = url.searchParams.get('path') || '';
+      const declaredRaw = getHeader(req, 'content-length');
+      const declared = declaredRaw ? Number(declaredRaw) : NaN;
+      const limit = maxUploadBytes();
+      if (Number.isFinite(declared) && declared > limit) {
+        res.setHeader('connection', 'close');
+        throw new HttpError(413, '文件超过上传大小限制', 'TOO_LARGE', { maxBytes: limit });
+      }
+      const result = await uploadFile(workspace.root, dir, url.searchParams.get('name') || '', req, {
+        maxBytes: limit,
+        overwrite: url.searchParams.get('overwrite') === '1',
+      });
+      json(res, 200, { ok: true, ...result });
+      return true;
+    }
+
+    if (pathname === '/api/fs/download' && method === 'GET') {
+      const workspace = requireWorkspace(ctx, url.searchParams.get('workspace'));
+      const target = await resolveDownloadTarget(workspace.root, url.searchParams.get('path') || '');
+      res.writeHead(200, {
+        'content-type': target.mime,
+        'content-length': String(target.size),
+        'last-modified': new Date(target.mtime).toUTCString(),
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+        'content-disposition': contentDisposition(target.name),
+      });
+      const stream = fs.createReadStream(target.abs);
+      stream.on('error', () => res.destroy());
+      res.on('close', () => stream.destroy());
+      stream.pipe(res);
+      return true;
+    }
+
     if (pathname === '/api/fs/find' && method === 'GET') {
       const workspace = requireWorkspace(ctx, url.searchParams.get('workspace'));
       const q = url.searchParams.get('q') || '';
@@ -434,8 +593,43 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       return true;
     }
 
+    if (pathname === '/api/git/branches' && method === 'GET') {
+      const workspace = requireWorkspace(ctx, url.searchParams.get('workspace'));
+      json(res, 200, await gitBranches(workspace.root));
+      return true;
+    }
+
+    if (pathname === '/api/git/log' && method === 'GET') {
+      const workspace = requireWorkspace(ctx, url.searchParams.get('workspace'));
+      const limit = Number(url.searchParams.get('limit') || 20);
+      json(res, 200, await gitLog(workspace.root, limit));
+      return true;
+    }
+
+    if (pathname === '/api/git/show' && method === 'GET') {
+      const workspace = requireWorkspace(ctx, url.searchParams.get('workspace'));
+      json(res, 200, await gitShow(workspace.root, url.searchParams.get('rev')));
+      return true;
+    }
+
+    if (pathname === '/api/git/hunks' && method === 'GET') {
+      const workspace = requireWorkspace(ctx, url.searchParams.get('workspace'));
+      const rel = url.searchParams.get('path') || '';
+      const staged = url.searchParams.get('staged') === '1';
+      json(res, 200, await gitHunks(workspace.root, rel, staged));
+      return true;
+    }
+
     if (pathname.startsWith('/api/git/') && method === 'POST') {
-      const body = await readJson<{ workspace?: string; paths?: unknown; message?: string }>(req);
+      const body = await readJson<{
+        workspace?: string;
+        paths?: unknown;
+        message?: string;
+        branch?: unknown;
+        path?: unknown;
+        index?: unknown;
+        patch?: unknown;
+      }>(req);
       const workspace = requireWorkspace(ctx, body.workspace || null);
       if (pathname === '/api/git/stage') {
         await gitStage(workspace.root, body.paths);
@@ -447,6 +641,26 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
         return true;
       } else if (pathname === '/api/git/discard') {
         await gitDiscard(workspace.root, body.paths);
+      } else if (pathname === '/api/git/switch') {
+        const status = await gitSwitch(workspace.root, body.branch);
+        json(res, 200, { ok: true, status });
+        return true;
+      } else if (pathname === '/api/git/stage-hunk') {
+        await gitStageHunk(workspace.root, body.path, { index: body.index, patch: body.patch });
+      } else if (pathname === '/api/git/unstage-hunk') {
+        await gitUnstageHunk(workspace.root, body.path, { index: body.index, patch: body.patch });
+      } else if (pathname === '/api/git/fetch') {
+        const output = await gitFetch(workspace.root);
+        json(res, 200, { ok: true, output, status: await gitStatus(workspace.root, true) });
+        return true;
+      } else if (pathname === '/api/git/pull') {
+        const output = await gitPull(workspace.root);
+        json(res, 200, { ok: true, output, status: await gitStatus(workspace.root, true) });
+        return true;
+      } else if (pathname === '/api/git/push') {
+        const output = await gitPush(workspace.root);
+        json(res, 200, { ok: true, output, status: await gitStatus(workspace.root, true) });
+        return true;
       } else {
         return false;
       }
@@ -474,6 +688,14 @@ function requireAgentList(value: unknown) {
     if (!result.ok) throw badAgent(result.field);
     return result.value;
   });
+}
+
+function contentDisposition(filename: string): string {
+  const ascii = filename
+    .replace(/[\r\n]/g, '_')
+    .replace(/[^\x20-\x7e]/g, '_')
+    .replace(/["\\]/g, '_');
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
 }
 
 function requireWorkspace(ctx: ApiContext, id: string | null) {

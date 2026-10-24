@@ -1,5 +1,5 @@
-import type { AppSettings } from '@shared/types';
-import { DEFAULT_SHORTCUTS } from '@shared/shortcuts';
+import type { AppSettings } from './types.ts';
+import { DEFAULT_SHORTCUTS } from './shortcuts.ts';
 
 export const DEFAULT_LANGUAGE = 'zh-CN';
 

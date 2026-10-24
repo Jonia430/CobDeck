@@ -14,6 +14,7 @@ import {
   Copy,
   Eraser,
   GripVertical,
+  MoreHorizontal,
   Pencil,
   Power,
   RotateCcw,
@@ -25,6 +26,7 @@ import {
 import type { TermServerMessage } from '@shared/types';
 import { api, wsUrl } from '../lib/api';
 import { translateError } from '../lib/i18n';
+import { useLongPress } from '../lib/hooks';
 import { matchesChord } from '../lib/keys';
 import { STATUS, duration, shortDuration } from '../lib/format';
 import { getLanguage, t } from '../lib/t';
@@ -91,6 +93,9 @@ export function TerminalPane({
   const now = useNow(1000);
 
   const hostRef = useRef<HTMLDivElement>(null);
+  const paneRootRef = useRef<HTMLDivElement>(null);
+  const paneHeadRef = useRef<HTMLDivElement>(null);
+  const paneNameRef = useRef<HTMLSpanElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
@@ -106,7 +111,58 @@ export function TerminalPane({
   const [swapOver, setSwapOver] = useState(false);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState('');
-  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    touch: boolean;
+    returnFocus: HTMLElement | null;
+  } | null>(null);
+  const beginRenameRef = useRef<() => void>(() => {});
+
+  const openPaneMenu = (x: number, y: number, touch: boolean) => {
+    const active = document.activeElement as HTMLElement | null;
+    const returnFocus =
+      active && paneRootRef.current?.contains(active) ? active : paneNameRef.current;
+    focusPane(paneId);
+    setContextMenu({ x, y, touch, returnFocus });
+  };
+  const openPaneMenuRef = useRef(openPaneMenu);
+  openPaneMenuRef.current = openPaneMenu;
+
+  // Touch / pen long press on the pane title only. The xterm body is untouched,
+  // so terminal text selection and the browser paste callout keep working.
+  const longPress = useLongPress({
+    onLongPress: ({ x, y, target }) => {
+      if (!paneRootRef.current?.contains(target)) return;
+      paneNameRef.current?.focus({ preventScroll: true });
+      openPaneMenuRef.current(x, y, true);
+    },
+  });
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (event.ctrlKey || event.altKey || event.metaKey) return;
+      const root = paneRootRef.current;
+      const active = document.activeElement as HTMLElement | null;
+      if (!root || !active || !root.contains(active)) return;
+      if (active.closest('.term-search, .pane-name-input, .popmenu, .modal-backdrop, .palette-backdrop, .settings-screen')) return;
+      if (event.key === 'F2') {
+        event.preventDefault();
+        event.stopPropagation();
+        beginRenameRef.current();
+        return;
+      }
+      if ((event.key === 'F10' && event.shiftKey) || event.key === 'ContextMenu') {
+        event.preventDefault();
+        event.stopPropagation();
+        const rect = paneHeadRef.current?.getBoundingClientRect();
+        openPaneMenuRef.current((rect?.left ?? 16) + 12, (rect?.bottom ?? 120) + 2, false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, []);
 
   const sendInput = (text: string) => {
     if (!text) return;
@@ -140,7 +196,12 @@ export function TerminalPane({
       macOptionIsMeta: true,
       rightClickSelectsWord: true,
       convertEol: false,
-      smoothScrollDuration: 80,
+      smoothScrollDuration:
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches
+          ? 0
+          : 80,
     });
     const fit = new FitAddon();
     const search = new SearchAddon();
@@ -316,6 +377,8 @@ export function TerminalPane({
       if (!term) return;
       const activeEl = document.activeElement as HTMLElement | null;
       if (activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable)) return;
+      // Keyboard tab navigation keeps focus in the tab strip; do not steal it.
+      if (activeEl?.closest('.tabstrip, .popmenu')) return;
       term.focus();
     }, 30);
     return () => clearTimeout(timer);
@@ -420,6 +483,15 @@ export function TerminalPane({
     setSwapOver(false);
   };
 
+  // Defined before the early return so keyboard handlers and the menu always
+  // have a stable "begin rename" entry point.
+  const beginRename = () => {
+    setNameDraft(paneTitle?.trim() || session?.name || '');
+    renameCancelled.current = false;
+    setEditingName(true);
+  };
+  beginRenameRef.current = beginRename;
+
   if (!session) {
     return (
       <div className="pane pane-missing">
@@ -445,12 +517,6 @@ export function TerminalPane({
       : session.command || 'interactive shell';
   const isExited = session.status === 'exited' || session.status === 'error';
   const displayName = paneTitle?.trim() || session.name;
-
-  const beginRename = () => {
-    setNameDraft(displayName);
-    renameCancelled.current = false;
-    setEditingName(true);
-  };
 
   const finishRename = () => {
     if (renameCancelled.current) {
@@ -576,13 +642,16 @@ export function TerminalPane({
 
   return (
     <div
+      ref={paneRootRef}
       className={`pane ${active ? 'active' : ''} ${swapOver ? 'swap-over' : ''}`}
       onPointerDown={() => focusPane(paneId)}
       onContextMenuCapture={(event) => {
+        // A long press on the pane title already opened the menu; swallow the
+        // duplicate context menu without blocking normal right-click menus.
+        if (longPress.suppressContextMenu(event)) return;
         event.preventDefault();
         event.stopPropagation();
-        focusPane(paneId);
-        setContextMenu({ x: event.clientX, y: event.clientY });
+        openPaneMenu(event.clientX, event.clientY, false);
       }}
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
@@ -591,7 +660,7 @@ export function TerminalPane({
         onDropSwap(event);
       }}
     >
-      <div className="pane-head">
+      <div className="pane-head" ref={paneHeadRef}>
         <span className="pane-grip" draggable title={t('拖动到另一个窗格以交换')} onDragStart={(event) => {
           event.dataTransfer.setData('application/x-hive-pane', paneId);
           event.dataTransfer.effectAllowed = 'move';
@@ -603,6 +672,7 @@ export function TerminalPane({
           <input
             className="pane-name-input"
             autoFocus
+            aria-label={t('重命名窗格')}
             value={nameDraft}
             onChange={(event) => setNameDraft(event.target.value)}
             onBlur={finishRename}
@@ -611,11 +681,13 @@ export function TerminalPane({
               if (event.key === 'Enter') {
                 event.preventDefault();
                 finishRename();
+                requestAnimationFrame(() => termRef.current?.focus());
               }
               if (event.key === 'Escape') {
                 event.preventDefault();
                 renameCancelled.current = true;
                 setEditingName(false);
+                requestAnimationFrame(() => paneNameRef.current?.focus({ preventScroll: true }));
               }
             }}
             placeholder={session.name}
@@ -623,12 +695,15 @@ export function TerminalPane({
           />
         ) : (
           <span
+            ref={paneNameRef}
             className="pane-name"
-            title={t('{name} · 双击重命名 / 右键菜单', { name: displayName })}
+            tabIndex={-1}
+            title={t('{name} · 双击、长按或右键菜单重命名', { name: displayName })}
             onDoubleClick={(event) => {
               event.stopPropagation();
               beginRename();
             }}
+            {...longPress.handlers}
           >
             {displayName}
           </span>
@@ -645,7 +720,7 @@ export function TerminalPane({
         <span className={`pane-status status-pill status-text-${session.status}`} title={t(meta.description)}>
           {t(meta.label)}
         </span>
-        <span className="pane-title" title={title}>
+        <span className="pane-title" title={title} {...longPress.handlers}>
           {title}
         </span>
         <span className="pane-spacer" />
@@ -655,14 +730,40 @@ export function TerminalPane({
           </span>
         ) : null}
         <span className="pane-elapsed mono">{shortDuration(elapsed)}</span>
+        <span
+          className="touch-more"
+          aria-hidden="true"
+          onClick={(event) => {
+            event.stopPropagation();
+            const rect = paneHeadRef.current?.getBoundingClientRect();
+            openPaneMenu((rect?.left ?? 16) + 12, (rect?.bottom ?? 120) + 2, true);
+          }}
+        >
+          <MoreHorizontal size={14} />
+        </span>
         <div className="pane-actions">
-          <button className="icon-btn tiny" title={t('向右分屏（新 shell）')} onClick={() => split('row')}>
+          <button
+            className="icon-btn tiny"
+            title={t('向右分屏（新 shell）')}
+            aria-label={t('向右分屏（新 shell）')}
+            onClick={() => split('row')}
+          >
             <SplitSquareHorizontal size={13} />
           </button>
-          <button className="icon-btn tiny" title={t('向下分屏（新 shell）')} onClick={() => split('col')}>
+          <button
+            className="icon-btn tiny"
+            title={t('向下分屏（新 shell）')}
+            aria-label={t('向下分屏（新 shell）')}
+            onClick={() => split('col')}
+          >
             <SplitSquareVertical size={13} />
           </button>
-          <button className="icon-btn tiny" title={t('关闭窗格')} onClick={() => closePane(paneId)}>
+          <button
+            className="icon-btn tiny"
+            title={t('关闭窗格')}
+            aria-label={t('关闭窗格')}
+            onClick={() => closePane(paneId)}
+          >
             <X size={13} />
           </button>
         </div>
@@ -680,6 +781,7 @@ export function TerminalPane({
             <Search size={13} />
             <input
               autoFocus
+              aria-label={t('在终端中查找')}
               value={searchText}
               placeholder={t('在终端中查找')}
               onChange={(event) => {
@@ -695,6 +797,8 @@ export function TerminalPane({
             <button
               className={`icon-btn tiny ${caseSensitive ? 'on' : ''}`}
               title={t('区分大小写')}
+              aria-label={t('区分大小写')}
+              aria-pressed={caseSensitive}
               onClick={() => {
                 setCaseSensitive((v) => !v);
                 doSearch(searchText, false);
@@ -702,13 +806,23 @@ export function TerminalPane({
             >
               <CaseSensitive size={14} />
             </button>
-            <button className="icon-btn tiny" title={t('上一个 (Shift+Enter)')} onClick={() => doSearch(searchText, true)}>
+            <button
+              className="icon-btn tiny"
+              title={t('上一个 (Shift+Enter)')}
+              aria-label={t('上一个 (Shift+Enter)')}
+              onClick={() => doSearch(searchText, true)}
+            >
               <ChevronUp size={14} />
             </button>
-            <button className="icon-btn tiny" title={t('下一个 (Enter)')} onClick={() => doSearch(searchText, false)}>
+            <button
+              className="icon-btn tiny"
+              title={t('下一个 (Enter)')}
+              aria-label={t('下一个 (Enter)')}
+              onClick={() => doSearch(searchText, false)}
+            >
               <ChevronDown size={14} />
             </button>
-            <button className="icon-btn tiny" title={t('关闭')} onClick={closeSearch}>
+            <button className="icon-btn tiny" title={t('关闭')} aria-label={t('关闭')} onClick={closeSearch}>
               <X size={14} />
             </button>
           </div>
@@ -720,17 +834,19 @@ export function TerminalPane({
           </div>
         ) : null}
         {isExited ? (
-          <div className="pane-exit">
+          <div className={`pane-exit ${session.recovery === 'snapshot' ? 'snapshot-exit' : ''}`}>
             <div className="pane-exit-card">
               <div className={`exit-icon ${session.status === 'error' ? 'error' : ''}`}>
                 <Power size={16} />
               </div>
               <div>
                 <strong>{session.status === 'error' ? t('进程异常退出') : t('进程已退出')}</strong>
-                <p>
-                  {session.exitCode !== null && session.exitCode !== undefined
-                    ? t('退出码 {code}', { code: session.exitCode })
-                    : t('服务器重启后，这个会话变为离线状态')}
+                <p className={session.recovery === 'snapshot' ? 'snapshot-recovered' : undefined}>
+                  {session.recovery === 'snapshot'
+                    ? t('已恢复历史画面，进程在服务端重启时结束')
+                    : session.exitCode !== null && session.exitCode !== undefined
+                      ? t('退出码 {code}', { code: session.exitCode })
+                      : t('服务器重启后，这个会话变为离线状态')}
                   <span className="exit-elapsed"> · {duration(elapsed)}</span>
                 </p>
               </div>
@@ -746,6 +862,9 @@ export function TerminalPane({
           items={paneMenuItems}
           x={contextMenu.x}
           y={contextMenu.y}
+          label={t('{name} · 窗格菜单', { name: displayName })}
+          touch={contextMenu.touch}
+          returnFocus={contextMenu.returnFocus}
           onClose={() => setContextMenu(null)}
         />
       ) : null}

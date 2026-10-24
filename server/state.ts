@@ -6,6 +6,7 @@ import type { AgentDefinition, AppSettings, Workspace, WorkspaceLayout } from '.
 import { mergeAgentDefinitions, normalizeAgentList, sanitizeAgentDefinition } from '../shared/agents.ts';
 import { DEFAULT_SHORTCUTS, normalizeShortcuts } from '../shared/shortcuts.ts';
 import { DEFAULT_LANGUAGE } from '../shared/settings.ts';
+import { generateToken, hardenFileMode } from './auth.ts';
 import { config } from './config.ts';
 import { log, sha1 } from './util.ts';
 
@@ -21,6 +22,10 @@ export interface PersistedSession {
   rows: number;
   /** Set when the session was started from a registered agent. */
   agentId?: string | null;
+  /** Relative path of the persisted ANSI snapshot, e.g. snapshots/s_x.ansi. */
+  snapshotFile?: string;
+  /** Timestamp of the last snapshot write that was recorded in state.json. */
+  snapshotAt?: number;
 }
 
 interface PersistedState {
@@ -49,6 +54,7 @@ export class Store {
   private saveTimer: NodeJS.Timeout | null = null;
   private saving: Promise<void> | null = null;
   private dirty = false;
+  private aclWarned = false;
 
   constructor(dir = config.stateDir) {
     this.dir = dir;
@@ -57,6 +63,7 @@ export class Store {
 
   async load(): Promise<void> {
     await fsp.mkdir(this.dir, { recursive: true });
+    await this.hardenExistingStateFiles();
     let raw: string | null = null;
     try {
       raw = await fsp.readFile(this.statePath, 'utf8');
@@ -98,7 +105,7 @@ export class Store {
     } else if (this.state.token) {
       this.token = this.state.token;
     } else {
-      this.token = crypto.randomBytes(32).toString('base64url');
+      this.token = generateToken();
     }
     this.state.token = this.token;
 
@@ -119,12 +126,48 @@ export class Store {
     await this.flush();
   }
 
+  /**
+   * Rotate the access token: old HTTP and WS credentials stop matching as soon
+   * as `this.token` is replaced, before either file is written. Both files are
+   * replaced atomically (write temp + rename) with 0600 on POSIX.
+   */
+  async rotateToken(): Promise<string> {
+    this.token = generateToken();
+    this.state.token = this.token;
+    this.dirty = true;
+    await this.writeTokenFile();
+    await this.flush();
+    return this.token;
+  }
+
+  private async hardenExistingStateFiles(): Promise<void> {
+    if (process.platform === 'win32') {
+      if (!this.aclWarned) {
+        this.aclWarned = true;
+        log(
+          `[安全提示] Windows 无法设置 POSIX 0600 权限；请确认状态目录 ${this.dir} 仅当前用户可访问（ACL 由文件系统继承）。`,
+        );
+      }
+      return;
+    }
+    await hardenFileMode(this.statePath);
+    await hardenFileMode(path.join(this.dir, 'token'));
+  }
+
   private async writeTokenFile(): Promise<void> {
     const tokenPath = path.join(this.dir, 'token');
+    const tmp = path.join(this.dir, `.token-${process.pid}-${Date.now()}`);
     try {
-      await fsp.writeFile(tokenPath, this.token + '\n', { mode: 0o600 });
-      await fsp.chmod(tokenPath, 0o600).catch(() => {});
+      await fsp.writeFile(tmp, this.token + '\n', { mode: 0o600 });
+      try {
+        await fsp.rename(tmp, tokenPath);
+      } catch {
+        await fsp.rm(tokenPath, { force: true }).catch(() => {});
+        await fsp.rename(tmp, tokenPath);
+      }
+      await hardenFileMode(tokenPath);
     } catch (err) {
+      await fsp.rm(tmp, { force: true }).catch(() => {});
       log('无法写入 token 文件:', err);
     }
   }
@@ -320,6 +363,7 @@ export class Store {
         await fsp.rm(this.statePath, { force: true }).catch(() => {});
         await fsp.rename(tmp, this.statePath);
       }
+      await hardenFileMode(this.statePath);
     })();
     try {
       await this.saving;

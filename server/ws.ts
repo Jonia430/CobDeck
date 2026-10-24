@@ -2,6 +2,8 @@ import type { IncomingMessage, Server } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { TermClientMessage, TermServerMessage } from '../shared/types.ts';
+import { audit, checkRequestAuthority, clientIp } from './auth.ts';
+import { config } from './config.ts';
 import type { EventHub } from './events.ts';
 import { errorMessage, negotiateLanguage } from './i18n.ts';
 import type { SessionManager, TermConnection } from './sessions.ts';
@@ -50,7 +52,32 @@ export function setupWebSockets(server: Server, store: Store, sessions: SessionM
       reject(socket, 404, 'NOT_FOUND', language);
       return;
     }
+    const authorityError = checkRequestAuthority(req, {
+      remote: config.remote,
+      allowedOrigins: config.allowedOrigins,
+      listenHost: config.host,
+    });
+    if (authorityError) {
+      audit({
+        event: 'ws.rejected',
+        result: 'denied',
+        ip: clientIp(req, config.trustProxy),
+        method: 'GET',
+        path: url.pathname,
+        detail: authorityError,
+      });
+      reject(socket, 403, 'BAD_ORIGIN', language);
+      return;
+    }
     if (!authToken(url, store)) {
+      audit({
+        event: 'auth.failed',
+        result: 'denied',
+        ip: clientIp(req, config.trustProxy),
+        method: 'GET',
+        path: url.pathname,
+        detail: 'ws unauthorized',
+      });
       reject(socket, 401, 'UNAUTHORIZED', language);
       return;
     }
@@ -97,6 +124,23 @@ export function setupWebSockets(server: Server, store: Store, sessions: SessionM
 
   wss.on('close', () => clearInterval(heartbeat));
   return wss;
+}
+
+/**
+ * Close every live WebSocket after a token rotation. Old credentials are
+ * already invalid, so reconnecting clients must present the new token.
+ */
+export function closeAllWebSockets(wss: WebSocketServer, hub: EventHub): void {
+  for (const client of wss.clients) {
+    try {
+      client.close(4401, 'token rotated');
+    } catch {
+      /* socket already gone */
+    }
+  }
+  // The event hub may still reference sockets that were not in wss.clients
+  // yet; close those with the same code so clients can tell this apart.
+  hub.closeAll(4401, 'token rotated');
 }
 
 function handleTerm(ws: WebSocket, sessionId: string, sessions: SessionManager, language: string): void {

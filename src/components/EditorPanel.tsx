@@ -17,6 +17,7 @@ import { activeEditor, useApp, type EditorTab } from '../store';
 import { CodeEditor } from './CodeEditor';
 import { DiffView } from './DiffView';
 import { ErrorBox, FileGlyph, Spinner } from './common';
+import { HunkList } from './HunkList';
 
 export function EditorPanel() {
   const editors = useApp((s) => s.editors);
@@ -148,6 +149,8 @@ export function EditorPanel() {
   const title = baseName(editor.path);
   const dir = dirName(editor.path);
   const isDiff = editor.kind === 'diff';
+  const commit = editor.commit ?? null;
+  const headerTitle = commit?.shortHash || title;
   const actualWidth = dragWidth ?? width;
   const canSave = !isDiff && !!file && !file.binary;
 
@@ -210,33 +213,47 @@ export function EditorPanel() {
           {isDiff ? <GitCompareArrows size={16} className="glyph" /> : <FileGlyph name={title} size={16} />}
           <div className="editor-title-block">
             <div className="editor-title-row">
-              <span className="editor-title">{title}</span>
+              <span className="editor-title">{headerTitle}</span>
               {isDiff ? (
-                <span className={`editor-badge ${diff?.staged ? 'staged' : ''}`}>
-                  {diff?.staged ? 'STAGED' : 'UNSTAGED'} DIFF
+                <span className={`editor-badge ${!commit && diff?.staged ? 'staged' : ''}`}>
+                  {commit ? 'COMMIT DIFF' : diff?.staged ? 'STAGED DIFF' : 'UNSTAGED DIFF'}
                 </span>
               ) : null}
               {editor.dirty ? <span className="editor-badge dirty">{t('未保存')}</span> : null}
             </div>
             <div className="editor-subtitle mono" title={editor.path}>
-              {dir ? <span className="editor-dir">{dir}/</span> : null}
-              {title}
-              {file ? (
+              {commit ? (
                 <>
+                  <span className="mono">{commit.hash.slice(0, 10)}</span>
                   <span className="editor-dot">·</span>
-                  {t('{count} 行', { count: file.lineCount })}
+                  <span className="git-workflow-editor-subject">{commit.subject}</span>
                   <span className="editor-dot">·</span>
-                  {bytes(file.size)}
+                  {commit.author}
                   <span className="editor-dot">·</span>
-                  {file.language}
+                  {commit.date.replace('T', ' ').slice(0, 16)}
                 </>
-              ) : null}
-              {diff ? (
+              ) : (
                 <>
-                  <span className="editor-dot">·</span>
-                  {diff.staged ? t('已暂存') : t('工作区（未暂存）')}
+                  {dir ? <span className="editor-dir">{dir}/</span> : null}
+                  {title}
+                  {file ? (
+                    <>
+                      <span className="editor-dot">·</span>
+                      {t('{count} 行', { count: file.lineCount })}
+                      <span className="editor-dot">·</span>
+                      {bytes(file.size)}
+                      <span className="editor-dot">·</span>
+                      {file.language}
+                    </>
+                  ) : null}
+                  {diff ? (
+                    <>
+                      <span className="editor-dot">·</span>
+                      {diff.staged ? t('已暂存') : t('工作区（未暂存）')}
+                    </>
+                  ) : null}
                 </>
-              ) : null}
+              )}
             </div>
           </div>
         </div>
@@ -245,6 +262,7 @@ export function EditorPanel() {
             <button
               className="icon-btn"
               title={t('保存 (Ctrl+S)')}
+              aria-label={t('保存 (Ctrl+S)')}
               disabled={!editor.dirty}
               onClick={() => void save(editor)}
             >
@@ -254,11 +272,17 @@ export function EditorPanel() {
           <button
             className="icon-btn"
             title={fullscreen ? t('退出全屏 (Esc)') : t('全屏查看')}
+            aria-label={fullscreen ? t('退出全屏 (Esc)') : t('全屏查看')}
             onClick={() => setFullscreen(!fullscreen)}
           >
             {fullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
           </button>
-          <button className="icon-btn" title={t('关闭')} onClick={() => void requestClose(editor)}>
+          <button
+            className="icon-btn"
+            title={t('关闭')}
+            aria-label={t('关闭')}
+            onClick={() => void requestClose(editor)}
+          >
             <X size={16} />
           </button>
         </div>
@@ -283,6 +307,14 @@ export function EditorPanel() {
         {!editor.loading && !editor.error && isDiff && diff ? (
           <div className="editor-diff">
             {diff.truncated ? <div className="editor-notice">{t('Diff 过长，仅显示前 2 MB。')}</div> : null}
+            {!commit && workspaceId ? (
+              <HunkList
+                workspaceId={workspaceId}
+                path={editor.path}
+                staged={!!diff.staged}
+                onApplied={() => void reloadEditor()}
+              />
+            ) : null}
             <DiffView diff={diff.diff} binary={diff.binary} />
           </div>
         ) : null}

@@ -5,6 +5,7 @@ import type {
   DiscoveredAgent,
   EventMessage,
   FileContent,
+  GitCommitDiff,
   GitDiff,
   LayoutNode,
   SessionMeta,
@@ -30,8 +31,16 @@ export interface EditorReveal {
   nonce: number;
 }
 
+export interface EditorCommitInfo {
+  hash: string;
+  shortHash: string;
+  author: string;
+  date: string;
+  subject: string;
+}
+
 export interface EditorTab {
-  /** Stable key: `file:<path>` or `diff:<path>:<staged>`. */
+  /** Stable key: `file:<path>`, `diff:<path>:<staged>` or `commit:<rev>`. */
   id: string;
   kind: 'file' | 'diff';
   path: string;
@@ -40,6 +49,8 @@ export interface EditorTab {
   error: string | null;
   file: FileContent | null;
   diff: GitDiff | null;
+  /** Set when the diff belongs to a historical commit instead of the index. */
+  commit?: EditorCommitInfo | null;
   readonly: boolean;
   dirty: boolean;
   /** Current buffer, including unsaved edits, so tab switches keep them. */
@@ -161,6 +172,7 @@ export interface AppState {
   boot: () => Promise<void>;
   login: (token: string) => Promise<void>;
   logout: () => void;
+  rotateToken: () => Promise<string>;
 
   connectEvents: () => void;
   refreshWorkspaces: () => Promise<void>;
@@ -190,6 +202,7 @@ export interface AppState {
   openFile: (path: string, reveal?: { line?: number; column?: number; length?: number }) => Promise<void>;
   openDiff: (path: string, staged: boolean) => Promise<void>;
   activateEditor: (id: string) => void;
+  openCommitDiff: (rev: string) => Promise<void>;
   reloadEditor: (id?: string) => Promise<void>;
   closeEditor: (id?: string) => void;
   saveEditor: (id: string, text: string, force?: boolean) => Promise<void>;
@@ -223,6 +236,8 @@ export interface AppState {
   resolveConfirm: (value: boolean) => void;
   patchSession: (meta: SessionMeta) => void;
   updateWorkspaceCount: () => void;
+  /** Keep the editor in sync after a tree rename/delete; returns null when unaffected. */
+  handleFileTreeChange: (from: string, to: string | null, absPath?: string) => 'updated' | 'closed' | null;
 }
 
 /* ------------------------------ layout helpers ----------------------------- */
@@ -494,6 +509,18 @@ export const useApp = create<AppState>()((set, get) => ({
       socket: 'offline',
       booting: false,
     });
+  },
+
+  async rotateToken() {
+    const response = await api<{ token?: string }>('/api/auth/rotate', { method: 'POST' });
+    const token = typeof response.token === 'string' ? response.token : '';
+    if (!token) throw new Error(t('服务器没有返回新 token'));
+    setToken(token);
+    // The server closed every WS connection. Reconnect the event stream with
+    // the new token now; terminal panes retry on their own and pick it up.
+    get().connectEvents();
+    get().toast('success', t('Token 已轮换，其他设备需要重新登录'));
+    return token;
   },
 
   connectEvents() {
@@ -994,10 +1021,76 @@ export const useApp = create<AppState>()((set, get) => ({
     set({ activeEditorId: id });
   },
 
+  async openCommitDiff(rev) {
+    const state = get();
+    if (!state.activeWorkspaceId) return;
+    const id = `commit:${rev}`;
+    const existing = state.editors.find((tab) => tab.id === id);
+    if (existing) {
+      set({ activeEditorId: id });
+      return;
+    }
+    const tab: EditorTab = {
+      id,
+      kind: 'diff',
+      path: rev,
+      staged: false,
+      loading: true,
+      error: null,
+      file: null,
+      diff: null,
+      commit: null,
+      readonly: true,
+      dirty: false,
+      text: '',
+      reveal: null,
+    };
+    set({ editors: [...state.editors, tab], activeEditorId: id });
+    try {
+      const show = await api<GitCommitDiff>(
+        `/api/git/show?workspace=${encodeURIComponent(state.activeWorkspaceId)}&rev=${encodeURIComponent(rev)}`,
+      );
+      set((s) => ({
+        editors: s.editors.map((item) =>
+          item.id === id
+            ? {
+                ...item,
+                loading: false,
+                diff: {
+                  path: rev,
+                  staged: false,
+                  diff: show.diff,
+                  binary: show.binary,
+                  truncated: show.truncated,
+                },
+                commit: {
+                  hash: show.hash,
+                  shortHash: show.shortHash,
+                  author: show.author,
+                  date: show.date,
+                  subject: show.subject,
+                },
+              }
+            : item,
+        ),
+      }));
+    } catch (err) {
+      set((s) => ({
+        editors: s.editors.map((item) =>
+          item.id === id ? { ...item, loading: false, error: describeError(err) } : item,
+        ),
+      }));
+    }
+  },
+
   async reloadEditor(id) {
     const state = get();
     const target = id ? state.editors.find((tab) => tab.id === id) : activeEditor(state);
     if (!target || !state.activeWorkspaceId) return;
+    if (target.kind === 'diff' && target.commit) {
+      await get().openCommitDiff(target.commit.hash);
+      return;
+    }
     const patch = (next: Partial<EditorTab>) => {
       set((current) => ({
         editors: current.editors.map((tab) => (tab.id === target.id ? { ...tab, ...next } : tab)),
@@ -1297,6 +1390,55 @@ export const useApp = create<AppState>()((set, get) => ({
         w.id === state.activeWorkspaceId ? { ...w, sessionCount: state.sessions.length } : w,
       ),
     });
+  },
+
+  handleFileTreeChange(from, to, absPath) {
+    const state = get();
+    if (!state.editors.length) return null;
+    let changed: 'updated' | 'closed' | null = null;
+    const touchedActive = state.editors.find((tab) => tab.id === state.activeEditorId);
+    const editors: EditorTab[] = state.editors.flatMap((tab) => {
+      if (tab.kind !== 'file') return [tab];
+      if (tab.path !== from && !tab.path.startsWith(`${from}/`)) return [tab];
+      if (!to) {
+        changed = 'closed';
+        return [];
+      }
+      changed = 'updated';
+      const suffix = tab.path.slice(from.length);
+      const nextPath = to + suffix;
+      const sep = absPath && absPath.includes('\\') ? '\\' : '/';
+      const nextAbs = absPath ? absPath + suffix.split('/').join(sep) : tab.file?.absPath;
+      return [
+        {
+          ...tab,
+          id: `file:${nextPath}`,
+          path: nextPath,
+          file: tab.file ? { ...tab.file, path: nextPath, absPath: nextAbs || tab.file.absPath } : null,
+        },
+      ];
+    });
+    if (!changed) return null;
+    let activeEditorId = state.activeEditorId;
+    const activeWasTouched =
+      touchedActive?.kind === 'file' &&
+      (touchedActive.path === from || touchedActive.path.startsWith(`${from}/`));
+    if (activeWasTouched) {
+      if (!to) {
+        const index = state.editors.findIndex((tab) => tab.id === touchedActive.id);
+        activeEditorId = editors[Math.min(index, editors.length - 1)]?.id ?? null;
+      } else {
+        const suffix = touchedActive.path.slice(from.length);
+        const nextId = `file:${to}${suffix}`;
+        activeEditorId = editors.some((tab) => tab.id === nextId) ? nextId : (editors[0]?.id ?? null);
+      }
+    }
+    set({
+      editors,
+      activeEditorId,
+      editorFullscreen: editors.length ? state.editorFullscreen : false,
+    });
+    return changed;
   },
 }));
 

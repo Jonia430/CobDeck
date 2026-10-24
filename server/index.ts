@@ -3,13 +3,14 @@ import fsp from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { handleApi, type ApiContext } from './api.ts';
+import { applySecurityHeaders, audit, checkRequestAuthority, clientIp } from './auth.ts';
 import { config } from './config.ts';
 import { EventHub } from './events.ts';
 import { discoverLocales, errorMessage, negotiateLanguage } from './i18n.ts';
 import { SessionManager } from './sessions.ts';
 import { Store } from './state.ts';
 import { isInside, json, log, mimeFor } from './util.ts';
-import { setupWebSockets } from './ws.ts';
+import { closeAllWebSockets, setupWebSockets } from './ws.ts';
 
 // Populate the server-side error dictionaries from shared/locales. New locale
 // files are picked up here without code changes.
@@ -28,7 +29,7 @@ const sessions = new SessionManager(store, {
     hub.broadcast({ t: 'layout:update', layout: store.getLayout(workspaceId) });
   },
 });
-sessions.init();
+await sessions.init();
 
 const ctx: ApiContext = { store, sessions, hub, startedAt };
 
@@ -38,12 +39,52 @@ function headerValue(value: string | string[] | undefined): string {
 
 const server = http.createServer((req, res) => {
   void (async () => {
-    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    applySecurityHeaders(res);
+    let url: URL;
+    try {
+      url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    } catch {
+      res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('bad request');
+      return;
+    }
     const language = negotiateLanguage(
       headerValue(req.headers['x-hive-language']),
       headerValue(req.headers['accept-language']),
     );
-    if (url.pathname.startsWith('/api/')) {
+    const isApi = url.pathname.startsWith('/api/');
+    if (isApi) res.setHeader('cache-control', 'no-store');
+
+    const authorityError = checkRequestAuthority(req, {
+      remote: config.remote,
+      allowedOrigins: config.allowedOrigins,
+      listenHost: config.host,
+    });
+    if (authorityError) {
+      audit(
+        {
+          event: 'request.rejected',
+          result: 'denied',
+          ip: clientIp(req, config.trustProxy),
+          method: req.method,
+          path: url.pathname,
+          detail: authorityError,
+        },
+        [store.getToken()],
+      );
+      if (isApi) {
+        json(res, 403, {
+          error: errorMessage(language, 'BAD_ORIGIN', undefined, '请求来源不被允许'),
+          code: 'BAD_ORIGIN',
+        });
+      } else {
+        res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('forbidden');
+      }
+      return;
+    }
+
+    if (isApi) {
       const handled = await handleApi(req, res, url, ctx);
       if (!handled) {
         json(res, 404, {
@@ -62,6 +103,7 @@ const server = http.createServer((req, res) => {
 });
 
 const wss = setupWebSockets(server, store, sessions, hub);
+ctx.closeSockets = () => closeAllWebSockets(wss, hub);
 
 async function serveStatic(
   req: http.IncomingMessage,
@@ -185,6 +227,7 @@ async function shutdown(signal: string): Promise<void> {
   closing = true;
   log(`收到 ${signal}，正在关闭…`);
   try {
+    await sessions.flushSnapshots();
     sessions.disposeAll();
     hub.closeAll();
     wss.close();

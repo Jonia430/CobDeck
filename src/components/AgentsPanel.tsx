@@ -109,7 +109,12 @@ export function AgentsPanel() {
                 >
                   <Power size={12} /> {t('结束')}
                 </button>
-                <button className="icon-btn tiny danger-hover" title={t('移除会话')} onClick={() => void removeSession(session.id)}>
+                <button
+                  className="icon-btn tiny danger-hover"
+                  title={t('移除会话')}
+                  aria-label={t('移除会话')}
+                  onClick={() => void removeSession(session.id)}
+                >
                   <Trash2 size={12} />
                 </button>
               </div>

@@ -14,7 +14,7 @@ export function Dialogs() {
   );
 }
 
-function Modal({ children, onClose, wide }: { children: React.ReactNode; onClose: () => void; wide?: boolean }) {
+export function Modal({ children, onClose, wide }: { children: React.ReactNode; onClose: () => void; wide?: boolean }) {
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
       if (event.key === 'Escape') onClose();
@@ -62,7 +62,7 @@ function AddWorkspaceDialog() {
             <div className="dialog-eyebrow">WORKSPACE</div>
             <h2>{t('添加工作区')}</h2>
           </div>
-          <button type="button" className="icon-btn" onClick={closeDialog}>
+          <button type="button" className="icon-btn" onClick={closeDialog} aria-label={t('关闭')}>
             <X size={16} />
           </button>
         </div>

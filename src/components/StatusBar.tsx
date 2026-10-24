@@ -20,7 +20,19 @@ export function StatusBar() {
   return (
     <footer className="statusbar">
       <div className="status-left">
-        <span className={`socket-dot ${socket}`}>{socket === 'online' ? <Wifi size={11} /> : <WifiOff size={11} />}</span>
+        <span
+          className={`socket-dot ${socket}`}
+          role="img"
+          aria-label={
+            socket === 'online'
+              ? t('事件流已连接')
+              : socket === 'connecting'
+                ? t('正在连接事件流')
+                : t('事件流已断开，正在重试')
+          }
+        >
+          {socket === 'online' ? <Wifi size={11} aria-hidden="true" /> : <WifiOff size={11} aria-hidden="true" />}
+        </span>
         <span className="mono">{info?.hostname || 'offline'}</span>
         <span className="status-sep">/</span>
         <span className="mono status-path" title={workspace?.root}>
@@ -48,11 +60,21 @@ export function StatusBar() {
         {waiting ? <span className="status-chip attention">{t('{n} 待确认', { n: waiting })}</span> : null}
         {working ? <span className="status-chip live">{t('{n} 活跃', { n: working })}</span> : null}
         <span className="font-controls">
-          <button className="icon-btn tiny" title={t('缩小字号')} onClick={() => setFontSize(fontSize - 1)}>
+          <button
+            className="icon-btn tiny"
+            title={t('缩小字号')}
+            aria-label={t('缩小字号')}
+            onClick={() => setFontSize(fontSize - 1)}
+          >
             <Minus size={11} />
           </button>
           <span className="mono font-size">{fontSize}px</span>
-          <button className="icon-btn tiny" title={t('放大字号')} onClick={() => setFontSize(fontSize + 1)}>
+          <button
+            className="icon-btn tiny"
+            title={t('放大字号')}
+            aria-label={t('放大字号')}
+            onClick={() => setFontSize(fontSize + 1)}
+          >
             <Plus size={11} />
           </button>
         </span>

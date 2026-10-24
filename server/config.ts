@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseAllowedOrigins } from './auth.ts';
 
 const projectRoot = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const pkg = JSON.parse(fs.readFileSync(path.join(projectRoot, 'package.json'), 'utf8')) as {
@@ -37,6 +38,11 @@ function resolveShellDefault(): string {
   return process.env.SHELL || '/bin/bash';
 }
 
+/** HIVE_TRUST_PROXY=1 opts into X-Forwarded-For; any other value keeps it untrusted. */
+function resolveTrustProxy(): boolean {
+  return process.env.HIVE_TRUST_PROXY === '1';
+}
+
 export interface Config {
   name: string;
   version: string;
@@ -50,6 +56,10 @@ export interface Config {
   seedRoot: string;
   tokenOverride?: string;
   remote: boolean;
+  /** HIVE_ALLOWED_ORIGINS: comma separated browser origins or bare hosts. */
+  allowedOrigins: string[];
+  /** HIVE_TRUST_PROXY=1: read X-Forwarded-For for rate limits and audit IPs. */
+  trustProxy: boolean;
 }
 
 const host = arg('host') || process.env.HIVE_HOST || '127.0.0.1';
@@ -68,6 +78,8 @@ export const config: Config = {
   seedRoot: path.resolve(process.env.HIVE_WORKSPACE || process.cwd()),
   tokenOverride: process.env.HIVE_TOKEN,
   remote: host !== '127.0.0.1' && host !== 'localhost' && host !== '::1',
+  allowedOrigins: parseAllowedOrigins(process.env.HIVE_ALLOWED_ORIGINS),
+  trustProxy: resolveTrustProxy(),
 };
 
 export const isWindows = process.platform === 'win32';

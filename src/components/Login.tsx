@@ -51,6 +51,8 @@ export function Login() {
               className="icon-btn"
               onClick={() => setReveal((v) => !v)}
               title={reveal ? t('隐藏') : t('显示')}
+              aria-label={reveal ? t('隐藏') : t('显示')}
+              aria-pressed={reveal}
             >
               {reveal ? <EyeOff size={15} /> : <Eye size={15} />}
             </button>
