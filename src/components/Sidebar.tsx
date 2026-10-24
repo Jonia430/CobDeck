@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Boxes,
@@ -21,12 +21,15 @@ import {
 import type { SessionMeta, Workspace } from '@shared/types';
 import { findLeaf, findPaneForSession, useApp } from '../store';
 import { STATUS, shortDuration } from '../lib/format';
+import { useMediaQuery } from '../lib/hooks';
 import { t } from '../lib/t';
 import { ActivityBars, StatusDot, useNow } from './common';
 import { MenuButton } from './Menu';
 
 export function Sidebar() {
-  const open = useApp((s) => s.sidebarOpen);
+  const prefOpen = useApp((s) => s.sidebarOpen);
+  const narrow = useMediaQuery('(max-width: 899px)');
+  const [narrowOpen, setNarrowOpen] = useState(false);
   const info = useApp((s) => s.info);
   const workspaces = useApp((s) => s.workspaces);
   const activeWorkspaceId = useApp((s) => s.activeWorkspaceId);
@@ -37,6 +40,11 @@ export function Sidebar() {
   const setSidebarOpen = useApp((s) => s.setSidebarOpen);
   const newShell = useApp((s) => s.newShell);
   const toast = useApp((s) => s.toast);
+  const open = narrow ? narrowOpen : prefOpen;
+  const setOpen = (value: boolean) => {
+    if (narrow) setNarrowOpen(value);
+    else setSidebarOpen(value);
+  };
   const activeSessionId = useApp((s) => {
     if (!s.activePaneId || !s.layout) return null;
     for (const tab of s.layout.tabs) {
@@ -46,91 +54,127 @@ export function Sidebar() {
     return null;
   });
 
+  // Below 900px the sidebar starts as a rail; expanding it is an overlay.
+  useEffect(() => {
+    if (!narrow) setNarrowOpen(false);
+  }, [narrow]);
+
   return (
-    <aside className={`sidebar ${open ? '' : 'collapsed'}`}>
-      <div className="sidebar-section workspaces-section">
-        <div className="section-head">
-          <span className="section-title">{t('工作区')}</span>
-          <span className="section-icon">
-            <Boxes size={14} />
-          </span>
-          <button className="mini-btn" title={t('添加工作区')} onClick={() => openDialog('add-workspace')}>
-            <FolderPlus size={13} />
-          </button>
-        </div>
-        <div className="workspace-list">
-          {workspaces.map((workspace) => (
-            <WorkspaceRow
-              key={workspace.id}
-              workspace={workspace}
-              active={workspace.id === activeWorkspaceId}
-              sessions={workspace.id === activeWorkspaceId ? sessions : []}
-              onSelect={() => void selectWorkspace(workspace.id)}
-            />
-          ))}
-          {!workspaces.length ? (
-            <button className="workspace-add" onClick={() => openDialog('add-workspace')}>
-              <Plus size={13} /> {t('添加第一个工作区')}
+    <>
+      <aside className={`sidebar ${open ? '' : 'collapsed'}`} aria-label={t('侧栏')}>
+        <div className="sidebar-section workspaces-section">
+          <div className="section-head">
+            <span className="section-title">{t('工作区')}</span>
+            <span className="section-icon" aria-hidden="true">
+              <Boxes size={14} />
+            </span>
+            <button
+              className="mini-btn"
+              title={t('添加工作区')}
+              aria-label={t('添加工作区')}
+              onClick={() => openDialog('add-workspace')}
+            >
+              <FolderPlus size={13} />
             </button>
-          ) : null}
-        </div>
-      </div>
-
-      <div className="sidebar-section agents-section">
-        <div className="section-head">
-          <span className="section-title">Agents</span>
-          <span className="section-count">{sessions.length}</span>
-          <span className="section-icon">
-            <Activity size={14} />
-          </span>
-        </div>
-        <div className="agent-list">
-          {sessions.map((session) => (
-            <AgentRow key={session.id} session={session} active={session.id === activeSessionId} />
-          ))}
-          {!sessions.length ? (
-            <div className="agents-empty">
-              {t('还没有会话。')}
-              <button
-                onClick={() =>
-                  void newShell({ mode: 'tab' }).catch((err: unknown) =>
-                    toast('error', err instanceof Error ? err.message : t('打开终端失败')),
-                  )
-                }
-              >
-                <Plus size={12} /> {t('打开一个 Shell')}
-              </button>
-            </div>
-          ) : null}
-        </div>
-      </div>
-
-      {open ? (
-        <div className="sidebar-foot">
-          <Server size={13} />
-          <div className="sidebar-foot-copy">
-            <div className="mono">{info?.hostname || '—'}</div>
-            <div className="sidebar-foot-hint">{t('关闭浏览器后 Agent 继续运行')}</div>
           </div>
-          <button className="icon-btn tiny" title={t('收起侧栏')} onClick={() => setSidebarOpen(false)}>
-            <PanelLeftClose size={14} />
-          </button>
-          <button className="icon-btn tiny" title={t('设置')} onClick={() => openSettings('general')}>
-            <SettingsIcon size={14} />
-          </button>
+          <div className="workspace-list">
+            {workspaces.map((workspace) => (
+              <WorkspaceRow
+                key={workspace.id}
+                workspace={workspace}
+                active={workspace.id === activeWorkspaceId}
+                sessions={workspace.id === activeWorkspaceId ? sessions : []}
+                onSelect={() => void selectWorkspace(workspace.id)}
+              />
+            ))}
+            {!workspaces.length ? (
+              <button className="workspace-add" onClick={() => openDialog('add-workspace')}>
+                <Plus size={13} /> {t('添加第一个工作区')}
+              </button>
+            ) : null}
+          </div>
         </div>
-      ) : (
-        <div className="sidebar-foot sidebar-foot-rail">
-          <button className="icon-btn tiny" title={t('展开侧栏')} onClick={() => setSidebarOpen(true)}>
-            <PanelLeftOpen size={14} />
-          </button>
-          <button className="icon-btn tiny" title={t('设置')} onClick={() => openSettings('general')}>
-            <SettingsIcon size={14} />
-          </button>
-          <span className={`mini-led ${info?.remote ? 'remote' : ''}`} />
+
+        <div className="sidebar-section agents-section">
+          <div className="section-head">
+            <span className="section-title">Agents</span>
+            <span className="section-count">{sessions.length}</span>
+            <span className="section-icon" aria-hidden="true">
+              <Activity size={14} />
+            </span>
+          </div>
+          <div className="agent-list">
+            {sessions.map((session) => (
+              <AgentRow key={session.id} session={session} active={session.id === activeSessionId} />
+            ))}
+            {!sessions.length ? (
+              <div className="agents-empty">
+                {t('还没有会话。')}
+                <button
+                  onClick={() =>
+                    void newShell({ mode: 'tab' }).catch((err: unknown) =>
+                      toast('error', err instanceof Error ? err.message : t('打开终端失败')),
+                    )
+                  }
+                >
+                  <Plus size={12} /> {t('打开一个 Shell')}
+                </button>
+              </div>
+            ) : null}
+          </div>
         </div>
-      )}
-    </aside>
+
+        {open ? (
+          <div className="sidebar-foot">
+            <Server size={13} aria-hidden="true" />
+            <div className="sidebar-foot-copy">
+              <div className="mono">{info?.hostname || '—'}</div>
+              <div className="sidebar-foot-hint">{t('关闭浏览器后 Agent 继续运行')}</div>
+            </div>
+            <button
+              className="icon-btn tiny"
+              title={t('收起侧栏')}
+              aria-label={t('收起侧栏')}
+              onClick={() => setOpen(false)}
+            >
+              <PanelLeftClose size={14} />
+            </button>
+            <button
+              className="icon-btn tiny"
+              title={t('设置')}
+              aria-label={t('设置')}
+              onClick={() => openSettings('general')}
+            >
+              <SettingsIcon size={14} />
+            </button>
+          </div>
+        ) : (
+          <div className="sidebar-foot sidebar-foot-rail">
+            <button
+              className="icon-btn tiny"
+              title={t('展开侧栏')}
+              aria-label={t('展开侧栏')}
+              aria-expanded={open}
+              onClick={() => setOpen(true)}
+            >
+              <PanelLeftOpen size={14} />
+            </button>
+            <button
+              className="icon-btn tiny"
+              title={t('设置')}
+              aria-label={t('设置')}
+              onClick={() => openSettings('general')}
+            >
+              <SettingsIcon size={14} />
+            </button>
+            <span className={`mini-led ${info?.remote ? 'remote' : ''}`} aria-hidden="true" />
+          </div>
+        )}
+      </aside>
+      {narrow && open ? (
+        <div className="a11y-scrim" aria-hidden="true" onClick={() => setOpen(false)} />
+      ) : null}
+    </>
   );
 }
 
@@ -155,8 +199,15 @@ function WorkspaceRow({
     <div
       className={`workspace-row ${active ? 'active' : ''}`}
       onClick={onSelect}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          onSelect();
+        }
+      }}
       role="button"
       tabIndex={0}
+      aria-label={`${workspace.name} · ${workspace.root}`}
       title={`${workspace.name}\n${workspace.root}${agents ? `\n${t('{n} 个已识别 Agent', { n: agents })}` : ''}`}
     >
       <span className="workspace-icon">
@@ -170,9 +221,19 @@ function WorkspaceRow({
         <span className="workspace-path mono">{workspace.root}</span>
       </span>
       <span className="workspace-meta">
-        {blocked > 0 ? <span className="count-badge alert">{blocked}</span> : null}
-        {running > 0 ? <span className="count-badge live">{running}</span> : null}
-        <span className="workspace-count">{sessions.length}</span>
+        {blocked > 0 ? (
+          <span className="count-badge alert" aria-label={t('{n} 待确认', { n: blocked })}>
+            {blocked}
+          </span>
+        ) : null}
+        {running > 0 ? (
+          <span className="count-badge live" aria-label={t('{n} 活跃', { n: running })}>
+            {running}
+          </span>
+        ) : null}
+        <span className="workspace-count" aria-label={t('{n} 个会话', { n: sessions.length })}>
+          {sessions.length}
+        </span>
       </span>
       <MenuButton
         className="row-menu-btn"

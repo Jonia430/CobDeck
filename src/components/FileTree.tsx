@@ -242,11 +242,18 @@ export function FileTree() {
           <button
             className={`icon-btn tiny ${showHidden ? 'on' : ''}`}
             title={showHidden ? t('隐藏点文件') : t('显示点文件')}
+            aria-label={showHidden ? t('隐藏点文件') : t('显示点文件')}
+            aria-pressed={showHidden}
             onClick={() => setShowHidden(!showHidden)}
           >
             {showHidden ? <Eye size={14} /> : <EyeOff size={14} />}
           </button>
-          <button className="icon-btn tiny" title={t('刷新文件树')} onClick={() => useApp.getState().bumpTree()}>
+          <button
+            className="icon-btn tiny"
+            title={t('刷新文件树')}
+            aria-label={t('刷新文件树')}
+            onClick={() => useApp.getState().bumpTree()}
+          >
             <RefreshCw size={14} />
           </button>
         </div>
@@ -258,10 +265,11 @@ export function FileTree() {
           value={filter}
           onChange={(event) => setFilter(event.target.value)}
           placeholder={t('按文件名搜索（Ctrl+P 快速打开）')}
+          aria-label={t('按文件名搜索')}
           spellCheck={false}
         />
         {filter ? (
-          <button className="icon-btn tiny" onClick={() => setFilter('')} title={t('清空')}>
+          <button className="icon-btn tiny" onClick={() => setFilter('')} title={t('清空')} aria-label={t('清空')}>
             <X size={12} />
           </button>
         ) : null}

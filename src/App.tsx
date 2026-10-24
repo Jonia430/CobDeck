@@ -164,6 +164,9 @@ export default function App() {
         return;
       }
       if (event.key === 'Escape') {
+        // An open menu owns Escape: it closes itself and restores focus to its
+        // trigger. Do not also close the editor/settings underneath it.
+        if (document.querySelector('.popmenu')) return;
         if (state.confirm) {
           state.resolveConfirm(false);
           return;

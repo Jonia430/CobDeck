@@ -148,7 +148,7 @@ export function GitPanel() {
             <GitBranch size={14} />
             <span>Git</span>
           </div>
-          <button className="icon-btn tiny" onClick={() => void refresh(true)} title={t('刷新')}>
+          <button className="icon-btn tiny" onClick={() => void refresh(true)} title={t('刷新')} aria-label={t('刷新')}>
             <RefreshCw size={14} className={loading ? 'spin' : ''} />
           </button>
         </div>
@@ -186,7 +186,7 @@ export function GitPanel() {
           ) : null}
         </div>
         <div className="panel-actions">
-          <button className="icon-btn tiny" title={t('刷新')} onClick={() => void refresh(true)}>
+          <button className="icon-btn tiny" title={t('刷新')} aria-label={t('刷新')} onClick={() => void refresh(true)}>
             <RefreshCw size={14} className={loading ? 'spin' : ''} />
           </button>
         </div>
@@ -307,10 +307,21 @@ function GitRow({
       <span className="git-file-name">{name}</span>
       <span className="git-file-dir mono">{dir}</span>
       <span className="git-row-actions" onClick={(event) => event.stopPropagation()}>
-        <button className="icon-btn tiny" title={primaryTitle} onClick={onPrimary} disabled={busy}>
+        <button
+          className="icon-btn tiny"
+          title={primaryTitle}
+          aria-label={primaryTitle}
+          onClick={onPrimary}
+          disabled={busy}
+        >
           {staged ? <Minus size={13} /> : <Plus size={13} />}
         </button>
-        <button className="icon-btn tiny danger-hover" title={t('放弃修改')} onClick={onDiscard}>
+        <button
+          className="icon-btn tiny danger-hover"
+          title={t('放弃修改')}
+          aria-label={t('放弃修改')}
+          onClick={onDiscard}
+        >
           {file.kind === 'untracked' ? <Trash2 size={13} /> : <RotateCcw size={13} />}
         </button>
       </span>

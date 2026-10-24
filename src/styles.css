@@ -4726,3 +4726,249 @@ a {
     grid-template-columns: 34px 34px 14px minmax(0, 1fr);
   }
 }
+
+/* ==================== T05 · touch / keyboard / a11y ===================== */
+/* Focus ring: only keyboard/programmatic focus, never on mouse click. */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.tab:focus-visible,
+.popmenu-item:focus-visible {
+  outline-offset: -2px;
+}
+
+.popmenu-item:focus-visible {
+  background: #1a222c;
+  color: #fff;
+}
+
+/* Tabs always scroll horizontally; they never wrap or shrink into each other. */
+.tab-list {
+  flex-wrap: nowrap;
+}
+
+.tab {
+  flex: 0 0 auto;
+}
+
+/* Touch-only affordances. Hidden on fine pointers, so the desktop layout keeps
+   the clean "everything lives in the context menu" design. */
+.touch-more {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+  border-radius: 4px;
+  color: var(--text-faint);
+  cursor: pointer;
+}
+
+@media (pointer: coarse), (any-pointer: coarse) {
+  .touch-more {
+    display: inline-flex;
+  }
+  /* Long-press targets must not start a text selection or the native callout. */
+  .tab,
+  .pane-head {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  .tab {
+    touch-action: pan-x;
+  }
+  /* Row menus are hover-revealed on desktop; touch devices need them visible. */
+  .row-menu-btn {
+    opacity: 1;
+  }
+  .popmenu-item {
+    height: auto;
+    min-height: 40px;
+  }
+}
+
+/* Long-press menus always get 40px rows, even if the browser reports a fine
+   pointer (e.g. a touch-capable desktop without pointer: coarse). */
+.popmenu.touch-menu .popmenu-item {
+  height: auto;
+  min-height: 40px;
+}
+
+.popmenu.touch-menu {
+  width: 220px;
+}
+
+/* Backdrop used by the narrow-screen sidebar / dock overlays. */
+.a11y-scrim {
+  display: none;
+}
+
+.a11y-dock-close {
+  display: none;
+}
+
+@media (max-width: 899px) {
+  .a11y-scrim {
+    display: block;
+    position: fixed;
+    top: var(--top-h);
+    right: 0;
+    bottom: var(--status-h);
+    left: 0;
+    z-index: 43;
+    background: rgba(4, 6, 8, 0.52);
+  }
+
+  .dock .a11y-scrim {
+    right: 46px;
+  }
+
+  .a11y-dock-close {
+    display: inline-flex;
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    z-index: 8;
+    background: #10151b;
+    border: 1px solid var(--border);
+  }
+
+  /* Collapsed sidebar stays in the flow as a rail; expanding it overlays. */
+  .sidebar.collapsed {
+    position: relative;
+    top: auto;
+    bottom: auto;
+    left: auto;
+    z-index: 3;
+    width: 58px;
+    flex-basis: 58px;
+    box-shadow: none;
+  }
+
+  .sidebar:not(.collapsed) {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 45;
+    width: 248px;
+    flex-basis: 248px;
+    box-shadow: 20px 0 60px rgba(0, 0, 0, 0.55);
+  }
+
+  /* The dock panel is a closable overlay above the stage. */
+  .dock-panel {
+    position: absolute;
+    top: 0;
+    right: 46px;
+    bottom: 0;
+    z-index: 46;
+    width: min(320px, calc(100vw - 104px)) !important;
+    min-width: 0;
+    border-left: 1px solid #2a3441;
+    box-shadow: -20px 0 60px rgba(0, 0, 0, 0.5);
+  }
+
+  /* Editor takes the full narrow stage instead of a partial overlay. */
+  .editor-panel:not(.fullscreen) {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    width: 100% !important;
+    min-width: 0;
+    border-left: 0;
+  }
+
+  .editor-panel.fullscreen {
+    width: 100% !important;
+  }
+
+  .pane-actions {
+    opacity: 1;
+  }
+}
+
+@media (max-width: 600px) {
+  .topbar {
+    gap: 4px;
+    padding: 0 6px;
+  }
+
+  .brand-text {
+    display: none;
+  }
+
+  .crumb {
+    max-width: 52vw;
+    padding: 4px 6px;
+  }
+
+  .status-path,
+  .status-sep,
+  .status-version,
+  .font-controls {
+    display: none;
+  }
+
+  .status-left {
+    max-width: 46%;
+  }
+
+  /* Keep the pane header readable at 375px: the menu (long press / Shift+F10)
+     still exposes every action, and the status dot keeps its aria-label. */
+  .pane-title,
+  .pane-status,
+  .pane-elapsed,
+  .pane-conn {
+    display: none;
+  }
+
+  .pane-actions {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* T05 narrow dock: make room for the overlay close button in the toolbar. */
+@media (max-width: 899px) {
+  .dock-panel .panel-toolbar {
+    padding-right: 36px;
+  }
+}
+
+/* T05 narrow chrome: keep long workspace/host names from colliding. */
+@media (max-width: 600px) {
+  .crumb-name {
+    max-width: 30vw;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .status-left > .mono {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .conn-badge {
+    padding: 0 6px;
+  }
+}

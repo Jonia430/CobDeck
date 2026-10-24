@@ -197,6 +197,7 @@ export function EditorPanel() {
             <button
               className="icon-btn"
               title={t('保存 (Ctrl+S)')}
+              aria-label={t('保存 (Ctrl+S)')}
               disabled={!editor.dirty}
               onClick={() => void save()}
             >
@@ -206,11 +207,17 @@ export function EditorPanel() {
           <button
             className="icon-btn"
             title={editor.fullscreen ? t('退出全屏 (Esc)') : t('全屏查看')}
+            aria-label={editor.fullscreen ? t('退出全屏 (Esc)') : t('全屏查看')}
             onClick={() => setFullscreen(!editor.fullscreen)}
           >
             {editor.fullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
           </button>
-          <button className="icon-btn" title={t('关闭')} onClick={() => void requestClose()}>
+          <button
+            className="icon-btn"
+            title={t('关闭')}
+            aria-label={t('关闭')}
+            onClick={() => void requestClose()}
+          >
             <X size={16} />
           </button>
         </div>
