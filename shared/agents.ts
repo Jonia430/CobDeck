@@ -63,17 +63,63 @@ export function quoteShellToken(token: string, kind: ShellKind = 'posix'): strin
 }
 
 /**
- * Split a launch/args string into argv. Quotes group whitespace; there is no
- * variable expansion, globbing, pipe or redirect handling.
+ * Split a launch/args string into argv. Quotes group whitespace and a
+ * backslash escapes the next character (inside double quotes) or itself
+ * outside quotes. There is no variable expansion, globbing, pipe or redirect
+ * handling.
  */
 export function tokenizeArgs(line: string): string[] {
   const tokens: string[] = [];
-  const regex = /"([^"]*)"|'([^']*)'|(\S+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(line))) {
-    tokens.push(match[1] ?? match[2] ?? match[3] ?? '');
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  let started = false;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index];
+    if (quote) {
+      if (char === quote) {
+        quote = null;
+      } else if (char === '\\' && quote === '"' && index + 1 < line.length) {
+        current += line[index + 1];
+        index += 1;
+      } else {
+        current += char;
+      }
+      started = true;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      started = true;
+      continue;
+    }
+    if (char === '\\' && index + 1 < line.length) {
+      current += line[index + 1];
+      index += 1;
+      started = true;
+      continue;
+    }
+    if (/\s/.test(char)) {
+      if (started || current) tokens.push(current);
+      current = '';
+      started = false;
+      continue;
+    }
+    current += char;
+    started = true;
   }
+  if (started || current) tokens.push(current);
   return tokens;
+}
+
+/** Render argv for the Settings editor so tokenizeArgs() round-trips exactly. */
+export function formatArgsForEditing(args: string[]): string {
+  return args
+    .map((arg) => {
+      if (arg === '') return '""';
+      if (!/[\s"'\\]/.test(arg)) return arg;
+      return `"${arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+    })
+    .join(' ');
 }
 
 export function slugifyAgentId(name: string): string {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildLaunchCommand,
+  formatArgsForEditing,
   mergeAgentDefinitions,
   normalizeAgentDefinition,
   resolveAgentArgv,
@@ -89,4 +90,15 @@ test('mergeAgentDefinitions keeps secrets for empty values and removes omitted k
   assert.deepEqual(mergeAgentDefinitions(merged, [definition({ env: {} })])[0].env, {});
   // No env field at all (e.g. a PATCH from an older client) keeps secrets.
   assert.deepEqual(mergeAgentDefinitions(merged, [definition()])[0].env, { API_KEY: 'secret', NEW: 'y' });
+});
+
+test('the args editor round-trips spaces, quotes and backslashes', () => {
+  const samples = [
+    ['--name', 'my agent', '--x'],
+    ['a"b', 'c\\d', 'e f'],
+    ['plain', '', 'trailing space '],
+  ];
+  for (const args of samples) {
+    assert.deepEqual(tokenizeArgs(formatArgsForEditing(args)), args, JSON.stringify(args));
+  }
 });

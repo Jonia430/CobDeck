@@ -8,10 +8,10 @@ import type {
   AppSettings,
   DiscoveredAgent,
 } from '../shared/types.ts';
-import { buildLaunchCommand, type ShellKind } from '../shared/agents.ts';
+import { buildLaunchCommand, tokenizeArgs, type ShellKind } from '../shared/agents.ts';
 import { config } from './config.ts';
 import type { Store } from './state.ts';
-import { detectShellKind, execCollect, HttpError, whichSync } from './util.ts';
+import { detectShellKind, execCollect, HttpError, isInside, whichSync } from './util.ts';
 
 interface CatalogAgent {
   id: string;
@@ -259,8 +259,33 @@ function extraDirs(): string[] {
 }
 
 function findExecutable(command: string): string | null {
+  if (!command || command.includes('\0')) return null;
+  // A user may register an absolute path (e.g. C:\WINDOWS\system32\cmd.exe or
+  // /usr/local/bin/agent). Resolve it directly instead of prefixing PATH dirs.
+  if (path.isAbsolute(command)) {
+    try {
+      const real = fs.realpathSync(command);
+      if (fs.statSync(real).isFile()) return real;
+    } catch {
+      /* missing */
+    }
+    return null;
+  }
   const direct = whichSync(command);
   if (direct) return direct;
+  // Relative paths are allowed only inside the project root; reject `..`
+  // traversal so a registered name cannot execute an arbitrary PATH sibling.
+  if (/[\\/]/.test(command)) {
+    const resolved = path.resolve(config.projectRoot, command);
+    if (!isInside(config.projectRoot, resolved)) return null;
+    try {
+      const real = fs.realpathSync(resolved);
+      if (fs.statSync(real).isFile()) return real;
+    } catch {
+      /* missing */
+    }
+    return null;
+  }
   const exts = process.platform === 'win32' ? (process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';') : [''];
   const hasExt = path.extname(command) !== '';
   for (const dir of extraDirs()) {
@@ -274,6 +299,22 @@ function findExecutable(command: string): string | null {
     }
   }
   return null;
+}
+
+/** A minimal, secret-free environment for `--version` probes. */
+function probeEnv(): NodeJS.ProcessEnv {
+  const allowed = /^(path|pathext|systemroot|windir|comspec|temp|tmp|home|userprofile|appdata|localappdata|lang|lc_all|term|shell)$/i;
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && allowed.test(key)) env[key] = value;
+  }
+  return env;
+}
+
+export function resolveAgentEnv(store: Store, agentId: string | null | undefined): Record<string, string> {
+  if (!agentId) return {};
+  const entry = resolveRegistry(store.getInternalSettings()).find((item) => item.id === agentId);
+  return entry?.env ? { ...entry.env } : {};
 }
 
 function demoBinary(): string | null {
@@ -290,7 +331,14 @@ async function readVersion(
   file: string,
 ): Promise<{ version: string | null; error: string | null }> {
   try {
-    const result = await execCollect(file, ['--version'], { timeoutMs: 1800, maxBytes: 64 * 1024 });
+    // Probes are untrusted subprocesses: run them with a minimal environment so
+    // they cannot read HIVE_TOKEN or other server secrets.
+    const result = await execCollect(file, ['--version'], {
+      timeoutMs: 1800,
+      maxBytes: 64 * 1024,
+      env: probeEnv(),
+      replaceEnv: true,
+    });
     if (result.code !== 0) {
       return { version: null, error: (result.stderr || result.stdout).trim().slice(0, 120) || 'exit' };
     }
@@ -307,6 +355,10 @@ async function readVersion(
   }
 }
 
+function isWindowsShim(file: string): boolean {
+  return process.platform === 'win32' && /\.(cmd|bat)$/i.test(file);
+}
+
 function cacheKey(entry: RegistryAgent): string {
   return `${entry.id}|${entry.command}|${entry.launch ?? ''}|${(entry.args ?? []).join('\u0001')}`;
 }
@@ -319,8 +371,9 @@ async function inspect(entry: RegistryAgent): Promise<InstalledInfo> {
   let file: string | null = null;
   if (isDemo(entry)) file = demoBinary();
   if (!file) {
-    const executable = entry.launch ? entry.launch.trim().split(/\s+/)[0] : entry.command;
-    for (const candidate of [executable, entry.command, ...entry.aliases]) {
+    const launchTokens = entry.launch ? tokenizeArgs(entry.launch) : [];
+    const executable = launchTokens[0] || entry.command;
+    for (const candidate of [executable, entry.command]) {
       if (!candidate) continue;
       file = findExecutable(candidate);
       if (file) break;
@@ -335,6 +388,14 @@ async function inspect(entry: RegistryAgent): Promise<InstalledInfo> {
   } else if (entry.launch) {
     // Probing `<npx> --version` would be slow and misleading; the launch
     // template is considered healthy once its first token resolves.
+    info = { installed: true, path: file, version: null, health: 'ok', probeError: null };
+  } else if (isWindowsShim(file)) {
+    // Node cannot spawn .cmd/.bat without a shell; report the resolved path
+    // without probing instead of marking every npm shim probe-failed.
+    info = { installed: true, path: file, version: null, health: 'ok', probeError: null };
+  } else if (!entry.enabled) {
+    // Disabled entries are not executed; show that the binary exists without
+    // running an untrusted `--version` on every Settings load.
     info = { installed: true, path: file, version: null, health: 'ok', probeError: null };
   } else {
     const probe = await readVersion(file);

@@ -19,7 +19,7 @@ import {
 import type { ShortcutDef } from '@shared/shortcuts';
 import { DEFAULT_SHORTCUTS, SHORTCUT_BY_ID, SHORTCUT_DEFS } from '@shared/shortcuts';
 import type { AgentDefinition, DiscoveredAgent } from '@shared/types';
-import { normalizeAgentDefinition, slugifyAgentId, tokenizeArgs } from '@shared/agents';
+import { formatArgsForEditing, normalizeAgentDefinition, slugifyAgentId, tokenizeArgs } from '@shared/agents';
 import { LOCALES } from '../lib/i18n';
 import { eventToChord, isModifierOnly, keyLabel } from '../lib/keys';
 import { t } from '../lib/t';
@@ -609,7 +609,7 @@ function AgentForm({
   const [idTouched, setIdTouched] = useState(!!initial);
   const [bin, setBin] = useState(initial?.bin ?? '');
   const [aliases, setAliases] = useState((initial?.aliases ?? []).join(', '));
-  const [argsText, setArgsText] = useState((initial?.args ?? []).join(' '));
+  const [argsText, setArgsText] = useState(formatArgsForEditing(initial?.args ?? []));
   const [launch, setLaunch] = useState(initial?.launch ?? '');
   const [description, setDescription] = useState(initial?.description ?? '');
   const [color, setColor] = useState(initial?.color ?? '#8b9bb4');

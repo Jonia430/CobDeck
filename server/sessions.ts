@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { spawn as spawnPty, type IPty } from 'node-pty';
 import type { AgentRef, SessionMeta, SessionStatus, TermServerMessage } from '../shared/types.ts';
 import { config } from './config.ts';
-import { agentById, matchAgentCommand, resolveAgentLaunch } from './agents.ts';
+import { agentById, matchAgentCommand, resolveAgentEnv, resolveAgentLaunch } from './agents.ts';
 import type { PersistedSession, Store } from './state.ts';
 import { SnapshotStore, type SnapshotRecord } from './snapshots.ts';
 import { StatusTracker } from './status.ts';
@@ -209,9 +209,13 @@ export class Session {
     this.launchAgentId = record.agentId ?? null;
     if (this.launchAgentId) {
       // Reseed the agent for a persisted/dead session so the sidebar still
-      // explains what this session ran.
+      // explains what this session ran, and recover its env after a restart
+      // (extraEnv used to exist only on the freshly-created Session instance).
       this.agent = hooks.resolveAgentById(this.launchAgentId);
       this.agentSince = this.agent ? Date.now() : null;
+      if (!Object.keys(this.extraEnv).length) {
+        this.extraEnv = resolveAgentEnv(store, this.launchAgentId);
+      }
     }
     this.autoName = /^shell( #\d+)?$/i.test(record.name) || !record.name.trim();
     this.term = new HeadlessTerminal({
