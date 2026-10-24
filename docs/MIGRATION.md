@@ -14,7 +14,7 @@
 | 前缀快捷键 + 侧栏折叠 | ✅ | `app.rs` |
 | Agent catalog / 本地发现 / 启动按钮 | ✅ | `hive-agent` + sidebar |
 | OSC 7501 / 133 / 等待正则 / activity / 状态机 | ✅ | `hive-agent` + session actor |
-| Agent 自动识别（Enter 命令行） | ⏳ | `hive-agent` |
+| Agent 自动识别（Enter 命令行） | ✅ | `hive-agent` + session actor |
 | 工作区（本地） | ✅ | `hive-workspace` + sidebar |
 | 工作区（SSH） | ⏳ | `hive-workspace` + `SshControl` |
 | 布局持久化 / 启动恢复（本地 pane） | ✅ | `layouts.json` |
@@ -24,7 +24,8 @@
 | 文件新建/重命名/删除 / 路径插入 | ✅ | `hive-fs` + FILES toolbar |
 | 文件拖拽 / 上传/下载 / Git 装饰 | ⏳ | UI |
 | 全文搜索 / 命令面板 | ✅ | `hive-search` + palette |
-| 文件路径插入终端 / 拖拽 | ⏳ | UI |
+| 终端鼠标选择 / 复制选中 / TUI 鼠标上报 | ✅ | `terminal_view` |
+| 终端内搜索 / 链接打开 / IME | ⏳ | UI |
 | Git（status/stage/unstage/commit/discard/diff） | ✅ | `hive-git` + right dock |
 | Git hunk stage / branch switch / fetch/pull/push / log | ⏳ | `hive-git` |
 | Settings（语言/字号/Agent 禁用/快捷键展示） | ✅ | `hive-config` |

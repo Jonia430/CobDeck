@@ -5,14 +5,16 @@ use std::sync::{Arc, Mutex};
 
 use gpui::prelude::*;
 use gpui::{
-    ClipboardItem, Context, CursorStyle, FocusHandle, Font, KeyDownEvent, MouseButton, Render,
-    ScrollDelta, Window, div, px,
+    Bounds, ClipboardItem, Context, CursorStyle, FocusHandle, Font, KeyDownEvent, MouseButton,
+    Pixels, Render, ScrollDelta, Window, div, px,
 };
 use hive_agent::SessionMeta;
 use hive_session::{SessionEvent, SessionHandle};
-use hive_term::{Frame, Key, Modifiers, Palette, encode_key, encode_paste};
+use hive_term::{
+    Frame, Key, Modifiers, MouseKind, Palette, encode_key, encode_mouse, encode_paste,
+};
 
-use crate::ui::terminal::{TerminalElement, metrics};
+use crate::ui::terminal::{Selection, TerminalElement, metrics};
 
 pub struct TerminalView {
     pub session: Arc<SessionHandle>,
@@ -23,6 +25,9 @@ pub struct TerminalView {
     pub exit: Option<Option<i32>>,
     pub error: Option<String>,
     pub meta: SessionMeta,
+    pub selection: Option<Selection>,
+    selecting: bool,
+    bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
 }
 
 impl TerminalView {
@@ -79,6 +84,9 @@ impl TerminalView {
             exit: None,
             error: None,
             meta,
+            selection: None,
+            selecting: false,
+            bounds: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -136,13 +144,19 @@ impl TerminalView {
             .unwrap_or_default();
         if let Some(bytes) = encode_key(key, mods, modes) {
             self.session.write(bytes);
+            self.selection = None;
+            cx.notify();
         }
         cx.stop_propagation();
     }
 
     fn copy_visible(&self, cx: &mut Context<Self>) {
         if let Some(frame) = &self.frame {
-            cx.write_to_clipboard(ClipboardItem::new_string(frame.visible_text()));
+            let text = self
+                .selection
+                .and_then(|selection| selected_text(frame, selection))
+                .unwrap_or_else(|| frame.visible_text());
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
@@ -157,12 +171,153 @@ impl TerminalView {
         }
     }
 
+    fn cell_at(&self, position: gpui::Point<Pixels>, window: &Window) -> Option<(usize, usize)> {
+        let bounds = (*self.bounds.lock().unwrap())?;
+        let (cell_width, line_height) = metrics(
+            window,
+            &gpui::font(terminal_font_family()),
+            px(self.font_size),
+        );
+        let x = position.x - bounds.origin.x;
+        let y = position.y - bounds.origin.y;
+        if x < px(0.0) || y < px(0.0) {
+            return None;
+        }
+        let col = (x / cell_width).floor() as usize;
+        let row = (y / line_height).floor() as usize;
+        let frame = self.frame.as_ref()?;
+        if col >= frame.cols as usize || row >= frame.rows as usize {
+            return None;
+        }
+        Some((row, col))
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle);
+        self.session.focus(true);
+        let modes = self
+            .frame
+            .as_ref()
+            .map(|frame| frame.modes)
+            .unwrap_or_default();
+        let Some((row, col)) = self.cell_at(event.position, window) else {
+            return;
+        };
+        if modes.mouse_reporting {
+            if let Some(button) = translate_mouse_button(event.button) {
+                if let Some(bytes) =
+                    encode_mouse(button, MouseKind::Press, col as u16, row as u16, modes)
+                {
+                    self.session.write(bytes);
+                }
+            }
+            self.selecting = false;
+            return;
+        }
+        self.selection = Some(Selection {
+            start: (row, col),
+            end: (row, col),
+        });
+        self.selecting = true;
+        cx.notify();
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &gpui::MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modes = self
+            .frame
+            .as_ref()
+            .map(|frame| frame.modes)
+            .unwrap_or_default();
+        if modes.mouse_reporting {
+            if let Some(button) = event.pressed_button.and_then(translate_mouse_button) {
+                if let Some((row, col)) = self.cell_at(event.position, window) {
+                    if let Some(bytes) =
+                        encode_mouse(button, MouseKind::Drag, col as u16, row as u16, modes)
+                    {
+                        self.session.write(bytes);
+                    }
+                }
+            }
+            return;
+        }
+        if !self.selecting {
+            return;
+        }
+        if let Some((row, col)) = self.cell_at(event.position, window) {
+            if let Some(selection) = self.selection.as_mut() {
+                selection.end = (row, col);
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_mouse_up(
+        &mut self,
+        event: &gpui::MouseUpEvent,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        let modes = self
+            .frame
+            .as_ref()
+            .map(|frame| frame.modes)
+            .unwrap_or_default();
+        if modes.mouse_reporting {
+            if let Some(button) = translate_mouse_button(event.button) {
+                if let Some((row, col)) = self.cell_at(event.position, window) {
+                    if let Some(bytes) =
+                        encode_mouse(button, MouseKind::Release, col as u16, row as u16, modes)
+                    {
+                        self.session.write(bytes);
+                    }
+                }
+            }
+        }
+        self.selecting = false;
+    }
+
     fn on_wheel(
         &mut self,
         event: &gpui::ScrollWheelEvent,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
+        let modes = self
+            .frame
+            .as_ref()
+            .map(|frame| frame.modes)
+            .unwrap_or_default();
+        if modes.mouse_reporting {
+            if let Some((row, col)) = self.cell_at(event.position, window) {
+                let button = match event.delta {
+                    ScrollDelta::Lines(delta) if delta.y > 0.0 => {
+                        Some(hive_term::MouseButton::WheelUp)
+                    }
+                    ScrollDelta::Pixels(delta) if f32::from(delta.y) > 0.0 => {
+                        Some(hive_term::MouseButton::WheelUp)
+                    }
+                    _ => Some(hive_term::MouseButton::WheelDown),
+                };
+                if let Some(button) = button {
+                    if let Some(bytes) =
+                        encode_mouse(button, MouseKind::Press, col as u16, row as u16, modes)
+                    {
+                        self.session.write(bytes);
+                    }
+                }
+            }
+            return;
+        }
         let lines = match event.delta {
             ScrollDelta::Lines(delta) => -delta.y,
             ScrollDelta::Pixels(delta) => -(f32::from(delta.y) / 18.0),
@@ -177,13 +332,7 @@ impl TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette();
-        let family = if cfg!(target_os = "windows") {
-            "Cascadia Mono"
-        } else if cfg!(target_os = "macos") {
-            "Menlo"
-        } else {
-            "DejaVu Sans Mono"
-        };
+        let family = terminal_font_family();
         let font: Font = gpui::font(family);
         let font_size = px(self.font_size);
         let (cell_width, line_height) = metrics(window, &font, font_size);
@@ -202,6 +351,8 @@ impl Render for TerminalView {
             palette: palette.clone(),
             session: self.session.clone(),
             last_size: self.last_size.clone(),
+            bounds: self.bounds.clone(),
+            selection: self.selection,
         };
 
         let exited = self.exit.is_some();
@@ -213,13 +364,9 @@ impl Render for TerminalView {
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _event, window, _cx| {
-                    window.focus(&this.focus_handle);
-                    this.session.focus(true);
-                }),
-            )
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll_wheel(cx.listener(Self::on_wheel))
             .child(element)
             .when(self.error.is_some(), |this| {
@@ -257,6 +404,53 @@ impl Render for TerminalView {
                 )
             })
     }
+}
+
+fn terminal_font_family() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Cascadia Mono"
+    } else if cfg!(target_os = "macos") {
+        "Menlo"
+    } else {
+        "DejaVu Sans Mono"
+    }
+}
+
+fn translate_mouse_button(button: gpui::MouseButton) -> Option<hive_term::MouseButton> {
+    match button {
+        MouseButton::Left => Some(hive_term::MouseButton::Left),
+        MouseButton::Middle => Some(hive_term::MouseButton::Middle),
+        MouseButton::Right => Some(hive_term::MouseButton::Right),
+        _ => None,
+    }
+}
+
+fn selected_text(frame: &Frame, selection: Selection) -> Option<String> {
+    let selection = selection.normalized();
+    let mut rows = Vec::new();
+    for row in selection.start.0..=selection.end.0 {
+        if row >= frame.rows as usize {
+            break;
+        }
+        let start = if row == selection.start.0 {
+            selection.start.1
+        } else {
+            0
+        };
+        let end = if row == selection.end.0 {
+            selection.end.1
+        } else {
+            frame.cols.saturating_sub(1) as usize
+        };
+        let mut line = String::new();
+        for col in start..=end {
+            if let Some(cell) = frame.cell(row, col) {
+                line.push_str(&cell.text());
+            }
+        }
+        rows.push(line.trim_end().to_string());
+    }
+    (!rows.is_empty()).then(|| rows.join("\n"))
 }
 
 fn translate_key(keystroke: &gpui::Keystroke) -> Option<(Key, Modifiers)> {

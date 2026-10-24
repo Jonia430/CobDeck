@@ -9,6 +9,31 @@ use gpui::{
 use hive_session::SessionHandle;
 use hive_term::{Frame, FrameCell, Palette, Rgb};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub start: (usize, usize),
+    pub end: (usize, usize),
+}
+
+impl Selection {
+    pub fn normalized(self) -> Self {
+        if self.start <= self.end {
+            self
+        } else {
+            Self {
+                start: self.end,
+                end: self.start,
+            }
+        }
+    }
+
+    pub fn contains(self, row: usize, col: usize) -> bool {
+        let selection = self.normalized();
+        let position = (row, col);
+        position >= selection.start && position <= selection.end
+    }
+}
+
 pub struct TerminalElement {
     pub frame: Arc<Frame>,
     pub font: Font,
@@ -18,6 +43,8 @@ pub struct TerminalElement {
     pub palette: Palette,
     pub session: Arc<SessionHandle>,
     pub last_size: Arc<Mutex<(u16, u16)>>,
+    pub bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    pub selection: Option<Selection>,
 }
 
 pub struct Prepaint {
@@ -74,6 +101,7 @@ impl Element for TerminalElement {
     ) -> Self::PrepaintState {
         let cols = ((bounds.size.width / self.cell_width).floor() as i64).clamp(2, 500) as u16;
         let rows = ((bounds.size.height / self.line_height).floor() as i64).clamp(1, 300) as u16;
+        *self.bounds.lock().unwrap() = Some(bounds);
         let mut last = self.last_size.lock().unwrap();
         if *last != (cols, rows) {
             *last = (cols, rows);
@@ -105,18 +133,20 @@ impl Element for TerminalElement {
         let frame = self.frame.clone();
         let cell_w = self.cell_width;
         let line_h = self.line_height;
+        let selection = self.selection;
 
         for row in 0..rows {
             let y = origin.y + line_h * row as f32;
             let mut run_start = 0usize;
-            let mut current_bg = palette_bg(&frame, row, 0).unwrap_or(self.palette.background);
+            let mut current_bg =
+                palette_bg(&frame, row, 0, selection).unwrap_or(self.palette.background);
             let mut run_color = current_bg;
 
             // Group backgrounds into horizontal spans instead of one quad per
             // cell. Empty space is still painted so the viewport has no gaps.
             for col in 1..=cols {
                 let bg = if col < cols {
-                    palette_bg(&frame, row, col).unwrap_or(self.palette.background)
+                    palette_bg(&frame, row, col, selection).unwrap_or(self.palette.background)
                 } else {
                     // Sentinel that forces the final span to flush.
                     Rgb {
@@ -242,7 +272,14 @@ impl Element for TerminalElement {
     }
 }
 
-fn palette_bg(frame: &Frame, row: usize, col: usize) -> Option<Rgb> {
+fn palette_bg(frame: &Frame, row: usize, col: usize, selection: Option<Selection>) -> Option<Rgb> {
+    if selection.is_some_and(|selection| selection.contains(row, col)) {
+        return Some(Rgb {
+            r: 0x36,
+            g: 0x4f,
+            b: 0x6b,
+        });
+    }
     frame.cell(row, col).map(|cell| cell.bg)
 }
 
