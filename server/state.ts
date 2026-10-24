@@ -4,6 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import type { AppSettings, Workspace, WorkspaceLayout } from '../shared/types.ts';
 import { DEFAULT_SHORTCUTS, normalizeShortcuts } from '../shared/shortcuts.ts';
+import { DEFAULT_LANGUAGE } from '../shared/settings.ts';
 import { config } from './config.ts';
 import { log, sha1 } from './util.ts';
 
@@ -34,7 +35,7 @@ const EMPTY: PersistedState = {
   workspaces: [],
   layouts: {},
   sessions: [],
-  settings: { disabledAgents: [], shortcuts: { ...DEFAULT_SHORTCUTS } },
+  settings: { disabledAgents: [], shortcuts: { ...DEFAULT_SHORTCUTS }, language: DEFAULT_LANGUAGE },
 };
 
 export class Store {
@@ -73,6 +74,10 @@ export class Store {
               ? parsed.settings!.disabledAgents.filter((id): id is string => typeof id === 'string')
               : [],
             shortcuts: normalizeShortcuts(parsed.settings?.shortcuts),
+            language:
+              typeof parsed.settings?.language === 'string' && /^[A-Za-z-]{2,20}$/.test(parsed.settings.language)
+                ? parsed.settings.language
+                : DEFAULT_LANGUAGE,
           },
         };
       } catch (err) {
@@ -127,10 +132,11 @@ export class Store {
     return {
       disabledAgents: [...this.state.settings.disabledAgents],
       shortcuts: { ...DEFAULT_SHORTCUTS, ...this.state.settings.shortcuts },
+      language: this.state.settings.language || DEFAULT_LANGUAGE,
     };
   }
 
-  updateSettings(patch: { disabledAgents?: unknown; shortcuts?: unknown }): AppSettings {
+  updateSettings(patch: { disabledAgents?: unknown; shortcuts?: unknown; language?: unknown }): AppSettings {
     if (Array.isArray(patch.disabledAgents)) {
       const values = patch.disabledAgents.filter((id): id is string => typeof id === 'string' && id.length < 80);
       this.state.settings.disabledAgents = [...new Set(values)];
@@ -140,6 +146,9 @@ export class Store {
         ...this.state.settings.shortcuts,
         ...(patch.shortcuts as Record<string, unknown>),
       });
+    }
+    if (typeof patch.language === 'string' && /^[A-Za-z-]{2,20}$/.test(patch.language)) {
+      this.state.settings.language = patch.language;
     }
     this.saveSoon();
     return this.getSettings();

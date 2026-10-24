@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import { Pencil, Plus, SplitSquareHorizontal, SplitSquareVertical, X } from 'lucide-react';
 import { collectPanes, useApp } from '../store';
+import { t } from '../lib/t';
+import { ContextMenu, type MenuItem } from './Menu';
 
 export function TabStrip() {
   const layout = useApp((s) => s.layout);
@@ -12,21 +14,44 @@ export function TabStrip() {
   const toast = useApp((s) => s.toast);
   const [editing, setEditing] = useState<string | null>(null);
   const [value, setValue] = useState('');
+  const [menu, setMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
 
   const tabs = layout?.tabs || [];
 
   const openTab = () => {
     void newShell({ mode: 'tab' }).catch((err: unknown) =>
-      toast('error', err instanceof Error ? err.message : '打开终端失败'),
+      toast('error', err instanceof Error ? err.message : t('打开终端失败')),
     );
   };
 
   const split = (dir: 'row' | 'col') => {
     if (!activePaneId) return;
     void newShell({ mode: 'split', paneId: activePaneId, dir }).catch((err: unknown) =>
-      toast('error', err instanceof Error ? err.message : '打开终端失败'),
+      toast('error', err instanceof Error ? err.message : t('打开终端失败')),
     );
   };
+
+  const menuItems: MenuItem[] = menu
+    ? [
+        {
+          label: t('重命名'),
+          icon: <Pencil size={13} />,
+          onClick: () => {
+            const tab = tabs.find((item) => item.id === menu.tabId);
+            if (!tab) return;
+            setEditing(tab.id);
+            setValue(tab.title);
+          },
+        },
+        { separator: true, label: '', onClick: () => {} },
+        {
+          label: t('关闭标签页'),
+          icon: <X size={13} />,
+          danger: true,
+          onClick: () => closeTab(menu.tabId),
+        },
+      ]
+    : [];
 
   return (
     <div className="tabstrip">
@@ -43,10 +68,15 @@ export function TabStrip() {
                 setEditing(tab.id);
                 setValue(tab.title);
               }}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                setMenu({ tabId: tab.id, x: event.clientX, y: event.clientY });
+              }}
               onAuxClick={(event) => {
                 if (event.button === 1) closeTab(tab.id);
               }}
-              title={`${tab.title} · ${panes.length} 个窗格 · 双击重命名`}
+              title={t('{title} · {count} 个窗格 · 双击重命名，右键菜单', { title: tab.title, count: panes.length })}
             >
               <span className="tab-index mono">{index + 1}</span>
               {editing === tab.id ? (
@@ -73,43 +103,24 @@ export function TabStrip() {
                 <span className="tab-title">{tab.title}</span>
               )}
               {panes.length > 1 ? <span className="tab-count mono">{panes.length}</span> : null}
-              <button
-                className="tab-rename-btn"
-                title="重命名标签"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setEditing(tab.id);
-                  setValue(tab.title);
-                }}
-              >
-                <Pencil size={11} />
-              </button>
-              <button
-                className="tab-close"
-                title="关闭标签页"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  closeTab(tab.id);
-                }}
-              >
-                <X size={12} />
-              </button>
             </div>
           );
         })}
-        <button className="tab-add" title="新建 Shell 标签" onClick={openTab}>
+        <button className="tab-add" title={t('新建 Shell 标签')} onClick={openTab}>
           <Plus size={14} />
         </button>
       </div>
 
       <div className="tab-actions">
-        <button className="icon-btn" title="向右分屏" disabled={!activePaneId} onClick={() => split('row')}>
+        <button className="icon-btn" title={t('向右分屏')} disabled={!activePaneId} onClick={() => split('row')}>
           <SplitSquareHorizontal size={15} />
         </button>
-        <button className="icon-btn" title="向下分屏" disabled={!activePaneId} onClick={() => split('col')}>
+        <button className="icon-btn" title={t('向下分屏')} disabled={!activePaneId} onClick={() => split('col')}>
           <SplitSquareVertical size={15} />
         </button>
       </div>
+
+      {menu ? <ContextMenu items={menuItems} x={menu.x} y={menu.y} onClose={() => setMenu(null)} /> : null}
     </div>
   );
 }

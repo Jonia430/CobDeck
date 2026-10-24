@@ -21,6 +21,7 @@ import {
 import type { SessionMeta, Workspace } from '@shared/types';
 import { findLeaf, findPaneForSession, useApp } from '../store';
 import { STATUS, shortDuration } from '../lib/format';
+import { t } from '../lib/t';
 import { ActivityBars, StatusDot, useNow } from './common';
 import { MenuButton } from './Menu';
 
@@ -49,11 +50,11 @@ export function Sidebar() {
     <aside className={`sidebar ${open ? '' : 'collapsed'}`}>
       <div className="sidebar-section workspaces-section">
         <div className="section-head">
-          <span className="section-title">工作区</span>
+          <span className="section-title">{t('工作区')}</span>
           <span className="section-icon">
             <Boxes size={14} />
           </span>
-          <button className="mini-btn" title="添加工作区" onClick={() => openDialog('add-workspace')}>
+          <button className="mini-btn" title={t('添加工作区')} onClick={() => openDialog('add-workspace')}>
             <FolderPlus size={13} />
           </button>
         </div>
@@ -69,7 +70,7 @@ export function Sidebar() {
           ))}
           {!workspaces.length ? (
             <button className="workspace-add" onClick={() => openDialog('add-workspace')}>
-              <Plus size={13} /> 添加第一个工作区
+              <Plus size={13} /> {t('添加第一个工作区')}
             </button>
           ) : null}
         </div>
@@ -89,15 +90,15 @@ export function Sidebar() {
           ))}
           {!sessions.length ? (
             <div className="agents-empty">
-              还没有会话。
+              {t('还没有会话。')}
               <button
                 onClick={() =>
                   void newShell({ mode: 'tab' }).catch((err: unknown) =>
-                    toast('error', err instanceof Error ? err.message : '打开终端失败'),
+                    toast('error', err instanceof Error ? err.message : t('打开终端失败')),
                   )
                 }
               >
-                <Plus size={12} /> 打开一个 Shell
+                <Plus size={12} /> {t('打开一个 Shell')}
               </button>
             </div>
           ) : null}
@@ -109,21 +110,21 @@ export function Sidebar() {
           <Server size={13} />
           <div className="sidebar-foot-copy">
             <div className="mono">{info?.hostname || '—'}</div>
-            <div className="sidebar-foot-hint">关闭浏览器后 Agent 继续运行</div>
+            <div className="sidebar-foot-hint">{t('关闭浏览器后 Agent 继续运行')}</div>
           </div>
-          <button className="icon-btn tiny" title="收起侧栏" onClick={() => setSidebarOpen(false)}>
+          <button className="icon-btn tiny" title={t('收起侧栏')} onClick={() => setSidebarOpen(false)}>
             <PanelLeftClose size={14} />
           </button>
-          <button className="icon-btn tiny" title="设置" onClick={() => openSettings('agents')}>
+          <button className="icon-btn tiny" title={t('设置')} onClick={() => openSettings('general')}>
             <SettingsIcon size={14} />
           </button>
         </div>
       ) : (
         <div className="sidebar-foot sidebar-foot-rail">
-          <button className="icon-btn tiny" title="展开侧栏" onClick={() => setSidebarOpen(true)}>
+          <button className="icon-btn tiny" title={t('展开侧栏')} onClick={() => setSidebarOpen(true)}>
             <PanelLeftOpen size={14} />
           </button>
-          <button className="icon-btn tiny" title="设置" onClick={() => openSettings('agents')}>
+          <button className="icon-btn tiny" title={t('设置')} onClick={() => openSettings('general')}>
             <SettingsIcon size={14} />
           </button>
           <span className={`mini-led ${info?.remote ? 'remote' : ''}`} />
@@ -156,7 +157,7 @@ function WorkspaceRow({
       onClick={onSelect}
       role="button"
       tabIndex={0}
-      title={`${workspace.name}\n${workspace.root}${agents ? `\n${agents} 个已识别 Agent` : ''}`}
+      title={`${workspace.name}\n${workspace.root}${agents ? `\n${t('{n} 个已识别 Agent', { n: agents })}` : ''}`}
     >
       <span className="workspace-icon">
         <SquareTerminal size={14} />
@@ -164,7 +165,7 @@ function WorkspaceRow({
       <span className="workspace-main">
         <span className="workspace-name">
           {workspace.name}
-          {agents ? <span className="workspace-agent-count">{agents} agent</span> : null}
+          {agents ? <span className="workspace-agent-count">{t('{n} agent', { n: agents })}</span> : null}
         </span>
         <span className="workspace-path mono">{workspace.root}</span>
       </span>
@@ -175,18 +176,18 @@ function WorkspaceRow({
       </span>
       <MenuButton
         className="row-menu-btn"
-        title="工作区操作"
+        title={t('工作区操作')}
         items={[
           {
-            label: '复制路径',
+            label: t('复制路径'),
             icon: <Copy size={13} />,
             onClick: () => {
               void navigator.clipboard.writeText(workspace.root);
-              toast('success', '已复制工作区路径');
+              toast('success', t('已复制工作区路径'));
             },
           },
           {
-            label: '移除工作区',
+            label: t('移除工作区'),
             icon: <Trash2 size={13} />,
             danger: true,
             separator: true,
@@ -216,30 +217,30 @@ function AgentRow({ session, active }: { session: SessionMeta; active: boolean }
 
   const subtitle = useMemo(() => {
     if (session.status === 'exited' || session.status === 'error') {
-      return session.exitCode === null ? '进程已结束' : `退出码 ${session.exitCode}`;
+      return session.exitCode === null ? t('进程已结束') : t('退出码 {code}', { code: session.exitCode });
     }
     if (session.currentTask && session.currentTask !== session.command) return session.currentTask;
     if (session.title && !/powershell|pwsh|cmd\.exe|bash/i.test(session.title)) return session.title;
-    return session.command || 'interactive shell';
+    return session.command || t('interactive shell');
   }, [session]);
 
   const rename = () => {
-    const value = window.prompt('重命名会话', session.name);
+    const value = window.prompt(t('重命名会话'), session.name);
     if (!value || value.trim() === session.name) return;
     void renameSession(session.id, value.trim()).catch((err: unknown) => {
-      toast('error', err instanceof Error ? err.message : '重命名失败');
+      toast('error', err instanceof Error ? err.message : t('重命名失败'));
     });
   };
 
   const kill = async () => {
     const ok = await askConfirm({
-      title: `结束「${session.name}」的进程？`,
-      message: '正在运行的命令会被终止，会话记录会保留，之后可以重新启动。',
-      confirmLabel: '结束进程',
+      title: t('结束「{name}」的进程？', { name: session.name }),
+      message: t('正在运行的命令会被终止，会话记录会保留，之后可以重新启动。'),
+      confirmLabel: t('结束进程'),
       danger: true,
     });
     if (!ok) return;
-    void killSession(session.id).catch((err: unknown) => toast('error', err instanceof Error ? err.message : '操作失败'));
+    void killSession(session.id).catch((err: unknown) => toast('error', err instanceof Error ? err.message : t('操作失败')));
   };
 
   const initial = session.name.trim().slice(0, 1).toUpperCase() || 'S';
@@ -249,7 +250,7 @@ function AgentRow({ session, active }: { session: SessionMeta; active: boolean }
     <div
       className={`agent-row ${active ? 'active' : ''} ${session.status === 'blocked' ? 'needs-attention' : ''}`}
       onClick={() => void openSession(session.id)}
-      title={`${session.name}\n${session.agent ? `Agent: ${session.agent.name}\n` : ''}${session.cwd}\n${meta.description}`}
+      title={`${session.name}\n${session.agent ? `${t('Agent')}: ${session.agent.name}\n` : ''}${session.cwd}\n${t(meta.description)}`}
     >
       <div className="agent-leading">
         <StatusDot status={session.status} size={8} />
@@ -258,7 +259,7 @@ function AgentRow({ session, active }: { session: SessionMeta; active: boolean }
         <div className="agent-title-row">
           <span className="agent-name">{session.name}</span>
           {!visible ? (
-            <span className="agent-hidden" title="未在任何窗格中显示">
+            <span className="agent-hidden" title={t('未在任何窗格中显示')}>
               hidden
             </span>
           ) : null}
@@ -273,7 +274,7 @@ function AgentRow({ session, active }: { session: SessionMeta; active: boolean }
               <span className="agent-sub-sep">·</span>
             </>
           ) : null}
-          <span className={`agent-status-label status-text-${session.status}`}>{meta.label}</span>
+          <span className={`agent-status-label status-text-${session.status}`}>{t(meta.label)}</span>
           <span className="agent-sub-sep">·</span>
           <span className="agent-task">{subtitle}</span>
         </div>
@@ -286,34 +287,34 @@ function AgentRow({ session, active }: { session: SessionMeta; active: boolean }
       </div>
       <MenuButton
         className="row-menu-btn agent-menu"
-        title="会话操作"
+        title={t('会话操作')}
         items={[
-          { label: '聚焦 / 打开', icon: <ChevronRight size={13} />, onClick: () => void openSession(session.id) },
-          { label: '重命名', icon: <Pencil size={13} />, onClick: rename },
+          { label: t('聚焦 / 打开'), icon: <ChevronRight size={13} />, onClick: () => void openSession(session.id) },
+          { label: t('重命名'), icon: <Pencil size={13} />, onClick: rename },
           {
-            label: '重新启动',
+            label: t('重新启动'),
             icon: <RotateCcw size={13} />,
             disabled: session.status === 'working' || session.status === 'thinking',
-            onClick: () => void restartSession(session.id).catch(() => toast('error', '重启失败')),
+            onClick: () => void restartSession(session.id).catch(() => toast('error', t('重启失败'))),
           },
           ...(session.agent
             ? [
                 {
-                  label: '清除 Agent 识别',
+                  label: t('清除 Agent 识别'),
                   icon: <Activity size={13} />,
                   onClick: () => void clearAgent(session.id),
                 },
               ]
             : []),
           {
-            label: '结束进程',
+            label: t('结束进程'),
             icon: <Power size={13} />,
             disabled: session.status === 'exited' || session.status === 'error',
             separator: true,
             onClick: () => void kill(),
           },
           {
-            label: '移除会话',
+            label: t('移除会话'),
             icon: <X size={13} />,
             danger: true,
             onClick: () => void removeSession(session.id),

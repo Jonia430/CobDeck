@@ -100,26 +100,32 @@ ssh -N -L 7420:127.0.0.1:7420 you@linux-box
 ```
 
 - 左侧：工作区、Agent 列表、状态点、运行时长、输出活跃度；底部可以收起成图标栏，也放 Settings 入口。
-- 中间：tab + 分屏树；每个窗格标题带状态、耗时、当前标题。分屏/新标签都打开 shell，不弹窗。
-- 重命名：双击 tab 或点 tab 上的铅笔、双击窗格标题，或点窗格标题栏的 `...` 菜单 →「重命名窗格」；名字随布局持久化，命令面板里可以直接搜到并跳转。
+- 中间：tab + 分屏树；每个窗格标题带状态、耗时、当前标题。分屏/新标签都打开 shell，不弹窗。tab 上不再放编辑/关闭按钮，窗格标题栏也不再放 `...`。
+- 重命名与关闭：双击 tab、右键 tab →「重命名 / 关闭标签页」；双击窗格标题，或右键窗格任意位置 →「重命名」。名字随布局持久化，命令面板里可以直接搜到并跳转。
 - 右侧：文件 / Git / Agent 状态三个面板，宽度可拖。
 - 编辑器：打开即可编辑，像 VS Code 一样；`Ctrl+S` 保存；保存前比对 `mtime + size + sha1`，冲突会提示「重新载入 / 强制覆盖」。
 - 全屏：编辑器右上角或 `Ctrl+B z`。
 - 文件树节点 `draggable`，拖到任意终端窗格松手，路径写入该会话的 PTY（不回车）。
-- Settings（左下角齿轮或 `Ctrl+,`）：Agents 自动发现、快捷键自定义、服务器信息。
+- Settings（左下角齿轮或 `Ctrl+,`）：界面语言、Agents 自动发现、快捷键自定义、服务器信息。
 
 ### 界面细节
+
+**右键菜单：tab 的重命名 / 关闭，窗格的整套操作**
+
+![Context menu](docs/context-menu.png)
 
 **标签 / 窗格重命名，名字可直接在命令面板里搜到**
 
 ![Rename tabs and panes](docs/rename.png)
 
-**Settings · Agent 发现** 与 **快捷键**
+**Settings · 界面语言 / Agent 发现 / 快捷键**
 
 <p>
+  <img src="docs/language.png" width="49%" alt="界面语言" />
   <img src="docs/settings-agents.png" width="49%" alt="Agent 发现" />
-  <img src="docs/settings-shortcuts.png" width="49%" alt="快捷键设置" />
 </p>
+
+![Shortcuts](docs/settings-shortcuts.png)
 
 **收起后的图标栏**
 
@@ -135,6 +141,16 @@ ssh -N -L 7420:127.0.0.1:7420 you@linux-box
   <img src="docs/login.png" width="49%" alt="登录" />
   <img src="docs/editor-fullscreen.png" width="49%" alt="全屏阅读" />
 </p>
+
+### 多语言
+
+界面文案放在 `src/locales/` 下，每个语言一个文件：
+
+- `zh-CN.ts`：中文源文案（键就是中文本身）。
+- `en-US.ts`：英文翻译，`messages` 用同一组键。
+- 新增语言时复制 `en-US.ts`，改 `meta.code / meta.name` 和翻译值即可；前端用 `import.meta.glob` 自动发现，新增文件后重新构建即可出现在 Settings → 常规 → 语言里。
+- 缺少的键会回退到中文，所以可以分批翻译，不会出现空白界面。
+- 语言选择保存在服务端 Settings，切换后立即生效，并同步给同一服务器的其他浏览器。
 
 ### 快捷键
 

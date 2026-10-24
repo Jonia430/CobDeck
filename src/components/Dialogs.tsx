@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Activity, FolderPlus, X } from 'lucide-react';
+import { t } from '../lib/t';
 import { useApp } from '../store';
 
 export function Dialogs() {
@@ -48,7 +49,7 @@ function AddWorkspaceDialog() {
       await addWorkspace(path.trim(), name.trim() || undefined);
       closeDialog();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '添加失败');
+      setError(err instanceof Error ? err.message : t('添加失败'));
       setBusy(false);
     }
   };
@@ -59,17 +60,18 @@ function AddWorkspaceDialog() {
         <div className="dialog-head">
           <div>
             <div className="dialog-eyebrow">WORKSPACE</div>
-            <h2>添加工作区</h2>
+            <h2>{t('添加工作区')}</h2>
           </div>
           <button type="button" className="icon-btn" onClick={closeDialog}>
             <X size={16} />
           </button>
         </div>
         <p className="dialog-desc">
-          工作区是 <span className="mono">{info?.hostname || 'agent 服务器'}</span> 上的一个目录。文件、Git、终端都以它为根。
+          {t('工作区是')} <span className="mono">{info?.hostname || t('agent 服务器')}</span>{' '}
+          {t('上的一个目录。文件、Git、终端都以它为根。')}
         </p>
         <label className="field">
-          <span>服务器上的绝对路径</span>
+          <span>{t('服务器上的绝对路径')}</span>
           <input
             autoFocus
             className="mono"
@@ -78,20 +80,20 @@ function AddWorkspaceDialog() {
             placeholder={info?.cwd || '/home/you/project'}
             spellCheck={false}
           />
-          <small>浏览器不访问本地磁盘；这里的路径由运行 hive 的机器解析。</small>
+          <small>{t('浏览器不访问本地磁盘；这里的路径由运行 hive 的机器解析。')}</small>
         </label>
         <label className="field">
-          <span>显示名称（可选）</span>
-          <input value={name} onChange={(event) => setName(event.target.value)} placeholder="默认使用目录名" />
+          <span>{t('显示名称（可选）')}</span>
+          <input value={name} onChange={(event) => setName(event.target.value)} placeholder={t('默认使用目录名')} />
         </label>
         {error ? <div className="form-error">{error}</div> : null}
         <div className="dialog-actions">
           <span className="dialog-hint mono">{info?.platform}/{info?.arch}</span>
           <button type="button" className="ghost-btn" onClick={closeDialog}>
-            取消
+            {t('取消')}
           </button>
           <button type="submit" className="primary-btn" disabled={busy || !path.trim()}>
-            <FolderPlus size={14} /> {busy ? '添加中…' : '添加'}
+            <FolderPlus size={14} /> {busy ? t('添加中…') : t('添加')}
           </button>
         </div>
       </form>
@@ -126,10 +128,10 @@ function ConfirmDialog() {
         <p>{confirm.message}</p>
         <div className="dialog-actions">
           <button className="ghost-btn" onClick={() => resolveConfirm(false)}>
-            取消
+            {t('取消')}
           </button>
           <button className={danger ? 'danger-btn' : 'primary-btn'} onClick={() => resolveConfirm(true)}>
-            {confirm.confirmLabel || '确认'}
+            {confirm.confirmLabel || t('确认')}
           </button>
         </div>
       </div>

@@ -93,6 +93,7 @@ export interface DiscoveredAgent {
 export interface AppSettings {
   disabledAgents: string[];
   shortcuts: Record<string, string>;
+  language: string;
 }
 
 export type LayoutNode =

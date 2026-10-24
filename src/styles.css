@@ -1026,52 +1026,6 @@ a {
   line-height: 1.5;
 }
 
-.tab-close {
-  width: 16px;
-  height: 16px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 3px;
-  color: var(--text-faint);
-  opacity: 0;
-  flex: 0 0 auto;
-}
-
-.tab-rename-btn {
-  width: 16px;
-  height: 16px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 3px;
-  color: var(--text-faint);
-  opacity: 0;
-  flex: 0 0 auto;
-}
-
-.tab:hover .tab-rename-btn,
-.tab.active .tab-rename-btn {
-  opacity: 0.7;
-}
-
-.tab-rename-btn:hover {
-  background: #232d38;
-  color: var(--accent);
-  opacity: 1 !important;
-}
-
-.tab:hover .tab-close,
-.tab.active .tab-close {
-  opacity: 0.75;
-}
-
-.tab-close:hover {
-  background: #232d38;
-  color: var(--text);
-  opacity: 1;
-}
-
 .tab-add {
   width: 28px;
   height: 28px;
@@ -3118,6 +3072,97 @@ a {
   display: flex;
   gap: 8px;
   margin-bottom: 12px;
+}
+
+.settings-section-card {
+  border: 1px solid #1b232c;
+  border-radius: 8px;
+  background: #0b0f14;
+  padding: 14px;
+  margin-bottom: 14px;
+}
+
+.settings-section-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #d7dfe8;
+}
+
+.settings-section-title em {
+  font-family: var(--mono);
+  font-size: 8px;
+  font-style: normal;
+  letter-spacing: 0.08em;
+  color: var(--text-faint);
+}
+
+.settings-section-desc {
+  margin: 6px 0 12px;
+  font-size: 10.5px;
+  line-height: 1.65;
+  color: var(--text-faint);
+}
+
+.language-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 7px;
+}
+
+.language-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 10px 11px;
+  border: 1px solid #232c36;
+  border-radius: 7px;
+  background: #0d1217;
+  text-align: left;
+}
+
+.language-card:hover {
+  border-color: #364352;
+}
+
+.language-card.active {
+  border-color: rgba(200, 245, 106, 0.42);
+  background: rgba(200, 245, 106, 0.05);
+}
+
+.language-code {
+  font-size: 8px;
+  letter-spacing: 0.06em;
+  color: var(--text-faint);
+}
+
+.language-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: #e0e7ef;
+}
+
+.language-native {
+  font-size: 9.5px;
+  color: var(--text-faint);
+}
+
+.language-check {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #0a0e08;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .settings-stats span {

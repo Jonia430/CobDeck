@@ -1,5 +1,6 @@
 import { Minus, Plus, Wifi, WifiOff } from 'lucide-react';
 import { keyLabel } from '../lib/keys';
+import { t } from '../lib/t';
 import { activeWorkspace, useApp } from '../store';
 
 export function StatusBar() {
@@ -29,7 +30,7 @@ export function StatusBar() {
       <div className="status-center">
         {prefixActive ? (
           <span className="prefix-hint">
-            <kbd>{keyLabel(shortcuts.prefix || 'Ctrl+B')}</kbd> 前缀已激活 — 按{' '}
+            <kbd>{keyLabel(shortcuts.prefix || 'Ctrl+B')}</kbd> {t('前缀已激活')} — {t('按')}{' '}
             <kbd>{keyLabel(shortcuts.splitRight || '%')}</kbd>{' '}
             <kbd>{keyLabel(shortcuts.splitDown || '"')}</kbd>{' '}
             <kbd>{keyLabel(shortcuts.closePane || 'x')}</kbd>{' '}
@@ -37,21 +38,21 @@ export function StatusBar() {
           </span>
         ) : (
           <span>
-            <kbd>{keyLabel(shortcuts.prefix || 'Ctrl+B')}</kbd> 窗格 ·{' '}
-            <kbd>{keyLabel(shortcuts.palette || 'Ctrl+K')}</kbd> 命令 · 拖动文件插入路径
+            <kbd>{keyLabel(shortcuts.prefix || 'Ctrl+B')}</kbd> {t('窗格')} ·{' '}
+            <kbd>{keyLabel(shortcuts.palette || 'Ctrl+K')}</kbd> {t('命令')} · {t('拖动文件插入路径')}
           </span>
         )}
       </div>
       <div className="status-right">
         {editor ? <span className="status-chip">{editor.kind === 'diff' ? 'DIFF' : editor.readonly ? 'READ' : 'EDIT'}</span> : null}
-        {waiting ? <span className="status-chip attention">{waiting} 待确认</span> : null}
-        {working ? <span className="status-chip live">{working} 活跃</span> : null}
+        {waiting ? <span className="status-chip attention">{t('{n} 待确认', { n: waiting })}</span> : null}
+        {working ? <span className="status-chip live">{t('{n} 活跃', { n: working })}</span> : null}
         <span className="font-controls">
-          <button className="icon-btn tiny" title="缩小字号" onClick={() => setFontSize(fontSize - 1)}>
+          <button className="icon-btn tiny" title={t('缩小字号')} onClick={() => setFontSize(fontSize - 1)}>
             <Minus size={11} />
           </button>
           <span className="mono font-size">{fontSize}px</span>
-          <button className="icon-btn tiny" title="放大字号" onClick={() => setFontSize(fontSize + 1)}>
+          <button className="icon-btn tiny" title={t('放大字号')} onClick={() => setFontSize(fontSize + 1)}>
             <Plus size={11} />
           </button>
         </span>

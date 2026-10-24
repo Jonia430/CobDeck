@@ -14,7 +14,6 @@ import {
   Copy,
   Eraser,
   GripVertical,
-  MoreHorizontal,
   Pencil,
   Power,
   RotateCcw,
@@ -27,9 +26,10 @@ import type { TermServerMessage } from '@shared/types';
 import { api, wsUrl } from '../lib/api';
 import { matchesChord } from '../lib/keys';
 import { STATUS, duration, shortDuration } from '../lib/format';
+import { t } from '../lib/t';
 import { collectPanes, useApp } from '../store';
 import { StatusDot, useNow } from './common';
-import { MenuButton } from './Menu';
+import { ContextMenu, type MenuItem } from './Menu';
 
 const TERM_THEME = {
   background: '#080a0d',
@@ -105,6 +105,7 @@ export function TerminalPane({
   const [swapOver, setSwapOver] = useState(false);
   const [editingName, setEditingName] = useState(false);
   const [nameDraft, setNameDraft] = useState('');
+  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
 
   const sendInput = (text: string) => {
     if (!text) return;
@@ -113,7 +114,7 @@ export function TerminalPane({
       ws.send(JSON.stringify({ t: 'input', data: text }));
     } else {
       void api(`/api/sessions/${encodeURIComponent(sessionId)}/input`, { method: 'POST', json: { data: text } }).catch(
-        (err: unknown) => toast('error', err instanceof Error ? err.message : '发送失败'),
+        (err: unknown) => toast('error', err instanceof Error ? err.message : t('发送失败')),
       );
     }
   };
@@ -181,7 +182,7 @@ export function TerminalPane({
         void navigator.clipboard
           .readText()
           .then((text) => sendInput(text))
-          .catch(() => toast('error', '读取剪贴板失败'));
+          .catch(() => toast('error', t('读取剪贴板失败')));
         return false;
       }
       if (matchesChord(event, useApp.getState().settings.shortcuts.search)) {
@@ -380,10 +381,10 @@ export function TerminalPane({
       try {
         const payload = JSON.parse(pathRaw) as PathDragPayload;
         sendInput((payload.shellPath || payload.absPath) + ' ');
-        toast('success', `已插入 ${payload.name}`);
+        toast('success', t('已插入 {name}', { name: payload.name }));
         termRef.current?.focus();
       } catch {
-        toast('error', '无法解析拖拽的路径');
+        toast('error', t('无法解析拖拽的路径'));
       }
     }
   };
@@ -413,7 +414,7 @@ export function TerminalPane({
     const source = event.dataTransfer.getData('application/x-hive-pane');
     if (source && source !== paneId) {
       swapPanes(source, paneId);
-      toast('info', '已交换窗格');
+      toast('info', t('已交换窗格'));
     }
     setSwapOver(false);
   };
@@ -424,11 +425,11 @@ export function TerminalPane({
         <div className="pane-missing-inner">
           <AlertTriangle size={18} />
           <div>
-            <strong>会话不存在</strong>
-            <p>它可能已被其他客户端移除。</p>
+            <strong>{t('会话不存在')}</strong>
+            <p>{t('它可能已被其他客户端移除。')}</p>
           </div>
           <button className="ghost-btn" onClick={() => closePane(paneId)}>
-            关闭窗格
+            {t('关闭窗格')}
           </button>
         </div>
       </div>
@@ -476,34 +477,112 @@ export function TerminalPane({
       await restartSession(session.id);
       setRestoring(true);
     } catch (err) {
-      toast('error', err instanceof Error ? err.message : '重启失败');
+      toast('error', err instanceof Error ? err.message : t('重启失败'));
     }
   };
 
   const split = (dir: 'row' | 'col') => {
     void newShell({ mode: 'split', paneId, dir }).catch((err: unknown) =>
-      toast('error', err instanceof Error ? err.message : '打开终端失败'),
+      toast('error', err instanceof Error ? err.message : t('打开终端失败')),
     );
   };
 
-  const stop = async () => {    const ok = await askConfirm({
-      title: `结束「${session.name}」的进程？`,
-      message: '正在运行的 Agent 会被终止，会话记录仍会保留。',
-      confirmLabel: '结束进程',
+  const stop = async () => {
+    const ok = await askConfirm({
+      title: t('结束「{name}」的进程？', { name: session.name }),
+      message: t('正在运行的 Agent 会被终止，会话记录仍会保留。'),
+      confirmLabel: t('结束进程'),
       danger: true,
     });
     if (!ok) return;
     try {
       await killSession(session.id);
     } catch (err) {
-      toast('error', err instanceof Error ? err.message : '操作失败');
+      toast('error', err instanceof Error ? err.message : t('操作失败'));
     }
   };
+
+  const paneMenuItems: MenuItem[] = [
+    {
+      label: t('向右分屏'),
+      hint: 'Ctrl+B %',
+      icon: <SplitSquareHorizontal size={13} />,
+      onClick: () => split('row'),
+    },
+    {
+      label: t('向下分屏'),
+      hint: 'Ctrl+B "',
+      icon: <SplitSquareVertical size={13} />,
+      onClick: () => split('col'),
+    },
+    {
+      label: t('重命名'),
+      icon: <Pencil size={13} />,
+      onClick: beginRename,
+    },
+    {
+      label: t('与下一个窗格交换'),
+      icon: <ChevronDown size={13} />,
+      disabled:
+        collectPanes(useApp.getState().layout?.tabs.find((t) => t.id === useApp.getState().layout?.activeTabId)?.root ?? null)
+          .length < 2,
+      onClick: () => {
+        const next = nextPane();
+        if (next) swapPanes(paneId, next.id);
+      },
+    },
+    { separator: true, label: '', onClick: () => {} },
+    {
+      label: t('清屏'),
+      icon: <Eraser size={13} />,
+      onClick: () => {
+        termRef.current?.clear();
+      },
+    },
+    {
+      label: t('复制工作目录'),
+      icon: <Copy size={13} />,
+      onClick: () => {
+        void navigator.clipboard.writeText(session.cwd);
+        toast('success', t('已复制 cwd'));
+      },
+    },
+    {
+      label: t('清除 Agent 识别'),
+      icon: <Activity size={13} />,
+      disabled: !session.agent,
+      onClick: () => void clearAgent(session.id),
+    },
+    { separator: true, label: '', onClick: () => {} },
+    {
+      label: t('重新启动'),
+      icon: <RotateCcw size={13} />,
+      onClick: () => void restart(),
+    },
+    {
+      label: t('结束进程'),
+      icon: <Power size={13} />,
+      danger: true,
+      disabled: isExited,
+      onClick: () => void stop(),
+    },
+    {
+      label: t('关闭窗格（保留会话）'),
+      icon: <X size={13} />,
+      onClick: () => closePane(paneId),
+    },
+  ];
 
   return (
     <div
       className={`pane ${active ? 'active' : ''} ${swapOver ? 'swap-over' : ''}`}
       onPointerDown={() => focusPane(paneId)}
+      onContextMenuCapture={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        focusPane(paneId);
+        setContextMenu({ x: event.clientX, y: event.clientY });
+      }}
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
       onDrop={(event) => {
@@ -512,7 +591,7 @@ export function TerminalPane({
       }}
     >
       <div className="pane-head">
-        <span className="pane-grip" draggable title="拖动到另一个窗格以交换" onDragStart={(event) => {
+        <span className="pane-grip" draggable title={t('拖动到另一个窗格以交换')} onDragStart={(event) => {
           event.dataTransfer.setData('application/x-hive-pane', paneId);
           event.dataTransfer.effectAllowed = 'move';
         }}>
@@ -544,7 +623,7 @@ export function TerminalPane({
         ) : (
           <span
             className="pane-name"
-            title={`${displayName} · 双击重命名`}
+            title={t('{name} · 双击重命名 / 右键菜单', { name: displayName })}
             onDoubleClick={(event) => {
               event.stopPropagation();
               beginRename();
@@ -557,96 +636,32 @@ export function TerminalPane({
           <span
             className="pane-agent-tag"
             style={{ color: session.agent.color, borderColor: `${session.agent.color}44` }}
-            title={`识别为 ${session.agent.name}（${session.agent.command}）`}
+            title={t('识别为 {name}（{command}）', { name: session.agent.name, command: session.agent.command })}
           >
             {session.agent.name}
           </span>
         ) : null}
-        <span className={`pane-status status-pill status-text-${session.status}`} title={meta.description}>
-          {meta.label}
+        <span className={`pane-status status-pill status-text-${session.status}`} title={t(meta.description)}>
+          {t(meta.label)}
         </span>
         <span className="pane-title" title={title}>
           {title}
         </span>
         <span className="pane-spacer" />
         {connection !== 'open' ? (
-          <span className={`pane-conn ${connection}`} title={connection === 'closed' ? '连接已断开，正在重连' : '正在连接'}>
-            {connection === 'closed' ? '重连中' : '连接中'}
+          <span className={`pane-conn ${connection}`} title={connection === 'closed' ? t('连接已断开，正在重连') : t('正在连接')}>
+            {connection === 'closed' ? t('重连中') : t('连接中')}
           </span>
         ) : null}
         <span className="pane-elapsed mono">{shortDuration(elapsed)}</span>
         <div className="pane-actions">
-          <button className="icon-btn tiny" title="向右分屏（新 shell）" onClick={() => split('row')}>
+          <button className="icon-btn tiny" title={t('向右分屏（新 shell）')} onClick={() => split('row')}>
             <SplitSquareHorizontal size={13} />
           </button>
-          <button className="icon-btn tiny" title="向下分屏（新 shell）" onClick={() => split('col')}>
+          <button className="icon-btn tiny" title={t('向下分屏（新 shell）')} onClick={() => split('col')}>
             <SplitSquareVertical size={13} />
           </button>
-          <MenuButton
-            className="icon-btn tiny"
-            title="窗格操作"
-            items={[
-              { label: '向右分屏', hint: 'Ctrl+B %', icon: <SplitSquareHorizontal size={13} />, onClick: () => split('row') },
-              { label: '向下分屏', hint: 'Ctrl+B "', icon: <SplitSquareVertical size={13} />, onClick: () => split('col') },
-              {
-                label: '重命名窗格',
-                icon: <Pencil size={13} />,
-                onClick: beginRename,
-              },
-              {
-                label: '与下一个窗格交换',
-                icon: <ChevronDown size={13} />,
-                disabled: collectPanes(useApp.getState().layout?.tabs.find((t) => t.id === useApp.getState().layout?.activeTabId)?.root ?? null).length < 2,
-                onClick: () => {
-                  const next = nextPane();
-                  if (next) swapPanes(paneId, next.id);
-                },
-              },
-              { separator: true, label: '', onClick: () => {} },
-              {
-                label: '清屏',
-                icon: <Eraser size={13} />,
-                onClick: () => {
-                  termRef.current?.clear();
-                },
-              },
-              {
-                label: '复制工作目录',
-                icon: <Copy size={13} />,
-                onClick: () => {
-                  void navigator.clipboard.writeText(session.cwd);
-                  toast('success', '已复制 cwd');
-                },
-              },
-              {
-                label: '清除 Agent 识别',
-                icon: <Activity size={13} />,
-                disabled: !session.agent,
-                onClick: () => void clearAgent(session.id),
-              },
-              { separator: true, label: '', onClick: () => {} },
-              {
-                label: '重新启动',
-                icon: <RotateCcw size={13} />,
-                onClick: () => void restart(),
-              },
-              {
-                label: '结束进程',
-                icon: <Power size={13} />,
-                danger: true,
-                disabled: isExited,
-                onClick: () => void stop(),
-              },
-              {
-                label: '关闭窗格（保留会话）',
-                icon: <X size={13} />,
-                onClick: () => closePane(paneId),
-              },
-            ]}
-          >
-            <MoreHorizontal size={14} />
-          </MenuButton>
-          <button className="icon-btn tiny" title="关闭窗格" onClick={() => closePane(paneId)}>
+          <button className="icon-btn tiny" title={t('关闭窗格')} onClick={() => closePane(paneId)}>
             <X size={13} />
           </button>
         </div>
@@ -656,7 +671,7 @@ export function TerminalPane({
         <div ref={hostRef} className="term-host" />
         {restoring && !isExited ? (
           <div className="term-restoring">
-            <span className="restore-dot" /> 恢复画面…
+            <span className="restore-dot" /> {t('恢复画面…')}
           </div>
         ) : null}
         {searchOpen ? (
@@ -665,7 +680,7 @@ export function TerminalPane({
             <input
               autoFocus
               value={searchText}
-              placeholder="在终端中查找"
+              placeholder={t('在终端中查找')}
               onChange={(event) => {
                 setSearchText(event.target.value);
                 doSearch(event.target.value, false);
@@ -678,7 +693,7 @@ export function TerminalPane({
             <span className="term-search-count mono">{searchCount}</span>
             <button
               className={`icon-btn tiny ${caseSensitive ? 'on' : ''}`}
-              title="区分大小写"
+              title={t('区分大小写')}
               onClick={() => {
                 setCaseSensitive((v) => !v);
                 doSearch(searchText, false);
@@ -686,13 +701,13 @@ export function TerminalPane({
             >
               <CaseSensitive size={14} />
             </button>
-            <button className="icon-btn tiny" title="上一个 (Shift+Enter)" onClick={() => doSearch(searchText, true)}>
+            <button className="icon-btn tiny" title={t('上一个 (Shift+Enter)')} onClick={() => doSearch(searchText, true)}>
               <ChevronUp size={14} />
             </button>
-            <button className="icon-btn tiny" title="下一个 (Enter)" onClick={() => doSearch(searchText, false)}>
+            <button className="icon-btn tiny" title={t('下一个 (Enter)')} onClick={() => doSearch(searchText, false)}>
               <ChevronDown size={14} />
             </button>
-            <button className="icon-btn tiny" title="关闭" onClick={closeSearch}>
+            <button className="icon-btn tiny" title={t('关闭')} onClick={closeSearch}>
               <X size={14} />
             </button>
           </div>
@@ -700,7 +715,7 @@ export function TerminalPane({
         {dragOver ? (
           <div className="term-drop-veil">
             <span className="drop-path-icon">↳</span>
-            松开以插入路径（不回车）
+            {t('松开以插入路径（不回车）')}
           </div>
         ) : null}
         {isExited ? (
@@ -710,21 +725,29 @@ export function TerminalPane({
                 <Power size={16} />
               </div>
               <div>
-                <strong>{session.status === 'error' ? '进程异常退出' : '进程已退出'}</strong>
+                <strong>{session.status === 'error' ? t('进程异常退出') : t('进程已退出')}</strong>
                 <p>
                   {session.exitCode !== null && session.exitCode !== undefined
-                    ? `退出码 ${session.exitCode}`
-                    : '服务器重启后，这个会话变为离线状态'}
+                    ? t('退出码 {code}', { code: session.exitCode })
+                    : t('服务器重启后，这个会话变为离线状态')}
                   <span className="exit-elapsed"> · {duration(elapsed)}</span>
                 </p>
               </div>
               <button className="ghost-btn" onClick={() => void restart()}>
-                <RotateCcw size={13} /> 重新启动
+                <RotateCcw size={13} /> {t('重新启动')}
               </button>
             </div>
           </div>
         ) : null}
       </div>
+      {contextMenu ? (
+        <ContextMenu
+          items={paneMenuItems}
+          x={contextMenu.x}
+          y={contextMenu.y}
+          onClose={() => setContextMenu(null)}
+        />
+      ) : null}
     </div>
   );
 }

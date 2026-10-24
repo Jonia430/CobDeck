@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { ApiError, getToken } from '../lib/api';
 import { baseName, bytes, dirName } from '../lib/format';
+import { t } from '../lib/t';
 import { useApp } from '../store';
 import { CodeEditor } from './CodeEditor';
 import { DiffView } from './DiffView';
@@ -58,7 +59,7 @@ export function EditorPanel() {
     url.searchParams.set('path', editor.path);
     void fetch(url, { headers: { 'x-hive-token': getToken() } })
       .then((response) => {
-        if (!response.ok) throw new Error(`图片加载失败 (${response.status})`);
+        if (!response.ok) throw new Error(t('图片加载失败 ({status})', { status: response.status }));
         return response.blob();
       })
       .then((blob) => {
@@ -78,13 +79,13 @@ export function EditorPanel() {
     try {
       await saveEditor(textRef.current, force);
       setConflict(null);
-      toast('success', '已保存');
+      toast('success', t('已保存'));
     } catch (err) {
       if (err instanceof ApiError && (err.code === 'CONFLICT' || err.status === 409)) {
         setConflict({ text: textRef.current });
         return;
       }
-      toast('error', err instanceof Error ? err.message : '保存失败');
+      toast('error', err instanceof Error ? err.message : t('保存失败'));
     }
   };
 
@@ -109,9 +110,9 @@ export function EditorPanel() {
   const requestClose = async () => {
     if (editor?.dirty) {
       const ok = await askConfirm({
-        title: '放弃未保存的修改？',
-        message: '当前文件有未保存的编辑，关闭后这些修改会丢失。',
-        confirmLabel: '放弃并关闭',
+        title: t('放弃未保存的修改？'),
+        message: t('当前文件有未保存的编辑，关闭后这些修改会丢失。'),
+        confirmLabel: t('放弃并关闭'),
         danger: true,
       });
       if (!ok) return;
@@ -154,7 +155,7 @@ export function EditorPanel() {
       className={`editor-panel ${editor.fullscreen ? 'fullscreen' : ''} ${dragWidth !== null ? 'resizing' : ''}`}
       style={editor.fullscreen ? undefined : { width: `min(${actualWidth}px, 64vw)` }}
     >
-      {!editor.fullscreen ? <div className="editor-resizer" onPointerDown={startResize} title="拖动调整编辑器宽度" /> : null}
+      {!editor.fullscreen ? <div className="editor-resizer" onPointerDown={startResize} title={t('拖动调整编辑器宽度')} /> : null}
 
       <div className="editor-head">
         <div className="editor-head-main">
@@ -167,7 +168,7 @@ export function EditorPanel() {
                   {diff?.staged ? 'STAGED' : 'UNSTAGED'} DIFF
                 </span>
               ) : null}
-              {editor.dirty ? <span className="editor-badge dirty">未保存</span> : null}
+              {editor.dirty ? <span className="editor-badge dirty">{t('未保存')}</span> : null}
             </div>
             <div className="editor-subtitle mono" title={editor.path}>
               {dir ? <span className="editor-dir">{dir}/</span> : null}
@@ -175,7 +176,7 @@ export function EditorPanel() {
               {file ? (
                 <>
                   <span className="editor-dot">·</span>
-                  {file.lineCount} 行
+                  {t('{count} 行', { count: file.lineCount })}
                   <span className="editor-dot">·</span>
                   {bytes(file.size)}
                   <span className="editor-dot">·</span>
@@ -185,7 +186,7 @@ export function EditorPanel() {
               {diff ? (
                 <>
                   <span className="editor-dot">·</span>
-                  {diff.staged ? '已暂存' : '工作区'}
+                  {diff.staged ? t('已暂存') : t('工作区（未暂存）')}
                 </>
               ) : null}
             </div>
@@ -195,7 +196,7 @@ export function EditorPanel() {
           {canSave ? (
             <button
               className="icon-btn"
-              title="保存 (Ctrl+S)"
+              title={t('保存 (Ctrl+S)')}
               disabled={!editor.dirty}
               onClick={() => void save()}
             >
@@ -204,12 +205,12 @@ export function EditorPanel() {
           ) : null}
           <button
             className="icon-btn"
-            title={editor.fullscreen ? '退出全屏 (Esc)' : '全屏查看'}
+            title={editor.fullscreen ? t('退出全屏 (Esc)') : t('全屏查看')}
             onClick={() => setFullscreen(!editor.fullscreen)}
           >
             {editor.fullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
           </button>
-          <button className="icon-btn" title="关闭" onClick={() => void requestClose()}>
+          <button className="icon-btn" title={t('关闭')} onClick={() => void requestClose()}>
             <X size={16} />
           </button>
         </div>
@@ -218,22 +219,22 @@ export function EditorPanel() {
       <div className="editor-body">
         {editor.loading ? (
           <div className="editor-loading">
-            <Spinner size={16} /> 载入中…
+            <Spinner size={16} /> {t('载入中…')}
           </div>
         ) : null}
 
         {editor.error ? (
           <div className="editor-pad">
-            <ErrorBox title="无法打开文件" message={editor.error} />
+            <ErrorBox title={t('无法打开文件')} message={editor.error} />
             <button className="ghost-btn" onClick={() => void reloadEditor()}>
-              <RotateCcw size={13} /> 重试
+              <RotateCcw size={13} /> {t('重试')}
             </button>
           </div>
         ) : null}
 
         {!editor.loading && !editor.error && isDiff && diff ? (
           <div className="editor-diff">
-            {diff.truncated ? <div className="editor-notice">Diff 过长，仅显示前 2 MB。</div> : null}
+            {diff.truncated ? <div className="editor-notice">{t('Diff 过长，仅显示前 2 MB。')}</div> : null}
             <DiffView diff={diff.diff} binary={diff.binary} />
           </div>
         ) : null}
@@ -243,29 +244,29 @@ export function EditorPanel() {
             <div className="image-preview">
               {imageUrl ? <img src={imageUrl} alt={title} /> : <Spinner size={16} />}
               <div className="image-meta mono">
-                {file.size ? bytes(file.size) : ''} · 服务器绝对路径 {file.absPath}
+                {file.size ? bytes(file.size) : ''} · {t('服务器绝对路径')} {file.absPath}
               </div>
             </div>
           ) : file.binary ? (
             <div className="binary-preview">
               <FileWarning size={30} />
-              <strong>二进制文件</strong>
+              <strong>{t('二进制文件')}</strong>
               <p>
-                {bytes(file.size)} · 无法以文本显示
+                {bytes(file.size)} · {t('无法以文本显示')}
               </p>
               <button
                 className="ghost-btn"
                 onClick={() => {
                   void navigator.clipboard.writeText(file.absPath);
-                  toast('success', '已复制路径');
+                  toast('success', t('已复制路径'));
                 }}
               >
-                <Copy size={13} /> 复制路径
+                <Copy size={13} /> {t('复制路径')}
               </button>
             </div>
           ) : (
             <>
-              {file.truncated ? <div className="editor-notice">文件超过 5 MB，仅载入前 5 MB。</div> : null}
+              {file.truncated ? <div className="editor-notice">{t('文件超过 5 MB，仅载入前 5 MB。')}</div> : null}
               <CodeEditor
                 value={file.text}
                 path={file.path}
@@ -288,10 +289,10 @@ export function EditorPanel() {
             <div className="conflict-icon">
               <FileWarning size={18} />
             </div>
-            <h3>文件已被外部修改</h3>
+            <h3>{t('文件已被外部修改')}</h3>
             <p>
-              你打开之后，<span className="mono">{editor.path}</span> 的 mtime 或内容变了——可能是 Agent 写的。
-              直接覆盖会丢掉它的修改。
+              {t('你打开之后，')}<span className="mono">{editor.path}</span>{' '}
+              {t('的 mtime 或内容变了——可能是 Agent 写的。直接覆盖会丢掉它的修改。')}
             </p>
             <div className="conflict-actions">
               <button
@@ -301,7 +302,7 @@ export function EditorPanel() {
                   void reloadEditor();
                 }}
               >
-                <RotateCcw size={13} /> 重新载入
+                <RotateCcw size={13} /> {t('重新载入')}
               </button>
               <button
                 className="danger-btn"
@@ -309,10 +310,10 @@ export function EditorPanel() {
                   void save(true);
                 }}
               >
-                <Check size={13} /> 强制覆盖
+                <Check size={13} /> {t('强制覆盖')}
               </button>
               <button className="ghost-btn" onClick={() => setConflict(null)}>
-                取消
+                {t('取消')}
               </button>
             </div>
           </div>

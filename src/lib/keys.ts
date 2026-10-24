@@ -1,3 +1,5 @@
+import { t } from './t';
+
 const MODIFIER_KEYS = new Set(['Control', 'Shift', 'Alt', 'Meta', 'OS', 'AltGraph']);
 
 export function isModifierOnly(event: KeyboardEvent): boolean {
@@ -37,7 +39,7 @@ export function matchesPrefixKey(event: KeyboardEvent, key: string | undefined):
 }
 
 export function keyLabel(chord: string): string {
-  if (!chord) return '未设置';
+  if (!chord) return t('未设置');
   if (chord === 'ArrowDown') return '↓';
   if (chord === 'ArrowUp') return '↑';
   if (chord === 'ArrowLeft') return '←';

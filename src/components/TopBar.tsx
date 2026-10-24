@@ -1,5 +1,6 @@
 import { Copy, Wifi, WifiOff } from 'lucide-react';
 import { useApp } from '../store';
+import { t } from '../lib/t';
 import { Logo } from './Logo';
 
 export function TopBar() {
@@ -12,9 +13,9 @@ export function TopBar() {
     if (!workspace) return;
     try {
       await navigator.clipboard.writeText(workspace.root);
-      toast('success', '已复制工作区路径');
+      toast('success', t('已复制工作区路径'));
     } catch {
-      toast('error', '复制失败');
+      toast('error', t('复制失败'));
     }
   };
 
@@ -31,20 +32,26 @@ export function TopBar() {
       <div className="topbar-divider" />
 
       {workspace ? (
-        <button className="crumb" onClick={copyRoot} title={`${workspace.root}（点击复制）`}>
+        <button className="crumb" onClick={copyRoot} title={t('{path}（点击复制）', { path: workspace.root })}>
           <span className="crumb-name">{workspace.name}</span>
           <span className="crumb-path mono">{workspace.root}</span>
           <Copy size={12} className="crumb-copy" />
         </button>
       ) : (
-        <span className="crumb crumb-empty">未选择工作区</span>
+        <span className="crumb crumb-empty">{t('未选择工作区')}</span>
       )}
 
       <div className="topbar-spacer" />
 
       <div
         className={`conn-badge ${socket}`}
-        title={socket === 'online' ? '事件流已连接' : socket === 'connecting' ? '正在连接事件流' : '事件流已断开，正在重试'}
+        title={
+          socket === 'online'
+            ? t('事件流已连接')
+            : socket === 'connecting'
+              ? t('正在连接事件流')
+              : t('事件流已断开，正在重试')
+        }
       >
         {socket === 'online' ? <Wifi size={12} /> : <WifiOff size={12} />}
         <span>{socket === 'online' ? 'LIVE' : socket === 'connecting' ? 'SYNC' : 'OFF'}</span>

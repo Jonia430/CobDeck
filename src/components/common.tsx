@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { AlertCircle, File, FileCode2, FileImage, FileJson2, FileText, Folder, FolderOpen, Loader2 } from 'lucide-react';
 import type { SessionStatus } from '@shared/types';
 import { STATUS, fileKind } from '../lib/format';
+import { t } from '../lib/t';
 
 export function StatusDot({ status, size = 8 }: { status: SessionStatus; size?: number }) {
   const meta = STATUS[status];
@@ -9,7 +10,7 @@ export function StatusDot({ status, size = 8 }: { status: SessionStatus; size?: 
     <span
       className={`status-dot status-${status}`}
       style={{ width: size, height: size, background: meta.color, boxShadow: `0 0 0 3px ${meta.color}18` }}
-      title={meta.label}
+      title={t(meta.label)}
     />
   );
 }

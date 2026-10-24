@@ -118,12 +118,16 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     }
 
     if (pathname === '/api/settings' && method === 'PATCH') {
-      const body = await readJson<{ disabledAgents?: unknown; shortcuts?: unknown }>(req, 256 * 1024);
+      const body = await readJson<{ disabledAgents?: unknown; shortcuts?: unknown; language?: unknown }>(req, 256 * 1024);
       const known = new Set(AGENT_CATALOG.map((agent) => agent.id));
       const disabledAgents = Array.isArray(body.disabledAgents)
         ? body.disabledAgents.filter((id): id is string => typeof id === 'string' && known.has(id))
         : undefined;
-      const settings = ctx.store.updateSettings({ disabledAgents, shortcuts: body.shortcuts });
+      const settings = ctx.store.updateSettings({
+        disabledAgents,
+        shortcuts: body.shortcuts,
+        language: body.language,
+      });
       ctx.hub.broadcast({ t: 'settings:update', settings });
       json(res, 200, { settings });
       return true;

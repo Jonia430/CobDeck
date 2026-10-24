@@ -19,6 +19,7 @@ import {
 import type { FindResult, SessionMeta } from '@shared/types';
 import { api } from '../lib/api';
 import { STATUS } from '../lib/format';
+import { t } from '../lib/t';
 import { activeWorkspace, collectPanes, useApp } from '../store';
 import { FileGlyph, Spinner, StatusDot } from './common';
 
@@ -95,40 +96,40 @@ export function CommandPalette() {
     const commands: PaletteItem[] = [
       {
         id: 'new-shell',
-        section: '命令',
-        label: '打开新 Shell',
-        sub: '在终端里输入 claude / codex 等命令',
+        section: t('命令'),
+        label: t('打开新 Shell'),
+        sub: t('在终端里输入 claude / codex 等命令'),
         icon: <Plus size={14} />,
         run: () =>
           void newShell({ mode: 'tab' }).catch((err: unknown) =>
-            toast('error', err instanceof Error ? err.message : '打开终端失败'),
+            toast('error', err instanceof Error ? err.message : t('打开终端失败')),
           ),
       },
       {
         id: 'add-workspace',
-        section: '命令',
-        label: '添加工作区',
+        section: t('命令'),
+        label: t('添加工作区'),
         icon: <FolderPlus size={14} />,
         run: () => openDialog('add-workspace'),
       },
       {
         id: 'files',
-        section: '命令',
-        label: '打开文件面板',
+        section: t('命令'),
+        label: t('打开文件面板'),
         icon: <FolderTree size={14} />,
         run: () => setDockPanel('files'),
       },
       {
         id: 'git',
-        section: '命令',
-        label: '打开 Git 面板',
+        section: t('命令'),
+        label: t('打开 Git 面板'),
         icon: <GitBranch size={14} />,
         run: () => setDockPanel('git'),
       },
       {
         id: 'agents',
-        section: '命令',
-        label: '查看 Agent 状态',
+        section: t('命令'),
+        label: t('查看 Agent 状态'),
         icon: <Activity size={14} />,
         run: () => setDockPanel('agents'),
       },
@@ -136,8 +137,8 @@ export function CommandPalette() {
         ? [
             {
               id: 'fullscreen',
-              section: '命令',
-              label: editor.fullscreen ? '退出编辑器全屏' : '编辑器全屏',
+              section: t('命令'),
+              label: editor.fullscreen ? t('退出编辑器全屏') : t('编辑器全屏'),
               icon: <Maximize2 size={14} />,
               run: () => setEditorFullscreen(!editor.fullscreen),
             },
@@ -145,18 +146,18 @@ export function CommandPalette() {
         : []),
       {
         id: 'sidebar',
-        section: '命令',
-        label: sidebarOpen ? '收起侧栏' : '展开侧栏',
+        section: t('命令'),
+        label: sidebarOpen ? t('收起侧栏') : t('展开侧栏'),
         icon: <Sidebar size={14} />,
         run: () => setSidebarOpen(!sidebarOpen),
       },
       {
         id: 'settings',
-        section: '命令',
-        label: '设置',
-        sub: 'Agent 发现 / 快捷键',
+        section: t('命令'),
+        label: t('设置'),
+        sub: t('Agent 发现 / 快捷键'),
         icon: <Keyboard size={14} />,
-        run: () => openSettings('agents'),
+        run: () => openSettings('general'),
       },
     ];
     const layoutItems: PaletteItem[] = [];
@@ -166,9 +167,9 @@ export function CommandPalette() {
         const panes = tab.root ? collectPanes(tab.root) : [];
         layoutItems.push({
           id: `tab-${tab.id}`,
-          section: '布局',
+          section: t('布局'),
           label: tab.title,
-          sub: `标签 · ${panes.length} 个窗格`,
+          sub: t('标签 · {count} 个窗格', { count: panes.length }),
           icon: <Boxes size={14} />,
           run: () => selectTab(tab.id),
         });
@@ -177,9 +178,9 @@ export function CommandPalette() {
           const custom = leaf.title?.trim();
           layoutItems.push({
             id: `pane-${leaf.id}`,
-            section: '布局',
+            section: t('布局'),
             label: custom || fallback,
-            sub: `窗格 · ${tab.title}${custom ? ` · ${fallback}` : ''}`,
+            sub: custom ? t('窗格 · {tab} · {session}', { tab: tab.title, session: fallback }) : t('窗格 · {tab}', { tab: tab.title }),
             icon: <SquareTerminal size={14} />,
             run: () => {
               selectTab(tab.id);
@@ -191,15 +192,15 @@ export function CommandPalette() {
     }
     const agentItems: PaletteItem[] = sessions.map((session) => ({
       id: `agent-${session.id}`,
-      section: 'Agents',
+      section: t('Agents'),
       label: session.name,
-      sub: `${STATUS[session.status].label} · ${session.agent ? session.agent.name : session.command || 'shell'}`,
+      sub: `${t(STATUS[session.status].label)} · ${session.agent ? session.agent.name : session.command || 'shell'}`,
       icon: <StatusDot status={session.status} size={7} />,
       run: () => void openSession(session.id),
     }));
     const fileItems: PaletteItem[] = files.map((file) => ({
       id: `file-${file.path}`,
-      section: '文件',
+      section: t('文件'),
       label: file.name,
       sub: file.dir,
       icon: <FileGlyph name={file.name} size={13} />,
@@ -274,7 +275,7 @@ export function CommandPalette() {
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={onKeyDown}
-            placeholder="搜索文件、Agent 或命令…"
+            placeholder={t('搜索文件、Agent 或命令…')}
             spellCheck={false}
           />
           {loading ? <Spinner size={14} /> : <span className="palette-workspace mono">{workspace?.name || ''}</span>}
@@ -301,17 +302,17 @@ export function CommandPalette() {
               </div>
             );
           })}
-          {!items.length && !loading ? <div className="palette-empty">没有结果</div> : null}
+          {!items.length && !loading ? <div className="palette-empty">{t('没有结果')}</div> : null}
         </div>
         <div className="palette-foot">
           <span>
-            <kbd>↑↓</kbd> 选择
+            <kbd>↑↓</kbd> {t('选择')}
           </span>
           <span>
-            <kbd>↵</kbd> 打开
+            <kbd>↵</kbd> {t('打开')}
           </span>
           <span>
-            <kbd>Esc</kbd> 关闭
+            <kbd>Esc</kbd> {t('关闭')}
           </span>
           <span className="palette-foot-right">
             <Boxes size={12} /> HIVE COMMAND

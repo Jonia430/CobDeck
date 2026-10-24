@@ -7,17 +7,21 @@ import {
   RefreshCw,
   RotateCcw,
   Server,
+  SlidersHorizontal,
   Terminal,
   X,
 } from 'lucide-react';
 import type { ShortcutDef } from '@shared/shortcuts';
 import { DEFAULT_SHORTCUTS, SHORTCUT_BY_ID, SHORTCUT_DEFS } from '@shared/shortcuts';
+import { LOCALES } from '../lib/i18n';
 import { eventToChord, isModifierOnly, keyLabel } from '../lib/keys';
+import { t } from '../lib/t';
 import { useApp } from '../store';
 import { Logo } from './Logo';
 import { Kbd, Spinner } from './common';
 
 const NAV = [
+  { id: 'general' as const, label: '常规', icon: <SlidersHorizontal size={16} /> },
   { id: 'agents' as const, label: 'Agents', icon: <Bot size={16} /> },
   { id: 'shortcuts' as const, label: '快捷键', icon: <Keyboard size={16} /> },
   { id: 'about' as const, label: '关于', icon: <Info size={16} /> },
@@ -58,7 +62,7 @@ export function Settings() {
       }
       if (isModifierOnly(event)) return;
       if (shortcutDef.scope === 'global' && !event.ctrlKey && !event.metaKey && !event.altKey) {
-        useApp.getState().toast('error', '全局快捷键至少需要一个 Ctrl / Alt / Cmd 修饰键');
+        useApp.getState().toast('error', t('全局快捷键至少需要一个 Ctrl / Alt / Cmd 修饰键'));
         return;
       }
       let value: string;
@@ -75,7 +79,7 @@ export function Settings() {
           (settings.shortcuts[def.id] || def.defaultKey).toLowerCase() === value.toLowerCase(),
       );
       if (conflict) {
-        useApp.getState().toast('error', `这个键已经被「${conflict.label}」使用`);
+        useApp.getState().toast('error', t('这个键已经被「{name}」使用', { name: t(conflict.label) }));
         return;
       }
       void updateSettings({ shortcuts: { ...settings.shortcuts, [shortcutDef.id]: value } });
@@ -108,10 +112,10 @@ export function Settings() {
         {recording ? (
           <div className="recording-bar">
             <span className="record-dot" />
-            正在录制「{shortcutDef?.label}」——按下按键，<kbd>Esc</kbd> 取消
+            {t('正在录制「{name}」——按下按键，', { name: shortcutDef ? t(shortcutDef.label) : '' })}<kbd>Esc</kbd> {t('取消')}
           </div>
         ) : null}
-        <button className="icon-btn" title="关闭设置 (Esc)" onClick={close}>
+        <button className="icon-btn" title={t('关闭设置 (Esc)')} onClick={close}>
           <X size={17} />
         </button>
       </header>
@@ -129,7 +133,7 @@ export function Settings() {
               }}
             >
               {item.icon}
-              <span>{item.label}</span>
+              <span>{t(item.label)}</span>
             </button>
           ))}
           <div className="settings-nav-foot">
@@ -139,6 +143,7 @@ export function Settings() {
         </nav>
 
         <main className="settings-content">
+          {section === 'general' ? <GeneralPage /> : null}
           {section === 'agents' ? (
             <AgentsPage
               agents={agents}
@@ -161,6 +166,58 @@ export function Settings() {
         </main>
       </div>
     </div>
+  );
+}
+
+function GeneralPage() {
+  const settings = useApp((s) => s.settings);
+  const updateSettings = useApp((s) => s.updateSettings);
+  return (
+    <section className="settings-page">
+      <div className="settings-page-head">
+        <div>
+          <div className="settings-eyebrow">GENERAL</div>
+          <h1>{t('常规')}</h1>
+          <p>{t('界面语言保存在服务器，切换后立即生效，并同步给同一服务器的其他客户端。')}</p>
+        </div>
+      </div>
+
+      <div className="settings-section-card">
+        <div className="settings-section-title">
+          <span>{t('语言')}</span>
+          <em>{t('Language')}</em>
+        </div>
+        <p className="settings-section-desc">
+          {t('选择界面语言。语言文件放在 src/locales/ 下，新增一个文件即可被自动发现；缺少的条目会回退到中文。')}
+        </p>
+        <div className="language-grid">
+          {LOCALES.map((locale) => {
+            const active = locale.meta.code === settings.language;
+            return (
+              <button
+                key={locale.meta.code}
+                className={`language-card ${active ? 'active' : ''}`}
+                onClick={() => void updateSettings({ language: locale.meta.code })}
+              >
+                <span className="language-code mono">{locale.meta.code}</span>
+                <span className="language-name">{locale.meta.name}</span>
+                <span className="language-native">{locale.meta.englishName}</span>
+                {active ? (
+                  <span className="language-check">
+                    <Check size={12} />
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="settings-note">
+        <Info size={14} />
+        <span>{t('添加语言：复制 src/locales/en-US.ts，修改 meta 和 messages，然后重新构建前端即可。')}</span>
+      </div>
+    </section>
   );
 }
 
@@ -193,27 +250,28 @@ function AgentsPage({
       <div className="settings-page-head">
         <div>
           <div className="settings-eyebrow">AGENT DISCOVERY</div>
-          <h1>Agent 发现</h1>
+          <h1>{t('Agent 发现')}</h1>
           <p>
-            Hive 会扫描服务器的 PATH、常见安装目录和项目 <span className="mono">bin/</span>，把已安装的 Agent
-            自动注册到工作区。之后你只要在终端里输入 <span className="mono">claude</span>、
-            <span className="mono">codex</span> 等命令，会话就会被识别。
+            {t('Hive 会扫描服务器的 PATH、常见安装目录和项目')} <span className="mono">bin/</span>
+            {t('，把已安装的 Agent 自动注册到工作区。之后你只要在终端里输入')}{' '}
+            <span className="mono">claude</span>, <span className="mono">codex</span>{' '}
+            {t('等命令，会话就会被识别。')}
           </p>
         </div>
         <button className="ghost-btn" onClick={reload} disabled={loading}>
-          <RefreshCw size={14} className={loading ? 'spin' : ''} /> 重新扫描
+          <RefreshCw size={14} className={loading ? 'spin' : ''} /> {t('重新扫描')}
         </button>
       </div>
 
       <div className="settings-stats">
         <span>
-          <strong>{installed.length}</strong> 已安装
+          <strong>{installed.length}</strong> {t('已安装')}
         </span>
         <span>
-          <strong>{enabled.length}</strong> 已注册
+          <strong>{enabled.length}</strong> {t('已注册')}
         </span>
         <span>
-          <strong>{agents.length - installed.length}</strong> 未检测到
+          <strong>{agents.length - installed.length}</strong> {t('未检测到')}
         </span>
       </div>
 
@@ -228,23 +286,23 @@ function AgentsPage({
               <div className="discovery-main">
                 <div className="discovery-title">
                   <span className="discovery-name">{agent.name}</span>
-                  {agent.builtin ? <span className="discovery-badge">内置演示</span> : null}
+                  {agent.builtin ? <span className="discovery-badge">{t('内置演示')}</span> : null}
                   {agent.installed ? (
                     <span className="discovery-installed">
-                      <Check size={10} /> 已安装
+                      <Check size={10} /> {t('已安装')}
                     </span>
                   ) : (
-                    <span className="discovery-missing">未检测到</span>
+                    <span className="discovery-missing">{t('未检测到')}</span>
                   )}
                 </div>
-                <div className="discovery-desc">{agent.description}</div>
+                <div className="discovery-desc">{t(agent.description)}</div>
                 <div className="discovery-meta mono">
                   <span>{agent.command}</span>
                   {agent.version ? <span>{agent.version}</span> : null}
                   {agent.path ? <span className="discovery-path">{agent.path}</span> : null}
                 </div>
               </div>
-              <label className={`switch ${on ? 'on' : ''} ${agent.installed ? '' : 'disabled'}`} title="是否自动识别">
+              <label className={`switch ${on ? 'on' : ''} ${agent.installed ? '' : 'disabled'}`} title={t('是否自动识别')}>
                 <input
                   type="checkbox"
                   checked={on}
@@ -258,7 +316,7 @@ function AgentsPage({
         })}
         {loading && !agents.length ? (
           <div className="settings-loading">
-            <Spinner size={14} /> 正在扫描已安装的 Agent…
+            <Spinner size={14} /> {t('正在扫描已安装的 Agent…')}
           </div>
         ) : null}
       </div>
@@ -266,7 +324,7 @@ function AgentsPage({
       <div className="settings-note">
         <Terminal size={14} />
         <span>
-          识别发生在命令回车之后，不改写你的 shell。Agent 运行结束后，可在会话菜单里「清除 Agent 识别」。
+          {t('识别发生在命令回车之后，不改写你的 shell。Agent 运行结束后，可在会话菜单里「清除 Agent 识别」。')}
         </span>
       </div>
     </section>
@@ -298,10 +356,10 @@ function ShortcutsPage({
       <div className="settings-page-head">
         <div>
           <div className="settings-eyebrow">KEYMAP</div>
-          <h1>快捷键</h1>
+          <h1>{t('快捷键')}</h1>
           <p>
-            点击「修改」后按下按键即可。窗格/标签操作先按前缀键 <Kbd>{keyLabel(prefix)}</Kbd>，再按动作键。
-            所有值保存在服务器，换一台设备打开也生效。
+            {t('点击「修改」后按下按键即可。窗格/标签操作先按前缀键')} <Kbd>{keyLabel(prefix)}</Kbd>
+            {t('，再按动作键。所有值保存在服务器，换一台设备打开也生效。')}
           </p>
         </div>
         <button
@@ -311,22 +369,22 @@ function ShortcutsPage({
             void updateSettings({ shortcuts: { ...DEFAULT_SHORTCUTS } });
           }}
         >
-          <RotateCcw size={14} /> 恢复默认
+          <RotateCcw size={14} /> {t('恢复默认')}
         </button>
       </div>
 
       <div className="shortcut-groups">
         {groups.map(({ group, defs }) => (
           <div key={group} className="shortcut-config-group">
-            <h2>{group}</h2>
+            <h2>{t(group)}</h2>
             {defs.map((def) => {
               const value = shortcuts[def.id] || def.defaultKey;
               const active = recording === def.id;
               return (
                 <div key={def.id} className={`shortcut-config-row ${active ? 'recording' : ''}`}>
                   <div className="shortcut-config-main">
-                    <div className="shortcut-config-label">{def.label}</div>
-                    <div className="shortcut-config-desc">{def.description}</div>
+                    <div className="shortcut-config-label">{t(def.label)}</div>
+                    <div className="shortcut-config-desc">{t(def.description)}</div>
                   </div>
                   <div className="shortcut-config-keys">
                     {def.scope === 'prefix' ? (
@@ -343,7 +401,7 @@ function ShortcutsPage({
                     className={`ghost-btn tiny-btn ${active ? 'recording' : ''}`}
                     onClick={() => (active ? cancelRecording() : startRecording(def))}
                   >
-                    {active ? '按下按键…' : '修改'}
+                    {active ? t('按下按键…') : t('修改')}
                   </button>
                 </div>
               );
@@ -362,10 +420,9 @@ function AboutPage() {
       <div className="settings-page-head">
         <div>
           <div className="settings-eyebrow">ABOUT</div>
-          <h1>关于 Hive</h1>
+          <h1>{t('关于 Hive')}</h1>
           <p>
-            多 Agent 终端工作台。Agent 跑在服务器上，浏览器只负责显示和输入；关掉页面后会话继续运行。
-            这一版是 Web-first 原型，用来先验证交互和状态模型。
+            {t('多 Agent 终端工作台。Agent 跑在服务器上，浏览器只负责显示和输入；关掉页面后会话继续运行。这一版是 Web-first 原型，用来先验证交互和状态模型。')}
           </p>
         </div>
       </div>
@@ -373,7 +430,7 @@ function AboutPage() {
       <div className="about-grid">
         <div className="about-card">
           <Server size={16} />
-          <span>服务器</span>
+          <span>{t('服务器')}</span>
           <strong className="mono">{info?.hostname || '—'}</strong>
           <em className="mono">
             {info?.platform}/{info?.arch} · node {info?.node}
@@ -381,7 +438,7 @@ function AboutPage() {
         </div>
         <div className="about-card">
           <Terminal size={16} />
-          <span>默认 shell</span>
+          <span>{t('默认 shell')}</span>
           <strong className="mono">{info?.shell || '—'}</strong>
           <em className="mono">{info?.git || 'git not found'}</em>
         </div>
@@ -389,27 +446,27 @@ function AboutPage() {
 
       <div className="about-table">
         <div>
-          <span>版本</span>
+          <span>{t('版本')}</span>
           <span className="mono">{info?.version || '0.1.0'}</span>
         </div>
         <div>
-          <span>状态目录</span>
+          <span>{t('状态目录')}</span>
           <span className="mono">{info?.stateDir || '—'}</span>
         </div>
         <div>
-          <span>服务端 cwd</span>
+          <span>{t('服务端 cwd')}</span>
           <span className="mono">{info?.cwd || '—'}</span>
         </div>
         <div>
-          <span>访问方式</span>
-          <span className="mono">{info?.remote ? '远端 / 受控网络' : '本机（127.0.0.1）'}</span>
+          <span>{t('访问方式')}</span>
+          <span className="mono">{info?.remote ? t('远端 / 受控网络') : t('本机（127.0.0.1）')}</span>
         </div>
       </div>
 
       <div className="settings-note">
         <Info size={14} />
         <span>
-          关闭浏览器后 Agent 继续运行；服务端进程重启会保留布局和会话记录，但 PTY 会结束，可以一键重启命令。
+          {t('关闭浏览器后 Agent 继续运行；服务端进程重启会保留布局和会话记录，但 PTY 会结束，可以一键重启命令。')}
         </span>
       </div>
     </section>

@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { t } from '../lib/t';
 
 interface DiffRow {
   type: 'add' | 'del' | 'ctx' | 'hunk' | 'meta';
@@ -13,16 +14,16 @@ export function DiffView({ diff, binary }: { diff: string; binary: boolean }) {
   if (binary) {
     return (
       <div className="diff-empty">
-        <strong>二进制文件</strong>
-        <p>无法以文本形式显示差异。</p>
+        <strong>{t('二进制文件')}</strong>
+        <p>{t('无法以文本形式显示差异。')}</p>
       </div>
     );
   }
   if (!diff.trim()) {
     return (
       <div className="diff-empty">
-        <strong>没有差异</strong>
-        <p>这个文件与索引/HEAD 的内容一致。</p>
+        <strong>{t('没有差异')}</strong>
+        <p>{t('这个文件与索引/HEAD 的内容一致。')}</p>
       </div>
     );
   }
@@ -94,7 +95,7 @@ function parseDiff(diff: string): DiffRow[] {
     if (oldNo) oldNo += 1;
     if (newNo) newNo += 1;
     if (rows.length > 6000) {
-      rows.push({ type: 'meta', text: '… diff 过长，已截断显示' });
+      rows.push({ type: 'meta', text: t('… diff 过长，已截断显示') });
       break;
     }
   }

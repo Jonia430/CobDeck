@@ -17,6 +17,7 @@ import {
 import type { FileContent, FindResult, FsEntry, FsList } from '@shared/types';
 import { api } from '../lib/api';
 import { baseName } from '../lib/format';
+import { t } from '../lib/t';
 import { sessionForPane, useApp } from '../store';
 import { FileGlyph, Spinner } from './common';
 import { MenuButton } from './Menu';
@@ -61,7 +62,7 @@ export function FileTree() {
         if (path === '') setRootError(null);
         setDirs((prev) => ({ ...prev, [path]: { entries: result.entries, loading: false, error: null } }));
       } catch (err) {
-        const message = err instanceof Error ? err.message : '读取目录失败';
+        const message = err instanceof Error ? err.message : t('读取目录失败');
         if (path === '') setRootError(message);
         setDirs((prev) => ({ ...prev, [path]: { entries: [], loading: false, error: message } }));
       }
@@ -123,7 +124,7 @@ export function FileTree() {
 
   const insertPath = async (shellPath: string, label: string) => {
     if (!activeSession) {
-      toast('error', '当前没有聚焦的终端，先把鼠标移到一个窗格里');
+      toast('error', t('当前没有聚焦的终端，先把鼠标移到一个窗格里'));
       return;
     }
     try {
@@ -131,18 +132,18 @@ export function FileTree() {
         method: 'POST',
         json: { data: shellPath + ' ' },
       });
-      toast('success', `已插入 ${label}`);
+      toast('success', t('已插入 {name}', { name: label }));
     } catch (err) {
-      toast('error', err instanceof Error ? err.message : '插入失败');
+      toast('error', err instanceof Error ? err.message : t('插入失败'));
     }
   };
 
   const copyPath = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
-      toast('success', '已复制路径');
+      toast('success', t('已复制路径'));
     } catch {
-      toast('error', '复制失败');
+      toast('error', t('复制失败'));
     }
   };
 
@@ -171,7 +172,7 @@ export function FileTree() {
             if (isDir) toggleDir(entry.path);
             else void openFile(entry.path);
           }}
-          title={`${entry.absPath}\n拖动到终端可插入路径`}
+          title={`${entry.absPath}\n${t('拖动到终端可插入路径')}`}
         >
           <span className="tree-chevron">
             {isDir ? isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} /> : null}
@@ -182,20 +183,20 @@ export function FileTree() {
           <span className="tree-actions">
             <MenuButton
               className="icon-btn tiny tree-menu"
-              title="文件操作"
+              title={t('文件操作')}
               items={[
                 {
-                  label: '打开',
+                  label: t('打开'),
                   icon: isDir ? <FolderOpen size={13} /> : <FileSearch size={13} />,
                   onClick: () => (isDir ? toggleDir(entry.path) : void openFile(entry.path)),
                 },
                 {
-                  label: '插入路径到终端',
+                  label: t('插入路径到终端'),
                   icon: <TerminalSquare size={13} />,
                   onClick: () => void insertPath(entry.shellPath, entry.name),
                 },
                 {
-                  label: '复制绝对路径',
+                  label: t('复制绝对路径'),
                   icon: <Copy size={13} />,
                   onClick: () => void copyPath(entry.absPath),
                 },
@@ -209,7 +210,7 @@ export function FileTree() {
           <div className="tree-children">
             {state?.loading && !state.entries.length ? (
               <div className="tree-loading" style={{ paddingLeft: 26 + depth * 13 }}>
-                <Spinner size={11} /> 读取中
+                <Spinner size={11} /> {t('读取中')}
               </div>
             ) : null}
             {state?.error ? (
@@ -220,7 +221,7 @@ export function FileTree() {
             {state?.entries.map((child) => renderEntry(child, depth + 1))}
             {state && !state.loading && !state.error && state.entries.length === 0 ? (
               <div className="tree-empty-dir" style={{ paddingLeft: 26 + depth * 13 }}>
-                空目录
+                {t('空目录')}
               </div>
             ) : null}
           </div>
@@ -234,18 +235,18 @@ export function FileTree() {
       <div className="panel-toolbar">
         <div className="panel-title">
           <FolderOpen size={14} />
-          <span>{workspace?.name || '文件'}</span>
+          <span>{workspace?.name || t('文件')}</span>
           <span className="panel-count">{totalEntries}</span>
         </div>
         <div className="panel-actions">
           <button
             className={`icon-btn tiny ${showHidden ? 'on' : ''}`}
-            title={showHidden ? '隐藏点文件' : '显示点文件'}
+            title={showHidden ? t('隐藏点文件') : t('显示点文件')}
             onClick={() => setShowHidden(!showHidden)}
           >
             {showHidden ? <Eye size={14} /> : <EyeOff size={14} />}
           </button>
-          <button className="icon-btn tiny" title="刷新文件树" onClick={() => useApp.getState().bumpTree()}>
+          <button className="icon-btn tiny" title={t('刷新文件树')} onClick={() => useApp.getState().bumpTree()}>
             <RefreshCw size={14} />
           </button>
         </div>
@@ -256,11 +257,11 @@ export function FileTree() {
         <input
           value={filter}
           onChange={(event) => setFilter(event.target.value)}
-          placeholder="按文件名搜索（Ctrl+P 快速打开）"
+          placeholder={t('按文件名搜索（Ctrl+P 快速打开）')}
           spellCheck={false}
         />
         {filter ? (
-          <button className="icon-btn tiny" onClick={() => setFilter('')} title="清空">
+          <button className="icon-btn tiny" onClick={() => setFilter('')} title={t('清空')}>
             <X size={12} />
           </button>
         ) : null}
@@ -269,17 +270,17 @@ export function FileTree() {
       <div className="tree-scroll">
         {rootError ? (
           <div className="panel-error">
-            <strong>无法读取工作区</strong>
+            <strong>{t('无法读取工作区')}</strong>
             <p>{rootError}</p>
             <button className="ghost-btn" onClick={() => void loadDir('', true)}>
-              <RotateCcw size={13} /> 重试
+              <RotateCcw size={13} /> {t('重试')}
             </button>
           </div>
         ) : filter.trim() ? (
           <div className="find-results">
             {finding ? (
               <div className="tree-loading">
-                <Spinner size={12} /> 搜索中…
+                <Spinner size={12} /> {t('搜索中…')}
               </div>
             ) : null}
             {findResults?.map((result) => (
@@ -308,11 +309,11 @@ export function FileTree() {
                 <span className="find-dir mono">{result.dir}</span>
               </div>
             ))}
-            {!finding && findResults?.length === 0 ? <div className="tree-empty-dir">没有匹配的文件</div> : null}
+            {!finding && findResults?.length === 0 ? <div className="tree-empty-dir">{t('没有匹配的文件')}</div> : null}
           </div>
         ) : root?.loading && !root.entries.length ? (
           <div className="tree-loading">
-            <Spinner size={12} /> 读取工作区…
+            <Spinner size={12} /> {t('读取工作区…')}
           </div>
         ) : (
           root?.entries.map((entry) => renderEntry(entry, 0))
@@ -321,7 +322,7 @@ export function FileTree() {
 
       <div className="panel-foot">
         <MousePointer2 size={12} />
-        <span>拖动文件到终端，插入服务端绝对路径</span>
+        <span>{t('拖动文件到终端，插入服务端绝对路径')}</span>
       </div>
     </div>
   );

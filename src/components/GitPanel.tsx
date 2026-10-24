@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { GitFile, GitStatus } from '@shared/types';
 import { api } from '../lib/api';
+import { t } from '../lib/t';
 import { useApp } from '../store';
 import { Spinner } from './common';
 
@@ -49,7 +50,7 @@ export function GitPanel() {
           ahead: 0,
           behind: 0,
           files: [],
-          error: err instanceof Error ? err.message : '读取 git 状态失败',
+          error: err instanceof Error ? err.message : t('读取 git 状态失败'),
         });
       } finally {
         setLoading(false);
@@ -97,7 +98,7 @@ export function GitPanel() {
     try {
       await run('stage', '/api/git/stage', { paths });
     } catch (err) {
-      toast('error', err instanceof Error ? err.message : '暂存失败');
+      toast('error', err instanceof Error ? err.message : t('暂存失败'));
     }
   };
 
@@ -105,23 +106,23 @@ export function GitPanel() {
     try {
       await run('unstage', '/api/git/unstage', { paths });
     } catch (err) {
-      toast('error', err instanceof Error ? err.message : '取消暂存失败');
+      toast('error', err instanceof Error ? err.message : t('取消暂存失败'));
     }
   };
 
   const discard = async (files: GitFile[]) => {
     const ok = await askConfirm({
-      title: `放弃 ${files.length} 个文件的修改？`,
-      message: '已跟踪文件的改动会恢复，未跟踪文件会被删除。这个操作不可撤销。',
-      confirmLabel: '放弃修改',
+      title: t('放弃 {count} 个文件的修改？', { count: files.length }),
+      message: t('已跟踪文件的改动会恢复，未跟踪文件会被删除。这个操作不可撤销。'),
+      confirmLabel: t('放弃修改'),
       danger: true,
     });
     if (!ok) return;
     try {
       await run('discard', '/api/git/discard', { paths: files.map((f) => f.path) });
-      toast('info', '已放弃修改');
+      toast('info', t('已放弃修改'));
     } catch (err) {
-      toast('error', err instanceof Error ? err.message : '操作失败');
+      toast('error', err instanceof Error ? err.message : t('操作失败'));
     }
   };
 
@@ -131,9 +132,9 @@ export function GitPanel() {
     try {
       const result = await run('commit', '/api/git/commit', { message });
       setMessage('');
-      toast('success', result?.output?.split('\n')[0] || '提交成功');
+      toast('success', result?.output?.split('\n')[0] || t('提交成功'));
     } catch (err) {
-      toast('error', err instanceof Error ? err.message : '提交失败');
+      toast('error', err instanceof Error ? err.message : t('提交失败'));
     } finally {
       setCommitting(false);
     }
@@ -147,7 +148,7 @@ export function GitPanel() {
             <GitBranch size={14} />
             <span>Git</span>
           </div>
-          <button className="icon-btn tiny" onClick={() => void refresh(true)} title="刷新">
+          <button className="icon-btn tiny" onClick={() => void refresh(true)} title={t('刷新')}>
             <RefreshCw size={14} className={loading ? 'spin' : ''} />
           </button>
         </div>
@@ -155,8 +156,8 @@ export function GitPanel() {
           <div className="panel-empty-icon">
             <GitBranch size={22} />
           </div>
-          <h3>不是 Git 仓库</h3>
-          <p>{status.error || '当前工作区没有 .git 目录。'}</p>
+          <h3>{t('不是 Git 仓库')}</h3>
+          <p>{status.error || t('当前工作区没有 .git 目录。')}</p>
           <code className="inline-code">git init</code>
         </div>
       </div>
@@ -172,20 +173,20 @@ export function GitPanel() {
           <GitBranch size={14} />
           <span>{status?.branch || 'Git'}</span>
           {status?.ahead ? (
-            <span className="ahead-badge" title="领先远端">
+            <span className="ahead-badge" title={t('领先远端')}>
               <ArrowUp size={10} />
               {status.ahead}
             </span>
           ) : null}
           {status?.behind ? (
-            <span className="behind-badge" title="落后远端">
+            <span className="behind-badge" title={t('落后远端')}>
               <ArrowDown size={10} />
               {status.behind}
             </span>
           ) : null}
         </div>
         <div className="panel-actions">
-          <button className="icon-btn tiny" title="刷新" onClick={() => void refresh(true)}>
+          <button className="icon-btn tiny" title={t('刷新')} onClick={() => void refresh(true)}>
             <RefreshCw size={14} className={loading ? 'spin' : ''} />
           </button>
         </div>
@@ -196,7 +197,11 @@ export function GitPanel() {
           <textarea
             value={message}
             onChange={(event) => setMessage(event.target.value)}
-            placeholder={staged.length ? `提交信息（${staged.length} 个已暂存文件）` : '先在下方暂存文件'}
+            placeholder={
+              staged.length
+                ? t('提交信息（{count} 个已暂存文件）', { count: staged.length })
+                : t('先在下方暂存文件')
+            }
             rows={2}
             onKeyDown={(event) => {
               if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') void commit();
@@ -204,30 +209,30 @@ export function GitPanel() {
           />
           <button className="primary-btn commit-btn" disabled={!message.trim() || !staged.length || committing} onClick={() => void commit()}>
             {committing ? <Loader2 size={13} className="spin" /> : <GitCommitHorizontal size={13} />}
-            提交
+            {t('提交')}
           </button>
         </div>
 
         {loading && !status ? (
           <div className="tree-loading">
-            <Spinner size={12} /> 读取 Git 状态…
+            <Spinner size={12} /> {t('读取 Git 状态…')}
           </div>
         ) : null}
 
         {!hasChanges && status ? (
           <div className="git-clean">
             <Check size={14} />
-            <span>工作区干净</span>
+            <span>{t('工作区干净')}</span>
           </div>
         ) : null}
 
         {staged.length ? (
           <div className="git-section">
             <div className="git-section-head">
-              <span>已暂存</span>
+              <span>{t('已暂存')}</span>
               <span className="git-count">{staged.length}</span>
               <button className="link-btn" onClick={() => void unstage(staged.map((f) => f.path))}>
-                全部取消
+                {t('全部取消')}
               </button>
             </div>
             {staged.map((file) => (
@@ -239,7 +244,7 @@ export function GitPanel() {
                 onOpen={() => void openDiff(file.path, true)}
                 onPrimary={() => void unstage([file.path])}
                 onDiscard={() => void discard([file])}
-                primaryTitle="取消暂存"
+                primaryTitle={t('取消暂存')}
               />
             ))}
           </div>
@@ -248,10 +253,10 @@ export function GitPanel() {
         {changes.length ? (
           <div className="git-section">
             <div className="git-section-head">
-              <span>更改</span>
+              <span>{t('更改')}</span>
               <span className="git-count">{changes.length}</span>
               <button className="link-btn" onClick={() => void stage(changes.map((f) => f.path))}>
-                全部暂存
+                {t('全部暂存')}
               </button>
             </div>
             {changes.map((file) => (
@@ -262,7 +267,7 @@ export function GitPanel() {
                 onOpen={() => void openDiff(file.path, false)}
                 onPrimary={() => void stage([file.path])}
                 onDiscard={() => void discard([file])}
-                primaryTitle="暂存"
+                primaryTitle={t('暂存')}
               />
             ))}
           </div>
@@ -271,7 +276,7 @@ export function GitPanel() {
 
       <div className="panel-foot">
         <CircleDot size={12} />
-        <span>{status?.root ? status.root : '点击文件查看 unified diff'}</span>
+        <span>{status?.root ? status.root : t('点击文件查看 unified diff')}</span>
       </div>
     </div>
   );
@@ -305,7 +310,7 @@ function GitRow({
         <button className="icon-btn tiny" title={primaryTitle} onClick={onPrimary} disabled={busy}>
           {staged ? <Minus size={13} /> : <Plus size={13} />}
         </button>
-        <button className="icon-btn tiny danger-hover" title="放弃修改" onClick={onDiscard}>
+        <button className="icon-btn tiny danger-hover" title={t('放弃修改')} onClick={onDiscard}>
           {file.kind === 'untracked' ? <Trash2 size={13} /> : <RotateCcw size={13} />}
         </button>
       </span>

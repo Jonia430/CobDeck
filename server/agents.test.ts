@@ -6,7 +6,7 @@ import { matchAgentCommand } from './agents.ts';
 import type { Store } from './state.ts';
 
 function fakeStore(disabledAgents: string[] = []): Store {
-  const settings: AppSettings = { disabledAgents, shortcuts: { ...DEFAULT_SHORTCUTS } };
+  const settings: AppSettings = { disabledAgents, shortcuts: { ...DEFAULT_SHORTCUTS }, language: 'zh-CN' };
   return { getSettings: () => settings } as unknown as Store;
 }
 

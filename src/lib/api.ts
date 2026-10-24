@@ -1,3 +1,5 @@
+import { t } from './t';
+
 const TOKEN_KEY = 'hive.token';
 
 let token = '';
@@ -70,7 +72,7 @@ export async function api<T>(path: string, init: RequestInit & { json?: unknown 
   try {
     res = await fetch(path, { ...init, headers, body });
   } catch (err) {
-    throw new ApiError(0, err instanceof Error ? err.message : '网络错误', { code: 'NETWORK' });
+    throw new ApiError(0, err instanceof Error ? err.message : t('网络错误'), { code: 'NETWORK' });
   }
   const type = res.headers.get('content-type') || '';
   let payload: unknown = null;
@@ -86,7 +88,7 @@ export async function api<T>(path: string, init: RequestInit & { json?: unknown 
         ? bodyObj.error
         : typeof payload === 'string' && payload
           ? payload
-          : `请求失败 (${res.status})`;
+          : t('请求失败 ({status})', { status: res.status });
     throw new ApiError(res.status, message, bodyObj);
   }
   return payload as T;

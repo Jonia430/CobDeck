@@ -14,10 +14,11 @@ import type {
 import { DEFAULT_SHORTCUTS } from '@shared/shortcuts';
 import { ApiError, api, clearToken, getToken, setToken, wsUrl } from './lib/api';
 import { clamp, randomId } from './lib/format';
+import { t } from './lib/t';
 
 export type DockPanel = 'files' | 'git' | 'agents' | null;
 export type DialogKind = 'add-workspace' | 'palette' | null;
-export type SettingsSection = 'agents' | 'shortcuts' | 'about';
+export type SettingsSection = 'general' | 'agents' | 'shortcuts' | 'about';
 export type SocketState = 'connecting' | 'online' | 'offline';
 
 export interface EditorFileState {
@@ -349,11 +350,21 @@ export const useApp = create<AppState>()((set, get) => ({
   fontSize: initialPrefs.fontSize,
   showHidden: initialPrefs.showHidden,
   dialog: null,
-  settings: { disabledAgents: [], shortcuts: { ...DEFAULT_SHORTCUTS } },
+  settings: {
+    disabledAgents: [],
+    shortcuts: { ...DEFAULT_SHORTCUTS },
+    language: (() => {
+      try {
+        return localStorage.getItem('hive.language') || 'zh-CN';
+      } catch {
+        return 'zh-CN';
+      }
+    })(),
+  },
   agents: [],
   agentsLoading: false,
   settingsOpen: false,
-  settingsSection: 'agents',
+  settingsSection: 'general',
   shortcutRecording: false,
   confirm: null,
   toasts: [],
@@ -382,7 +393,11 @@ export const useApp = create<AppState>()((set, get) => ({
         info,
         workspaces,
         activeWorkspaceId: active,
-        settings: settingsResponse?.settings || { disabledAgents: [], shortcuts: { ...DEFAULT_SHORTCUTS } },
+        settings: settingsResponse?.settings || {
+          disabledAgents: [],
+          shortcuts: { ...DEFAULT_SHORTCUTS },
+          language: 'zh-CN',
+        },
       });
       if (active) await get().selectWorkspace(active);
       get().connectEvents();
@@ -394,10 +409,10 @@ export const useApp = create<AppState>()((set, get) => ({
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         clearToken();
-        set({ phase: 'login', booting: false, authError: 'Token 已失效，请重新输入' });
+        set({ phase: 'login', booting: false, authError: t('Token 已失效，请重新输入') });
         return;
       }
-      set({ phase: 'login', booting: false, authError: `无法连接服务器：${describeError(err)}` });
+      set({ phase: 'login', booting: false, authError: t('无法连接服务器：{error}', { error: describeError(err) }) });
     }
   },
 
@@ -582,7 +597,7 @@ export const useApp = create<AppState>()((set, get) => ({
       get().bumpGit();
       if (JSON.stringify(layout) !== JSON.stringify(rawLayout)) persistLayout(layout);
     } catch (err) {
-      get().toast('error', `加载工作区失败：${describeError(err)}`);
+      get().toast('error', t('加载工作区失败：{error}', { error: describeError(err) }));
     }
   },
 
@@ -591,7 +606,7 @@ export const useApp = create<AppState>()((set, get) => ({
     const workspaces = [...get().workspaces.filter((w) => w.id !== workspace.id), { ...workspace, sessionCount: 0 }];
     set({ workspaces });
     await get().selectWorkspace(workspace.id);
-    get().toast('success', `已添加工作区 ${workspace.name}`);
+    get().toast('success', t('已添加工作区 {name}', { name: workspace.name }));
     return workspace;
   },
 
@@ -599,9 +614,9 @@ export const useApp = create<AppState>()((set, get) => ({
     const workspace = get().workspaces.find((w) => w.id === id);
     if (!workspace) return;
     const ok = await get().askConfirm({
-      title: `移除工作区「${workspace.name}」？`,
-      message: '会结束该工作区内的所有 Agent 会话，但不会删除磁盘上的任何文件。',
-      confirmLabel: '移除工作区',
+      title: t('移除工作区「{name}」？', { name: workspace.name }),
+      message: t('会结束该工作区内的所有 Agent 会话，但不会删除磁盘上的任何文件。'),
+      confirmLabel: t('移除工作区'),
       danger: true,
     });
     if (!ok) return;
@@ -614,13 +629,13 @@ export const useApp = create<AppState>()((set, get) => ({
       set({ activeWorkspaceId: next, sessions: [], layout: null, editor: null, activePaneId: null });
       if (next) await get().selectWorkspace(next);
     }
-    get().toast('info', '工作区已移除');
+    get().toast('info', t('工作区已移除'));
   },
 
   async newShell(context) {
     const state = get();
     const workspaceId = state.activeWorkspaceId;
-    if (!workspaceId) throw new Error('请先选择工作区');
+    if (!workspaceId) throw new Error(t('请先选择工作区'));
     const shellContext: ShellContext = context || {
       mode: state.activePaneId ? 'split' : 'tab',
       paneId: state.activePaneId || undefined,
@@ -682,21 +697,21 @@ export const useApp = create<AppState>()((set, get) => ({
   async restartSession(id) {
     const meta = await api<SessionMeta>(`/api/sessions/${encodeURIComponent(id)}/restart`, { method: 'POST' });
     set({ sessions: upsertSession(get().sessions, meta) });
-    get().toast('info', '会话已重新启动');
+    get().toast('info', t('会话已重新启动'));
   },
 
   async killSession(id) {
     const meta = await api<SessionMeta>(`/api/sessions/${encodeURIComponent(id)}/kill`, { method: 'POST' });
     set({ sessions: upsertSession(get().sessions, meta) });
-    get().toast('info', '已结束会话进程，记录仍保留');
+    get().toast('info', t('已结束会话进程，记录仍保留'));
   },
 
   async removeSession(id) {
     const meta = get().sessions.find((s) => s.id === id);
     const ok = await get().askConfirm({
-      title: `移除会话「${meta?.name || id}」？`,
-      message: '会话会从列表和布局中删除，正在运行的进程会被结束。',
-      confirmLabel: '移除会话',
+      title: t('移除会话「{name}」？', { name: meta?.name || id }),
+      message: t('会话会从列表和布局中删除，正在运行的进程会被结束。'),
+      confirmLabel: t('移除会话'),
       danger: true,
     });
     if (!ok) return;
@@ -715,7 +730,7 @@ export const useApp = create<AppState>()((set, get) => ({
       : null;
     set({ sessions, layout });
     if (layout) persistLayout(layout);
-    get().toast('info', '会话已移除');
+    get().toast('info', t('会话已移除'));
   },
 
   async clearAgent(id) {
@@ -1004,7 +1019,7 @@ export const useApp = create<AppState>()((set, get) => ({
     set({ dialog: null });
   },
 
-  openSettings(section = 'agents') {
+  openSettings(section = 'general') {
     set({ settingsOpen: true, settingsSection: section, dialog: null });
     if (section === 'agents') void get().loadAgents(false);
   },
@@ -1031,7 +1046,7 @@ export const useApp = create<AppState>()((set, get) => ({
       set({ agents: response.agents, settings: response.settings, agentsLoading: false });
     } catch (err) {
       set({ agentsLoading: false });
-      get().toast('error', `读取 Agent 列表失败：${describeError(err)}`);
+      get().toast('error', t('读取 Agent 列表失败：{error}', { error: describeError(err) }));
     }
   },
 
@@ -1040,6 +1055,7 @@ export const useApp = create<AppState>()((set, get) => ({
     const next: AppSettings = {
       disabledAgents: patch.disabledAgents ? [...patch.disabledAgents] : [...previous.disabledAgents],
       shortcuts: { ...previous.shortcuts, ...(patch.shortcuts || {}) },
+      language: patch.language || previous.language,
     };
     set({
       settings: next,
@@ -1049,17 +1065,23 @@ export const useApp = create<AppState>()((set, get) => ({
       })),
     });
     try {
+      localStorage.setItem('hive.language', next.language);
+    } catch {
+      /* ignore */
+    }
+    try {
       const response = await api<{ settings: AppSettings }>('/api/settings', {
         method: 'PATCH',
         json: {
           disabledAgents: patch.disabledAgents,
           shortcuts: patch.shortcuts,
+          language: patch.language,
         },
       });
       set({ settings: response.settings });
     } catch (err) {
       set({ settings: previous });
-      get().toast('error', `保存设置失败：${describeError(err)}`);
+      get().toast('error', t('保存设置失败：{error}', { error: describeError(err) }));
     }
   },
 

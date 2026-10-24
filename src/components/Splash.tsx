@@ -1,4 +1,5 @@
 import { Logo } from './Logo';
+import { t } from '../lib/t';
 
 export function Splash() {
   return (
@@ -11,7 +12,7 @@ export function Splash() {
         <div className="splash-bar">
           <span />
         </div>
-        <div className="splash-hint">正在连接 agent 服务器…</div>
+        <div className="splash-hint">{t('正在连接 agent 服务器…')}</div>
       </div>
       <div className="splash-foot">SESSION · PTY · FILES · GIT</div>
     </div>

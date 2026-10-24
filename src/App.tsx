@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { useApp, activeTab, collectPanes } from './store';
 import { matchesChord, matchesPrefixKey } from './lib/keys';
+import { setLanguage, t } from './lib/t';
 import { TopBar } from './components/TopBar';
 import { Sidebar } from './components/Sidebar';
 import { TabStrip } from './components/TabStrip';
@@ -22,7 +23,10 @@ export default function App() {
   const dialog = useApp((s) => s.dialog);
   const prefixActive = useApp((s) => s.prefixActive);
   const settingsOpen = useApp((s) => s.settingsOpen);
+  const language = useApp((s) => s.settings.language);
   const prefixTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  setLanguage(language);
 
   useEffect(() => {
     void boot();
@@ -150,7 +154,7 @@ export default function App() {
       if (matchesChord(event, shortcuts.settings)) {
         event.preventDefault();
         event.stopPropagation();
-        state.openSettings('agents');
+        state.openSettings('general');
         return;
       }
       if (matchesChord(event, shortcuts.toggleSidebar)) {
@@ -176,9 +180,9 @@ export default function App() {
           if (state.editor.dirty) {
             void state
               .askConfirm({
-                title: '放弃未保存的修改？',
-                message: '当前文件有未保存的编辑，关闭后这些修改会丢失。',
-                confirmLabel: '放弃并关闭',
+                title: t('放弃未保存的修改？'),
+                message: t('当前文件有未保存的编辑，关闭后这些修改会丢失。'),
+                confirmLabel: t('放弃并关闭'),
                 danger: true,
               })
               .then((ok) => {

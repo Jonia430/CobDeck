@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
 import { Activity, FolderTree, GitBranch, PanelRightClose } from 'lucide-react';
+import { t } from '../lib/t';
 import { useApp } from '../store';
 import { FileTree } from './FileTree';
 import { GitPanel } from './GitPanel';
@@ -37,7 +38,7 @@ export function RightDock() {
     <aside className={`dock ${panel ? 'open' : ''}`}>
       {panel ? (
         <div className={`dock-panel ${dragging ? 'dragging' : ''}`} style={{ width }} ref={panelRef}>
-          <div className="dock-resizer" onPointerDown={startResize} title="拖动调整面板宽度" />
+          <div className="dock-resizer" onPointerDown={startResize} title={t('拖动调整面板宽度')} />
           {panel === 'files' ? <FileTree /> : null}
           {panel === 'git' ? <GitPanel /> : null}
           {panel === 'agents' ? <AgentsPanel /> : null}
@@ -47,31 +48,31 @@ export function RightDock() {
         <button
           className={`rail-btn ${panel === 'files' ? 'active' : ''}`}
           onClick={() => setDockPanel('files')}
-          title="文件"
+          title={t('文件')}
         >
           <FolderTree size={17} />
-          <span>文件</span>
+          <span>{t('文件')}</span>
         </button>
         <button
           className={`rail-btn ${panel === 'git' ? 'active' : ''}`}
           onClick={() => setDockPanel('git')}
-          title="Git"
+          title={t('Git')}
         >
           <GitBranch size={17} />
-          <span>Git</span>
+          <span>{t('Git')}</span>
         </button>
         <button
           className={`rail-btn ${panel === 'agents' ? 'active' : ''}`}
           onClick={() => setDockPanel('agents')}
-          title="Agent 状态"
+          title={t('Agent 状态')}
         >
           <Activity size={17} />
-          <span>状态</span>
+          <span>{t('状态')}</span>
           {attention > 0 ? <span className="rail-badge">{attention}</span> : null}
         </button>
         <div className="rail-spacer" />
         {panel ? (
-          <button className="rail-btn subtle" onClick={() => setDockPanel(panel)} title="收起面板">
+          <button className="rail-btn subtle" onClick={() => setDockPanel(panel)} title={t('收起面板')}>
             <PanelRightClose size={16} />
           </button>
         ) : null}

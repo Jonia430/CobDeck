@@ -36,14 +36,19 @@ export function shortDuration(ms: number): string {
   return `${h}h`;
 }
 
-export function ago(ts: number, now = Date.now()): string {
+export function ago(
+  ts: number,
+  now = Date.now(),
+  translate?: (key: string, vars?: Record<string, string | number>) => string,
+): string {
   if (!ts) return '—';
+  const tr = translate || ((key: string) => key);
   const diff = Math.max(0, now - ts);
-  if (diff < 5000) return '刚刚';
-  if (diff < 60_000) return `${Math.floor(diff / 1000)}s 前`;
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m 前`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h 前`;
-  return `${Math.floor(diff / 86_400_000)}d 前`;
+  if (diff < 5000) return tr('刚刚');
+  if (diff < 60_000) return tr('{n}s 前', { n: Math.floor(diff / 1000) });
+  if (diff < 3_600_000) return tr('{n}m 前', { n: Math.floor(diff / 60_000) });
+  if (diff < 86_400_000) return tr('{n}h 前', { n: Math.floor(diff / 3_600_000) });
+  return tr('{n}d 前', { n: Math.floor(diff / 86_400_000) });
 }
 
 export function bytes(n: number): string {

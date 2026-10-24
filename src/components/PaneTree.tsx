@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
 import type { LayoutNode, WorkspaceLayout } from '@shared/types';
+import { t } from '../lib/t';
 import { useApp } from '../store';
 import { Logo } from './Logo';
 import { TerminalPane } from './TerminalPane';
@@ -22,18 +23,26 @@ export function PaneTree() {
       <div className="stage-empty">
         <div className="stage-empty-grid" />
         <Logo size={46} glow />
-        <h2>{hasSessions ? '所有窗格都已关闭' : workspace ? '打开一个终端' : '添加一个工作区'}</h2>
+        <h2>
+          {hasSessions
+            ? t('所有窗格都已关闭')
+            : workspace
+              ? t('打开一个终端')
+              : t('添加一个工作区')}
+        </h2>
         <p>
           {hasSessions
-            ? '会话仍在后台运行。重新打开一个会话，或再开一个 Shell。'
+            ? t('会话仍在后台运行。重新打开一个会话，或再开一个 Shell。')
             : workspace
-              ? `在 ${workspace.name} 里打开 shell，然后直接输入 claude、codex、aider 等命令；Settings 会自动识别这就是一个 Agent。`
-              : '工作区指向 agent 服务器上的目录，文件、Git 与终端都在那里。'}
+              ? t('在 {name} 里打开 shell，然后直接输入 claude、codex、aider 等命令；Settings 会自动识别这就是一个 Agent。', {
+                  name: workspace.name,
+                })
+              : t('工作区指向 agent 服务器上的目录，文件、Git 与终端都在那里。')}
         </p>
         <div className="stage-empty-actions">
           {hasSessions ? (
             <button className="primary-btn" onClick={() => void openSession(sessions[0].id)}>
-              <SplitSquareHorizontal size={14} /> 重新打开 {sessions[0].name}
+              <SplitSquareHorizontal size={14} /> {t('重新打开 {name}', { name: sessions[0].name })}
             </button>
           ) : null}
           <button
@@ -41,22 +50,22 @@ export function PaneTree() {
             disabled={!workspace}
             onClick={() =>
               void newShell({ mode: 'tab' }).catch((err: unknown) =>
-                toast('error', err instanceof Error ? err.message : '打开终端失败'),
+                toast('error', err instanceof Error ? err.message : t('打开终端失败')),
               )
             }
           >
-            <Plus size={14} /> 打开 Shell
+            <Plus size={14} /> {t('打开 Shell')}
           </button>
           {!workspace ? (
             <button className="ghost-btn" onClick={() => openDialog('add-workspace')}>
-              <FolderPlus size={14} /> 添加工作区
+              <FolderPlus size={14} /> {t('添加工作区')}
             </button>
           ) : null}
         </div>
         <div className="stage-empty-features">
-          <span><SplitSquareHorizontal size={12} /> 可拖拽分屏</span>
-          <span><SplitSquareVertical size={12} /> 会话断线不丢</span>
-          <span><span className="mono">Ctrl+B</span> 前缀键</span>
+          <span><SplitSquareHorizontal size={12} /> {t('可拖拽分屏')}</span>
+          <span><SplitSquareVertical size={12} /> {t('会话断线不丢')}</span>
+          <span><span className="mono">Ctrl+B</span> {t('前缀键')}</span>
         </div>
       </div>
     );
@@ -135,7 +144,7 @@ function SplitView({ node, activePaneId }: { node: Extract<LayoutNode, { type: '
         onPointerDown={startDrag}
         onDoubleClick={() => commit(0.5)}
         role="separator"
-        title="拖动调整大小，双击复位"
+        title={t('拖动调整大小，双击复位')}
       >
         <span />
       </div>
