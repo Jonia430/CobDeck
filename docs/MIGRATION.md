@@ -15,8 +15,9 @@
 | Agent catalog / 本地发现 / 启动按钮 | ✅ | `hive-agent` + sidebar |
 | OSC 7501 / 133 / 等待正则 / activity / 状态机 | ✅ | `hive-agent` + session actor |
 | Agent 自动识别（Enter 命令行） | ⏳ | `hive-agent` |
-| 工作区（本地/SSH） | ⏳ | `hive-workspace` |
-| 布局/窗口/偏好持久化 | ⏳ | config crate |
+| 工作区（本地） | ✅ | `hive-workspace` + sidebar |
+| 工作区（SSH） | ⏳ | `hive-workspace` + `SshControl` |
+| 布局/窗口/偏好持久化 | ⏳ | config crate（目前只持久化 workspace 列表） |
 | 文件树（懒加载、忽略规则、Git 装饰、操作） | ⏳ | `hive-fs` + UI |
 | 原生编辑器（多 tab、dirty、保存、冲突、图片、diff） | ⏳ | `hive-editor` + UI |
 | 全文搜索 / 命令面板 / 路径插入 | ⏳ | `hive-search` + UI |

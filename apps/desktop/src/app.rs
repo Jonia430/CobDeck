@@ -2,7 +2,7 @@
 //! the SSH connection form.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,7 @@ use hive_agent::{
 use hive_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use hive_session::{SessionConfig, SessionHandle, SessionKind, spawn_local};
 use hive_ssh::{SshAuth, SshConfig};
+use hive_workspace::WorkspaceSet;
 
 use crate::runtime;
 use crate::ui::terminal_view::TerminalView;
@@ -38,6 +39,11 @@ struct PaneRuntime {
     title: String,
     kind: SessionKind,
     cwd: Option<PathBuf>,
+}
+
+struct SpaceRuntime {
+    layout: Layout,
+    panes: HashMap<String, PaneRuntime>,
 }
 
 struct SshForm {
@@ -91,10 +97,19 @@ pub struct HiveApp {
     sidebar_open: bool,
     agents: Vec<AgentView>,
     agents_scanning: bool,
+    workspaces: WorkspaceSet,
+    spaces: HashMap<String, SpaceRuntime>,
+    state_path: PathBuf,
+    workspace_input: Option<Entity<TextField>>,
+    workspace_error: Option<String>,
 }
 
 impl HiveApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let state_path = app_state_path();
+        let fallback_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let workspaces = WorkspaceSet::load_or_default(&state_path, fallback_root);
+
         let ssh = SshForm {
             host: cx.new(|cx| TextField::new("", "hostname or IP", false, cx)),
             port: cx.new(|cx| TextField::new("22", "22", false, cx)),
@@ -120,8 +135,14 @@ impl HiveApp {
             sidebar_open: true,
             agents: Vec::new(),
             agents_scanning: false,
+            workspaces,
+            spaces: HashMap::new(),
+            state_path,
+            workspace_input: None,
+            workspace_error: None,
         };
         app.spawn_local_tab(window, cx);
+        app.persist_state();
         app.scan_agents(cx);
         app
     }
@@ -164,8 +185,9 @@ impl HiveApp {
 
     fn spawn_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let cwd = self
-            .active_pane()
-            .and_then(|pane| pane.cwd.clone())
+            .workspaces
+            .active_root()
+            .or_else(|| self.active_pane().and_then(|pane| pane.cwd.clone()))
             .or_else(|| std::env::current_dir().ok());
         match self.spawn_local_pane(window, cx, cwd) {
             Ok(pane_id) => {
@@ -387,7 +409,8 @@ impl HiveApp {
     }
 
     fn capture_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_ssh || self.rename.is_some() || event.is_held {
+        if self.show_ssh || self.rename.is_some() || self.workspace_input.is_some() || event.is_held
+        {
             return;
         }
         let keystroke = &event.keystroke;
@@ -617,8 +640,9 @@ impl HiveApp {
         self.agents_scanning = true;
         let registry = resolve_registry(&[], &[]);
         let root = self
-            .active_pane()
-            .and_then(|pane| pane.cwd.clone())
+            .workspaces
+            .active_root()
+            .or_else(|| self.active_pane().and_then(|pane| pane.cwd.clone()))
             .or_else(|| std::env::current_dir().ok());
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
@@ -643,6 +667,149 @@ impl HiveApp {
         })
         .detach();
         cx.notify();
+    }
+
+    fn persist_state(&mut self) {
+        if let Err(error) = self.workspaces.save(&self.state_path) {
+            self.error = Some(format!(
+                "cannot save workspace state at {}: {error}",
+                self.state_path.display()
+            ));
+        }
+    }
+
+    fn switch_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let id = id.to_string();
+        if self.workspaces.active_id() == Some(id.as_str()) {
+            if self.layout.tabs.is_empty() {
+                self.spawn_local_tab(window, cx);
+            }
+            return;
+        }
+        let Some(current) = self.workspaces.active_id().map(str::to_string) else {
+            if self.workspaces.activate(&id) {
+                self.layout = Layout::new();
+                self.panes = HashMap::new();
+                self.spawn_local_tab(window, cx);
+                self.persist_state();
+                cx.notify();
+            }
+            return;
+        };
+
+        let layout = std::mem::take(&mut self.layout);
+        let panes = std::mem::take(&mut self.panes);
+        self.spaces
+            .insert(current.clone(), SpaceRuntime { layout, panes });
+        if !self.workspaces.activate(&id) {
+            if let Some(space) = self.spaces.remove(&current) {
+                self.layout = space.layout;
+                self.panes = space.panes;
+            }
+            self.workspaces.activate(&current);
+            return;
+        }
+
+        if let Some(space) = self.spaces.remove(&id) {
+            self.layout = space.layout;
+            self.panes = space.panes;
+        } else {
+            self.layout = Layout::new();
+            self.panes = HashMap::new();
+        }
+
+        if self.layout.tabs.is_empty() {
+            self.spawn_local_tab(window, cx);
+        } else {
+            self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
+            self.focus_active(window, cx);
+        }
+        self.error = None;
+        self.persist_state();
+        self.scan_agents(cx);
+        cx.notify();
+    }
+
+    fn load_space(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(space) = self.spaces.remove(id) {
+            self.layout = space.layout;
+            self.panes = space.panes;
+        } else {
+            self.layout = Layout::new();
+            self.panes.clear();
+        }
+        if self.layout.tabs.is_empty() {
+            self.spawn_local_tab(window, cx);
+        } else {
+            self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
+            self.focus_active(window, cx);
+        }
+    }
+
+    fn remove_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let was_active = self.workspaces.active_id() == Some(id);
+        if was_active {
+            for pane in self.panes.values() {
+                pane.session.kill();
+            }
+            self.panes.clear();
+            self.layout = Layout::new();
+        } else if let Some(space) = self.spaces.remove(id) {
+            for pane in space.panes.values() {
+                pane.session.kill();
+            }
+        }
+        if self.workspaces.remove(id).is_none() {
+            return;
+        }
+        if was_active {
+            if let Some(next) = self.workspaces.active_id().map(str::to_string) {
+                self.workspaces.activate(&next);
+                self.load_space(&next, window, cx);
+            } else {
+                self.layout = Layout::new();
+                self.panes.clear();
+            }
+        }
+        self.persist_state();
+        self.scan_agents(cx);
+        cx.notify();
+    }
+
+    fn open_workspace_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| TextField::new("", "D:\\src or ~/src", false, cx));
+        input.read(cx).focus(window);
+        self.workspace_input = Some(input);
+        self.workspace_error = None;
+        cx.notify();
+    }
+
+    fn commit_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.workspace_input.clone() else {
+            return;
+        };
+        let raw = input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.workspace_error = Some("Enter a folder path.".to_string());
+            cx.notify();
+            return;
+        }
+        let path = expand_tilde(&raw);
+        let previous = self.workspaces.active_id().map(str::to_string);
+        match self.workspaces.add_local(path) {
+            Ok(workspace) => {
+                if let Some(previous) = previous {
+                    self.workspaces.activate(&previous);
+                }
+                self.workspace_input = None;
+                self.workspace_error = None;
+                self.switch_workspace(&workspace.id, window, cx);
+            }
+            Err(error) => {
+                self.workspace_error = Some(error.to_string());
+                cx.notify();
+            }
+        }
     }
 
     fn launch_agent(&mut self, view: AgentView, window: &mut Window, cx: &mut Context<Self>) {
@@ -693,6 +860,82 @@ impl HiveApp {
     }
 
     fn sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut workspace_items = Vec::new();
+        let active_workspace = self.workspaces.active_id().map(str::to_string);
+        for workspace in self.workspaces.workspaces() {
+            let active = active_workspace.as_deref() == Some(workspace.id.as_str());
+            let name = workspace.name.clone();
+            let root = display_path(&workspace.root);
+            let root = if root.chars().count() > 34 {
+                format!(
+                    "…{}",
+                    root.chars()
+                        .rev()
+                        .take(33)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect::<String>()
+                )
+            } else {
+                root
+            };
+            let id = workspace.id.clone();
+            let remove_id = workspace.id.clone();
+            workspace_items.push(
+                div()
+                    .id(SharedString::from(format!("workspace-{}", workspace.id)))
+                    .mx_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .when(active, |this| this.bg(rgba(0x1a2330)))
+                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.switch_workspace(&id, window, cx);
+                    }))
+                    .child(div().size(px(5.0)).rounded_full().bg(if active {
+                        rgba(ACCENT)
+                    } else {
+                        rgba(0x4a5565)
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(if active { rgba(TEXT) } else { rgba(0xb8c0cc) })
+                                    .child(name),
+                            )
+                            .child(div().text_xs().text_color(rgba(0x5f6a7a)).child(root)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("remove-workspace-{remove_id}")))
+                            .px_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(rgba(MUTED))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgba(0x3a1518)).text_color(rgba(DANGER)))
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                cx.stop_propagation();
+                                this.remove_workspace(&remove_id, window, cx);
+                            }))
+                            .child("×"),
+                    ),
+            );
+        }
+        let workspaces_empty = workspace_items.is_empty();
+
         let mut agent_items = Vec::new();
         for agent in self
             .agents
@@ -747,6 +990,14 @@ impl HiveApp {
                 let meta = pane.view.read(cx).meta.clone();
                 let status = meta.status;
                 let title = pane.title.clone();
+                let agent_tag = meta.agent.as_ref().and_then(|agent| {
+                    (agent.name != title).then(|| {
+                        (
+                            agent.name.clone(),
+                            parse_hex_color(&agent.color).unwrap_or(MUTED),
+                        )
+                    })
+                });
                 let kind = pane.kind;
                 let tab_id_owned = tab.id.clone();
                 let pane_id_owned = pane_id.to_string();
@@ -787,6 +1038,17 @@ impl HiveApp {
                                 .text_color(rgba(status_color(status)))
                                 .child(status.label()),
                         )
+                        .when(agent_tag.is_some(), |this| {
+                            let (name, color) = agent_tag.clone().unwrap_or_default();
+                            this.child(
+                                div()
+                                    .max_w(px(90.0))
+                                    .overflow_hidden()
+                                    .text_xs()
+                                    .text_color(rgba(color))
+                                    .child(name),
+                            )
+                        })
                         .child(
                             div()
                                 .px_1()
@@ -827,6 +1089,53 @@ impl HiveApp {
                             .child("hive-deck"),
                     )
                     .child(div().text_xs().text_color(rgba(MUTED)).child("native")),
+            )
+            .child(
+                div()
+                    .px_5()
+                    .pt_3()
+                    .pb_1()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(rgba(0x667080))
+                            .child("WORKSPACES"),
+                    )
+                    .child(
+                        div()
+                            .id("add-workspace")
+                            .px_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(rgba(MUTED))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgba(0x151d27)).text_color(rgba(TEXT)))
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.open_workspace_modal(window, cx);
+                            }))
+                            .child("+"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .max_h(px(146.0))
+                    .overflow_hidden()
+                    .children(workspace_items)
+                    .when(workspaces_empty, |this| {
+                        this.child(
+                            div()
+                                .px_5()
+                                .py_1()
+                                .text_xs()
+                                .text_color(rgba(0x5f6a7a))
+                                .child("no workspace"),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1209,6 +1518,14 @@ impl HiveApp {
         let meta = pane.view.read(cx).meta.clone();
         let status = meta.status;
         let child_task = meta.task.clone().unwrap_or_default();
+        let agent_tag = meta.agent.as_ref().and_then(|agent| {
+            (agent.name != title).then(|| {
+                (
+                    agent.name.clone(),
+                    parse_hex_color(&agent.color).unwrap_or(MUTED),
+                )
+            })
+        });
         let view = pane.view.clone();
         let tab_id_owned = tab_id.to_string();
         let pane_id_owned = pane_id.to_string();
@@ -1276,6 +1593,18 @@ impl HiveApp {
                         .text_xs()
                         .text_color(rgba(0x667080))
                         .child(child_task),
+                )
+            })
+            .when(agent_tag.is_some(), |this| {
+                let (name, color) = agent_tag.clone().unwrap_or_default();
+                this.child(
+                    div()
+                        .px_1()
+                        .rounded_sm()
+                        .bg(rgba(0x18211a))
+                        .text_xs()
+                        .text_color(rgba(color))
+                        .child(name),
                 )
             })
             .child(
@@ -1720,6 +2049,100 @@ impl HiveApp {
             )
             .into_any_element()
     }
+
+    fn workspace_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(input) = self.workspace_input.clone() else {
+            return div().into_any_element();
+        };
+        let error = self.workspace_error.clone();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x05070bcc))
+            .child(
+                div()
+                    .w(px(520.0))
+                    .rounded_lg()
+                    .bg(rgba(0x0d1117))
+                    .border_1()
+                    .border_color(rgba(0x263241))
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("Add workspace"),
+                    )
+                    .child(div().text_xs().text_color(rgba(MUTED)).child(
+                        "A workspace is a local folder. New shells and the file tree start here.",
+                    ))
+                    .child(field_label("FOLDER"))
+                    .child(input)
+                    .when(error.is_some(), |this| {
+                        this.child(
+                            div()
+                                .p_2()
+                                .rounded_md()
+                                .bg(rgba(0x3a1518))
+                                .text_xs()
+                                .text_color(rgba(0xffb4b4))
+                                .child(error.clone().unwrap_or_default()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("workspace-cancel")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgba(0x141b24))
+                                    .border_1()
+                                    .border_color(rgba(0x25303d))
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgba(0x202a37)))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.workspace_input = None;
+                                        this.workspace_error = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("workspace-add")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgba(0x1d2a1c))
+                                    .border_1()
+                                    .border_color(rgba(0x3a4a2a))
+                                    .text_sm()
+                                    .text_color(rgba(ACCENT))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgba(0x26351f)))
+                                    .on_click(cx.listener(|this, _event, window, cx| {
+                                        this.commit_workspace(window, cx);
+                                    }))
+                                    .child("Add"),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for HiveApp {
@@ -1752,6 +2175,10 @@ impl Render for HiveApp {
         let status = self.status_bar(cx).into_any_element();
         let ssh_modal = self.show_ssh.then(|| self.ssh_modal(cx).into_any_element());
         let rename_modal = self.rename.is_some().then(|| self.rename_modal(cx));
+        let workspace_modal = self
+            .workspace_input
+            .is_some()
+            .then(|| self.workspace_modal(cx));
 
         div()
             .id("hive-root")
@@ -1784,6 +2211,7 @@ impl Render for HiveApp {
             )
             .children(ssh_modal)
             .children(rename_modal)
+            .children(workspace_modal)
     }
 }
 
@@ -1809,6 +2237,57 @@ fn looks_like_shell_title(title: &str) -> bool {
     ["powershell", "pwsh", "cmd.exe", "bash", "zsh"]
         .iter()
         .any(|shell| lower.contains(shell))
+}
+
+fn app_state_path() -> PathBuf {
+    if let Some(config) = dirs::config_dir() {
+        let path = config.join("hive-deck").join("state.json");
+        if let Some(parent) = path.parent() {
+            if writable_dir(parent) {
+                return path;
+            }
+        }
+    }
+    if let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(PathBuf::from))
+    {
+        let path = exe_dir.join(".hive-deck").join("state.json");
+        if let Some(parent) = path.parent() {
+            if writable_dir(parent) {
+                return path;
+            }
+        }
+    }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(".hive-deck")
+        .join("state.json")
+}
+
+/// Some sandboxed/portable launches cannot write to AppData even though the
+/// directory can be created. Probe with a real file before choosing the path.
+fn writable_dir(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".write-probe");
+    match std::fs::write(&probe, b"probe") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn display_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        text
+    }
 }
 
 fn parse_hex_color(value: &str) -> Option<u32> {

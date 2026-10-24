@@ -53,6 +53,7 @@ hive-deck/
 ├── crates/
 │   ├── hive-agent/              # Agent catalog/发现/状态机（OSC 7501/133）
 │   ├── hive-layout/             # tab、递归 split、ratio、序列化
+│   ├── hive-workspace/          # workspace 列表、root 校验、state.json
 │   ├── hive-term/               # 纯终端核心：VT、颜色、Frame、按键编码
 │   ├── hive-session/            # 单写者 actor、本地 PTY、stream 传输桥
 │   └── hive-ssh/                # SSH 连接、认证、PTY/shell、known_hosts
@@ -137,6 +138,7 @@ cargo run -p hive-deck
 
 - 启动后默认打开一个本地 PowerShell / `$SHELL` 会话；
 - 左下角 **+ New shell** 新开 tab；窗格标题栏有左右/上下分屏和关闭按钮；
+- 左侧 **WORKSPACES**：一个 workspace 就是一个本地目录；`+` 添加目录，点击切换，`×` 移除。每个 workspace 有独立的 tab/窗格/会话；新建 shell 从 workspace 根目录启动；
 - 左侧 **AGENTS** 会扫描 PATH 并列出已安装 Agent；点击即在新 tab 中启动。仓库自带 `Hive Demo`（`target/debug/hive-demo.exe`），不调用模型，用来演示 `working → waiting → idle` 状态；
 - 会话状态来自 OSC 7501/133 + 输出/静默启发式：`starting / working / thinking / waiting / blocked / idle / exited / error`，会显示在侧栏、窗格标题和状态栏；
 - 拖动分隔条调整比例，双击分隔条恢复 50%；
@@ -181,7 +183,7 @@ cargo test --workspace
 
 这一版先把“原生终端 + 本地/SSH + resize 正确性”跑通，旧版的工作台能力还没有全部迁移：
 
-- 还没有工作区管理、布局持久化；
+- 还没有布局/窗口尺寸持久化；workspace 列表已保存到用户配置目录（不可写时回退到可执行文件旁的 `.hive-deck/state.json`）；
 - 还没有终端内文本选择/搜索；复制目前是“复制可见区域”；
 - 还没有 TUI 鼠标上报、IME 预编辑、sixel/kitty graphics；
 - 还没有 Agent 自动识别（Enter 命令行）、自定义 Agent 设置、文件树/编辑器/Git 面板；

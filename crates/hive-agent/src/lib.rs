@@ -4,6 +4,7 @@
 
 mod definition;
 mod discover;
+mod recognition;
 mod status;
 
 pub use definition::{
@@ -16,6 +17,7 @@ pub use discover::{
     AgentHealth, AgentView, DiscoveryOptions, PROBE_LIMIT, PROBE_TIMEOUT, discover_local,
     find_executable, registry_from_definitions, source_label,
 };
+pub use recognition::{LineEditor, is_agent_exit, recognize_command};
 pub use status::{
     ACTIVITY_BUCKETS, BLOCKED_AFTER_MS, MetaChange, OSC_STATE_TTL_MS, SessionMeta, SessionStatus,
     StatusTracker, WAIT_WINDOW_MS, strip_ansi,

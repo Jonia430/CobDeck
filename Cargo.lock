@@ -2579,6 +2579,7 @@ dependencies = [
  "hive-session",
  "hive-ssh",
  "hive-term",
+ "hive-workspace",
  "log",
  "tokio",
 ]
@@ -2625,6 +2626,15 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "parking_lot",
+]
+
+[[package]]
+name = "hive-workspace"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

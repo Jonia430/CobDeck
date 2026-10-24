@@ -13,7 +13,10 @@ use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_s
 
 use hive_term::{Frame, Terminal, encode_paste};
 
-use hive_agent::{AgentRef, MetaChange, SessionMeta, StatusTracker};
+use hive_agent::{
+    AgentRef, AgentSource, LineEditor, MetaChange, RegistryAgent, SessionMeta, StatusTracker,
+    is_agent_exit, recognize_command, resolve_registry,
+};
 
 use crate::SessionConfig;
 use crate::shell;
@@ -363,6 +366,7 @@ fn spawn_actor(
     let tracker = StatusTracker::new(label.clone(), 0);
     let started = tracker.started_at();
     let meta = Arc::new(Mutex::new(tracker.snapshot()));
+    let agent_registry = resolve_registry(&[], &[]);
     let mut actor = Actor {
         id,
         terminal,
@@ -376,6 +380,9 @@ fn spawn_actor(
         meta: meta.clone(),
         started,
         last_meta: Instant::now() - Duration::from_secs(1),
+        line_editor: LineEditor::new(),
+        agent_registry,
+        auto_name: true,
     };
     actor.publish_now();
 
@@ -442,6 +449,9 @@ struct Actor {
     meta: Arc<Mutex<SessionMeta>>,
     started: Instant,
     last_meta: Instant,
+    line_editor: LineEditor,
+    agent_registry: Vec<RegistryAgent>,
+    auto_name: bool,
 }
 
 impl Actor {
@@ -500,6 +510,9 @@ impl Actor {
                 let change = self.tracker.input(self.now_ms());
                 self.sync_meta(change, false);
                 self.write_pty(&bytes);
+                for line in self.line_editor.feed(&bytes) {
+                    self.handle_enter(&line);
+                }
                 true
             }
             Command::Paste(text) => {
@@ -586,6 +599,24 @@ impl Actor {
                 self.emit_error(message);
                 self.finish(None, false)
             }
+        }
+    }
+
+    fn handle_enter(&mut self, line: &str) {
+        let mut change = MetaChange::default();
+        if is_agent_exit(line) {
+            change = self.tracker.set_agent(None, None);
+        } else if let Some(agent) = recognize_command(line, &self.agent_registry) {
+            change = self
+                .tracker
+                .set_agent(Some(agent.clone()), Some(AgentSource::Builtin));
+            if self.auto_name {
+                let renamed = self.tracker.rename(agent.name);
+                change.title |= renamed.title;
+            }
+        }
+        if change.changed() {
+            self.sync_meta(change, true);
         }
     }
 
