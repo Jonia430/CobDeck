@@ -18,7 +18,8 @@
 | 工作区（本地） | ✅ | `hive-workspace` + sidebar |
 | 工作区（SSH） | ⏳ | `hive-workspace` + `SshControl` |
 | 布局持久化 / 启动恢复（本地 pane） | ✅ | `layouts.json` |
-| 窗口尺寸 / 偏好持久化 / SSH pane 恢复 | ⏳ | config crate |
+| 窗口尺寸持久化 / 布局启动恢复 | ✅ | `settings.json` + `layouts.json` |
+| SSH pane 恢复 | ⏳ | `hive-ssh` |
 | 文件树（基础浏览/打开） | ✅ | `hive-fs` + right dock |
 | 原生编辑器（多 tab、保存、冲突、图片/二进制） | ✅ | `app.rs` editor |
 | 文件新建/重命名/删除 / 路径插入 | ✅ | `hive-fs` + FILES toolbar |

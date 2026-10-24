@@ -38,6 +38,10 @@ pub struct AppSettings {
     pub agents: Vec<AgentDefinition>,
     #[serde(default)]
     pub shortcuts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub window_width: Option<f32>,
+    #[serde(default)]
+    pub window_height: Option<f32>,
 }
 
 fn default_font_size() -> f32 {
@@ -52,6 +56,8 @@ impl Default for AppSettings {
             disabled_agents: Vec::new(),
             agents: Vec::new(),
             shortcuts: default_shortcuts(),
+            window_width: None,
+            window_height: None,
         }
     }
 }
@@ -59,6 +65,8 @@ impl Default for AppSettings {
 impl AppSettings {
     pub fn normalize(mut self) -> Self {
         self.font_size = self.font_size.clamp(10.0, 22.0);
+        self.window_width = self.window_width.map(|width| width.clamp(760.0, 3840.0));
+        self.window_height = self.window_height.map(|height| height.clamp(480.0, 2160.0));
         self.agents = normalize_list(self.agents);
         self.disabled_agents.sort();
         self.disabled_agents.dedup();

@@ -28,7 +28,12 @@ fn main() {
     init_logging();
 
     gpui::Application::new().run(|cx| {
-        let bounds = Bounds::centered(None, size(px(1100.0), px(680.0)), cx);
+        let state_path = app::default_state_path();
+        let settings =
+            hive_config::AppSettings::load_or_default(&hive_config::settings_path(&state_path));
+        let width = settings.window_width.unwrap_or(1100.0);
+        let height = settings.window_height.unwrap_or(680.0);
+        let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();

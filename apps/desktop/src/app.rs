@@ -365,6 +365,8 @@ pub struct HiveApp {
     settings_path: PathBuf,
     show_settings: bool,
     settings_tab: SettingsTab,
+    last_window_size: Option<(f32, f32)>,
+    last_window_save: Instant,
 }
 
 impl HiveApp {
@@ -437,6 +439,8 @@ impl HiveApp {
             settings_path,
             show_settings: false,
             settings_tab: SettingsTab::General,
+            last_window_size: None,
+            last_window_save: Instant::now() - Duration::from_secs(1),
         };
         if !app.restore_active_layout(window, cx) {
             app.spawn_local_tab(window, cx);
@@ -1121,6 +1125,29 @@ impl HiveApp {
                 });
             }
         }
+    }
+
+    fn remember_window_size(&mut self, window: &Window) {
+        let bounds = window.bounds();
+        let width = f32::from(bounds.size.width);
+        let height = f32::from(bounds.size.height);
+        if width < 700.0 || height < 400.0 {
+            return;
+        }
+        let changed = self
+            .last_window_size
+            .map(|(old_width, old_height)| {
+                (old_width - width).abs() > 2.0 || (old_height - height).abs() > 2.0
+            })
+            .unwrap_or(true);
+        if !changed || self.last_window_save.elapsed() < Duration::from_millis(700) {
+            return;
+        }
+        self.last_window_size = Some((width, height));
+        self.last_window_save = Instant::now();
+        self.settings.window_width = Some(width);
+        self.settings.window_height = Some(height);
+        self.save_settings();
     }
 
     fn save_settings(&mut self) {
@@ -5106,6 +5133,7 @@ impl HiveApp {
 
 impl Render for HiveApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.remember_window_size(window);
         self.sync_palette(cx);
         if let Some(pane_id) = self.focus_pending.take() {
             if let Some(pane) = self.panes.get(&pane_id) {
@@ -5264,6 +5292,10 @@ fn save_layout_store(path: &Path, store: &LayoutStore) -> Result<(), String> {
         let _ = std::fs::remove_file(path);
     }
     std::fs::rename(&temp, path).map_err(|error| error.to_string())
+}
+
+pub(crate) fn default_state_path() -> PathBuf {
+    app_state_path()
 }
 
 fn app_state_path() -> PathBuf {
