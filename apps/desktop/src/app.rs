@@ -178,6 +178,17 @@ struct StoredPane {
     program: Option<String>,
     #[serde(default)]
     args: Vec<String>,
+    #[serde(default)]
+    ssh: Option<StoredSsh>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct StoredSsh {
+    host: String,
+    port: u16,
+    user: String,
+    key_path: PathBuf,
+    accept_unknown_host_key: bool,
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -1585,17 +1596,70 @@ impl HiveApp {
         }
         for pane_id in &leaf_ids {
             match stored.panes.get(pane_id) {
-                Some(pane) if pane.local => {}
+                Some(pane) if pane.local || pane.ssh.is_some() => {}
                 _ => return false,
             }
         }
 
-        let mut panes = HashMap::new();
+        let mut panes: HashMap<String, PaneRuntime> = HashMap::new();
+        let mut restored_ssh = Vec::new();
         let mut max_id = 0u64;
         for pane_id in &leaf_ids {
             let Some(pane) = stored.panes.get(pane_id) else {
                 continue;
             };
+            if let Some(ssh) = &pane.ssh {
+                let config = SshConfig {
+                    host: ssh.host.clone(),
+                    port: ssh.port,
+                    user: ssh.user.clone(),
+                    auth: SshAuth::Key {
+                        path: ssh.key_path.clone(),
+                        passphrase: None,
+                    },
+                    cols: 100,
+                    rows: 28,
+                    scrollback: 10_000,
+                    accept_unknown_host_key: ssh.accept_unknown_host_key,
+                    known_hosts_path: None,
+                };
+                let result = runtime::runtime().block_on(tokio::time::timeout(
+                    Duration::from_secs(15),
+                    hive_ssh::connect_session(config),
+                ));
+                let session = match result {
+                    Ok(Ok(session)) => session,
+                    _ => {
+                        for pane in panes.values() {
+                            pane.session.kill();
+                        }
+                        return false;
+                    }
+                };
+                let handle = Arc::new(session.terminal);
+                let control = session.control;
+                let view = cx.new(|cx| TerminalView::new(handle.clone(), cx));
+                panes.insert(
+                    pane_id.clone(),
+                    PaneRuntime {
+                        session: handle,
+                        view,
+                        title: pane.title.clone(),
+                        kind: SessionKind::Ssh,
+                        cwd: None,
+                        program: None,
+                        args: Vec::new(),
+                        ssh_control: Some(control.clone()),
+                        remote_fs: None,
+                        remote_root: None,
+                    },
+                );
+                restored_ssh.push((pane_id.clone(), control));
+                if let Some(digits) = pane_id.strip_prefix('p') {
+                    max_id = max_id.max(digits.parse::<u64>().unwrap_or(0));
+                }
+                continue;
+            }
             let config = SessionConfig {
                 program: pane.program.clone(),
                 args: pane.args.clone(),
@@ -1650,6 +1714,9 @@ impl HiveApp {
         self.layout = stored.layout;
         self.panes = panes;
         self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
+        for (pane_id, control) in restored_ssh {
+            self.start_remote_workspace(pane_id, control, cx);
+        }
         if let Some(pane_id) = self.focus_pending.clone() {
             if let Some(pane) = self.panes.get(&pane_id) {
                 pane.view.read(cx).focus(window);
@@ -6711,6 +6778,19 @@ fn snapshot_space(layout: &Layout, panes: &HashMap<String, PaneRuntime>) -> Stor
                     cwd: pane.cwd.clone(),
                     program: pane.program.clone(),
                     args: pane.args.clone(),
+                    ssh: pane.ssh_control.as_ref().and_then(|control| {
+                        let config = control.config();
+                        let SshAuth::Key { path, .. } = &config.auth else {
+                            return None;
+                        };
+                        Some(StoredSsh {
+                            host: config.host.clone(),
+                            port: config.port,
+                            user: config.user.clone(),
+                            key_path: path.clone(),
+                            accept_unknown_host_key: config.accept_unknown_host_key,
+                        })
+                    }),
                 },
             )
         })
