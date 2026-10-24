@@ -166,6 +166,63 @@ export interface GitDiff {
   truncated: boolean;
 }
 
+/** Branch overview for the Git workflow panel. */
+export interface GitBranches {
+  current: string | null;
+  locals: string[];
+  ahead: number;
+  behind: number;
+  detached: boolean;
+  /** Upstream ref such as `origin/main`, null when the branch has none. */
+  upstream: string | null;
+  /** First configured remote name, null when the repo has no remote. */
+  remote: string | null;
+}
+
+export interface GitCommit {
+  hash: string;
+  shortHash: string;
+  author: string;
+  /** ISO-8601 author date. */
+  date: string;
+  subject: string;
+}
+
+/**
+ * One zero-context hunk. `patch` is generated on the server and is the exact
+ * payload `git apply --cached --unidiff-zero` receives, so clients never get to
+ * invent patch content.
+ */
+export interface GitHunk {
+  index: number;
+  header: string;
+  patch: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+}
+
+export interface GitHunks {
+  path: string;
+  staged: boolean;
+  hunks: GitHunk[];
+  binary: boolean;
+  truncated: boolean;
+}
+
+/** A single commit plus its patch, used by the history view. */
+export interface GitCommitDiff {
+  hash: string;
+  shortHash: string;
+  author: string;
+  date: string;
+  subject: string;
+  diff: string;
+  binary: boolean;
+  truncated: boolean;
+}
+
 export interface FsEntry {
   name: string;
   /** Path relative to the workspace root, POSIX separators. */
