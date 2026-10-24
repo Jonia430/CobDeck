@@ -75,6 +75,20 @@ struct FileTreeState {
     nodes: Vec<FileNode>,
     show_hidden: bool,
     error: Option<String>,
+    selected: Option<String>,
+}
+
+#[derive(Clone)]
+enum FileAction {
+    NewFile,
+    NewDir,
+    Rename(String),
+    Delete(String),
+}
+
+struct FileDialog {
+    action: FileAction,
+    input: Entity<TextField>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,6 +322,8 @@ pub struct HiveApp {
     workspace_error: Option<String>,
     fs: Option<LocalFs>,
     file_tree: FileTreeState,
+    file_dialog: Option<FileDialog>,
+    file_error: Option<String>,
     show_dock: bool,
     dock_tab: DockTab,
     editors: Vec<OpenFile>,
@@ -370,6 +386,8 @@ impl HiveApp {
             workspace_error: None,
             fs: None,
             file_tree: FileTreeState::default(),
+            file_dialog: None,
+            file_error: None,
             show_dock: true,
             dock_tab: DockTab::Files,
             editors: Vec::new(),
@@ -774,7 +792,11 @@ impl HiveApp {
             return;
         }
 
-        if self.show_ssh || self.rename.is_some() || self.workspace_input.is_some() {
+        if self.show_ssh
+            || self.rename.is_some()
+            || self.workspace_input.is_some()
+            || self.file_dialog.is_some()
+        {
             return;
         }
 
@@ -1335,6 +1357,9 @@ impl HiveApp {
         self.editors.clear();
         self.active_editor = 0;
         self.dock_tab = DockTab::Files;
+        self.file_tree.selected = None;
+        self.file_dialog = None;
+        self.file_error = None;
         self.fs = self
             .workspaces
             .active_root()
@@ -1506,6 +1531,151 @@ impl HiveApp {
             }
             Err(error) => {
                 self.file_tree.error = Some(error.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_file_dialog(
+        &mut self,
+        action: FileAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = self.file_tree.selected.clone().unwrap_or_default();
+        let value = match &action {
+            FileAction::NewFile | FileAction::NewDir => {
+                if selected.is_empty() {
+                    String::new()
+                } else if self
+                    .fs
+                    .as_ref()
+                    .and_then(|fs| fs.list(&selected, true).ok())
+                    .is_some()
+                {
+                    format!("{selected}/")
+                } else {
+                    selected
+                        .rsplit_once('/')
+                        .map(|(parent, _)| format!("{parent}/"))
+                        .unwrap_or_default()
+                }
+            }
+            FileAction::Rename(path) | FileAction::Delete(path) => path.clone(),
+        };
+        let input = cx.new(|cx| TextField::new(value, "path relative to workspace", false, cx));
+        if !matches!(action, FileAction::Delete(_)) {
+            input.read(cx).focus(window);
+        }
+        self.file_dialog = Some(FileDialog { action, input });
+        self.file_error = None;
+        cx.notify();
+    }
+
+    fn commit_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.file_dialog.as_ref() else {
+            return;
+        };
+        let action = dialog.action.clone();
+        let value = dialog.input.read(cx).value().trim().to_string();
+        let Some(fs) = self.fs.as_ref() else {
+            return;
+        };
+        let root = fs.root().to_path_buf();
+        let result: Result<(), String> = match &action {
+            FileAction::NewFile => {
+                if value.is_empty() {
+                    Err("Enter a file name.".to_string())
+                } else {
+                    fs.create_file(&value)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                }
+            }
+            FileAction::NewDir => {
+                if value.is_empty() {
+                    Err("Enter a folder name.".to_string())
+                } else {
+                    fs.create_dir(&value).map(|_| ()).map_err(|e| e.to_string())
+                }
+            }
+            FileAction::Rename(from) => fs
+                .rename(from, &value)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            FileAction::Delete(path) => {
+                if value != *path {
+                    return;
+                }
+                fs.delete(path, false).map_err(|e| e.to_string())
+            }
+        };
+        match result {
+            Ok(()) => {
+                match &action {
+                    FileAction::Rename(from) => {
+                        let new_path = value.clone();
+                        for editor in &mut self.editors {
+                            if editor.path == *from {
+                                editor.path = new_path.clone();
+                                editor.abs_path = root.join(&new_path);
+                                editor.language = hive_fs::language_for(
+                                    std::path::Path::new(&new_path)
+                                        .extension()
+                                        .and_then(|ext| ext.to_str())
+                                        .unwrap_or(""),
+                                )
+                                .to_string();
+                            }
+                        }
+                    }
+                    FileAction::Delete(path) => {
+                        self.editors.retain(|editor| editor.path != *path);
+                        self.active_editor =
+                            self.active_editor.min(self.editors.len().saturating_sub(1));
+                    }
+                    FileAction::NewFile => {
+                        self.file_tree.selected = Some(value.clone());
+                        self.open_path(&value, window, cx);
+                    }
+                    FileAction::NewDir => {
+                        self.file_tree.selected = Some(value.clone());
+                    }
+                }
+                self.file_dialog = None;
+                self.file_error = None;
+                self.reload_tree();
+                cx.notify();
+            }
+            Err(error) => {
+                self.file_error = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn insert_selected_path(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.file_tree.selected.clone() else {
+            return;
+        };
+        let Some(fs) = self.fs.as_ref() else {
+            return;
+        };
+        let abs = fs.root().join(path);
+        let Some(text) = abs.to_str() else {
+            return;
+        };
+        let shell = if cfg!(windows) {
+            ShellKind::PowerShell
+        } else {
+            ShellKind::Posix
+        };
+        let quoted = hive_agent::quote_shell_token(text, shell);
+        if let Some((_, pane_id)) = self.active_ids() {
+            if let Some(pane) = self.panes.get(&pane_id) {
+                if pane.kind == SessionKind::Local {
+                    pane.session.write(format!("{quoted} "));
+                }
             }
         }
         cx.notify();
@@ -1843,6 +2013,7 @@ impl HiveApp {
             let name = entry.name.clone();
             let is_dir = entry.kind == EntryKind::Dir;
             let expanded = node.expanded;
+            let selected = self.file_tree.selected.as_deref() == Some(entry.path.as_str());
             let icon = if is_dir {
                 if expanded { "▾" } else { "▸" }
             } else {
@@ -1858,8 +2029,10 @@ impl HiveApp {
                     .items_center()
                     .gap_1()
                     .cursor_pointer()
+                    .when(selected, |this| this.bg(rgba(0x1b2735)))
                     .hover(|style| style.bg(rgba(0x151d27)))
                     .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.file_tree.selected = Some(path.clone());
                         if is_dir {
                             this.toggle_dir(&path);
                         } else {
@@ -1935,6 +2108,75 @@ impl HiveApp {
                                 .text_xs()
                                 .text_color(rgba(0x667080))
                                 .child(root),
+                        )
+                        .child(
+                            div()
+                                .id("new-file")
+                                .px_1()
+                                .text_xs()
+                                .text_color(rgba(MUTED))
+                                .cursor_pointer()
+                                .hover(|style| style.text_color(rgba(TEXT)))
+                                .on_click(cx.listener(|this, _event, window, cx| {
+                                    this.open_file_dialog(FileAction::NewFile, window, cx);
+                                }))
+                                .child("+"),
+                        )
+                        .child(
+                            div()
+                                .id("new-dir")
+                                .px_1()
+                                .text_xs()
+                                .text_color(rgba(MUTED))
+                                .cursor_pointer()
+                                .hover(|style| style.text_color(rgba(TEXT)))
+                                .on_click(cx.listener(|this, _event, window, cx| {
+                                    this.open_file_dialog(FileAction::NewDir, window, cx);
+                                }))
+                                .child("▣"),
+                        )
+                        .child(
+                            div()
+                                .id("rename-file")
+                                .px_1()
+                                .text_xs()
+                                .text_color(rgba(MUTED))
+                                .cursor_pointer()
+                                .hover(|style| style.text_color(rgba(TEXT)))
+                                .on_click(cx.listener(|this, _event, window, cx| {
+                                    if let Some(path) = this.file_tree.selected.clone() {
+                                        this.open_file_dialog(FileAction::Rename(path), window, cx);
+                                    }
+                                }))
+                                .child("✎"),
+                        )
+                        .child(
+                            div()
+                                .id("delete-file")
+                                .px_1()
+                                .text_xs()
+                                .text_color(rgba(MUTED))
+                                .cursor_pointer()
+                                .hover(|style| style.text_color(rgba(DANGER)))
+                                .on_click(cx.listener(|this, _event, window, cx| {
+                                    if let Some(path) = this.file_tree.selected.clone() {
+                                        this.open_file_dialog(FileAction::Delete(path), window, cx);
+                                    }
+                                }))
+                                .child("×"),
+                        )
+                        .child(
+                            div()
+                                .id("insert-path")
+                                .px_1()
+                                .text_xs()
+                                .text_color(rgba(MUTED))
+                                .cursor_pointer()
+                                .hover(|style| style.text_color(rgba(TEXT)))
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.insert_selected_path(cx);
+                                }))
+                                .child("↪"),
                         )
                         .child(
                             div()
@@ -3719,6 +3961,127 @@ impl HiveApp {
             })
     }
 
+    fn file_dialog_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(dialog) = self.file_dialog.as_ref() else {
+            return div().into_any_element();
+        };
+        let (title, confirm) = match &dialog.action {
+            FileAction::NewFile => ("New file", "Create"),
+            FileAction::NewDir => ("New folder", "Create"),
+            FileAction::Rename(_) => ("Rename", "Rename"),
+            FileAction::Delete(_) => ("Delete", "Delete"),
+        };
+        let delete_path = match &dialog.action {
+            FileAction::Delete(path) => Some(path.clone()),
+            _ => None,
+        };
+        let error = self.file_error.clone();
+        let mut panel = div()
+            .w(px(500.0))
+            .rounded_lg()
+            .bg(rgba(0x0d1117))
+            .border_1()
+            .border_color(rgba(0x263241))
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(title),
+            );
+        if let Some(path) = delete_path.clone() {
+            panel = panel
+                .child(div().text_sm().text_color(rgba(TEXT)).child(path))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(DANGER))
+                        .child("This cannot be undone."),
+                );
+        } else {
+            panel = panel.child(field_label("PATH")).child(dialog.input.clone());
+        }
+        panel = panel
+            .when(error.is_some(), |this| {
+                this.child(
+                    div()
+                        .p_2()
+                        .rounded_md()
+                        .bg(rgba(0x3a1518))
+                        .text_xs()
+                        .text_color(rgba(0xffb4b4))
+                        .child(error.clone().unwrap_or_default()),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("file-dialog-cancel")
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgba(0x141b24))
+                            .border_1()
+                            .border_color(rgba(0x25303d))
+                            .text_sm()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.file_dialog = None;
+                                this.file_error = None;
+                                cx.notify();
+                            }))
+                            .child("Cancel"),
+                    )
+                    .child(
+                        div()
+                            .id("file-dialog-confirm")
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgba(if delete_path.is_some() {
+                                0x3a1518
+                            } else {
+                                0x1d2a1c
+                            }))
+                            .border_1()
+                            .border_color(rgba(if delete_path.is_some() {
+                                0x6b2a2a
+                            } else {
+                                0x3a4a2a
+                            }))
+                            .text_sm()
+                            .text_color(rgba(if delete_path.is_some() {
+                                DANGER
+                            } else {
+                                ACCENT
+                            }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.commit_file_dialog(window, cx);
+                            }))
+                            .child(confirm),
+                    ),
+            );
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x05070bcc))
+            .child(panel)
+            .into_any_element()
+    }
+
     fn palette_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut rows = Vec::new();
         for (index, item) in self.palette_results.iter().take(12).enumerate() {
@@ -4250,6 +4613,10 @@ impl Render for HiveApp {
             .is_some()
             .then(|| self.workspace_modal(cx));
         let palette_modal = self.palette_open.then(|| self.palette_modal(cx));
+        let file_dialog_modal = self
+            .file_dialog
+            .is_some()
+            .then(|| self.file_dialog_modal(cx));
 
         div()
             .id("hive-root")
@@ -4284,6 +4651,7 @@ impl Render for HiveApp {
             .children(ssh_modal)
             .children(rename_modal)
             .children(workspace_modal)
+            .children(file_dialog_modal)
             .children(palette_modal)
     }
 }
