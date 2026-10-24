@@ -12,8 +12,8 @@ use gpui::{
     MouseClickEvent, Render, Rgba, SharedString, Window, div, px, relative, rgb,
 };
 use hive_agent::{
-    AgentView, DiscoveryOptions, SessionStatus, ShellKind, build_launch_command, discover_local,
-    resolve_registry,
+    AgentHealth, AgentView, DiscoveryOptions, SessionStatus, ShellKind, build_launch_command,
+    discover_local, resolve_registry,
 };
 use hive_config::{AppSettings, Language};
 use hive_fs::{Entry, EntryKind, FileContent, FsError, LocalFs};
@@ -130,6 +130,7 @@ enum FileAction {
 struct FileDialog {
     action: FileAction,
     input: Entity<TextField>,
+    remote: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -404,6 +405,9 @@ pub struct HiveApp {
     sidebar_open: bool,
     agents: Vec<AgentView>,
     agents_scanning: bool,
+    remote_agents: Vec<AgentView>,
+    remote_agents_scanning: bool,
+    remote_agents_root: Option<String>,
     workspaces: WorkspaceSet,
     spaces: HashMap<String, SpaceRuntime>,
     state_path: PathBuf,
@@ -482,6 +486,9 @@ impl HiveApp {
             sidebar_open: true,
             agents: Vec::new(),
             agents_scanning: false,
+            remote_agents: Vec::new(),
+            remote_agents_scanning: false,
+            remote_agents_root: None,
             workspaces,
             spaces: HashMap::new(),
             state_path,
@@ -794,6 +801,9 @@ impl HiveApp {
             self.focus_active(window, cx);
             self.sync_git();
             self.sync_remote_tree(cx);
+            if self.active_remote_git().is_some() {
+                self.scan_remote_agents(cx);
+            }
             if self.dock_tab == DockTab::Git {
                 self.refresh_git(cx);
             }
@@ -815,6 +825,9 @@ impl HiveApp {
             }
             self.sync_git();
             self.sync_remote_tree(cx);
+            if self.active_remote_git().is_some() {
+                self.scan_remote_agents(cx);
+            }
             if self.dock_tab == DockTab::Git {
                 self.refresh_git(cx);
             }
@@ -1223,6 +1236,7 @@ impl HiveApp {
                 }
                 this.sync_git();
                 this.sync_remote_tree(cx);
+                this.scan_remote_agents(cx);
                 if this.dock_tab == DockTab::Git {
                     this.refresh_git(cx);
                 }
@@ -1233,6 +1247,10 @@ impl HiveApp {
     }
 
     fn scan_agents(&mut self, cx: &mut Context<Self>) {
+        if self.active_remote_git().is_some() {
+            self.scan_remote_agents(cx);
+            return;
+        }
         if self.agents_scanning {
             return;
         }
@@ -1261,6 +1279,82 @@ impl HiveApp {
             let _ = this.update(cx, |this, cx| {
                 this.agents = views;
                 this.agents_scanning = false;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn scan_remote_agents(&mut self, cx: &mut Context<Self>) {
+        let Some(remote) = self.active_remote_git() else {
+            return;
+        };
+        if self.remote_agents_scanning {
+            return;
+        }
+        if self.remote_agents_root.as_deref() == Some(remote.root.as_str())
+            && !self.remote_agents.is_empty()
+        {
+            return;
+        }
+        self.remote_agents_scanning = true;
+        self.remote_agents_root = Some(remote.root.clone());
+        let registry = resolve_registry(&self.settings.agents, &self.settings.disabled_agents);
+        let bins = registry
+            .iter()
+            .map(|agent| shq(&agent.definition.bin))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let script = format!(
+            "for b in {bins}; do p=$(command -v \"$b\" 2>/dev/null) || p=\"\"; printf '%s\\t%s\\n' \"$b\" \"$p\"; done"
+        );
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result = remote
+                .control
+                .exec(&script, Duration::from_secs(8), 512 * 1024)
+                .await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.remote_agents_scanning = false;
+                let paths: HashMap<String, String> = result
+                    .ok()
+                    .map(|output| {
+                        output
+                            .stdout_text()
+                            .lines()
+                            .filter_map(|line| line.split_once('\t'))
+                            .filter_map(|(bin, path)| {
+                                let path = path.trim();
+                                (!path.is_empty()).then(|| (bin.to_string(), path.to_string()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                this.remote_agents = registry
+                    .iter()
+                    .map(|agent| {
+                        let path = paths.get(&agent.definition.bin).cloned();
+                        let installed = path.is_some();
+                        AgentView {
+                            agent: agent.clone(),
+                            installed,
+                            path: path.map(PathBuf::from),
+                            version: None,
+                            health: if installed {
+                                AgentHealth::Ok
+                            } else {
+                                AgentHealth::Missing
+                            },
+                        }
+                    })
+                    .collect();
                 cx.notify();
             });
         })
@@ -2178,11 +2272,25 @@ impl HiveApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let selected = self.file_tree.selected.clone().unwrap_or_default();
+        let remote = self.active_remote().is_some();
+        let selected = if remote {
+            self.remote_tree.selected.clone().unwrap_or_default()
+        } else {
+            self.file_tree.selected.clone().unwrap_or_default()
+        };
         let value = match &action {
             FileAction::NewFile | FileAction::NewDir => {
                 if selected.is_empty() {
                     String::new()
+                } else if remote {
+                    if self.remote_is_dir(&selected) {
+                        format!("{selected}/")
+                    } else {
+                        selected
+                            .rsplit_once('/')
+                            .map(|(parent, _)| format!("{parent}/"))
+                            .unwrap_or_default()
+                    }
                 } else if self
                     .fs
                     .as_ref()
@@ -2203,9 +2311,28 @@ impl HiveApp {
         if !matches!(action, FileAction::Delete(_)) {
             input.read(cx).focus(window);
         }
-        self.file_dialog = Some(FileDialog { action, input });
+        self.file_dialog = Some(FileDialog {
+            action,
+            input,
+            remote,
+        });
         self.file_error = None;
         cx.notify();
+    }
+
+    fn remote_is_dir(&self, path: &str) -> bool {
+        fn walk(nodes: &[RemoteNode], path: &str) -> bool {
+            for node in nodes {
+                if node.entry.path == path {
+                    return node.entry.kind == RemoteKind::Dir;
+                }
+                if walk(&node.children, path) {
+                    return true;
+                }
+            }
+            false
+        }
+        walk(&self.remote_tree.nodes, path)
     }
 
     fn commit_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2214,6 +2341,72 @@ impl HiveApp {
         };
         let action = dialog.action.clone();
         let value = dialog.input.read(cx).value().trim().to_string();
+        let remote_dialog = dialog.remote;
+        if remote_dialog {
+            let Some(fs) = self.active_remote() else {
+                return;
+            };
+            if value.is_empty() && !matches!(action, FileAction::Delete(_)) {
+                self.file_error = Some("Enter a name.".to_string());
+                cx.notify();
+                return;
+            }
+            if let FileAction::Delete(path) = &action {
+                if value != *path {
+                    return;
+                }
+            }
+            let action_for_task = action.clone();
+            let value_for_task = value.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let result: Result<(), String> = match action_for_task {
+                    FileAction::NewFile => fs
+                        .write_file(&value_for_task, b"")
+                        .await
+                        .map_err(|error| error.to_string()),
+                    FileAction::NewDir => fs
+                        .create_dir(&value_for_task)
+                        .await
+                        .map_err(|error| error.to_string()),
+                    FileAction::Rename(from) => fs
+                        .rename(&from, &value_for_task)
+                        .await
+                        .map_err(|error| error.to_string()),
+                    FileAction::Delete(path) => {
+                        let file = fs.delete_file(&path).await;
+                        match file {
+                            Ok(()) => Ok(()),
+                            Err(_) => fs
+                                .delete_dir(&path)
+                                .await
+                                .map_err(|error| error.to_string()),
+                        }
+                    }
+                };
+                let _ = tx.send(result).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| match result {
+                    Ok(()) => {
+                        this.file_dialog = None;
+                        this.file_error = None;
+                        this.remote_tree.selected = Some(value);
+                        this.reload_remote_tree(cx);
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.file_error = Some(error);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         let Some(fs) = self.fs.as_ref() else {
             return;
         };
@@ -2876,6 +3069,9 @@ impl HiveApp {
                 .into_any_element();
         };
         let root = fs.root().to_string();
+        let selected = self.remote_tree.selected.clone();
+        let rename_selected = selected.clone();
+        let delete_selected = selected.clone();
         let mut rows = Vec::new();
         self.render_remote_nodes(&self.remote_tree.nodes, 0, &mut rows, cx);
         div()
@@ -2913,6 +3109,72 @@ impl HiveApp {
                                 this.reload_remote_tree(cx);
                             }))
                             .child("↻"),
+                    )
+                    .child(
+                        div()
+                            .id("remote-new-file")
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(MUTED))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(TEXT)))
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.open_file_dialog(FileAction::NewFile, window, cx);
+                            }))
+                            .child("+"),
+                    )
+                    .child(
+                        div()
+                            .id("remote-new-dir")
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(MUTED))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(TEXT)))
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.open_file_dialog(FileAction::NewDir, window, cx);
+                            }))
+                            .child("▣"),
+                    )
+                    .child(
+                        div()
+                            .id("remote-rename")
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(if selected.is_some() { MUTED } else { 0x3a4452 }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                if let Some(path) = rename_selected.clone() {
+                                    this.open_file_dialog(FileAction::Rename(path), window, cx);
+                                }
+                            }))
+                            .child("✎"),
+                    )
+                    .child(
+                        div()
+                            .id("remote-delete")
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(if selected.is_some() { DANGER } else { 0x3a4452 }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                if let Some(path) = delete_selected.clone() {
+                                    this.open_file_dialog(FileAction::Delete(path), window, cx);
+                                }
+                            }))
+                            .child("×"),
+                    )
+                    .child(
+                        div()
+                            .id("remote-insert-path")
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(MUTED))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.insert_selected_path(cx);
+                            }))
+                            .child("↪"),
                     )
                     .child(
                         div()
@@ -3993,6 +4255,30 @@ impl HiveApp {
             cx.notify();
             return;
         }
+        if self.active_remote_git().is_some() {
+            let Some((tab_id, pane_id)) = self.active_ids() else {
+                return;
+            };
+            let Some(pane) = self.panes.get_mut(&pane_id) else {
+                return;
+            };
+            if pane.kind != SessionKind::Ssh {
+                self.error = Some("Select an SSH pane before launching a remote agent.".into());
+                cx.notify();
+                return;
+            }
+            let title = view.agent.definition.name.clone();
+            let command = build_launch_command(&view.agent.definition, ShellKind::Posix);
+            let agent = view.agent.agent_ref();
+            pane.title = title.clone();
+            pane.session.set_agent(Some(agent));
+            pane.session.write(format!("{command}\r"));
+            self.layout.rename_tab(&tab_id, title);
+            self.focus_pending = Some(pane_id);
+            self.error = None;
+            cx.notify();
+            return;
+        }
         if !self.spawn_local_tab(window, cx) {
             return;
         }
@@ -4104,8 +4390,13 @@ impl HiveApp {
         let workspaces_empty = workspace_items.is_empty();
 
         let mut agent_items = Vec::new();
-        for agent in self
-            .agents
+        let remote_agents_active = self.active_remote().is_some();
+        let agents = if remote_agents_active {
+            &self.remote_agents
+        } else {
+            &self.agents
+        };
+        for agent in agents
             .iter()
             .filter(|agent| agent.installed && agent.agent.enabled)
             .take(8)
@@ -4146,6 +4437,11 @@ impl HiveApp {
 
         let mut items = Vec::new();
         let agents_empty = agent_items.is_empty();
+        let agents_scanning = if remote_agents_active {
+            self.remote_agents_scanning
+        } else {
+            self.agents_scanning
+        };
         let active_tab = self.layout.active().map(|tab| tab.id.clone());
         for tab in &self.layout.tabs {
             for pane_id in tab.leaves() {
@@ -4345,8 +4641,10 @@ impl HiveApp {
                                 .py_1()
                                 .text_xs()
                                 .text_color(rgba(0x5f6a7a))
-                                .child(if self.agents_scanning {
+                                .child(if agents_scanning {
                                     "scanning PATH…"
+                                } else if remote_agents_active {
+                                    "no agent found on remote PATH"
                                 } else {
                                     "no agent found on PATH"
                                 }),
