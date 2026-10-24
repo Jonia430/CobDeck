@@ -21,6 +21,8 @@
 | 窗口尺寸持久化 / 布局启动恢复 | ✅ | `settings.json` + `layouts.json` |
 | 侧栏 / 编辑器 / 右侧栏可拖拽宽度 | ✅ | `settings.json` 保存宽度 |
 | 独立纵向编辑器（不替换 FILES/GIT） | ✅ | `app.rs` editor panel |
+| 编辑器自动保存 / 关闭前落盘 | ✅ | 350ms debounce + close flush |
+| Tab/Pane 右键菜单重命名 | ✅ | `ContextMenuState` + `begin_rename` |
 | SSH 入口位于底部状态栏左侧 | ✅ | `status_bar` + SSH form |
 | SSH pane 布局恢复（公钥） | ✅ | `StoredSsh` + reconnect |
 | 密码 SSH / 加密私钥自动恢复 | ⏳ | 需要凭据提示 |

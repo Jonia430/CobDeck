@@ -41,6 +41,7 @@ const MUTED: u32 = 0x8b95a5;
 const ACCENT: u32 = 0xc8f56a;
 const DANGER: u32 = 0xff6b6b;
 const DOCK_RAIL_WIDTH: f32 = 46.0;
+const SPLITTER_WIDTH: f32 = 6.0;
 const MIN_TERMINAL_WIDTH: f32 = 240.0;
 
 struct PaneRuntime {
@@ -233,7 +234,6 @@ struct OpenFile {
     cursor: usize,
     error: Option<String>,
     conflict: Option<ConflictState>,
-    close_confirm: bool,
     remote: Option<RemoteFs>,
     undo: Vec<(String, usize)>,
     redo: Vec<(String, usize)>,
@@ -257,7 +257,6 @@ impl OpenFile {
             cursor: 0,
             error: None,
             conflict: None,
-            close_confirm: false,
             remote: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -309,7 +308,6 @@ impl OpenFile {
             cursor: 0,
             error: None,
             conflict: None,
-            close_confirm: false,
             remote: Some(fs),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -337,7 +335,6 @@ impl OpenFile {
             cursor: 0,
             error: None,
             conflict: None,
-            close_confirm: false,
             remote: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -437,6 +434,18 @@ struct RenameState {
 }
 
 #[derive(Clone, Debug)]
+enum ContextMenuTarget {
+    Tab(String),
+    Pane { tab_id: String, pane_id: String },
+}
+
+struct ContextMenuState {
+    x: f32,
+    y: f32,
+    target: ContextMenuTarget,
+}
+
+#[derive(Clone, Debug)]
 struct SplitDrag {
     tab_id: String,
     split_id: String,
@@ -466,6 +475,7 @@ pub struct HiveApp {
     ssh: SshForm,
     show_ssh: bool,
     rename: Option<RenameState>,
+    context_menu: Option<ContextMenuState>,
     focus_pending: Option<String>,
     error: Option<String>,
     prefix_active: bool,
@@ -493,6 +503,7 @@ pub struct HiveApp {
     editors: Vec<OpenFile>,
     active_editor: usize,
     editor_focus: gpui::FocusHandle,
+    autosave_generation: u64,
     git: Option<GitRepo>,
     git_status: Option<GitStatus>,
     git_error: Option<String>,
@@ -551,6 +562,7 @@ impl HiveApp {
             ssh,
             show_ssh: false,
             rename: None,
+            context_menu: None,
             focus_pending: None,
             error: None,
             prefix_active: false,
@@ -578,6 +590,7 @@ impl HiveApp {
             editors: Vec::new(),
             active_editor: 0,
             editor_focus,
+            autosave_generation: 0,
             git: None,
             git_status: None,
             git_error: None,
@@ -647,17 +660,13 @@ impl HiveApp {
         if index >= self.editors.len() {
             return;
         }
-        if self.editors[index].dirty() && !self.editors[index].close_confirm {
-            self.editors[index].close_confirm = true;
+        if self.editors[index].dirty() && !self.save_file_at(index, false, cx) {
             self.active_editor = index;
             cx.notify();
             return;
         }
         self.editors.remove(index);
         self.active_editor = self.active_editor.min(self.editors.len().saturating_sub(1));
-        if self.editors.is_empty() {
-            self.dock_tab = DockTab::Files;
-        }
         cx.notify();
     }
 
@@ -1010,6 +1019,13 @@ impl HiveApp {
             }
         }
 
+        if self.context_menu.is_some() && key == "escape" {
+            self.context_menu = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         if self.palette_open {
             let handled = match key.as_str() {
                 "escape" => {
@@ -1189,6 +1205,200 @@ impl HiveApp {
         input.read(cx).focus(window);
         self.rename = Some(RenameState { target, input });
         cx.notify();
+    }
+
+    fn open_context_menu(
+        &mut self,
+        target: ContextMenuTarget,
+        x: f32,
+        y: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let viewport = window.viewport_size();
+        let max_x = (f32::from(viewport.width) - 198.0).max(8.0);
+        let max_y = (f32::from(viewport.height) - 154.0).max(8.0);
+        self.context_menu = Some(ContextMenuState {
+            x: x.clamp(8.0, max_x),
+            y: y.clamp(8.0, max_y),
+            target,
+        });
+        cx.notify();
+    }
+
+    fn context_item(
+        &self,
+        id: &'static str,
+        label: String,
+        danger: bool,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .px_3()
+            .h(px(28.0))
+            .flex()
+            .items_center()
+            .text_xs()
+            .text_color(rgba(if danger { DANGER } else { TEXT }))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(0x1a2330)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, window, cx| {
+                    cx.stop_propagation();
+                    this.context_menu = None;
+                    action(this, window, cx);
+                    cx.notify();
+                }),
+            )
+            .child(label)
+            .into_any_element()
+    }
+
+    fn render_context_menu(&self, _window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(menu) = self.context_menu.as_ref() else {
+            return div().into_any_element();
+        };
+        let mut items = Vec::new();
+        match &menu.target {
+            ContextMenuTarget::Tab(tab_id) => {
+                let tab_id_for_rename = tab_id.clone();
+                let tab_id_for_close = tab_id.clone();
+                let title = self
+                    .layout
+                    .tab(tab_id)
+                    .map(|tab| tab.title.clone())
+                    .unwrap_or_default();
+                items.push(self.context_item(
+                    "ctx-rename-tab",
+                    self.tr("Rename tab", "重命名标签"),
+                    false,
+                    move |this, window, cx| {
+                        this.begin_rename(
+                            RenameTarget::Tab(tab_id_for_rename.clone()),
+                            &title,
+                            window,
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+                items.push(self.context_item(
+                    "ctx-close-tab",
+                    self.tr("Close tab", "关闭标签"),
+                    true,
+                    move |this, _window, cx| {
+                        this.close_tab(&tab_id_for_close, cx);
+                    },
+                    cx,
+                ));
+            }
+            ContextMenuTarget::Pane { tab_id, pane_id } => {
+                let tab_id_for_split = tab_id.clone();
+                let pane_for_split = pane_id.clone();
+                let pane_for_close = pane_id.clone();
+                let pane_for_rename = pane_id.clone();
+                let title = self
+                    .panes
+                    .get(pane_id)
+                    .map(|pane| pane.title.clone())
+                    .unwrap_or_default();
+                items.push(self.context_item(
+                    "ctx-rename-pane",
+                    self.tr("Rename pane", "重命名窗格"),
+                    false,
+                    move |this, window, cx| {
+                        this.begin_rename(
+                            RenameTarget::Pane(pane_for_rename.clone()),
+                            &title,
+                            window,
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+                items.push(self.context_item(
+                    "ctx-split-right",
+                    self.tr("Split right", "向右分屏"),
+                    false,
+                    move |this, window, cx| {
+                        this.split_pane(
+                            tab_id_for_split.clone(),
+                            pane_for_split.clone(),
+                            SplitDirection::Row,
+                            window,
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+                let tab_id_for_down = tab_id.clone();
+                let pane_for_down = pane_id.clone();
+                items.push(self.context_item(
+                    "ctx-split-down",
+                    self.tr("Split down", "向下分屏"),
+                    false,
+                    move |this, window, cx| {
+                        this.split_pane(
+                            tab_id_for_down.clone(),
+                            pane_for_down.clone(),
+                            SplitDirection::Column,
+                            window,
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+                items.push(self.context_item(
+                    "ctx-close-pane",
+                    self.tr("Close pane", "关闭窗格"),
+                    true,
+                    move |this, _window, cx| {
+                        this.close_pane(&pane_for_close, cx);
+                    },
+                    cx,
+                ));
+            }
+        }
+
+        let panel = div()
+            .absolute()
+            .left(px(menu.x))
+            .top(px(menu.y))
+            .w(px(190.0))
+            .py_1()
+            .rounded_md()
+            .bg(rgba(0x111821))
+            .border_1()
+            .border_color(rgba(0x2a3441))
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(items);
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _event, _window, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(panel)
+            .into_any_element()
     }
 
     fn commit_rename(&mut self, cx: &mut Context<Self>) {
@@ -1603,11 +1813,12 @@ impl HiveApp {
         };
         let dock = DOCK_RAIL_WIDTH
             + if self.show_dock {
-                self.settings.dock_width
+                self.settings.dock_width + SPLITTER_WIDTH
             } else {
                 0.0
             };
-        (viewport_width - sidebar - dock - MIN_TERMINAL_WIDTH).clamp(320.0, 1200.0)
+        (viewport_width - sidebar - SPLITTER_WIDTH - dock - SPLITTER_WIDTH - MIN_TERMINAL_WIDTH)
+            .clamp(320.0, 1200.0)
     }
 
     fn editor_panel_width(&self, viewport_width: f32) -> f32 {
@@ -1627,7 +1838,14 @@ impl HiveApp {
         } else {
             self.settings.editor_width.clamp(320.0, 1200.0)
         };
-        (viewport_width - sidebar - editor - DOCK_RAIL_WIDTH - MIN_TERMINAL_WIDTH)
+        (viewport_width
+            - sidebar
+            - SPLITTER_WIDTH
+            - editor
+            - SPLITTER_WIDTH
+            - DOCK_RAIL_WIDTH
+            - SPLITTER_WIDTH
+            - MIN_TERMINAL_WIDTH)
             .clamp(240.0, 560.0)
     }
 
@@ -3581,22 +3799,39 @@ impl HiveApp {
     }
 
     fn save_open_file(&mut self, force: bool, cx: &mut Context<Self>) {
-        let (path, text, etag, remote) = {
-            let Some(file) = self.active_file() else {
-                return;
-            };
-            if file.binary || file.read_only {
-                return;
-            }
-            (
-                file.path.clone(),
-                file.text.clone(),
-                file.etag.clone(),
-                file.remote.clone(),
-            )
+        let Some(active_path) = self
+            .editors
+            .get(self.active_editor)
+            .map(|file| file.path.clone())
+        else {
+            return;
         };
+        let Some(index) = self
+            .editors
+            .iter()
+            .position(|file| file.path == active_path)
+        else {
+            return;
+        };
+        let _ = self.save_file_at(index, force, cx);
+    }
+
+    fn save_file_at(&mut self, index: usize, force: bool, cx: &mut Context<Self>) -> bool {
+        let Some(file) = self.editors.get(index) else {
+            return false;
+        };
+        if file.binary || file.read_only {
+            return true;
+        }
+        let (path, text, etag, remote) = (
+            file.path.clone(),
+            file.text.clone(),
+            file.etag.clone(),
+            file.remote.clone(),
+        );
         if let Some(remote) = remote {
             let saved_text = text.clone();
+            let path_for_update = path.clone();
             let (tx, rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {
                 let result = remote
@@ -3610,11 +3845,17 @@ impl HiveApp {
                     return;
                 };
                 let _ = this.update(cx, |this, cx| {
-                    if let Some(file) = this.active_file_mut() {
+                    if let Some(file) = this
+                        .editors
+                        .iter_mut()
+                        .find(|file| file.path == path_for_update)
+                    {
                         match result {
                             Ok(()) => {
-                                file.original = saved_text;
+                                file.original = saved_text.clone();
+                                file.size = saved_text.len() as u64;
                                 file.error = None;
+                                file.conflict = None;
                             }
                             Err(error) => file.error = Some(error),
                         }
@@ -3623,16 +3864,16 @@ impl HiveApp {
                 });
             })
             .detach();
-            return;
+            return true;
         }
-        let Some(fs) = self.fs.as_ref() else {
-            return;
+        let result = match self.fs.as_ref() {
+            Some(fs) => fs.write_file(&path, &text, Some(&etag), force),
+            None => return false,
         };
-        let result = fs.write_file(&path, &text, Some(&etag), force);
-        let Some(file) = self.active_file_mut() else {
-            return;
+        let Some(file) = self.editors.iter_mut().find(|file| file.path == path) else {
+            return false;
         };
-        match result {
+        let saved = match result {
             Ok(written) => {
                 file.etag = written.etag;
                 file.mtime = written.mtime;
@@ -3640,6 +3881,7 @@ impl HiveApp {
                 file.original = file.text.clone();
                 file.error = None;
                 file.conflict = None;
+                true
             }
             Err(FsError::Conflict {
                 current_etag,
@@ -3651,10 +3893,47 @@ impl HiveApp {
                     mtime,
                     size,
                 });
+                false
             }
-            Err(error) => file.error = Some(error.to_string()),
-        }
+            Err(error) => {
+                file.error = Some(error.to_string());
+                false
+            }
+        };
         cx.notify();
+        saved
+    }
+
+    fn autosave_dirty_files(&mut self, cx: &mut Context<Self>) {
+        let dirty: Vec<String> = self
+            .editors
+            .iter()
+            .filter(|file| {
+                file.dirty() && !file.binary && !file.read_only && file.conflict.is_none()
+            })
+            .map(|file| file.path.clone())
+            .collect();
+        for path in dirty {
+            if let Some(index) = self.editors.iter().position(|file| file.path == path) {
+                let _ = self.save_file_at(index, false, cx);
+            }
+        }
+    }
+
+    fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
+        self.autosave_generation = self.autosave_generation.wrapping_add(1);
+        let generation = self.autosave_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.autosave_generation == generation {
+                    this.autosave_dirty_files(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn close_open_file(&mut self, cx: &mut Context<Self>) {
@@ -3687,6 +3966,7 @@ impl HiveApp {
                 }
             }
             cx.notify();
+            self.schedule_autosave(cx);
             cx.stop_propagation();
             return;
         }
@@ -3695,6 +3975,7 @@ impl HiveApp {
                 redo_edit(file);
             }
             cx.notify();
+            self.schedule_autosave(cx);
             cx.stop_propagation();
             return;
         }
@@ -3763,6 +4044,7 @@ impl HiveApp {
         }
         file.error = None;
         cx.notify();
+        self.schedule_autosave(cx);
         let _ = window;
         cx.stop_propagation();
     }
@@ -4292,8 +4574,6 @@ impl HiveApp {
                 .flex()
                 .flex_col()
                 .bg(rgba(PANEL))
-                .border_l_1()
-                .border_color(rgba(BORDER))
                 .on_drag_move::<DockResizeDrag>(cx.listener(
                     |this, event: &gpui::DragMoveEvent<DockResizeDrag>, window, cx| {
                         let width = f32::from(event.bounds.right() - event.event.position.x);
@@ -4333,31 +4613,31 @@ impl HiveApp {
                         ),
                 )
                 .child(body)
-                .child(
-                    div()
-                        .id("dock-resizer")
-                        .absolute()
-                        .left(px(-3.0))
-                        .top_0()
-                        .bottom_0()
-                        .w(px(6.0))
-                        .cursor(CursorStyle::ResizeLeftRight)
-                        .hover(|style| style.bg(rgba(0x3a4a2a)))
-                        .on_drag(DockResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| {
-                                this.save_settings();
-                                cx.notify();
-                            }),
-                        )
-                        .on_mouse_up_out(
-                            MouseButton::Left,
-                            cx.listener(|this, _event, _window, cx| {
-                                this.save_settings();
-                                cx.notify();
-                            }),
-                        ),
+        });
+
+        let resizer = self.show_dock.then(|| {
+            div()
+                .id("dock-resizer")
+                .w(px(6.0))
+                .h_full()
+                .flex_shrink_0()
+                .bg(rgba(0x1a2330))
+                .cursor(CursorStyle::ResizeLeftRight)
+                .hover(|style| style.bg(rgba(0x3a4a2a)))
+                .on_drag(DockResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| {
+                        this.save_settings();
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| {
+                        this.save_settings();
+                        cx.notify();
+                    }),
                 )
         });
 
@@ -4427,11 +4707,12 @@ impl HiveApp {
             .relative()
             .h_full()
             .w(px(
-                DOCK_RAIL_WIDTH + if self.show_dock { width } else { 0.0 }
+                DOCK_RAIL_WIDTH + if self.show_dock { width + 6.0 } else { 0.0 }
             ))
             .flex()
             .flex_row()
             .flex_shrink_0()
+            .children(resizer)
             .children(panel)
             .child(
                 div()
@@ -4936,34 +5217,17 @@ impl HiveApp {
         let width = self.editor_panel_width(viewport_width);
 
         div()
-            .id("editor-panel")
-            .relative()
-            .w(px(width))
             .h_full()
-            .flex_shrink_0()
             .flex()
-            .flex_col()
-            .overflow_hidden()
-            .bg(rgba(0x0b0e12))
-            .border_l_1()
-            .border_color(rgba(BORDER))
-            .on_drag_move::<EditorResizeDrag>(cx.listener(
-                |this, event: &gpui::DragMoveEvent<EditorResizeDrag>, window, cx| {
-                    let width = f32::from(event.bounds.right() - event.event.position.x);
-                    let max = this.editor_width_max(f32::from(window.viewport_size().width));
-                    this.settings.editor_width = width.clamp(320.0, max);
-                    cx.notify();
-                },
-            ))
-            .child(self.render_editor(cx))
+            .flex_row()
+            .flex_shrink_0()
             .child(
                 div()
                     .id("editor-resizer")
-                    .absolute()
-                    .left(px(-3.0))
-                    .top_0()
-                    .bottom_0()
                     .w(px(6.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(rgba(0x1a2330))
                     .cursor(CursorStyle::ResizeLeftRight)
                     .hover(|style| style.bg(rgba(0x3a4a2a)))
                     .on_drag(EditorResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
@@ -4981,6 +5245,27 @@ impl HiveApp {
                             cx.notify();
                         }),
                     ),
+            )
+            .child(
+                div()
+                    .id("editor-panel")
+                    .w(px(width))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .bg(rgba(0x0b0e12))
+                    .on_drag_move::<EditorResizeDrag>(cx.listener(
+                        |this, event: &gpui::DragMoveEvent<EditorResizeDrag>, window, cx| {
+                            let width = f32::from(event.bounds.right() - event.event.position.x);
+                            let max =
+                                this.editor_width_max(f32::from(window.viewport_size().width));
+                            this.settings.editor_width = width.clamp(320.0, max);
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.render_editor(cx)),
             )
             .into_any_element()
     }
@@ -5075,28 +5360,19 @@ impl HiveApp {
                     .child(file.path.clone()),
             )
             .child(div().text_xs().text_color(rgba(MUTED)).child(format!(
-                "{} · {} B{}",
+                "{} · {} B · {}",
                 file.language,
                 file.size,
-                if dirty { " · modified" } else { "" }
+                if file.read_only {
+                    self.tr("read-only", "只读")
+                } else if file.conflict.is_some() {
+                    self.tr("conflict", "有冲突")
+                } else if dirty {
+                    self.tr("saving…", "保存中…")
+                } else {
+                    self.tr("saved", "已保存")
+                }
             )))
-            .when(!file.read_only, |this| {
-                this.child(
-                    div()
-                        .id("save-file")
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .text_xs()
-                        .text_color(rgba(ACCENT))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgba(0x1d2a1c)))
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.save_open_file(false, cx);
-                        }))
-                        .child(self.tr("Save", "保存")),
-                )
-            })
             .child(
                 div()
                     .id("close-file")
@@ -5320,53 +5596,6 @@ impl HiveApp {
                                     this.save_open_file(true, cx);
                                 }))
                                 .child(self.tr("Force", "强制")),
-                        ),
-                )
-            })
-            .when(file.close_confirm, |this| {
-                this.child(
-                    div()
-                        .p_2()
-                        .border_t_1()
-                        .border_color(rgba(BORDER))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_xs()
-                                .text_color(rgba(0xf0b866))
-                                .child(self.tr("Discard unsaved changes?", "放弃未保存的修改？")),
-                        )
-                        .child(
-                            div()
-                                .id("discard-file")
-                                .px_2()
-                                .py_1()
-                                .text_xs()
-                                .text_color(rgba(DANGER))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    let index = this.active_editor;
-                                    this.close_editor_at(index, cx);
-                                }))
-                                .child(self.tr("Discard", "放弃")),
-                        )
-                        .child(
-                            div()
-                                .id("keep-file")
-                                .px_2()
-                                .py_1()
-                                .text_xs()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    if let Some(file) = this.active_file_mut() {
-                                        file.close_confirm = false;
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(self.tr("Cancel", "取消")),
                         ),
                 )
             })
@@ -5661,15 +5890,12 @@ impl HiveApp {
 
         div()
             .id("sidebar")
-            .relative()
             .w(px(self.settings.sidebar_width))
             .h_full()
             .flex_shrink_0()
             .flex()
             .flex_col()
             .bg(rgba(PANEL))
-            .border_r_1()
-            .border_color(rgba(BORDER))
             .on_drag_move::<SidebarResizeDrag>(cx.listener(
                 |this, event: &gpui::DragMoveEvent<SidebarResizeDrag>, _window, cx| {
                     let width = f32::from(event.event.position.x - event.bounds.origin.x);
@@ -5835,23 +6061,6 @@ impl HiveApp {
             })
             .child(
                 div()
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(rgba(BORDER))
-                    .child(self.action_button(
-                        self.tr("+  New shell", "+  新建终端"),
-                        true,
-                        move |this, window, cx| {
-                            this.spawn_local_tab(window, cx);
-                        },
-                        cx,
-                    )),
-            )
-            .child(
-                div()
                     .px_4()
                     .py_3()
                     .border_t_1()
@@ -5879,60 +6088,33 @@ impl HiveApp {
                             .child("v0.1 · gpui"),
                     ),
             )
-            .child(
-                div()
-                    .id("sidebar-resizer")
-                    .absolute()
-                    .right(px(-3.0))
-                    .top_0()
-                    .bottom_0()
-                    .w(px(6.0))
-                    .cursor(CursorStyle::ResizeLeftRight)
-                    .hover(|style| style.bg(rgba(0x3a4a2a)))
-                    .on_drag(SidebarResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| {
-                            this.save_settings();
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_up_out(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| {
-                            this.save_settings();
-                            cx.notify();
-                        }),
-                    ),
-            )
     }
 
-    fn action_button(
-        &self,
-        label: String,
-        primary: bool,
-        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let background = if primary { 0x1d2a1c } else { 0x141b24 };
-        let text = if primary { ACCENT } else { TEXT };
+    fn sidebar_gutter(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
-            .id(SharedString::from(label.clone()))
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(rgba(background))
-            .border_1()
-            .border_color(rgba(0x25303d))
-            .text_sm()
-            .text_color(rgba(text))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgba(0x202a37)))
-            .on_click(cx.listener(move |this, _event, window, cx| {
-                action(this, window, cx);
-                cx.notify();
-            }))
-            .child(label)
+            .id("sidebar-resizer")
+            .w(px(SPLITTER_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .bg(rgba(0x1a2330))
+            .cursor(CursorStyle::ResizeLeftRight)
+            .hover(|style| style.bg(rgba(0x3a4a2a)))
+            .on_drag(SidebarResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.save_settings();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.save_settings();
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
     }
 
     fn tab_bar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5946,6 +6128,7 @@ impl HiveApp {
             let tab_id = tab.id.clone();
             let tab_id_for_close = tab.id.clone();
             let tab_id_for_rename = tab.id.clone();
+            let tab_id_for_menu = tab.id.clone();
             let exited = !tab.leaves().is_empty()
                 && tab
                     .leaves()
@@ -5965,6 +6148,19 @@ impl HiveApp {
                     .cursor_pointer()
                     .when(is_active, |this| this.bg(rgba(PANEL_ALT)))
                     .hover(|style| style.bg(rgba(0x151d27)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_context_menu(
+                                ContextMenuTarget::Tab(tab_id_for_menu.clone()),
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .on_click(cx.listener(move |this, event, window, cx| {
                         let is_double = matches!(
                             event,
@@ -6208,6 +6404,8 @@ impl HiveApp {
         let pane_id_owned = pane_id.to_string();
         let pane_id_close = pane_id.to_string();
         let pane_id_rename = pane_id.to_string();
+        let pane_id_for_menu = pane_id.to_string();
+        let tab_id_for_menu = tab_id.to_string();
 
         let header = div()
             .id(SharedString::from(format!("pane-header-{pane_id}")))
@@ -6225,6 +6423,22 @@ impl HiveApp {
                 cx.listener(move |this, _event, window, cx| {
                     this.layout.set_active_pane(&tab_id_owned, &pane_id_owned);
                     this.activate_pane(&tab_id_owned, &pane_id_owned, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_context_menu(
+                        ContextMenuTarget::Pane {
+                            tab_id: tab_id_for_menu.clone(),
+                            pane_id: pane_id_for_menu.clone(),
+                        },
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        window,
+                        cx,
+                    );
                 }),
             )
             .on_click(cx.listener(move |this, event, window, cx| {
@@ -7710,13 +7924,14 @@ impl Render for HiveApp {
                 .justify_center()
                 .text_color(rgba(MUTED))
                 .child(self.tr(
-                    "No session. Press + New shell.",
-                    "没有会话。按 + New shell 新建。",
+                    "No session. Press + in the tab bar.",
+                    "没有会话。点击标签栏的 + 新建。",
                 ))
                 .into_any_element()
         };
 
         let sidebar = self.sidebar(window, cx).into_any_element();
+        let sidebar_gutter = self.sidebar_gutter(cx);
         let tab_bar = self.tab_bar(window, cx).into_any_element();
         let status = self.status_bar(cx).into_any_element();
         let editor_panel = (!self.editors.is_empty())
@@ -7739,6 +7954,10 @@ impl Render for HiveApp {
             .then(|| self.custom_agent_modal(cx));
         let hunk_modal = self.hunks.is_some().then(|| self.hunk_modal(cx));
         let settings_modal = self.show_settings.then(|| self.settings_modal(cx));
+        let context_menu = self
+            .context_menu
+            .as_ref()
+            .map(|_| self.render_context_menu(window, cx));
 
         div()
             .id("hive-root")
@@ -7770,7 +7989,9 @@ impl Render for HiveApp {
                     .flex()
                     .flex_row()
                     .overflow_hidden()
-                    .when(self.sidebar_open, |this| this.child(sidebar))
+                    .when(self.sidebar_open, |this| {
+                        this.child(sidebar).child(sidebar_gutter)
+                    })
                     .child(
                         div()
                             .relative()
@@ -7806,6 +8027,7 @@ impl Render for HiveApp {
             .children(hunk_modal)
             .children(settings_modal)
             .children(palette_modal)
+            .children(context_menu)
     }
 }
 
