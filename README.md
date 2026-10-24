@@ -71,7 +71,7 @@ Agent 服务器（Linux）只需要 Node 20+，不需要图形库、不需要浏
 
 ```bash
 # Linux 服务器
-git clone <repo> hive-deck && cd hive-deck
+git clone git@gitee.com:coding-research/hive-deck.git && cd hive-deck
 pnpm install && pnpm build
 HIVE_HOST=127.0.0.1 HIVE_PORT=7420 HIVE_WORKSPACE=/srv/my-project pnpm start
 ```
@@ -256,10 +256,17 @@ web/dist/      构建产物
 
 ## 下一步（按 PRD 优先级）
 
-- **P0 收尾**：服务端 crash recovery、PTY 尺寸/流控、Linux 上的真实 `claude` / `codex` / `vim` / `htop` 回归。
-- **P1**：pane 拖拽换位/四边分屏、布局跨设备恢复的边界、Agent `currentTask` 更细粒度。
-- **P2**：编辑器多文件 tab、并排 diff（E3）、文件树多选、Git hunk 级暂存。
-- **P3**：多主机管理、TLS、systemd `--user` 自启、可选桌面壳（Tauri / Electron）。
+当前版本的状态、已知限制和可并行任务已经拆到：
+
+- [项目现状](docs/STATUS.md)
+- [任务索引](docs/tasks/README.md)
+
+路线图摘要：
+
+- **P0 收尾**：PTY 快照持久化 / crash recovery、认证硬化、Linux 真实 Agent 回归。
+- **P1**：文件树写操作、Git 分支/历史/拉取/推送、全文搜索、Agent 注册表、服务端错误 i18n、触摸/可访问性、CI。
+- **P2**：编辑器多文件 tab、并排 diff、文件树多选、hunk 级暂存、移动端体验。
+- **P3**：多主机管理、TLS、systemd/Docker 自启、可选桌面壳（Tauri / Electron）。
 
 ## License
 
