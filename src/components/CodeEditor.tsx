@@ -110,6 +110,7 @@ export function CodeEditor({
     });
     const view = new EditorView({ state, parent: host });
     viewRef.current = view;
+    if (!readonly) requestAnimationFrame(() => view.focus());
 
     const description = LanguageDescription.matchFilename(languages, path);
     if (description) {

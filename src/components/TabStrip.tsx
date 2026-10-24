@@ -8,12 +8,25 @@ export function TabStrip() {
   const selectTab = useApp((s) => s.selectTab);
   const closeTab = useApp((s) => s.closeTab);
   const renameTab = useApp((s) => s.renameTab);
-  const openDialog = useApp((s) => s.openDialog);
-  const splitPane = useApp((s) => s.splitPane);
+  const newShell = useApp((s) => s.newShell);
+  const toast = useApp((s) => s.toast);
   const [editing, setEditing] = useState<string | null>(null);
   const [value, setValue] = useState('');
 
   const tabs = layout?.tabs || [];
+
+  const openTab = () => {
+    void newShell({ mode: 'tab' }).catch((err: unknown) =>
+      toast('error', err instanceof Error ? err.message : '打开终端失败'),
+    );
+  };
+
+  const split = (dir: 'row' | 'col') => {
+    if (!activePaneId) return;
+    void newShell({ mode: 'split', paneId: activePaneId, dir }).catch((err: unknown) =>
+      toast('error', err instanceof Error ? err.message : '打开终端失败'),
+    );
+  };
 
   return (
     <div className="tabstrip">
@@ -72,26 +85,16 @@ export function TabStrip() {
             </div>
           );
         })}
-        <button className="tab-add" title="新建标签页" onClick={() => openDialog('new-agent', { mode: 'tab' })}>
+        <button className="tab-add" title="新建 Shell 标签" onClick={openTab}>
           <Plus size={14} />
         </button>
       </div>
 
       <div className="tab-actions">
-        <button
-          className="icon-btn"
-          title="向右分屏 (Ctrl+B %)"
-          disabled={!activePaneId}
-          onClick={() => activePaneId && splitPane(activePaneId, 'row')}
-        >
+        <button className="icon-btn" title="向右分屏" disabled={!activePaneId} onClick={() => split('row')}>
           <SplitSquareHorizontal size={15} />
         </button>
-        <button
-          className="icon-btn"
-          title="向下分屏 (Ctrl+B &quot;)"
-          disabled={!activePaneId}
-          onClick={() => activePaneId && splitPane(activePaneId, 'col')}
-        >
+        <button className="icon-btn" title="向下分屏" disabled={!activePaneId} onClick={() => split('col')}>
           <SplitSquareVertical size={15} />
         </button>
       </div>

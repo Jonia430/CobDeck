@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { useApp, activeTab, collectPanes } from './store';
+import { matchesChord, matchesPrefixKey } from './lib/keys';
 import { TopBar } from './components/TopBar';
 import { Sidebar } from './components/Sidebar';
 import { TabStrip } from './components/TabStrip';
@@ -8,6 +9,7 @@ import { RightDock } from './components/RightDock';
 import { EditorPanel } from './components/EditorPanel';
 import { StatusBar } from './components/StatusBar';
 import { Dialogs } from './components/Dialogs';
+import { Settings } from './components/Settings';
 import { Toasts } from './components/Toasts';
 import { Login } from './components/Login';
 import { Splash } from './components/Splash';
@@ -18,8 +20,8 @@ export default function App() {
   const editor = useApp((s) => s.editor);
   const boot = useApp((s) => s.boot);
   const dialog = useApp((s) => s.dialog);
-  const confirm = useApp((s) => s.confirm);
   const prefixActive = useApp((s) => s.prefixActive);
+  const settingsOpen = useApp((s) => s.settingsOpen);
   const prefixTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -39,6 +41,9 @@ export default function App() {
     const isEditable = (target: EventTarget | null) => {
       const el = target as HTMLElement | null;
       if (!el) return false;
+      // xterm keeps focus in a hidden textarea; prefix chords must still work there.
+      if (el.closest('.xterm')) return false;
+      if (el.closest('.cm-editor')) return true;
       const tag = el.tagName;
       return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
     };
@@ -46,86 +51,115 @@ export default function App() {
     const onKeyDown = (event: KeyboardEvent) => {
       const state = useApp.getState();
       if (state.phase !== 'ready') return;
-      const key = event.key;
-      const lower = key.toLowerCase();
-      const mod = event.ctrlKey || event.metaKey;
+      if (state.shortcutRecording) return;
+
+      if (state.settingsOpen) {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          state.closeSettings();
+        }
+        return;
+      }
+
+      const shortcuts = state.settings.shortcuts;
+      const tab = activeTab(state);
+      const paneId = state.activePaneId;
+      const spawnShell = (mode: 'split' | 'tab', dir: 'row' | 'col' = 'row') => {
+        void state
+          .newShell({ mode, paneId: mode === 'split' ? paneId || undefined : undefined, dir })
+          .catch((err: unknown) => state.toast('error', err instanceof Error ? err.message : '打开终端失败'));
+      };
 
       if (state.prefixActive) {
         event.preventDefault();
+        event.stopPropagation();
         state.setPrefixActive(false);
-        const tab = activeTab(state);
-        const paneId = state.activePaneId;
-        if (key === '%') {
-          if (paneId) state.splitPane(paneId, 'row');
+        if (matchesPrefixKey(event, shortcuts.splitRight)) {
+          if (paneId) spawnShell('split', 'row');
           return;
         }
-        if (key === '"' || key === "'") {
-          if (paneId) state.splitPane(paneId, 'col');
+        if (matchesPrefixKey(event, shortcuts.splitDown)) {
+          if (paneId) spawnShell('split', 'col');
           return;
         }
-        if (lower === 'x') {
+        if (matchesPrefixKey(event, shortcuts.closePane)) {
           if (paneId) state.closePane(paneId);
           return;
         }
-        if (lower === 'c') {
-          state.openDialog('new-agent', { mode: 'tab' });
+        if (matchesPrefixKey(event, shortcuts.newShell)) {
+          spawnShell('tab');
           return;
         }
-        if (lower === 'n' || key === 'ArrowRight') {
+        if (matchesPrefixKey(event, shortcuts.nextTab)) {
           if (!state.layout || !tab) return;
           const index = state.layout.tabs.findIndex((t) => t.id === tab.id);
           const next = state.layout.tabs[(index + 1) % state.layout.tabs.length];
           if (next) state.selectTab(next.id);
           return;
         }
-        if (lower === 'p' || key === 'ArrowLeft') {
+        if (matchesPrefixKey(event, shortcuts.prevTab)) {
           if (!state.layout || !tab) return;
           const index = state.layout.tabs.findIndex((t) => t.id === tab.id);
           const next = state.layout.tabs[(index - 1 + state.layout.tabs.length) % state.layout.tabs.length];
           if (next) state.selectTab(next.id);
           return;
         }
-        if (key === 'ArrowDown' || key === 'ArrowUp') {
+        if (matchesPrefixKey(event, shortcuts.focusNext)) {
           if (tab?.root) {
             const panes = collectPanes(tab.root);
             const index = panes.findIndex((p) => p.id === paneId);
-            const next = panes[(index + (key === 'ArrowDown' ? 1 : -1) + panes.length) % panes.length];
+            const next = panes[(index + 1) % panes.length];
             if (next) state.focusPane(next.id);
           }
           return;
         }
-        if (lower === 'z') {
+        if (matchesPrefixKey(event, shortcuts.focusPrev)) {
+          if (tab?.root) {
+            const panes = collectPanes(tab.root);
+            const index = panes.findIndex((p) => p.id === paneId);
+            const next = panes[(index - 1 + panes.length) % panes.length];
+            if (next) state.focusPane(next.id);
+          }
+          return;
+        }
+        if (matchesPrefixKey(event, shortcuts.fullscreen)) {
           if (state.editor) state.setEditorFullscreen(!state.editor.fullscreen);
-          return;
-        }
-        if (key === '?') {
-          state.openDialog('shortcuts');
-          return;
-        }
-        if (/^[0-9]$/.test(key) && state.layout) {
-          const target = state.layout.tabs[Number(key) - 1];
-          if (target) state.selectTab(target.id);
           return;
         }
         return;
       }
 
-      if (mod && !event.altKey && lower === 'b' && !isEditable(event.target)) {
+      if (!isEditable(event.target) && matchesChord(event, shortcuts.prefix)) {
         event.preventDefault();
+        event.stopPropagation();
         state.setPrefixActive(true);
         return;
       }
-      if (mod && !event.altKey && lower === 'k') {
+      if (matchesChord(event, shortcuts.palette)) {
         event.preventDefault();
+        event.stopPropagation();
         state.openDialog('palette');
         return;
       }
-      if (mod && !event.altKey && lower === 'p') {
+      if (matchesChord(event, shortcuts.quickOpen)) {
         event.preventDefault();
+        event.stopPropagation();
         state.openDialog('palette');
         return;
       }
-      if (key === 'Escape') {
+      if (matchesChord(event, shortcuts.settings)) {
+        event.preventDefault();
+        event.stopPropagation();
+        state.openSettings('agents');
+        return;
+      }
+      if (matchesChord(event, shortcuts.toggleSidebar)) {
+        event.preventDefault();
+        event.stopPropagation();
+        state.setSidebarOpen(!state.sidebarOpen);
+        return;
+      }
+      if (event.key === 'Escape') {
         if (state.confirm) {
           state.resolveConfirm(false);
           return;
@@ -155,10 +189,6 @@ export default function App() {
           }
         }
       }
-      if (event.key === '?' && event.shiftKey && !isEditable(event.target)) {
-        event.preventDefault();
-        state.openDialog('shortcuts');
-      }
     };
 
     window.addEventListener('keydown', onKeyDown, true);
@@ -186,6 +216,7 @@ export default function App() {
       </div>
       <StatusBar />
       <Dialogs />
+      {settingsOpen ? <Settings /> : null}
       <Toasts />
       {dialog === 'palette' ? <CommandPalette /> : null}
     </div>

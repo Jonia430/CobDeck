@@ -2,12 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
-  Eye,
   FileWarning,
   GitCompareArrows,
   Maximize2,
   Minimize2,
-  Pencil,
   RotateCcw,
   Save,
   X,
@@ -25,7 +23,6 @@ export function EditorPanel() {
   const width = useApp((s) => s.editorWidth);
   const setWidth = useApp((s) => s.setEditorWidth);
   const closeEditor = useApp((s) => s.closeEditor);
-  const setReadonly = useApp((s) => s.setEditorReadonly);
   const setFullscreen = useApp((s) => s.setEditorFullscreen);
   const saveEditor = useApp((s) => s.saveEditor);
   const reloadEditor = useApp((s) => s.reloadEditor);
@@ -77,7 +74,7 @@ export function EditorPanel() {
   }, [editor?.path, editor?.file?.image, workspaceId]);
 
   const save = async (force = false) => {
-    if (!editor || editor.kind !== 'file' || editor.readonly) return;
+    if (!editor || editor.kind !== 'file') return;
     try {
       await saveEditor(textRef.current, force);
       setConflict(null);
@@ -149,7 +146,7 @@ export function EditorPanel() {
   const dir = dirName(editor.path);
   const isDiff = editor.kind === 'diff';
   const actualWidth = dragWidth ?? width;
-  const canEdit = !isDiff && !!file && !file.binary;
+  const canSave = !isDiff && !!file && !file.binary;
 
   return (
     <section
@@ -171,7 +168,6 @@ export function EditorPanel() {
                 </span>
               ) : null}
               {editor.dirty ? <span className="editor-badge dirty">未保存</span> : null}
-              {!isDiff && editor.readonly ? <span className="editor-badge">只读</span> : null}
             </div>
             <div className="editor-subtitle mono" title={editor.path}>
               {dir ? <span className="editor-dir">{dir}/</span> : null}
@@ -196,24 +192,15 @@ export function EditorPanel() {
           </div>
         </div>
         <div className="editor-actions">
-          {canEdit ? (
-            <>
-              <button
-                className={`icon-btn ${editor.readonly ? '' : 'on'}`}
-                title={editor.readonly ? '进入编辑模式' : '切换到只读'}
-                onClick={() => setReadonly(!editor.readonly)}
-              >
-                {editor.readonly ? <Pencil size={15} /> : <Eye size={15} />}
-              </button>
-              <button
-                className="icon-btn"
-                title="保存 (Ctrl+S)"
-                disabled={editor.readonly || !editor.dirty}
-                onClick={() => void save()}
-              >
-                <Save size={15} />
-              </button>
-            </>
+          {canSave ? (
+            <button
+              className="icon-btn"
+              title="保存 (Ctrl+S)"
+              disabled={!editor.dirty}
+              onClick={() => void save()}
+            >
+              <Save size={15} />
+            </button>
           ) : null}
           <button
             className="icon-btn"

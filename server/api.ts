@@ -3,7 +3,8 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { WorkspaceLayout } from '../shared/types.ts';
+import type { AppSettings, WorkspaceLayout } from '../shared/types.ts';
+import { AGENT_CATALOG, discoverAgents } from './agents.ts';
 import { config } from './config.ts';
 import type { EventHub } from './events.ts';
 import { findFiles, invalidateFileList, listDirectory, readFileContent, writeFileContent } from './files.ts';
@@ -111,12 +112,42 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       return true;
     }
 
+    if (pathname === '/api/settings' && method === 'GET') {
+      json(res, 200, { settings: ctx.store.getSettings() });
+      return true;
+    }
+
+    if (pathname === '/api/settings' && method === 'PATCH') {
+      const body = await readJson<{ disabledAgents?: unknown; shortcuts?: unknown }>(req, 256 * 1024);
+      const known = new Set(AGENT_CATALOG.map((agent) => agent.id));
+      const disabledAgents = Array.isArray(body.disabledAgents)
+        ? body.disabledAgents.filter((id): id is string => typeof id === 'string' && known.has(id))
+        : undefined;
+      const settings = ctx.store.updateSettings({ disabledAgents, shortcuts: body.shortcuts });
+      ctx.hub.broadcast({ t: 'settings:update', settings });
+      json(res, 200, { settings });
+      return true;
+    }
+
+    if (pathname === '/api/agents' && method === 'GET') {
+      const agents = await discoverAgents(ctx.store, url.searchParams.get('refresh') === '1');
+      json(res, 200, { agents, settings: ctx.store.getSettings() });
+      return true;
+    }
+
     if (pathname === '/api/workspaces') {
       if (method === 'GET') {
         json(
           res,
           200,
-          ctx.store.listWorkspaces().map((w) => ({ ...w, sessionCount: ctx.sessions.countFor(w.id) })),
+          ctx.store.listWorkspaces().map((w) => {
+            const sessions = ctx.sessions.list(w.id);
+            return {
+              ...w,
+              sessionCount: sessions.length,
+              agentCount: sessions.filter((session) => !!session.agent).length,
+            };
+          }),
         );
         return true;
       }
@@ -183,7 +214,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       }
     }
 
-    const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)(?:\/(restart|kill|input))?$/);
+    const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)(?:\/(restart|kill|input|clear-agent))?$/);
     if (sessionMatch) {
       const id = decodeURIComponent(sessionMatch[1]);
       const action = sessionMatch[2];
@@ -226,6 +257,10 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
         const ok = session.writeInput(String(body.data ?? ''));
         if (!ok) throw new HttpError(409, '会话已退出', 'SESSION_EXITED');
         json(res, 200, { ok: true });
+        return true;
+      }
+      if (action === 'clear-agent' && method === 'POST') {
+        json(res, 200, ctx.sessions.clearAgent(id));
         return true;
       }
     }

@@ -1,4 +1,4 @@
-import { Activity, Clock, Cpu, ExternalLink, Power, RotateCcw, TerminalSquare, Trash2 } from 'lucide-react';
+import { Activity, Bot, Clock, Cpu, ExternalLink, Power, RotateCcw, TerminalSquare, Trash2 } from 'lucide-react';
 import { STATUS, ago, bytes, shortDuration } from '../lib/format';
 import { useApp } from '../store';
 import { ActivityBars, StatusDot, useNow } from './common';
@@ -10,6 +10,7 @@ export function AgentsPanel() {
   const restartSession = useApp((s) => s.restartSession);
   const killSession = useApp((s) => s.killSession);
   const removeSession = useApp((s) => s.removeSession);
+  const clearAgent = useApp((s) => s.clearAgent);
   const askConfirm = useApp((s) => s.askConfirm);
   const toast = useApp((s) => s.toast);
 
@@ -39,12 +40,20 @@ export function AgentsPanel() {
               <div className="agent-card-head">
                 <StatusDot status={session.status} size={8} />
                 <span className="agent-card-name">{session.name}</span>
+                {session.agent && session.name !== session.agent.name ? (
+                  <span
+                    className="agent-tag"
+                    style={{ color: session.agent.color, borderColor: `${session.agent.color}44` }}
+                  >
+                    {session.agent.name}
+                  </span>
+                ) : null}
                 <span className={`agent-card-status status-text-${session.status}`}>{meta.label}</span>
                 <span className="agent-card-elapsed mono">{shortDuration(elapsed)}</span>
               </div>
-              <div className="agent-card-cmd mono" title={session.command || 'interactive shell'}>
+              <div className="agent-card-cmd mono" title={session.agent ? session.agent.command : session.command || 'interactive shell'}>
                 <TerminalSquare size={12} />
-                <span>{session.command || 'interactive shell'}</span>
+                <span>{session.agent ? session.agent.command : session.command || 'interactive shell'}</span>
               </div>
               <div className="agent-card-cwd mono" title={session.cwd}>
                 {session.cwd}
@@ -68,6 +77,11 @@ export function AgentsPanel() {
                 <button className="ghost-btn tiny-btn" onClick={() => void openSession(session.id)}>
                   <ExternalLink size={12} /> 打开
                 </button>
+                {session.agent ? (
+                  <button className="ghost-btn tiny-btn" title="清除 Agent 识别" onClick={() => void clearAgent(session.id)}>
+                    <Bot size={12} /> 清除识别
+                  </button>
+                ) : null}
                 <button
                   className="ghost-btn tiny-btn"
                   disabled={session.status === 'working' || session.status === 'thinking'}
@@ -101,11 +115,11 @@ export function AgentsPanel() {
             </div>
           );
         })}
-        {!sessions.length ? <div className="panel-empty">这个工作区还没有 Agent。</div> : null}
+        {!sessions.length ? <div className="panel-empty">这个工作区还没有会话。打开一个 Shell，然后输入 Agent 命令。</div> : null}
       </div>
 
       <div className="panel-foot">
-        <span>状态来自 OSC 7501 / 133、输出活跃度与静默时间</span>
+        <span>Agent 由终端命令自动识别；状态来自 OSC 7501 / 133、输出活跃度与静默时间</span>
       </div>
     </div>
   );

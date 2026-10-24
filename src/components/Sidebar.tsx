@@ -1,22 +1,26 @@
 import { useMemo } from 'react';
 import {
+  Activity,
+  Boxes,
   ChevronRight,
   Copy,
   FolderPlus,
   MoreHorizontal,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pencil,
-  Play,
   Plus,
   Power,
   RotateCcw,
   Server,
+  Settings as SettingsIcon,
   SquareTerminal,
   Trash2,
   X,
 } from 'lucide-react';
 import type { SessionMeta, Workspace } from '@shared/types';
-import { findLeaf, findPaneForSession, sessionForPane, useApp } from '../store';
-import { STATUS, ago, duration, shortDuration } from '../lib/format';
+import { findLeaf, findPaneForSession, useApp } from '../store';
+import { STATUS, shortDuration } from '../lib/format';
 import { ActivityBars, StatusDot, useNow } from './common';
 import { MenuButton } from './Menu';
 
@@ -28,6 +32,10 @@ export function Sidebar() {
   const sessions = useApp((s) => s.sessions);
   const selectWorkspace = useApp((s) => s.selectWorkspace);
   const openDialog = useApp((s) => s.openDialog);
+  const openSettings = useApp((s) => s.openSettings);
+  const setSidebarOpen = useApp((s) => s.setSidebarOpen);
+  const newShell = useApp((s) => s.newShell);
+  const toast = useApp((s) => s.toast);
   const activeSessionId = useApp((s) => {
     if (!s.activePaneId || !s.layout) return null;
     for (const tab of s.layout.tabs) {
@@ -37,13 +45,14 @@ export function Sidebar() {
     return null;
   });
 
-  if (!open) return null;
-
   return (
-    <aside className="sidebar">
+    <aside className={`sidebar ${open ? '' : 'collapsed'}`}>
       <div className="sidebar-section workspaces-section">
         <div className="section-head">
-          <span>工作区</span>
+          <span className="section-title">工作区</span>
+          <span className="section-icon">
+            <Boxes size={14} />
+          </span>
           <button className="mini-btn" title="添加工作区" onClick={() => openDialog('add-workspace')}>
             <FolderPlus size={13} />
           </button>
@@ -68,11 +77,11 @@ export function Sidebar() {
 
       <div className="sidebar-section agents-section">
         <div className="section-head">
-          <span>Agents</span>
+          <span className="section-title">Agents</span>
           <span className="section-count">{sessions.length}</span>
-          <button className="mini-btn" title="新 Agent" onClick={() => openDialog('new-agent', { mode: 'tab' })}>
-            <Plus size={13} />
-          </button>
+          <span className="section-icon">
+            <Activity size={14} />
+          </span>
         </div>
         <div className="agent-list">
           {sessions.map((session) => (
@@ -80,23 +89,46 @@ export function Sidebar() {
           ))}
           {!sessions.length ? (
             <div className="agents-empty">
-              还没有 Agent。
-              <button onClick={() => openDialog('new-agent', { mode: 'tab', dir: 'row' })}>
-                <Plus size={12} /> 新建一个
+              还没有会话。
+              <button
+                onClick={() =>
+                  void newShell({ mode: 'tab' }).catch((err: unknown) =>
+                    toast('error', err instanceof Error ? err.message : '打开终端失败'),
+                  )
+                }
+              >
+                <Plus size={12} /> 打开一个 Shell
               </button>
             </div>
           ) : null}
         </div>
       </div>
 
-      <div className="sidebar-foot">
-        <Server size={13} />
-        <div>
-          <div className="mono">{info?.hostname || '—'}</div>
-          <div className="sidebar-foot-hint">关闭浏览器后 Agent 继续运行</div>
+      {open ? (
+        <div className="sidebar-foot">
+          <Server size={13} />
+          <div className="sidebar-foot-copy">
+            <div className="mono">{info?.hostname || '—'}</div>
+            <div className="sidebar-foot-hint">关闭浏览器后 Agent 继续运行</div>
+          </div>
+          <button className="icon-btn tiny" title="收起侧栏" onClick={() => setSidebarOpen(false)}>
+            <PanelLeftClose size={14} />
+          </button>
+          <button className="icon-btn tiny" title="设置" onClick={() => openSettings('agents')}>
+            <SettingsIcon size={14} />
+          </button>
         </div>
-        <span className={`mini-led ${info?.remote ? 'remote' : ''}`} />
-      </div>
+      ) : (
+        <div className="sidebar-foot sidebar-foot-rail">
+          <button className="icon-btn tiny" title="展开侧栏" onClick={() => setSidebarOpen(true)}>
+            <PanelLeftOpen size={14} />
+          </button>
+          <button className="icon-btn tiny" title="设置" onClick={() => openSettings('agents')}>
+            <SettingsIcon size={14} />
+          </button>
+          <span className={`mini-led ${info?.remote ? 'remote' : ''}`} />
+        </div>
+      )}
     </aside>
   );
 }
@@ -116,14 +148,24 @@ function WorkspaceRow({
   const removeWorkspace = useApp((s) => s.removeWorkspace);
   const running = sessions.filter((s) => s.status === 'working' || s.status === 'thinking').length;
   const blocked = sessions.filter((s) => s.status === 'blocked' || s.status === 'waiting').length;
+  const agents = sessions.filter((s) => !!s.agent).length;
 
   return (
-    <div className={`workspace-row ${active ? 'active' : ''}`} onClick={onSelect} role="button" tabIndex={0}>
+    <div
+      className={`workspace-row ${active ? 'active' : ''}`}
+      onClick={onSelect}
+      role="button"
+      tabIndex={0}
+      title={`${workspace.name}\n${workspace.root}${agents ? `\n${agents} 个已识别 Agent` : ''}`}
+    >
       <span className="workspace-icon">
         <SquareTerminal size={14} />
       </span>
       <span className="workspace-main">
-        <span className="workspace-name">{workspace.name}</span>
+        <span className="workspace-name">
+          {workspace.name}
+          {agents ? <span className="workspace-agent-count">{agents} agent</span> : null}
+        </span>
         <span className="workspace-path mono">{workspace.root}</span>
       </span>
       <span className="workspace-meta">
@@ -165,6 +207,7 @@ function AgentRow({ session, active }: { session: SessionMeta; active: boolean }
   const restartSession = useApp((s) => s.restartSession);
   const removeSession = useApp((s) => s.removeSession);
   const renameSession = useApp((s) => s.renameSession);
+  const clearAgent = useApp((s) => s.clearAgent);
   const askConfirm = useApp((s) => s.askConfirm);
   const toast = useApp((s) => s.toast);
   const visible = useApp((s) => !!s.layout?.tabs.some((tab) => (tab.root ? findPaneForSession(tab.root, session.id) : false)));
@@ -181,7 +224,7 @@ function AgentRow({ session, active }: { session: SessionMeta; active: boolean }
   }, [session]);
 
   const rename = () => {
-    const value = window.prompt('重命名 Agent', session.name);
+    const value = window.prompt('重命名会话', session.name);
     if (!value || value.trim() === session.name) return;
     void renameSession(session.id, value.trim()).catch((err: unknown) => {
       toast('error', err instanceof Error ? err.message : '重命名失败');
@@ -199,11 +242,14 @@ function AgentRow({ session, active }: { session: SessionMeta; active: boolean }
     void killSession(session.id).catch((err: unknown) => toast('error', err instanceof Error ? err.message : '操作失败'));
   };
 
+  const initial = session.name.trim().slice(0, 1).toUpperCase() || 'S';
+  const agentColor = session.agent?.color || meta.color;
+
   return (
     <div
       className={`agent-row ${active ? 'active' : ''} ${session.status === 'blocked' ? 'needs-attention' : ''}`}
       onClick={() => void openSession(session.id)}
-      title={`${session.name}\n${session.cwd}\n${meta.description}`}
+      title={`${session.name}\n${session.agent ? `Agent: ${session.agent.name}\n` : ''}${session.cwd}\n${meta.description}`}
     >
       <div className="agent-leading">
         <StatusDot status={session.status} size={8} />
@@ -211,10 +257,22 @@ function AgentRow({ session, active }: { session: SessionMeta; active: boolean }
       <div className="agent-main">
         <div className="agent-title-row">
           <span className="agent-name">{session.name}</span>
-          {!visible ? <span className="agent-hidden" title="未在任何窗格中显示">hidden</span> : null}
+          {!visible ? (
+            <span className="agent-hidden" title="未在任何窗格中显示">
+              hidden
+            </span>
+          ) : null}
           <span className="agent-elapsed mono">{shortDuration(elapsed)}</span>
         </div>
         <div className="agent-sub">
+          {session.agent && session.name !== session.agent.name ? (
+            <>
+              <span className="agent-tag" style={{ color: agentColor, borderColor: `${agentColor}44` }}>
+                {session.agent.name}
+              </span>
+              <span className="agent-sub-sep">·</span>
+            </>
+          ) : null}
           <span className={`agent-status-label status-text-${session.status}`}>{meta.label}</span>
           <span className="agent-sub-sep">·</span>
           <span className="agent-task">{subtitle}</span>
@@ -223,9 +281,12 @@ function AgentRow({ session, active }: { session: SessionMeta; active: boolean }
       <div className="agent-trailing">
         <ActivityBars activity={session.activity} color={meta.color} />
       </div>
+      <div className="agent-initial" style={{ borderColor: `${agentColor}55`, color: agentColor }}>
+        {initial}
+      </div>
       <MenuButton
         className="row-menu-btn agent-menu"
-        title="Agent 操作"
+        title="会话操作"
         items={[
           { label: '聚焦 / 打开', icon: <ChevronRight size={13} />, onClick: () => void openSession(session.id) },
           { label: '重命名', icon: <Pencil size={13} />, onClick: rename },
@@ -235,6 +296,15 @@ function AgentRow({ session, active }: { session: SessionMeta; active: boolean }
             disabled: session.status === 'working' || session.status === 'thinking',
             onClick: () => void restartSession(session.id).catch(() => toast('error', '重启失败')),
           },
+          ...(session.agent
+            ? [
+                {
+                  label: '清除 Agent 识别',
+                  icon: <Activity size={13} />,
+                  onClick: () => void clearAgent(session.id),
+                },
+              ]
+            : []),
           {
             label: '结束进程',
             icon: <Power size={13} />,

@@ -1,7 +1,6 @@
 import { useRef, useState } from 'react';
 import type { LayoutNode, WorkspaceLayout } from '@shared/types';
 import { useApp } from '../store';
-import { EmptyHint } from './common';
 import { Logo } from './Logo';
 import { TerminalPane } from './TerminalPane';
 import { FolderPlus, Plus, SplitSquareHorizontal, SplitSquareVertical } from 'lucide-react';
@@ -10,6 +9,8 @@ export function PaneTree() {
   const layout = useApp((s) => s.layout);
   const activePaneId = useApp((s) => s.activePaneId);
   const openDialog = useApp((s) => s.openDialog);
+  const newShell = useApp((s) => s.newShell);
+  const toast = useApp((s) => s.toast);
   const sessions = useApp((s) => s.sessions);
   const workspace = useApp((s) => s.workspaces.find((w) => w.id === s.activeWorkspaceId));
   const openSession = useApp((s) => s.openSession);
@@ -21,12 +22,12 @@ export function PaneTree() {
       <div className="stage-empty">
         <div className="stage-empty-grid" />
         <Logo size={46} glow />
-        <h2>{hasSessions ? '所有窗格都已关闭' : workspace ? '从第一个 Agent 开始' : '添加一个工作区'}</h2>
+        <h2>{hasSessions ? '所有窗格都已关闭' : workspace ? '打开一个终端' : '添加一个工作区'}</h2>
         <p>
           {hasSessions
-            ? '会话仍在后台运行。重新打开一个会话，或启动新的 Agent。'
+            ? '会话仍在后台运行。重新打开一个会话，或再开一个 Shell。'
             : workspace
-              ? `在 ${workspace.name} 里启动 Claude Code、Codex、Aider，或只是一个 shell。`
+              ? `在 ${workspace.name} 里打开 shell，然后直接输入 claude、codex、aider 等命令；Settings 会自动识别这就是一个 Agent。`
               : '工作区指向 agent 服务器上的目录，文件、Git 与终端都在那里。'}
         </p>
         <div className="stage-empty-actions">
@@ -35,8 +36,16 @@ export function PaneTree() {
               <SplitSquareHorizontal size={14} /> 重新打开 {sessions[0].name}
             </button>
           ) : null}
-          <button className="primary-btn" onClick={() => openDialog('new-agent', { mode: 'tab' })} disabled={!workspace}>
-            <Plus size={14} /> 新 Agent
+          <button
+            className="primary-btn"
+            disabled={!workspace}
+            onClick={() =>
+              void newShell({ mode: 'tab' }).catch((err: unknown) =>
+                toast('error', err instanceof Error ? err.message : '打开终端失败'),
+              )
+            }
+          >
+            <Plus size={14} /> 打开 Shell
           </button>
           {!workspace ? (
             <button className="ghost-btn" onClick={() => openDialog('add-workspace')}>

@@ -36,6 +36,7 @@ export interface Workspace {
   root: string;
   createdAt: number;
   sessionCount?: number;
+  agentCount?: number;
 }
 
 export interface SessionMeta {
@@ -61,8 +62,37 @@ export interface SessionMeta {
   cols: number;
   rows: number;
   activity: number[];
+  /** Agent recognized from a command typed in this terminal. */
+  agent: AgentRef | null;
+  agentSince: number | null;
   /** Set when the process is gone but the record is kept for restart. */
   endedAt: number | null;
+}
+
+export interface AgentRef {
+  id: string;
+  name: string;
+  command: string;
+  color: string;
+}
+
+export interface DiscoveredAgent {
+  id: string;
+  name: string;
+  command: string;
+  aliases: string[];
+  description: string;
+  color: string;
+  builtin: boolean;
+  installed: boolean;
+  enabled: boolean;
+  path: string | null;
+  version: string | null;
+}
+
+export interface AppSettings {
+  disabledAgents: string[];
+  shortcuts: Record<string, string>;
 }
 
 export type LayoutNode =
@@ -197,6 +227,7 @@ export type EventMessage =
   | { t: 'workspace:created'; workspace: Workspace }
   | { t: 'workspace:removed'; workspaceId: string }
   | { t: 'layout:update'; layout: WorkspaceLayout }
+  | { t: 'settings:update'; settings: AppSettings }
   | { t: 'hello'; serverTime: number };
 
 export interface ApiErrorBody {

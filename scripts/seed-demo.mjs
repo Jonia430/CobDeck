@@ -59,9 +59,11 @@ for (const session of existing) {
 const claude = await request('POST', '/api/sessions', {
   workspaceId: workspace.id,
   name: 'claude',
-  command: 'node scripts/demo-agent.mjs --name claude',
+  command: '',
   cwdRel: '',
 });
+await new Promise((resolve) => setTimeout(resolve, 1800));
+await request('POST', `/api/sessions/${claude.id}/input`, { data: 'hive-demo --name claude\r' });
 const shell = await request('POST', '/api/sessions', {
   workspaceId: workspace.id,
   name: 'shell',

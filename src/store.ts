@@ -1,5 +1,7 @@
 import { create } from 'zustand';
 import type {
+  AppSettings,
+  DiscoveredAgent,
   EventMessage,
   FileContent,
   GitDiff,
@@ -9,11 +11,13 @@ import type {
   Workspace,
   WorkspaceLayout,
 } from '@shared/types';
+import { DEFAULT_SHORTCUTS } from '@shared/shortcuts';
 import { ApiError, api, clearToken, getToken, setToken, wsUrl } from './lib/api';
 import { clamp, randomId } from './lib/format';
 
 export type DockPanel = 'files' | 'git' | 'agents' | null;
-export type DialogKind = 'new-agent' | 'add-workspace' | 'shortcuts' | 'palette' | null;
+export type DialogKind = 'add-workspace' | 'palette' | null;
+export type SettingsSection = 'agents' | 'shortcuts' | 'about';
 export type SocketState = 'connecting' | 'online' | 'offline';
 
 export interface EditorFileState {
@@ -28,7 +32,7 @@ export interface EditorFileState {
   fullscreen: boolean;
 }
 
-export interface NewAgentContext {
+export interface ShellContext {
   mode: 'split' | 'tab';
   paneId?: string;
   dir?: 'row' | 'col';
@@ -110,7 +114,12 @@ export interface AppState {
   fontSize: number;
   showHidden: boolean;
   dialog: DialogKind;
-  newAgentContext: NewAgentContext;
+  settings: AppSettings;
+  agents: DiscoveredAgent[];
+  agentsLoading: boolean;
+  settingsOpen: boolean;
+  settingsSection: SettingsSection;
+  shortcutRecording: boolean;
   confirm: ConfirmState | null;
   toasts: Toast[];
   prefixActive: boolean;
@@ -128,15 +137,15 @@ export interface AppState {
   addWorkspace: (path: string, name?: string) => Promise<Workspace>;
   removeWorkspace: (id: string) => Promise<void>;
 
-  createSession: (input: { name?: string; command: string; cwdRel?: string; context?: NewAgentContext }) => Promise<SessionMeta>;
+  newShell: (context?: ShellContext) => Promise<SessionMeta>;
   openSession: (id: string) => Promise<void>;
   renameSession: (id: string, name: string) => Promise<void>;
   restartSession: (id: string) => Promise<void>;
   killSession: (id: string) => Promise<void>;
   removeSession: (id: string) => Promise<void>;
+  clearAgent: (id: string) => Promise<void>;
 
   setLayout: (layout: WorkspaceLayout, persist?: boolean) => void;
-  splitPane: (paneId: string, dir: 'row' | 'col') => void;
   closePane: (paneId: string) => void;
   closeTab: (tabId: string) => void;
   selectTab: (tabId: string) => void;
@@ -150,7 +159,6 @@ export interface AppState {
   closeEditor: () => void;
   saveEditor: (text: string, force?: boolean) => Promise<void>;
   markEditorDirty: (dirty: boolean) => void;
-  setEditorReadonly: (readonly: boolean) => void;
   setEditorFullscreen: (fullscreen: boolean) => void;
   setEditorWidth: (width: number) => void;
 
@@ -160,8 +168,14 @@ export interface AppState {
   setFontSize: (size: number) => void;
   setShowHidden: (hidden: boolean) => void;
 
-  openDialog: (dialog: DialogKind, context?: NewAgentContext) => void;
+  openDialog: (dialog: DialogKind) => void;
   closeDialog: () => void;
+  openSettings: (section?: SettingsSection) => void;
+  closeSettings: () => void;
+  setSettingsSection: (section: SettingsSection) => void;
+  setShortcutRecording: (recording: boolean) => void;
+  loadAgents: (refresh?: boolean) => Promise<void>;
+  updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
   setPrefixActive: (active: boolean) => void;
   bumpTree: () => void;
   bumpGit: () => void;
@@ -249,7 +263,7 @@ function addSessionToLayout(
   layout: WorkspaceLayout | null,
   workspaceId: string,
   sessionId: string,
-  context: NewAgentContext,
+  context: ShellContext,
   activePaneId: string | null,
 ): { layout: WorkspaceLayout; paneId: string } {
   const leaf: LayoutNode = { type: 'leaf', id: randomId('pane'), sessionId };
@@ -279,7 +293,7 @@ function addSessionToLayout(
     }
   }
   // New tab
-  const title = base.tabs.length === 0 ? 'main' : `main ${base.tabs.length + 1}`;
+  const title = base.tabs.length === 0 ? 'main' : `shell ${base.tabs.length + 1}`;
   const newTab = { id: randomId('tab'), title, root: leaf };
   base.tabs.push(newTab);
   return { layout: { ...base, activeTabId: newTab.id }, paneId: leaf.id };
@@ -334,7 +348,12 @@ export const useApp = create<AppState>()((set, get) => ({
   fontSize: initialPrefs.fontSize,
   showHidden: initialPrefs.showHidden,
   dialog: null,
-  newAgentContext: { mode: 'tab' },
+  settings: { disabledAgents: [], shortcuts: { ...DEFAULT_SHORTCUTS } },
+  agents: [],
+  agentsLoading: false,
+  settingsOpen: false,
+  settingsSection: 'agents',
+  shortcutRecording: false,
   confirm: null,
   toasts: [],
   prefixActive: false,
@@ -349,11 +368,21 @@ export const useApp = create<AppState>()((set, get) => ({
     }
     set({ phase: 'boot', booting: true, authError: null });
     try {
-      const info = await api<ServerInfo>('/api/info');
-      const workspaces = await api<Workspace[]>('/api/workspaces');
+      const [info, workspaces, settingsResponse] = await Promise.all([
+        api<ServerInfo>('/api/info'),
+        api<Workspace[]>('/api/workspaces'),
+        api<{ settings: AppSettings }>('/api/settings').catch(() => null),
+      ]);
       let active = localStorage.getItem(ACTIVE_KEY);
       if (!workspaces.some((w) => w.id === active)) active = workspaces[0]?.id ?? null;
-      set({ phase: 'ready', booting: false, info, workspaces, activeWorkspaceId: active });
+      set({
+        phase: 'ready',
+        booting: false,
+        info,
+        workspaces,
+        activeWorkspaceId: active,
+        settings: settingsResponse?.settings || { disabledAgents: [], shortcuts: { ...DEFAULT_SHORTCUTS } },
+      });
       if (active) await get().selectWorkspace(active);
       get().connectEvents();
       if (!pollTimer) {
@@ -477,6 +506,16 @@ export const useApp = create<AppState>()((set, get) => ({
         }
         return;
       }
+      if (message.t === 'settings:update') {
+        set({
+          settings: message.settings,
+          agents: state.agents.map((agent) => ({
+            ...agent,
+            enabled: agent.installed && !message.settings.disabledAgents.includes(agent.id),
+          })),
+        });
+        return;
+      }
       if (message.t === 'hello') {
         set({ socket: 'online' });
       }
@@ -577,25 +616,32 @@ export const useApp = create<AppState>()((set, get) => ({
     get().toast('info', '工作区已移除');
   },
 
-  async createSession(input) {
+  async newShell(context) {
     const state = get();
     const workspaceId = state.activeWorkspaceId;
     if (!workspaceId) throw new Error('请先选择工作区');
-    const context = input.context || state.newAgentContext;
+    const shellContext: ShellContext = context || {
+      mode: state.activePaneId ? 'split' : 'tab',
+      paneId: state.activePaneId || undefined,
+      dir: 'row',
+    };
     const meta = await api<SessionMeta>('/api/sessions', {
       method: 'POST',
       json: {
         workspaceId,
-        name: input.name,
-        command: input.command,
-        cwdRel: input.cwdRel || '',
         cols: Math.max(60, Math.floor((window.innerWidth * 0.55) / 8)),
         rows: 32,
       },
     });
     const sessions = upsertSession(get().sessions, meta);
-    const { layout, paneId } = addSessionToLayout(get().layout, workspaceId, meta.id, context, get().activePaneId);
-    set({ sessions, layout, activePaneId: paneId, dialog: null });
+    const { layout, paneId } = addSessionToLayout(
+      get().layout,
+      workspaceId,
+      meta.id,
+      shellContext,
+      get().activePaneId,
+    );
+    set({ sessions, layout, activePaneId: paneId });
     persistLayout(layout);
     get().bumpGit();
     return meta;
@@ -671,13 +717,14 @@ export const useApp = create<AppState>()((set, get) => ({
     get().toast('info', '会话已移除');
   },
 
+  async clearAgent(id) {
+    const meta = await api<SessionMeta>(`/api/sessions/${encodeURIComponent(id)}/clear-agent`, { method: 'POST' });
+    set({ sessions: upsertSession(get().sessions, meta) });
+  },
+
   setLayout(layout, persist = true) {
     set({ layout });
     if (persist) persistLayout(layout);
-  },
-
-  splitPane(paneId, dir) {
-    set({ dialog: 'new-agent', newAgentContext: { mode: 'split', paneId, dir } });
   },
 
   closePane(paneId) {
@@ -773,7 +820,7 @@ export const useApp = create<AppState>()((set, get) => ({
         error: null,
         file: null,
         diff: null,
-        readonly: true,
+        readonly: false,
         dirty: false,
         fullscreen,
       },
@@ -785,7 +832,7 @@ export const useApp = create<AppState>()((set, get) => ({
       if (get().editor?.path !== path) return;
       set((s) => ({
         editor: s.editor
-          ? { ...s.editor, loading: false, file, readonly: file.binary ? true : s.editor.readonly }
+          ? { ...s.editor, loading: false, file, readonly: file.binary }
           : s.editor,
       }));
     } catch (err) {
@@ -885,10 +932,6 @@ export const useApp = create<AppState>()((set, get) => ({
     set((s) => (s.editor ? { editor: { ...s.editor, dirty } } : s));
   },
 
-  setEditorReadonly(readonly) {
-    set((s) => (s.editor ? { editor: { ...s.editor, readonly } } : s));
-  },
-
   setEditorFullscreen(fullscreen) {
     set((s) => (s.editor ? { editor: { ...s.editor, fullscreen } } : s));
   },
@@ -927,15 +970,71 @@ export const useApp = create<AppState>()((set, get) => ({
     savePrefs({ ...initialPrefs, dockPanel: get().dockPanel, dockWidth: get().dockWidth, editorWidth: get().editorWidth, fontSize: get().fontSize, showHidden: hidden, sidebarOpen: get().sidebarOpen });
   },
 
-  openDialog(dialog, context) {
-    set({
-      dialog,
-      newAgentContext: context || { mode: get().activePaneId ? 'split' : 'tab', paneId: get().activePaneId || undefined, dir: 'row' },
-    });
+  openDialog(dialog) {
+    set({ dialog });
   },
 
   closeDialog() {
     set({ dialog: null });
+  },
+
+  openSettings(section = 'agents') {
+    set({ settingsOpen: true, settingsSection: section, dialog: null });
+    if (section === 'agents') void get().loadAgents(false);
+  },
+
+  closeSettings() {
+    set({ settingsOpen: false, shortcutRecording: false });
+  },
+
+  setSettingsSection(section) {
+    set({ settingsSection: section });
+    if (section === 'agents' && !get().agents.length) void get().loadAgents(false);
+  },
+
+  setShortcutRecording(recording) {
+    set({ shortcutRecording: recording });
+  },
+
+  async loadAgents(refresh = false) {
+    set({ agentsLoading: true });
+    try {
+      const response = await api<{ agents: DiscoveredAgent[]; settings: AppSettings }>(
+        `/api/agents${refresh ? '?refresh=1' : ''}`,
+      );
+      set({ agents: response.agents, settings: response.settings, agentsLoading: false });
+    } catch (err) {
+      set({ agentsLoading: false });
+      get().toast('error', `读取 Agent 列表失败：${describeError(err)}`);
+    }
+  },
+
+  async updateSettings(patch) {
+    const previous = get().settings;
+    const next: AppSettings = {
+      disabledAgents: patch.disabledAgents ? [...patch.disabledAgents] : [...previous.disabledAgents],
+      shortcuts: { ...previous.shortcuts, ...(patch.shortcuts || {}) },
+    };
+    set({
+      settings: next,
+      agents: get().agents.map((agent) => ({
+        ...agent,
+        enabled: agent.installed && !next.disabledAgents.includes(agent.id),
+      })),
+    });
+    try {
+      const response = await api<{ settings: AppSettings }>('/api/settings', {
+        method: 'PATCH',
+        json: {
+          disabledAgents: patch.disabledAgents,
+          shortcuts: patch.shortcuts,
+        },
+      });
+      set({ settings: response.settings });
+    } catch (err) {
+      set({ settings: previous });
+      get().toast('error', `保存设置失败：${describeError(err)}`);
+    }
   },
 
   setPrefixActive(active) {

@@ -1,9 +1,11 @@
 import fsp from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { spawn as spawnPty, type IPty } from 'node-pty';
-import type { SessionMeta, SessionStatus, TermServerMessage } from '../shared/types.ts';
+import type { AgentRef, SessionMeta, SessionStatus, TermServerMessage } from '../shared/types.ts';
 import { config } from './config.ts';
+import { matchAgentCommand } from './agents.ts';
 import type { PersistedSession, Store } from './state.ts';
 import { StatusTracker } from './status.ts';
 import {
@@ -32,9 +34,14 @@ export interface TermConnection {
   send(message: TermServerMessage): void;
 }
 
-export interface SessionHooks {
+export interface SessionEvents {
   onUpdate(meta: SessionMeta): void;
   onRemoved(id: string, workspaceId: string): void;
+}
+
+interface SessionHooks extends SessionEvents {
+  resolveAgent(line: string): AgentRef | null;
+  uniqueName(base: string, excludeId: string): string;
 }
 
 interface ShellSpec {
@@ -70,8 +77,12 @@ function buildEnv(sessionId: string, workspaceRoot: string): NodeJS.ProcessEnv {
   const git = findGit();
   const parts = [
     path.dirname(process.execPath),
+    path.join(config.projectRoot, 'bin'),
     path.join(config.projectRoot, 'node_modules', '.bin'),
     git ? path.dirname(git) : '',
+    path.join(os.homedir(), '.local', 'bin'),
+    process.platform === 'win32' && process.env.APPDATA ? path.join(process.env.APPDATA, 'npm') : '',
+    process.platform === 'win32' ? '' : '/usr/local/bin',
     env.PATH || env.Path || '',
   ].filter(Boolean);
   // Windows treats environment names case-insensitively but Node's env object is
@@ -136,6 +147,11 @@ export class Session {
   private dead: boolean;
   private deadSince: number;
   private shellSpec: ShellSpec | null = null;
+  private agent: AgentRef | null = null;
+  private agentSince: number | null = null;
+  private autoName: boolean;
+  private inputLine = '';
+  private escState: 0 | 1 | 2 = 0;
 
   constructor(record: PersistedSession, store: Store, hooks: SessionHooks, dead = false) {
     this.id = record.id;
@@ -152,6 +168,7 @@ export class Session {
     this.hooks = hooks;
     this.dead = dead;
     this.deadSince = Date.now();
+    this.autoName = /^shell( #\d+)?$/i.test(record.name) || !record.name.trim();
     this.term = new HeadlessTerminal({
       cols: this.cols,
       rows: this.rows,
@@ -197,6 +214,8 @@ export class Session {
       rows: this.rows,
       activity: isDead ? new Array(snap.activity.length).fill(0) : snap.activity,
       endedAt: isDead ? this.deadSince : snap.endedAt,
+      agent: this.agent,
+      agentSince: this.agentSince,
     };
   }
 
@@ -358,9 +377,87 @@ export class Session {
     if (!this.pty || this.disposed) return false;
     if (typeof data !== 'string' || !data.length) return true;
     if (data.length > 256 * 1024) throw new HttpError(413, '输入过大', 'PAYLOAD_TOO_LARGE');
+    this.observeInput(data);
     this.pty.write(data);
     this.tracker.input();
     return true;
+  }
+
+  /**
+   * A tiny line editor over the bytes the user types. We only need the command
+   * on Enter, to notice "claude" / "codex" / ... after the fact. Escape
+   * sequences (arrows, mouse, bracketed paste) never enter the buffer.
+   */
+  private observeInput(data: string): void {
+    for (const ch of data) {
+      if (this.escState === 1) {
+        this.escState = ch === '[' ? 2 : 0;
+        continue;
+      }
+      if (this.escState === 2) {
+        if (ch >= '@' && ch <= '~') this.escState = 0;
+        continue;
+      }
+      if (ch === '\x1b') {
+        this.escState = 1;
+        continue;
+      }
+      if (ch === '\r' || ch === '\n') {
+        const line = this.inputLine;
+        this.inputLine = '';
+        if (line.trim()) this.onCommandLine(line);
+        continue;
+      }
+      if (ch === '\x7f' || ch === '\b') {
+        this.inputLine = this.inputLine.slice(0, -1);
+        continue;
+      }
+      if (ch === '\x03' || ch === '\x15') {
+        this.inputLine = '';
+        continue;
+      }
+      if (ch >= ' ' && this.inputLine.length < 2048) {
+        this.inputLine += ch;
+      }
+    }
+  }
+
+  private onCommandLine(line: string): void {
+    const agent = this.hooks.resolveAgent(line);
+    if (agent) {
+      this.setAgent(agent);
+      return;
+    }
+    if (this.agent && /^\s*(exit|logout)\s*$/i.test(line)) {
+      this.clearAgent();
+    }
+  }
+
+  setAgent(agent: AgentRef): void {
+    if (this.agent?.id === agent.id) return;
+    this.agent = agent;
+    this.agentSince = Date.now();
+    if (this.autoName) {
+      const next = this.hooks.uniqueName(agent.name, this.id);
+      if (next !== this.name) {
+        this.name = next;
+        this.store.upsertSession(this.record());
+      }
+    }
+    this.emitMeta();
+  }
+
+  clearAgent(): void {
+    if (!this.agent) return;
+    this.agent = null;
+    this.agentSince = null;
+    this.emitMeta();
+  }
+
+  private emitMeta(): void {
+    const meta = this.meta();
+    this.hooks.onUpdate(meta);
+    this.broadcast({ t: 'status', meta });
   }
 
   resize(cols: number, rows: number): void {
@@ -392,15 +489,19 @@ export class Session {
     const trimmed = name.trim().slice(0, 80);
     if (!trimmed) throw new HttpError(400, '名称不能为空', 'BAD_NAME');
     this.name = trimmed;
+    this.autoName = false;
     const record = this.record();
     this.store.upsertSession(record);
-    const meta = this.meta();
-    this.hooks.onUpdate(meta);
-    return meta;
+    this.emitMeta();
+    return this.meta();
   }
 
   async restart(): Promise<SessionMeta> {
     if (this.disposed) throw new HttpError(410, '会话已关闭', 'DISPOSED');
+    this.agent = null;
+    this.agentSince = null;
+    this.inputLine = '';
+    this.escState = 0;
     if (this.pty) {
       try {
         this.pty.kill();
@@ -473,11 +574,31 @@ export class SessionManager {
   private sessions = new Map<string, Session>();
   private ticker: NodeJS.Timeout | null = null;
   private store: Store;
+  private events: SessionEvents;
   private hooks: SessionHooks;
 
-  constructor(store: Store, hooks: SessionHooks) {
+  constructor(store: Store, events: SessionEvents) {
     this.store = store;
-    this.hooks = hooks;
+    this.events = events;
+    this.hooks = {
+      ...events,
+      resolveAgent: (line) => matchAgentCommand(line, this.store),
+      uniqueName: (base, excludeId) => this.uniqueName(base, excludeId),
+    };
+  }
+
+  private uniqueName(base: string, excludeId: string): string {
+    const names = new Set(
+      [...this.sessions.values()].filter((session) => session.id !== excludeId).map((session) => session.name),
+    );
+    return uniqueName(base, names);
+  }
+
+  clearAgent(id: string): SessionMeta {
+    const session = this.sessions.get(id);
+    if (!session) throw new HttpError(404, '会话不存在', 'NOT_FOUND');
+    session.clearAgent();
+    return session.meta();
   }
 
   init(): void {

@@ -11,12 +11,26 @@
 
 - **多工作区**：每个工作区是 agent 服务器上的一个目录，文件、Git、终端都以它为根。
 - **多 Agent**：一个工作区里同时跑多个 CLI Agent，每个会话绑定独立 PTY。
-- **可拖拽分屏**：tab + 递归 split 树，拖动分隔条调整比例；拖动窗格标题可交换。
+- **Agent 自动发现**：Settings 扫描 PATH / 常见安装目录 / 项目 `bin`，自动注册已安装的 Claude Code、Codex、Aider、Gemini、OpenCode 等；在终端里直接输入命令启动，会话会被识别并打上 Agent 标记。
+- **可拖拽分屏**：tab + 递归 split 树，拖动分隔条调整比例；拖动窗格标题可交换。分屏只打开新的 shell，Agent 由你自己在 shell 里启动。
 - **状态跟踪**：运行中 / 思考中 / 等待确认 / 需要你 / 空闲 / 已退出，左侧列表和状态面板实时更新。
 - **断线不丢**：关掉浏览器、断网、刷新，Agent 进程继续运行；重连时服务端把无头终端序列化成 ANSI 快照，画面立刻恢复。
-- **文件与 Git**：懒加载文件树、文件预览/编辑、全屏查看、unified diff、暂存/取消暂存/提交/放弃修改。
+- **文件与 Git**：懒加载文件树、像 VS Code 一样直接编辑、全屏查看、unified diff、暂存/取消暂存/提交/放弃修改。
 - **路径拖拽**：把文件树节点拖到终端窗格，插入服务端计算好的绝对路径（带 shell 引号，不回车）。
 - **远程访问**：服务端只需要 Node.js，浏览器通过 SSH 隧道访问 `127.0.0.1`，不需要在 Windows 上装 Linux 工具链。
+
+## Agent 发现与识别
+
+这版**没有「新建 Agent」按钮**。入口只有 shell：
+
+1. 打开 Settings → Agents，Hive 自动扫描 `PATH`、`~/.local/bin`、`%APPDATA%\npm` 和项目 `bin/`，把已安装的 Agent 自动注册（可单独关闭）。
+2. 点 `+` 或分屏打开一个 shell，直接输入 `claude`、`codex`、`aider` 等命令。
+3. 命令回车后，Hive 识别到这是已注册 Agent，会把会话自动命名（如果还是默认的 `shell` 名字）并打上 Agent 标记；左侧、窗格标题、状态面板都能看到。
+4. Agent 退出后可以右键「清除 Agent 识别」，也可以让标记留着做历史提示。
+
+仓库内置了一个 `hive-demo`（`bin/hive-demo`）脚本化演示 Agent，用来在没有安装任何真实 Agent 的机器上验证发现/识别链路；它不会调用模型。
+
+![Agent discovery](docs/settings-agents.png)
 
 ## 快速开始
 
@@ -85,46 +99,57 @@ ssh -N -L 7420:127.0.0.1:7420 you@linux-box
 └────────┴──────────────────────────────┴───────────────┴────┘
 ```
 
-- 左侧：工作区、Agent 列表、状态点、运行时长、输出活跃度。
-- 中间：tab + 分屏树；每个窗格标题带状态、耗时、当前标题。
+- 左侧：工作区、Agent 列表、状态点、运行时长、输出活跃度；底部可以收起成图标栏，也放 Settings 入口。
+- 中间：tab + 分屏树；每个窗格标题带状态、耗时、当前标题。分屏/新标签都打开 shell，不弹窗。
 - 右侧：文件 / Git / Agent 状态三个面板，宽度可拖。
-- 编辑器：默认只读打开，点铅笔进入编辑；`Ctrl+S` 保存；保存前比对 `mtime + size + sha1`，冲突会提示「重新载入 / 强制覆盖」。
+- 编辑器：打开即可编辑，像 VS Code 一样；`Ctrl+S` 保存；保存前比对 `mtime + size + sha1`，冲突会提示「重新载入 / 强制覆盖」。
 - 全屏：编辑器右上角或 `Ctrl+B z`。
 - 文件树节点 `draggable`，拖到任意终端窗格松手，路径写入该会话的 PTY（不回车）。
+- Settings（左下角齿轮或 `Ctrl+,`）：Agents 自动发现、快捷键自定义、服务器信息。
 
 ### 界面细节
+
+**Settings · Agent 发现** 与 **快捷键**
+
+<p>
+  <img src="docs/settings-agents.png" width="49%" alt="Agent 发现" />
+  <img src="docs/settings-shortcuts.png" width="49%" alt="快捷键设置" />
+</p>
+
+**收起后的图标栏**
+
+![Sidebar rail](docs/sidebar-rail.png)
 
 **Git diff 与暂存**
 
 ![Git diff](docs/git-diff.png)
 
-**登录 / 全屏阅读 / 新建 Agent**
+**登录 / 全屏阅读**
 
 <p>
-  <img src="docs/login.png" width="32%" alt="登录" />
-  <img src="docs/editor-fullscreen.png" width="32%" alt="全屏阅读" />
-  <img src="docs/new-agent.png" width="32%" alt="新建 Agent" />
+  <img src="docs/login.png" width="49%" alt="登录" />
+  <img src="docs/editor-fullscreen.png" width="49%" alt="全屏阅读" />
 </p>
 
 ### 快捷键
 
-窗格操作使用 `Ctrl+B` 前缀，避免和 Agent / shell 抢组合键：
+以下是默认值。窗格/标签操作使用 `Ctrl+B` 前缀，避免和 Agent / shell 抢组合键；所有值都能在 Settings → 快捷键里改：
 
 | 快捷键 | 动作 |
 | --- | --- |
-| `Ctrl+B` `%` | 向右分屏（新 Agent） |
-| `Ctrl+B` `"` | 向下分屏 |
+| `Ctrl+B` `%` | 向右分屏（新 shell） |
+| `Ctrl+B` `"` | 向下分屏（新 shell） |
 | `Ctrl+B` `x` | 关闭窗格（保留会话） |
-| `Ctrl+B` `c` | 新建 Agent 标签页 |
+| `Ctrl+B` `c` | 新建 Shell 标签 |
 | `Ctrl+B` `n` / `p` | 下一个 / 上一个标签 |
 | `Ctrl+B` `方向键` | 切换窗格 |
 | `Ctrl+B` `z` | 编辑器全屏 |
-| `Ctrl+B` `1-9` | 跳转标签 |
 | `Ctrl+F` | 终端内查找 |
 | `Ctrl+Shift+C/V` | 终端复制 / 粘贴 |
 | `Ctrl+P` / `Ctrl+K` | 快速打开文件 / 命令面板 |
 | `Ctrl+S` | 保存编辑中的文件 |
-| `?` | 快捷键帮助 |
+| `Ctrl+,` | 打开 Settings |
+| `Ctrl+Shift+B` | 收起 / 展开侧栏 |
 
 ## 状态是怎么来的
 
@@ -150,8 +175,9 @@ Node.js server (Linux / macOS / Windows)
    ├── node-pty × N        每个会话一个 PTY
    ├── @xterm/headless     服务端无头终端，重连时序列化 ANSI 快照
    ├── status tracker      OSC 扫描 + 活跃度 + 确认提示
+   ├── agent registry      Agent 发现 + 命令级识别 + 自动命名
    ├── files / git         路径 realpath 校验、porcelain v2、args 数组
-   └── JSON state          工作区、布局、会话元信息（默认 ~/.local/state/hive）
+   └── JSON state          工作区、布局、会话元信息、Settings（默认 ~/.local/state/hive）
 ```
 
 关键实现：
@@ -161,6 +187,7 @@ Node.js server (Linux / macOS / Windows)
 - **路径安全**：所有文件 API 先 `realpath`，再判断是否落在已注册工作区内，不做字符串前缀比较。
 - **Git 安全**：`LANG=C`、`--no-optional-locks`、`GIT_LITERAL_PATHSPECS`、路径走 stdin + NUL 分隔、commit 走 `-F -`，从不拼 shell 字符串。
 - **布局持久化**：服务端保存 tabs / split 树 / 比例 / 会话绑定；跨设备打开会先 reconcile 已失效的会话。
+- **Agent 识别**：Settings 发现已安装的可执行文件，终端回车后按 shell 命令的首个可执行名匹配；只标记已安装且未被禁用的 Agent，不改写输入。
 
 ## 与 `TECH_DESIGN.md` 的关系
 
@@ -179,6 +206,7 @@ Node.js server (Linux / macOS / Windows)
 ## 已知限制
 
 - **服务端重启不保留 PTY**：客户端断开不影响 Agent；但服务端进程重启后，会话变成离线记录，可一键重启命令（布局和名称保留）。
+- **Agent 识别是命令级启发式**：覆盖常见 Agent 的已安装可执行文件；通过别名、`npx`、`cd x && ...` 启动也能识别，但不会解析 Agent 内部的工具调用，也不覆盖所有自定义包装脚本。
 - **多客户端尺寸**：同一会话多个观察者时，PTY 尺寸以最后一次 resize 为准。
 - **编辑器单文件**：一次只开一个文件/一个 diff；没有编辑器 tab 组。
 - **无账号体系**：单 token；token 泄露等于全部权限。不要监听公网地址。
@@ -197,9 +225,10 @@ pnpm screenshot   # 用本机 Edge 生成 docs/overview.png
 目录：
 
 ```
-server/        HTTP / WS / PTY / 状态 / 文件 / Git / 持久化
-shared/        前后端共享类型
+server/        HTTP / WS / PTY / 状态 / 文件 / Git / Agent 发现 / 持久化
+shared/        前后端共享类型、默认快捷键
 src/           React 客户端（store、组件、样式）
+bin/           hive-demo 演示 Agent 启动器
 scripts/       demo agent、seed、截图
 web/dist/      构建产物
 ```
@@ -208,7 +237,7 @@ web/dist/      构建产物
 
 - **P0 收尾**：服务端 crash recovery、PTY 尺寸/流控、Linux 上的真实 `claude` / `codex` / `vim` / `htop` 回归。
 - **P1**：pane 拖拽换位/四边分屏、布局跨设备恢复的边界、Agent `currentTask` 更细粒度。
-- **P2**：编辑器 E2（撤销栈、IME、并排 diff E3）、文件树多选、Git hunk 级暂存。
+- **P2**：编辑器多文件 tab、并排 diff（E3）、文件树多选、Git hunk 级暂存。
 - **P3**：多主机管理、TLS、systemd `--user` 自启、可选桌面壳（Tauri / Electron）。
 
 ## License

@@ -1,4 +1,5 @@
 import { Minus, Plus, Wifi, WifiOff } from 'lucide-react';
+import { keyLabel } from '../lib/keys';
 import { activeWorkspace, useApp } from '../store';
 
 export function StatusBar() {
@@ -10,6 +11,7 @@ export function StatusBar() {
   const fontSize = useApp((s) => s.fontSize);
   const setFontSize = useApp((s) => s.setFontSize);
   const editor = useApp((s) => s.editor);
+  const shortcuts = useApp((s) => s.settings.shortcuts);
 
   const working = sessions.filter((s) => s.status === 'working' || s.status === 'thinking').length;
   const waiting = sessions.filter((s) => s.status === 'waiting' || s.status === 'blocked').length;
@@ -27,11 +29,16 @@ export function StatusBar() {
       <div className="status-center">
         {prefixActive ? (
           <span className="prefix-hint">
-            <kbd>Ctrl+B</kbd> 前缀已激活 — 按 <kbd>%</kbd> <kbd>&quot;</kbd> <kbd>x</kbd> <kbd>c</kbd>
+            <kbd>{keyLabel(shortcuts.prefix || 'Ctrl+B')}</kbd> 前缀已激活 — 按{' '}
+            <kbd>{keyLabel(shortcuts.splitRight || '%')}</kbd>{' '}
+            <kbd>{keyLabel(shortcuts.splitDown || '"')}</kbd>{' '}
+            <kbd>{keyLabel(shortcuts.closePane || 'x')}</kbd>{' '}
+            <kbd>{keyLabel(shortcuts.newShell || 'c')}</kbd>
           </span>
         ) : (
           <span>
-            <kbd>Ctrl+B</kbd> 窗格 · <kbd>Ctrl+K</kbd> 命令 · 拖动文件插入路径
+            <kbd>{keyLabel(shortcuts.prefix || 'Ctrl+B')}</kbd> 窗格 ·{' '}
+            <kbd>{keyLabel(shortcuts.palette || 'Ctrl+K')}</kbd> 命令 · 拖动文件插入路径
           </span>
         )}
       </div>

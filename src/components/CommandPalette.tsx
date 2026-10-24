@@ -43,6 +43,9 @@ export function CommandPalette() {
   const setSidebarOpen = useApp((s) => s.setSidebarOpen);
   const sidebarOpen = useApp((s) => s.sidebarOpen);
   const setEditorFullscreen = useApp((s) => s.setEditorFullscreen);
+  const newShell = useApp((s) => s.newShell);
+  const openSettings = useApp((s) => s.openSettings);
+  const toast = useApp((s) => s.toast);
 
   const [query, setQuery] = useState('');
   const [files, setFiles] = useState<FindResult[]>([]);
@@ -87,12 +90,15 @@ export function CommandPalette() {
     const q = query.trim().toLowerCase();
     const commands: PaletteItem[] = [
       {
-        id: 'new-agent',
+        id: 'new-shell',
         section: '命令',
-        label: '新建 Agent',
-        sub: 'Claude Code / Codex / Shell',
+        label: '打开新 Shell',
+        sub: '在终端里输入 claude / codex 等命令',
         icon: <Plus size={14} />,
-        run: () => openDialog('new-agent', { mode: 'tab' }),
+        run: () =>
+          void newShell({ mode: 'tab' }).catch((err: unknown) =>
+            toast('error', err instanceof Error ? err.message : '打开终端失败'),
+          ),
       },
       {
         id: 'add-workspace',
@@ -141,18 +147,19 @@ export function CommandPalette() {
         run: () => setSidebarOpen(!sidebarOpen),
       },
       {
-        id: 'shortcuts',
+        id: 'settings',
         section: '命令',
-        label: '快捷键帮助',
+        label: '设置',
+        sub: 'Agent 发现 / 快捷键',
         icon: <Keyboard size={14} />,
-        run: () => openDialog('shortcuts'),
+        run: () => openSettings('agents'),
       },
     ];
     const agentItems: PaletteItem[] = sessions.map((session) => ({
       id: `agent-${session.id}`,
       section: 'Agents',
       label: session.name,
-      sub: `${STATUS[session.status].label} · ${session.command || 'shell'}`,
+      sub: `${STATUS[session.status].label} · ${session.agent ? session.agent.name : session.command || 'shell'}`,
       icon: <StatusDot status={session.status} size={7} />,
       run: () => void openSession(session.id),
     }));
@@ -167,7 +174,22 @@ export function CommandPalette() {
     const filter = (item: PaletteItem) =>
       !q || item.label.toLowerCase().includes(q) || (item.sub || '').toLowerCase().includes(q);
     return [...commands.filter(filter), ...agentItems.filter(filter), ...fileItems].slice(0, 40);
-  }, [query, sessions, files, editor, sidebarOpen, openDialog, setDockPanel, setSidebarOpen, setEditorFullscreen, openSession, openFile]);
+  }, [
+    query,
+    sessions,
+    files,
+    editor,
+    sidebarOpen,
+    openDialog,
+    setDockPanel,
+    setSidebarOpen,
+    setEditorFullscreen,
+    openSession,
+    openFile,
+    newShell,
+    openSettings,
+    toast,
+  ]);
 
   useEffect(() => {
     setSelected(0);

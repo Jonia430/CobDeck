@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import type { Workspace, WorkspaceLayout } from '../shared/types.ts';
+import type { AppSettings, Workspace, WorkspaceLayout } from '../shared/types.ts';
+import { DEFAULT_SHORTCUTS, normalizeShortcuts } from '../shared/shortcuts.ts';
 import { config } from './config.ts';
 import { log, sha1 } from './util.ts';
 
@@ -24,6 +25,7 @@ interface PersistedState {
   workspaces: Workspace[];
   layouts: Record<string, WorkspaceLayout>;
   sessions: PersistedSession[];
+  settings: AppSettings;
 }
 
 const EMPTY: PersistedState = {
@@ -32,6 +34,7 @@ const EMPTY: PersistedState = {
   workspaces: [],
   layouts: {},
   sessions: [],
+  settings: { disabledAgents: [], shortcuts: { ...DEFAULT_SHORTCUTS } },
 };
 
 export class Store {
@@ -65,6 +68,12 @@ export class Store {
           workspaces: Array.isArray(parsed.workspaces) ? parsed.workspaces : [],
           layouts: parsed.layouts && typeof parsed.layouts === 'object' ? parsed.layouts : {},
           sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+          settings: {
+            disabledAgents: Array.isArray(parsed.settings?.disabledAgents)
+              ? parsed.settings!.disabledAgents.filter((id): id is string => typeof id === 'string')
+              : [],
+            shortcuts: normalizeShortcuts(parsed.settings?.shortcuts),
+          },
         };
       } catch (err) {
         const backup = `${this.statePath}.broken-${Date.now()}`;
@@ -112,6 +121,28 @@ export class Store {
 
   getToken(): string {
     return this.token;
+  }
+
+  getSettings(): AppSettings {
+    return {
+      disabledAgents: [...this.state.settings.disabledAgents],
+      shortcuts: { ...DEFAULT_SHORTCUTS, ...this.state.settings.shortcuts },
+    };
+  }
+
+  updateSettings(patch: { disabledAgents?: unknown; shortcuts?: unknown }): AppSettings {
+    if (Array.isArray(patch.disabledAgents)) {
+      const values = patch.disabledAgents.filter((id): id is string => typeof id === 'string' && id.length < 80);
+      this.state.settings.disabledAgents = [...new Set(values)];
+    }
+    if (patch.shortcuts && typeof patch.shortcuts === 'object') {
+      this.state.settings.shortcuts = normalizeShortcuts({
+        ...this.state.settings.shortcuts,
+        ...(patch.shortcuts as Record<string, unknown>),
+      });
+    }
+    this.saveSoon();
+    return this.getSettings();
   }
 
   listWorkspaces(): Workspace[] {

@@ -6,6 +6,7 @@ import { Unicode11Addon } from '@xterm/addon-unicode11';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import '@xterm/xterm/css/xterm.css';
 import {
+  Activity,
   AlertTriangle,
   CaseSensitive,
   ChevronDown,
@@ -23,6 +24,7 @@ import {
 } from 'lucide-react';
 import type { TermServerMessage } from '@shared/types';
 import { api, wsUrl } from '../lib/api';
+import { matchesChord } from '../lib/keys';
 import { STATUS, duration, shortDuration } from '../lib/format';
 import { collectPanes, useApp } from '../store';
 import { StatusDot, useNow } from './common';
@@ -72,11 +74,12 @@ export function TerminalPane({
   const session = useApp((s) => s.sessions.find((x) => x.id === sessionId));
   const fontSize = useApp((s) => s.fontSize);
   const focusPane = useApp((s) => s.focusPane);
-  const splitPane = useApp((s) => s.splitPane);
+  const newShell = useApp((s) => s.newShell);
   const closePane = useApp((s) => s.closePane);
   const swapPanes = useApp((s) => s.swapPanes);
   const restartSession = useApp((s) => s.restartSession);
   const killSession = useApp((s) => s.killSession);
+  const clearAgent = useApp((s) => s.clearAgent);
   const patchSession = useApp((s) => s.patchSession);
   const askConfirm = useApp((s) => s.askConfirm);
   const toast = useApp((s) => s.toast);
@@ -174,7 +177,7 @@ export function TerminalPane({
           .catch(() => toast('error', '读取剪贴板失败'));
         return false;
       }
-      if (event.ctrlKey && !event.shiftKey && key === 'f') {
+      if (matchesChord(event, useApp.getState().settings.shortcuts.search)) {
         setSearchOpen(true);
         return false;
       }
@@ -452,8 +455,13 @@ export function TerminalPane({
     }
   };
 
-  const stop = async () => {
-    const ok = await askConfirm({
+  const split = (dir: 'row' | 'col') => {
+    void newShell({ mode: 'split', paneId, dir }).catch((err: unknown) =>
+      toast('error', err instanceof Error ? err.message : '打开终端失败'),
+    );
+  };
+
+  const stop = async () => {    const ok = await askConfirm({
       title: `结束「${session.name}」的进程？`,
       message: '正在运行的 Agent 会被终止，会话记录仍会保留。',
       confirmLabel: '结束进程',
@@ -494,6 +502,15 @@ export function TerminalPane({
         <span className="pane-name" title={`${session.name} · ${session.cwd}`}>
           {session.name}
         </span>
+        {session.agent && session.name !== session.agent.name ? (
+          <span
+            className="pane-agent-tag"
+            style={{ color: session.agent.color, borderColor: `${session.agent.color}44` }}
+            title={`识别为 ${session.agent.name}（${session.agent.command}）`}
+          >
+            {session.agent.name}
+          </span>
+        ) : null}
         <span className={`pane-status status-pill status-text-${session.status}`} title={meta.description}>
           {meta.label}
         </span>
@@ -508,18 +525,18 @@ export function TerminalPane({
         ) : null}
         <span className="pane-elapsed mono">{shortDuration(elapsed)}</span>
         <div className="pane-actions">
-          <button className="icon-btn tiny" title="向右分屏" onClick={() => splitPane(paneId, 'row')}>
+          <button className="icon-btn tiny" title="向右分屏（新 shell）" onClick={() => split('row')}>
             <SplitSquareHorizontal size={13} />
           </button>
-          <button className="icon-btn tiny" title="向下分屏" onClick={() => splitPane(paneId, 'col')}>
+          <button className="icon-btn tiny" title="向下分屏（新 shell）" onClick={() => split('col')}>
             <SplitSquareVertical size={13} />
           </button>
           <MenuButton
             className="icon-btn tiny"
             title="窗格操作"
             items={[
-              { label: '向右分屏', hint: 'Ctrl+B %', icon: <SplitSquareHorizontal size={13} />, onClick: () => splitPane(paneId, 'row') },
-              { label: '向下分屏', hint: 'Ctrl+B "', icon: <SplitSquareVertical size={13} />, onClick: () => splitPane(paneId, 'col') },
+              { label: '向右分屏', hint: 'Ctrl+B %', icon: <SplitSquareHorizontal size={13} />, onClick: () => split('row') },
+              { label: '向下分屏', hint: 'Ctrl+B "', icon: <SplitSquareVertical size={13} />, onClick: () => split('col') },
               {
                 label: '与下一个窗格交换',
                 icon: <ChevronDown size={13} />,
@@ -545,6 +562,12 @@ export function TerminalPane({
                   toast('success', '已复制 cwd');
                 },
               },
+              {
+                label: '清除 Agent 识别',
+                icon: <Activity size={13} />,
+                disabled: !session.agent,
+                onClick: () => void clearAgent(session.id),
+              },
               { separator: true, label: '', onClick: () => {} },
               {
                 label: '重新启动',
@@ -552,7 +575,7 @@ export function TerminalPane({
                 onClick: () => void restart(),
               },
               {
-                label: session.status === 'exited' || session.status === 'error' ? '结束进程' : '结束进程',
+                label: '结束进程',
                 icon: <Power size={13} />,
                 danger: true,
                 disabled: isExited,
