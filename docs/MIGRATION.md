@@ -37,6 +37,8 @@
 | SSH 远程 Git 状态/暂存/提交/放弃/分支/远端 | ✅ | `git -C` over `SshControl::exec` |
 | SSH 远程文件操作（新建/目录/重命名/删除） | ✅ | `hive-remote` + app |
 | SSH 远程 Agent 发现/启动 | ✅ | `command -v` + SSH shell |
+| Git 提交历史 / 单提交 diff | ✅ | `git show` |
+| 自定义 Agent 注册 | ✅ | Settings → Agents |
 | SSH 远程全文搜索 | ⏳ | app |
 
 ## 不可丢的语义（来自旧实现）

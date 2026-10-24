@@ -236,18 +236,26 @@ impl GitRepo {
             "--format=%h%x09%an%x09%ad%x09%s",
             "--date=short",
         ])?;
-        Ok(output
-            .lines()
-            .filter_map(|line| {
-                let mut parts = line.splitn(4, '\t');
-                Some(GitCommit {
-                    hash: parts.next()?.to_string(),
-                    author: parts.next()?.to_string(),
-                    date: parts.next()?.to_string(),
-                    subject: parts.next()?.to_string(),
-                })
-            })
-            .collect())
+        Ok(parse_log(&output))
+    }
+
+    pub fn show(&self, revision: &str) -> Result<String, GitError> {
+        if revision != "HEAD"
+            && (revision.len() < 4
+                || revision.len() > 40
+                || !revision.chars().all(|ch| ch.is_ascii_hexdigit()))
+        {
+            return Err(GitError(format!("invalid revision: {revision}")));
+        }
+        self.run(&[
+            "show",
+            "--no-color",
+            "--no-ext-diff",
+            "--format=fuller",
+            "--stat",
+            "--patch",
+            revision,
+        ])
     }
 
     fn mutate_paths(&self, command: &str, paths: &[String]) -> Result<(), GitError> {
@@ -407,6 +415,21 @@ pub fn parse_branches(output: &str) -> Vec<String> {
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(str::to_string)
+        .collect()
+}
+
+pub fn parse_log(output: &str) -> Vec<GitCommit> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(4, '\t');
+            Some(GitCommit {
+                hash: parts.next()?.to_string(),
+                author: parts.next()?.to_string(),
+                date: parts.next()?.to_string(),
+                subject: parts.next()?.to_string(),
+            })
+        })
         .collect()
 }
 

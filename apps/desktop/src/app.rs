@@ -12,12 +12,12 @@ use gpui::{
     MouseClickEvent, Render, Rgba, SharedString, Window, div, px, relative, rgb,
 };
 use hive_agent::{
-    AgentHealth, AgentView, DiscoveryOptions, SessionStatus, ShellKind, build_launch_command,
-    discover_local, resolve_registry,
+    AgentDefinition, AgentHealth, AgentView, DiscoveryOptions, SessionStatus, ShellKind,
+    build_launch_command, discover_local, resolve_registry, tokenize_args, validate_definition,
 };
 use hive_config::{AppSettings, Language};
 use hive_fs::{Entry, EntryKind, FileContent, FsError, LocalFs};
-use hive_git::{GitDiff, GitRepo, GitStatus, parse_branches, parse_status};
+use hive_git::{GitCommit, GitDiff, GitRepo, GitStatus, parse_branches, parse_log, parse_status};
 use hive_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use hive_remote::{RemoteEntry, RemoteFile, RemoteFs, RemoteKind};
 use hive_search::SearchOptions;
@@ -131,6 +131,14 @@ struct FileDialog {
     action: FileAction,
     input: Entity<TextField>,
     remote: bool,
+}
+
+struct CustomAgentForm {
+    id: Entity<TextField>,
+    name: Entity<TextField>,
+    bin: Entity<TextField>,
+    args: Entity<TextField>,
+    error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -416,6 +424,7 @@ pub struct HiveApp {
     fs: Option<LocalFs>,
     file_tree: FileTreeState,
     file_dialog: Option<FileDialog>,
+    custom_agent_form: Option<CustomAgentForm>,
     file_error: Option<String>,
     remote_tree: RemoteTreeState,
     focus_editor_pending: bool,
@@ -429,6 +438,7 @@ pub struct HiveApp {
     git_error: Option<String>,
     git_message: Entity<TextField>,
     git_branches: Vec<String>,
+    git_log: Vec<GitCommit>,
     show_branches: bool,
     remote_git: Option<RemoteGit>,
     remote_git_generation: u64,
@@ -497,6 +507,7 @@ impl HiveApp {
             fs: None,
             file_tree: FileTreeState::default(),
             file_dialog: None,
+            custom_agent_form: None,
             file_error: None,
             remote_tree: RemoteTreeState::default(),
             focus_editor_pending: false,
@@ -510,6 +521,7 @@ impl HiveApp {
             git_error: None,
             git_message,
             git_branches: Vec::new(),
+            git_log: Vec::new(),
             show_branches: false,
             remote_git: None,
             remote_git_generation: 0,
@@ -1403,6 +1415,59 @@ impl HiveApp {
         self.save_settings();
     }
 
+    fn open_custom_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = cx.new(|cx| TextField::new("", "id (lowercase)", false, cx));
+        let name = cx.new(|cx| TextField::new("", "display name", false, cx));
+        let bin = cx.new(|cx| TextField::new("", "executable on PATH", false, cx));
+        let args = cx.new(|cx| TextField::new("", "extra args (optional)", false, cx));
+        name.read(cx).focus(window);
+        self.custom_agent_form = Some(CustomAgentForm {
+            id,
+            name,
+            bin,
+            args,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn save_custom_agent(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = self.custom_agent_form.as_ref() else {
+            return;
+        };
+        let id = form.id.read(cx).value().trim().to_string();
+        let name = form.name.read(cx).value().trim().to_string();
+        let bin = form.bin.read(cx).value().trim().to_string();
+        let args = tokenize_args(form.args.read(cx).value());
+        let mut definition = AgentDefinition::new(id, name, bin);
+        definition.args = args;
+        match validate_definition(definition) {
+            Ok(definition) => {
+                if let Some(existing) = self
+                    .settings
+                    .agents
+                    .iter_mut()
+                    .find(|existing| existing.id == definition.id)
+                {
+                    *existing = definition;
+                } else {
+                    self.settings.agents.push(definition);
+                }
+                self.settings.agents =
+                    hive_agent::normalize_list(std::mem::take(&mut self.settings.agents));
+                self.save_settings();
+                self.custom_agent_form = None;
+                self.scan_agents(cx);
+            }
+            Err(field) => {
+                if let Some(form) = self.custom_agent_form.as_mut() {
+                    form.error = Some(format!("Invalid {} value.", field.as_str()));
+                }
+            }
+        }
+        cx.notify();
+    }
+
     fn save_settings(&mut self) {
         if let Err(error) = self.settings.save(&self.settings_path) {
             self.error = Some(format!("cannot save settings: {error}"));
@@ -1759,6 +1824,7 @@ impl HiveApp {
             Ok(repo) => {
                 self.git_status = repo.status().ok();
                 self.git_branches = repo.branches().unwrap_or_default();
+                self.git_log = repo.log(15).unwrap_or_default();
                 self.git_error = match self.git_status {
                     Some(_) => None,
                     None => Some("could not read git status".to_string()),
@@ -1783,6 +1849,7 @@ impl HiveApp {
                 Ok(status) => {
                     self.git_status = Some(status);
                     self.git_branches = repo.branches().unwrap_or_default();
+                    self.git_log = repo.log(15).unwrap_or_default();
                     self.git_error = None;
                 }
                 Err(error) => self.git_error = Some(error.to_string()),
@@ -1810,6 +1877,10 @@ impl HiveApp {
                 "git -C {} branch --format=%(refname:short)",
                 shq(&root_for_task)
             );
+            let log_command = format!(
+                "git -C {} log -n 15 --format=%h%x09%an%x09%ad%x09%s --date=short",
+                shq(&root_for_task)
+            );
             let status = remote
                 .control
                 .exec(&status_command, Duration::from_secs(8), 2 * 1024 * 1024)
@@ -1818,10 +1889,14 @@ impl HiveApp {
                 .control
                 .exec(&branch_command, Duration::from_secs(8), 512 * 1024)
                 .await;
-            let _ = tx.send((status, branches)).await;
+            let log = remote
+                .control
+                .exec(&log_command, Duration::from_secs(8), 1024 * 1024)
+                .await;
+            let _ = tx.send((status, branches, log)).await;
         });
         cx.spawn(async move |this, cx| {
-            let Ok((status, branches)) = rx.recv().await else {
+            let Ok((status, branches, log)) = rx.recv().await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -1853,6 +1928,11 @@ impl HiveApp {
                 if let Ok(output) = branches {
                     if !output.rejected && !output.timed_out {
                         this.git_branches = parse_branches(&output.stdout_text());
+                    }
+                }
+                if let Ok(output) = log {
+                    if !output.rejected && !output.timed_out {
+                        this.git_log = parse_log(&output.stdout_text());
                     }
                 }
                 cx.notify();
@@ -2587,6 +2667,87 @@ impl HiveApp {
         match repo.diff(path, staged) {
             Ok(diff) => {
                 self.set_active_file(OpenFile::from_diff(path, diff));
+                self.dock_tab = DockTab::Editor;
+                self.show_dock = true;
+                window.focus(&self.editor_focus);
+            }
+            Err(error) => self.git_error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn open_commit(&mut self, hash: String, window: &mut Window, cx: &mut Context<Self>) {
+        let valid = hash == "HEAD"
+            || (hash.len() >= 4
+                && hash.len() <= 40
+                && hash.chars().all(|ch| ch.is_ascii_hexdigit()));
+        if !valid {
+            self.git_error = Some("invalid commit id".to_string());
+            cx.notify();
+            return;
+        }
+        if let Some(remote) = self.remote_git.clone() {
+            let command = format!(
+                "git -C {} show --no-color --no-ext-diff --format=fuller --stat --patch {}",
+                shq(&remote.root),
+                shq(&hash)
+            );
+            let label = format!("commit {hash}");
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let result = remote
+                    .control
+                    .exec(&command, Duration::from_secs(15), 2 * 1024 * 1024)
+                    .await;
+                let _ = tx.send(result).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(output) => {
+                            let binary = output.stdout.iter().any(|byte| *byte == 0);
+                            let text = output.stdout_text();
+                            this.set_active_file(OpenFile::from_diff(
+                                &label,
+                                GitDiff {
+                                    path: label.clone(),
+                                    staged: false,
+                                    text,
+                                    binary,
+                                    truncated: output.truncated,
+                                },
+                            ));
+                            this.dock_tab = DockTab::Editor;
+                            this.show_dock = true;
+                            this.focus_editor_pending = true;
+                        }
+                        Err(error) => this.git_error = Some(format!("{error:#}")),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        let Some(repo) = self.git.as_ref() else {
+            return;
+        };
+        match repo.show(&hash) {
+            Ok(text) => {
+                let label = format!("commit {hash}");
+                self.set_active_file(OpenFile::from_diff(
+                    &label,
+                    GitDiff {
+                        path: label.clone(),
+                        staged: false,
+                        text,
+                        binary: false,
+                        truncated: false,
+                    },
+                ));
                 self.dock_tab = DockTab::Editor;
                 self.show_dock = true;
                 window.focus(&self.editor_focus);
@@ -3809,6 +3970,55 @@ impl HiveApp {
                     )
                     .into_any_element(),
             );
+        }
+
+        if !self.git_log.is_empty() {
+            rows.push(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgba(MUTED))
+                    .child(format!("RECENT · {}", self.git_log.len()))
+                    .into_any_element(),
+            );
+            for commit in &self.git_log {
+                let hash = commit.hash.clone();
+                let hash_for_click = hash.clone();
+                let subject = commit.subject.clone();
+                let date = commit.date.clone();
+                rows.push(
+                    div()
+                        .id(SharedString::from(format!("git-commit-{hash}")))
+                        .px_3()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgba(0x151d27)))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.open_commit(hash_for_click.clone(), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .w(px(54.0))
+                                .text_xs()
+                                .text_color(rgba(ACCENT))
+                                .child(hash),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .text_xs()
+                                .text_color(rgba(TEXT))
+                                .child(subject),
+                        )
+                        .child(div().text_xs().text_color(rgba(MUTED)).child(date))
+                        .into_any_element(),
+                );
+            }
         }
 
         let error = self.git_error.clone();
@@ -5447,6 +5657,19 @@ impl HiveApp {
                     .flex_col()
                     .gap_1()
                     .children(rows)
+                    .child(
+                        div()
+                            .id("add-custom-agent")
+                            .pt_2()
+                            .text_xs()
+                            .text_color(rgba(ACCENT))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(TEXT)))
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.open_custom_agent(window, cx);
+                            }))
+                            .child("+ Register custom agent"),
+                    )
                     .when(self.agents.is_empty(), |this| {
                         this.child(
                             div()
@@ -5695,6 +5918,101 @@ impl HiveApp {
             .justify_center()
             .bg(gpui::rgba(0x05070bcc))
             .child(panel)
+            .into_any_element()
+    }
+
+    fn custom_agent_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(form) = self.custom_agent_form.as_ref() else {
+            return div().into_any_element();
+        };
+        let field = |label: &'static str, input: Entity<TextField>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_xs().text_color(rgba(MUTED)).child(label))
+                .child(input)
+        };
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x05070bcc))
+            .child(
+                div()
+                    .w(px(460.0))
+                    .rounded_lg()
+                    .bg(rgba(0x0d1117))
+                    .border_1()
+                    .border_color(rgba(0x263241))
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("Register custom agent"),
+                    )
+                    .child(div().text_xs().text_color(rgba(MUTED)).child(
+                        "It is appended to your settings and discovered on the current PATH.",
+                    ))
+                    .child(field("ID", form.id.clone()))
+                    .child(field("NAME", form.name.clone()))
+                    .child(field("BIN", form.bin.clone()))
+                    .child(field("ARGS", form.args.clone()))
+                    .when(form.error.is_some(), |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(DANGER))
+                                .child(form.error.clone().unwrap_or_default()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("cancel-custom-agent")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(rgba(0x263241))
+                                    .text_sm()
+                                    .text_color(rgba(MUTED))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.custom_agent_form = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("save-custom-agent")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .bg(rgba(0x1d2a1c))
+                                    .text_sm()
+                                    .text_color(rgba(ACCENT))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.save_custom_agent(cx);
+                                    }))
+                                    .child("Register"),
+                            ),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -6238,6 +6556,10 @@ impl Render for HiveApp {
             .file_dialog
             .is_some()
             .then(|| self.file_dialog_modal(cx));
+        let custom_agent_modal = self
+            .custom_agent_form
+            .is_some()
+            .then(|| self.custom_agent_modal(cx));
         let settings_modal = self.show_settings.then(|| self.settings_modal(cx));
 
         div()
@@ -6274,6 +6596,7 @@ impl Render for HiveApp {
             .children(rename_modal)
             .children(workspace_modal)
             .children(file_dialog_modal)
+            .children(custom_agent_modal)
             .children(settings_modal)
             .children(palette_modal)
     }
