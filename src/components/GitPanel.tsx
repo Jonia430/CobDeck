@@ -268,7 +268,7 @@ export function GitPanel() {
             <GitBranch size={14} />
             <span>Git</span>
           </div>
-          <button className="icon-btn tiny" onClick={() => void refresh(true)} title={t('刷新')}>
+          <button className="icon-btn tiny" onClick={() => void refresh(true)} title={t('刷新')} aria-label={t('刷新')}>
             <RefreshCw size={14} className={loading ? 'spin' : ''} />
           </button>
         </div>
@@ -355,6 +355,7 @@ export function GitPanel() {
               <button
                 className="icon-btn tiny"
                 title={t('获取远端更新 (fetch)')}
+                aria-label={t('获取远端更新 (fetch)')}
                 disabled={remoteBusy !== null}
                 onClick={() => void remoteAction('fetch')}
               >
@@ -363,6 +364,7 @@ export function GitPanel() {
               <button
                 className="icon-btn tiny"
                 title={branches.upstream ? t('拉取（仅快进）') : t('当前分支没有上游分支')}
+                aria-label={branches.upstream ? t('拉取（仅快进）') : t('当前分支没有上游分支')}
                 disabled={remoteBusy !== null || !branches.upstream}
                 onClick={() => void remoteAction('pull')}
               >
@@ -371,6 +373,7 @@ export function GitPanel() {
               <button
                 className="icon-btn tiny"
                 title={t('推送')}
+                aria-label={t('推送')}
                 disabled={remoteBusy !== null}
                 onClick={() => void remoteAction('push')}
               >
@@ -378,7 +381,8 @@ export function GitPanel() {
               </button>
             </>
           ) : null}
-          <button className="icon-btn tiny" title={t('刷新')} onClick={() => void refreshAll()}>
+          <button className="icon-btn tiny" title={t('刷新')} aria-label={t('刷新')} onClick={() => void refreshAll()}>
+
             <RefreshCw size={14} className={loading ? 'spin' : ''} />
           </button>
         </div>
@@ -540,10 +544,21 @@ function GitRow({
       <span className="git-file-name">{name}</span>
       <span className="git-file-dir mono">{dir}</span>
       <span className="git-row-actions" onClick={(event) => event.stopPropagation()}>
-        <button className="icon-btn tiny" title={primaryTitle} onClick={onPrimary} disabled={busy}>
+        <button
+          className="icon-btn tiny"
+          title={primaryTitle}
+          aria-label={primaryTitle}
+          onClick={onPrimary}
+          disabled={busy}
+        >
           {staged ? <Minus size={13} /> : <Plus size={13} />}
         </button>
-        <button className="icon-btn tiny danger-hover" title={t('放弃修改')} onClick={onDiscard}>
+        <button
+          className="icon-btn tiny danger-hover"
+          title={t('放弃修改')}
+          aria-label={t('放弃修改')}
+          onClick={onDiscard}
+        >
           {file.kind === 'untracked' ? <Trash2 size={13} /> : <RotateCcw size={13} />}
         </button>
       </span>

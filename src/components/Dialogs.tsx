@@ -62,7 +62,7 @@ function AddWorkspaceDialog() {
             <div className="dialog-eyebrow">WORKSPACE</div>
             <h2>{t('添加工作区')}</h2>
           </div>
-          <button type="button" className="icon-btn" onClick={closeDialog}>
+          <button type="button" className="icon-btn" onClick={closeDialog} aria-label={t('关闭')}>
             <X size={16} />
           </button>
         </div>

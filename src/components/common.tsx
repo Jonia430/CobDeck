@@ -10,7 +10,9 @@ export function StatusDot({ status, size = 8 }: { status: SessionStatus; size?: 
     <span
       className={`status-dot status-${status}`}
       style={{ width: size, height: size, background: meta.color, boxShadow: `0 0 0 3px ${meta.color}18` }}
-      title={t(meta.label)}
+      role="img"
+      aria-label={t('状态：{label}', { label: t(meta.label) })}
+      title={t(meta.description)}
     />
   );
 }

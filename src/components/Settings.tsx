@@ -116,7 +116,12 @@ export function Settings() {
             {t('正在录制「{name}」——按下按键，', { name: shortcutDef ? t(shortcutDef.label) : '' })}<kbd>Esc</kbd> {t('取消')}
           </div>
         ) : null}
-        <button className="icon-btn" title={t('关闭设置 (Esc)')} onClick={close}>
+        <button
+          className="icon-btn"
+          title={t('关闭设置 (Esc)')}
+          aria-label={t('关闭设置 (Esc)')}
+          onClick={close}
+        >
           <X size={17} />
         </button>
       </header>
