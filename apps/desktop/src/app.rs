@@ -684,6 +684,7 @@ impl HiveApp {
         app.persist_state();
         app.persist_layouts();
         app.scan_agents(cx);
+        window.on_next_frame(|window, _cx| window.zoom_window());
         app
     }
 
@@ -1802,6 +1803,9 @@ impl HiveApp {
     }
 
     fn remember_window_size(&mut self, window: &Window) {
+        if window.is_maximized() {
+            return;
+        }
         let bounds = window.bounds();
         let width = f32::from(bounds.size.width);
         let height = f32::from(bounds.size.height);
@@ -3209,13 +3213,14 @@ impl HiveApp {
         self.file_tree.error = None;
     }
 
-    fn open_path(&mut self, path: &str, _window: &mut Window, cx: &mut Context<Self>) {
+    fn open_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(fs) = self.fs.as_ref() else {
             return;
         };
         match fs.read_file(path) {
             Ok(content) => {
                 self.set_active_file(OpenFile::from_content(content));
+                window.activate_window();
                 self.focus_editor_pending = true;
             }
             Err(error) => {
@@ -7950,11 +7955,9 @@ impl Render for HiveApp {
         let sidebar_gutter = self.sidebar_gutter(cx);
         let tab_bar = self.tab_bar(window, cx).into_any_element();
         let status = div()
-            .absolute()
-            .left_0()
-            .bottom_0()
-            .w(px(root_width))
-            .h(px(26.0))
+            .h(px(50.0))
+            .w_full()
+            .bg(rgba(PANEL))
             .child(self.status_bar(cx))
             .into_any_element();
         let editor_panel = (!self.editors.is_empty() && !self.editor_fullscreen)
@@ -8007,10 +8010,9 @@ impl Render for HiveApp {
             .child(
                 div()
                     .relative()
-                    .h(px(root_height))
+                    .h(px((root_height - 50.0).max(0.0)))
                     .w(px(root_width))
                     .flex_shrink_0()
-                    .pb(px(26.0))
                     .flex()
                     .flex_row()
                     .overflow_hidden()
@@ -8059,7 +8061,7 @@ impl Render for HiveApp {
 
 fn logical_window_size(window: &Window) -> (f32, f32) {
     let size = window.viewport_size();
-    let scale = if cfg!(target_os = "windows") {
+    let scale = if cfg!(windows) {
         window.scale_factor().max(1.0)
     } else {
         1.0
