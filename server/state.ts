@@ -18,6 +18,10 @@ export interface PersistedSession {
   createdAt: number;
   cols: number;
   rows: number;
+  /** Relative path of the persisted ANSI snapshot, e.g. snapshots/s_x.ansi. */
+  snapshotFile?: string;
+  /** Timestamp of the last snapshot write that was recorded in state.json. */
+  snapshotAt?: number;
 }
 
 interface PersistedState {

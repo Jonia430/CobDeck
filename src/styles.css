@@ -1477,6 +1477,13 @@ a {
   max-width: 88%;
 }
 
+/* A recovered frame is the point of the overlay: keep it visible above the card. */
+.pane-exit.snapshot-exit {
+  align-items: flex-end;
+  padding-bottom: 14px;
+  background: linear-gradient(180deg, rgba(7, 9, 11, 0.08), rgba(7, 9, 11, 0.6));
+}
+
 .exit-icon {
   width: 30px;
   height: 30px;
@@ -1504,6 +1511,10 @@ a {
   font-size: 10px;
   color: var(--text-faint);
   font-family: var(--mono);
+}
+
+.pane-exit-card p.snapshot-recovered {
+  color: var(--accent);
 }
 
 .exit-elapsed {
