@@ -73,9 +73,15 @@ export function sendError(res: ServerResponse, err: unknown, language = DEFAULT_
     return;
   }
   const message = err instanceof Error ? err.message : String(err);
-  // Keep diagnostics short: a failing command can echo a lot of user content.
+  // Keep diagnostics short: a failing command can echo user content. The stack
+  // location is useful, but its first line repeats the (untrusted) message, so
+  // only keep the frames.
   const summary = message.replace(/\s+/g, ' ').slice(0, 300);
-  console.error('[hive] request failed:', err instanceof Error ? err.stack?.slice(0, 2000) : summary);
+  const frames =
+    err instanceof Error && err.stack
+      ? err.stack.split('\n').slice(1, 8).join(' | ').replace(/\s+/g, ' ').slice(0, 800)
+      : '';
+  console.error('[hive] request failed:', summary, frames);
   json(res, 500, {
     error: errorMessage(language, 'INTERNAL', undefined, '服务器内部错误'),
     code: 'INTERNAL',
