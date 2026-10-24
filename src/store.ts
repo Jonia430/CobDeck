@@ -150,6 +150,7 @@ export interface AppState {
   closeTab: (tabId: string) => void;
   selectTab: (tabId: string) => void;
   renameTab: (tabId: string, title: string) => void;
+  renamePane: (paneId: string, title: string) => void;
   swapPanes: (a: string, b: string) => void;
   focusPane: (paneId: string) => void;
 
@@ -777,6 +778,31 @@ export const useApp = create<AppState>()((set, get) => ({
       ...layout,
       tabs: layout.tabs.map((t) => (t.id === tabId ? { ...t, title: title.trim().slice(0, 40) || 'tab' } : t)),
     };
+    set({ layout: next });
+    persistLayout(next);
+  },
+
+  renamePane(paneId, title) {
+    const layout = get().layout;
+    if (!layout) return;
+    const trimmed = title.trim().slice(0, 80);
+    let changed = false;
+    const walk = (node: LayoutNode): LayoutNode => {
+      if (node.type === 'leaf') {
+        if (node.id !== paneId) return node;
+        changed = true;
+        const next = { ...node };
+        if (trimmed) next.title = trimmed;
+        else delete next.title;
+        return next;
+      }
+      return { ...node, a: walk(node.a), b: walk(node.b) };
+    };
+    const next = {
+      ...layout,
+      tabs: layout.tabs.map((tab) => ({ ...tab, root: tab.root ? walk(tab.root) : null })),
+    };
+    if (!changed) return;
     set({ layout: next });
     persistLayout(next);
   },

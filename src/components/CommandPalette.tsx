@@ -14,11 +14,12 @@ import {
   Search,
   Sidebar,
   Sparkles,
+  SquareTerminal,
 } from 'lucide-react';
 import type { FindResult, SessionMeta } from '@shared/types';
 import { api } from '../lib/api';
 import { STATUS } from '../lib/format';
-import { activeWorkspace, useApp } from '../store';
+import { activeWorkspace, collectPanes, useApp } from '../store';
 import { FileGlyph, Spinner, StatusDot } from './common';
 
 interface PaletteItem {
@@ -46,6 +47,9 @@ export function CommandPalette() {
   const newShell = useApp((s) => s.newShell);
   const openSettings = useApp((s) => s.openSettings);
   const toast = useApp((s) => s.toast);
+  const layout = useApp((s) => s.layout);
+  const selectTab = useApp((s) => s.selectTab);
+  const focusPane = useApp((s) => s.focusPane);
 
   const [query, setQuery] = useState('');
   const [files, setFiles] = useState<FindResult[]>([]);
@@ -155,6 +159,36 @@ export function CommandPalette() {
         run: () => openSettings('agents'),
       },
     ];
+    const layoutItems: PaletteItem[] = [];
+    if (layout) {
+      const sessionName = new Map(sessions.map((session) => [session.id, session.name]));
+      for (const tab of layout.tabs) {
+        const panes = tab.root ? collectPanes(tab.root) : [];
+        layoutItems.push({
+          id: `tab-${tab.id}`,
+          section: '布局',
+          label: tab.title,
+          sub: `标签 · ${panes.length} 个窗格`,
+          icon: <Boxes size={14} />,
+          run: () => selectTab(tab.id),
+        });
+        for (const leaf of panes) {
+          const fallback = sessionName.get(leaf.sessionId) || 'shell';
+          const custom = leaf.title?.trim();
+          layoutItems.push({
+            id: `pane-${leaf.id}`,
+            section: '布局',
+            label: custom || fallback,
+            sub: `窗格 · ${tab.title}${custom ? ` · ${fallback}` : ''}`,
+            icon: <SquareTerminal size={14} />,
+            run: () => {
+              selectTab(tab.id);
+              focusPane(leaf.id);
+            },
+          });
+        }
+      }
+    }
     const agentItems: PaletteItem[] = sessions.map((session) => ({
       id: `agent-${session.id}`,
       section: 'Agents',
@@ -173,13 +207,19 @@ export function CommandPalette() {
     }));
     const filter = (item: PaletteItem) =>
       !q || item.label.toLowerCase().includes(q) || (item.sub || '').toLowerCase().includes(q);
-    return [...commands.filter(filter), ...agentItems.filter(filter), ...fileItems].slice(0, 40);
+    return [
+      ...commands.filter(filter),
+      ...layoutItems.filter(filter),
+      ...agentItems.filter(filter),
+      ...fileItems,
+    ].slice(0, 40);
   }, [
     query,
     sessions,
     files,
     editor,
     sidebarOpen,
+    layout,
     openDialog,
     setDockPanel,
     setSidebarOpen,
@@ -189,6 +229,8 @@ export function CommandPalette() {
     newShell,
     openSettings,
     toast,
+    selectTab,
+    focusPane,
   ]);
 
   useEffect(() => {

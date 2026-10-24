@@ -96,7 +96,7 @@ export interface AppSettings {
 }
 
 export type LayoutNode =
-  | { type: 'leaf'; id: string; sessionId: string }
+  | { type: 'leaf'; id: string; sessionId: string; title?: string }
   | {
       type: 'split';
       id: string;

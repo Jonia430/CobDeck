@@ -15,6 +15,7 @@ import {
   Eraser,
   GripVertical,
   MoreHorizontal,
+  Pencil,
   Power,
   RotateCcw,
   Search,
@@ -66,16 +67,19 @@ export function TerminalPane({
   paneId,
   sessionId,
   active,
+  paneTitle,
 }: {
   paneId: string;
   sessionId: string;
   active: boolean;
+  paneTitle?: string;
 }) {
   const session = useApp((s) => s.sessions.find((x) => x.id === sessionId));
   const fontSize = useApp((s) => s.fontSize);
   const focusPane = useApp((s) => s.focusPane);
   const newShell = useApp((s) => s.newShell);
   const closePane = useApp((s) => s.closePane);
+  const renamePane = useApp((s) => s.renamePane);
   const swapPanes = useApp((s) => s.swapPanes);
   const restartSession = useApp((s) => s.restartSession);
   const killSession = useApp((s) => s.killSession);
@@ -90,6 +94,7 @@ export function TerminalPane({
   const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const renameCancelled = useRef(false);
   const [connection, setConnection] = useState<'connecting' | 'open' | 'closed'>('connecting');
   const [restoring, setRestoring] = useState(true);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -98,6 +103,8 @@ export function TerminalPane({
   const [searchCount, setSearchCount] = useState('');
   const [dragOver, setDragOver] = useState(false);
   const [swapOver, setSwapOver] = useState(false);
+  const [editingName, setEditingName] = useState(false);
+  const [nameDraft, setNameDraft] = useState('');
 
   const sendInput = (text: string) => {
     if (!text) return;
@@ -435,6 +442,24 @@ export function TerminalPane({
       ? session.title
       : session.command || 'interactive shell';
   const isExited = session.status === 'exited' || session.status === 'error';
+  const displayName = paneTitle?.trim() || session.name;
+
+  const beginRename = () => {
+    setNameDraft(displayName);
+    renameCancelled.current = false;
+    setEditingName(true);
+  };
+
+  const finishRename = () => {
+    if (renameCancelled.current) {
+      renameCancelled.current = false;
+      setEditingName(false);
+      return;
+    }
+    const value = nameDraft.trim();
+    renamePane(paneId, value && value !== session.name ? value : '');
+    setEditingName(false);
+  };
 
   const nextPane = () => {
     const state = useApp.getState();
@@ -487,21 +512,47 @@ export function TerminalPane({
       }}
     >
       <div className="pane-head">
-        <span
-          className="pane-grip"
-          draggable
-          title="拖动到另一个窗格以交换"
-          onDragStart={(event) => {
-            event.dataTransfer.setData('application/x-hive-pane', paneId);
-            event.dataTransfer.effectAllowed = 'move';
-          }}
-        >
+        <span className="pane-grip" draggable title="拖动到另一个窗格以交换" onDragStart={(event) => {
+          event.dataTransfer.setData('application/x-hive-pane', paneId);
+          event.dataTransfer.effectAllowed = 'move';
+        }}>
           <GripVertical size={13} />
         </span>
         <StatusDot status={session.status} size={7} />
-        <span className="pane-name" title={`${session.name} · ${session.cwd}`}>
-          {session.name}
-        </span>
+        {editingName ? (
+          <input
+            className="pane-name-input"
+            autoFocus
+            value={nameDraft}
+            onChange={(event) => setNameDraft(event.target.value)}
+            onBlur={finishRename}
+            onKeyDown={(event) => {
+              event.stopPropagation();
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                finishRename();
+              }
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                renameCancelled.current = true;
+                setEditingName(false);
+              }
+            }}
+            placeholder={session.name}
+            spellCheck={false}
+          />
+        ) : (
+          <span
+            className="pane-name"
+            title={`${displayName} · 双击重命名`}
+            onDoubleClick={(event) => {
+              event.stopPropagation();
+              beginRename();
+            }}
+          >
+            {displayName}
+          </span>
+        )}
         {session.agent && session.name !== session.agent.name ? (
           <span
             className="pane-agent-tag"
@@ -537,6 +588,11 @@ export function TerminalPane({
             items={[
               { label: '向右分屏', hint: 'Ctrl+B %', icon: <SplitSquareHorizontal size={13} />, onClick: () => split('row') },
               { label: '向下分屏', hint: 'Ctrl+B "', icon: <SplitSquareVertical size={13} />, onClick: () => split('col') },
+              {
+                label: '重命名窗格',
+                icon: <Pencil size={13} />,
+                onClick: beginRename,
+              },
               {
                 label: '与下一个窗格交换',
                 icon: <ChevronDown size={13} />,

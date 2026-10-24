@@ -71,7 +71,15 @@ export function PaneTree() {
 
 function NodeView({ node, activePaneId }: { node: LayoutNode; activePaneId: string | null }) {
   if (node.type === 'leaf') {
-    return <TerminalPane key={node.sessionId} paneId={node.id} sessionId={node.sessionId} active={node.id === activePaneId} />;
+    return (
+      <TerminalPane
+        key={node.sessionId}
+        paneId={node.id}
+        sessionId={node.sessionId}
+        active={node.id === activePaneId}
+        paneTitle={node.title}
+      />
+    );
   }
   return <SplitView node={node} activePaneId={activePaneId} />;
 }

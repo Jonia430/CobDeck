@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Plus, SplitSquareHorizontal, SplitSquareVertical, X } from 'lucide-react';
+import { Pencil, Plus, SplitSquareHorizontal, SplitSquareVertical, X } from 'lucide-react';
 import { collectPanes, useApp } from '../store';
 
 export function TabStrip() {
@@ -46,7 +46,7 @@ export function TabStrip() {
               onAuxClick={(event) => {
                 if (event.button === 1) closeTab(tab.id);
               }}
-              title={`${tab.title} · ${panes.length} 个窗格`}
+              title={`${tab.title} · ${panes.length} 个窗格 · 双击重命名`}
             >
               <span className="tab-index mono">{index + 1}</span>
               {editing === tab.id ? (
@@ -56,12 +56,13 @@ export function TabStrip() {
                   value={value}
                   onChange={(e) => setValue(e.target.value)}
                   onBlur={() => {
-                    renameTab(tab.id, value);
+                    renameTab(tab.id, value.trim() || tab.title);
                     setEditing(null);
                   }}
                   onKeyDown={(e) => {
+                    e.stopPropagation();
                     if (e.key === 'Enter') {
-                      renameTab(tab.id, value);
+                      renameTab(tab.id, value.trim() || tab.title);
                       setEditing(null);
                     }
                     if (e.key === 'Escape') setEditing(null);
@@ -72,6 +73,17 @@ export function TabStrip() {
                 <span className="tab-title">{tab.title}</span>
               )}
               {panes.length > 1 ? <span className="tab-count mono">{panes.length}</span> : null}
+              <button
+                className="tab-rename-btn"
+                title="重命名标签"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setEditing(tab.id);
+                  setValue(tab.title);
+                }}
+              >
+                <Pencil size={11} />
+              </button>
               <button
                 className="tab-close"
                 title="关闭标签页"

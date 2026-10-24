@@ -407,13 +407,23 @@ function validateLayout(body: WorkspaceLayout, ctx: ApiContext, sessions: Sessio
     if (!node || typeof node !== 'object') throw new HttpError(400, '布局节点错误', 'BAD_LAYOUT');
     nodeCount += 1;
     if (nodeCount > 200) throw new HttpError(400, '布局节点过多', 'BAD_LAYOUT');
-    const n = node as { type?: string; id?: string; sessionId?: string; dir?: string; ratio?: number; a?: unknown; b?: unknown };
+    const n = node as {
+      type?: string;
+      id?: string;
+      sessionId?: string;
+      title?: string;
+      dir?: string;
+      ratio?: number;
+      a?: unknown;
+      b?: unknown;
+    };
     if (typeof n.id !== 'string') throw new HttpError(400, '布局缺少 id', 'BAD_LAYOUT');
     if (n.type === 'leaf') {
       if (typeof n.sessionId !== 'string' || !sessionIds.has(n.sessionId)) {
         throw new HttpError(400, '布局引用了不存在的会话', 'BAD_LAYOUT');
       }
-      return { type: 'leaf', id: n.id, sessionId: n.sessionId };
+      const title = typeof n.title === 'string' ? n.title.trim().slice(0, 80) : '';
+      return { type: 'leaf', id: n.id, sessionId: n.sessionId, ...(title ? { title } : {}) };
     }
     if (n.type === 'split') {
       if (depth > 16) throw new HttpError(400, '布局嵌套过深', 'BAD_LAYOUT');
