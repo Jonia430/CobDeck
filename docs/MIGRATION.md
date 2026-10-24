@@ -35,7 +35,8 @@
 | Settings（语言/字号/Agent 禁用/快捷键展示） | ✅ | `hive-config` |
 | 核心 UI 中英文（主窗口/设置/对话框/文件/编辑器/Git/SSH） | ✅ | `tr` |
 | 工具提示/诊断错误本地化 | ⏳ | 少量英文 |
-| 快捷键录制重绑 / 完整错误文案本地化 | ⏳ | UI |
+| 快捷键录制重绑（单组合键） | ✅ | Settings → Shortcuts |
+| 工具提示/诊断错误完整本地化 | ⏳ | 少量英文 |
 | SSH 远程文件（SFTP 引擎 + e2e） | ✅ | `hive-remote` |
 | SSH 远程 FILES 浏览 / 打开 / 保存 | ✅ | `hive-remote` + app |
 | SSH 远程 Git 状态/暂存/提交/放弃/分支/远端 | ✅ | `git -C` over `SshControl::exec` |

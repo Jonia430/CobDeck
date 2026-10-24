@@ -506,6 +506,7 @@ pub struct HiveApp {
     settings_path: PathBuf,
     show_settings: bool,
     settings_tab: SettingsTab,
+    recording_shortcut: Option<String>,
     last_window_size: Option<(f32, f32)>,
     last_window_save: Instant,
 }
@@ -590,6 +591,7 @@ impl HiveApp {
             settings_path,
             show_settings: false,
             settings_tab: SettingsTab::General,
+            recording_shortcut: None,
             last_window_size: None,
             last_window_save: Instant::now() - Duration::from_secs(1),
         };
@@ -977,6 +979,27 @@ impl HiveApp {
             .and_then(|text| text.chars().next())
             .or_else(|| keystroke.key.chars().next());
 
+        if let Some(action) = self.recording_shortcut.clone() {
+            if key == "escape" {
+                self.recording_shortcut = None;
+            } else if ctrl || keystroke.modifiers.alt || keystroke.modifiers.platform {
+                let chord = format_shortcut(keystroke);
+                self.settings.shortcuts.insert(action, chord);
+                self.recording_shortcut = None;
+                self.save_settings();
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if !self.prefix_active {
+            if let Some(action) = self.single_shortcut_action(keystroke) {
+                self.execute_shortcut(&action, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         if self.palette_open {
             let handled = match key.as_str() {
                 "escape" => {
@@ -1107,6 +1130,42 @@ impl HiveApp {
             cx.stop_propagation();
             cx.notify();
         }
+    }
+
+    fn single_shortcut_action(&self, keystroke: &gpui::Keystroke) -> Option<String> {
+        for (action, chord) in &self.settings.shortcuts {
+            if chord.contains(' ') {
+                continue;
+            }
+            if chord_matches(chord, keystroke) {
+                return Some(action.clone());
+            }
+        }
+        None
+    }
+
+    fn execute_shortcut(&mut self, action: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            "new_tab" => {
+                self.spawn_local_tab(window, cx);
+            }
+            "split_right" => self.split_active(SplitDirection::Row, window, cx),
+            "split_down" => self.split_active(SplitDirection::Column, window, cx),
+            "close_pane" => {
+                if let Some((_, pane_id)) = self.active_ids() {
+                    self.close_pane(&pane_id, cx);
+                }
+            }
+            "next_tab" => self.next_tab(true, window, cx),
+            "prev_tab" => self.next_tab(false, window, cx),
+            "toggle_sidebar" => self.sidebar_open = !self.sidebar_open,
+            "toggle_dock" => self.show_dock = !self.show_dock,
+            "palette" | "quick_open" => self.open_palette(window, cx),
+            "save" => self.save_open_file(false, cx),
+            "focus_pane" => self.focus_next_pane(true, window, cx),
+            _ => {}
+        }
+        cx.notify();
     }
 
     fn begin_rename(
@@ -6357,11 +6416,22 @@ impl HiveApp {
             SettingsTab::Shortcuts => {
                 let mut rows = Vec::new();
                 for (key, value) in &self.settings.shortcuts {
+                    let action = key.clone();
+                    let recording = self.recording_shortcut.as_deref() == Some(key.as_str());
                     rows.push(
                         div()
+                            .id(SharedString::from(format!("shortcut-{key}")))
                             .flex()
                             .items_center()
                             .py_1()
+                            .px_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgba(0x151d27)))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.recording_shortcut = Some(action.clone());
+                                cx.notify();
+                            }))
                             .border_b_1()
                             .border_color(rgba(0x1a2230))
                             .child(
@@ -6374,8 +6444,12 @@ impl HiveApp {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgba(ACCENT))
-                                    .child(value.clone()),
+                                    .text_color(rgba(if recording { 0xf0b866 } else { ACCENT }))
+                                    .child(if recording {
+                                        self.tr("press keys…", "按下快捷键…")
+                                    } else {
+                                        value.clone()
+                                    }),
                             )
                             .into_any_element(),
                     );
@@ -6390,9 +6464,9 @@ impl HiveApp {
                             .text_xs()
                             .text_color(rgba(0x667080))
                             .child(self.tr(
-                                "Shortcut editing is stored but not yet re-bindable in-app.",
-                                "快捷键编辑已持久化，但暂不支持在应用内重新绑定。",
-                            )),
+                            "Click a shortcut, then press the new key combination. Esc cancels.",
+                            "点击一个快捷键，然后按下新的组合键；Esc 取消。",
+                        )),
                     )
                     .into_any_element()
             }
@@ -7579,6 +7653,55 @@ fn display_path(path: &Path) -> String {
 
 fn shq(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn format_shortcut(keystroke: &gpui::Keystroke) -> String {
+    let mut parts = Vec::new();
+    if keystroke.modifiers.control || keystroke.modifiers.platform {
+        parts.push("Ctrl".to_string());
+    }
+    if keystroke.modifiers.alt {
+        parts.push("Alt".to_string());
+    }
+    if keystroke.modifiers.shift {
+        parts.push("Shift".to_string());
+    }
+    let key = keystroke
+        .key_char
+        .as_deref()
+        .filter(|text| text.chars().count() == 1)
+        .unwrap_or(keystroke.key.as_str());
+    parts.push(key.to_uppercase());
+    parts.join("+")
+}
+
+fn chord_matches(chord: &str, keystroke: &gpui::Keystroke) -> bool {
+    let mut ctrl = false;
+    let mut shift = false;
+    let mut alt = false;
+    let mut key = "";
+    for part in chord.split('+') {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" | "cmd" | "command" | "meta" => ctrl = true,
+            "shift" => shift = true,
+            "alt" | "option" => alt = true,
+            _ => key = part,
+        }
+    }
+    if ctrl != (keystroke.modifiers.control || keystroke.modifiers.platform)
+        || shift != keystroke.modifiers.shift
+        || alt != keystroke.modifiers.alt
+    {
+        return false;
+    }
+    let key = key.to_ascii_lowercase();
+    let typed = keystroke.key.to_ascii_lowercase();
+    let character = keystroke
+        .key_char
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    key == typed || key == character
 }
 
 fn hunk_patch(path: &str, hunk: &GitHunk) -> String {
