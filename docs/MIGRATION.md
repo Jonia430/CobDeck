@@ -31,6 +31,8 @@
 | Git 分支切换 / fetch / pull / push | ✅ | `hive-git` |
 | Git hunk stage / 历史提交列表 | ⏳ | `hive-git` |
 | Settings（语言/字号/Agent 禁用/快捷键展示） | ✅ | `hive-config` |
+| 核心 UI 中英文（主窗口/设置/对话框/文件/编辑器/Git/SSH） | ✅ | `tr` |
+| 工具提示/诊断错误本地化 | ⏳ | 少量英文 |
 | 快捷键录制重绑 / 完整中英文文案 / 自定义 Agent 表单 | ⏳ | UI |
 | SSH 远程文件（SFTP 引擎 + e2e） | ✅ | `hive-remote` |
 | SSH 远程 FILES 浏览 / 打开 / 保存 | ✅ | `hive-remote` + app |

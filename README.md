@@ -149,7 +149,7 @@ cargo run -p hive-deck
 - 右侧 **GIT** 显示分支、ahead/behind、staged/changes；逐文件 `+` stage、`−` unstage、`↺` discard，支持 stage all/unstage all、commit、点击文件查看 unified diff；点分支可切换分支，`F/P/↑` 分别 fetch/pull/push；下方 **RECENT** 列出最近 15 个提交，点击查看只读 `git show` diff；
 - 每个 workspace 的 tab/分屏比例/窗格标题/本地 cwd 会写入 `layouts.json`，下次启动自动恢复（SSH 窗格暂不自动重连；含 SSH 窗格的布局会回退成新的本地 shell）；窗口尺寸写入 `settings.json`；
 - `Ctrl+K` / `Ctrl+P` 打开命令面板：输入文件名快速打开，或输入 `?关键词` 做全文搜索（结果显示 `path:line`，Enter 跳到对应行）；命令面板也提供 new shell / split / git / SSH 等动作；
-- `Ctrl+,` 或侧栏 **⚙ Settings**：切换 English/中文、调整终端字号、禁用/启用 Agent、查看快捷键；设置写入 `settings.json`；
+- `Ctrl+,` 或侧栏 **⚙ Settings**：切换 English/中文（主窗口、设置、对话框、文件/编辑器/Git/SSH 控件）、调整终端字号、禁用/启用 Agent、注册自定义 Agent、查看快捷键；设置写入 `settings.json`；
 - 会话状态来自 OSC 7501/133 + 输出/静默启发式：`starting / working / thinking / waiting / blocked / idle / exited / error`，会显示在侧栏、窗格标题和状态栏；
 - 拖动分隔条调整比例，双击分隔条恢复 50%；
 - 标签/窗格标题双击改名；

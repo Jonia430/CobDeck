@@ -1487,6 +1487,34 @@ impl HiveApp {
         }
     }
 
+    fn tr_status(&self, status: SessionStatus) -> String {
+        let (en, zh) = match status {
+            SessionStatus::Starting => ("starting", "启动中"),
+            SessionStatus::Working => ("working", "工作中"),
+            SessionStatus::Thinking => ("thinking", "思考中"),
+            SessionStatus::Waiting => ("waiting", "等待输入"),
+            SessionStatus::Blocked => ("blocked", "被阻塞"),
+            SessionStatus::Idle => ("idle", "空闲"),
+            SessionStatus::Exited => ("exited", "已退出"),
+            SessionStatus::Error => ("error", "错误"),
+        };
+        self.tr(en, zh)
+    }
+
+    fn tr_command(&self, command: PaletteCommand) -> String {
+        let (en, zh) = match command {
+            PaletteCommand::NewShell => ("New shell", "新建终端"),
+            PaletteCommand::SplitRight => ("Split right", "向右分屏"),
+            PaletteCommand::SplitDown => ("Split down", "向下分屏"),
+            PaletteCommand::ToggleFiles => ("Toggle files", "显示/隐藏文件栏"),
+            PaletteCommand::Git => ("Git", "Git 面板"),
+            PaletteCommand::ConnectSsh => ("Connect SSH", "连接 SSH"),
+            PaletteCommand::RefreshAgents => ("Refresh agents", "刷新 Agent"),
+            PaletteCommand::Settings => ("Settings", "设置"),
+        };
+        self.tr(en, zh)
+    }
+
     fn persist_state(&mut self) {
         if let Err(error) = self.workspaces.save(&self.state_path) {
             self.error = Some(format!(
@@ -3226,7 +3254,7 @@ impl HiveApp {
                 .p_3()
                 .text_xs()
                 .text_color(rgba(MUTED))
-                .child("remote workspace is connecting…")
+                .child(self.tr("remote workspace is connecting…", "远程工作区连接中…"))
                 .into_any_element();
         };
         let root = fs.root().to_string();
@@ -3369,7 +3397,7 @@ impl HiveApp {
                                 .p_2()
                                 .text_xs()
                                 .text_color(rgba(MUTED))
-                                .child("loading…"),
+                                .child(self.tr("loading…", "加载中…")),
                         )
                     })
                     .when(self.remote_tree.error.is_some(), |this| {
@@ -3549,7 +3577,7 @@ impl HiveApp {
                                     .p_3()
                                     .text_xs()
                                     .text_color(rgba(0x667080))
-                                    .child("empty folder"),
+                                    .child(self.tr("empty folder", "空目录")),
                             )
                         })
                         .when(self.file_tree.error.is_some(), |this| {
@@ -3596,7 +3624,7 @@ impl HiveApp {
                                 this.dock_tab = DockTab::Files;
                                 cx.notify();
                             }))
-                            .child("FILES"),
+                            .child(self.tr("FILES", "文件")),
                     )
                     .child(
                         div()
@@ -3621,7 +3649,7 @@ impl HiveApp {
                                     },
                                 ))
                             })
-                            .child("EDITOR"),
+                            .child(self.tr("EDITOR", "编辑器")),
                     )
                     .child(
                         div()
@@ -3637,7 +3665,7 @@ impl HiveApp {
                                 this.dock_tab = DockTab::Git;
                                 this.refresh_git(cx);
                             }))
-                            .child("GIT"),
+                            .child(self.tr("GIT", "Git")),
                     )
                     .child(div().flex_1())
                     .child(
@@ -3671,7 +3699,7 @@ impl HiveApp {
                     div()
                         .text_sm()
                         .text_color(rgba(TEXT))
-                        .child("Git unavailable"),
+                        .child(self.tr("Git unavailable", "Git 不可用")),
                 )
                 .child(
                     div().text_xs().text_color(rgba(MUTED)).child(
@@ -3821,7 +3849,11 @@ impl HiveApp {
                 .gap_2()
                 .text_xs()
                 .text_color(rgba(MUTED))
-                .child(div().flex_1().child(format!("STAGED · {}", staged.len())))
+                .child(div().flex_1().child(format!(
+                    "{} · {}",
+                    self.tr("STAGED", "已暂存"),
+                    staged.len()
+                )))
                 .child(
                     div()
                         .id("git-unstage-all")
@@ -3831,7 +3863,7 @@ impl HiveApp {
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.git_unstage_all(cx);
                         }))
-                        .child("unstage all"),
+                        .child(self.tr("unstage all", "全部取消暂存")),
                 )
                 .into_any_element(),
         );
@@ -3892,11 +3924,11 @@ impl HiveApp {
                 .gap_2()
                 .text_xs()
                 .text_color(rgba(MUTED))
-                .child(
-                    div()
-                        .flex_1()
-                        .child(format!("CHANGES · {}", unstaged.len())),
-                )
+                .child(div().flex_1().child(format!(
+                    "{} · {}",
+                    self.tr("CHANGES", "未暂存"),
+                    unstaged.len()
+                )))
                 .child(
                     div()
                         .id("git-stage-all")
@@ -3906,7 +3938,7 @@ impl HiveApp {
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.git_stage_all(cx);
                         }))
-                        .child("stage all"),
+                        .child(self.tr("stage all", "全部暂存")),
                 )
                 .into_any_element(),
         );
@@ -3979,7 +4011,11 @@ impl HiveApp {
                     .py_1()
                     .text_xs()
                     .text_color(rgba(MUTED))
-                    .child(format!("RECENT · {}", self.git_log.len()))
+                    .child(format!(
+                        "{} · {}",
+                        self.tr("RECENT", "最近提交"),
+                        self.git_log.len()
+                    ))
                     .into_any_element(),
             );
             for commit in &self.git_log {
@@ -4061,7 +4097,7 @@ impl HiveApp {
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.git_commit(cx);
                             }))
-                            .child("Commit"),
+                            .child(self.tr("Commit", "提交")),
                     ),
             )
             .into_any_element()
@@ -4075,7 +4111,7 @@ impl HiveApp {
                 .items_center()
                 .justify_center()
                 .text_color(rgba(MUTED))
-                .child("No file open")
+                .child(self.tr("No file open", "未打开文件"))
                 .into_any_element();
         };
         let dirty = file.dirty();
@@ -4176,7 +4212,7 @@ impl HiveApp {
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.save_open_file(false, cx);
                         }))
-                        .child("Save"),
+                        .child(self.tr("Save", "保存")),
                 )
             })
             .child(
@@ -4322,7 +4358,10 @@ impl HiveApp {
                         .py_1()
                         .text_xs()
                         .text_color(rgba(0xf0b866))
-                        .child("file is larger than 5 MB; showing the first 5 MB"),
+                        .child(self.tr(
+                            "file is larger than 5 MB; showing the first 5 MB",
+                            "文件超过 5 MB，仅显示前 5 MB",
+                        )),
                 )
             })
             .child(tabs)
@@ -4384,7 +4423,7 @@ impl HiveApp {
                                     }
                                     cx.notify();
                                 }))
-                                .child("Reload"),
+                                .child(self.tr("Reload", "重新加载")),
                         )
                         .child(
                             div()
@@ -4397,7 +4436,7 @@ impl HiveApp {
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.save_open_file(true, cx);
                                 }))
-                                .child("Force"),
+                                .child(self.tr("Force", "强制")),
                         ),
                 )
             })
@@ -4415,7 +4454,7 @@ impl HiveApp {
                                 .flex_1()
                                 .text_xs()
                                 .text_color(rgba(0xf0b866))
-                                .child("Discard unsaved changes?"),
+                                .child(self.tr("Discard unsaved changes?", "放弃未保存的修改？")),
                         )
                         .child(
                             div()
@@ -4429,7 +4468,7 @@ impl HiveApp {
                                     let index = this.active_editor;
                                     this.close_editor_at(index, cx);
                                 }))
-                                .child("Discard"),
+                                .child(self.tr("Discard", "放弃")),
                         )
                         .child(
                             div()
@@ -4444,7 +4483,7 @@ impl HiveApp {
                                     }
                                     cx.notify();
                                 }))
-                                .child("Cancel"),
+                                .child(self.tr("Cancel", "取消")),
                         ),
                 )
             })
@@ -4709,7 +4748,7 @@ impl HiveApp {
                             div()
                                 .text_xs()
                                 .text_color(rgba(status_color(status)))
-                                .child(status.label()),
+                                .child(self.tr_status(status)),
                         )
                         .when(agent_tag.is_some(), |this| {
                             let (name, color) = agent_tag.clone().unwrap_or_default();
@@ -4761,7 +4800,12 @@ impl HiveApp {
                             .font_weight(gpui::FontWeight::BOLD)
                             .child("hive-deck"),
                     )
-                    .child(div().text_xs().text_color(rgba(MUTED)).child("native")),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(MUTED))
+                            .child(self.tr("native", "原生")),
+                    ),
             )
             .child(
                 div()
@@ -4806,7 +4850,7 @@ impl HiveApp {
                                 .py_1()
                                 .text_xs()
                                 .text_color(rgba(0x5f6a7a))
-                                .child("no workspace"),
+                                .child(self.tr("no workspace", "没有工作区")),
                         )
                     }),
             )
@@ -4852,11 +4896,14 @@ impl HiveApp {
                                 .text_xs()
                                 .text_color(rgba(0x5f6a7a))
                                 .child(if agents_scanning {
-                                    "scanning PATH…"
+                                    self.tr("scanning PATH…", "正在扫描 PATH…")
                                 } else if remote_agents_active {
-                                    "no agent found on remote PATH"
+                                    self.tr(
+                                        "no agent found on remote PATH",
+                                        "远程 PATH 没有发现 Agent",
+                                    )
                                 } else {
-                                    "no agent found on PATH"
+                                    self.tr("no agent found on PATH", "PATH 上没有发现 Agent")
                                 }),
                         )
                     }),
@@ -4900,7 +4947,7 @@ impl HiveApp {
                     .border_t_1()
                     .border_color(rgba(BORDER))
                     .child(self.action_button(
-                        "+  New shell",
+                        self.tr("+  New shell", "+  新建终端"),
                         true,
                         move |this, window, cx| {
                             this.spawn_local_tab(window, cx);
@@ -4908,7 +4955,7 @@ impl HiveApp {
                         cx,
                     ))
                     .child(self.action_button(
-                        "⇄  Connect SSH",
+                        self.tr("⇄  Connect SSH", "⇄  连接 SSH"),
                         false,
                         move |this, window, cx| {
                             this.open_ssh(window, cx);
@@ -4949,7 +4996,7 @@ impl HiveApp {
 
     fn action_button(
         &self,
-        label: &'static str,
+        label: String,
         primary: bool,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
@@ -4957,7 +5004,7 @@ impl HiveApp {
         let background = if primary { 0x1d2a1c } else { 0x141b24 };
         let text = if primary { ACCENT } else { TEXT };
         div()
-            .id(SharedString::from(label))
+            .id(SharedString::from(label.clone()))
             .px_3()
             .py_2()
             .rounded_md()
@@ -5079,7 +5126,7 @@ impl HiveApp {
                     .px_3()
                     .text_xs()
                     .text_color(rgba(0x5f6a7a))
-                    .child("native · gpu"),
+                    .child(self.tr("native · gpu", "原生 · GPU")),
             )
     }
 
@@ -5197,7 +5244,7 @@ impl HiveApp {
                 .items_center()
                 .justify_center()
                 .text_color(rgba(MUTED))
-                .child("pane unavailable")
+                .child(self.tr("pane unavailable", "窗格不可用"))
                 .into_any_element();
         };
         let active = self
@@ -5281,7 +5328,7 @@ impl HiveApp {
                     .rounded_sm()
                     .text_xs()
                     .text_color(rgba(status_color(status)))
-                    .child(status.label()),
+                    .child(self.tr_status(status)),
             )
             .when(!child_task.is_empty(), |this| {
                 this.child(
@@ -5467,7 +5514,7 @@ impl HiveApp {
             .text_color(rgba(MUTED))
             .child(div().text_color(rgba(status_color(status))).child("●"))
             .child(div().child(size))
-            .child(div().child(status.label()))
+            .child(div().child(self.tr_status(status)))
             .child(div().flex_1().overflow_hidden().child(title))
             .child(div().child(kind))
             .when(self.prefix_active, |this| {
@@ -5481,7 +5528,7 @@ impl HiveApp {
 
     fn settings_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let active = self.settings_tab;
-        let tab = |label: &'static str, value: SettingsTab| {
+        let tab = |label: String, value: SettingsTab| {
             div()
                 .id(SharedString::from(format!("settings-tab-{label}")))
                 .px_2()
@@ -5511,13 +5558,13 @@ impl HiveApp {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label("LANGUAGE"))
+                            .child(field_label_string(self.tr("LANGUAGE", "语言")))
                             .child(
                                 div()
                                     .flex()
                                     .gap_2()
                                     .child(seg_button(
-                                        "English",
+                                        "English".to_string(),
                                         language == Language::En,
                                         cx.listener(|this, _event, _window, cx| {
                                             this.settings.language = Language::En;
@@ -5526,7 +5573,7 @@ impl HiveApp {
                                         }),
                                     ))
                                     .child(seg_button(
-                                        "中文",
+                                        "中文".to_string(),
                                         language == Language::Zh,
                                         cx.listener(|this, _event, _window, cx| {
                                             this.settings.language = Language::Zh;
@@ -5541,7 +5588,7 @@ impl HiveApp {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label("TERMINAL FONT SIZE"))
+                            .child(field_label_string(self.tr("TERMINAL FONT SIZE", "终端字号")))
                             .child(
                                 div()
                                     .flex()
@@ -5593,7 +5640,10 @@ impl HiveApp {
                     )
                     .child(
                         div().text_xs().text_color(rgba(0x667080)).child(
-                            "UI language currently covers settings and the main shell labels.",
+                            self.tr(
+                                "UI language currently covers the main window, Settings, dialogs, files, editor, Git and SSH controls.",
+                                "界面语言目前覆盖主窗口、设置、对话框、文件/编辑器/Git/SSH 控件；诊断错误可能仍为英文。",
+                            ),
                         ),
                     )
                     .into_any_element()
@@ -5668,14 +5718,14 @@ impl HiveApp {
                             .on_click(cx.listener(|this, _event, window, cx| {
                                 this.open_custom_agent(window, cx);
                             }))
-                            .child("+ Register custom agent"),
+                            .child(self.tr("+ Register custom agent", "+ 注册自定义 Agent")),
                     )
                     .when(self.agents.is_empty(), |this| {
                         this.child(
                             div()
                                 .text_xs()
                                 .text_color(rgba(MUTED))
-                                .child("No agents discovered yet."),
+                                .child(self.tr("No agents discovered yet.", "还没有发现 Agent。")),
                         )
                     })
                     .into_any_element()
@@ -5715,7 +5765,10 @@ impl HiveApp {
                             .pt_2()
                             .text_xs()
                             .text_color(rgba(0x667080))
-                            .child("Shortcut editing is stored but not yet re-bindable in-app."),
+                            .child(self.tr(
+                                "Shortcut editing is stored but not yet re-bindable in-app.",
+                                "快捷键编辑已持久化，但暂不支持在应用内重新绑定。",
+                            )),
                     )
                     .into_any_element()
             }
@@ -5770,7 +5823,7 @@ impl HiveApp {
                                     .flex_1()
                                     .text_lg()
                                     .font_weight(gpui::FontWeight::BOLD)
-                                    .child("Settings"),
+                                    .child(self.tr("Settings", "设置")),
                             )
                             .child(
                                 div()
@@ -5790,10 +5843,10 @@ impl HiveApp {
                         div()
                             .flex()
                             .gap_1()
-                            .child(tab("General", SettingsTab::General))
-                            .child(tab("Agents", SettingsTab::Agents))
-                            .child(tab("Shortcuts", SettingsTab::Shortcuts))
-                            .child(tab("About", SettingsTab::About)),
+                            .child(tab(self.tr("General", "通用"), SettingsTab::General))
+                            .child(tab(self.tr("Agents", "Agent"), SettingsTab::Agents))
+                            .child(tab(self.tr("Shortcuts", "快捷键"), SettingsTab::Shortcuts))
+                            .child(tab(self.tr("About", "关于"), SettingsTab::About)),
                     )
                     .child(div().flex_1().overflow_hidden().pt_2().child(body)),
             )
@@ -5805,10 +5858,10 @@ impl HiveApp {
             return div().into_any_element();
         };
         let (title, confirm) = match &dialog.action {
-            FileAction::NewFile => ("New file", "Create"),
-            FileAction::NewDir => ("New folder", "Create"),
-            FileAction::Rename(_) => ("Rename", "Rename"),
-            FileAction::Delete(_) => ("Delete", "Delete"),
+            FileAction::NewFile => (self.tr("New file", "新建文件"), self.tr("Create", "创建")),
+            FileAction::NewDir => (self.tr("New folder", "新建目录"), self.tr("Create", "创建")),
+            FileAction::Rename(_) => (self.tr("Rename", "重命名"), self.tr("Rename", "重命名")),
+            FileAction::Delete(_) => (self.tr("Delete", "删除"), self.tr("Delete", "删除")),
         };
         let delete_path = match &dialog.action {
             FileAction::Delete(path) => Some(path.clone()),
@@ -5838,10 +5891,12 @@ impl HiveApp {
                     div()
                         .text_xs()
                         .text_color(rgba(DANGER))
-                        .child("This cannot be undone."),
+                        .child(self.tr("This cannot be undone.", "此操作不可撤销。")),
                 );
         } else {
-            panel = panel.child(field_label("PATH")).child(dialog.input.clone());
+            panel = panel
+                .child(field_label_string(self.tr("PATH", "路径")))
+                .child(dialog.input.clone());
         }
         panel = panel
             .when(error.is_some(), |this| {
@@ -5876,7 +5931,7 @@ impl HiveApp {
                                 this.file_error = None;
                                 cx.notify();
                             }))
-                            .child("Cancel"),
+                            .child(self.tr("Cancel", "取消")),
                     )
                     .child(
                         div()
@@ -5994,7 +6049,7 @@ impl HiveApp {
                                         this.custom_agent_form = None;
                                         cx.notify();
                                     }))
-                                    .child("Cancel"),
+                                    .child(self.tr("Cancel", "取消")),
                             )
                             .child(
                                 div()
@@ -6020,8 +6075,11 @@ impl HiveApp {
         let mut rows = Vec::new();
         for (index, item) in self.palette_results.iter().take(12).enumerate() {
             let active = index == self.palette_index;
-            let label = item.label();
-            let detail = item.detail();
+            let label = match item {
+                PaletteItem::Command { command, .. } => self.tr_command(*command),
+                _ => item.label().to_string(),
+            };
+            let detail = item.detail().to_string();
             let icon = match item {
                 PaletteItem::Command { .. } => "›",
                 PaletteItem::File { .. } => "·",
@@ -6120,7 +6178,10 @@ impl HiveApp {
                 .border_color(rgba(BORDER))
                 .text_xs()
                 .text_color(rgba(0x5f6a7a))
-                .child("↑↓ select · Enter open · Esc close · ? content search"),
+                .child(self.tr(
+                    "↑↓ select · Enter open · Esc close · ? content search",
+                    "↑↓ 选择 · Enter 打开 · Esc 关闭 · ? 搜索内容",
+                )),
         );
 
         div()
@@ -6152,21 +6213,19 @@ impl HiveApp {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(field_label("PRIVATE KEY"))
+                .child(field_label_string(self.tr("PRIVATE KEY", "私钥")))
                 .child(key_path)
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgba(0x667080))
-                        .child("Leave blank for ~/.ssh/id_ed25519"),
-                )
+                .child(div().text_xs().text_color(rgba(0x667080)).child(self.tr(
+                    "Leave blank for ~/.ssh/id_ed25519",
+                    "留空使用 ~/.ssh/id_ed25519",
+                )))
                 .into_any_element()
         } else {
             div()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(field_label("PASSWORD"))
+                .child(field_label_string(self.tr("PASSWORD", "密码 / 口令")))
                 .child(password)
                 .into_any_element()
         };
@@ -6186,14 +6245,12 @@ impl HiveApp {
                     .text_lg()
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(rgba(TEXT))
-                    .child("Connect to SSH"),
+                    .child(self.tr("Connect to SSH", "连接 SSH")),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgba(MUTED))
-                    .child("The remote shell runs on the same terminal core as local sessions."),
-            )
+            .child(div().text_xs().text_color(rgba(MUTED)).child(self.tr(
+                "The remote shell runs on the same terminal core as local sessions.",
+                "远程 shell 与本地会话使用同一套终端内核。",
+            )))
             .child(
                 div()
                     .flex()
@@ -6204,7 +6261,7 @@ impl HiveApp {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label("HOST"))
+                            .child(field_label_string(self.tr("HOST", "主机")))
                             .child(host),
                     )
                     .child(
@@ -6213,7 +6270,7 @@ impl HiveApp {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label("PORT"))
+                            .child(field_label_string(self.tr("PORT", "端口")))
                             .child(port),
                     ),
             )
@@ -6222,7 +6279,7 @@ impl HiveApp {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(field_label("USER"))
+                    .child(field_label_string(self.tr("USER", "用户")))
                     .child(user),
             )
             .child(
@@ -6230,7 +6287,7 @@ impl HiveApp {
                     .flex()
                     .gap_1()
                     .child(seg_button(
-                        "Password",
+                        self.tr("Password", "密码"),
                         !use_key,
                         cx.listener(|this, _event, _window, cx| {
                             this.ssh.use_key = false;
@@ -6238,7 +6295,7 @@ impl HiveApp {
                         }),
                     ))
                     .child(seg_button(
-                        "Private key",
+                        self.tr("Private key", "私钥"),
                         use_key,
                         cx.listener(|this, _event, _window, cx| {
                             this.ssh.use_key = true;
@@ -6264,12 +6321,10 @@ impl HiveApp {
                             .text_color(rgba(if trust_new { ACCENT } else { MUTED }))
                             .child(if trust_new { "[x]" } else { "[ ]" }),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(MUTED))
-                            .child("Trust a new host key (appended to ~/.ssh/known_hosts)"),
-                    ),
+                    .child(div().text_xs().text_color(rgba(MUTED)).child(self.tr(
+                        "Trust a new host key (appended to ~/.ssh/known_hosts)",
+                        "信任新主机密钥（追加到 ~/.ssh/known_hosts）",
+                    ))),
             )
             .when(error.is_some(), |this| {
                 this.child(
@@ -6304,7 +6359,7 @@ impl HiveApp {
                                 this.show_ssh = false;
                                 cx.notify();
                             }))
-                            .child("Cancel"),
+                            .child(self.tr("Cancel", "取消")),
                     )
                     .child(
                         div()
@@ -6322,7 +6377,11 @@ impl HiveApp {
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.connect_ssh(cx);
                             }))
-                            .child(if busy { "Connecting…" } else { "Connect" }),
+                            .child(if busy {
+                                self.tr("Connecting…", "连接中…")
+                            } else {
+                                self.tr("Connect", "连接")
+                            }),
                     ),
             );
 
@@ -6367,9 +6426,9 @@ impl HiveApp {
                         div()
                             .text_lg()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .child("Rename"),
+                            .child(self.tr("Rename", "重命名")),
                     )
-                    .child(field_label("NAME"))
+                    .child(field_label_string(self.tr("NAME", "名称")))
                     .child(input)
                     .child(
                         div()
@@ -6391,7 +6450,7 @@ impl HiveApp {
                                         this.rename = None;
                                         cx.notify();
                                     }))
-                                    .child("Cancel"),
+                                    .child(self.tr("Cancel", "取消")),
                             )
                             .child(
                                 div()
@@ -6408,7 +6467,7 @@ impl HiveApp {
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.commit_rename(cx);
                                     }))
-                                    .child("Save"),
+                                    .child(self.tr("Save", "保存")),
                             ),
                     ),
             )
@@ -6444,12 +6503,12 @@ impl HiveApp {
                         div()
                             .text_lg()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .child("Add workspace"),
+                            .child(self.tr("Add workspace", "添加工作区")),
                     )
                     .child(div().text_xs().text_color(rgba(MUTED)).child(
                         "A workspace is a local folder. New shells and the file tree start here.",
                     ))
-                    .child(field_label("FOLDER"))
+                    .child(field_label_string(self.tr("FOLDER", "目录")))
                     .child(input)
                     .when(error.is_some(), |this| {
                         this.child(
@@ -6484,7 +6543,7 @@ impl HiveApp {
                                         this.workspace_error = None;
                                         cx.notify();
                                     }))
-                                    .child("Cancel"),
+                                    .child(self.tr("Cancel", "取消")),
                             )
                             .child(
                                 div()
@@ -6502,7 +6561,7 @@ impl HiveApp {
                                     .on_click(cx.listener(|this, _event, window, cx| {
                                         this.commit_workspace(window, cx);
                                     }))
-                                    .child("Add"),
+                                    .child(self.tr("Add", "添加")),
                             ),
                     ),
             )
@@ -6537,7 +6596,10 @@ impl Render for HiveApp {
                 .items_center()
                 .justify_center()
                 .text_color(rgba(MUTED))
-                .child("No session. Press + New shell.")
+                .child(self.tr(
+                    "No session. Press + New shell.",
+                    "没有会话。按 + New shell 新建。",
+                ))
                 .into_any_element()
         };
 
@@ -6847,17 +6909,17 @@ fn parse_hex_color(value: &str) -> Option<u32> {
     u32::from_str_radix(&expanded, 16).ok()
 }
 
-fn field_label(text: &'static str) -> impl IntoElement {
+fn field_label_string(text: String) -> impl IntoElement {
     div().text_xs().text_color(rgba(0x667080)).child(text)
 }
 
 fn seg_button(
-    label: &'static str,
+    label: String,
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     div()
-        .id(SharedString::from(label))
+        .id(SharedString::from(label.clone()))
         .px_3()
         .py_1()
         .rounded_md()
