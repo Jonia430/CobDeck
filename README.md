@@ -114,7 +114,7 @@ hive-deck/
 
 > 为什么不用 WebView：Tauri/Electron 仍然把 HTML 终端塞进窗口，resize 重新排版仍由 xterm.js 负责；而且 Electron 体积与内存都不符合“轻量”。这里从窗口到 VT 都是原生代码。
 
-> 当前这台 Windows 机器上，`--release` 产物约 **14 MB**，启动后工作集约 **75 MB**；不是 Electron 那种“一个窗口几百 MB”。
+> 当前这台 Windows 机器上，`--release` 产物约 **15.5 MB**，启动后工作集约 **61 MB**；不是 Electron 那种“一个窗口几百 MB”。
 
 ### MSVC 工具链
 

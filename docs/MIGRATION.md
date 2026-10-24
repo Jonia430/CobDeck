@@ -16,7 +16,7 @@
 | OSC 7501 / 133 / 等待正则 / activity / 状态机 | ✅ | `hive-agent` + session actor |
 | Agent 自动识别（Enter 命令行） | ✅ | `hive-agent` + session actor |
 | 工作区（本地） | ✅ | `hive-workspace` + sidebar |
-| 工作区（SSH） | ⏳ | `hive-workspace` + `SshControl` |
+| 工作区（SSH） | N/A | 旧 Web 本身运行在 SSH 隧道后的服务端；原生直接用 SSH pane 的远程 root 提供远程文件/Git/Agent |
 | 布局持久化 / 启动恢复（本地 pane） | ✅ | `layouts.json` |
 | 窗口尺寸持久化 / 布局启动恢复 | ✅ | `settings.json` + `layouts.json` |
 | SSH pane 布局恢复（公钥） | ✅ | `StoredSsh` + reconnect |
