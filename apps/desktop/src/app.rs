@@ -107,6 +107,13 @@ enum SettingsTab {
     About,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitRemote {
+    Fetch,
+    Pull,
+    Push,
+}
+
 #[derive(Clone, Debug)]
 struct ConflictState {
     current_etag: String,
@@ -343,6 +350,8 @@ pub struct HiveApp {
     git_status: Option<GitStatus>,
     git_error: Option<String>,
     git_message: Entity<TextField>,
+    git_branches: Vec<String>,
+    show_branches: bool,
     palette_open: bool,
     palette_input: Entity<TextField>,
     palette_query: String,
@@ -413,6 +422,8 @@ impl HiveApp {
             git_status: None,
             git_error: None,
             git_message,
+            git_branches: Vec::new(),
+            show_branches: false,
             palette_open: false,
             palette_input,
             palette_query: String::new(),
@@ -1456,6 +1467,7 @@ impl HiveApp {
         match GitRepo::new(root) {
             Ok(repo) => {
                 self.git_status = repo.status().ok();
+                self.git_branches = repo.branches().unwrap_or_default();
                 self.git_error = match self.git_status {
                     Some(_) => None,
                     None => Some("could not read git status".to_string()),
@@ -1475,6 +1487,7 @@ impl HiveApp {
             match repo.status() {
                 Ok(status) => {
                     self.git_status = Some(status);
+                    self.git_branches = repo.branches().unwrap_or_default();
                     self.git_error = None;
                 }
                 Err(error) => self.git_error = Some(error.to_string()),
@@ -1546,6 +1559,38 @@ impl HiveApp {
                 self.git_error = None;
             }
             Err(error) => self.git_error = Some(error),
+        }
+        self.refresh_git(cx);
+    }
+
+    fn switch_git_branch(&mut self, branch: String, cx: &mut Context<Self>) {
+        if let Some(repo) = self.git.as_ref() {
+            match repo.switch_branch(&branch) {
+                Ok(()) => {
+                    self.git_error = None;
+                    self.show_branches = false;
+                }
+                Err(error) => self.git_error = Some(error.to_string()),
+            }
+        }
+        self.refresh_git(cx);
+    }
+
+    fn git_remote(&mut self, action: GitRemote, cx: &mut Context<Self>) {
+        let Some(repo) = self.git.as_ref() else {
+            return;
+        };
+        let result = match action {
+            GitRemote::Fetch => repo.fetch(),
+            GitRemote::Pull => repo.pull(),
+            GitRemote::Push => repo.push(),
+        };
+        match result {
+            Ok(output) => {
+                let first = output.lines().next().unwrap_or("").trim();
+                self.git_error = (!first.is_empty()).then(|| first.to_string());
+            }
+            Err(error) => self.git_error = Some(error.to_string()),
         }
         self.refresh_git(cx);
     }
@@ -2457,9 +2502,15 @@ impl HiveApp {
                 .border_color(rgba(BORDER))
                 .child(
                     div()
+                        .id("git-branch")
                         .flex_1()
                         .text_sm()
                         .text_color(rgba(TEXT))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.show_branches = !this.show_branches;
+                            cx.notify();
+                        }))
                         .child(format!("⑂ {branch}")),
                 )
                 .when(ahead > 0, |this| {
@@ -2480,6 +2531,45 @@ impl HiveApp {
                 })
                 .child(
                     div()
+                        .id("git-fetch")
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgba(MUTED))
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgba(TEXT)))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.git_remote(GitRemote::Fetch, cx);
+                        }))
+                        .child("F"),
+                )
+                .child(
+                    div()
+                        .id("git-pull")
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgba(MUTED))
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgba(TEXT)))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.git_remote(GitRemote::Pull, cx);
+                        }))
+                        .child("P"),
+                )
+                .child(
+                    div()
+                        .id("git-push")
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgba(MUTED))
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgba(TEXT)))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.git_remote(GitRemote::Push, cx);
+                        }))
+                        .child("↑"),
+                )
+                .child(
+                    div()
                         .id("git-refresh")
                         .px_1()
                         .text_xs()
@@ -2492,6 +2582,36 @@ impl HiveApp {
                 )
                 .into_any_element(),
         );
+
+        if self.show_branches {
+            for candidate in &self.git_branches {
+                let is_current = candidate == &branch;
+                let candidate_name = candidate.clone();
+                rows.push(
+                    div()
+                        .id(SharedString::from(format!("git-branch-{candidate}")))
+                        .px_3()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .cursor_pointer()
+                        .when(is_current, |this| this.bg(rgba(0x1a2330)))
+                        .hover(|style| style.bg(rgba(0x151d27)))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.switch_git_branch(candidate_name.clone(), cx);
+                        }))
+                        .child(
+                            div()
+                                .text_color(rgba(if is_current { ACCENT } else { MUTED }))
+                                .child(if is_current { "●" } else { "○" }),
+                        )
+                        .child(div().text_color(rgba(TEXT)).child(candidate.clone()))
+                        .into_any_element(),
+                );
+            }
+        }
 
         rows.push(
             div()

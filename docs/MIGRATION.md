@@ -27,7 +27,8 @@
 | 终端鼠标选择 / 复制选中 / TUI 鼠标上报 | ✅ | `terminal_view` |
 | 终端内搜索 / 链接打开 / IME | ⏳ | UI |
 | Git（status/stage/unstage/commit/discard/diff） | ✅ | `hive-git` + right dock |
-| Git hunk stage / branch switch / fetch/pull/push / log | ⏳ | `hive-git` |
+| Git 分支切换 / fetch / pull / push | ✅ | `hive-git` |
+| Git hunk stage / 历史提交列表 | ⏳ | `hive-git` |
 | Settings（语言/字号/Agent 禁用/快捷键展示） | ✅ | `hive-config` |
 | 快捷键录制重绑 / 完整中英文文案 / 自定义 Agent 表单 | ⏳ | UI |
 | SSH 远程文件 / Git / 搜索 / Agent | ⏳ | `SshControl` + `WorkspaceFs` |

@@ -270,6 +270,31 @@ impl GitRepo {
         self.run(&["switch", "--", branch]).map(|_| ())
     }
 
+    pub fn fetch(&self) -> Result<String, GitError> {
+        self.run(&["fetch", "--prune", "--no-recurse-submodules"])
+    }
+
+    pub fn pull(&self) -> Result<String, GitError> {
+        self.run(&["pull", "--ff-only", "--no-rebase", "--no-edit"])
+    }
+
+    pub fn push(&self) -> Result<String, GitError> {
+        match self.run(&["push"]) {
+            Ok(output) => Ok(output),
+            Err(error) => {
+                let branch = self
+                    .run(&["rev-parse", "--abbrev-ref", "HEAD"])
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if branch.is_empty() || branch == "HEAD" {
+                    return Err(error);
+                }
+                self.run(&["push", "-u", "origin", &branch])
+            }
+        }
+    }
+
     pub fn log(&self, limit: usize) -> Result<Vec<GitCommit>, GitError> {
         let count = limit.clamp(1, 100).to_string();
         let output = self.run(&[
