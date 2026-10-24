@@ -587,6 +587,7 @@ pub struct HiveApp {
     recording_shortcut: Option<String>,
     last_window_size: Option<(f32, f32)>,
     last_window_save: Instant,
+    window_maximized: bool,
 }
 
 impl HiveApp {
@@ -675,6 +676,7 @@ impl HiveApp {
             recording_shortcut: None,
             last_window_size: None,
             last_window_save: Instant::now() - Duration::from_secs(1),
+            window_maximized: false,
         };
         if !app.restore_active_layout(window, cx) {
             app.spawn_local_tab(window, cx);
@@ -684,7 +686,6 @@ impl HiveApp {
         app.persist_state();
         app.persist_layouts();
         app.scan_agents(cx);
-        window.on_next_frame(|window, _cx| window.zoom_window());
         app
     }
 
@@ -7917,6 +7918,13 @@ impl HiveApp {
 
 impl Render for HiveApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.window_maximized {
+            if window.is_maximized() {
+                self.window_maximized = true;
+            } else {
+                window.zoom_window();
+            }
+        }
         self.remember_window_size(window);
         self.sync_palette(cx);
         let (root_width, root_height) = logical_window_size(window);
@@ -7926,9 +7934,12 @@ impl Render for HiveApp {
             }
         }
         if self.focus_editor_pending {
-            self.focus_editor_pending = false;
-            let focus = self.editor_focus.clone();
-            window.on_next_frame(move |window, _cx| window.focus(&focus));
+            if self.editor_focus.is_focused(window) {
+                self.focus_editor_pending = false;
+            } else {
+                let focus = self.editor_focus.clone();
+                window.on_next_frame(move |window, _cx| window.focus(&focus));
+            }
         }
 
         let active_root = self
