@@ -224,6 +224,8 @@ struct OpenFile {
     conflict: Option<ConflictState>,
     close_confirm: bool,
     remote: Option<RemoteFs>,
+    undo: Vec<(String, usize)>,
+    redo: Vec<(String, usize)>,
 }
 
 impl OpenFile {
@@ -246,6 +248,8 @@ impl OpenFile {
             conflict: None,
             close_confirm: false,
             remote: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
         }
     }
 
@@ -257,9 +261,30 @@ impl OpenFile {
                 .unwrap_or(""),
         )
         .to_string();
+        let mut abs_path = PathBuf::from(&content.abs_path);
+        let mut image = content.image;
+        if image && !content.bytes.is_empty() {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            content.path.hash(&mut hasher);
+            content.size.hash(&mut hasher);
+            let extension = std::path::Path::new(&content.path)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .filter(|extension| extension.chars().all(|ch| ch.is_ascii_alphanumeric()))
+                .unwrap_or("img");
+            let cache = std::env::temp_dir().join("hive-deck-remote");
+            let _ = std::fs::create_dir_all(&cache);
+            let cached = cache.join(format!("{}.{extension}", hasher.finish()));
+            if std::fs::write(&cached, &content.bytes).is_ok() {
+                abs_path = cached;
+            } else {
+                image = false;
+            }
+        }
         Self {
             path: content.path,
-            abs_path: PathBuf::from(&content.abs_path),
+            abs_path,
             original: content.text.clone(),
             text: content.text,
             etag: String::new(),
@@ -267,7 +292,7 @@ impl OpenFile {
             size: content.size,
             language,
             binary: content.binary,
-            image: content.image,
+            image,
             truncated: content.truncated,
             read_only: false,
             cursor: 0,
@@ -275,6 +300,8 @@ impl OpenFile {
             conflict: None,
             close_confirm: false,
             remote: Some(fs),
+            undo: Vec::new(),
+            redo: Vec::new(),
         }
     }
 
@@ -301,6 +328,8 @@ impl OpenFile {
             conflict: None,
             close_confirm: false,
             remote: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
         }
     }
 
@@ -3201,6 +3230,26 @@ impl HiveApp {
             cx.stop_propagation();
             return;
         }
+        if ctrl && keystroke.key.eq_ignore_ascii_case("z") {
+            if let Some(file) = self.active_file_mut() {
+                if keystroke.modifiers.shift {
+                    redo_edit(file);
+                } else {
+                    undo_edit(file);
+                }
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if ctrl && keystroke.key.eq_ignore_ascii_case("y") {
+            if let Some(file) = self.active_file_mut() {
+                redo_edit(file);
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if ctrl {
             cx.stop_propagation();
             return;
@@ -3239,21 +3288,25 @@ impl HiveApp {
             }
             "backspace" => {
                 if let Some((index, _)) = file.text[..file.cursor].char_indices().next_back() {
+                    push_undo(file);
                     file.text.remove(index);
                     file.cursor = index;
                 }
             }
             "enter" => {
+                push_undo(file);
                 file.text.insert(file.cursor, '\n');
                 file.cursor += 1;
             }
             "tab" => {
+                push_undo(file);
                 file.text.insert_str(file.cursor, "  ");
                 file.cursor += 2;
             }
             _ => {
                 if let Some(text) = &keystroke.key_char {
                     if !text.is_empty() && text.chars().all(|ch| !ch.is_control()) {
+                        push_undo(file);
                         file.text.insert_str(file.cursor, text);
                         file.cursor += text.len();
                     }
@@ -3285,6 +3338,7 @@ impl HiveApp {
             } else {
                 "·"
             };
+            let badge = self.git_badge(&path);
             rows.push(
                 div()
                     .id(SharedString::from(format!("file-{}", entry.path)))
@@ -3312,6 +3366,16 @@ impl HiveApp {
                             .text_color(rgba(if is_dir { 0x8b95a5 } else { 0x4f5b6a }))
                             .child(icon),
                     )
+                    .when(badge.is_some(), |this| {
+                        let (label, color) = badge.clone().unwrap_or_default();
+                        this.child(
+                            div()
+                                .w(px(10.0))
+                                .text_xs()
+                                .text_color(rgba(color))
+                                .child(label),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -3326,6 +3390,12 @@ impl HiveApp {
                 self.render_file_nodes(&node.children, depth + 1, rows, cx);
             }
         }
+    }
+
+    fn git_badge(&self, path: &str) -> Option<(String, u32)> {
+        let status = self.git_status.as_ref()?;
+        let file = status.files.iter().find(|file| file.path == path)?;
+        Some((file.label.clone(), git_label_color(&file.label)))
     }
 
     fn render_remote_nodes(
@@ -3346,6 +3416,7 @@ impl HiveApp {
             } else {
                 "·"
             };
+            let badge = self.git_badge(&path);
             rows.push(
                 div()
                     .id(SharedString::from(format!("remote-file-{path}")))
@@ -3373,6 +3444,16 @@ impl HiveApp {
                             .text_color(rgba(if is_dir { 0x8b95a5 } else { 0x4f5b6a }))
                             .child(icon),
                     )
+                    .when(badge.is_some(), |this| {
+                        let (label, color) = badge.clone().unwrap_or_default();
+                        this.child(
+                            div()
+                                .w(px(10.0))
+                                .text_xs()
+                                .text_color(rgba(color))
+                                .child(label),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -4372,7 +4453,7 @@ impl HiveApp {
             );
 
         let body = if file.binary {
-            if file.image && file.remote.is_none() {
+            if file.image {
                 div()
                     .flex_1()
                     .flex()
@@ -6980,6 +7061,37 @@ fn find_remote_node_mut<'a>(nodes: &'a mut [RemoteNode], path: &str) -> Option<&
         }
     }
     None
+}
+
+fn push_undo(file: &mut OpenFile) {
+    let snapshot = (file.text.clone(), file.cursor);
+    if file.undo.last() != Some(&snapshot) {
+        file.undo.push(snapshot);
+        if file.undo.len() > 100 {
+            file.undo.remove(0);
+        }
+    }
+    file.redo.clear();
+}
+
+fn undo_edit(file: &mut OpenFile) {
+    let Some((text, cursor)) = file.undo.pop() else {
+        return;
+    };
+    file.redo.push((file.text.clone(), file.cursor));
+    file.text = text;
+    file.cursor = cursor.min(file.text.len());
+    file.error = None;
+}
+
+fn redo_edit(file: &mut OpenFile) {
+    let Some((text, cursor)) = file.redo.pop() else {
+        return;
+    };
+    file.undo.push((file.text.clone(), file.cursor));
+    file.text = text;
+    file.cursor = cursor.min(file.text.len());
+    file.error = None;
 }
 
 fn line_offset(text: &str, line: usize) -> usize {

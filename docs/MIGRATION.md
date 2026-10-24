@@ -22,28 +22,29 @@
 | SSH pane 布局恢复（公钥） | ✅ | `StoredSsh` + reconnect |
 | 密码 SSH / 加密私钥自动恢复 | ⏳ | 需要凭据提示 |
 | 文件树（基础浏览/打开） | ✅ | `hive-fs` + right dock |
-| 原生编辑器（多 tab、保存、冲突、图片/二进制） | ✅ | `app.rs` editor |
+| 原生编辑器（多 tab、保存、冲突、图片/二进制、撤销/重做） | ✅ | `app.rs` editor |
 | 文件新建/重命名/删除 / 路径插入 | ✅ | `hive-fs` + FILES toolbar |
-| 文件拖拽 / 上传/下载 / Git 装饰 | ⏳ | UI |
+| 文件树 Git 装饰 | ✅ | status badges |
+| 文件拖拽 / 上传/下载 | ⏳ | UI |
 | 全文搜索 / 命令面板 | ✅ | `hive-search` + palette |
 | 终端鼠标选择 / 复制选中 / TUI 鼠标上报 | ✅ | `terminal_view` |
 | 终端内搜索（可见区域） / 链接 / IME | ✅ / ⏳ / ⏳ | `terminal_view` |
 | Git（status/stage/unstage/commit/discard/diff） | ✅ | `hive-git` + right dock |
 | Git 分支切换 / fetch / pull / push | ✅ | `hive-git` |
-| Git hunk stage / 历史提交列表 | ⏳ | `hive-git` |
 | Settings（语言/字号/Agent 禁用/快捷键展示） | ✅ | `hive-config` |
 | 核心 UI 中英文（主窗口/设置/对话框/文件/编辑器/Git/SSH） | ✅ | `tr` |
 | 工具提示/诊断错误本地化 | ⏳ | 少量英文 |
-| 快捷键录制重绑 / 完整中英文文案 / 自定义 Agent 表单 | ⏳ | UI |
+| 快捷键录制重绑 / 完整错误文案本地化 | ⏳ | UI |
 | SSH 远程文件（SFTP 引擎 + e2e） | ✅ | `hive-remote` |
 | SSH 远程 FILES 浏览 / 打开 / 保存 | ✅ | `hive-remote` + app |
 | SSH 远程 Git 状态/暂存/提交/放弃/分支/远端 | ✅ | `git -C` over `SshControl::exec` |
 | SSH 远程文件操作（新建/目录/重命名/删除） | ✅ | `hive-remote` + app |
 | SSH 远程 Agent 发现/启动 | ✅ | `command -v` + SSH shell |
 | Git 提交历史 / 单提交 diff | ✅ | `git show` |
+| Git hunk 级 stage | ⏳ | UI + apply patch |
 | 自定义 Agent 注册 | ✅ | Settings → Agents |
 | SSH 远程全文搜索（`?query`） | ✅ | `grep -RInF` over exec |
-| SSH 远程图片预览 | ⏳ | SFTP bytes UI |
+| SSH 远程图片预览 | ✅ | SFTP bytes + local cache |
 
 ## 不可丢的语义（来自旧实现）
 
