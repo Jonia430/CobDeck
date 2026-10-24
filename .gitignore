@@ -1,0 +1,9 @@
+node_modules/
+.pnpm-store/
+web/dist/
+.hive/
+.hive-data/
+.scratch/
+*.log
+*.tmp
+.DS_Store

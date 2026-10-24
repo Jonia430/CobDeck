@@ -1,0 +1,55 @@
+import { Minus, Plus, Wifi, WifiOff } from 'lucide-react';
+import { activeWorkspace, useApp } from '../store';
+
+export function StatusBar() {
+  const socket = useApp((s) => s.socket);
+  const info = useApp((s) => s.info);
+  const workspace = useApp((s) => activeWorkspace(s));
+  const sessions = useApp((s) => s.sessions);
+  const prefixActive = useApp((s) => s.prefixActive);
+  const fontSize = useApp((s) => s.fontSize);
+  const setFontSize = useApp((s) => s.setFontSize);
+  const editor = useApp((s) => s.editor);
+
+  const working = sessions.filter((s) => s.status === 'working' || s.status === 'thinking').length;
+  const waiting = sessions.filter((s) => s.status === 'waiting' || s.status === 'blocked').length;
+
+  return (
+    <footer className="statusbar">
+      <div className="status-left">
+        <span className={`socket-dot ${socket}`}>{socket === 'online' ? <Wifi size={11} /> : <WifiOff size={11} />}</span>
+        <span className="mono">{info?.hostname || 'offline'}</span>
+        <span className="status-sep">/</span>
+        <span className="mono status-path" title={workspace?.root}>
+          {workspace?.root || 'no workspace'}
+        </span>
+      </div>
+      <div className="status-center">
+        {prefixActive ? (
+          <span className="prefix-hint">
+            <kbd>Ctrl+B</kbd> 前缀已激活 — 按 <kbd>%</kbd> <kbd>&quot;</kbd> <kbd>x</kbd> <kbd>c</kbd>
+          </span>
+        ) : (
+          <span>
+            <kbd>Ctrl+B</kbd> 窗格 · <kbd>Ctrl+K</kbd> 命令 · 拖动文件插入路径
+          </span>
+        )}
+      </div>
+      <div className="status-right">
+        {editor ? <span className="status-chip">{editor.kind === 'diff' ? 'DIFF' : editor.readonly ? 'READ' : 'EDIT'}</span> : null}
+        {waiting ? <span className="status-chip attention">{waiting} 待确认</span> : null}
+        {working ? <span className="status-chip live">{working} 运行中</span> : null}
+        <span className="font-controls">
+          <button className="icon-btn tiny" title="缩小字号" onClick={() => setFontSize(fontSize - 1)}>
+            <Minus size={11} />
+          </button>
+          <span className="mono font-size">{fontSize}px</span>
+          <button className="icon-btn tiny" title="放大字号" onClick={() => setFontSize(fontSize + 1)}>
+            <Plus size={11} />
+          </button>
+        </span>
+        <span className="status-version mono">v{info?.version || '0.1.0'}</span>
+      </div>
+    </footer>
+  );
+}

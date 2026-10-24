@@ -1,0 +1,206 @@
+/**
+ * Shared wire types between the Hive server and the browser client.
+ * Keep this file dependency-free so both sides can import it.
+ */
+
+export type SessionStatus =
+  | 'starting'
+  | 'working'
+  | 'thinking'
+  | 'waiting'
+  | 'blocked'
+  | 'idle'
+  | 'exited'
+  | 'error';
+
+export interface ServerInfo {
+  name: string;
+  version: string;
+  hostname: string;
+  platform: NodeJS.Platform;
+  arch: string;
+  node: string;
+  cwd: string;
+  home: string;
+  shell: string;
+  git: string | null;
+  remote: boolean;
+  startedAt: number;
+  stateDir: string;
+}
+
+export interface Workspace {
+  id: string;
+  name: string;
+  /** Absolute path on the machine running the agent server. */
+  root: string;
+  createdAt: number;
+  sessionCount?: number;
+}
+
+export interface SessionMeta {
+  id: string;
+  workspaceId: string;
+  name: string;
+  /** Command injected into the interactive shell, empty for a plain shell. */
+  command: string;
+  /** Absolute cwd on the server. */
+  cwd: string;
+  cwdRel: string;
+  shell: string;
+  createdAt: number;
+  status: SessionStatus;
+  statusSince: number;
+  lastOutputAt: number;
+  lastInputAt: number;
+  bytesOut: number;
+  title: string | null;
+  currentTask: string | null;
+  exitCode: number | null;
+  pid: number | null;
+  cols: number;
+  rows: number;
+  activity: number[];
+  /** Set when the process is gone but the record is kept for restart. */
+  endedAt: number | null;
+}
+
+export type LayoutNode =
+  | { type: 'leaf'; id: string; sessionId: string }
+  | {
+      type: 'split';
+      id: string;
+      dir: 'row' | 'col';
+      ratio: number;
+      a: LayoutNode;
+      b: LayoutNode;
+    };
+
+export interface LayoutTab {
+  id: string;
+  title: string;
+  root: LayoutNode | null;
+}
+
+export interface WorkspaceLayout {
+  workspaceId: string;
+  tabs: LayoutTab[];
+  activeTabId: string | null;
+}
+
+export type GitChangeKind =
+  | 'modified'
+  | 'added'
+  | 'deleted'
+  | 'renamed'
+  | 'copied'
+  | 'untracked'
+  | 'conflicted'
+  | 'ignored';
+
+export interface GitFile {
+  path: string;
+  absPath: string;
+  origPath?: string;
+  index: string;
+  worktree: string;
+  staged: boolean;
+  unstaged: boolean;
+  kind: GitChangeKind;
+  label: string;
+}
+
+export interface GitStatus {
+  isRepo: boolean;
+  root: string | null;
+  branch: string | null;
+  ahead: number;
+  behind: number;
+  files: GitFile[];
+  error?: string;
+}
+
+export interface GitDiff {
+  path: string;
+  staged: boolean;
+  diff: string;
+  binary: boolean;
+  truncated: boolean;
+}
+
+export interface FsEntry {
+  name: string;
+  /** Path relative to the workspace root, POSIX separators. */
+  path: string;
+  /** Absolute path on the agent host. */
+  absPath: string;
+  /** Path quoted for insertion into the session shell (server-computed). */
+  shellPath: string;
+  type: 'file' | 'dir' | 'symlink';
+  size: number | null;
+  mtime: number | null;
+  git: string | null;
+  hasChildren: boolean;
+}
+
+export interface FsList {
+  path: string;
+  absPath: string;
+  entries: FsEntry[];
+  truncated: boolean;
+  ignored: boolean;
+}
+
+export interface FileContent {
+  path: string;
+  absPath: string;
+  text: string;
+  etag: string;
+  mtime: number;
+  size: number;
+  language: string;
+  binary: boolean;
+  image: boolean;
+  truncated: boolean;
+  lineCount: number;
+}
+
+export interface FindResult {
+  path: string;
+  absPath: string;
+  shellPath: string;
+  name: string;
+  dir: string;
+  type: 'file' | 'dir';
+}
+
+/* ------------------------------- WebSocket ------------------------------- */
+
+export type TermClientMessage =
+  | { t: 'attach'; cols: number; rows: number }
+  | { t: 'input'; data: string }
+  | { t: 'resize'; cols: number; rows: number }
+  | { t: 'ping' };
+
+export type TermServerMessage =
+  | { t: 'snapshot'; data: string; cols: number; rows: number; meta: SessionMeta }
+  | { t: 'data'; data: string }
+  | { t: 'reset' }
+  | { t: 'status'; meta: SessionMeta }
+  | { t: 'exit'; code: number | null; signal?: string | null; meta: SessionMeta }
+  | { t: 'error'; message: string };
+
+export type EventMessage =
+  | { t: 'session:created'; session: SessionMeta }
+  | { t: 'session:update'; session: SessionMeta }
+  | { t: 'session:removed'; sessionId: string; workspaceId: string }
+  | { t: 'workspace:created'; workspace: Workspace }
+  | { t: 'workspace:removed'; workspaceId: string }
+  | { t: 'layout:update'; layout: WorkspaceLayout }
+  | { t: 'hello'; serverTime: number };
+
+export interface ApiErrorBody {
+  error: string;
+  code?: string;
+  [key: string]: unknown;
+}

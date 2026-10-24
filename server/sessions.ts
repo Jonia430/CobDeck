@@ -1,0 +1,567 @@
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { spawn as spawnPty, type IPty } from 'node-pty';
+import type { SessionMeta, SessionStatus, TermServerMessage } from '../shared/types.ts';
+import { config } from './config.ts';
+import type { PersistedSession, Store } from './state.ts';
+import { StatusTracker } from './status.ts';
+import {
+  HttpError,
+  clamp,
+  detectShellKind,
+  findGit,
+  isInside,
+  normalizeRel,
+  resolveInWorkspace,
+  rid,
+  whichSync,
+} from './util.ts';
+
+const require = createRequire(import.meta.url);
+// @xterm/headless and the serialize addon ship CJS bundles whose named exports
+// are not statically detectable by Node's ESM loader, so load them via require.
+const { Terminal: HeadlessTerminal } = require('@xterm/headless') as {
+  Terminal: new (options: Record<string, unknown>) => any;
+};
+const { SerializeAddon: SerializeAddonCtor } = require('@xterm/addon-serialize') as {
+  SerializeAddon: new () => any;
+};
+
+export interface TermConnection {
+  send(message: TermServerMessage): void;
+}
+
+export interface SessionHooks {
+  onUpdate(meta: SessionMeta): void;
+  onRemoved(id: string, workspaceId: string): void;
+}
+
+interface ShellSpec {
+  file: string;
+  args: string[];
+  kind: 'posix' | 'powershell' | 'cmd';
+}
+
+function resolveShell(): ShellSpec {
+  const configured = config.shell;
+  const candidates: string[] = [];
+  if (process.platform === 'win32') {
+    candidates.push(configured, 'pwsh.exe', 'powershell.exe', 'cmd.exe');
+  } else {
+    candidates.push(configured, '/bin/bash', '/bin/zsh', '/bin/sh');
+  }
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const resolved = path.isAbsolute(candidate)
+      ? candidate
+      : whichSync(candidate) || (process.platform === 'win32' ? whichSync(candidate.replace(/\.exe$/i, '')) : null);
+    if (!resolved) continue;
+    const kind = detectShellKind(resolved);
+    if (kind === 'powershell') return { file: resolved, args: ['-NoLogo'], kind };
+    if (kind === 'cmd') return { file: resolved, args: ['/Q'], kind };
+    return { file: resolved, args: [], kind };
+  }
+  throw new HttpError(500, '找不到可用的 shell', 'NO_SHELL');
+}
+
+function buildEnv(sessionId: string, workspaceRoot: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  const git = findGit();
+  const parts = [
+    path.dirname(process.execPath),
+    path.join(config.projectRoot, 'node_modules', '.bin'),
+    git ? path.dirname(git) : '',
+    env.PATH || '',
+  ].filter(Boolean);
+  env.PATH = parts.join(path.delimiter);
+  env.TERM = 'xterm-256color';
+  env.COLORTERM = 'truecolor';
+  env.TERM_PROGRAM = 'Hive';
+  env.TERM_PROGRAM_VERSION = config.version;
+  env.HIVE = '1';
+  env.HIVE_SESSION_ID = sessionId;
+  env.HIVE_WORKSPACE = workspaceRoot;
+  delete env.HIVE_TOKEN;
+  return env;
+}
+
+function defaultSessionName(command: string): string {
+  if (!command.trim()) return 'shell';
+  const first = command.trim().split(/\s+/)[0];
+  const base = path.basename(first).replace(/\.(exe|cmd|bat|ps1)$/i, '');
+  return base || 'agent';
+}
+
+function uniqueName(base: string, existing: Iterable<string>): string {
+  const used = new Set(existing);
+  if (!used.has(base)) return base;
+  let n = 2;
+  while (used.has(`${base} #${n}`)) n += 1;
+  return `${base} #${n}`;
+}
+
+export class Session {
+  readonly id: string;
+  readonly workspaceId: string;
+  readonly createdAt: number;
+  readonly workspaceRoot: string;
+  name: string;
+  readonly command: string;
+  readonly cwd: string;
+  readonly cwdRel: string;
+  cols: number;
+  rows: number;
+
+  private store: Store;
+  private hooks: SessionHooks;
+  private pty: IPty | null = null;
+  private term: any;
+  private serialize: any;
+  private tracker: StatusTracker;
+  private clients = new Set<TermConnection>();
+  private ring: string[] = [];
+  private ringSize = 0;
+  private readonly ringMax = 2 * 1024 * 1024;
+  private commandTimer: NodeJS.Timeout | null = null;
+  private disposed = false;
+  private dead: boolean;
+  private deadSince: number;
+  private shellSpec: ShellSpec | null = null;
+
+  constructor(record: PersistedSession, store: Store, hooks: SessionHooks, dead = false) {
+    this.id = record.id;
+    this.workspaceId = record.workspaceId;
+    this.name = record.name;
+    this.command = record.command;
+    this.cwdRel = record.cwdRel;
+    this.workspaceRoot = store.getWorkspace(record.workspaceId)?.root ?? config.seedRoot;
+    this.cwd = path.resolve(this.workspaceRoot, record.cwdRel || '.');
+    this.createdAt = record.createdAt;
+    this.cols = clamp(record.cols || 120, 20, 500);
+    this.rows = clamp(record.rows || 32, 5, 300);
+    this.store = store;
+    this.hooks = hooks;
+    this.dead = dead;
+    this.deadSince = Date.now();
+    this.term = new HeadlessTerminal({
+      cols: this.cols,
+      rows: this.rows,
+      scrollback: 5000,
+      allowProposedApi: true,
+    });
+    this.serialize = new SerializeAddonCtor();
+    this.term.loadAddon(this.serialize as never);
+    this.tracker = new StatusTracker(this.command, () => {
+      if (this.disposed) return;
+      const meta = this.meta();
+      this.hooks.onUpdate(meta);
+      this.broadcast({ t: 'status', meta });
+    });
+  }
+
+  isRunning(): boolean {
+    return !!this.pty && !this.disposed;
+  }
+
+  meta(): SessionMeta {
+    const snap = this.tracker.snapshot();
+    const isDead = this.dead || (!this.pty && snap.endedAt === null);
+    return {
+      id: this.id,
+      workspaceId: this.workspaceId,
+      name: this.name,
+      command: this.command,
+      cwd: this.cwd,
+      cwdRel: this.cwdRel,
+      shell: this.shellSpec?.file || config.shell,
+      createdAt: this.createdAt,
+      status: (isDead ? 'exited' : snap.status) as SessionStatus,
+      statusSince: isDead ? this.deadSince : snap.statusSince,
+      lastOutputAt: isDead ? 0 : snap.lastOutputAt,
+      lastInputAt: snap.lastInputAt,
+      bytesOut: snap.bytesOut,
+      title: snap.title,
+      currentTask: snap.currentTask,
+      exitCode: isDead ? null : snap.exitCode,
+      pid: this.pty?.pid ?? null,
+      cols: this.cols,
+      rows: this.rows,
+      activity: isDead ? new Array(snap.activity.length).fill(0) : snap.activity,
+      endedAt: isDead ? this.deadSince : snap.endedAt,
+    };
+  }
+
+  start(): void {
+    if (this.disposed) throw new HttpError(410, '会话已关闭', 'DISPOSED');
+    const spec = resolveShell();
+    this.shellSpec = spec;
+    let child: IPty;
+    try {
+      child = spawnPty(spec.file, spec.args, {
+        name: 'xterm-256color',
+        cols: this.cols,
+        rows: this.rows,
+        cwd: this.cwd,
+        env: buildEnv(this.id, this.workspaceRoot),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new HttpError(400, `无法启动终端: ${message}`, 'SPAWN_FAILED');
+    }
+    this.pty = child;
+    this.dead = false;
+    this.tracker.reset(this.command);
+    child.onData((data) => this.onData(data));
+    child.onExit(({ exitCode }) => this.onExit(exitCode));
+    if (this.command.trim()) {
+      const delay = spec.kind === 'posix' ? 280 : 480;
+      this.commandTimer = setTimeout(() => {
+        this.commandTimer = null;
+        if (this.pty && !this.disposed) {
+          try {
+            this.pty.write(this.command + '\r');
+          } catch {
+            /* process may have exited */
+          }
+        }
+      }, delay);
+    }
+  }
+
+  private onData(data: string): void {
+    if (this.disposed) return;
+    this.appendRing(data);
+    try {
+      this.term.write(data);
+    } catch {
+      /* headless terminal may be disposed */
+    }
+    this.tracker.feed(data);
+    this.broadcast({ t: 'data', data });
+  }
+
+  private onExit(code: number): void {
+    if (this.disposed) return;
+    this.pty = null;
+    if (this.commandTimer) {
+      clearTimeout(this.commandTimer);
+      this.commandTimer = null;
+    }
+    this.tracker.exit(code);
+    const meta = this.meta();
+    this.hooks.onUpdate(meta);
+    this.broadcast({ t: 'exit', code, meta });
+  }
+
+  private appendRing(data: string): void {
+    this.ring.push(data);
+    this.ringSize += data.length;
+    while (this.ringSize > this.ringMax && this.ring.length > 1) {
+      const removed = this.ring.shift()!;
+      this.ringSize -= removed.length;
+    }
+  }
+
+  private ringText(): string {
+    return this.ring.join('');
+  }
+
+  addClient(conn: TermConnection): () => void {
+    this.clients.add(conn);
+    return () => this.clients.delete(conn);
+  }
+
+  private broadcast(message: TermServerMessage): void {
+    for (const client of this.clients) {
+      try {
+        client.send(message);
+      } catch {
+        this.clients.delete(client);
+      }
+    }
+  }
+
+  async snapshot(cols: number, rows: number): Promise<{ data: string; cols: number; rows: number }> {
+    this.cols = clamp(Math.round(cols), 20, 500);
+    this.rows = clamp(Math.round(rows), 5, 300);
+    try {
+      this.term.resize(this.cols, this.rows);
+    } catch {
+      /* ignore */
+    }
+    const applyPtySize = () => {
+      if (!this.pty) return;
+      try {
+        this.pty.resize(this.cols, this.rows);
+      } catch {
+        /* ignore */
+      }
+    };
+    applyPtySize();
+
+    type Serialized = { data: string; cols: number; rows: number };
+    const fallback = (): Serialized => ({ data: this.ringText(), cols: this.cols, rows: this.rows });
+    const serializeNow = (): Serialized => {
+      try {
+        const data = this.serialize.serialize({ scrollback: 2000 });
+        return { data: data || this.ringText(), cols: this.cols, rows: this.rows };
+      } catch {
+        return fallback();
+      }
+    };
+    return await new Promise<Serialized>((resolve) => {
+      let settled = false;
+      const finish = (value: Serialized) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish(serializeNow()), 700);
+      try {
+        this.term.write('', () => finish(serializeNow()));
+      } catch {
+        finish(serializeNow());
+      }
+    });
+  }
+
+  writeInput(data: string): boolean {
+    if (!this.pty || this.disposed) return false;
+    if (typeof data !== 'string' || !data.length) return true;
+    if (data.length > 256 * 1024) throw new HttpError(413, '输入过大', 'PAYLOAD_TOO_LARGE');
+    this.pty.write(data);
+    this.tracker.input();
+    return true;
+  }
+
+  resize(cols: number, rows: number): void {
+    const c = clamp(Math.round(cols), 20, 500);
+    const r = clamp(Math.round(rows), 5, 300);
+    if (c === this.cols && r === this.rows) return;
+    this.cols = c;
+    this.rows = r;
+    try {
+      this.term.resize(c, r);
+    } catch {
+      /* ignore */
+    }
+    if (this.pty) {
+      try {
+        this.pty.resize(c, r);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  tick(): void {
+    if (this.disposed) return;
+    this.tracker.tick();
+  }
+
+  rename(name: string): SessionMeta {
+    const trimmed = name.trim().slice(0, 80);
+    if (!trimmed) throw new HttpError(400, '名称不能为空', 'BAD_NAME');
+    this.name = trimmed;
+    const record = this.record();
+    this.store.upsertSession(record);
+    const meta = this.meta();
+    this.hooks.onUpdate(meta);
+    return meta;
+  }
+
+  async restart(): Promise<SessionMeta> {
+    if (this.disposed) throw new HttpError(410, '会话已关闭', 'DISPOSED');
+    if (this.pty) {
+      try {
+        this.pty.kill();
+      } catch {
+        /* ignore */
+      }
+      this.pty = null;
+    }
+    if (this.commandTimer) {
+      clearTimeout(this.commandTimer);
+      this.commandTimer = null;
+    }
+    this.ring = [];
+    this.ringSize = 0;
+    try {
+      this.term.reset();
+    } catch {
+      /* ignore */
+    }
+    this.broadcast({ t: 'reset' });
+    this.start();
+    const meta = this.meta();
+    this.hooks.onUpdate(meta);
+    return meta;
+  }
+
+  record(): PersistedSession {
+    return {
+      id: this.id,
+      workspaceId: this.workspaceId,
+      name: this.name,
+      command: this.command,
+      cwdRel: this.cwdRel,
+      shell: this.shellSpec?.file || config.shell,
+      createdAt: this.createdAt,
+      cols: this.cols,
+      rows: this.rows,
+    };
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    if (this.commandTimer) clearTimeout(this.commandTimer);
+    this.commandTimer = null;
+    if (this.pty) {
+      try {
+        this.pty.kill();
+      } catch {
+        /* ignore */
+      }
+      this.pty = null;
+    }
+    this.clients.clear();
+    try {
+      this.term.dispose();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export class SessionManager {
+  private sessions = new Map<string, Session>();
+  private ticker: NodeJS.Timeout | null = null;
+  private store: Store;
+  private hooks: SessionHooks;
+
+  constructor(store: Store, hooks: SessionHooks) {
+    this.store = store;
+    this.hooks = hooks;
+  }
+
+  init(): void {
+    for (const record of this.store.listPersistedSessions()) {
+      const session = new Session(record, this.store, this.hooks, true);
+      this.sessions.set(session.id, session);
+    }
+    this.ticker = setInterval(() => {
+      for (const session of this.sessions.values()) session.tick();
+    }, 1000);
+    this.ticker.unref?.();
+  }
+
+  list(workspaceId?: string): SessionMeta[] {
+    return [...this.sessions.values()]
+      .filter((s) => !workspaceId || s.workspaceId === workspaceId)
+      .map((s) => s.meta())
+      .sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  get(id: string): Session | undefined {
+    return this.sessions.get(id);
+  }
+
+  countFor(workspaceId: string): number {
+    let n = 0;
+    for (const s of this.sessions.values()) if (s.workspaceId === workspaceId) n += 1;
+    return n;
+  }
+
+  async create(input: {
+    workspaceId: string;
+    name?: string;
+    command?: string;
+    cwdRel?: string;
+    cols?: number;
+    rows?: number;
+  }): Promise<SessionMeta> {
+    const workspace = this.store.getWorkspace(input.workspaceId);
+    if (!workspace) throw new HttpError(404, '工作区不存在', 'WORKSPACE_MISSING');
+    const command = (input.command || '').trim();
+    if (command.length > 2000) throw new HttpError(400, '命令过长', 'BAD_COMMAND');
+    const resolved = await resolveInWorkspace(workspace.root, input.cwdRel || '', { mustExist: true });
+    const stat = await fsp.stat(resolved.abs);
+    if (!stat.isDirectory()) throw new HttpError(400, '工作目录不是目录', 'BAD_CWD');
+    if (!isInside(workspace.root, resolved.abs)) throw new HttpError(403, '工作目录越界', 'BAD_CWD');
+
+    const base = (input.name || '').trim() || defaultSessionName(command);
+    const existingNames = [...this.sessions.values()].map((s) => s.name);
+    const record: PersistedSession = {
+      id: rid('s'),
+      workspaceId: workspace.id,
+      name: uniqueName(base.slice(0, 80), existingNames),
+      command,
+      cwdRel: normalizeRel(input.cwdRel || ''),
+      shell: config.shell,
+      createdAt: Date.now(),
+      cols: clamp(Math.round(input.cols || 120), 20, 500),
+      rows: clamp(Math.round(input.rows || 32), 5, 300),
+    };
+    const session = new Session(record, this.store, this.hooks);
+    try {
+      session.start();
+    } catch (err) {
+      session.dispose();
+      throw err;
+    }
+    this.sessions.set(session.id, session);
+    this.store.upsertSession(record);
+    const meta = session.meta();
+    this.hooks.onUpdate(meta);
+    return meta;
+  }
+
+  async restart(id: string): Promise<SessionMeta> {
+    const session = this.sessions.get(id);
+    if (!session) throw new HttpError(404, '会话不存在', 'NOT_FOUND');
+    return await session.restart();
+  }
+
+  rename(id: string, name: string): SessionMeta {
+    const session = this.sessions.get(id);
+    if (!session) throw new HttpError(404, '会话不存在', 'NOT_FOUND');
+    return session.rename(name);
+  }
+
+  kill(id: string): SessionMeta {
+    const session = this.sessions.get(id);
+    if (!session) throw new HttpError(404, '会话不存在', 'NOT_FOUND');
+    if (session.isRunning()) {
+      session.dispose();
+      // Keep the record visible as an exited session by constructing a dead shell.
+      const replacement = new Session(session.record(), this.store, this.hooks, true);
+      this.sessions.set(id, replacement);
+      const meta = replacement.meta();
+      this.hooks.onUpdate(meta);
+      return meta;
+    }
+    return session.meta();
+  }
+
+  remove(id: string): { workspaceId: string } {
+    const session = this.sessions.get(id);
+    if (!session) throw new HttpError(404, '会话不存在', 'NOT_FOUND');
+    const workspaceId = session.workspaceId;
+    session.dispose();
+    this.sessions.delete(id);
+    this.store.removeSession(id);
+    this.store.removeSessionFromLayouts(id);
+    this.hooks.onRemoved(id, workspaceId);
+    return { workspaceId };
+  }
+
+  disposeAll(): void {
+    if (this.ticker) clearInterval(this.ticker);
+    this.ticker = null;
+    for (const session of this.sessions.values()) session.dispose();
+    this.sessions.clear();
+  }
+}

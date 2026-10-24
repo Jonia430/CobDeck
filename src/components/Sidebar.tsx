@@ -1,0 +1,257 @@
+import { useMemo } from 'react';
+import {
+  ChevronRight,
+  Copy,
+  FolderPlus,
+  MoreHorizontal,
+  Pencil,
+  Play,
+  Plus,
+  Power,
+  RotateCcw,
+  Server,
+  SquareTerminal,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type { SessionMeta, Workspace } from '@shared/types';
+import { findLeaf, findPaneForSession, sessionForPane, useApp } from '../store';
+import { STATUS, ago, duration, shortDuration } from '../lib/format';
+import { ActivityBars, StatusDot, useNow } from './common';
+import { MenuButton } from './Menu';
+
+export function Sidebar() {
+  const open = useApp((s) => s.sidebarOpen);
+  const info = useApp((s) => s.info);
+  const workspaces = useApp((s) => s.workspaces);
+  const activeWorkspaceId = useApp((s) => s.activeWorkspaceId);
+  const sessions = useApp((s) => s.sessions);
+  const selectWorkspace = useApp((s) => s.selectWorkspace);
+  const openDialog = useApp((s) => s.openDialog);
+  const activeSessionId = useApp((s) => {
+    if (!s.activePaneId || !s.layout) return null;
+    for (const tab of s.layout.tabs) {
+      const leaf = findLeaf(tab.root, s.activePaneId);
+      if (leaf) return leaf.sessionId;
+    }
+    return null;
+  });
+
+  if (!open) return null;
+
+  return (
+    <aside className="sidebar">
+      <div className="sidebar-section workspaces-section">
+        <div className="section-head">
+          <span>工作区</span>
+          <button className="mini-btn" title="添加工作区" onClick={() => openDialog('add-workspace')}>
+            <FolderPlus size={13} />
+          </button>
+        </div>
+        <div className="workspace-list">
+          {workspaces.map((workspace) => (
+            <WorkspaceRow
+              key={workspace.id}
+              workspace={workspace}
+              active={workspace.id === activeWorkspaceId}
+              sessions={workspace.id === activeWorkspaceId ? sessions : []}
+              onSelect={() => void selectWorkspace(workspace.id)}
+            />
+          ))}
+          {!workspaces.length ? (
+            <button className="workspace-add" onClick={() => openDialog('add-workspace')}>
+              <Plus size={13} /> 添加第一个工作区
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="sidebar-section agents-section">
+        <div className="section-head">
+          <span>Agents</span>
+          <span className="section-count">{sessions.length}</span>
+          <button className="mini-btn" title="新 Agent" onClick={() => openDialog('new-agent', { mode: 'tab' })}>
+            <Plus size={13} />
+          </button>
+        </div>
+        <div className="agent-list">
+          {sessions.map((session) => (
+            <AgentRow key={session.id} session={session} active={session.id === activeSessionId} />
+          ))}
+          {!sessions.length ? (
+            <div className="agents-empty">
+              还没有 Agent。
+              <button onClick={() => openDialog('new-agent', { mode: 'tab', dir: 'row' })}>
+                <Plus size={12} /> 新建一个
+              </button>
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="sidebar-foot">
+        <Server size={13} />
+        <div>
+          <div className="mono">{info?.hostname || '—'}</div>
+          <div className="sidebar-foot-hint">关闭浏览器后 Agent 继续运行</div>
+        </div>
+        <span className={`mini-led ${info?.remote ? 'remote' : ''}`} />
+      </div>
+    </aside>
+  );
+}
+
+function WorkspaceRow({
+  workspace,
+  active,
+  sessions,
+  onSelect,
+}: {
+  workspace: Workspace;
+  active: boolean;
+  sessions: SessionMeta[];
+  onSelect: () => void;
+}) {
+  const toast = useApp((s) => s.toast);
+  const removeWorkspace = useApp((s) => s.removeWorkspace);
+  const running = sessions.filter((s) => s.status === 'working' || s.status === 'thinking').length;
+  const blocked = sessions.filter((s) => s.status === 'blocked' || s.status === 'waiting').length;
+
+  return (
+    <div className={`workspace-row ${active ? 'active' : ''}`} onClick={onSelect} role="button" tabIndex={0}>
+      <span className="workspace-icon">
+        <SquareTerminal size={14} />
+      </span>
+      <span className="workspace-main">
+        <span className="workspace-name">{workspace.name}</span>
+        <span className="workspace-path mono">{workspace.root}</span>
+      </span>
+      <span className="workspace-meta">
+        {blocked > 0 ? <span className="count-badge alert">{blocked}</span> : null}
+        {running > 0 ? <span className="count-badge live">{running}</span> : null}
+        <span className="workspace-count">{sessions.length}</span>
+      </span>
+      <MenuButton
+        className="row-menu-btn"
+        title="工作区操作"
+        items={[
+          {
+            label: '复制路径',
+            icon: <Copy size={13} />,
+            onClick: () => {
+              void navigator.clipboard.writeText(workspace.root);
+              toast('success', '已复制工作区路径');
+            },
+          },
+          {
+            label: '移除工作区',
+            icon: <Trash2 size={13} />,
+            danger: true,
+            separator: true,
+            onClick: () => void removeWorkspace(workspace.id),
+          },
+        ]}
+      >
+        <MoreHorizontal size={14} />
+      </MenuButton>
+    </div>
+  );
+}
+
+function AgentRow({ session, active }: { session: SessionMeta; active: boolean }) {
+  const now = useNow(1000);
+  const openSession = useApp((s) => s.openSession);
+  const killSession = useApp((s) => s.killSession);
+  const restartSession = useApp((s) => s.restartSession);
+  const removeSession = useApp((s) => s.removeSession);
+  const renameSession = useApp((s) => s.renameSession);
+  const askConfirm = useApp((s) => s.askConfirm);
+  const toast = useApp((s) => s.toast);
+  const visible = useApp((s) => !!s.layout?.tabs.some((tab) => (tab.root ? findPaneForSession(tab.root, session.id) : false)));
+  const meta = STATUS[session.status];
+  const elapsed = session.endedAt ? session.endedAt - session.createdAt : now - session.createdAt;
+
+  const subtitle = useMemo(() => {
+    if (session.status === 'exited' || session.status === 'error') {
+      return session.exitCode === null ? '进程已结束' : `退出码 ${session.exitCode}`;
+    }
+    if (session.currentTask && session.currentTask !== session.command) return session.currentTask;
+    if (session.title && !/powershell|pwsh|cmd\.exe|bash/i.test(session.title)) return session.title;
+    return session.command || 'interactive shell';
+  }, [session]);
+
+  const rename = () => {
+    const value = window.prompt('重命名 Agent', session.name);
+    if (!value || value.trim() === session.name) return;
+    void renameSession(session.id, value.trim()).catch((err: unknown) => {
+      toast('error', err instanceof Error ? err.message : '重命名失败');
+    });
+  };
+
+  const kill = async () => {
+    const ok = await askConfirm({
+      title: `结束「${session.name}」的进程？`,
+      message: '正在运行的命令会被终止，会话记录会保留，之后可以重新启动。',
+      confirmLabel: '结束进程',
+      danger: true,
+    });
+    if (!ok) return;
+    void killSession(session.id).catch((err: unknown) => toast('error', err instanceof Error ? err.message : '操作失败'));
+  };
+
+  return (
+    <div
+      className={`agent-row ${active ? 'active' : ''} ${session.status === 'blocked' ? 'needs-attention' : ''}`}
+      onClick={() => void openSession(session.id)}
+      title={`${session.name}\n${session.cwd}\n${meta.description}`}
+    >
+      <div className="agent-leading">
+        <StatusDot status={session.status} size={8} />
+      </div>
+      <div className="agent-main">
+        <div className="agent-title-row">
+          <span className="agent-name">{session.name}</span>
+          {!visible ? <span className="agent-hidden" title="未在任何窗格中显示">hidden</span> : null}
+          <span className="agent-elapsed mono">{shortDuration(elapsed)}</span>
+        </div>
+        <div className="agent-sub">
+          <span className={`agent-status-label status-text-${session.status}`}>{meta.label}</span>
+          <span className="agent-sub-sep">·</span>
+          <span className="agent-task">{subtitle}</span>
+        </div>
+      </div>
+      <div className="agent-trailing">
+        <ActivityBars activity={session.activity} color={meta.color} />
+      </div>
+      <MenuButton
+        className="row-menu-btn agent-menu"
+        title="Agent 操作"
+        items={[
+          { label: '聚焦 / 打开', icon: <ChevronRight size={13} />, onClick: () => void openSession(session.id) },
+          { label: '重命名', icon: <Pencil size={13} />, onClick: rename },
+          {
+            label: '重新启动',
+            icon: <RotateCcw size={13} />,
+            disabled: session.status === 'working' || session.status === 'thinking',
+            onClick: () => void restartSession(session.id).catch(() => toast('error', '重启失败')),
+          },
+          {
+            label: '结束进程',
+            icon: <Power size={13} />,
+            disabled: session.status === 'exited' || session.status === 'error',
+            separator: true,
+            onClick: () => void kill(),
+          },
+          {
+            label: '移除会话',
+            icon: <X size={13} />,
+            danger: true,
+            onClick: () => void removeSession(session.id),
+          },
+        ]}
+      >
+        <MoreHorizontal size={14} />
+      </MenuButton>
+    </div>
+  );
+}
