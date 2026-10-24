@@ -25,7 +25,7 @@
 | 原生编辑器（多 tab、保存、冲突、图片/二进制、撤销/重做） | ✅ | `app.rs` editor |
 | 文件新建/重命名/删除 / 路径插入 | ✅ | `hive-fs` + FILES toolbar |
 | 文件树 Git 装饰 | ✅ | status badges |
-| 文件拖拽 | ⏳ | UI |
+| 文件拖拽（本地复制 / 远程上传） | ✅ | `on_drop` + `ExternalPaths` |
 | SSH 远程文件上传/下载 | ✅ | native picker + SFTP |
 | 全文搜索 / 命令面板 | ✅ | `hive-search` + palette |
 | 终端鼠标选择 / 复制选中 / TUI 鼠标上报 | ✅ | `terminal_view` |

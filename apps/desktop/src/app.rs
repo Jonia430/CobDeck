@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, CursorStyle, Entity, KeyDownEvent, MouseButton,
+    AnyElement, ClickEvent, Context, CursorStyle, Entity, ExternalPaths, KeyDownEvent, MouseButton,
     MouseClickEvent, PathPromptOptions, Render, Rgba, SharedString, Window, div, px, relative, rgb,
 };
 use hive_agent::{
@@ -2585,6 +2585,87 @@ impl HiveApp {
             });
         })
         .detach();
+    }
+
+    fn handle_dropped_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(fs) = self.active_remote() {
+            let selected = self.remote_tree.selected.clone().unwrap_or_default();
+            let directory = if !selected.is_empty() && self.remote_is_dir(&selected) {
+                selected
+            } else {
+                selected
+                    .rsplit_once('/')
+                    .map(|(parent, _)| parent.to_string())
+                    .unwrap_or_default()
+            };
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                for source in paths {
+                    let Some(name) = source.file_name().and_then(|name| name.to_str()) else {
+                        continue;
+                    };
+                    let target = if directory.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{directory}/{name}")
+                    };
+                    let Ok(bytes) = std::fs::read(&source) else {
+                        continue;
+                    };
+                    if fs.write_file(&target, &bytes).await.is_err() {
+                        let _ = tx.send(Err(target)).await;
+                        return;
+                    }
+                }
+                let _ = tx.send(Ok(())).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(()) => this.reload_remote_tree(cx),
+                        Err(path) => {
+                            this.remote_tree.error = Some(format!("upload failed: {path}"))
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        let Some(fs) = self.fs.as_ref() else {
+            return;
+        };
+        let root = fs.root().to_path_buf();
+        let mut copied = 0;
+        let mut error = None;
+        for source in paths {
+            let Some(name) = source.file_name() else {
+                continue;
+            };
+            let target = root.join(name);
+            if target.exists() {
+                error = Some(format!("already exists: {}", target.display()));
+                continue;
+            }
+            match std::fs::copy(&source, &target) {
+                Ok(_) => copied += 1,
+                Err(error_value) => error = Some(error_value.to_string()),
+            }
+        }
+        if copied > 0 {
+            self.reload_tree();
+        }
+        if let Some(error) = error {
+            self.file_tree.error = Some(error);
+        }
+        cx.notify();
     }
 
     fn download_remote_file(&mut self, cx: &mut Context<Self>) {
@@ -7307,6 +7388,15 @@ impl Render for HiveApp {
             .text_color(rgba(TEXT))
             .font_family("Segoe UI")
             .capture_key_down(cx.listener(Self::capture_key))
+            .on_drop::<ExternalPaths>({
+                let view = cx.entity().downgrade();
+                move |paths, _window, cx| {
+                    let paths = paths.paths().to_vec();
+                    let _ = view.update(cx, |this, cx| {
+                        this.handle_dropped_files(paths, cx);
+                    });
+                }
+            })
             .when(self.sidebar_open, |this| this.child(sidebar))
             .child(
                 div()
