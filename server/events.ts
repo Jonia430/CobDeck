@@ -25,10 +25,10 @@ export class EventHub {
     }
   }
 
-  closeAll(): void {
+  closeAll(code = 1000, reason = ''): void {
     for (const ws of this.clients) {
       try {
-        ws.close();
+        ws.close(code, reason);
       } catch {
         /* ignore */
       }

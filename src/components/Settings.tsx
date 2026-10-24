@@ -3,6 +3,7 @@ import {
   Bot,
   Check,
   Info,
+  KeyRound,
   Keyboard,
   RefreshCw,
   RotateCcw,
@@ -172,6 +173,30 @@ export function Settings() {
 function GeneralPage() {
   const settings = useApp((s) => s.settings);
   const updateSettings = useApp((s) => s.updateSettings);
+  const rotateToken = useApp((s) => s.rotateToken);
+  const askConfirm = useApp((s) => s.askConfirm);
+  const [rotating, setRotating] = useState(false);
+
+  const rotate = async () => {
+    const ok = await askConfirm({
+      title: t('轮换访问 token？'),
+      message: t(
+        '旧 token 会立即失效，当前终端和其他设备都会断开连接。其他设备需要重新输入新 token 才能继续使用。',
+      ),
+      confirmLabel: t('轮换 token'),
+      danger: true,
+    });
+    if (!ok) return;
+    setRotating(true);
+    try {
+      await rotateToken();
+    } catch (err) {
+      useApp.getState().toast('error', t('轮换 token 失败：{error}', { error: err instanceof Error ? err.message : String(err) }));
+    } finally {
+      setRotating(false);
+    }
+  };
+
   return (
     <section className="settings-page">
       <div className="settings-page-head">
@@ -210,6 +235,28 @@ function GeneralPage() {
               </button>
             );
           })}
+        </div>
+      </div>
+
+      <div className="settings-section-card auth-security-card">
+        <div className="settings-section-title">
+          <span>{t('访问 token')}</span>
+          <em>SECURITY</em>
+        </div>
+        <p className="settings-section-desc">
+          {t('token 等同于全部权限。如果怀疑泄露，轮换后旧 token 立即失效；当前设备会自动切换到新 token。')}
+        </p>
+        <div className="auth-rotate-row">
+          <div className="auth-rotate-meta">
+            <span className="auth-rotate-label">
+              <KeyRound size={13} /> {t('轮换 token')}
+            </span>
+            <span className="auth-rotate-hint">{t('其他设备会断开，需要用新 token 重新登录。')}</span>
+          </div>
+          <button className="ghost-btn auth-rotate-btn" type="button" disabled={rotating} onClick={() => void rotate()}>
+            {rotating ? <Spinner size={13} /> : <KeyRound size={13} />}
+            {rotating ? t('正在轮换…') : t('轮换 token')}
+          </button>
         </div>
       </div>
 

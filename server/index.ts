@@ -3,12 +3,13 @@ import fsp from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { handleApi, type ApiContext } from './api.ts';
+import { applySecurityHeaders, audit, checkRequestAuthority, clientIp } from './auth.ts';
 import { config } from './config.ts';
 import { EventHub } from './events.ts';
 import { SessionManager } from './sessions.ts';
 import { Store } from './state.ts';
 import { isInside, json, log, mimeFor } from './util.ts';
-import { setupWebSockets } from './ws.ts';
+import { closeAllWebSockets, setupWebSockets } from './ws.ts';
 
 const startedAt = Date.now();
 const store = new Store();
@@ -29,8 +30,44 @@ const ctx: ApiContext = { store, sessions, hub, startedAt };
 
 const server = http.createServer((req, res) => {
   void (async () => {
-    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-    if (url.pathname.startsWith('/api/')) {
+    applySecurityHeaders(res);
+    let url: URL;
+    try {
+      url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    } catch {
+      res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('bad request');
+      return;
+    }
+    const isApi = url.pathname.startsWith('/api/');
+    if (isApi) res.setHeader('cache-control', 'no-store');
+
+    const authorityError = checkRequestAuthority(req, {
+      remote: config.remote,
+      allowedOrigins: config.allowedOrigins,
+      listenHost: config.host,
+    });
+    if (authorityError) {
+      audit(
+        {
+          event: 'request.rejected',
+          result: 'denied',
+          ip: clientIp(req, config.trustProxy),
+          method: req.method,
+          path: url.pathname,
+          detail: authorityError,
+        },
+        [store.getToken()],
+      );
+      if (isApi) json(res, 403, { error: '请求来源不被允许', code: 'BAD_ORIGIN' });
+      else {
+        res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('forbidden');
+      }
+      return;
+    }
+
+    if (isApi) {
       const handled = await handleApi(req, res, url, ctx);
       if (!handled) json(res, 404, { error: '接口不存在', code: 'NOT_FOUND' });
       return;
@@ -44,6 +81,7 @@ const server = http.createServer((req, res) => {
 });
 
 const wss = setupWebSockets(server, store, sessions, hub);
+ctx.closeSockets = () => closeAllWebSockets(wss, hub);
 
 async function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<void> {
   if (req.method !== 'GET' && req.method !== 'HEAD') {

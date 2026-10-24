@@ -130,6 +130,7 @@ export interface AppState {
   boot: () => Promise<void>;
   login: (token: string) => Promise<void>;
   logout: () => void;
+  rotateToken: () => Promise<string>;
 
   connectEvents: () => void;
   refreshWorkspaces: () => Promise<void>;
@@ -450,6 +451,18 @@ export const useApp = create<AppState>()((set, get) => ({
       socket: 'offline',
       booting: false,
     });
+  },
+
+  async rotateToken() {
+    const response = await api<{ token?: string }>('/api/auth/rotate', { method: 'POST' });
+    const token = typeof response.token === 'string' ? response.token : '';
+    if (!token) throw new Error(t('服务器没有返回新 token'));
+    setToken(token);
+    // The server closed every WS connection. Reconnect the event stream with
+    // the new token now; terminal panes retry on their own and pick it up.
+    get().connectEvents();
+    get().toast('success', t('Token 已轮换，其他设备需要重新登录'));
+    return token;
   },
 
   connectEvents() {
