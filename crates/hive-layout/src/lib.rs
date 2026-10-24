@@ -1,0 +1,550 @@
+//! Tabs and recursive split-pane layout.
+//!
+//! This crate is deliberately UI-free: it is the single source of truth for
+//! which panes exist, how they are nested, and how much space each side gets.
+//! The GPUI layer renders it; sessions live in a separate pane runtime map.
+
+use serde::{Deserialize, Serialize};
+
+pub const MIN_RATIO: f32 = 0.12;
+pub const MAX_RATIO: f32 = 0.88;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitDirection {
+    /// Side by side (vertical divider, horizontal split).
+    Row,
+    /// Stacked (horizontal divider, vertical split).
+    Column,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PaneNode {
+    Leaf {
+        pane_id: String,
+    },
+    Split {
+        split_id: String,
+        direction: SplitDirection,
+        ratio: f32,
+        first: Box<PaneNode>,
+        second: Box<PaneNode>,
+    },
+}
+
+impl PaneNode {
+    pub fn leaf(pane_id: impl Into<String>) -> Self {
+        Self::Leaf {
+            pane_id: pane_id.into(),
+        }
+    }
+
+    pub fn is_leaf(&self) -> bool {
+        matches!(self, Self::Leaf { .. })
+    }
+
+    pub fn leaves(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        self.collect_leaves(&mut out);
+        out
+    }
+
+    fn collect_leaves<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            Self::Leaf { pane_id } => out.push(pane_id),
+            Self::Split { first, second, .. } => {
+                first.collect_leaves(out);
+                second.collect_leaves(out);
+            }
+        }
+    }
+
+    pub fn contains(&self, pane_id: &str) -> bool {
+        match self {
+            Self::Leaf { pane_id: id } => id == pane_id,
+            Self::Split { first, second, .. } => {
+                first.contains(pane_id) || second.contains(pane_id)
+            }
+        }
+    }
+
+    fn replace_leaf(&mut self, pane_id: &str, replacement: PaneNode) -> Option<()> {
+        match self {
+            Self::Leaf { pane_id: id } if id == pane_id => {
+                *self = replacement;
+                Some(())
+            }
+            Self::Leaf { .. } => None,
+            Self::Split { first, second, .. } => first
+                .replace_leaf(pane_id, replacement.clone())
+                .or_else(|| second.replace_leaf(pane_id, replacement)),
+        }
+    }
+
+    /// Remove a leaf from this subtree. The caller must ensure the node is a
+    /// split and contains the pane. A split left with a single child is
+    /// collapsed into that child.
+    fn remove_leaf(&mut self, pane_id: &str) -> bool {
+        let Self::Split { first, second, .. } = self else {
+            return false;
+        };
+        if first.contains(pane_id) {
+            if matches!(**first, Self::Leaf { .. }) {
+                let replacement = (**second).clone();
+                *self = replacement;
+            } else {
+                first.remove_leaf(pane_id);
+            }
+            true
+        } else if second.contains(pane_id) {
+            if matches!(**second, Self::Leaf { .. }) {
+                let replacement = (**first).clone();
+                *self = replacement;
+            } else {
+                second.remove_leaf(pane_id);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn find_split_mut(&mut self, split_id: &str) -> Option<&mut f32> {
+        match self {
+            Self::Leaf { .. } => None,
+            Self::Split {
+                split_id: id,
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                if id == split_id {
+                    return Some(ratio);
+                }
+                first
+                    .find_split_mut(split_id)
+                    .or_else(|| second.find_split_mut(split_id))
+            }
+        }
+    }
+
+    fn swap(&mut self, a: &str, b: &str) -> bool {
+        let Some(a_pos) = self.find_leaf_position(a) else {
+            return false;
+        };
+        let Some(b_pos) = self.find_leaf_position(b) else {
+            return false;
+        };
+        self.swap_positions(&a_pos, &b_pos);
+        true
+    }
+
+    fn find_leaf_position(&self, pane_id: &str) -> Option<Vec<bool>> {
+        fn walk(node: &PaneNode, target: &str, path: &mut Vec<bool>) -> bool {
+            match node {
+                PaneNode::Leaf { pane_id } => pane_id == target,
+                PaneNode::Split { first, second, .. } => {
+                    path.push(false);
+                    if walk(first, target, path) {
+                        return true;
+                    }
+                    path.pop();
+                    path.push(true);
+                    if walk(second, target, path) {
+                        return true;
+                    }
+                    path.pop();
+                    false
+                }
+            }
+        }
+        let mut path = Vec::new();
+        walk(self, pane_id, &mut path).then_some(path)
+    }
+
+    fn swap_positions(&mut self, a: &[bool], b: &[bool]) {
+        let a_id = self.leaf_at(a).map(ToOwned::to_owned);
+        let b_id = self.leaf_at(b).map(ToOwned::to_owned);
+        let (Some(a_id), Some(b_id)) = (a_id, b_id) else {
+            return;
+        };
+        self.set_leaf_at(a, &b_id);
+        self.set_leaf_at(b, &a_id);
+    }
+
+    fn leaf_at(&self, path: &[bool]) -> Option<&str> {
+        let mut node = self;
+        for go_right in path {
+            match node {
+                PaneNode::Split { first, second, .. } => {
+                    node = if *go_right { second } else { first };
+                }
+                PaneNode::Leaf { .. } => return None,
+            }
+        }
+        match node {
+            PaneNode::Leaf { pane_id } => Some(pane_id),
+            PaneNode::Split { .. } => None,
+        }
+    }
+
+    fn set_leaf_at(&mut self, path: &[bool], pane_id: &str) {
+        let mut node = self;
+        for (index, go_right) in path.iter().enumerate() {
+            match node {
+                PaneNode::Split { first, second, .. } => {
+                    node = if *go_right { second } else { first };
+                }
+                PaneNode::Leaf { .. } => return,
+            }
+            let _ = index;
+        }
+        if let PaneNode::Leaf { pane_id: id } = node {
+            *id = pane_id.to_string();
+        }
+    }
+
+    pub fn normalize(&mut self) {
+        match self {
+            Self::Leaf { .. } => {}
+            Self::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                *ratio = ratio.clamp(MIN_RATIO, MAX_RATIO);
+                first.normalize();
+                second.normalize();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TabLayout {
+    pub id: String,
+    pub title: String,
+    pub root: Option<PaneNode>,
+    #[serde(default)]
+    pub active_pane: Option<String>,
+}
+
+impl TabLayout {
+    pub fn new(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        pane_id: impl Into<String>,
+    ) -> Self {
+        let pane_id = pane_id.into();
+        Self {
+            id: id.into(),
+            title: title.into(),
+            root: Some(PaneNode::leaf(pane_id.clone())),
+            active_pane: Some(pane_id),
+        }
+    }
+
+    pub fn leaves(&self) -> Vec<&str> {
+        self.root.as_ref().map(PaneNode::leaves).unwrap_or_default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.root.is_none()
+    }
+
+    pub fn contains(&self, pane_id: &str) -> bool {
+        self.root
+            .as_ref()
+            .is_some_and(|root| root.contains(pane_id))
+    }
+
+    pub fn ensure_active_pane(&mut self) {
+        let leaves = self.leaves();
+        if leaves.is_empty() {
+            self.active_pane = None;
+            return;
+        }
+        if self
+            .active_pane
+            .as_ref()
+            .is_none_or(|active| !leaves.contains(&active.as_str()))
+        {
+            self.active_pane = Some(leaves[0].to_string());
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Layout {
+    pub tabs: Vec<TabLayout>,
+    #[serde(default)]
+    pub active_tab: Option<String>,
+}
+
+impl Layout {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn tab(&self, tab_id: &str) -> Option<&TabLayout> {
+        self.tabs.iter().find(|tab| tab.id == tab_id)
+    }
+
+    pub fn tab_mut(&mut self, tab_id: &str) -> Option<&mut TabLayout> {
+        self.tabs.iter_mut().find(|tab| tab.id == tab_id)
+    }
+
+    pub fn active(&self) -> Option<&TabLayout> {
+        self.active_tab
+            .as_deref()
+            .and_then(|id| self.tab(id))
+            .or_else(|| self.tabs.first())
+    }
+
+    pub fn active_mut(&mut self) -> Option<&mut TabLayout> {
+        let id = self
+            .active_tab
+            .clone()
+            .or_else(|| self.tabs.first().map(|tab| tab.id.clone()))?;
+        self.tab_mut(&id)
+    }
+
+    pub fn add_tab(&mut self, tab: TabLayout) -> bool {
+        if self.tabs.iter().any(|existing| existing.id == tab.id) {
+            return false;
+        }
+        self.active_tab = Some(tab.id.clone());
+        self.tabs.push(tab);
+        true
+    }
+
+    pub fn remove_tab(&mut self, tab_id: &str) -> Option<TabLayout> {
+        let index = self.tabs.iter().position(|tab| tab.id == tab_id)?;
+        let removed = self.tabs.remove(index);
+        if self.active_tab.as_deref() == Some(tab_id) {
+            self.active_tab = self
+                .tabs
+                .get(index.saturating_sub(1))
+                .or_else(|| self.tabs.first())
+                .map(|tab| tab.id.clone());
+        }
+        Some(removed)
+    }
+
+    pub fn activate_tab(&mut self, tab_id: &str) -> bool {
+        if self.tabs.iter().any(|tab| tab.id == tab_id) {
+            self.active_tab = Some(tab_id.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn rename_tab(&mut self, tab_id: &str, title: impl Into<String>) -> bool {
+        let title = title.into();
+        let title = title.trim();
+        if title.is_empty() {
+            return false;
+        }
+        if let Some(tab) = self.tab_mut(tab_id) {
+            tab.title = title.to_string();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn split_pane(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        direction: SplitDirection,
+        split_id: impl Into<String>,
+        new_pane_id: impl Into<String>,
+        ratio: f32,
+    ) -> bool {
+        let Some(tab) = self.tab_mut(tab_id) else {
+            return false;
+        };
+        let Some(root) = tab.root.as_mut() else {
+            return false;
+        };
+        let new_leaf = PaneNode::leaf(new_pane_id);
+        let replacement = PaneNode::Split {
+            split_id: split_id.into(),
+            direction,
+            ratio: ratio.clamp(MIN_RATIO, MAX_RATIO),
+            first: Box::new(PaneNode::leaf(pane_id)),
+            second: Box::new(new_leaf),
+        };
+        if root.replace_leaf(pane_id, replacement).is_none() {
+            return false;
+        }
+        tab.ensure_active_pane();
+        true
+    }
+
+    pub fn remove_pane(&mut self, tab_id: &str, pane_id: &str) -> bool {
+        let Some(tab) = self.tab_mut(tab_id) else {
+            return false;
+        };
+        let Some(root) = tab.root.as_mut() else {
+            return false;
+        };
+        if root.contains(pane_id) {
+            if matches!(root, PaneNode::Leaf { .. }) {
+                tab.root = None;
+            } else {
+                root.remove_leaf(pane_id);
+            }
+            tab.ensure_active_pane();
+            return true;
+        }
+        false
+    }
+
+    pub fn swap_panes(&mut self, tab_id: &str, a: &str, b: &str) -> bool {
+        if a == b {
+            return false;
+        }
+        let Some(tab) = self.tab_mut(tab_id) else {
+            return false;
+        };
+        let Some(root) = tab.root.as_mut() else {
+            return false;
+        };
+        if root.swap(a, b) {
+            tab.ensure_active_pane();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_ratio(&mut self, tab_id: &str, split_id: &str, ratio: f32) -> bool {
+        let Some(tab) = self.tab_mut(tab_id) else {
+            return false;
+        };
+        let Some(root) = tab.root.as_mut() else {
+            return false;
+        };
+        if let Some(value) = root.find_split_mut(split_id) {
+            *value = ratio.clamp(MIN_RATIO, MAX_RATIO);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_active_pane(&mut self, tab_id: &str, pane_id: &str) -> bool {
+        let Some(tab) = self.tab_mut(tab_id) else {
+            return false;
+        };
+        if !tab.contains(pane_id) {
+            return false;
+        }
+        tab.active_pane = Some(pane_id.to_string());
+        true
+    }
+
+    pub fn pane_tab(&self, pane_id: &str) -> Option<&TabLayout> {
+        self.tabs.iter().find(|tab| tab.contains(pane_id))
+    }
+
+    pub fn normalize(&mut self) {
+        for tab in &mut self.tabs {
+            if let Some(root) = tab.root.as_mut() {
+                root.normalize();
+            }
+            tab.ensure_active_pane();
+        }
+        if self
+            .active_tab
+            .as_deref()
+            .is_none_or(|id| self.tab(id).is_none())
+        {
+            self.active_tab = self.tabs.first().map(|tab| tab.id.clone());
+        }
+    }
+}
+
+/// Remove a leaf and collapse any split that is left with one child.
+/// (Kept as a private recursive helper on `PaneNode` above.)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout_with_tab() -> Layout {
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new("t1", "main", "p1"));
+        layout
+    }
+
+    #[test]
+    fn split_and_remove_collapses() {
+        let mut layout = layout_with_tab();
+        assert!(layout.split_pane("t1", "p1", SplitDirection::Row, "s1", "p2", 0.5));
+        let tab = layout.tab("t1").unwrap();
+        assert_eq!(tab.leaves(), vec!["p1", "p2"]);
+        assert_eq!(tab.active_pane.as_deref(), Some("p1"));
+
+        assert!(layout.remove_pane("t1", "p2"));
+        let tab = layout.tab("t1").unwrap();
+        assert_eq!(tab.leaves(), vec!["p1"]);
+        assert!(matches!(tab.root, Some(PaneNode::Leaf { .. })));
+
+        assert!(layout.remove_pane("t1", "p1"));
+        assert!(layout.tab("t1").unwrap().is_empty());
+        assert_eq!(layout.tab("t1").unwrap().active_pane, None);
+    }
+
+    #[test]
+    fn nested_split_remove_keeps_other_branch() {
+        let mut layout = layout_with_tab();
+        assert!(layout.split_pane("t1", "p1", SplitDirection::Row, "s1", "p2", 0.5));
+        assert!(layout.split_pane("t1", "p2", SplitDirection::Column, "s2", "p3", 0.5));
+        assert_eq!(layout.tab("t1").unwrap().leaves(), vec!["p1", "p2", "p3"]);
+        assert!(layout.remove_pane("t1", "p2"));
+        assert_eq!(layout.tab("t1").unwrap().leaves(), vec!["p1", "p3"]);
+        assert!(layout.remove_pane("t1", "p3"));
+        assert_eq!(layout.tab("t1").unwrap().leaves(), vec!["p1"]);
+    }
+
+    #[test]
+    fn swap_and_ratio() {
+        let mut layout = layout_with_tab();
+        assert!(layout.split_pane("t1", "p1", SplitDirection::Row, "s1", "p2", 0.5));
+        assert!(layout.set_ratio("t1", "s1", 0.9));
+        let tab = layout.tab("t1").unwrap();
+        match tab.root.as_ref().unwrap() {
+            PaneNode::Split { ratio, .. } => assert!((*ratio - MAX_RATIO).abs() < f32::EPSILON),
+            _ => panic!("expected split"),
+        }
+        assert!(layout.swap_panes("t1", "p1", "p2"));
+        assert_eq!(layout.tab("t1").unwrap().leaves(), vec!["p2", "p1"]);
+    }
+
+    #[test]
+    fn tab_management() {
+        let mut layout = layout_with_tab();
+        layout.add_tab(TabLayout::new("t2", "build", "p3"));
+        assert_eq!(layout.active_tab.as_deref(), Some("t2"));
+        assert!(layout.rename_tab("t2", "build 2"));
+        assert_eq!(layout.tab("t2").unwrap().title, "build 2");
+        let removed = layout.remove_tab("t2").unwrap();
+        assert_eq!(removed.id, "t2");
+        assert_eq!(layout.active_tab.as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn serde_roundtrip() {
+        let mut layout = layout_with_tab();
+        layout.split_pane("t1", "p1", SplitDirection::Column, "s1", "p2", 0.4);
+        let json = serde_json::to_string(&layout).unwrap();
+        let restored: Layout = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored, layout);
+    }
+}

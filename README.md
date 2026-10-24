@@ -51,6 +51,7 @@ hive-deck/
 │               ├── terminal_view.rs # 输入、滚动、剪贴板、焦点
 │               └── text_field.rs    # SSH 表单的轻量输入框
 ├── crates/
+│   ├── hive-layout/             # tab、递归 split、ratio、序列化
 │   ├── hive-term/               # 纯终端核心：VT、颜色、Frame、按键编码
 │   ├── hive-session/            # 单写者 actor、本地 PTY、stream 传输桥
 │   └── hive-ssh/                # SSH 连接、认证、PTY/shell、known_hosts
@@ -134,7 +135,10 @@ cargo run -p hive-deck
 ![SSH connect](docs/ssh.png)
 
 - 启动后默认打开一个本地 PowerShell / `$SHELL` 会话；
-- 左下角 **+ New shell** 新开 tab；
+- 左下角 **+ New shell** 新开 tab；窗格标题栏有左右/上下分屏和关闭按钮；
+- 拖动分隔条调整比例，双击分隔条恢复 50%；
+- 标签/窗格标题双击改名；
+- 前缀键 `Ctrl+B`：`%` 左右分屏、`"` 上下分屏、`x` 关闭窗格、`c` 新 tab、`n`/`p` 切换 tab、方向键切换窗格；`Ctrl+Shift+B` 折叠侧栏；前缀会显示在底部状态栏，1.8 秒后自动取消；
 - **Connect SSH** 打开连接表单：
   - Password 或 Private key（支持 `~/.ssh/id_ed25519` 等路径，可带 passphrase）；
   - `known_hosts` 里的 host key 会正常校验；
@@ -174,17 +178,17 @@ cargo test --workspace
 
 这一版先把“原生终端 + 本地/SSH + resize 正确性”跑通，旧版的工作台能力还没有全部迁移：
 
-- 还没有 split pane（只有 tab）；
+- 还没有工作区管理、布局持久化；
 - 还没有终端内文本选择/搜索；复制目前是“复制可见区域”；
 - 还没有 TUI 鼠标上报、IME 预编辑、sixel/kitty graphics；
-- 还没有 Agent 状态识别、Agent 注册表、文件树/编辑器/Git 面板；
+- 还没有 Agent 状态识别、Agent 注册表/启动按钮、文件树/编辑器/Git 面板；
 - SSH 还没有 Agent 认证、SFTP、多跳 ProxyJump；
 - 还没有安装包、签名、自动更新；
 - Linux/macOS 的 GPUI 构建尚未在真实机器上回归。
 
 ## 路线图
 
-1. **P1 终端体验**：分屏、选择/复制/搜索、TUI 鼠标上报、IME、字体缩放、可配置快捷键。
+1. **P1 终端体验**：选择/复制/搜索、TUI 鼠标上报、IME、字体缩放、可配置快捷键、布局持久化。
 2. **P2 Agent 工作台**：OSC 7501/133 状态、Agent 发现/注册、文件树 + 编辑器、Git 面板。
 3. **P3 远程**：SSH Agent、ProxyJump、SFTP、known_hosts 管理界面。
 4. **P4 发布**：Windows 安装包、Linux 包、自动更新、CI 矩阵。

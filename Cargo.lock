@@ -2564,11 +2564,20 @@ dependencies = [
  "dirs 6.0.0",
  "env_logger",
  "gpui",
+ "hive-layout",
  "hive-session",
  "hive-ssh",
  "hive-term",
  "log",
  "tokio",
+]
+
+[[package]]
+name = "hive-layout"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

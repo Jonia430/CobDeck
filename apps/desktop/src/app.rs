@@ -1,10 +1,17 @@
-//! The application shell: sidebar, tabs, terminal pane and status bar.
+//! The application shell: workspaces sidebar, tabs, recursive split panes and
+//! the SSH connection form.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
-use gpui::{Context, Entity, Render, Rgba, SharedString, Window, div, px, rgb};
+use gpui::{
+    AnyElement, ClickEvent, Context, CursorStyle, Entity, KeyDownEvent, MouseButton,
+    MouseClickEvent, Render, Rgba, SharedString, Window, div, px, relative, rgb,
+};
+use hive_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use hive_session::{SessionConfig, SessionHandle, SessionKind, spawn_local};
 use hive_ssh::{SshAuth, SshConfig};
 
@@ -21,12 +28,12 @@ const MUTED: u32 = 0x8b95a5;
 const ACCENT: u32 = 0xc8f56a;
 const DANGER: u32 = 0xff6b6b;
 
-struct Tab {
-    handle: Arc<SessionHandle>,
+struct PaneRuntime {
+    session: Arc<SessionHandle>,
     view: Entity<TerminalView>,
-    label: String,
+    title: String,
     kind: SessionKind,
-    exited: bool,
+    cwd: Option<PathBuf>,
 }
 
 struct SshForm {
@@ -41,13 +48,43 @@ struct SshForm {
     busy: bool,
 }
 
+#[derive(Clone, Debug)]
+enum RenameTarget {
+    Tab(String),
+    Pane(String),
+}
+
+struct RenameState {
+    target: RenameTarget,
+    input: Entity<TextField>,
+}
+
+#[derive(Clone, Debug)]
+struct SplitDrag {
+    tab_id: String,
+    split_id: String,
+}
+
+struct DragGhost;
+
+impl Render for DragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().w(px(2.0)).h(px(28.0)).bg(rgba(ACCENT))
+    }
+}
+
 pub struct HiveApp {
-    tabs: Vec<Tab>,
-    active: usize,
-    error: Option<String>,
+    layout: Layout,
+    panes: HashMap<String, PaneRuntime>,
+    next_id: u64,
     ssh: SshForm,
     show_ssh: bool,
-    focus_pending: bool,
+    rename: Option<RenameState>,
+    focus_pending: Option<String>,
+    error: Option<String>,
+    prefix_active: bool,
+    prefix_since: Instant,
+    sidebar_open: bool,
 }
 
 impl HiveApp {
@@ -64,83 +101,388 @@ impl HiveApp {
             busy: false,
         };
         let mut app = Self {
-            tabs: Vec::new(),
-            active: 0,
-            error: None,
+            layout: Layout::new(),
+            panes: HashMap::new(),
+            next_id: 0,
             ssh,
             show_ssh: false,
-            focus_pending: false,
+            rename: None,
+            focus_pending: None,
+            error: None,
+            prefix_active: false,
+            prefix_since: Instant::now(),
+            sidebar_open: true,
         };
-        app.spawn_shell(window, cx);
+        app.spawn_local_tab(window, cx);
         app
     }
 
-    fn spawn_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cwd = std::env::current_dir().ok();
+    fn next_id(&mut self, prefix: &str) -> String {
+        self.next_id += 1;
+        format!("{prefix}{}", self.next_id)
+    }
+
+    fn unique_title(&self, base: &str) -> String {
+        let exists = |title: &str| {
+            self.panes.values().any(|pane| pane.title == title)
+                || self.layout.tabs.iter().any(|tab| tab.title == title)
+        };
+        if !exists(base) {
+            return base.to_string();
+        }
+        let mut index = 2;
+        loop {
+            let candidate = format!("{base} #{index}");
+            if !exists(&candidate) {
+                return candidate;
+            }
+            index += 1;
+        }
+    }
+
+    fn active_pane(&self) -> Option<&PaneRuntime> {
+        let tab = self.layout.active()?;
+        tab.active_pane
+            .as_deref()
+            .and_then(|pane_id| self.panes.get(pane_id))
+    }
+
+    fn active_ids(&self) -> Option<(String, String)> {
+        let tab = self.layout.active()?;
+        let pane = tab.active_pane.clone()?;
+        Some((tab.id.clone(), pane))
+    }
+
+    fn spawn_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cwd = self
+            .active_pane()
+            .and_then(|pane| pane.cwd.clone())
+            .or_else(|| std::env::current_dir().ok());
+        match self.spawn_local_pane(window, cx, cwd) {
+            Ok(pane_id) => {
+                let title = self
+                    .panes
+                    .get(&pane_id)
+                    .map(|pane| pane.title.clone())
+                    .unwrap_or_else(|| "shell".to_string());
+                let tab_id = self.next_id("t");
+                self.layout
+                    .add_tab(TabLayout::new(tab_id, title, pane_id.clone()));
+                self.focus_pending = Some(pane_id);
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn spawn_local_pane(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        cwd: Option<PathBuf>,
+    ) -> Result<String, String> {
         let config = SessionConfig {
-            cwd,
-            cols: 110,
-            rows: 32,
+            cwd: cwd.clone(),
+            cols: 100,
+            rows: 28,
             label: String::new(),
             ..SessionConfig::default()
         };
-        match spawn_local(config) {
-            Ok(handle) => {
-                let handle = Arc::new(handle);
-                let label = handle.label.clone();
-                let kind = handle.kind;
-                let view = cx.new(|cx| TerminalView::new(handle.clone(), cx));
-                view.read(cx).focus(window);
-                self.tabs.push(Tab {
-                    handle,
-                    view,
-                    label,
-                    kind,
-                    exited: false,
-                });
-                self.active = self.tabs.len() - 1;
+        let handle = Arc::new(spawn_local(config).map_err(|error| format!("{error:#}"))?);
+        let title = self.unique_title(&handle.label);
+        let kind = handle.kind;
+        let view = cx.new(|cx| TerminalView::new(handle.clone(), cx));
+        view.read(cx).focus(window);
+        let pane_id = self.next_id("p");
+        self.panes.insert(
+            pane_id.clone(),
+            PaneRuntime {
+                session: handle,
+                view,
+                title,
+                kind,
+                cwd,
+            },
+        );
+        Ok(pane_id)
+    }
+
+    fn split_pane(
+        &mut self,
+        tab_id: String,
+        pane_id: String,
+        direction: SplitDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self.panes.get(&pane_id) else {
+            return;
+        };
+        if pane.kind != SessionKind::Local {
+            self.error =
+                Some("SSH split needs a saved connection profile (next milestone).".into());
+            cx.notify();
+            return;
+        }
+        let cwd = pane.cwd.clone();
+        match self.spawn_local_pane(window, cx, cwd) {
+            Ok(new_pane_id) => {
+                let split_id = self.next_id("s");
+                if self.layout.split_pane(
+                    &tab_id,
+                    &pane_id,
+                    direction,
+                    split_id,
+                    new_pane_id.clone(),
+                    0.5,
+                ) {
+                    self.layout.set_active_pane(&tab_id, &new_pane_id);
+                    self.focus_pending = Some(new_pane_id);
+                } else {
+                    self.close_pane(&new_pane_id, cx);
+                }
                 self.error = None;
             }
-            Err(error) => {
-                self.error = Some(format!("failed to start shell: {error}"));
+            Err(error) => self.error = Some(error),
+        }
+        cx.notify();
+    }
+
+    fn close_pane(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.layout.pane_tab(pane_id).cloned() else {
+            return;
+        };
+        if let Some(pane) = self.panes.remove(pane_id) {
+            pane.session.kill();
+        }
+        self.layout.remove_pane(&tab.id, pane_id);
+        if self.layout.tab(&tab.id).is_some_and(|tab| tab.is_empty()) {
+            self.layout.remove_tab(&tab.id);
+        }
+        self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
+        cx.notify();
+    }
+
+    fn close_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let leaves: Vec<String> = self
+            .layout
+            .tab(tab_id)
+            .map(|tab| tab.leaves().into_iter().map(str::to_string).collect())
+            .unwrap_or_default();
+        for pane_id in leaves {
+            if let Some(pane) = self.panes.remove(&pane_id) {
+                pane.session.kill();
+            }
+        }
+        self.layout.remove_tab(tab_id);
+        self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
+        cx.notify();
+    }
+
+    fn activate_tab(&mut self, tab_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.layout.activate_tab(tab_id) {
+            if let Some(pane_id) = self
+                .layout
+                .tab(tab_id)
+                .and_then(|tab| tab.active_pane.clone())
+            {
+                self.focus_pending = Some(pane_id);
+            }
+            self.focus_active(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn activate_pane(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.layout.set_active_pane(tab_id, pane_id) {
+            if let Some(pane) = self.panes.get(pane_id) {
+                pane.view.read(cx).focus(window);
+            }
+            cx.notify();
+        }
+    }
+
+    fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, pane_id)) = self.active_ids() {
+            if let Some(pane) = self.panes.get(&pane_id) {
+                pane.view.read(cx).focus(window);
+            }
+            self.focus_pending = None;
+        }
+    }
+
+    fn split_active(
+        &mut self,
+        direction: SplitDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((tab_id, pane_id)) = self.active_ids() {
+            self.split_pane(tab_id, pane_id, direction, window, cx);
+        }
+    }
+
+    fn next_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.layout.tabs.is_empty() {
+            return;
+        }
+        let current = self
+            .layout
+            .tabs
+            .iter()
+            .position(|tab| Some(tab.id.as_str()) == self.layout.active_tab.as_deref())
+            .unwrap_or(0);
+        let len = self.layout.tabs.len();
+        let next = if forward {
+            (current + 1) % len
+        } else {
+            (current + len - 1) % len
+        };
+        let tab_id = self.layout.tabs[next].id.clone();
+        self.activate_tab(&tab_id, window, cx);
+    }
+
+    fn focus_next_pane(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.layout.active() else {
+            return;
+        };
+        let leaves: Vec<String> = tab.leaves().into_iter().map(str::to_string).collect();
+        if leaves.is_empty() {
+            return;
+        }
+        let current = tab
+            .active_pane
+            .as_ref()
+            .and_then(|active| leaves.iter().position(|pane| pane == active))
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % leaves.len()
+        } else {
+            (current + leaves.len() - 1) % leaves.len()
+        };
+        let tab_id = tab.id.clone();
+        let pane_id = leaves[next].clone();
+        self.activate_pane(&tab_id, &pane_id, window, cx);
+    }
+
+    fn capture_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_ssh || self.rename.is_some() || event.is_held {
+            return;
+        }
+        let keystroke = &event.keystroke;
+        let ctrl = keystroke.modifiers.control || keystroke.modifiers.platform;
+        let shift = keystroke.modifiers.shift;
+        let key = keystroke.key.to_ascii_lowercase();
+        let typed = keystroke
+            .key_char
+            .as_deref()
+            .and_then(|text| text.chars().next())
+            .or_else(|| keystroke.key.chars().next());
+
+        if self.prefix_active {
+            if self.prefix_since.elapsed() > Duration::from_millis(1800) {
+                self.prefix_active = false;
+                cx.notify();
+                return;
+            }
+            let handled = if keystroke.key == "down" {
+                self.focus_next_pane(true, window, cx);
+                true
+            } else if keystroke.key == "up" {
+                self.focus_next_pane(false, window, cx);
+                true
+            } else {
+                match typed {
+                    Some('%') => {
+                        self.split_active(SplitDirection::Row, window, cx);
+                        true
+                    }
+                    Some('"') => {
+                        self.split_active(SplitDirection::Column, window, cx);
+                        true
+                    }
+                    Some('x') => {
+                        if let Some((_, pane_id)) = self.active_ids() {
+                            self.close_pane(&pane_id, cx);
+                        }
+                        true
+                    }
+                    Some('c') => {
+                        self.spawn_local_tab(window, cx);
+                        true
+                    }
+                    Some('n') => {
+                        self.next_tab(true, window, cx);
+                        true
+                    }
+                    Some('p') => {
+                        self.next_tab(false, window, cx);
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            self.prefix_active = false;
+            if handled {
+                cx.stop_propagation();
+            }
+            cx.notify();
+            return;
+        }
+
+        if ctrl && !shift && key == "b" {
+            self.prefix_active = true;
+            self.prefix_since = Instant::now();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if ctrl && shift && key == "b" {
+            self.sidebar_open = !self.sidebar_open;
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn begin_rename(
+        &mut self,
+        target: RenameTarget,
+        current: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| TextField::new(current, "name", false, cx));
+        input.read(cx).focus(window);
+        self.rename = Some(RenameState { target, input });
+        cx.notify();
+    }
+
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.rename.take() else {
+            return;
+        };
+        let value = state.input.read(cx).value().trim().to_string();
+        if value.is_empty() {
+            return;
+        }
+        match &state.target {
+            RenameTarget::Tab(tab_id) => {
+                self.layout.rename_tab(tab_id, value);
+            }
+            RenameTarget::Pane(pane_id) => {
+                if let Some(pane) = self.panes.get_mut(pane_id) {
+                    pane.title = value;
+                }
             }
         }
         cx.notify();
-    }
-
-    fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index >= self.tabs.len() {
-            return;
-        }
-        self.active = index;
-        self.tabs[index].view.read(cx).focus(window);
-        cx.notify();
-    }
-
-    fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index >= self.tabs.len() {
-            return;
-        }
-        let tab = self.tabs.remove(index);
-        tab.handle.kill();
-        drop(tab.view);
-        if self.tabs.is_empty() {
-            self.active = 0;
-        } else if self.active >= self.tabs.len() {
-            self.active = self.tabs.len() - 1;
-        } else if index < self.active {
-            self.active -= 1;
-        }
-        if let Some(tab) = self.tabs.get(self.active) {
-            tab.view.read(cx).focus(window);
-        }
-        cx.notify();
-    }
-
-    fn refresh_exit_state(&mut self, cx: &mut Context<Self>) {
-        for tab in &mut self.tabs {
-            tab.exited = tab.view.read(cx).exit.is_some();
-        }
     }
 
     fn open_ssh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -220,7 +562,6 @@ impl HiveApp {
                     Ok(handle) => {
                         this.add_ssh_tab(handle, cx);
                         this.show_ssh = false;
-                        this.focus_pending = true;
                     }
                     Err(error) => {
                         this.ssh.error = Some(error);
@@ -234,19 +575,649 @@ impl HiveApp {
 
     fn add_ssh_tab(&mut self, handle: SessionHandle, cx: &mut Context<Self>) {
         let handle = Arc::new(handle);
-        let label = handle.label.clone();
+        let title = self.unique_title(&handle.label);
+        let kind = handle.kind;
         let view = cx.new(|cx| TerminalView::new(handle.clone(), cx));
-        self.tabs.push(Tab {
-            handle,
-            view,
-            label,
-            kind: SessionKind::Ssh,
-            exited: false,
-        });
-        self.active = self.tabs.len() - 1;
+        let pane_id = self.next_id("p");
+        self.panes.insert(
+            pane_id.clone(),
+            PaneRuntime {
+                session: handle,
+                view,
+                title: title.clone(),
+                kind,
+                cwd: None,
+            },
+        );
+        let tab_id = self.next_id("t");
+        self.layout
+            .add_tab(TabLayout::new(tab_id, title, pane_id.clone()));
+        self.focus_pending = Some(pane_id);
+        self.error = None;
     }
 
-    fn ssh_modal(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut items = Vec::new();
+        let active_tab = self.layout.active().map(|tab| tab.id.clone());
+        for tab in &self.layout.tabs {
+            for pane_id in tab.leaves() {
+                let Some(pane) = self.panes.get(pane_id) else {
+                    continue;
+                };
+                let active = active_tab.as_deref() == Some(tab.id.as_str())
+                    && tab.active_pane.as_deref() == Some(pane_id);
+                let exited = pane.view.read(cx).exit.is_some();
+                let title = pane.title.clone();
+                let kind = pane.kind;
+                let tab_id_owned = tab.id.clone();
+                let pane_id_owned = pane_id.to_string();
+                items.push(
+                    div()
+                        .id(SharedString::from(format!("session-{pane_id}")))
+                        .mx_2()
+                        .px_2()
+                        .py_2()
+                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .when(active, |this| this.bg(rgba(0x1a2330)))
+                        .hover(|style| style.bg(rgba(0x151d27)))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.layout.activate_tab(&tab_id_owned);
+                            this.activate_pane(&tab_id_owned, &pane_id_owned, window, cx);
+                        }))
+                        .child(div().size(px(6.0)).rounded_full().bg(if exited {
+                            rgba(DANGER)
+                        } else {
+                            rgba(ACCENT)
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .text_sm()
+                                .text_color(if active { rgba(TEXT) } else { rgba(0xb8c0cc) })
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .px_1()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(rgba(MUTED))
+                                .child(match kind {
+                                    SessionKind::Local => "local",
+                                    SessionKind::Ssh => "ssh",
+                                }),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .w(px(232.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgba(PANEL))
+            .border_r_1()
+            .border_color(rgba(BORDER))
+            .child(
+                div()
+                    .px_4()
+                    .pt_4()
+                    .pb_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().size(px(6.0)).rounded_full().bg(rgba(ACCENT)))
+                    .child(
+                        div()
+                            .text_color(rgba(TEXT))
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("hive-deck"),
+                    )
+                    .child(div().text_xs().text_color(rgba(MUTED)).child("native")),
+            )
+            .child(
+                div()
+                    .px_5()
+                    .pt_2()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(rgba(0x667080))
+                    .child("SESSIONS"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .children(items),
+            )
+            .when(self.error.is_some(), |this| {
+                this.child(
+                    div()
+                        .mx_3()
+                        .mb_2()
+                        .p_2()
+                        .rounded_md()
+                        .bg(rgba(0x3a1518))
+                        .text_xs()
+                        .text_color(rgba(0xffb4b4))
+                        .child(self.error.clone().unwrap_or_default()),
+                )
+            })
+            .child(
+                div()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(rgba(BORDER))
+                    .child(self.action_button(
+                        "+  New shell",
+                        true,
+                        move |this, window, cx| {
+                            this.spawn_local_tab(window, cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.action_button(
+                        "⇄  Connect SSH",
+                        false,
+                        move |this, window, cx| {
+                            this.open_ssh(window, cx);
+                        },
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(rgba(BORDER))
+                    .text_xs()
+                    .text_color(rgba(0x5f6a7a))
+                    .child("v0.1 · gpui · ghostty-style resize"),
+            )
+    }
+
+    fn action_button(
+        &self,
+        label: &'static str,
+        primary: bool,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let background = if primary { 0x1d2a1c } else { 0x141b24 };
+        let text = if primary { ACCENT } else { TEXT };
+        div()
+            .id(SharedString::from(label))
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(rgba(background))
+            .border_1()
+            .border_color(rgba(0x25303d))
+            .text_sm()
+            .text_color(rgba(text))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(0x202a37)))
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                action(this, window, cx);
+                cx.notify();
+            }))
+            .child(label)
+    }
+
+    fn tab_bar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut tabs = Vec::new();
+        let active = self.layout.active_tab.clone();
+        for tab in &self.layout.tabs {
+            let is_active = active.as_deref() == Some(tab.id.as_str());
+            let title = tab.title.clone();
+            let title_for_label = title.clone();
+            let title_for_rename = title.clone();
+            let tab_id = tab.id.clone();
+            let tab_id_for_close = tab.id.clone();
+            let tab_id_for_rename = tab.id.clone();
+            let exited = !tab.leaves().is_empty()
+                && tab
+                    .leaves()
+                    .iter()
+                    .filter_map(|pane_id| self.panes.get(*pane_id))
+                    .all(|pane| pane.view.read(cx).exit.is_some());
+            tabs.push(
+                div()
+                    .id(SharedString::from(format!("tab-{tab_id}")))
+                    .h_full()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_r_1()
+                    .border_color(rgba(BORDER))
+                    .cursor_pointer()
+                    .when(is_active, |this| this.bg(rgba(PANEL_ALT)))
+                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .on_click(cx.listener(move |this, event, window, cx| {
+                        let is_double = matches!(
+                            event,
+                            ClickEvent::Mouse(MouseClickEvent { down, .. })
+                                if down.click_count >= 2
+                        );
+                        if is_double {
+                            this.begin_rename(
+                                RenameTarget::Tab(tab_id_for_rename.clone()),
+                                &title_for_rename,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.activate_tab(&tab_id, window, cx);
+                        }
+                    }))
+                    .child(div().size(px(6.0)).rounded_full().bg(if exited {
+                        rgba(DANGER)
+                    } else {
+                        rgba(ACCENT)
+                    }))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(if is_active { rgba(TEXT) } else { rgba(MUTED) })
+                            .child(title_for_label),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("close-tab-{tab_id_for_close}")))
+                            .px_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(rgba(MUTED))
+                            .hover(|style| style.text_color(rgba(TEXT)).bg(rgba(0x293545)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.close_tab(&tab_id_for_close, cx);
+                            }))
+                            .child("×"),
+                    ),
+            );
+        }
+
+        div()
+            .h(px(38.0))
+            .flex()
+            .items_center()
+            .bg(rgba(PANEL))
+            .border_b_1()
+            .border_color(rgba(BORDER))
+            .children(tabs)
+            .child(
+                div()
+                    .id("new-tab")
+                    .px_3()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .text_color(rgba(MUTED))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(0x151d27)).text_color(rgba(TEXT)))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.spawn_local_tab(window, cx);
+                    }))
+                    .child("+"),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .px_3()
+                    .text_xs()
+                    .text_color(rgba(0x5f6a7a))
+                    .child("native · gpu"),
+            )
+    }
+
+    fn render_node(
+        &self,
+        tab_id: &str,
+        node: &PaneNode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            PaneNode::Leaf { pane_id } => self.render_pane(tab_id, pane_id, window, cx),
+            PaneNode::Split {
+                split_id,
+                direction,
+                ratio,
+                first,
+                second,
+            } => {
+                let first_el = self.render_node(tab_id, first, window, cx);
+                let second_el = self.render_node(tab_id, second, window, cx);
+                let entity = cx.entity();
+                let drag = SplitDrag {
+                    tab_id: tab_id.to_string(),
+                    split_id: split_id.clone(),
+                };
+                let reset_entity = entity.clone();
+                let reset_tab = tab_id.to_string();
+                let reset_split = split_id.clone();
+                let divider = div()
+                    .id(SharedString::from(format!("split-{split_id}")))
+                    .cursor(match direction {
+                        SplitDirection::Row => CursorStyle::ResizeLeftRight,
+                        SplitDirection::Column => CursorStyle::ResizeUpDown,
+                    })
+                    .bg(rgba(0x1a2330))
+                    .hover(|style| style.bg(rgba(0x3a4a2a)))
+                    .on_click(move |event, _window, cx| {
+                        let is_double = matches!(
+                            event,
+                            ClickEvent::Mouse(MouseClickEvent { down, .. })
+                                if down.click_count >= 2
+                        );
+                        if is_double {
+                            let _ = reset_entity.update(cx, |this, cx| {
+                                this.layout.set_ratio(&reset_tab, &reset_split, 0.5);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost));
+                let container = match direction {
+                    SplitDirection::Row => div()
+                        .flex()
+                        .flex_row()
+                        .size_full()
+                        .child(
+                            div()
+                                .w(relative(*ratio))
+                                .h_full()
+                                .overflow_hidden()
+                                .child(first_el),
+                        )
+                        .child(divider.w(px(5.0)).h_full())
+                        .child(div().flex_1().h_full().overflow_hidden().child(second_el)),
+                    SplitDirection::Column => div()
+                        .flex()
+                        .flex_col()
+                        .size_full()
+                        .child(
+                            div()
+                                .h(relative(*ratio))
+                                .w_full()
+                                .overflow_hidden()
+                                .child(first_el),
+                        )
+                        .child(divider.w_full().h(px(5.0)))
+                        .child(div().flex_1().w_full().overflow_hidden().child(second_el)),
+                };
+                let split_direction = *direction;
+                container
+                    .on_drag_move::<SplitDrag>(move |event, _window, cx| {
+                        let ratio = match split_direction {
+                            SplitDirection::Row => {
+                                (event.event.position.x - event.bounds.origin.x)
+                                    / event.bounds.size.width
+                            }
+                            SplitDirection::Column => {
+                                (event.event.position.y - event.bounds.origin.y)
+                                    / event.bounds.size.height
+                            }
+                        };
+                        let drag = event.drag(cx).clone();
+                        let _ = entity.update(cx, |this, cx| {
+                            this.layout.set_ratio(&drag.tab_id, &drag.split_id, ratio);
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_pane(
+        &self,
+        tab_id: &str,
+        pane_id: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(pane) = self.panes.get(pane_id) else {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgba(MUTED))
+                .child("pane unavailable")
+                .into_any_element();
+        };
+        let active = self
+            .layout
+            .tab(tab_id)
+            .and_then(|tab| tab.active_pane.as_deref())
+            == Some(pane_id);
+        let title = pane.title.clone();
+        let title_for_label = title.clone();
+        let title_for_rename = title.clone();
+        let kind = pane.kind;
+        let exited = pane.view.read(cx).exit.is_some();
+        let view = pane.view.clone();
+        let tab_id_owned = tab_id.to_string();
+        let pane_id_owned = pane_id.to_string();
+        let pane_id_close = pane_id.to_string();
+        let pane_id_rename = pane_id.to_string();
+
+        let header = div()
+            .id(SharedString::from(format!("pane-header-{pane_id}")))
+            .h(px(27.0))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .bg(rgba(if active { 0x121a23 } else { 0x0d131a }))
+            .border_b_1()
+            .border_color(rgba(BORDER))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, window, cx| {
+                    this.layout.set_active_pane(&tab_id_owned, &pane_id_owned);
+                    this.activate_pane(&tab_id_owned, &pane_id_owned, window, cx);
+                }),
+            )
+            .on_click(cx.listener(move |this, event, window, cx| {
+                let is_double = matches!(
+                    event,
+                    ClickEvent::Mouse(MouseClickEvent { down, .. })
+                        if down.click_count >= 2
+                );
+                if is_double {
+                    this.begin_rename(
+                        RenameTarget::Pane(pane_id_rename.clone()),
+                        &title_for_rename,
+                        window,
+                        cx,
+                    );
+                }
+            }))
+            .child(div().size(px(6.0)).rounded_full().bg(if exited {
+                rgba(DANGER)
+            } else {
+                rgba(ACCENT)
+            }))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(if active { TEXT } else { MUTED }))
+                    .child(title_for_label),
+            )
+            .child(
+                div()
+                    .px_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgba(0x667080))
+                    .child(match kind {
+                        SessionKind::Local => "local",
+                        SessionKind::Ssh => "ssh",
+                    }),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id(SharedString::from(format!("split-row-{pane_id}")))
+                    .px_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgba(MUTED))
+                    .hover(|style| style.bg(rgba(0x293545)).text_color(rgba(TEXT)))
+                    .cursor_pointer()
+                    .on_click(cx.listener({
+                        let tab_id = tab_id.to_string();
+                        let pane_id = pane_id.to_string();
+                        move |this, _event, window, cx| {
+                            this.split_pane(
+                                tab_id.clone(),
+                                pane_id.clone(),
+                                SplitDirection::Row,
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
+                    .child("◫"),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("split-col-{pane_id}")))
+                    .px_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgba(MUTED))
+                    .hover(|style| style.bg(rgba(0x293545)).text_color(rgba(TEXT)))
+                    .cursor_pointer()
+                    .on_click(cx.listener({
+                        let tab_id = tab_id.to_string();
+                        let pane_id = pane_id.to_string();
+                        move |this, _event, window, cx| {
+                            this.split_pane(
+                                tab_id.clone(),
+                                pane_id.clone(),
+                                SplitDirection::Column,
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
+                    .child("⬓"),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("close-pane-{pane_id}")))
+                    .px_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgba(MUTED))
+                    .hover(|style| style.bg(rgba(0x293545)).text_color(rgba(TEXT)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.close_pane(&pane_id_close, cx);
+                    }))
+                    .child("×"),
+            );
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .when(active, |this| this.border_1().border_color(rgba(0x4a6b2a)))
+            .child(header)
+            .child(
+                div()
+                    .flex_grow()
+                    .flex_shrink()
+                    .flex_basis(px(0.0))
+                    .overflow_hidden()
+                    .child(view),
+            )
+            .into_any_element()
+    }
+
+    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = self.layout.active();
+        let (size, title, kind, exited) = if let Some(tab) = active {
+            if let Some(pane_id) = tab.active_pane.as_deref() {
+                if let Some(pane) = self.panes.get(pane_id) {
+                    let view = pane.view.read(cx);
+                    let frame = view.frame.as_ref();
+                    let size = frame
+                        .map(|frame| format!("{}×{}", frame.cols, frame.rows))
+                        .unwrap_or_else(|| "—".to_string());
+                    let title = frame
+                        .map(|frame| {
+                            if frame.title.is_empty() {
+                                pane.title.clone()
+                            } else {
+                                frame.title.clone()
+                            }
+                        })
+                        .unwrap_or_else(|| pane.title.clone());
+                    let kind = match pane.kind {
+                        SessionKind::Local => "local",
+                        SessionKind::Ssh => "ssh",
+                    };
+                    (size, title, kind, view.exit.is_some())
+                } else {
+                    ("—".to_string(), tab.title.clone(), "local", false)
+                }
+            } else {
+                ("—".to_string(), tab.title.clone(), "local", false)
+            }
+        } else {
+            ("—".to_string(), "no session".to_string(), "local", false)
+        };
+
+        div()
+            .h(px(26.0))
+            .px_3()
+            .flex()
+            .items_center()
+            .gap_3()
+            .bg(rgba(PANEL))
+            .border_t_1()
+            .border_color(rgba(BORDER))
+            .text_xs()
+            .text_color(rgba(MUTED))
+            .child(
+                div()
+                    .text_color(rgba(if exited { DANGER } else { ACCENT }))
+                    .child("●"),
+            )
+            .child(div().child(size))
+            .child(div().flex_1().overflow_hidden().child(title))
+            .child(div().child(kind))
+            .when(self.prefix_active, |this| {
+                this.child(
+                    div()
+                        .text_color(rgba(ACCENT))
+                        .child("PREFIX  % split · \" split down · x close · c tab"),
+                )
+            })
+    }
+
+    fn ssh_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let host = self.ssh.host.clone();
         let port = self.ssh.port.clone();
         let user = self.ssh.user.clone();
@@ -448,316 +1419,98 @@ impl HiveApp {
             .child(panel)
     }
 
-    fn sidebar(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.refresh_exit_state(cx);
-        let mut items = Vec::new();
-        for (index, tab) in self.tabs.iter().enumerate() {
-            let active = index == self.active;
-            let label = tab.label.clone();
-            let kind = tab.kind;
-            let exited = tab.exited;
-            items.push(
-                div()
-                    .id(SharedString::from(format!("session-{index}")))
-                    .mx_2()
-                    .px_2()
-                    .py_2()
-                    .rounded_md()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .when(active, |this| this.bg(rgba(0x1a2330)))
-                    .hover(|style| style.bg(rgba(0x151d27)))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.activate(index, window, cx);
-                    }))
-                    .child(div().size_2().rounded_full().bg(if exited {
-                        rgba(DANGER)
-                    } else {
-                        rgba(ACCENT)
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .text_sm()
-                            .text_color(if active { rgba(TEXT) } else { rgba(0xb8c0cc) })
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .px_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(rgba(MUTED))
-                            .child(match kind {
-                                SessionKind::Local => "local",
-                                SessionKind::Ssh => "ssh",
-                            }),
-                    ),
-            );
-        }
-
+    fn rename_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(state) = self.rename.as_ref() else {
+            return div().into_any_element();
+        };
+        let input = state.input.clone();
         div()
-            .w(px(232.0))
-            .h_full()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
             .flex()
-            .flex_col()
-            .bg(rgba(PANEL))
-            .border_r_1()
-            .border_color(rgba(BORDER))
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x05070bcc))
             .child(
                 div()
-                    .px_4()
-                    .pt_4()
-                    .pb_3()
+                    .w(px(360.0))
+                    .rounded_lg()
+                    .bg(rgba(0x0d1117))
+                    .border_1()
+                    .border_color(rgba(0x263241))
+                    .p_4()
                     .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().size_2().rounded_full().bg(rgba(ACCENT)))
+                    .flex_col()
+                    .gap_3()
                     .child(
                         div()
-                            .text_color(rgba(TEXT))
                             .text_lg()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .child("hive-deck"),
+                            .child("Rename"),
                     )
-                    .child(div().text_xs().text_color(rgba(MUTED)).child("native")),
-            )
-            .child(
-                div()
-                    .px_5()
-                    .pt_2()
-                    .pb_1()
-                    .text_xs()
-                    .text_color(rgba(0x667080))
-                    .child("SESSIONS"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .children(items),
-            )
-            .when(self.error.is_some(), |this| {
-                this.child(
-                    div()
-                        .mx_3()
-                        .mb_2()
-                        .p_2()
-                        .rounded_md()
-                        .bg(rgba(0x3a1518))
-                        .text_xs()
-                        .text_color(rgba(0xffb4b4))
-                        .child(self.error.clone().unwrap_or_default()),
-                )
-            })
-            .child(
-                div()
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(rgba(BORDER))
-                    .child(self.action_button(
-                        "+  New shell",
-                        true,
-                        move |this, window, cx| {
-                            this.spawn_shell(window, cx);
-                        },
-                        cx,
-                    ))
-                    .child(self.action_button(
-                        "⇄  Connect SSH",
-                        false,
-                        move |this, window, cx| {
-                            this.open_ssh(window, cx);
-                        },
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .px_4()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(rgba(BORDER))
-                    .text_xs()
-                    .text_color(rgba(0x5f6a7a))
-                    .child("v0.1 · gpui · ghostty-style resize"),
-            )
-    }
-
-    fn action_button(
-        &self,
-        label: &'static str,
-        primary: bool,
-        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let background = if primary { 0x1d2a1c } else { 0x141b24 };
-        let text = if primary { ACCENT } else { TEXT };
-        div()
-            .id(SharedString::from(label))
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(rgba(background))
-            .border_1()
-            .border_color(rgba(0x25303d))
-            .text_sm()
-            .text_color(rgba(text))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgba(0x202a37)))
-            .on_click(cx.listener(move |this, _event, window, cx| {
-                action(this, window, cx);
-                cx.notify();
-            }))
-            .child(label)
-    }
-
-    fn tab_bar(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut tabs = Vec::new();
-        for (index, tab) in self.tabs.iter().enumerate() {
-            let active = index == self.active;
-            let label = tab.label.clone();
-            let exited = tab.view.read(cx).exit.is_some();
-            tabs.push(
-                div()
-                    .id(SharedString::from(format!("tab-{index}")))
-                    .h_full()
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .border_r_1()
-                    .border_color(rgba(BORDER))
-                    .cursor_pointer()
-                    .when(active, |this| this.bg(rgba(PANEL_ALT)))
-                    .hover(|style| style.bg(rgba(0x151d27)))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.activate(index, window, cx);
-                    }))
-                    .child(div().size(px(6.0)).rounded_full().bg(if exited {
-                        rgba(DANGER)
-                    } else {
-                        rgba(ACCENT)
-                    }))
+                    .child(field_label("NAME"))
+                    .child(input)
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(if active { rgba(TEXT) } else { rgba(MUTED) })
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("close-{index}")))
-                            .px_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(rgba(MUTED))
-                            .hover(|style| style.text_color(rgba(TEXT)).bg(rgba(0x293545)))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _event, window, cx| {
-                                this.close_tab(index, window, cx);
-                            }))
-                            .child("×"),
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("rename-cancel")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgba(0x141b24))
+                                    .border_1()
+                                    .border_color(rgba(0x25303d))
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.rename = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("rename-save")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgba(0x1d2a1c))
+                                    .border_1()
+                                    .border_color(rgba(0x3a4a2a))
+                                    .text_sm()
+                                    .text_color(rgba(ACCENT))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.commit_rename(cx);
+                                    }))
+                                    .child("Save"),
+                            ),
                     ),
-            );
-        }
-
-        div()
-            .h(px(38.0))
-            .flex()
-            .items_center()
-            .bg(rgba(PANEL))
-            .border_b_1()
-            .border_color(rgba(BORDER))
-            .children(tabs)
-            .child(
-                div()
-                    .id("new-tab")
-                    .px_3()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .text_color(rgba(MUTED))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(0x151d27)).text_color(rgba(TEXT)))
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.spawn_shell(window, cx);
-                    }))
-                    .child("+"),
             )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .px_3()
-                    .text_xs()
-                    .text_color(rgba(0x5f6a7a))
-                    .child("native · gpu"),
-            )
-    }
-
-    fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = self.tabs.get(self.active);
-        let (size, title, kind) = if let Some(tab) = active {
-            let view = tab.view.read(cx);
-            let frame = view.frame.as_ref();
-            let size = frame
-                .map(|frame| format!("{}×{}", frame.cols, frame.rows))
-                .unwrap_or_else(|| "—".to_string());
-            let title = frame
-                .map(|frame| {
-                    if frame.title.is_empty() {
-                        tab.label.clone()
-                    } else {
-                        frame.title.clone()
-                    }
-                })
-                .unwrap_or_else(|| tab.label.clone());
-            let kind = match tab.kind {
-                SessionKind::Local => "local",
-                SessionKind::Ssh => "ssh",
-            };
-            (size, title, kind)
-        } else {
-            ("—".to_string(), "no session".to_string(), "local")
-        };
-
-        div()
-            .h(px(26.0))
-            .px_3()
-            .flex()
-            .items_center()
-            .gap_3()
-            .bg(rgba(PANEL))
-            .border_t_1()
-            .border_color(rgba(BORDER))
-            .text_xs()
-            .text_color(rgba(MUTED))
-            .child(div().text_color(rgba(ACCENT)).child("●"))
-            .child(div().child(size))
-            .child(div().flex_1().overflow_hidden().child(title))
-            .child(div().child(kind))
+            .into_any_element()
     }
 }
 
 impl Render for HiveApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.focus_pending {
-            if let Some(tab) = self.tabs.get(self.active) {
-                tab.view.read(cx).focus(window);
+        if let Some(pane_id) = self.focus_pending.take() {
+            if let Some(pane) = self.panes.get(&pane_id) {
+                pane.view.read(cx).focus(window);
             }
-            self.focus_pending = false;
         }
 
-        let content = if let Some(tab) = self.tabs.get(self.active) {
-            tab.view.clone().into_any_element()
+        let active_root = self
+            .layout
+            .active()
+            .and_then(|tab| tab.root.clone().map(|root| (tab.id.clone(), root)));
+        let content = if let Some((tab_id, root)) = active_root {
+            self.render_node(&tab_id, &root, window, cx)
         } else {
             div()
                 .size_full()
@@ -772,20 +1525,19 @@ impl Render for HiveApp {
         let sidebar = self.sidebar(window, cx).into_any_element();
         let tab_bar = self.tab_bar(window, cx).into_any_element();
         let status = self.status_bar(cx).into_any_element();
-        let modal = if self.show_ssh {
-            Some(self.ssh_modal(cx).into_any_element())
-        } else {
-            None
-        };
+        let ssh_modal = self.show_ssh.then(|| self.ssh_modal(cx).into_any_element());
+        let rename_modal = self.rename.is_some().then(|| self.rename_modal(cx));
 
         div()
+            .id("hive-root")
             .relative()
             .flex()
             .size_full()
             .bg(rgba(BG))
             .text_color(rgba(TEXT))
             .font_family("Segoe UI")
-            .child(sidebar)
+            .capture_key_down(cx.listener(Self::capture_key))
+            .when(self.sidebar_open, |this| this.child(sidebar))
             .child(
                 div()
                     .flex_1()
@@ -805,7 +1557,8 @@ impl Render for HiveApp {
                     )
                     .child(status),
             )
-            .children(modal)
+            .children(ssh_modal)
+            .children(rename_modal)
     }
 }
 
