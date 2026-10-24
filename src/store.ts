@@ -66,8 +66,8 @@ interface Prefs {
 function loadPrefs(): Prefs {
   const fallback: Prefs = {
     dockPanel: 'files',
-    dockWidth: 296,
-    editorWidth: 620,
+    dockWidth: 288,
+    editorWidth: 580,
     fontSize: 13,
     showHidden: false,
     sidebarOpen: true,

@@ -84,7 +84,7 @@ a{color:#9ad8ff}</style></head>
     res.end('bad path');
     return;
   }
-  let file = path.resolve(dist, '.' + pathname);
+  let file = pathname === '/' ? indexFile : path.resolve(dist, '.' + pathname);
   if (!isInside(dist, file)) {
     res.writeHead(403);
     res.end('forbidden');

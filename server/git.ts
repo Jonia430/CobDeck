@@ -64,7 +64,6 @@ export async function gitStatus(root: string, fresh = false): Promise<GitStatus>
     '--branch',
     '-z',
     '--untracked-files=all',
-    '--relative',
   ]);
   if (res.code !== 0) {
     const value = { ...empty, error: res.stderr.trim() || 'git status 失败' };
