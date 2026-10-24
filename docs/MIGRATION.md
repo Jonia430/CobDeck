@@ -42,8 +42,7 @@
 | SSH 远程文件操作（新建/目录/重命名/删除） | ✅ | `hive-remote` + app |
 | SSH 远程 Agent 发现/启动 | ✅ | `command -v` + SSH shell |
 | Git 提交历史 / 单提交 diff | ✅ | `git show` |
-| Git hunk 级 stage（本地） | ✅ | `diff_hunks` + `git apply --cached -` |
-| Git hunk 级 stage（远程） | ⏳ | 需要 exec stdin |
+| Git hunk 级 stage（本地/远程） | ✅ | `diff_hunks` + `git apply --cached -` / `exec_with_stdin` |
 | 自定义 Agent 注册 | ✅ | Settings → Agents |
 | SSH 远程全文搜索（`?query`） | ✅ | `grep -RInF` over exec |
 | SSH 远程图片预览 | ✅ | SFTP bytes + local cache |

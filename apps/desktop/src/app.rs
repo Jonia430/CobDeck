@@ -18,7 +18,8 @@ use hive_agent::{
 use hive_config::{AppSettings, Language};
 use hive_fs::{Entry, EntryKind, FileContent, FsError, LocalFs};
 use hive_git::{
-    GitCommit, GitDiff, GitHunk, GitRepo, GitStatus, parse_branches, parse_log, parse_status,
+    GitCommit, GitDiff, GitHunk, GitRepo, GitStatus, parse_branches, parse_hunks, parse_log,
+    parse_status,
 };
 use hive_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use hive_remote::{RemoteEntry, RemoteFile, RemoteFs, RemoteKind};
@@ -68,6 +69,7 @@ struct HunkView {
     path: String,
     staged: bool,
     hunks: Vec<GitHunk>,
+    remote: Option<RemoteGit>,
 }
 
 #[derive(Clone)]
@@ -2077,7 +2079,44 @@ impl HiveApp {
     }
 
     fn open_hunks(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
-        if self.remote_git.is_some() {
+        if let Some(remote) = self.remote_git.clone() {
+            let remote_for_view = remote.clone();
+            let command = format!(
+                "git -C {} diff --no-color --no-ext-diff --unified=3{} -- {}",
+                shq(&remote.root),
+                if staged { " --cached" } else { "" },
+                shq(&path)
+            );
+            let path_for_update = path.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let result = remote
+                    .control
+                    .exec(&command, Duration::from_secs(10), 2 * 1024 * 1024)
+                    .await;
+                let _ = tx.send(result).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(output) => {
+                            this.hunks = Some(HunkView {
+                                path: path_for_update,
+                                staged,
+                                hunks: parse_hunks(&output.stdout_text()),
+                                remote: Some(remote_for_view),
+                            });
+                            this.git_error = None;
+                        }
+                        Err(error) => this.git_error = Some(format!("{error:#}")),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
             return;
         }
         let Some(repo) = self.git.as_ref() else {
@@ -2089,6 +2128,7 @@ impl HiveApp {
                     path,
                     staged,
                     hunks,
+                    remote: None,
                 });
                 self.git_error = None;
             }
@@ -2106,6 +2146,58 @@ impl HiveApp {
         };
         let path = view.path.clone();
         let staged = view.staged;
+        let remote = view.remote.clone();
+        if let Some(remote) = remote {
+            let patch = hunk_patch(&path, &hunk);
+            let command = format!(
+                "git -C {} apply --cached --whitespace=nowarn{} -",
+                shq(&remote.root),
+                if staged { " --reverse" } else { "" }
+            );
+            let generation = self.remote_git_generation;
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let result = remote
+                    .control
+                    .exec_with_stdin(
+                        &command,
+                        patch.as_bytes(),
+                        Duration::from_secs(15),
+                        1024 * 1024,
+                    )
+                    .await;
+                let _ = tx.send(result).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if this.remote_git_generation != generation {
+                        return;
+                    }
+                    match result {
+                        Ok(output) if output.exit_status == Some(0) && !output.rejected => {
+                            this.hunks = None;
+                            this.git_error = None;
+                            this.refresh_remote_git(cx);
+                        }
+                        Ok(output) => {
+                            let error = output.stderr_text();
+                            this.git_error = Some(if error.is_empty() {
+                                "remote git apply failed".to_string()
+                            } else {
+                                error
+                            });
+                        }
+                        Err(error) => this.git_error = Some(format!("{error:#}")),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
         let Some(repo) = self.git.as_ref() else {
             return;
         };
@@ -7397,6 +7489,13 @@ fn display_path(path: &Path) -> String {
 
 fn shq(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn hunk_patch(path: &str, hunk: &GitHunk) -> String {
+    format!(
+        "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{}\n{}",
+        hunk.header, hunk.body
+    )
 }
 
 fn find_file_node_mut<'a>(nodes: &'a mut [FileNode], path: &str) -> Option<&'a mut FileNode> {

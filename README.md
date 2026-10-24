@@ -196,7 +196,7 @@ cargo test --workspace
 
 - 还没有文件拖拽、上传/下载、Git 状态装饰；
 - Git 还没有 hunk 级 stage、历史提交列表；
-- 还没有密码/加密私钥 SSH 的自动重连、远程 hunk 级暂存、文件拖拽、IME 预编辑；
+- 还没有密码/加密私钥 SSH 的自动重连、文件拖拽、IME 预编辑；
 - 还没有链接打开、IME 预编辑、sixel/kitty graphics；搜索只覆盖可见屏幕，不跨 scrollback；
 - 还没有 TUI 鼠标上报、IME 预编辑、sixel/kitty graphics；
 - 还没有快捷键录制重绑、自定义 Agent 编辑表单、完整中英文文案覆盖；

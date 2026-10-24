@@ -253,6 +253,67 @@ impl SshControl {
         Ok(output)
     }
 
+    /// Execute a command with a bounded stdin payload, then drain stdout/stderr.
+    /// Used for `git apply -` style patches.
+    pub async fn exec_with_stdin(
+        &self,
+        command: &str,
+        input: &[u8],
+        timeout: Duration,
+        max_output: usize,
+    ) -> anyhow::Result<ExecOutput> {
+        let mut channel = self.open_session().await?;
+        channel
+            .exec(true, command)
+            .await
+            .context("failed to request remote exec")?;
+        if !input.is_empty() {
+            channel
+                .data_bytes(input.to_vec())
+                .await
+                .context("failed to write remote stdin")?;
+        }
+        channel
+            .eof()
+            .await
+            .context("failed to close remote stdin")?;
+        let mut output = ExecOutput::default();
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => {
+                    output.timed_out = true;
+                    break;
+                }
+                message = channel.wait() => {
+                    match message {
+                        Some(ChannelMsg::Data { data }) => {
+                            if !output.push_stdout(&data, max_output) {
+                                output.truncated = true;
+                                break;
+                            }
+                        }
+                        Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
+                            if !output.push_stderr(&data, max_output) {
+                                output.truncated = true;
+                                break;
+                            }
+                        }
+                        Some(ChannelMsg::ExitStatus { exit_status }) => {
+                            output.exit_status = Some(exit_status);
+                        }
+                        Some(ChannelMsg::Failure) => output.rejected = true,
+                        Some(ChannelMsg::Close) | None => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let _ = channel.close().await;
+        Ok(output)
+    }
+
     /// Lazily open an SFTP subsystem over the shared connection.
     pub async fn sftp(&self) -> anyhow::Result<Arc<SftpSession>> {
         if let Some(sftp) = self.inner.sftp.lock().await.clone() {
