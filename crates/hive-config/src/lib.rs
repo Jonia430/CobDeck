@@ -42,10 +42,28 @@ pub struct AppSettings {
     pub window_width: Option<f32>,
     #[serde(default)]
     pub window_height: Option<f32>,
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: f32,
+    #[serde(default = "default_editor_width")]
+    pub editor_width: f32,
+    #[serde(default = "default_dock_width")]
+    pub dock_width: f32,
 }
 
 fn default_font_size() -> f32 {
     14.0
+}
+
+fn default_sidebar_width() -> f32 {
+    248.0
+}
+
+fn default_editor_width() -> f32 {
+    580.0
+}
+
+fn default_dock_width() -> f32 {
+    288.0
 }
 
 impl Default for AppSettings {
@@ -58,6 +76,9 @@ impl Default for AppSettings {
             shortcuts: default_shortcuts(),
             window_width: None,
             window_height: None,
+            sidebar_width: default_sidebar_width(),
+            editor_width: default_editor_width(),
+            dock_width: default_dock_width(),
         }
     }
 }
@@ -67,6 +88,9 @@ impl AppSettings {
         self.font_size = self.font_size.clamp(10.0, 22.0);
         self.window_width = self.window_width.map(|width| width.clamp(760.0, 3840.0));
         self.window_height = self.window_height.map(|height| height.clamp(480.0, 2160.0));
+        self.sidebar_width = self.sidebar_width.clamp(200.0, 360.0);
+        self.editor_width = self.editor_width.clamp(320.0, 1200.0);
+        self.dock_width = self.dock_width.clamp(240.0, 560.0);
         self.agents = normalize_list(self.agents);
         self.disabled_agents.sort();
         self.disabled_agents.dedup();
@@ -164,7 +188,32 @@ mod tests {
     fn defaults_are_normalized() {
         let settings = AppSettings::default().normalize();
         assert_eq!(settings.font_size, 14.0);
+        assert_eq!(settings.sidebar_width, 248.0);
+        assert_eq!(settings.editor_width, 580.0);
+        assert_eq!(settings.dock_width, 288.0);
         assert!(!settings.shortcuts.is_empty());
+
+        let clamped = AppSettings {
+            sidebar_width: 10.0,
+            editor_width: 5000.0,
+            dock_width: 10.0,
+            ..AppSettings::default()
+        }
+        .normalize();
+        assert_eq!(clamped.sidebar_width, 200.0);
+        assert_eq!(clamped.editor_width, 1200.0);
+        assert_eq!(clamped.dock_width, 240.0);
+    }
+
+    #[test]
+    fn old_settings_get_layout_defaults() {
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"language":"zh","font_size":15.0}"#).unwrap();
+        assert_eq!(settings.sidebar_width, 248.0);
+        assert_eq!(settings.editor_width, 580.0);
+        assert_eq!(settings.dock_width, 288.0);
+        let normalized = settings.normalize();
+        assert!(!normalized.shortcuts.is_empty());
     }
 
     #[test]

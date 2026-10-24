@@ -143,25 +143,27 @@ cargo run -p hive-deck
 
 - 启动后默认打开一个本地 PowerShell / `$SHELL` 会话；
 - 左下角 **+ New shell** 新开 tab；窗格标题栏有左右/上下分屏和关闭按钮；
+- 右侧是独立纵向布局：打开文件时，编辑器在终端与 FILES/GIT 栏之间展开，不会替换 FILES/GIT；最右侧竖条切换 FILES / GIT，点击已激活项可收起面板；
+- 左侧栏、编辑器、FILES/GIT 栏之间都可以拖动分隔条调宽（双击分屏分隔条恢复 50%）；三个面板宽度都会写入 `settings.json`，下次启动恢复；
+- 底部状态栏最左侧 **⇄ SSH** 是连接入口：未连接时显示 `SSH`，当前窗格是 SSH 时显示 `user@host`；不再在侧栏放单独的连接按钮；
 - 左侧 **WORKSPACES**：一个 workspace 就是一个本地目录；`+` 添加目录，点击切换，`×` 移除。每个 workspace 有独立的 tab/窗格/会话；新建 shell 从 workspace 根目录启动；
 - 左侧 **AGENTS** 会扫描 PATH 并列出已安装 Agent；点击即在新 tab 中启动。仓库自带 `Hive Demo`（`target/debug/hive-demo.exe`），不调用模型，用来演示 `working → waiting → idle` 状态；
 - 右侧 **FILES** 是当前 workspace 的文件树：本地 workspace 用本地文件系统；选中 SSH 窗格时自动切换为远程 SFTP 文件树，支持浏览、打开文本/图片、保存回远端、新建/重命名/删除、`↑` 上传、`↓` 下载到 workspace；从系统拖文件到窗口会复制到本地 workspace（或上传到当前远程目录）；文件树会显示 Git 状态字母（M/A/U…）；GIT 面板在同一 SSH 连接上通过 `git -C` 执行远程状态/暂存/提交/分支/拉取；AGENTS 会在 SSH 窗格下列出远端 PATH 上的 Agent，点击后直接在当前 SSH shell 启动；本地模式同样支持这些操作；`Ctrl+Shift+E` 折叠/展开右侧栏；
 - 右侧 **GIT** 显示分支、ahead/behind、staged/changes；逐文件 `+` stage、`−` unstage、`↺` discard，`▤` 查看并按 hunk 暂存/取消暂存，支持 stage all/unstage all、commit、点击文件查看 unified diff；点分支可切换分支，`F/P/↑` 分别 fetch/pull/push；下方 **RECENT** 列出最近 15 个提交，点击查看只读 `git show` diff；编辑器支持 `Ctrl+Z` / `Ctrl+Y` 撤销/重做；
-- 每个 workspace 的 tab/分屏比例/窗格标题/本地 cwd/SSH 主机与公钥路径会写入 `layouts.json`，下次启动自动恢复；SSH 使用公钥认证时会重新连接（密码/带 passphrase 的私钥暂不自动重连，会回退成新的本地 shell）；窗口尺寸写入 `settings.json`；
+- 每个 workspace 的 tab/分屏比例/窗格标题/本地 cwd/SSH 主机与公钥路径会写入 `layouts.json`，下次启动自动恢复；SSH 使用公钥认证时会重新连接（密码/带 passphrase 的私钥暂不自动重连，会回退成新的本地 shell）；窗口尺寸、侧栏/编辑器/右侧栏宽度写入 `settings.json`；
 - `Ctrl+K` / `Ctrl+P` 打开命令面板：输入文件名快速打开，或输入 `?关键词` 做全文搜索（结果显示 `path:line`，Enter 跳到对应行；SSH 窗格下改为远端 `grep`）；命令面板也提供 new shell / split / git / SSH 等动作；
 - `Ctrl+,` 或侧栏 **⚙ Settings**：切换 English/中文（主窗口、设置、对话框、文件/编辑器/Git/SSH 控件）、调整终端字号、禁用/启用 Agent、注册自定义 Agent、点击快捷键行按新组合键重绑；设置写入 `settings.json`；
 - 会话状态来自 OSC 7501/133 + 输出/静默启发式：`starting / working / thinking / waiting / blocked / idle / exited / error`，会显示在侧栏、窗格标题和状态栏；
 - 拖动分隔条调整比例，双击分隔条恢复 50%；
 - 标签/窗格标题双击改名；
 - 前缀键 `Ctrl+B`：`%` 左右分屏、`"` 上下分屏、`x` 关闭窗格、`c` 新 tab、`n`/`p` 切换 tab、方向键切换窗格；`Ctrl+Shift+B` 折叠侧栏；前缀会显示在底部状态栏，1.8 秒后自动取消；
-- **Connect SSH** 打开连接表单：
+- 点击底部状态栏左侧 **⇄ SSH** 打开连接表单：
   - Password 或 Private key（支持 `~/.ssh/id_ed25519` 等路径，可带 passphrase）；
   - `known_hosts` 里的 host key 会正常校验；
   - 第一次连接未知主机时，需要勾选 **Trust a new host key**，才会追加到 `~/.ssh/known_hosts`；key 变化永远拒绝；
   - 密码不会持久化，只存在当前连接的内存里；
   - SSH Agent 认证暂未接入。
 - 终端支持滚轮回看 scrollback、鼠标拖选（`Ctrl+Shift+C/V` 复制粘贴；Windows/Linux；macOS 用 `Cmd+C/V`）；`Ctrl+F` 打开可见区域搜索，Enter/Shift+Enter 跳转；`Ctrl+点击` 打开输出中的 http(s) 链接；TUI 声明鼠标模式时，滚轮/点击/拖动会转成 xterm 鼠标序列发送给程序；
-- 左侧 **WORKSPACES**：一个 workspace 就是一个本地目录；`+` 添加目录，点击切换，`×` 移除。每个 workspace 有独立的 tab/窗格/会话；新建 shell 从 workspace 根目录启动；
 
 ## 验证
 
@@ -192,23 +194,21 @@ cargo test --workspace
 
 ## 当前边界
 
-这一版先把“原生终端 + 本地/SSH + resize 正确性”跑通，旧版的工作台能力还没有全部迁移：
+旧版 Web 工作台的能力已经迁移到原生应用；下面这些仍是已知限制：
 
-- 还没有文件拖拽、上传/下载、Git 状态装饰；
-- Git 还没有 hunk 级 stage、历史提交列表；
-- 还没有密码/加密私钥 SSH 的自动重连、IME 预编辑；
-- 还没有链接打开、IME 预编辑、sixel/kitty graphics；搜索只覆盖可见屏幕，不跨 scrollback；
-- 还没有 TUI 鼠标上报、IME 预编辑、sixel/kitty graphics；
-- 还没有快捷键录制重绑、自定义 Agent 编辑表单、完整中英文文案覆盖；
-- SSH 还没有 Agent 认证、SFTP、多跳 ProxyJump；
+- IME 预编辑在当前 GPUI 版本不可用；编辑器鼠标选择/Shift 选择仍较基础；
+- 密码 SSH、带 passphrase 的私钥 SSH 不会自动恢复（公钥 SSH 会）；
+- SSH Agent 认证、ProxyJump、known_hosts 可视化管理还没有；
+- 终端搜索只覆盖可见屏幕，不跨 scrollback；
+- 少量诊断错误/提示仍为英文；
 - 还没有安装包、签名、自动更新；
 - Linux/macOS 的 GPUI 构建尚未在真实机器上回归。
 
 ## 路线图
 
-1. **P1 终端体验**：选择/复制/搜索、TUI 鼠标上报、IME、字体缩放、可配置快捷键、布局持久化。
-2. **P2 Agent 工作台**：OSC 7501/133 状态、Agent 发现/注册、文件树 + 编辑器、Git 面板。
-3. **P3 远程**：SSH Agent、ProxyJump、SFTP、known_hosts 管理界面。
+1. **P1 终端体验**：IME、字体缩放、可配置快捷键、编辑器选择与自动滚动。
+2. **P2 工作台细节**：可视化 known_hosts、SSH Agent、更多 Agent 元数据。
+3. **P3 远程增强**：ProxyJump、多跳、端口转发。
 4. **P4 发布**：Windows 安装包、Linux 包、自动更新、CI 矩阵。
 5. **可选内核升级**：若引入 Zig 工具链，可把 `alacritty_terminal` 换成 Ghostty 的 `libghostty-vt`，UI 层不需要改。
 

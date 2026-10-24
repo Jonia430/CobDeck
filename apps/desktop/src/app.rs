@@ -40,6 +40,8 @@ const TEXT: u32 = 0xd6dbe2;
 const MUTED: u32 = 0x8b95a5;
 const ACCENT: u32 = 0xc8f56a;
 const DANGER: u32 = 0xff6b6b;
+const DOCK_RAIL_WIDTH: f32 = 46.0;
+const MIN_TERMINAL_WIDTH: f32 = 240.0;
 
 struct PaneRuntime {
     session: Arc<SessionHandle>,
@@ -154,7 +156,6 @@ struct CustomAgentForm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DockTab {
     Files,
-    Editor,
     Git,
 }
 
@@ -440,6 +441,15 @@ struct SplitDrag {
     tab_id: String,
     split_id: String,
 }
+
+#[derive(Clone, Debug)]
+struct SidebarResizeDrag;
+
+#[derive(Clone, Debug)]
+struct EditorResizeDrag;
+
+#[derive(Clone, Debug)]
+struct DockResizeDrag;
 
 struct DragGhost;
 
@@ -1583,6 +1593,48 @@ impl HiveApp {
         if let Err(error) = self.settings.save(&self.settings_path) {
             self.error = Some(format!("cannot save settings: {error}"));
         }
+    }
+
+    fn editor_width_max(&self, viewport_width: f32) -> f32 {
+        let sidebar = if self.sidebar_open {
+            self.settings.sidebar_width
+        } else {
+            0.0
+        };
+        let dock = DOCK_RAIL_WIDTH
+            + if self.show_dock {
+                self.settings.dock_width
+            } else {
+                0.0
+            };
+        (viewport_width - sidebar - dock - MIN_TERMINAL_WIDTH).clamp(320.0, 1200.0)
+    }
+
+    fn editor_panel_width(&self, viewport_width: f32) -> f32 {
+        self.settings
+            .editor_width
+            .clamp(320.0, self.editor_width_max(viewport_width))
+    }
+
+    fn dock_width_max(&self, viewport_width: f32) -> f32 {
+        let sidebar = if self.sidebar_open {
+            self.settings.sidebar_width
+        } else {
+            0.0
+        };
+        let editor = if self.editors.is_empty() {
+            0.0
+        } else {
+            self.settings.editor_width.clamp(320.0, 1200.0)
+        };
+        (viewport_width - sidebar - editor - DOCK_RAIL_WIDTH - MIN_TERMINAL_WIDTH)
+            .clamp(240.0, 560.0)
+    }
+
+    fn dock_panel_width(&self, viewport_width: f32) -> f32 {
+        self.settings
+            .dock_width
+            .clamp(240.0, self.dock_width_max(viewport_width))
     }
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
@@ -2804,8 +2856,6 @@ impl HiveApp {
                             file.cursor = line_offset(&file.text, line);
                         }
                         this.set_active_file(file);
-                        this.dock_tab = DockTab::Editor;
-                        this.show_dock = true;
                         this.focus_editor_pending = true;
                     }
                     Err(error) => this.remote_tree.error = Some(error.to_string()),
@@ -2862,16 +2912,14 @@ impl HiveApp {
         self.file_tree.error = None;
     }
 
-    fn open_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_path(&mut self, path: &str, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(fs) = self.fs.as_ref() else {
             return;
         };
         match fs.read_file(path) {
             Ok(content) => {
                 self.set_active_file(OpenFile::from_content(content));
-                self.dock_tab = DockTab::Editor;
-                self.show_dock = true;
-                window.focus(&self.editor_focus);
+                self.focus_editor_pending = true;
             }
             Err(error) => {
                 self.file_tree.error = Some(error.to_string());
@@ -3143,7 +3191,13 @@ impl HiveApp {
         cx.notify();
     }
 
-    fn open_diff(&mut self, path: &str, staged: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_diff(
+        &mut self,
+        path: &str,
+        staged: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(remote) = self.remote_git.clone() {
             let command = format!(
                 "git -C {} diff --no-color --no-ext-diff --unified=3{} -- {}",
@@ -3181,8 +3235,6 @@ impl HiveApp {
                                     truncated,
                                 },
                             ));
-                            this.dock_tab = DockTab::Editor;
-                            this.show_dock = true;
                             this.focus_editor_pending = true;
                         }
                         Err(error) => this.git_error = Some(format!("{error:#}")),
@@ -3201,16 +3253,14 @@ impl HiveApp {
         match repo.diff(path, staged) {
             Ok(diff) => {
                 self.set_active_file(OpenFile::from_diff(path, diff));
-                self.dock_tab = DockTab::Editor;
-                self.show_dock = true;
-                window.focus(&self.editor_focus);
+                self.focus_editor_pending = true;
             }
             Err(error) => self.git_error = Some(error.to_string()),
         }
         cx.notify();
     }
 
-    fn open_commit(&mut self, hash: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_commit(&mut self, hash: String, _window: &mut Window, cx: &mut Context<Self>) {
         let valid = hash == "HEAD"
             || (hash.len() >= 4
                 && hash.len() <= 40
@@ -3254,8 +3304,6 @@ impl HiveApp {
                                     truncated: output.truncated,
                                 },
                             ));
-                            this.dock_tab = DockTab::Editor;
-                            this.show_dock = true;
                             this.focus_editor_pending = true;
                         }
                         Err(error) => this.git_error = Some(format!("{error:#}")),
@@ -3282,9 +3330,7 @@ impl HiveApp {
                         truncated: false,
                     },
                 ));
-                self.dock_tab = DockTab::Editor;
-                self.show_dock = true;
-                window.focus(&self.editor_focus);
+                self.focus_editor_pending = true;
             }
             Err(error) => self.git_error = Some(error.to_string()),
         }
@@ -4063,22 +4109,12 @@ impl HiveApp {
             .into_any_element()
     }
 
-    fn render_dock(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let editor_tab_active = self.dock_tab == DockTab::Editor;
-        let git_tab_active = self.dock_tab == DockTab::Git;
-        let has_editor = !self.editors.is_empty();
-        let files_active = self.dock_tab == DockTab::Files;
-        let width = if editor_tab_active {
-            560.0
-        } else if git_tab_active {
-            320.0
-        } else {
-            280.0
-        };
+    fn render_dock(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let git_tab_active = self.show_dock && self.dock_tab == DockTab::Git;
+        let viewport_width = f32::from(window.viewport_size().width);
+        let width = self.dock_panel_width(viewport_width);
 
-        let body = if editor_tab_active {
-            self.render_editor(cx)
-        } else if git_tab_active {
+        let body = if git_tab_active {
             self.render_git(cx)
         } else if self.active_remote().is_some() {
             self.render_remote_files(cx)
@@ -4216,8 +4252,10 @@ impl HiveApp {
                 )
                 .child(
                     div()
+                        .id("file-tree-scroll")
                         .flex_1()
-                        .overflow_hidden()
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
                         .flex()
                         .flex_col()
                         .children(rows)
@@ -4243,97 +4281,196 @@ impl HiveApp {
                 .into_any_element()
         };
 
+        let files_active = self.show_dock && self.dock_tab == DockTab::Files;
+        let git_active = self.show_dock && self.dock_tab == DockTab::Git;
+        let panel = self.show_dock.then(|| {
+            div()
+                .id("dock-panel")
+                .relative()
+                .w(px(width))
+                .h_full()
+                .flex()
+                .flex_col()
+                .bg(rgba(PANEL))
+                .border_l_1()
+                .border_color(rgba(BORDER))
+                .on_drag_move::<DockResizeDrag>(cx.listener(
+                    |this, event: &gpui::DragMoveEvent<DockResizeDrag>, window, cx| {
+                        let width = f32::from(event.bounds.right() - event.event.position.x);
+                        let max = this.dock_width_max(f32::from(window.viewport_size().width));
+                        this.settings.dock_width = width.clamp(240.0, max);
+                        cx.notify();
+                    },
+                ))
+                .child(
+                    div()
+                        .h(px(30.0))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .border_b_1()
+                        .border_color(rgba(BORDER))
+                        .child(div().text_xs().text_color(rgba(TEXT)).child(if git_active {
+                            self.tr("GIT", "GIT")
+                        } else {
+                            self.tr("FILES", "文件")
+                        }))
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .id("dock-close")
+                                .px_1()
+                                .text_xs()
+                                .text_color(rgba(MUTED))
+                                .cursor_pointer()
+                                .hover(|style| style.text_color(rgba(TEXT)))
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.show_dock = false;
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
+                )
+                .child(body)
+                .child(
+                    div()
+                        .id("dock-resizer")
+                        .absolute()
+                        .left(px(-3.0))
+                        .top_0()
+                        .bottom_0()
+                        .w(px(6.0))
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .hover(|style| style.bg(rgba(0x3a4a2a)))
+                        .on_drag(DockResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                this.save_settings();
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_up_out(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, _window, cx| {
+                                this.save_settings();
+                                cx.notify();
+                            }),
+                        ),
+                )
+        });
+
+        let rail_button = |id: &'static str,
+                           glyph: &'static str,
+                           label: String,
+                           active: bool,
+                           tab: DockTab,
+                           cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .w(px(38.0))
+                .h(px(42.0))
+                .rounded_md()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_0p5()
+                .cursor_pointer()
+                .when(active, |this| this.bg(rgba(0x1a2330)))
+                .hover(|style| style.bg(rgba(0x151d27)))
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    if this.show_dock && this.dock_tab == tab {
+                        this.show_dock = false;
+                    } else {
+                        this.show_dock = true;
+                        this.dock_tab = tab;
+                        if tab == DockTab::Git {
+                            this.refresh_git(cx);
+                        }
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgba(if active { ACCENT } else { MUTED }))
+                        .child(glyph),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(if active { TEXT } else { MUTED }))
+                        .child(label),
+                )
+        };
+
+        let files_button = rail_button(
+            "rail-files",
+            "▤",
+            self.tr("Files", "文件"),
+            files_active,
+            DockTab::Files,
+            cx,
+        );
+        let git_button = rail_button(
+            "rail-git",
+            "⑂",
+            "Git".to_string(),
+            git_active,
+            DockTab::Git,
+            cx,
+        );
+
         div()
-            .w(px(width))
+            .relative()
             .h_full()
+            .w(px(
+                DOCK_RAIL_WIDTH + if self.show_dock { width } else { 0.0 }
+            ))
             .flex()
-            .flex_col()
-            .bg(rgba(PANEL))
-            .border_l_1()
-            .border_color(rgba(BORDER))
+            .flex_row()
+            .flex_shrink_0()
+            .children(panel)
             .child(
                 div()
-                    .h(px(34.0))
-                    .px_2()
+                    .id("dock-rail")
+                    .w(px(DOCK_RAIL_WIDTH))
+                    .h_full()
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .gap_2()
-                    .border_b_1()
+                    .gap_1()
+                    .py_2()
+                    .bg(rgba(PANEL))
+                    .border_l_1()
                     .border_color(rgba(BORDER))
-                    .child(
-                        div()
-                            .id("dock-files")
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(rgba(if files_active { TEXT } else { MUTED }))
-                            .when(files_active, |this| this.bg(rgba(0x1a2330)))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.dock_tab = DockTab::Files;
-                                cx.notify();
-                            }))
-                            .child(self.tr("FILES", "文件")),
-                    )
-                    .child(
-                        div()
-                            .id("dock-editor")
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(rgba(if editor_tab_active {
-                                TEXT
-                            } else if has_editor {
-                                MUTED
-                            } else {
-                                0x3f4958
-                            }))
-                            .when(editor_tab_active, |this| this.bg(rgba(0x1a2330)))
-                            .when(has_editor, |this| {
-                                this.cursor_pointer().on_click(cx.listener(
-                                    |this, _event, _window, cx| {
-                                        this.dock_tab = DockTab::Editor;
-                                        cx.notify();
-                                    },
-                                ))
-                            })
-                            .child(self.tr("EDITOR", "编辑器")),
-                    )
-                    .child(
-                        div()
-                            .id("dock-git")
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(rgba(if git_tab_active { TEXT } else { MUTED }))
-                            .when(git_tab_active, |this| this.bg(rgba(0x1a2330)))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.dock_tab = DockTab::Git;
-                                this.refresh_git(cx);
-                            }))
-                            .child(self.tr("GIT", "Git")),
-                    )
+                    .child(files_button)
+                    .child(git_button)
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("dock-close")
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(MUTED))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(TEXT)))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.show_dock = false;
-                                cx.notify();
-                            }))
-                            .child("×"),
-                    ),
+                    .when(self.show_dock, |this| {
+                        this.child(
+                            div()
+                                .id("rail-close")
+                                .w(px(38.0))
+                                .h(px(32.0))
+                                .rounded_md()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(rgba(MUTED))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgba(0x151d27)).text_color(rgba(TEXT)))
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.show_dock = false;
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        )
+                    }),
             )
-            .child(body)
             .into_any_element()
     }
 
@@ -4746,8 +4883,16 @@ impl HiveApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .children(rows)
-            .child(div().flex_1())
+            .child(
+                div()
+                    .id("git-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            )
             .when(error.is_some(), |this| {
                 this.child(
                     div()
@@ -4781,6 +4926,60 @@ impl HiveApp {
                                 this.git_commit(cx);
                             }))
                             .child(self.tr("Commit", "提交")),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_editor_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let viewport_width = f32::from(window.viewport_size().width);
+        let width = self.editor_panel_width(viewport_width);
+
+        div()
+            .id("editor-panel")
+            .relative()
+            .w(px(width))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(rgba(0x0b0e12))
+            .border_l_1()
+            .border_color(rgba(BORDER))
+            .on_drag_move::<EditorResizeDrag>(cx.listener(
+                |this, event: &gpui::DragMoveEvent<EditorResizeDrag>, window, cx| {
+                    let width = f32::from(event.bounds.right() - event.event.position.x);
+                    let max = this.editor_width_max(f32::from(window.viewport_size().width));
+                    this.settings.editor_width = width.clamp(320.0, max);
+                    cx.notify();
+                },
+            ))
+            .child(self.render_editor(cx))
+            .child(
+                div()
+                    .id("editor-resizer")
+                    .absolute()
+                    .left(px(-3.0))
+                    .top_0()
+                    .bottom_0()
+                    .w(px(6.0))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(|style| style.bg(rgba(0x3a4a2a)))
+                    .on_drag(EditorResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.save_settings();
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.save_settings();
+                            cx.notify();
+                        }),
                     ),
             )
             .into_any_element()
@@ -5012,7 +5211,8 @@ impl HiveApp {
             div()
                 .id("editor-body")
                 .flex_1()
-                .overflow_hidden()
+                .min_h(px(0.0))
+                .overflow_scroll()
                 .p_2()
                 .flex()
                 .flex_col()
@@ -5460,13 +5660,23 @@ impl HiveApp {
         }
 
         div()
-            .w(px(232.0))
+            .id("sidebar")
+            .relative()
+            .w(px(self.settings.sidebar_width))
             .h_full()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .bg(rgba(PANEL))
             .border_r_1()
             .border_color(rgba(BORDER))
+            .on_drag_move::<SidebarResizeDrag>(cx.listener(
+                |this, event: &gpui::DragMoveEvent<SidebarResizeDrag>, _window, cx| {
+                    let width = f32::from(event.event.position.x - event.bounds.origin.x);
+                    this.settings.sidebar_width = width.clamp(200.0, 360.0);
+                    cx.notify();
+                },
+            ))
             .child(
                 div()
                     .px_4()
@@ -5602,8 +5812,10 @@ impl HiveApp {
             )
             .child(
                 div()
+                    .id("session-scroll")
                     .flex_1()
-                    .overflow_hidden()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .children(items),
@@ -5636,14 +5848,6 @@ impl HiveApp {
                             this.spawn_local_tab(window, cx);
                         },
                         cx,
-                    ))
-                    .child(self.action_button(
-                        self.tr("⇄  Connect SSH", "⇄  连接 SSH"),
-                        false,
-                        move |this, window, cx| {
-                            this.open_ssh(window, cx);
-                        },
-                        cx,
                     )),
             )
             .child(
@@ -5673,6 +5877,32 @@ impl HiveApp {
                             .text_xs()
                             .text_color(rgba(0x5f6a7a))
                             .child("v0.1 · gpui"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("sidebar-resizer")
+                    .absolute()
+                    .right(px(-3.0))
+                    .top_0()
+                    .bottom_0()
+                    .w(px(6.0))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(|style| style.bg(rgba(0x3a4a2a)))
+                    .on_drag(SidebarResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.save_settings();
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.save_settings();
+                            cx.notify();
+                        }),
                     ),
             )
     }
@@ -5856,10 +6086,25 @@ impl HiveApp {
                         if is_double {
                             let _ = reset_entity.update(cx, |this, cx| {
                                 this.layout.set_ratio(&reset_tab, &reset_split, 0.5);
+                                this.persist_layouts();
                                 cx.notify();
                             });
                         }
                     })
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.persist_layouts();
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.persist_layouts();
+                            cx.notify();
+                        }),
+                    )
                     .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost));
                 let container = match direction {
                     SplitDirection::Row => div()
@@ -5873,7 +6118,7 @@ impl HiveApp {
                                 .overflow_hidden()
                                 .child(first_el),
                         )
-                        .child(divider.w(px(5.0)).h_full())
+                        .child(divider.w(px(6.0)).h_full())
                         .child(div().flex_1().h_full().overflow_hidden().child(second_el)),
                     SplitDirection::Column => div()
                         .flex()
@@ -5886,12 +6131,17 @@ impl HiveApp {
                                 .overflow_hidden()
                                 .child(first_el),
                         )
-                        .child(divider.w_full().h(px(5.0)))
+                        .child(divider.w_full().h(px(6.0)))
                         .child(div().flex_1().w_full().overflow_hidden().child(second_el)),
                 };
                 let split_direction = *direction;
+                let listen_split_id = split_id.clone();
                 container
                     .on_drag_move::<SplitDrag>(move |event, _window, cx| {
+                        let drag = event.drag(cx).clone();
+                        if drag.split_id != listen_split_id {
+                            return;
+                        }
                         let ratio = match split_direction {
                             SplitDirection::Row => {
                                 (event.event.position.x - event.bounds.origin.x)
@@ -5902,7 +6152,6 @@ impl HiveApp {
                                     / event.bounds.size.height
                             }
                         };
-                        let drag = event.drag(cx).clone();
                         let _ = entity.update(cx, |this, cx| {
                             this.layout.set_ratio(&drag.tab_id, &drag.split_id, ratio);
                             cx.notify();
@@ -6183,9 +6432,18 @@ impl HiveApp {
                 SessionStatus::Idle,
             )
         };
+        let ssh_label = self
+            .layout
+            .active()
+            .and_then(|tab| tab.active_pane.as_deref())
+            .and_then(|pane_id| self.panes.get(pane_id))
+            .and_then(|pane| pane.ssh_control.as_ref())
+            .map(|control| control.config().label());
 
         div()
             .h(px(26.0))
+            .flex_shrink_0()
+            .relative()
             .px_3()
             .flex()
             .items_center()
@@ -6195,6 +6453,33 @@ impl HiveApp {
             .border_color(rgba(BORDER))
             .text_xs()
             .text_color(rgba(MUTED))
+            .child(
+                div()
+                    .id("status-ssh")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.open_ssh(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_color(rgba(if ssh_label.is_some() { ACCENT } else { MUTED }))
+                            .child("⇄"),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(190.0))
+                            .overflow_hidden()
+                            .text_color(rgba(if ssh_label.is_some() { TEXT } else { MUTED }))
+                            .child(ssh_label.unwrap_or_else(|| "SSH".to_string())),
+                    ),
+            )
             .child(div().text_color(rgba(status_color(status))).child("●"))
             .child(div().child(size))
             .child(div().child(self.tr_status(status)))
@@ -7434,7 +7719,9 @@ impl Render for HiveApp {
         let sidebar = self.sidebar(window, cx).into_any_element();
         let tab_bar = self.tab_bar(window, cx).into_any_element();
         let status = self.status_bar(cx).into_any_element();
-        let dock = self.show_dock.then(|| self.render_dock(window, cx));
+        let editor_panel = (!self.editors.is_empty())
+            .then(|| self.render_editor_panel(window, cx).into_any_element());
+        let dock = self.render_dock(window, cx);
         let ssh_modal = self.show_ssh.then(|| self.ssh_modal(cx).into_any_element());
         let rename_modal = self.rename.is_some().then(|| self.rename_modal(cx));
         let workspace_modal = self
@@ -7457,7 +7744,9 @@ impl Render for HiveApp {
             .id("hive-root")
             .relative()
             .flex()
-            .size_full()
+            .flex_col()
+            .w_full()
+            .h_full()
             .bg(rgba(BG))
             .text_color(rgba(TEXT))
             .font_family("Segoe UI")
@@ -7471,27 +7760,44 @@ impl Render for HiveApp {
                     });
                 }
             })
-            .when(self.sidebar_open, |this| this.child(sidebar))
             .child(
                 div()
-                    .flex_1()
-                    .h_full()
+                    .relative()
+                    .flex_grow()
+                    .flex_shrink()
+                    .flex_basis(px(0.0))
+                    .min_h(px(0.0))
                     .flex()
-                    .flex_col()
+                    .flex_row()
                     .overflow_hidden()
-                    .child(tab_bar)
+                    .when(self.sidebar_open, |this| this.child(sidebar))
                     .child(
                         div()
+                            .relative()
                             .flex_grow()
                             .flex_shrink()
                             .flex_basis(px(0.0))
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .flex()
+                            .flex_col()
                             .overflow_hidden()
-                            .p_2()
-                            .child(content),
+                            .child(tab_bar)
+                            .child(
+                                div()
+                                    .flex_grow()
+                                    .flex_shrink()
+                                    .flex_basis(px(0.0))
+                                    .min_h(px(0.0))
+                                    .overflow_hidden()
+                                    .p_2()
+                                    .child(content),
+                            ),
                     )
-                    .child(status),
+                    .children(editor_panel)
+                    .child(dock),
             )
-            .children(dock)
+            .child(status)
             .children(ssh_modal)
             .children(rename_modal)
             .children(workspace_modal)

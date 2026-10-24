@@ -19,6 +19,9 @@
 | 工作区（SSH） | N/A | 旧 Web 本身运行在 SSH 隧道后的服务端；原生直接用 SSH pane 的远程 root 提供远程文件/Git/Agent |
 | 布局持久化 / 启动恢复（本地 pane） | ✅ | `layouts.json` |
 | 窗口尺寸持久化 / 布局启动恢复 | ✅ | `settings.json` + `layouts.json` |
+| 侧栏 / 编辑器 / 右侧栏可拖拽宽度 | ✅ | `settings.json` 保存宽度 |
+| 独立纵向编辑器（不替换 FILES/GIT） | ✅ | `app.rs` editor panel |
+| SSH 入口位于底部状态栏左侧 | ✅ | `status_bar` + SSH form |
 | SSH pane 布局恢复（公钥） | ✅ | `StoredSsh` + reconnect |
 | 密码 SSH / 加密私钥自动恢复 | ⏳ | 需要凭据提示 |
 | 文件树（基础浏览/打开） | ✅ | `hive-fs` + right dock |
@@ -36,7 +39,6 @@
 | 核心 UI 中英文（主窗口/设置/对话框/文件/编辑器/Git/SSH） | ✅ | `tr` |
 | 工具提示/诊断错误本地化 | ⏳ | 少量英文 |
 | 快捷键录制重绑（单组合键） | ✅ | Settings → Shortcuts |
-| 工具提示/诊断错误完整本地化 | ⏳ | 少量英文 |
 | SSH 远程文件（SFTP 引擎 + e2e） | ✅ | `hive-remote` |
 | SSH 远程 FILES 浏览 / 打开 / 保存 | ✅ | `hive-remote` + app |
 | SSH 远程 Git 状态/暂存/提交/放弃/分支/远端 | ✅ | `git -C` over `SshControl::exec` |
