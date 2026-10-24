@@ -6,6 +6,7 @@ members = [
     "crates/hive-fs",
     "crates/hive-git",
     "crates/hive-layout",
+    "crates/hive-search",
     "crates/hive-term",
     "crates/hive-session",
     "crates/hive-ssh",
@@ -44,6 +45,7 @@ hive-agent = { path = "crates/hive-agent" }
 hive-workspace = { path = "crates/hive-workspace" }
 hive-fs = { path = "crates/hive-fs" }
 hive-git = { path = "crates/hive-git" }
+hive-search = { path = "crates/hive-search" }
 
 [profile.dev]
 opt-level = 1

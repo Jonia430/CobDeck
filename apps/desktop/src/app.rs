@@ -18,6 +18,7 @@ use hive_agent::{
 use hive_fs::{Entry, EntryKind, FileContent, FsError, LocalFs};
 use hive_git::{GitRepo, GitStatus};
 use hive_layout::{Layout, PaneNode, SplitDirection, TabLayout};
+use hive_search::SearchOptions;
 use hive_session::{SessionConfig, SessionHandle, SessionKind, spawn_local};
 use hive_ssh::{SshAuth, SshConfig};
 use hive_workspace::WorkspaceSet;
@@ -172,6 +173,56 @@ impl OpenFile {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaletteCommand {
+    NewShell,
+    SplitRight,
+    SplitDown,
+    ToggleFiles,
+    Git,
+    ConnectSsh,
+    RefreshAgents,
+}
+
+#[derive(Clone, Debug)]
+enum PaletteItem {
+    Command {
+        command: PaletteCommand,
+        label: String,
+        detail: String,
+    },
+    File {
+        path: String,
+        line: Option<usize>,
+    },
+    Content {
+        path: String,
+        line: usize,
+        column: usize,
+        preview: String,
+    },
+}
+
+impl PaletteItem {
+    fn label(&self) -> String {
+        match self {
+            Self::Command { label, .. } => label.clone(),
+            Self::File { path, .. } => path.clone(),
+            Self::Content {
+                path, line, column, ..
+            } => format!("{path}:{line}:{column}"),
+        }
+    }
+
+    fn detail(&self) -> String {
+        match self {
+            Self::Command { detail, .. } => detail.clone(),
+            Self::File { .. } => "file".to_string(),
+            Self::Content { preview, .. } => preview.clone(),
+        }
+    }
+}
+
 struct SshForm {
     host: Entity<TextField>,
     port: Entity<TextField>,
@@ -238,6 +289,14 @@ pub struct HiveApp {
     git_status: Option<GitStatus>,
     git_error: Option<String>,
     git_message: Entity<TextField>,
+    palette_open: bool,
+    palette_input: Entity<TextField>,
+    palette_query: String,
+    palette_results: Vec<PaletteItem>,
+    palette_index: usize,
+    palette_error: Option<String>,
+    palette_generation: u64,
+    palette_busy: bool,
 }
 
 impl HiveApp {
@@ -259,6 +318,7 @@ impl HiveApp {
         };
         let editor_focus = cx.focus_handle();
         let git_message = cx.new(|cx| TextField::new("", "commit message", false, cx));
+        let palette_input = cx.new(|cx| TextField::new("", "search files · ?content", false, cx));
         let mut app = Self {
             layout: Layout::new(),
             panes: HashMap::new(),
@@ -288,6 +348,14 @@ impl HiveApp {
             git_status: None,
             git_error: None,
             git_message,
+            palette_open: false,
+            palette_input,
+            palette_query: String::new(),
+            palette_results: Vec::new(),
+            palette_index: 0,
+            palette_error: None,
+            palette_generation: 0,
+            palette_busy: false,
         };
         app.spawn_local_tab(window, cx);
         app.sync_workspace_fs();
@@ -558,8 +626,7 @@ impl HiveApp {
     }
 
     fn capture_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_ssh || self.rename.is_some() || self.workspace_input.is_some() || event.is_held
-        {
+        if event.is_held {
             return;
         }
         let keystroke = &event.keystroke;
@@ -571,6 +638,50 @@ impl HiveApp {
             .as_deref()
             .and_then(|text| text.chars().next())
             .or_else(|| keystroke.key.chars().next());
+
+        if self.palette_open {
+            let handled = match key.as_str() {
+                "escape" => {
+                    self.close_palette(window, cx);
+                    true
+                }
+                "up" => {
+                    if self.palette_index > 0 {
+                        self.palette_index -= 1;
+                    }
+                    true
+                }
+                "down" => {
+                    if self.palette_index + 1 < self.palette_results.len() {
+                        self.palette_index += 1;
+                    }
+                    true
+                }
+                "enter" => {
+                    self.palette_execute(self.palette_index, window, cx);
+                    true
+                }
+                "k" | "p" if ctrl => {
+                    self.close_palette(window, cx);
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        if ctrl && (key == "k" || key == "p") {
+            self.open_palette(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.show_ssh || self.rename.is_some() || self.workspace_input.is_some() {
+            return;
+        }
 
         if self.prefix_active {
             if self.prefix_since.elapsed() > Duration::from_millis(1800) {
@@ -1167,6 +1278,179 @@ impl HiveApp {
                 window.focus(&self.editor_focus);
             }
             Err(error) => self.git_error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = true;
+        self.palette_query.clear();
+        self.palette_results = palette_commands("");
+        self.palette_index = 0;
+        self.palette_error = None;
+        self.palette_busy = false;
+        self.palette_generation += 1;
+        self.palette_input.update(cx, |field, cx| field.clear(cx));
+        let input = self.palette_input.clone();
+        input.read(cx).focus(window);
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        self.palette_busy = false;
+        self.palette_generation += 1;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn sync_palette(&mut self, cx: &mut Context<Self>) {
+        if !self.palette_open {
+            return;
+        }
+        let query = self.palette_input.read(cx).value().trim().to_string();
+        if query == self.palette_query {
+            return;
+        }
+        self.palette_query = query.clone();
+        self.palette_index = 0;
+        self.palette_error = None;
+        let commands = palette_commands(&query);
+        if let Some(term) = query.strip_prefix('?') {
+            let term = term.trim().to_string();
+            self.palette_results = commands;
+            self.palette_busy = false;
+            if term.chars().count() < 2 {
+                return;
+            }
+            let Some(root) = self.workspaces.active_root() else {
+                self.palette_error = Some("no workspace".to_string());
+                return;
+            };
+            self.palette_generation += 1;
+            let generation = self.palette_generation;
+            self.palette_busy = true;
+            let options = SearchOptions {
+                hidden: self.file_tree.show_hidden,
+                ..SearchOptions::default()
+            };
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let result = hive_search::search(root, &term, &options);
+                let _ = tx.send_blocking(result);
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if this.palette_generation != generation {
+                        return;
+                    }
+                    this.palette_busy = false;
+                    match result {
+                        Ok(response) => {
+                            this.palette_results
+                                .extend(response.hits.into_iter().map(|hit| {
+                                    PaletteItem::Content {
+                                        path: hit.path,
+                                        line: hit.line,
+                                        column: hit.column,
+                                        preview: hit.preview,
+                                    }
+                                }));
+                            if response.timed_out {
+                                this.palette_error =
+                                    Some("search timed out; refine the query".to_string());
+                            }
+                        }
+                        Err(error) => this.palette_error = Some(error.to_string()),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+
+        let mut items = commands;
+        if !query.is_empty() {
+            if let Some(fs) = self.fs.as_ref() {
+                match fs.find(&query, 30) {
+                    Ok(hits) => {
+                        items.extend(hits.into_iter().map(|hit| PaletteItem::File {
+                            path: hit.path,
+                            line: None,
+                        }));
+                    }
+                    Err(error) => self.palette_error = Some(error.to_string()),
+                }
+            }
+        }
+        self.palette_results = items;
+        self.palette_busy = false;
+        cx.notify();
+    }
+
+    fn palette_execute(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = self.palette_results.get(index).cloned() else {
+            return;
+        };
+        self.close_palette(window, cx);
+        match item {
+            PaletteItem::Command { command, .. } => match command {
+                PaletteCommand::NewShell => {
+                    self.spawn_local_tab(window, cx);
+                }
+                PaletteCommand::SplitRight => {
+                    self.split_active(SplitDirection::Row, window, cx);
+                }
+                PaletteCommand::SplitDown => {
+                    self.split_active(SplitDirection::Column, window, cx);
+                }
+                PaletteCommand::ToggleFiles => {
+                    self.show_dock = !self.show_dock;
+                }
+                PaletteCommand::Git => {
+                    self.show_dock = true;
+                    self.dock_tab = DockTab::Git;
+                    self.refresh_git(cx);
+                }
+                PaletteCommand::ConnectSsh => {
+                    self.open_ssh(window, cx);
+                }
+                PaletteCommand::RefreshAgents => {
+                    self.scan_agents(cx);
+                }
+            },
+            PaletteItem::File { path, line } => {
+                self.open_at(&path, line, window, cx);
+            }
+            PaletteItem::Content { path, line, .. } => {
+                self.open_at(&path, Some(line), window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_at(
+        &mut self,
+        path: &str,
+        line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_path(path, window, cx);
+        if let (Some(line), Some(file)) = (line, self.open_file.as_mut()) {
+            let mut offset = 0;
+            for _ in 1..line {
+                let Some(index) = file.text[offset..].find('\n') else {
+                    break;
+                };
+                offset += index + 1;
+            }
+            file.cursor = offset.min(file.text.len());
         }
         cx.notify();
     }
@@ -3131,6 +3415,126 @@ impl HiveApp {
             })
     }
 
+    fn palette_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut rows = Vec::new();
+        for (index, item) in self.palette_results.iter().take(12).enumerate() {
+            let active = index == self.palette_index;
+            let label = item.label();
+            let detail = item.detail();
+            let icon = match item {
+                PaletteItem::Command { .. } => "›",
+                PaletteItem::File { .. } => "·",
+                PaletteItem::Content { .. } => "↦",
+            };
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("palette-{index}")))
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .when(active, |this| this.bg(rgba(0x1a2330)))
+                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.palette_execute(index, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(14.0))
+                            .text_xs()
+                            .text_color(rgba(if active { ACCENT } else { MUTED }))
+                            .child(icon),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(280.0))
+                            .overflow_hidden()
+                            .text_sm()
+                            .text_color(rgba(TEXT))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .text_xs()
+                            .text_color(rgba(0x667080))
+                            .child(detail),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if rows.is_empty() {
+            rows.push(
+                div()
+                    .p_3()
+                    .text_xs()
+                    .text_color(rgba(MUTED))
+                    .child(if self.palette_busy {
+                        "searching…"
+                    } else {
+                        "no results"
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        let mut panel = div()
+            .w(px(680.0))
+            .max_h(px(520.0))
+            .mt(px(80.0))
+            .rounded_lg()
+            .bg(rgba(0x0d1117))
+            .border_1()
+            .border_color(rgba(0x263241))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(div().p_3().child(self.palette_input.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            );
+        if let Some(error) = &self.palette_error {
+            panel = panel.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgba(DANGER))
+                    .child(error.clone()),
+            );
+        }
+        panel = panel.child(
+            div()
+                .px_3()
+                .py_2()
+                .border_t_1()
+                .border_color(rgba(BORDER))
+                .text_xs()
+                .text_color(rgba(0x5f6a7a))
+                .child("↑↓ select · Enter open · Esc close · ? content search"),
+        );
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_start()
+            .justify_center()
+            .bg(gpui::rgba(0x05070bcc))
+            .child(panel)
+            .into_any_element()
+    }
+
     fn ssh_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let host = self.ssh.host.clone();
         let port = self.ssh.port.clone();
@@ -3507,6 +3911,7 @@ impl HiveApp {
 
 impl Render for HiveApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_palette(cx);
         if let Some(pane_id) = self.focus_pending.take() {
             if let Some(pane) = self.panes.get(&pane_id) {
                 pane.view.read(cx).focus(window);
@@ -3540,6 +3945,7 @@ impl Render for HiveApp {
             .workspace_input
             .is_some()
             .then(|| self.workspace_modal(cx));
+        let palette_modal = self.palette_open.then(|| self.palette_modal(cx));
 
         div()
             .id("hive-root")
@@ -3574,6 +3980,7 @@ impl Render for HiveApp {
             .children(ssh_modal)
             .children(rename_modal)
             .children(workspace_modal)
+            .children(palette_modal)
     }
 }
 
@@ -3690,6 +4097,56 @@ fn move_cursor_line(file: &mut OpenFile, down: bool) {
     let column = column.min(lines[target].chars().count());
     let within: usize = lines[target].chars().take(column).map(char::len_utf8).sum();
     file.cursor = offset + within;
+}
+
+fn palette_commands(query: &str) -> Vec<PaletteItem> {
+    let query = query.to_ascii_lowercase();
+    let commands = [
+        (
+            PaletteCommand::NewShell,
+            "New shell",
+            "open a local shell tab",
+        ),
+        (
+            PaletteCommand::SplitRight,
+            "Split right",
+            "split the active pane",
+        ),
+        (
+            PaletteCommand::SplitDown,
+            "Split down",
+            "split the active pane",
+        ),
+        (
+            PaletteCommand::ToggleFiles,
+            "Toggle files",
+            "show or hide the right dock",
+        ),
+        (PaletteCommand::Git, "Git", "open the git panel"),
+        (
+            PaletteCommand::ConnectSsh,
+            "Connect SSH",
+            "open the SSH form",
+        ),
+        (
+            PaletteCommand::RefreshAgents,
+            "Refresh agents",
+            "rescan PATH",
+        ),
+    ];
+    commands
+        .into_iter()
+        .filter(|(_, label, detail)| {
+            query.is_empty()
+                || label.to_ascii_lowercase().contains(&query)
+                || detail.to_ascii_lowercase().contains(&query)
+        })
+        .map(|(command, label, detail)| PaletteItem::Command {
+            command,
+            label: label.to_string(),
+            detail: detail.to_string(),
+        })
+        .collect()
 }
 
 fn parse_hex_color(value: &str) -> Option<u32> {

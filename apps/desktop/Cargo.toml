@@ -23,6 +23,7 @@ hive-agent.workspace = true
 hive-workspace.workspace = true
 hive-fs.workspace = true
 hive-git.workspace = true
+hive-search.workspace = true
 log.workspace = true
 env_logger.workspace = true
 async-channel.workspace = true

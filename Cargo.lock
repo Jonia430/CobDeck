@@ -2578,6 +2578,7 @@ dependencies = [
  "hive-fs",
  "hive-git",
  "hive-layout",
+ "hive-search",
  "hive-session",
  "hive-ssh",
  "hive-term",
@@ -2604,6 +2605,13 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "hive-search"
+version = "0.1.0"
+dependencies = [
+ "regex",
 ]
 
 [[package]]
