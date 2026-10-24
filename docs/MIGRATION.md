@@ -42,7 +42,8 @@
 | SSH 远程 Agent 发现/启动 | ✅ | `command -v` + SSH shell |
 | Git 提交历史 / 单提交 diff | ✅ | `git show` |
 | 自定义 Agent 注册 | ✅ | Settings → Agents |
-| SSH 远程全文搜索 | ⏳ | app |
+| SSH 远程全文搜索（`?query`） | ✅ | `grep -RInF` over exec |
+| SSH 远程图片预览 | ⏳ | SFTP bytes UI |
 
 ## 不可丢的语义（来自旧实现）
 

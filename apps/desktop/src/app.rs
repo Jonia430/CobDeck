@@ -2347,6 +2347,10 @@ impl HiveApp {
     }
 
     fn open_remote_path(&mut self, path: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        self.open_remote_at(path, None, cx);
+    }
+
+    fn open_remote_at(&mut self, path: &str, line: Option<usize>, cx: &mut Context<Self>) {
         let Some(fs) = self.active_remote() else {
             return;
         };
@@ -2364,7 +2368,11 @@ impl HiveApp {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(content) => {
-                        this.set_active_file(OpenFile::from_remote(content, fs_for_open));
+                        let mut file = OpenFile::from_remote(content, fs_for_open);
+                        if let Some(line) = line {
+                            file.cursor = line_offset(&file.text, line);
+                        }
+                        this.set_active_file(file);
                         this.dock_tab = DockTab::Editor;
                         this.show_dock = true;
                         this.focus_editor_pending = true;
@@ -2893,6 +2901,69 @@ impl HiveApp {
             if term.chars().count() < 2 {
                 return;
             }
+            if let Some(remote) = self.active_remote_git() {
+                self.palette_generation += 1;
+                let generation = self.palette_generation;
+                self.palette_busy = true;
+                let command = format!(
+                    "cd {} && grep -RInF --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist --binary-files=without-match -e {} . | head -100",
+                    shq(&remote.root),
+                    shq(&term)
+                );
+                let (tx, rx) = async_channel::bounded(1);
+                runtime::runtime().spawn(async move {
+                    let result = remote
+                        .control
+                        .exec(&command, Duration::from_secs(8), 1024 * 1024)
+                        .await;
+                    let _ = tx.send(result).await;
+                });
+                cx.spawn(async move |this, cx| {
+                    let Ok(result) = rx.recv().await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        if this.palette_generation != generation {
+                            return;
+                        }
+                        this.palette_busy = false;
+                        match result {
+                            Ok(output) if !output.timed_out => {
+                                let mut hits = Vec::new();
+                                for line in output.stdout_text().lines().take(100) {
+                                    let mut parts = line.splitn(3, ':');
+                                    let Some(path) = parts.next() else {
+                                        continue;
+                                    };
+                                    let Some(line_number) = parts.next() else {
+                                        continue;
+                                    };
+                                    let preview = parts.next().unwrap_or("").trim();
+                                    let path = path.strip_prefix("./").unwrap_or(path);
+                                    if path.is_empty() {
+                                        continue;
+                                    }
+                                    hits.push(PaletteItem::Content {
+                                        path: path.to_string(),
+                                        line: line_number.parse().unwrap_or(1),
+                                        column: 1,
+                                        preview: preview.chars().take(160).collect(),
+                                    });
+                                }
+                                this.palette_results.extend(hits);
+                            }
+                            Ok(_) => {
+                                this.palette_error = Some("remote search timed out".to_string())
+                            }
+                            Err(error) => this.palette_error = Some(format!("{error:#}")),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
             let Some(root) = self.workspaces.active_root() else {
                 self.palette_error = Some("no workspace".to_string());
                 return;
@@ -3014,6 +3085,10 @@ impl HiveApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_remote().is_some() {
+            self.open_remote_at(path, line, cx);
+            return;
+        }
         self.open_path(path, window, cx);
         if let (Some(line), Some(file)) = (line, self.active_file_mut()) {
             let mut offset = 0;
@@ -6905,6 +6980,14 @@ fn find_remote_node_mut<'a>(nodes: &'a mut [RemoteNode], path: &str) -> Option<&
         }
     }
     None
+}
+
+fn line_offset(text: &str, line: usize) -> usize {
+    text.split('\n')
+        .take(line.saturating_sub(1))
+        .map(|segment| segment.len() + 1)
+        .sum::<usize>()
+        .min(text.len())
 }
 
 fn move_cursor_line(file: &mut OpenFile, down: bool) {
