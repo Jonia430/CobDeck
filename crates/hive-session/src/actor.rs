@@ -13,6 +13,8 @@ use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_s
 
 use hive_term::{Frame, Terminal, encode_paste};
 
+use hive_agent::{AgentRef, MetaChange, SessionMeta, StatusTracker};
+
 use crate::SessionConfig;
 use crate::shell;
 
@@ -33,6 +35,7 @@ pub enum SessionEvent {
     Title(String),
     Clipboard(String),
     Bell,
+    Meta(SessionMeta),
 }
 
 /// Latest-wins frame slot plus a one-shot wake. Intermediate frames are
@@ -77,6 +80,7 @@ pub struct SessionHandle {
     pub frames: FrameSink,
     pub wake: Receiver<()>,
     pub events: Receiver<SessionEvent>,
+    pub meta: Arc<Mutex<SessionMeta>>,
     cmd: CbSender<Command>,
 }
 
@@ -118,6 +122,14 @@ impl SessionHandle {
     pub fn kill(&self) {
         let _ = self.cmd.send(Command::Kill);
     }
+
+    pub fn meta(&self) -> SessionMeta {
+        self.meta.lock().clone()
+    }
+
+    pub fn set_agent(&self, agent: Option<AgentRef>) {
+        let _ = self.cmd.send(Command::SetAgent(agent));
+    }
 }
 
 impl Drop for SessionHandle {
@@ -133,6 +145,7 @@ enum Command {
     Scroll(i32),
     ScrollToBottom,
     Focus(bool),
+    SetAgent(Option<AgentRef>),
     Kill,
 }
 
@@ -347,6 +360,9 @@ fn spawn_actor(
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
 
     let terminal = Terminal::new(cols, rows, scrollback);
+    let tracker = StatusTracker::new(label.clone(), 0);
+    let started = tracker.started_at();
+    let meta = Arc::new(Mutex::new(tracker.snapshot()));
     let mut actor = Actor {
         id,
         terminal,
@@ -356,6 +372,10 @@ fn spawn_actor(
         dirty: true,
         exited: false,
         last_publish: Instant::now() - Duration::from_secs(1),
+        tracker,
+        meta: meta.clone(),
+        started,
+        last_meta: Instant::now() - Duration::from_secs(1),
     };
     actor.publish_now();
 
@@ -371,6 +391,7 @@ fn spawn_actor(
         frames,
         wake,
         events: events_rx,
+        meta,
         cmd: cmd_tx,
     })
 }
@@ -417,6 +438,10 @@ struct Actor {
     dirty: bool,
     exited: bool,
     last_publish: Instant,
+    tracker: StatusTracker,
+    meta: Arc<Mutex<SessionMeta>>,
+    started: Instant,
+    last_meta: Instant,
 }
 
 impl Actor {
@@ -444,24 +469,42 @@ impl Actor {
                     if self.dirty {
                         self.publish(false);
                     }
+                    let change = self.tracker.tick(self.now_ms());
+                    if change.changed() {
+                        self.sync_meta(change, false);
+                    }
                 }
             }
         }
 
         self.publish_now();
-        if !self.exited {
-            self.exited = true;
-            let _ = self.events.try_send(SessionEvent::Exited { code: None });
+        self.finish(None, true);
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn sync_meta(&mut self, change: MetaChange, force: bool) {
+        let snapshot = self.tracker.snapshot();
+        *self.meta.lock() = snapshot.clone();
+        if change.changed() || force || self.last_meta.elapsed() >= Duration::from_millis(250) {
+            let _ = self.events.try_send(SessionEvent::Meta(snapshot));
+            self.last_meta = Instant::now();
         }
     }
 
     fn handle_command(&mut self, command: Command, feed_rx: &CbReceiver<Feed>) -> bool {
         match command {
             Command::Write(bytes) => {
+                let change = self.tracker.input(self.now_ms());
+                self.sync_meta(change, false);
                 self.write_pty(&bytes);
                 true
             }
             Command::Paste(text) => {
+                let change = self.tracker.input(self.now_ms());
+                self.sync_meta(change, false);
                 let bytes = encode_paste(&text, self.terminal.modes());
                 self.write_pty(&bytes);
                 true
@@ -499,7 +542,7 @@ impl Actor {
                 self.publish_now();
 
                 if let Some(code) = pending_exit {
-                    return self.finish(code);
+                    return self.finish(code, false);
                 }
                 true
             }
@@ -519,9 +562,14 @@ impl Actor {
                 }
                 true
             }
+            Command::SetAgent(agent) => {
+                let change = self.tracker.set_agent(agent, None);
+                self.sync_meta(change, true);
+                true
+            }
             Command::Kill => {
                 self.backend.close();
-                self.finish(None)
+                self.finish(None, true)
             }
         }
     }
@@ -533,10 +581,10 @@ impl Actor {
                 true
             }
             Feed::Eof => true,
-            Feed::Exit(code) => self.finish(code),
+            Feed::Exit(code) => self.finish(code, false),
             Feed::Error(message) => {
                 self.emit_error(message);
-                self.finish(None)
+                self.finish(None, false)
             }
         }
     }
@@ -546,6 +594,8 @@ impl Actor {
             return;
         }
         let output = self.terminal.feed(bytes);
+        let change = self.tracker.feed(bytes, self.now_ms());
+        self.sync_meta(change, false);
         if !output.pty_write.is_empty() {
             self.write_pty(&output.pty_write);
         }
@@ -573,7 +623,17 @@ impl Actor {
         }
     }
 
-    fn finish(&mut self, code: Option<i32>) -> bool {
+    fn finish(&mut self, code: Option<i32>, killed: bool) -> bool {
+        let now = self.now_ms();
+        self.tracker.exit(code, now, killed);
+        self.sync_meta(
+            MetaChange {
+                status: true,
+                exited: true,
+                ..MetaChange::default()
+            },
+            true,
+        );
         self.publish_now();
         if !self.exited {
             self.exited = true;

@@ -12,11 +12,11 @@
 | 递归 split、拖拽 ratio、双击 50%、窗格关闭 | ✅ | `hive-layout`, `app.rs` |
 | 标签/窗格双击重命名 | ✅ | `app.rs` + `TextField` |
 | 前缀快捷键 + 侧栏折叠 | ✅ | `app.rs` |
-| 中断/退出状态、Agent 标签 | ⏳ | session meta + agent crate |
+| Agent catalog / 本地发现 / 启动按钮 | ✅ | `hive-agent` + sidebar |
+| OSC 7501 / 133 / 等待正则 / activity / 状态机 | ✅ | `hive-agent` + session actor |
+| Agent 自动识别（Enter 命令行） | ⏳ | `hive-agent` |
 | 工作区（本地/SSH） | ⏳ | `hive-workspace` |
 | 布局/窗口/偏好持久化 | ⏳ | config crate |
-| Agent catalog / 发现 / 注册 / 启动 / 识别 | ⏳ | `hive-agent` |
-| OSC 7501 / 133 / 等待正则 / activity | ⏳ | `hive-agent` + session actor |
 | 文件树（懒加载、忽略规则、Git 装饰、操作） | ⏳ | `hive-fs` + UI |
 | 原生编辑器（多 tab、dirty、保存、冲突、图片、diff） | ⏳ | `hive-editor` + UI |
 | 全文搜索 / 命令面板 / 路径插入 | ⏳ | `hive-search` + UI |
@@ -76,7 +76,7 @@
 
 ## 下一阶段顺序
 
-1. `hive-agent` + session meta + sidebar 状态/Agent 芯片/启动。
+1. Agent Enter 识别 + 自动命名；Agent env/自定义覆盖的 Settings 编辑。
 2. `hive-workspace` + config/persistence + 布局恢复。
 3. `hive-fs` 本地后端 + 文件树 + 路径插入。
 4. `hive-editor`（先只读/diff，再可写）+ 冲突保存。

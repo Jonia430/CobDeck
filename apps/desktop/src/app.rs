@@ -11,6 +11,10 @@ use gpui::{
     AnyElement, ClickEvent, Context, CursorStyle, Entity, KeyDownEvent, MouseButton,
     MouseClickEvent, Render, Rgba, SharedString, Window, div, px, relative, rgb,
 };
+use hive_agent::{
+    AgentView, DiscoveryOptions, SessionStatus, ShellKind, build_launch_command, discover_local,
+    resolve_registry,
+};
 use hive_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use hive_session::{SessionConfig, SessionHandle, SessionKind, spawn_local};
 use hive_ssh::{SshAuth, SshConfig};
@@ -85,6 +89,8 @@ pub struct HiveApp {
     prefix_active: bool,
     prefix_since: Instant,
     sidebar_open: bool,
+    agents: Vec<AgentView>,
+    agents_scanning: bool,
 }
 
 impl HiveApp {
@@ -112,8 +118,11 @@ impl HiveApp {
             prefix_active: false,
             prefix_since: Instant::now(),
             sidebar_open: true,
+            agents: Vec::new(),
+            agents_scanning: false,
         };
         app.spawn_local_tab(window, cx);
+        app.scan_agents(cx);
         app
     }
 
@@ -153,7 +162,7 @@ impl HiveApp {
         Some((tab.id.clone(), pane))
     }
 
-    fn spawn_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn spawn_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let cwd = self
             .active_pane()
             .and_then(|pane| pane.cwd.clone())
@@ -170,10 +179,15 @@ impl HiveApp {
                     .add_tab(TabLayout::new(tab_id, title, pane_id.clone()));
                 self.focus_pending = Some(pane_id);
                 self.error = None;
+                cx.notify();
+                true
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+                false
+            }
         }
-        cx.notify();
     }
 
     fn spawn_local_pane(
@@ -596,8 +610,132 @@ impl HiveApp {
         self.error = None;
     }
 
+    fn scan_agents(&mut self, cx: &mut Context<Self>) {
+        if self.agents_scanning {
+            return;
+        }
+        self.agents_scanning = true;
+        let registry = resolve_registry(&[], &[]);
+        let root = self
+            .active_pane()
+            .and_then(|pane| pane.cwd.clone())
+            .or_else(|| std::env::current_dir().ok());
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let views = discover_local(
+                &registry,
+                DiscoveryOptions {
+                    project_root: root.as_deref(),
+                    extra_path: None,
+                },
+            );
+            let _ = tx.send_blocking(views);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(views) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.agents = views;
+                this.agents_scanning = false;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn launch_agent(&mut self, view: AgentView, window: &mut Window, cx: &mut Context<Self>) {
+        if !view.installed {
+            self.error = Some(format!(
+                "{} is not installed. Put it on PATH, then refresh agents.",
+                view.agent.definition.name
+            ));
+            cx.notify();
+            return;
+        }
+        if !view.agent.enabled {
+            self.error = Some(format!("{} is disabled.", view.agent.definition.name));
+            cx.notify();
+            return;
+        }
+        if !self.spawn_local_tab(window, cx) {
+            return;
+        }
+        let Some((tab_id, pane_id)) = self.active_ids() else {
+            return;
+        };
+        let title = view.agent.definition.name.clone();
+        let shell = if cfg!(windows) {
+            ShellKind::PowerShell
+        } else {
+            ShellKind::Posix
+        };
+        let command = if view.agent.demo {
+            view.path
+                .as_deref()
+                .and_then(|path| path.to_str())
+                .map(|path| hive_agent::quote_shell_token(path, shell))
+                .unwrap_or_else(|| build_launch_command(&view.agent.definition, shell))
+        } else {
+            build_launch_command(&view.agent.definition, shell)
+        };
+        let agent = view.agent.agent_ref();
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            pane.title = title.clone();
+            pane.session.set_agent(Some(agent));
+            pane.session.write(format!("{command}\r"));
+        }
+        self.layout.rename_tab(&tab_id, title);
+        self.focus_pending = Some(pane_id);
+        self.error = None;
+        cx.notify();
+    }
+
     fn sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut agent_items = Vec::new();
+        for agent in self
+            .agents
+            .iter()
+            .filter(|agent| agent.installed && agent.agent.enabled)
+            .take(8)
+        {
+            let definition = &agent.agent.definition;
+            let color = definition
+                .color
+                .as_deref()
+                .and_then(parse_hex_color)
+                .unwrap_or(MUTED);
+            let name = definition.name.clone();
+            let version = agent
+                .version
+                .as_deref()
+                .map(|version| version.chars().take(18).collect::<String>())
+                .unwrap_or_default();
+            let view = agent.clone();
+            agent_items.push(
+                div()
+                    .id(SharedString::from(format!("agent-{}", definition.id)))
+                    .mx_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.launch_agent(view.clone(), window, cx);
+                    }))
+                    .child(div().size(px(6.0)).rounded_full().bg(rgba(color)))
+                    .child(div().flex_1().text_sm().child(name))
+                    .child(div().text_xs().text_color(rgba(0x5f6a7a)).child(version)),
+            );
+        }
+
         let mut items = Vec::new();
+        let agents_empty = agent_items.is_empty();
         let active_tab = self.layout.active().map(|tab| tab.id.clone());
         for tab in &self.layout.tabs {
             for pane_id in tab.leaves() {
@@ -606,7 +744,8 @@ impl HiveApp {
                 };
                 let active = active_tab.as_deref() == Some(tab.id.as_str())
                     && tab.active_pane.as_deref() == Some(pane_id);
-                let exited = pane.view.read(cx).exit.is_some();
+                let meta = pane.view.read(cx).meta.clone();
+                let status = meta.status;
                 let title = pane.title.clone();
                 let kind = pane.kind;
                 let tab_id_owned = tab.id.clone();
@@ -628,11 +767,12 @@ impl HiveApp {
                             this.layout.activate_tab(&tab_id_owned);
                             this.activate_pane(&tab_id_owned, &pane_id_owned, window, cx);
                         }))
-                        .child(div().size(px(6.0)).rounded_full().bg(if exited {
-                            rgba(DANGER)
-                        } else {
-                            rgba(ACCENT)
-                        }))
+                        .child(
+                            div()
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(rgba(status_color(status))),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -640,6 +780,12 @@ impl HiveApp {
                                 .text_sm()
                                 .text_color(if active { rgba(TEXT) } else { rgba(0xb8c0cc) })
                                 .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(status_color(status)))
+                                .child(status.label()),
                         )
                         .child(
                             div()
@@ -685,7 +831,56 @@ impl HiveApp {
             .child(
                 div()
                     .px_5()
-                    .pt_2()
+                    .pt_3()
+                    .pb_1()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(rgba(0x667080))
+                            .child("AGENTS"),
+                    )
+                    .child(
+                        div()
+                            .id("refresh-agents")
+                            .px_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(rgba(MUTED))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgba(0x151d27)).text_color(rgba(TEXT)))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.scan_agents(cx);
+                            }))
+                            .child(if self.agents_scanning { "…" } else { "↻" }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(agent_items)
+                    .when(agents_empty, |this| {
+                        this.child(
+                            div()
+                                .px_5()
+                                .py_1()
+                                .text_xs()
+                                .text_color(rgba(0x5f6a7a))
+                                .child(if self.agents_scanning {
+                                    "scanning PATH…"
+                                } else {
+                                    "no agent found on PATH"
+                                }),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .px_5()
+                    .pt_3()
                     .pb_1()
                     .text_xs()
                     .text_color(rgba(0x667080))
@@ -1011,7 +1206,9 @@ impl HiveApp {
         let title_for_label = title.clone();
         let title_for_rename = title.clone();
         let kind = pane.kind;
-        let exited = pane.view.read(cx).exit.is_some();
+        let meta = pane.view.read(cx).meta.clone();
+        let status = meta.status;
+        let child_task = meta.task.clone().unwrap_or_default();
         let view = pane.view.clone();
         let tab_id_owned = tab_id.to_string();
         let pane_id_owned = pane_id.to_string();
@@ -1051,17 +1248,36 @@ impl HiveApp {
                     );
                 }
             }))
-            .child(div().size(px(6.0)).rounded_full().bg(if exited {
-                rgba(DANGER)
-            } else {
-                rgba(ACCENT)
-            }))
+            .child(
+                div()
+                    .size(px(6.0))
+                    .rounded_full()
+                    .bg(rgba(status_color(status))),
+            )
             .child(
                 div()
                     .text_xs()
                     .text_color(rgba(if active { TEXT } else { MUTED }))
                     .child(title_for_label),
             )
+            .child(
+                div()
+                    .px_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgba(status_color(status)))
+                    .child(status.label()),
+            )
+            .when(!child_task.is_empty(), |this| {
+                this.child(
+                    div()
+                        .max_w(px(180.0))
+                        .overflow_hidden()
+                        .text_xs()
+                        .text_color(rgba(0x667080))
+                        .child(child_task),
+                )
+            })
             .child(
                 div()
                     .px_1()
@@ -1157,7 +1373,7 @@ impl HiveApp {
 
     fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.layout.active();
-        let (size, title, kind, exited) = if let Some(tab) = active {
+        let (size, title, kind, status) = if let Some(tab) = active {
             if let Some(pane_id) = tab.active_pane.as_deref() {
                 if let Some(pane) = self.panes.get(pane_id) {
                     let view = pane.view.read(cx);
@@ -1165,28 +1381,40 @@ impl HiveApp {
                     let size = frame
                         .map(|frame| format!("{}×{}", frame.cols, frame.rows))
                         .unwrap_or_else(|| "—".to_string());
-                    let title = frame
-                        .map(|frame| {
-                            if frame.title.is_empty() {
-                                pane.title.clone()
-                            } else {
-                                frame.title.clone()
-                            }
-                        })
+                    let title = view
+                        .meta
+                        .title
+                        .clone()
+                        .filter(|title| !looks_like_shell_title(title))
                         .unwrap_or_else(|| pane.title.clone());
                     let kind = match pane.kind {
                         SessionKind::Local => "local",
                         SessionKind::Ssh => "ssh",
                     };
-                    (size, title, kind, view.exit.is_some())
+                    (size, title, kind, view.meta.status)
                 } else {
-                    ("—".to_string(), tab.title.clone(), "local", false)
+                    (
+                        "—".to_string(),
+                        tab.title.clone(),
+                        "local",
+                        SessionStatus::Idle,
+                    )
                 }
             } else {
-                ("—".to_string(), tab.title.clone(), "local", false)
+                (
+                    "—".to_string(),
+                    tab.title.clone(),
+                    "local",
+                    SessionStatus::Idle,
+                )
             }
         } else {
-            ("—".to_string(), "no session".to_string(), "local", false)
+            (
+                "—".to_string(),
+                "no session".to_string(),
+                "local",
+                SessionStatus::Idle,
+            )
         };
 
         div()
@@ -1200,12 +1428,9 @@ impl HiveApp {
             .border_color(rgba(BORDER))
             .text_xs()
             .text_color(rgba(MUTED))
-            .child(
-                div()
-                    .text_color(rgba(if exited { DANGER } else { ACCENT }))
-                    .child("●"),
-            )
+            .child(div().text_color(rgba(status_color(status))).child("●"))
             .child(div().child(size))
+            .child(div().child(status.label()))
             .child(div().flex_1().overflow_hidden().child(title))
             .child(div().child(kind))
             .when(self.prefix_active, |this| {
@@ -1564,6 +1789,36 @@ impl Render for HiveApp {
 
 fn rgba(hex: u32) -> Rgba {
     rgb(hex)
+}
+
+fn status_color(status: SessionStatus) -> u32 {
+    match status {
+        SessionStatus::Starting => 0x8b95a5,
+        SessionStatus::Working => ACCENT,
+        SessionStatus::Thinking => 0x7cc4ff,
+        SessionStatus::Waiting => 0xf0b866,
+        SessionStatus::Blocked => DANGER,
+        SessionStatus::Idle => 0x8b95a5,
+        SessionStatus::Exited => 0x667080,
+        SessionStatus::Error => DANGER,
+    }
+}
+
+fn looks_like_shell_title(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    ["powershell", "pwsh", "cmd.exe", "bash", "zsh"]
+        .iter()
+        .any(|shell| lower.contains(shell))
+}
+
+fn parse_hex_color(value: &str) -> Option<u32> {
+    let hex = value.strip_prefix('#')?;
+    let expanded = match hex.len() {
+        3 => format!("{0}{0}{1}{1}{2}{2}", &hex[0..1], &hex[1..2], &hex[2..3]),
+        6 | 8 => hex[..6].to_string(),
+        _ => return None,
+    };
+    u32::from_str_radix(&expanded, 16).ok()
 }
 
 fn field_label(text: &'static str) -> impl IntoElement {

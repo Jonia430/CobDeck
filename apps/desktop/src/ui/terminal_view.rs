@@ -8,6 +8,7 @@ use gpui::{
     ClipboardItem, Context, CursorStyle, FocusHandle, Font, KeyDownEvent, MouseButton, Render,
     ScrollDelta, Window, div, px,
 };
+use hive_agent::SessionMeta;
 use hive_session::{SessionEvent, SessionHandle};
 use hive_term::{Frame, Key, Modifiers, Palette, encode_key, encode_paste};
 
@@ -21,11 +22,13 @@ pub struct TerminalView {
     last_size: Arc<Mutex<(u16, u16)>>,
     pub exit: Option<Option<i32>>,
     pub error: Option<String>,
+    pub meta: SessionMeta,
 }
 
 impl TerminalView {
     pub fn new(session: Arc<SessionHandle>, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
+        let meta = session.meta();
 
         let frames = session.frames.clone();
         let wake = session.wake.clone();
@@ -55,6 +58,7 @@ impl TerminalView {
                         SessionEvent::Clipboard(text) => {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
                         }
+                        SessionEvent::Meta(meta) => this.meta = meta,
                         SessionEvent::Title(_) | SessionEvent::Bell => {}
                     }
                     cx.notify();
@@ -74,6 +78,7 @@ impl TerminalView {
             last_size: Arc::new(Mutex::new((0, 0))),
             exit: None,
             error: None,
+            meta,
         }
     }
 

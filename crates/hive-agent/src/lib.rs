@@ -1,0 +1,22 @@
+//! Agent definitions, discovery and terminal status tracking.
+//!
+//! This crate is UI-free: the desktop app and the session actor share it.
+
+mod definition;
+mod discover;
+mod status;
+
+pub use definition::{
+    AGENT_LIMITS, AgentDefinition, AgentField, AgentLimits, AgentRef, AgentSource,
+    DEFAULT_AGENT_COLOR, RegistryAgent, ShellKind, build_launch_command, builtin_catalog,
+    normalize_list, quote_shell_token, resolve_argv, resolve_registry, tokenize_args,
+    validate_definition,
+};
+pub use discover::{
+    AgentHealth, AgentView, DiscoveryOptions, PROBE_LIMIT, PROBE_TIMEOUT, discover_local,
+    find_executable, registry_from_definitions, source_label,
+};
+pub use status::{
+    ACTIVITY_BUCKETS, BLOCKED_AFTER_MS, MetaChange, OSC_STATE_TTL_MS, SessionMeta, SessionStatus,
+    StatusTracker, WAIT_WINDOW_MS, strip_ansi,
+};

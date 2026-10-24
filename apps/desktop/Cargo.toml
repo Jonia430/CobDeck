@@ -10,11 +10,16 @@ rust-version.workspace = true
 name = "hive-deck"
 path = "src/main.rs"
 
+[[bin]]
+name = "hive-demo"
+path = "src/bin/hive-demo.rs"
+
 [dependencies]
 hive-term.workspace = true
 hive-session.workspace = true
 hive-ssh.workspace = true
 hive-layout.workspace = true
+hive-agent.workspace = true
 log.workspace = true
 env_logger.workspace = true
 async-channel.workspace = true
