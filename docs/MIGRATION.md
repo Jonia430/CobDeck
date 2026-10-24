@@ -17,7 +17,8 @@
 | Agent 自动识别（Enter 命令行） | ⏳ | `hive-agent` |
 | 工作区（本地） | ✅ | `hive-workspace` + sidebar |
 | 工作区（SSH） | ⏳ | `hive-workspace` + `SshControl` |
-| 布局/窗口/偏好持久化 | ⏳ | config crate（目前只持久化 workspace 列表） |
+| 布局持久化 / 启动恢复（本地 pane） | ✅ | `layouts.json` |
+| 窗口尺寸 / 偏好持久化 / SSH pane 恢复 | ⏳ | config crate |
 | 文件树（基础浏览/打开） | ✅ | `hive-fs` + right dock |
 | 原生编辑器（单 tab、保存、冲突、图片/二进制） | ✅ | `app.rs` editor |
 | 编辑器多 tab / 新建/重命名/删除文件 | ⏳ | `hive-fs` + UI |

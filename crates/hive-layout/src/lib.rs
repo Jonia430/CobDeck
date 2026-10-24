@@ -69,6 +69,26 @@ impl PaneNode {
         }
     }
 
+    pub fn split_ids(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        self.collect_splits(&mut out);
+        out
+    }
+
+    fn collect_splits<'a>(&'a self, out: &mut Vec<&'a str>) {
+        if let Self::Split {
+            split_id,
+            first,
+            second,
+            ..
+        } = self
+        {
+            out.push(split_id);
+            first.collect_splits(out);
+            second.collect_splits(out);
+        }
+    }
+
     fn replace_leaf(&mut self, pane_id: &str, replacement: PaneNode) -> Option<()> {
         match self {
             Self::Leaf { pane_id: id } if id == pane_id => {
@@ -259,6 +279,13 @@ impl TabLayout {
         self.root
             .as_ref()
             .is_some_and(|root| root.contains(pane_id))
+    }
+
+    pub fn split_ids(&self) -> Vec<&str> {
+        self.root
+            .as_ref()
+            .map(PaneNode::split_ids)
+            .unwrap_or_default()
     }
 
     pub fn ensure_active_pane(&mut self) {

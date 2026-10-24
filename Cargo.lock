@@ -2584,6 +2584,8 @@ dependencies = [
  "hive-term",
  "hive-workspace",
  "log",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

@@ -42,6 +42,8 @@ struct PaneRuntime {
     title: String,
     kind: SessionKind,
     cwd: Option<PathBuf>,
+    program: Option<String>,
+    args: Vec<String>,
 }
 
 struct SpaceRuntime {
@@ -87,6 +89,30 @@ struct ConflictState {
     current_etag: String,
     mtime: u64,
     size: u64,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct StoredPane {
+    title: String,
+    local: bool,
+    cwd: Option<PathBuf>,
+    program: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct StoredSpace {
+    layout: Layout,
+    panes: HashMap<String, StoredPane>,
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct LayoutStore {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    spaces: HashMap<String, StoredSpace>,
 }
 
 struct OpenFile {
@@ -297,6 +323,7 @@ pub struct HiveApp {
     palette_error: Option<String>,
     palette_generation: u64,
     palette_busy: bool,
+    stored_layouts: LayoutStore,
 }
 
 impl HiveApp {
@@ -304,6 +331,7 @@ impl HiveApp {
         let state_path = app_state_path();
         let fallback_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let workspaces = WorkspaceSet::load_or_default(&state_path, fallback_root);
+        let stored_layouts = load_layout_store(&state_path);
 
         let ssh = SshForm {
             host: cx.new(|cx| TextField::new("", "hostname or IP", false, cx)),
@@ -356,10 +384,14 @@ impl HiveApp {
             palette_error: None,
             palette_generation: 0,
             palette_busy: false,
+            stored_layouts,
         };
-        app.spawn_local_tab(window, cx);
+        if !app.restore_active_layout(window, cx) {
+            app.spawn_local_tab(window, cx);
+        }
         app.sync_workspace_fs();
         app.persist_state();
+        app.persist_layouts();
         app.scan_agents(cx);
         app
     }
@@ -418,6 +450,7 @@ impl HiveApp {
                     .add_tab(TabLayout::new(tab_id, title, pane_id.clone()));
                 self.focus_pending = Some(pane_id);
                 self.error = None;
+                self.persist_layouts();
                 cx.notify();
                 true
             }
@@ -436,12 +469,24 @@ impl HiveApp {
         cwd: Option<PathBuf>,
     ) -> Result<String, String> {
         let config = SessionConfig {
-            cwd: cwd.clone(),
+            cwd,
             cols: 100,
             rows: 28,
             label: String::new(),
             ..SessionConfig::default()
         };
+        self.spawn_pane_config(window, cx, config)
+    }
+
+    fn spawn_pane_config(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        config: SessionConfig,
+    ) -> Result<String, String> {
+        let program = config.program.clone();
+        let args = config.args.clone();
+        let cwd = config.cwd.clone();
         let handle = Arc::new(spawn_local(config).map_err(|error| format!("{error:#}"))?);
         let title = self.unique_title(&handle.label);
         let kind = handle.kind;
@@ -456,6 +501,8 @@ impl HiveApp {
                 title,
                 kind,
                 cwd,
+                program,
+                args,
             },
         );
         Ok(pane_id)
@@ -499,6 +546,7 @@ impl HiveApp {
             }
             Err(error) => self.error = Some(error),
         }
+        self.persist_layouts();
         cx.notify();
     }
 
@@ -514,6 +562,7 @@ impl HiveApp {
             self.layout.remove_tab(&tab.id);
         }
         self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
+        self.persist_layouts();
         cx.notify();
     }
 
@@ -530,6 +579,7 @@ impl HiveApp {
         }
         self.layout.remove_tab(tab_id);
         self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
+        self.persist_layouts();
         cx.notify();
     }
 
@@ -543,6 +593,7 @@ impl HiveApp {
                 self.focus_pending = Some(pane_id);
             }
             self.focus_active(window, cx);
+            self.persist_layouts();
             cx.notify();
         }
     }
@@ -558,6 +609,7 @@ impl HiveApp {
             if let Some(pane) = self.panes.get(pane_id) {
                 pane.view.read(cx).focus(window);
             }
+            self.persist_layouts();
             cx.notify();
         }
     }
@@ -785,6 +837,7 @@ impl HiveApp {
                 }
             }
         }
+        self.persist_layouts();
         cx.notify();
     }
 
@@ -890,6 +943,8 @@ impl HiveApp {
                 title: title.clone(),
                 kind,
                 cwd: None,
+                program: None,
+                args: Vec::new(),
             },
         );
         let tab_id = self.next_id("t");
@@ -944,10 +999,158 @@ impl HiveApp {
         }
     }
 
+    fn layouts_path(&self) -> PathBuf {
+        self.state_path.with_file_name("layouts.json")
+    }
+
+    fn persist_layouts(&mut self) {
+        let active_id = self.workspaces.active_id().map(str::to_string);
+        if let Some(id) = active_id.as_deref() {
+            if self.layout.tabs.is_empty() {
+                self.stored_layouts.spaces.remove(id);
+            } else {
+                self.stored_layouts
+                    .spaces
+                    .insert(id.to_string(), snapshot_space(&self.layout, &self.panes));
+            }
+        }
+        let hidden: Vec<(String, StoredSpace)> = self
+            .spaces
+            .iter()
+            .filter(|(_, space)| !space.layout.tabs.is_empty())
+            .map(|(id, space)| (id.clone(), snapshot_space(&space.layout, &space.panes)))
+            .collect();
+        for (id, space) in hidden {
+            self.stored_layouts.spaces.insert(id, space);
+        }
+        if let Err(error) = save_layout_store(&self.layouts_path(), &self.stored_layouts) {
+            self.error = Some(format!("cannot save layout: {error}"));
+        }
+    }
+
+    fn restore_active_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.workspaces.active_id().map(str::to_string) else {
+            return false;
+        };
+        let Some(stored) = self.stored_layouts.spaces.get(&id).cloned() else {
+            return false;
+        };
+        self.restore_stored_layout(stored, window, cx)
+    }
+
+    fn restore_stored_layout(
+        &mut self,
+        stored: StoredSpace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if stored.layout.tabs.is_empty() {
+            return false;
+        }
+        let mut leaf_ids = Vec::new();
+        for tab in &stored.layout.tabs {
+            for pane_id in tab.leaves() {
+                if !leaf_ids.iter().any(|id| id == pane_id) {
+                    leaf_ids.push(pane_id.to_string());
+                }
+            }
+        }
+        if leaf_ids.is_empty() {
+            return false;
+        }
+        for pane_id in &leaf_ids {
+            match stored.panes.get(pane_id) {
+                Some(pane) if pane.local => {}
+                _ => return false,
+            }
+        }
+
+        let mut panes = HashMap::new();
+        let mut max_id = 0u64;
+        for pane_id in &leaf_ids {
+            let Some(pane) = stored.panes.get(pane_id) else {
+                continue;
+            };
+            let config = SessionConfig {
+                program: pane.program.clone(),
+                args: pane.args.clone(),
+                cwd: pane.cwd.clone(),
+                cols: 100,
+                rows: 28,
+                label: pane.title.clone(),
+                ..SessionConfig::default()
+            };
+            match spawn_local(config) {
+                Ok(handle) => {
+                    let handle = Arc::new(handle);
+                    let view = cx.new(|cx| TerminalView::new(handle.clone(), cx));
+                    panes.insert(
+                        pane_id.clone(),
+                        PaneRuntime {
+                            session: handle,
+                            view,
+                            title: pane.title.clone(),
+                            kind: SessionKind::Local,
+                            cwd: pane.cwd.clone(),
+                            program: pane.program.clone(),
+                            args: pane.args.clone(),
+                        },
+                    );
+                }
+                Err(_) => {
+                    for pane in panes.values() {
+                        pane.session.kill();
+                    }
+                    return false;
+                }
+            }
+            if let Some(digits) = pane_id.strip_prefix('p') {
+                max_id = max_id.max(digits.parse::<u64>().unwrap_or(0));
+            }
+        }
+        for tab in &stored.layout.tabs {
+            if let Some(digits) = tab.id.strip_prefix('t') {
+                max_id = max_id.max(digits.parse::<u64>().unwrap_or(0));
+            }
+            for split in tab.split_ids() {
+                if let Some(digits) = split.strip_prefix('s') {
+                    max_id = max_id.max(digits.parse::<u64>().unwrap_or(0));
+                }
+            }
+        }
+        self.next_id = max_id;
+        self.layout = stored.layout;
+        self.panes = panes;
+        self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
+        if let Some(pane_id) = self.focus_pending.clone() {
+            if let Some(pane) = self.panes.get(&pane_id) {
+                pane.view.read(cx).focus(window);
+            }
+        }
+        true
+    }
+
+    fn load_workspace_runtime(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(space) = self.spaces.remove(id) {
+            self.layout = space.layout;
+            self.panes = space.panes;
+            return true;
+        }
+        if let Some(stored) = self.stored_layouts.spaces.get(id).cloned() {
+            return self.restore_stored_layout(stored, window, cx);
+        }
+        false
+    }
+
     fn switch_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let id = id.to_string();
         if self.workspaces.active_id() == Some(id.as_str()) {
-            if self.layout.tabs.is_empty() {
+            if self.layout.tabs.is_empty() && !self.load_workspace_runtime(&id, window, cx) {
                 self.spawn_local_tab(window, cx);
             }
             if self.fs.is_none() {
@@ -959,14 +1162,18 @@ impl HiveApp {
             if self.workspaces.activate(&id) {
                 self.layout = Layout::new();
                 self.panes = HashMap::new();
-                self.spawn_local_tab(window, cx);
+                if !self.load_workspace_runtime(&id, window, cx) {
+                    self.spawn_local_tab(window, cx);
+                }
                 self.sync_workspace_fs();
                 self.persist_state();
+                self.persist_layouts();
                 cx.notify();
             }
             return;
         };
 
+        self.persist_layouts();
         let layout = std::mem::take(&mut self.layout);
         let panes = std::mem::take(&mut self.panes);
         self.spaces
@@ -980,14 +1187,10 @@ impl HiveApp {
             return;
         }
 
-        if let Some(space) = self.spaces.remove(&id) {
-            self.layout = space.layout;
-            self.panes = space.panes;
-        } else {
+        if !self.load_workspace_runtime(&id, window, cx) {
             self.layout = Layout::new();
             self.panes = HashMap::new();
         }
-
         if self.layout.tabs.is_empty() {
             self.spawn_local_tab(window, cx);
         } else {
@@ -997,15 +1200,13 @@ impl HiveApp {
         self.error = None;
         self.sync_workspace_fs();
         self.persist_state();
+        self.persist_layouts();
         self.scan_agents(cx);
         cx.notify();
     }
 
     fn load_space(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(space) = self.spaces.remove(id) {
-            self.layout = space.layout;
-            self.panes = space.panes;
-        } else {
+        if !self.load_workspace_runtime(id, window, cx) {
             self.layout = Layout::new();
             self.panes.clear();
         }
@@ -1020,6 +1221,7 @@ impl HiveApp {
 
     fn remove_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let was_active = self.workspaces.active_id() == Some(id);
+        self.stored_layouts.spaces.remove(id);
         if was_active {
             for pane in self.panes.values() {
                 pane.session.kill();
@@ -1045,6 +1247,7 @@ impl HiveApp {
         }
         self.sync_workspace_fs();
         self.persist_state();
+        self.persist_layouts();
         self.scan_agents(cx);
         cx.notify();
     }
@@ -4017,6 +4220,51 @@ fn looks_like_shell_title(title: &str) -> bool {
     ["powershell", "pwsh", "cmd.exe", "bash", "zsh"]
         .iter()
         .any(|shell| lower.contains(shell))
+}
+
+fn snapshot_space(layout: &Layout, panes: &HashMap<String, PaneRuntime>) -> StoredSpace {
+    let panes = panes
+        .iter()
+        .map(|(id, pane)| {
+            (
+                id.clone(),
+                StoredPane {
+                    title: pane.title.clone(),
+                    local: pane.kind == SessionKind::Local,
+                    cwd: pane.cwd.clone(),
+                    program: pane.program.clone(),
+                    args: pane.args.clone(),
+                },
+            )
+        })
+        .collect();
+    StoredSpace {
+        layout: layout.clone(),
+        panes,
+    }
+}
+
+fn load_layout_store(state_path: &Path) -> LayoutStore {
+    let path = state_path.with_file_name("layouts.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return LayoutStore::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn save_layout_store(path: &Path, store: &LayoutStore) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let mut store = store.clone();
+    store.version = 1;
+    let text = serde_json::to_string_pretty(&store).map_err(|error| error.to_string())?;
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, text).map_err(|error| error.to_string())?;
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::rename(&temp, path).map_err(|error| error.to_string())
 }
 
 fn app_state_path() -> PathBuf {

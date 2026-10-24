@@ -145,6 +145,7 @@ cargo run -p hive-deck
 - 左侧 **AGENTS** 会扫描 PATH 并列出已安装 Agent；点击即在新 tab 中启动。仓库自带 `Hive Demo`（`target/debug/hive-demo.exe`），不调用模型，用来演示 `working → waiting → idle` 状态；
 - 右侧 **FILES** 是当前 workspace 的文件树：点目录展开、点文件在 **EDITOR** 中打开；支持隐藏文件、刷新、文本编辑、`Ctrl+S` 保存、外部修改冲突提示、图片/二进制只读预览；`Ctrl+Shift+E` 折叠/展开右侧栏；
 - 右侧 **GIT** 显示分支、ahead/behind、staged/changes；逐文件 `+` stage、`−` unstage、`↺` discard，支持 stage all/unstage all、commit 和点击文件查看 unified diff；
+- 每个 workspace 的 tab/分屏比例/窗格标题/本地 cwd 会写入 `layouts.json`，下次启动自动恢复（SSH 窗格暂不自动重连；含 SSH 窗格的布局会回退成新的本地 shell）；
 - `Ctrl+K` / `Ctrl+P` 打开命令面板：输入文件名快速打开，或输入 `?关键词` 做全文搜索（结果显示 `path:line`，Enter 跳到对应行）；命令面板也提供 new shell / split / git / SSH 等动作；
 - 会话状态来自 OSC 7501/133 + 输出/静默启发式：`starting / working / thinking / waiting / blocked / idle / exited / error`，会显示在侧栏、窗格标题和状态栏；
 - 拖动分隔条调整比例，双击分隔条恢复 50%；
@@ -191,7 +192,7 @@ cargo test --workspace
 
 - 还没有编辑器多 tab、文件新建/重命名/删除、路径插入终端、拖拽；
 - Git 还没有 hunk 级 stage、分支切换、fetch/pull/push、历史提交列表；
-- 还没有布局/窗口尺寸持久化；workspace 列表已保存到用户配置目录（不可写时回退到可执行文件旁的 `.hive-deck/state.json`）；
+- 还没有窗口尺寸/偏好持久化；workspace 列表已保存到用户配置目录（不可写时回退到可执行文件旁的 `.hive-deck/state.json`）；
 - 还没有终端内文本选择/搜索；复制目前是“复制可见区域”；
 - 还没有 TUI 鼠标上报、IME 预编辑、sixel/kitty graphics；
 - 还没有 Agent 自定义设置/管理界面；
