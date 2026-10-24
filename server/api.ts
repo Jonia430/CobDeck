@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AppSettings, WorkspaceLayout } from '../shared/types.ts';
 import { AGENT_CATALOG, discoverAgents } from './agents.ts';
+import { SlidingWindowLimiter, audit, clientIp, type AuditResult } from './auth.ts';
 import { config } from './config.ts';
 import type { EventHub } from './events.ts';
 import { findFiles, invalidateFileList, listDirectory, readFileContent, writeFileContent } from './files.ts';
@@ -29,7 +30,12 @@ export interface ApiContext {
   sessions: SessionManager;
   hub: EventHub;
   startedAt: number;
+  /** Set by index.ts after the WS server exists; closes live sockets on rotation. */
+  closeSockets?: () => void;
 }
+
+const authLimiter = new SlidingWindowLimiter(30, 60_000);
+const writeLimiter = new SlidingWindowLimiter(120, 60_000);
 
 function getHeader(req: IncomingMessage, name: string): string {
   const value = req.headers[name.toLowerCase()];
@@ -52,14 +58,30 @@ function isLoopback(req: IncomingMessage): boolean {
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 }
 
-const authAttempts = new Map<string, number[]>();
-function allowAuth(ip: string): boolean {
-  const now = Date.now();
-  const arr = (authAttempts.get(ip) || []).filter((t) => now - t < 60_000);
-  if (arr.length >= 30) return false;
-  arr.push(now);
-  authAttempts.set(ip, arr);
-  return true;
+function requestIp(req: IncomingMessage): string {
+  return clientIp(req, config.trustProxy);
+}
+
+/** Audit helper: IP/event/result only; the current token is passed as a secret to scrub. */
+function auditApi(
+  req: IncomingMessage,
+  ctx: ApiContext,
+  pathname: string,
+  event: string,
+  result: AuditResult,
+  detail?: string,
+): void {
+  audit(
+    {
+      event,
+      result,
+      ip: requestIp(req),
+      method: (req.method || 'GET').toUpperCase(),
+      path: pathname,
+      detail,
+    },
+    [ctx.store.getToken()],
+  );
 }
 
 export function serverInfo(req: IncomingMessage, ctx: ApiContext) {
@@ -92,19 +114,44 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     }
 
     if (pathname === '/api/auth' && method === 'POST') {
-      const ip = req.socket.remoteAddress || 'unknown';
-      if (!allowAuth(ip)) throw new HttpError(429, '尝试次数过多，请稍后再试', 'RATE_LIMIT');
+      const ip = requestIp(req);
+      if (!authLimiter.allow(ip)) {
+        auditApi(req, ctx, pathname, 'auth.failed', 'denied', 'rate limited');
+        throw new HttpError(429, '尝试次数过多，请稍后再试', 'RATE_LIMIT');
+      }
       const body = await readJson<{ token?: string }>(req, 64 * 1024);
       const token = typeof body.token === 'string' ? body.token.trim() : '';
       if (!token || !timingSafeEqual(token, ctx.store.getToken())) {
+        auditApi(req, ctx, pathname, 'auth.failed', 'denied', 'invalid token');
         throw new HttpError(401, 'Token 不正确', 'UNAUTHORIZED');
       }
+      auditApi(req, ctx, pathname, 'auth.success', 'ok');
       json(res, 200, { ok: true, info: serverInfo(req, ctx) });
       return true;
     }
 
     if (!isAuthed(req, ctx.store)) {
+      auditApi(req, ctx, pathname, 'auth.failed', 'denied', 'missing or invalid token');
       throw new HttpError(401, '未授权', 'UNAUTHORIZED');
+    }
+
+    // Health checks and reads are unlimited; mutations share a per-IP budget.
+    if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS' && !writeLimiter.allow(requestIp(req))) {
+      auditApi(req, ctx, pathname, 'api.write_rate_limited', 'denied', 'rate limited');
+      throw new HttpError(429, '请求过于频繁，请稍后再试', 'RATE_LIMIT');
+    }
+
+    if (pathname === '/api/auth/rotate' && method === 'POST') {
+      try {
+        const token = await ctx.store.rotateToken();
+        ctx.closeSockets?.();
+        auditApi(req, ctx, pathname, 'auth.rotate', 'ok');
+        json(res, 200, { ok: true, token });
+        return true;
+      } catch (err) {
+        auditApi(req, ctx, pathname, 'auth.rotate', 'error', err instanceof Error ? err.message : 'rotate failed');
+        throw err;
+      }
     }
 
     if (pathname === '/api/info' && method === 'GET') {
@@ -129,6 +176,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
         language: body.language,
       });
       ctx.hub.broadcast({ t: 'settings:update', settings });
+      auditApi(req, ctx, pathname, 'settings.update', 'ok');
       json(res, 200, { settings });
       return true;
     }
@@ -165,6 +213,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
           throw new HttpError(400, err instanceof Error ? err.message : '无法添加工作区', 'BAD_PATH');
         }
         ctx.hub.broadcast({ t: 'workspace:created', workspace });
+        auditApi(req, ctx, pathname, 'workspace.add', 'ok', workspace.name);
         json(res, 201, workspace);
         return true;
       }
@@ -185,6 +234,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       ctx.store.removeWorkspace(id);
       invalidateFileList(workspace.root);
       ctx.hub.broadcast({ t: 'workspace:removed', workspaceId: id });
+      auditApi(req, ctx, pathname, 'workspace.remove', 'ok', workspace.name);
       json(res, 200, { ok: true });
       return true;
     }
@@ -238,6 +288,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
         const { workspaceId } = ctx.sessions.remove(id);
         const layout = ctx.store.getLayout(workspaceId);
         ctx.hub.broadcast({ t: 'layout:update', layout });
+        auditApi(req, ctx, pathname, 'session.remove', 'ok', id);
         json(res, 200, { ok: true });
         return true;
       }
@@ -251,6 +302,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
         return true;
       }
       if (action === 'kill' && method === 'POST') {
+        auditApi(req, ctx, pathname, 'session.kill', 'ok', id);
         json(res, 200, ctx.sessions.kill(id));
         return true;
       }

@@ -3106,6 +3106,40 @@ a {
   color: var(--text-faint);
 }
 
+.auth-rotate-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.auth-rotate-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.auth-rotate-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #d7dfe8;
+}
+
+.auth-rotate-hint {
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--text-faint);
+}
+
+.auth-rotate-btn {
+  flex: none;
+}
+
 .language-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
