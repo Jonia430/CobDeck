@@ -34,7 +34,8 @@
 | 快捷键录制重绑 / 完整中英文文案 / 自定义 Agent 表单 | ⏳ | UI |
 | SSH 远程文件（SFTP 引擎 + e2e） | ✅ | `hive-remote` |
 | SSH 远程 FILES 浏览 / 打开 / 保存 | ✅ | `hive-remote` + app |
-| SSH 远程文件操作 / Git / Agent | ⏳ | app |
+| SSH 远程 Git 状态/暂存/提交/放弃/分支/远端 | ✅ | `git -C` over `SshControl::exec` |
+| SSH 远程文件操作 / Agent / 搜索 | ⏳ | app |
 
 ## 不可丢的语义（来自旧实现）
 

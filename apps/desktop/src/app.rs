@@ -17,7 +17,7 @@ use hive_agent::{
 };
 use hive_config::{AppSettings, Language};
 use hive_fs::{Entry, EntryKind, FileContent, FsError, LocalFs};
-use hive_git::{GitRepo, GitStatus};
+use hive_git::{GitDiff, GitRepo, GitStatus, parse_branches, parse_status};
 use hive_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use hive_remote::{RemoteEntry, RemoteFile, RemoteFs, RemoteKind};
 use hive_search::SearchOptions;
@@ -54,6 +54,12 @@ struct PaneRuntime {
 struct SpaceRuntime {
     layout: Layout,
     panes: HashMap<String, PaneRuntime>,
+}
+
+#[derive(Clone)]
+struct RemoteGit {
+    control: SshControl,
+    root: String,
 }
 
 #[derive(Clone)]
@@ -420,6 +426,8 @@ pub struct HiveApp {
     git_message: Entity<TextField>,
     git_branches: Vec<String>,
     show_branches: bool,
+    remote_git: Option<RemoteGit>,
+    remote_git_generation: u64,
     palette_open: bool,
     palette_input: Entity<TextField>,
     palette_query: String,
@@ -496,6 +504,8 @@ impl HiveApp {
             git_message,
             git_branches: Vec::new(),
             show_branches: false,
+            remote_git: None,
+            remote_git_generation: 0,
             palette_open: false,
             palette_input,
             palette_query: String::new(),
@@ -602,6 +612,15 @@ impl HiveApp {
     fn active_remote(&self) -> Option<RemoteFs> {
         let (_, pane_id) = self.active_ids()?;
         self.panes.get(&pane_id)?.remote_fs.clone()
+    }
+
+    fn active_remote_git(&self) -> Option<RemoteGit> {
+        let (_, pane_id) = self.active_ids()?;
+        let pane = self.panes.get(&pane_id)?;
+        Some(RemoteGit {
+            control: pane.ssh_control.clone()?,
+            root: pane.remote_root.clone()?,
+        })
     }
 
     fn spawn_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -773,7 +792,11 @@ impl HiveApp {
                 self.focus_pending = Some(pane_id);
             }
             self.focus_active(window, cx);
+            self.sync_git();
             self.sync_remote_tree(cx);
+            if self.dock_tab == DockTab::Git {
+                self.refresh_git(cx);
+            }
             self.persist_layouts();
             cx.notify();
         }
@@ -790,7 +813,11 @@ impl HiveApp {
             if let Some(pane) = self.panes.get(pane_id) {
                 pane.view.read(cx).focus(window);
             }
+            self.sync_git();
             self.sync_remote_tree(cx);
+            if self.dock_tab == DockTab::Git {
+                self.refresh_git(cx);
+            }
             self.persist_layouts();
             cx.notify();
         }
@@ -1194,7 +1221,11 @@ impl HiveApp {
                     pane.remote_root = Some(root);
                     pane.remote_fs = fs.ok();
                 }
+                this.sync_git();
                 this.sync_remote_tree(cx);
+                if this.dock_tab == DockTab::Git {
+                    this.refresh_git(cx);
+                }
                 cx.notify();
             });
         })
@@ -1616,6 +1647,14 @@ impl HiveApp {
     }
 
     fn sync_git(&mut self) {
+        if let Some(remote) = self.active_remote_git() {
+            self.remote_git = Some(remote);
+            self.git = None;
+            self.git_status = None;
+            self.git_error = None;
+            return;
+        }
+        self.remote_git = None;
         let Some(root) = self.workspaces.active_root() else {
             self.git = None;
             self.git_status = None;
@@ -1641,6 +1680,10 @@ impl HiveApp {
     }
 
     fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        if self.remote_git.is_some() {
+            self.refresh_remote_git(cx);
+            return;
+        }
         if let Some(repo) = self.git.as_ref() {
             match repo.status() {
                 Ok(status) => {
@@ -1654,7 +1697,83 @@ impl HiveApp {
         cx.notify();
     }
 
+    fn refresh_remote_git(&mut self, cx: &mut Context<Self>) {
+        let Some(remote) = self.remote_git.clone() else {
+            return;
+        };
+        self.remote_git_generation += 1;
+        let generation = self.remote_git_generation;
+        let root = remote.root.clone();
+        let root_for_task = root.clone();
+        let root_for_update = root.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let status_command = format!(
+                "git -C {} status --porcelain=v2 --branch",
+                shq(&root_for_task)
+            );
+            let branch_command = format!(
+                "git -C {} branch --format=%(refname:short)",
+                shq(&root_for_task)
+            );
+            let status = remote
+                .control
+                .exec(&status_command, Duration::from_secs(8), 2 * 1024 * 1024)
+                .await;
+            let branches = remote
+                .control
+                .exec(&branch_command, Duration::from_secs(8), 512 * 1024)
+                .await;
+            let _ = tx.send((status, branches)).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((status, branches)) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.remote_git_generation != generation {
+                    return;
+                }
+                match status {
+                    Ok(output) if !output.rejected && !output.timed_out => {
+                        this.git_status = Some(parse_status(
+                            &output.stdout_text(),
+                            PathBuf::from(&root_for_update),
+                        ));
+                        if output.stderr.is_empty() {
+                            this.git_error = None;
+                        } else {
+                            this.git_error = Some(output.stderr_text());
+                        }
+                    }
+                    Ok(output) => {
+                        let error = output.stderr_text();
+                        this.git_error = Some(if error.is_empty() {
+                            "remote git command failed".to_string()
+                        } else {
+                            error
+                        });
+                    }
+                    Err(error) => this.git_error = Some(format!("{error:#}")),
+                }
+                if let Ok(output) = branches {
+                    if !output.rejected && !output.timed_out {
+                        this.git_branches = parse_branches(&output.stdout_text());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn git_stage(&mut self, path: String, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_git.clone() {
+            let command = format!("git -C {} add -- {}", shq(&remote.root), shq(&path));
+            self.remote_git_run(command, cx);
+            return;
+        }
         if let Some(repo) = self.git.as_ref() {
             if let Err(error) = repo.stage(&[path]) {
                 self.git_error = Some(error.to_string());
@@ -1664,6 +1783,11 @@ impl HiveApp {
     }
 
     fn git_unstage(&mut self, path: String, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_git.clone() {
+            let command = format!("git -C {} reset -- {}", shq(&remote.root), shq(&path));
+            self.remote_git_run(command, cx);
+            return;
+        }
         if let Some(repo) = self.git.as_ref() {
             if let Err(error) = repo.unstage(&[path]) {
                 self.git_error = Some(error.to_string());
@@ -1673,6 +1797,15 @@ impl HiveApp {
     }
 
     fn git_discard(&mut self, path: String, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_git.clone() {
+            let command = format!(
+                "git -C {} restore --worktree -- {}",
+                shq(&remote.root),
+                shq(&path)
+            );
+            self.remote_git_run(command, cx);
+            return;
+        }
         if let Some(repo) = self.git.as_ref() {
             if let Err(error) = repo.discard(&[path]) {
                 self.git_error = Some(error.to_string());
@@ -1682,6 +1815,11 @@ impl HiveApp {
     }
 
     fn git_stage_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_git.clone() {
+            let command = format!("git -C {} add -A -- .", shq(&remote.root));
+            self.remote_git_run(command, cx);
+            return;
+        }
         if let Some(repo) = self.git.as_ref() {
             if let Err(error) = repo.stage_all() {
                 self.git_error = Some(error.to_string());
@@ -1691,6 +1829,11 @@ impl HiveApp {
     }
 
     fn git_unstage_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_git.clone() {
+            let command = format!("git -C {} reset -- .", shq(&remote.root));
+            self.remote_git_run(command, cx);
+            return;
+        }
         if let Some(repo) = self.git.as_ref() {
             if let Err(error) = repo.unstage_all() {
                 self.git_error = Some(error.to_string());
@@ -1704,6 +1847,12 @@ impl HiveApp {
         if message.is_empty() {
             self.git_error = Some("commit message is empty".to_string());
             cx.notify();
+            return;
+        }
+        if let Some(remote) = self.remote_git.clone() {
+            let command = format!("git -C {} commit -m {}", shq(&remote.root), shq(&message));
+            self.git_message.update(cx, |field, cx| field.clear(cx));
+            self.remote_git_run(command, cx);
             return;
         }
         let result = self
@@ -1722,6 +1871,12 @@ impl HiveApp {
     }
 
     fn switch_git_branch(&mut self, branch: String, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_git.clone() {
+            let command = format!("git -C {} switch -- {}", shq(&remote.root), shq(&branch));
+            self.show_branches = false;
+            self.remote_git_run(command, cx);
+            return;
+        }
         if let Some(repo) = self.git.as_ref() {
             match repo.switch_branch(&branch) {
                 Ok(()) => {
@@ -1735,6 +1890,16 @@ impl HiveApp {
     }
 
     fn git_remote(&mut self, action: GitRemote, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_git.clone() {
+            let verb = match action {
+                GitRemote::Fetch => "fetch --prune --no-recurse-submodules",
+                GitRemote::Pull => "pull --ff-only --no-rebase --no-edit",
+                GitRemote::Push => "push",
+            };
+            let command = format!("git -C {} {verb}", shq(&remote.root));
+            self.remote_git_run(command, cx);
+            return;
+        }
         let Some(repo) = self.git.as_ref() else {
             return;
         };
@@ -1751,6 +1916,51 @@ impl HiveApp {
             Err(error) => self.git_error = Some(error.to_string()),
         }
         self.refresh_git(cx);
+    }
+
+    fn remote_git_run(&mut self, command: String, cx: &mut Context<Self>) {
+        let Some(remote) = self.remote_git.clone() else {
+            return;
+        };
+        let generation = self.remote_git_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result = remote
+                .control
+                .exec(&command, Duration::from_secs(20), 1024 * 1024)
+                .await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.remote_git_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(output) => {
+                        let failed = output.rejected
+                            || output.timed_out
+                            || output.exit_status.is_some_and(|status| status != 0);
+                        if failed {
+                            let error = output.stderr_text();
+                            this.git_error = Some(if error.is_empty() {
+                                "remote git command failed".to_string()
+                            } else {
+                                error
+                            });
+                        } else {
+                            this.git_error = None;
+                        }
+                    }
+                    Err(error) => this.git_error = Some(format!("{error:#}")),
+                }
+                this.refresh_remote_git(cx);
+            });
+        })
+        .detach();
     }
 
     fn sync_remote_tree(&mut self, cx: &mut Context<Self>) {
@@ -2127,6 +2337,55 @@ impl HiveApp {
     }
 
     fn open_diff(&mut self, path: &str, staged: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_git.clone() {
+            let command = format!(
+                "git -C {} diff --no-color --no-ext-diff --unified=3{} -- {}",
+                shq(&remote.root),
+                if staged { " --cached" } else { "" },
+                shq(path)
+            );
+            let path_owned = path.to_string();
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let result = remote
+                    .control
+                    .exec(&command, Duration::from_secs(15), 2 * 1024 * 1024)
+                    .await;
+                let _ = tx.send(result).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(output) => {
+                            let bytes = output.stdout;
+                            let binary = bytes.iter().any(|byte| *byte == 0);
+                            let truncated = output.truncated;
+                            let text = String::from_utf8_lossy(&bytes).to_string();
+                            this.set_active_file(OpenFile::from_diff(
+                                &path_owned,
+                                GitDiff {
+                                    path: path_owned.clone(),
+                                    staged,
+                                    text,
+                                    binary,
+                                    truncated,
+                                },
+                            ));
+                            this.dock_tab = DockTab::Editor;
+                            this.show_dock = true;
+                            this.focus_editor_pending = true;
+                        }
+                        Err(error) => this.git_error = Some(format!("{error:#}")),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
         let Some(repo) = self.git.as_ref() else {
             self.git_error = Some("not a git repository".to_string());
             cx.notify();
@@ -5855,6 +6114,10 @@ fn display_path(path: &Path) -> String {
     } else {
         text
     }
+}
+
+fn shq(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn find_file_node_mut<'a>(nodes: &'a mut [FileNode], path: &str) -> Option<&'a mut FileNode> {

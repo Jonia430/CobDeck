@@ -93,70 +93,7 @@ impl GitRepo {
 
     pub fn status(&self) -> Result<GitStatus, GitError> {
         let output = self.run(&["status", "--porcelain=v2", "--branch"])?;
-        let mut status = GitStatus {
-            is_repo: true,
-            root: self.root.clone(),
-            branch: "detached".to_string(),
-            ahead: 0,
-            behind: 0,
-            files: Vec::new(),
-            error: None,
-        };
-        for line in output.lines() {
-            if let Some(rest) = line.strip_prefix("# branch.head ") {
-                status.branch = rest.trim().to_string();
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("# branch.ab ") {
-                for token in rest.split_whitespace() {
-                    if let Some(value) = token.strip_prefix('+') {
-                        status.ahead = value.parse().unwrap_or(0);
-                    }
-                    if let Some(value) = token.strip_prefix('-') {
-                        status.behind = value.parse().unwrap_or(0);
-                    }
-                }
-                continue;
-            }
-            if line.starts_with("1 ") {
-                let fields: Vec<&str> = line.splitn(9, ' ').collect();
-                if fields.len() == 9 {
-                    if let Some(file) = parse_file(fields[1], fields[8], None) {
-                        status.files.push(file);
-                    }
-                }
-            } else if line.starts_with("2 ") {
-                let fields: Vec<&str> = line.splitn(9, ' ').collect();
-                if fields.len() == 9 {
-                    let (path, orig) = fields[8]
-                        .split_once('\t')
-                        .map(|(path, orig)| (path, Some(orig.to_string())))
-                        .unwrap_or((fields[8], None));
-                    if let Some(file) = parse_file(fields[1], path, orig) {
-                        status.files.push(file);
-                    }
-                }
-            } else if line.starts_with("u ") {
-                let fields: Vec<&str> = line.splitn(11, ' ').collect();
-                if fields.len() == 11 {
-                    if let Some(file) = parse_file("UU", fields[10], None) {
-                        status.files.push(file);
-                    }
-                }
-            } else if let Some(path) = line.strip_prefix("? ") {
-                status.files.push(GitFile {
-                    path: path.to_string(),
-                    orig_path: None,
-                    index: '?',
-                    worktree: '?',
-                    staged: false,
-                    unstaged: true,
-                    kind: "untracked".to_string(),
-                    label: "U".to_string(),
-                });
-            }
-        }
-        Ok(status)
+        Ok(parse_status(&output, self.root.clone()))
     }
 
     pub fn diff(&self, path: &str, staged: bool) -> Result<GitDiff, GitError> {
@@ -248,12 +185,7 @@ impl GitRepo {
 
     pub fn branches(&self) -> Result<Vec<String>, GitError> {
         let output = self.run(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])?;
-        Ok(output
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_string)
-            .collect())
+        Ok(parse_branches(&output))
     }
 
     pub fn switch_branch(&self, branch: &str) -> Result<(), GitError> {
@@ -398,6 +330,84 @@ impl GitRepo {
             }))
         }
     }
+}
+
+/// Parse `git status --porcelain=v2 --branch` output. Shared by local and
+/// remote sessions so both panels behave identically.
+pub fn parse_status(output: &str, root: PathBuf) -> GitStatus {
+    let mut status = GitStatus {
+        is_repo: true,
+        root,
+        branch: "detached".to_string(),
+        ahead: 0,
+        behind: 0,
+        files: Vec::new(),
+        error: None,
+    };
+    for line in output.lines() {
+        if let Some(rest) = line.strip_prefix("# branch.head ") {
+            status.branch = rest.trim().to_string();
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            for token in rest.split_whitespace() {
+                if let Some(value) = token.strip_prefix('+') {
+                    status.ahead = value.parse().unwrap_or(0);
+                }
+                if let Some(value) = token.strip_prefix('-') {
+                    status.behind = value.parse().unwrap_or(0);
+                }
+            }
+            continue;
+        }
+        if line.starts_with("1 ") {
+            let fields: Vec<&str> = line.splitn(9, ' ').collect();
+            if fields.len() == 9 {
+                if let Some(file) = parse_file(fields[1], fields[8], None) {
+                    status.files.push(file);
+                }
+            }
+        } else if line.starts_with("2 ") {
+            let fields: Vec<&str> = line.splitn(9, ' ').collect();
+            if fields.len() == 9 {
+                let (path, orig) = fields[8]
+                    .split_once('\t')
+                    .map(|(path, orig)| (path, Some(orig.to_string())))
+                    .unwrap_or((fields[8], None));
+                if let Some(file) = parse_file(fields[1], path, orig) {
+                    status.files.push(file);
+                }
+            }
+        } else if line.starts_with("u ") {
+            let fields: Vec<&str> = line.splitn(11, ' ').collect();
+            if fields.len() == 11 {
+                if let Some(file) = parse_file("UU", fields[10], None) {
+                    status.files.push(file);
+                }
+            }
+        } else if let Some(path) = line.strip_prefix("? ") {
+            status.files.push(GitFile {
+                path: path.to_string(),
+                orig_path: None,
+                index: '?',
+                worktree: '?',
+                staged: false,
+                unstaged: true,
+                kind: "untracked".to_string(),
+                label: "U".to_string(),
+            });
+        }
+    }
+    status
+}
+
+pub fn parse_branches(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn parse_file(xy: &str, path: &str, orig_path: Option<String>) -> Option<GitFile> {
