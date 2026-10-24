@@ -31,6 +31,9 @@ export function Sidebar() {
   const workspaces = useApp((s) => s.workspaces);
   const activeWorkspaceId = useApp((s) => s.activeWorkspaceId);
   const sessions = useApp((s) => s.sessions);
+  const agents = useApp((s) => s.agents);
+  const agentsLoading = useApp((s) => s.agentsLoading);
+  const launchAgent = useApp((s) => s.launchAgent);
   const selectWorkspace = useApp((s) => s.selectWorkspace);
   const openDialog = useApp((s) => s.openDialog);
   const openSettings = useApp((s) => s.openSettings);
@@ -83,6 +86,35 @@ export function Sidebar() {
           <span className="section-icon">
             <Activity size={14} />
           </span>
+        </div>
+        <div className="agent-launchers">
+          {agents
+            .filter((agent) => agent.enabled)
+            .slice(0, 8)
+            .map((agent) => (
+              <button
+                key={agent.id}
+                type="button"
+                className="agent-launch-chip"
+                title={`${agent.name}${agent.path ? `\n${agent.path}` : ''}\n${t('启动新会话')}`}
+                onClick={() =>
+                  void launchAgent(agent.id).catch((err: unknown) =>
+                    toast('error', err instanceof Error ? err.message : t('启动 Agent 失败')),
+                  )
+                }
+              >
+                <span className="agent-launch-dot" style={{ background: agent.color }} />
+                <span className="agent-launch-label">{agent.icon || agent.name}</span>
+              </button>
+            ))}
+          <button
+            type="button"
+            className="agent-launch-chip manage"
+            title={t('管理 Agent')}
+            onClick={() => openSettings('agents')}
+          >
+            {agentsLoading ? <span className="agent-launch-dot muted" /> : <Plus size={12} />}
+          </button>
         </div>
         <div className="agent-list">
           {sessions.map((session) => (

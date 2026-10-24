@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
-import { useApp, activeTab, collectPanes } from './store';
+import { useApp, activeEditor, activeTab, collectPanes } from './store';
+import { resolveLocale } from './lib/i18n';
 import { matchesChord, matchesPrefixKey } from './lib/keys';
 import { setLanguage, t } from './lib/t';
 import { TopBar } from './components/TopBar';
@@ -18,7 +19,8 @@ import { CommandPalette } from './components/CommandPalette';
 
 export default function App() {
   const phase = useApp((s) => s.phase);
-  const editor = useApp((s) => s.editor);
+  const editors = useApp((s) => s.editors);
+  const editorFullscreen = useApp((s) => s.editorFullscreen);
   const boot = useApp((s) => s.boot);
   const dialog = useApp((s) => s.dialog);
   const prefixActive = useApp((s) => s.prefixActive);
@@ -31,6 +33,14 @@ export default function App() {
   useEffect(() => {
     void boot();
   }, [boot]);
+
+  // Language is per browser; expose it to CSS (dir) and the document so future
+  // RTL locales only need a `dir: 'rtl'` entry in their locale file.
+  useEffect(() => {
+    const locale = resolveLocale(language);
+    document.documentElement.lang = locale.meta.code;
+    document.documentElement.dir = locale.meta.dir || 'ltr';
+  }, [language]);
 
   useEffect(() => {
     if (!prefixActive) return;
@@ -127,7 +137,7 @@ export default function App() {
           return;
         }
         if (matchesPrefixKey(event, shortcuts.fullscreen)) {
-          if (state.editor) state.setEditorFullscreen(!state.editor.fullscreen);
+          if (state.editors.length) state.setEditorFullscreen(!state.editorFullscreen);
           return;
         }
         return;
@@ -172,12 +182,13 @@ export default function App() {
           state.closeDialog();
           return;
         }
-        if (state.editor?.fullscreen) {
+        if (state.editorFullscreen) {
           state.setEditorFullscreen(false);
           return;
         }
-        if (state.editor) {
-          if (state.editor.dirty) {
+        const current = activeEditor(state);
+        if (current) {
+          if (current.dirty) {
             void state
               .askConfirm({
                 title: t('放弃未保存的修改？'),
@@ -186,10 +197,10 @@ export default function App() {
                 danger: true,
               })
               .then((ok) => {
-                if (ok) state.closeEditor();
+                if (ok) state.closeEditor(current.id);
               });
           } else {
-            state.closeEditor();
+            state.closeEditor(current.id);
           }
         }
       }
@@ -203,17 +214,17 @@ export default function App() {
   if (phase === 'login') return <Login />;
 
   return (
-    <div className={`app ${editor?.fullscreen ? 'editor-fullscreen' : ''}`}>
+    <div className={`app ${editorFullscreen ? 'editor-fullscreen' : ''}`}>
       <TopBar />
       <div className="app-body">
         <Sidebar />
         <main className="main">
           <TabStrip />
-          <div className={`stage-row ${editor ? 'with-editor' : ''}`}>
+          <div className={`stage-row ${editors.length ? 'with-editor' : ''}`}>
             <div className="stage">
               <PaneTree />
             </div>
-            {editor && <EditorPanel />}
+            {editors.length ? <EditorPanel /> : null}
           </div>
         </main>
         <RightDock />

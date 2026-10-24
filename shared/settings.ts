@@ -8,5 +8,6 @@ export function defaultSettings(): AppSettings {
     disabledAgents: [],
     shortcuts: { ...DEFAULT_SHORTCUTS },
     language: DEFAULT_LANGUAGE,
+    agents: [],
   };
 }

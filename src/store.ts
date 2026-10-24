@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type {
+  AgentDefinition,
   AppSettings,
   DiscoveredAgent,
   EventMessage,
@@ -21,22 +22,37 @@ export type DialogKind = 'add-workspace' | 'palette' | null;
 export type SettingsSection = 'general' | 'agents' | 'shortcuts' | 'about';
 export type SocketState = 'connecting' | 'online' | 'offline';
 
-export interface EditorFileState {
+export interface EditorReveal {
+  line: number;
+  column: number;
+  length: number;
+  /** Monotonic id so repeated jumps to the same line still re-scroll. */
+  nonce: number;
+}
+
+export interface EditorTab {
+  /** Stable key: `file:<path>` or `diff:<path>:<staged>`. */
+  id: string;
   kind: 'file' | 'diff';
   path: string;
+  staged: boolean;
   loading: boolean;
   error: string | null;
   file: FileContent | null;
   diff: GitDiff | null;
   readonly: boolean;
   dirty: boolean;
-  fullscreen: boolean;
+  /** Current buffer, including unsaved edits, so tab switches keep them. */
+  text: string;
+  reveal: EditorReveal | null;
 }
 
 export interface ShellContext {
   mode: 'split' | 'tab';
   paneId?: string;
   dir?: 'row' | 'col';
+  /** Launch a registered agent instead of a bare shell. */
+  agentId?: string;
 }
 
 export interface ConfirmOptions {
@@ -58,6 +74,15 @@ interface Toast {
 
 const PREFS_KEY = 'hive.prefs';
 const ACTIVE_KEY = 'hive.activeWorkspace';
+const LANGUAGE_KEY = 'hive.language';
+
+function loadLanguageOverride(): string | null {
+  try {
+    return localStorage.getItem(LANGUAGE_KEY) || null;
+  } catch {
+    return null;
+  }
+}
 
 interface Prefs {
   dockPanel: DockPanel;
@@ -107,7 +132,9 @@ export interface AppState {
   sessions: SessionMeta[];
   layout: WorkspaceLayout | null;
   activePaneId: string | null;
-  editor: EditorFileState | null;
+  editors: EditorTab[];
+  activeEditorId: string | null;
+  editorFullscreen: boolean;
   dockPanel: DockPanel;
   dockWidth: number;
   editorWidth: number;
@@ -116,6 +143,10 @@ export interface AppState {
   showHidden: boolean;
   dialog: DialogKind;
   settings: AppSettings;
+  /** Language saved on the server (the default for clients without a local override). */
+  serverLanguage: string;
+  /** Per-browser override persisted in localStorage; null follows the server. */
+  languageOverride: string | null;
   agents: DiscoveredAgent[];
   agentsLoading: boolean;
   settingsOpen: boolean;
@@ -139,6 +170,7 @@ export interface AppState {
   removeWorkspace: (id: string) => Promise<void>;
 
   newShell: (context?: ShellContext) => Promise<SessionMeta>;
+  launchAgent: (agentId: string) => Promise<SessionMeta>;
   openSession: (id: string) => Promise<void>;
   renameSession: (id: string, name: string) => Promise<void>;
   restartSession: (id: string) => Promise<void>;
@@ -155,12 +187,13 @@ export interface AppState {
   swapPanes: (a: string, b: string) => void;
   focusPane: (paneId: string) => void;
 
-  openFile: (path: string) => Promise<void>;
+  openFile: (path: string, reveal?: { line?: number; column?: number; length?: number }) => Promise<void>;
   openDiff: (path: string, staged: boolean) => Promise<void>;
-  reloadEditor: () => Promise<void>;
-  closeEditor: () => void;
-  saveEditor: (text: string, force?: boolean) => Promise<void>;
-  markEditorDirty: (dirty: boolean) => void;
+  activateEditor: (id: string) => void;
+  reloadEditor: (id?: string) => Promise<void>;
+  closeEditor: (id?: string) => void;
+  saveEditor: (id: string, text: string, force?: boolean) => Promise<void>;
+  markEditorDirty: (id: string, dirty: boolean, text: string) => void;
   setEditorFullscreen: (fullscreen: boolean) => void;
   setEditorWidth: (width: number) => void;
 
@@ -177,7 +210,10 @@ export interface AppState {
   setSettingsSection: (section: SettingsSection) => void;
   setShortcutRecording: (recording: boolean) => void;
   loadAgents: (refresh?: boolean) => Promise<void>;
+  saveAgent: (definition: AgentDefinition) => Promise<void>;
+  deleteAgent: (id: string) => Promise<void>;
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  clearLanguageOverride: () => void;
   setPrefixActive: (active: boolean) => void;
   bumpTree: () => void;
   bumpGit: () => void;
@@ -342,7 +378,9 @@ export const useApp = create<AppState>()((set, get) => ({
   sessions: [],
   layout: null,
   activePaneId: null,
-  editor: null,
+  editors: [],
+  activeEditorId: null,
+  editorFullscreen: false,
   dockPanel: initialPrefs.dockPanel,
   dockWidth: initialPrefs.dockWidth,
   editorWidth: initialPrefs.editorWidth,
@@ -353,14 +391,11 @@ export const useApp = create<AppState>()((set, get) => ({
   settings: {
     disabledAgents: [],
     shortcuts: { ...DEFAULT_SHORTCUTS },
-    language: (() => {
-      try {
-        return localStorage.getItem('hive.language') || 'zh-CN';
-      } catch {
-        return 'zh-CN';
-      }
-    })(),
+    language: loadLanguageOverride() || 'zh-CN',
+    agents: [],
   },
+  serverLanguage: 'zh-CN',
+  languageOverride: loadLanguageOverride(),
   agents: [],
   agentsLoading: false,
   settingsOpen: false,
@@ -387,20 +422,27 @@ export const useApp = create<AppState>()((set, get) => ({
       ]);
       let active = localStorage.getItem(ACTIVE_KEY);
       if (!workspaces.some((w) => w.id === active)) active = workspaces[0]?.id ?? null;
+      const serverSettings: AppSettings = settingsResponse?.settings || {
+        disabledAgents: [],
+        shortcuts: { ...DEFAULT_SHORTCUTS },
+        language: 'zh-CN',
+        agents: [],
+      };
+      const languageOverride = get().languageOverride;
       set({
         phase: 'ready',
         booting: false,
         info,
         workspaces,
         activeWorkspaceId: active,
-        settings: settingsResponse?.settings || {
-          disabledAgents: [],
-          shortcuts: { ...DEFAULT_SHORTCUTS },
-          language: 'zh-CN',
-        },
+        serverLanguage: serverSettings.language,
+        // The browser preference wins after the first pick; otherwise the
+        // server-wide default applies.
+        settings: { ...serverSettings, language: languageOverride || serverSettings.language },
       });
       if (active) await get().selectWorkspace(active);
       get().connectEvents();
+      void get().loadAgents(false);
       if (!pollTimer) {
         pollTimer = setInterval(() => {
           if (get().phase === 'ready') void get().refreshSessions();
@@ -446,7 +488,9 @@ export const useApp = create<AppState>()((set, get) => ({
       activeWorkspaceId: null,
       sessions: [],
       layout: null,
-      editor: null,
+      editors: [],
+      activeEditorId: null,
+      editorFullscreen: false,
       socket: 'offline',
       booting: false,
     });
@@ -508,7 +552,7 @@ export const useApp = create<AppState>()((set, get) => ({
         set({ workspaces });
         if (state.activeWorkspaceId === message.workspaceId) {
           const next = workspaces[0]?.id ?? null;
-          set({ activeWorkspaceId: next, sessions: [], layout: null, editor: null });
+          set({ activeWorkspaceId: next, sessions: [], layout: null, editors: [], activeEditorId: null });
           if (next) void get().selectWorkspace(next);
         }
         return;
@@ -523,12 +567,11 @@ export const useApp = create<AppState>()((set, get) => ({
         return;
       }
       if (message.t === 'settings:update') {
+        const languageOverride = state.languageOverride;
         set({
-          settings: message.settings,
-          agents: state.agents.map((agent) => ({
-            ...agent,
-            enabled: agent.installed && !message.settings.disabledAgents.includes(agent.id),
-          })),
+          serverLanguage: message.settings.language,
+          settings: { ...message.settings, language: languageOverride || message.settings.language },
+          agents: withAgentEnabled(state.agents, message.settings.disabledAgents),
         });
         return;
       }
@@ -582,7 +625,7 @@ export const useApp = create<AppState>()((set, get) => ({
   async selectWorkspace(id) {
     if (!id) return;
     localStorage.setItem(ACTIVE_KEY, id);
-    set({ activeWorkspaceId: id, sessions: [], layout: null, activePaneId: null, editor: null });
+    set({ activeWorkspaceId: id, sessions: [], layout: null, activePaneId: null, editors: [], activeEditorId: null });
     try {
       const [sessions, rawLayout] = await Promise.all([
         api<SessionMeta[]>(`/api/sessions?workspace=${encodeURIComponent(id)}`),
@@ -626,7 +669,7 @@ export const useApp = create<AppState>()((set, get) => ({
     set({ workspaces });
     if (currentId === id) {
       const next = workspaces[0]?.id ?? null;
-      set({ activeWorkspaceId: next, sessions: [], layout: null, editor: null, activePaneId: null });
+      set({ activeWorkspaceId: next, sessions: [], layout: null, editors: [], activeEditorId: null, activePaneId: null });
       if (next) await get().selectWorkspace(next);
     }
     get().toast('info', t('工作区已移除'));
@@ -645,6 +688,7 @@ export const useApp = create<AppState>()((set, get) => ({
       method: 'POST',
       json: {
         workspaceId,
+        agentId: shellContext.agentId,
         cols: Math.max(60, Math.floor((window.innerWidth * 0.55) / 8)),
         rows: 32,
       },
@@ -660,6 +704,13 @@ export const useApp = create<AppState>()((set, get) => ({
     set({ sessions, layout, activePaneId: paneId });
     persistLayout(layout);
     get().bumpGit();
+    return meta;
+  },
+
+  async launchAgent(agentId) {
+    const agent = get().agents.find((item) => item.id === agentId);
+    const meta = await get().newShell({ mode: 'tab', agentId });
+    get().toast('success', t('正在启动 {name}', { name: agent?.name || agentId }));
     return meta;
   },
 
@@ -848,94 +899,149 @@ export const useApp = create<AppState>()((set, get) => ({
     }
   },
 
-  async openFile(path) {
+  async openFile(path, reveal) {
     const state = get();
     if (!state.activeWorkspaceId) return;
-    if (state.editor?.kind === 'file' && state.editor.path === path && state.editor.file) return;
-    const fullscreen = state.editor?.fullscreen ?? false;
-    set({
-      editor: {
-        kind: 'file',
-        path,
-        loading: true,
-        error: null,
-        file: null,
-        diff: null,
-        readonly: false,
-        dirty: false,
-        fullscreen,
-      },
-    });
+    const id = fileEditorId(path);
+    const revealState = reveal ? makeReveal(reveal) : null;
+    const existing = state.editors.find((tab) => tab.id === id);
+    if (existing) {
+      set((current) => ({
+        activeEditorId: id,
+        editors: current.editors.map((tab) =>
+          tab.id === id ? { ...tab, reveal: revealState ?? tab.reveal } : tab,
+        ),
+      }));
+      return;
+    }
+    const tab: EditorTab = {
+      id,
+      kind: 'file',
+      path,
+      staged: false,
+      loading: true,
+      error: null,
+      file: null,
+      diff: null,
+      readonly: false,
+      dirty: false,
+      text: '',
+      reveal: revealState,
+    };
+    set({ editors: [...state.editors, tab], activeEditorId: id });
     try {
       const file = await api<FileContent>(
         `/api/fs/read?workspace=${encodeURIComponent(state.activeWorkspaceId)}&path=${encodeURIComponent(path)}`,
       );
-      if (get().editor?.path !== path) return;
-      set((s) => ({
-        editor: s.editor
-          ? { ...s.editor, loading: false, file, readonly: file.binary }
-          : s.editor,
+      set((current) => ({
+        editors: current.editors.map((item) =>
+          item.id === id
+            ? { ...item, loading: false, file, text: file.text, readonly: file.binary }
+            : item,
+        ),
       }));
     } catch (err) {
-      set((s) => ({ editor: s.editor ? { ...s.editor, loading: false, error: describeError(err) } : s.editor }));
+      set((current) => ({
+        editors: current.editors.map((item) =>
+          item.id === id ? { ...item, loading: false, error: describeError(err) } : item,
+        ),
+      }));
     }
   },
 
   async openDiff(path, staged) {
     const state = get();
     if (!state.activeWorkspaceId) return;
-    const fullscreen = state.editor?.fullscreen ?? false;
-    set({
-      editor: {
-        kind: 'diff',
-        path,
-        loading: true,
-        error: null,
-        file: null,
-        diff: null,
-        readonly: true,
-        dirty: false,
-        fullscreen,
-      },
-    });
+    const id = diffEditorId(path, staged);
+    const existing = state.editors.find((tab) => tab.id === id);
+    if (existing) {
+      set({ activeEditorId: id });
+      return;
+    }
+    const tab: EditorTab = {
+      id,
+      kind: 'diff',
+      path,
+      staged,
+      loading: true,
+      error: null,
+      file: null,
+      diff: null,
+      readonly: true,
+      dirty: false,
+      text: '',
+      reveal: null,
+    };
+    set({ editors: [...state.editors, tab], activeEditorId: id });
     try {
       const diff = await api<GitDiff>(
         `/api/git/diff?workspace=${encodeURIComponent(state.activeWorkspaceId)}&path=${encodeURIComponent(path)}&staged=${staged ? 1 : 0}`,
       );
-      if (get().editor?.kind !== 'diff' || get().editor?.path !== path) return;
-      set((s) => ({ editor: s.editor ? { ...s.editor, loading: false, diff } : s.editor }));
+      set((current) => ({
+        editors: current.editors.map((item) => (item.id === id ? { ...item, loading: false, diff } : item)),
+      }));
     } catch (err) {
-      set((s) => ({ editor: s.editor ? { ...s.editor, loading: false, error: describeError(err) } : s.editor }));
+      set((current) => ({
+        editors: current.editors.map((item) =>
+          item.id === id ? { ...item, loading: false, error: describeError(err) } : item,
+        ),
+      }));
     }
   },
 
-  async reloadEditor() {
-    const editor = get().editor;
-    if (!editor) return;
-    if (editor.kind === 'diff') {
-      await get().openDiff(editor.path, editor.diff?.staged ?? false);
-      return;
-    }
+  activateEditor(id) {
+    if (!get().editors.some((tab) => tab.id === id)) return;
+    set({ activeEditorId: id });
+  },
+
+  async reloadEditor(id) {
     const state = get();
-    if (!state.activeWorkspaceId) return;
-    set({ editor: { ...editor, loading: true, error: null } });
+    const target = id ? state.editors.find((tab) => tab.id === id) : activeEditor(state);
+    if (!target || !state.activeWorkspaceId) return;
+    const patch = (next: Partial<EditorTab>) => {
+      set((current) => ({
+        editors: current.editors.map((tab) => (tab.id === target.id ? { ...tab, ...next } : tab)),
+      }));
+    };
+    patch({ loading: true, error: null });
     try {
+      if (target.kind === 'diff') {
+        const diff = await api<GitDiff>(
+          `/api/git/diff?workspace=${encodeURIComponent(state.activeWorkspaceId)}&path=${encodeURIComponent(target.path)}&staged=${target.staged ? 1 : 0}`,
+        );
+        patch({ loading: false, diff });
+        return;
+      }
       const file = await api<FileContent>(
-        `/api/fs/read?workspace=${encodeURIComponent(state.activeWorkspaceId)}&path=${encodeURIComponent(editor.path)}`,
+        `/api/fs/read?workspace=${encodeURIComponent(state.activeWorkspaceId)}&path=${encodeURIComponent(target.path)}`,
       );
-      set((s) => ({ editor: s.editor ? { ...s.editor, loading: false, file, dirty: false, error: null } : s.editor }));
+      patch({ loading: false, file, text: file.text, dirty: false, error: null, readonly: file.binary });
     } catch (err) {
-      set((s) => ({ editor: s.editor ? { ...s.editor, loading: false, error: describeError(err) } : s.editor }));
+      patch({ loading: false, error: describeError(err) });
     }
   },
 
-  closeEditor() {
-    set({ editor: null });
+  closeEditor(id) {
+    const state = get();
+    const targetId = id ?? state.activeEditorId;
+    if (!targetId) return;
+    const index = state.editors.findIndex((tab) => tab.id === targetId);
+    if (index < 0) return;
+    const editors = state.editors.filter((tab) => tab.id !== targetId);
+    const activeEditorId =
+      state.activeEditorId === targetId
+        ? (editors[Math.min(index, editors.length - 1)]?.id ?? null)
+        : state.activeEditorId;
+    set({
+      editors,
+      activeEditorId,
+      editorFullscreen: editors.length ? state.editorFullscreen : false,
+    });
   },
 
-  async saveEditor(text, force = false) {
+  async saveEditor(id, text, force = false) {
     const state = get();
-    const editor = state.editor;
+    const editor = state.editors.find((tab) => tab.id === id);
     if (!editor || editor.kind !== 'file' || !editor.file || !state.activeWorkspaceId) return;
     const result = await api<{ etag: string; mtime: number; size: number; lineCount: number }>('/api/fs/write', {
       method: 'PUT',
@@ -947,13 +1053,14 @@ export const useApp = create<AppState>()((set, get) => ({
         force,
       },
     });
-    set((s) =>
-      s.editor && s.editor.file
-        ? {
-            editor: {
-              ...s.editor,
+    set((current) => ({
+      editors: current.editors.map((tab) =>
+        tab.id === id && tab.file
+          ? {
+              ...tab,
+              text,
               file: {
-                ...s.editor.file,
+                ...tab.file,
                 text,
                 etag: result.etag,
                 mtime: result.mtime,
@@ -961,20 +1068,22 @@ export const useApp = create<AppState>()((set, get) => ({
                 lineCount: result.lineCount,
               },
               dirty: false,
-            },
-          }
-        : s,
-    );
+            }
+          : tab,
+      ),
+    }));
     get().bumpTree();
     get().bumpGit();
   },
 
-  markEditorDirty(dirty) {
-    set((s) => (s.editor ? { editor: { ...s.editor, dirty } } : s));
+  markEditorDirty(id, dirty, text) {
+    set((current) => ({
+      editors: current.editors.map((tab) => (tab.id === id ? { ...tab, dirty, text } : tab)),
+    }));
   },
 
   setEditorFullscreen(fullscreen) {
-    set((s) => (s.editor ? { editor: { ...s.editor, fullscreen } } : s));
+    set({ editorFullscreen: fullscreen });
   },
 
   setEditorWidth(width) {
@@ -1043,31 +1152,69 @@ export const useApp = create<AppState>()((set, get) => ({
       const response = await api<{ agents: DiscoveredAgent[]; settings: AppSettings }>(
         `/api/agents${refresh ? '?refresh=1' : ''}`,
       );
-      set({ agents: response.agents, settings: response.settings, agentsLoading: false });
+      const languageOverride = get().languageOverride;
+      set({
+        agents: response.agents,
+        serverLanguage: response.settings.language,
+        settings: { ...response.settings, language: languageOverride || response.settings.language },
+        agentsLoading: false,
+      });
     } catch (err) {
       set({ agentsLoading: false });
       get().toast('error', t('读取 Agent 列表失败：{error}', { error: describeError(err) }));
     }
   },
 
+  async saveAgent(definition) {
+    const response = await api<{ settings: AppSettings; agents: DiscoveredAgent[] }>('/api/agents', {
+      method: 'POST',
+      json: definition,
+    });
+    const languageOverride = get().languageOverride;
+    set({
+      settings: { ...response.settings, language: languageOverride || response.settings.language },
+      serverLanguage: response.settings.language,
+      agents: response.agents,
+    });
+    get().toast('success', t('已保存 Agent「{name}」', { name: definition.name }));
+  },
+
+  async deleteAgent(id) {
+    const response = await api<{ settings: AppSettings; agents: DiscoveredAgent[] }>(
+      `/api/agents/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    );
+    const languageOverride = get().languageOverride;
+    set({
+      settings: { ...response.settings, language: languageOverride || response.settings.language },
+      serverLanguage: response.settings.language,
+      agents: response.agents,
+    });
+    get().toast('info', t('已删除自定义 Agent'));
+  },
+
   async updateSettings(patch) {
     const previous = get().settings;
+    const previousOverride = get().languageOverride;
+    const previousServerLanguage = get().serverLanguage;
     const next: AppSettings = {
       disabledAgents: patch.disabledAgents ? [...patch.disabledAgents] : [...previous.disabledAgents],
       shortcuts: { ...previous.shortcuts, ...(patch.shortcuts || {}) },
       language: patch.language || previous.language,
+      agents: patch.agents !== undefined ? [...patch.agents] : [...previous.agents],
     };
+    const override = patch.language ? patch.language : previousOverride;
     set({
       settings: next,
-      agents: get().agents.map((agent) => ({
-        ...agent,
-        enabled: agent.installed && !next.disabledAgents.includes(agent.id),
-      })),
+      languageOverride: override,
+      agents: withAgentEnabled(get().agents, next.disabledAgents),
     });
-    try {
-      localStorage.setItem('hive.language', next.language);
-    } catch {
-      /* ignore */
+    if (patch.language) {
+      try {
+        localStorage.setItem(LANGUAGE_KEY, patch.language);
+      } catch {
+        /* ignore */
+      }
     }
     try {
       const response = await api<{ settings: AppSettings }>('/api/settings', {
@@ -1076,13 +1223,30 @@ export const useApp = create<AppState>()((set, get) => ({
           disabledAgents: patch.disabledAgents,
           shortcuts: patch.shortcuts,
           language: patch.language,
+          agents: patch.agents,
         },
       });
-      set({ settings: response.settings });
+      set({
+        settings: { ...response.settings, language: override || response.settings.language },
+        serverLanguage: response.settings.language,
+      });
+      if (patch.agents !== undefined) void get().loadAgents(false);
     } catch (err) {
-      set({ settings: previous });
+      set({ settings: previous, languageOverride: previousOverride, serverLanguage: previousServerLanguage });
       get().toast('error', t('保存设置失败：{error}', { error: describeError(err) }));
     }
+  },
+
+  clearLanguageOverride() {
+    try {
+      localStorage.removeItem(LANGUAGE_KEY);
+    } catch {
+      /* ignore */
+    }
+    set((s) => ({
+      languageOverride: null,
+      settings: { ...s.settings, language: s.serverLanguage },
+    }));
   },
 
   setPrefixActive(active) {
@@ -1144,6 +1308,13 @@ function upsertSession(list: SessionMeta[], meta: SessionMeta): SessionMeta[] {
   return next;
 }
 
+function withAgentEnabled(agents: DiscoveredAgent[], disabled: string[]): DiscoveredAgent[] {
+  return agents.map((agent) => ({
+    ...agent,
+    enabled: !disabled.includes(agent.id) && (agent.builtin ? agent.installed : true),
+  }));
+}
+
 function stripLeafBySession(node: LayoutNode | null, sessionId: string): LayoutNode | null {
   if (!node) return null;
   if (node.type === 'leaf') return node.sessionId === sessionId ? null : node;
@@ -1162,6 +1333,29 @@ function swapSessionIds(node: LayoutNode, a: string, b: string): LayoutNode {
     return node;
   }
   return { ...node, a: swapSessionIds(node.a, a, b), b: swapSessionIds(node.b, a, b) };
+}
+
+let editorRevealSeq = 0;
+
+function fileEditorId(path: string): string {
+  return `file:${path}`;
+}
+
+function diffEditorId(path: string, staged: boolean): string {
+  return `diff:${path}:${staged ? '1' : '0'}`;
+}
+
+function makeReveal(reveal: { line?: number; column?: number; length?: number }): EditorReveal {
+  return {
+    line: Math.max(1, Math.floor(reveal.line ?? 1)),
+    column: Math.max(1, Math.floor(reveal.column ?? 1)),
+    length: Math.max(0, Math.floor(reveal.length ?? 0)),
+    nonce: (editorRevealSeq += 1),
+  };
+}
+
+export function activeEditor(state: AppState): EditorTab | null {
+  return state.editors.find((tab) => tab.id === state.activeEditorId) ?? state.editors[0] ?? null;
 }
 
 export function activeWorkspace(state: AppState): Workspace | undefined {

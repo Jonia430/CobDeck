@@ -24,9 +24,10 @@ import {
 } from 'lucide-react';
 import type { TermServerMessage } from '@shared/types';
 import { api, wsUrl } from '../lib/api';
+import { translateError } from '../lib/i18n';
 import { matchesChord } from '../lib/keys';
 import { STATUS, duration, shortDuration } from '../lib/format';
-import { t } from '../lib/t';
+import { getLanguage, t } from '../lib/t';
 import { collectPanes, useApp } from '../store';
 import { StatusDot, useNow } from './common';
 import { ContextMenu, type MenuItem } from './Menu';
@@ -270,7 +271,7 @@ export function TerminalPane({
           return;
         }
         if (message.t === 'error') {
-          toast('error', message.message);
+          toast('error', translateError(getLanguage(), message.code) ?? message.message);
         }
       };
       ws.onclose = () => {

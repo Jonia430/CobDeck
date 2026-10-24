@@ -16,11 +16,11 @@ import {
   Sparkles,
   SquareTerminal,
 } from 'lucide-react';
-import type { FindResult, SessionMeta } from '@shared/types';
+import type { FindResult, SearchHit, SearchResponse, SessionMeta } from '@shared/types';
 import { api } from '../lib/api';
 import { STATUS } from '../lib/format';
 import { t } from '../lib/t';
-import { activeWorkspace, collectPanes, useApp } from '../store';
+import { activeEditor, activeWorkspace, collectPanes, useApp } from '../store';
 import { FileGlyph, Spinner, StatusDot } from './common';
 
 interface PaletteItem {
@@ -28,8 +28,18 @@ interface PaletteItem {
   section: string;
   label: string;
   sub?: string;
+  /** Rich subtitle (search hit preview with a highlighted match). */
+  subNode?: React.ReactNode;
   icon: React.ReactNode;
   run: () => void;
+}
+
+interface ContentMeta {
+  loading: boolean;
+  truncated: boolean;
+  timedOut: boolean;
+  elapsedMs: number;
+  error: string | null;
 }
 
 export function CommandPalette() {
@@ -39,12 +49,13 @@ export function CommandPalette() {
   const sessions = useApp((s) => s.sessions);
   const workspace = useApp((s) => activeWorkspace(s));
   const workspaceId = useApp((s) => s.activeWorkspaceId);
-  const editor = useApp((s) => s.editor);
+  const editor = useApp(activeEditor);
   const openFile = useApp((s) => s.openFile);
   const openSession = useApp((s) => s.openSession);
   const setSidebarOpen = useApp((s) => s.setSidebarOpen);
   const sidebarOpen = useApp((s) => s.sidebarOpen);
   const setEditorFullscreen = useApp((s) => s.setEditorFullscreen);
+  const editorFullscreen = useApp((s) => s.editorFullscreen);
   const newShell = useApp((s) => s.newShell);
   const openSettings = useApp((s) => s.openSettings);
   const toast = useApp((s) => s.toast);
@@ -54,26 +65,38 @@ export function CommandPalette() {
 
   const [query, setQuery] = useState('');
   const [files, setFiles] = useState<FindResult[]>([]);
+  const [hits, setHits] = useState<SearchHit[]>([]);
+  const [searchMeta, setSearchMeta] = useState<ContentMeta | null>(null);
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [regexMode, setRegexMode] = useState(false);
   const [loading, setLoading] = useState(false);
   const [selected, setSelected] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+
+  // Typing `?` switches to workspace content search; the filename search keeps
+  // its own mode so ordinary keystrokes never scan the whole repository.
+  const contentMode = query.startsWith('?');
+  const contentQuery = contentMode ? query.slice(1).trim() : '';
+  const fileQuery = contentMode ? '' : query.trim();
 
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
 
   useEffect(() => {
-    if (!workspaceId || !query.trim()) {
+    if (!workspaceId || !fileQuery) {
       setFiles([]);
       setLoading(false);
       return;
     }
     setLoading(true);
     let cancelled = false;
+    const controller = new AbortController();
     const timer = setTimeout(() => {
       void api<FindResult[]>(
-        `/api/fs/find?workspace=${encodeURIComponent(workspaceId)}&q=${encodeURIComponent(query.trim())}&limit=30`,
+        `/api/fs/find?workspace=${encodeURIComponent(workspaceId)}&q=${encodeURIComponent(fileQuery)}&limit=30`,
+        { signal: controller.signal },
       )
         .then((result) => {
           if (!cancelled) setFiles(result);
@@ -87,9 +110,51 @@ export function CommandPalette() {
     }, 140);
     return () => {
       cancelled = true;
+      controller.abort();
       clearTimeout(timer);
     };
-  }, [query, workspaceId]);
+  }, [fileQuery, workspaceId]);
+
+  useEffect(() => {
+    if (!workspaceId || !contentMode || contentQuery.length < 2) {
+      setHits([]);
+      setSearchMeta(null);
+      return;
+    }
+    const controller = new AbortController();
+    setSearchMeta({ loading: true, truncated: false, timedOut: false, elapsedMs: 0, error: null });
+    const timer = setTimeout(() => {
+      const params = new URLSearchParams({ workspace: workspaceId, q: contentQuery, limit: '60' });
+      if (caseSensitive) params.set('case', '1');
+      if (regexMode) params.set('regex', '1');
+      void api<SearchResponse>(`/api/fs/search?${params.toString()}`, { signal: controller.signal })
+        .then((result) => {
+          setHits(result.hits);
+          setSearchMeta({
+            loading: false,
+            truncated: result.truncated,
+            timedOut: result.timedOut,
+            elapsedMs: result.elapsedMs,
+            error: null,
+          });
+        })
+        .catch((err: unknown) => {
+          if (controller.signal.aborted) return;
+          setHits([]);
+          setSearchMeta({
+            loading: false,
+            truncated: false,
+            timedOut: false,
+            elapsedMs: 0,
+            error: err instanceof Error ? err.message : t('搜索失败'),
+          });
+        });
+    }, 180);
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [contentQuery, contentMode, workspaceId, caseSensitive, regexMode]);
 
   const items = useMemo<PaletteItem[]>(() => {
     const q = query.trim().toLowerCase();
@@ -138,9 +203,9 @@ export function CommandPalette() {
             {
               id: 'fullscreen',
               section: t('命令'),
-              label: editor.fullscreen ? t('退出编辑器全屏') : t('编辑器全屏'),
+              label: editorFullscreen ? t('退出编辑器全屏') : t('编辑器全屏'),
               icon: <Maximize2 size={14} />,
-              run: () => setEditorFullscreen(!editor.fullscreen),
+              run: () => setEditorFullscreen(!editorFullscreen),
             },
           ]
         : []),
@@ -206,8 +271,34 @@ export function CommandPalette() {
       icon: <FileGlyph name={file.name} size={13} />,
       run: () => void openFile(file.path),
     }));
+    const contentItems: PaletteItem[] = hits.map((hit) => {
+      const name = hit.path.slice(hit.path.lastIndexOf('/') + 1);
+      return {
+        id: `hit-${hit.path}-${hit.line}-${hit.column}`,
+        section: t('内容'),
+        label: `${hit.path}:${hit.line}`,
+        sub: hit.preview,
+        subNode: (
+          <span className="palette-sub palette-sub-content mono">
+            {hit.preview.slice(0, hit.matchStart)}
+            <mark className="palette-mark">
+              {hit.preview.slice(hit.matchStart, hit.matchStart + hit.matchLength)}
+            </mark>
+            {hit.preview.slice(hit.matchStart + hit.matchLength)}
+          </span>
+        ),
+        icon: <FileGlyph name={name} size={13} />,
+        run: () =>
+          void openFile(hit.path, {
+            line: hit.line,
+            column: hit.column,
+            length: hit.matchLength,
+          }),
+      };
+    });
     const filter = (item: PaletteItem) =>
       !q || item.label.toLowerCase().includes(q) || (item.sub || '').toLowerCase().includes(q);
+    if (contentMode) return contentItems.slice(0, 40);
     return [
       ...commands.filter(filter),
       ...layoutItems.filter(filter),
@@ -218,7 +309,10 @@ export function CommandPalette() {
     query,
     sessions,
     files,
+    hits,
+    contentMode,
     editor,
+    editorFullscreen,
     sidebarOpen,
     layout,
     openDialog,
@@ -265,6 +359,8 @@ export function CommandPalette() {
 
   let lastSection = '';
 
+  const busy = loading || searchMeta?.loading === true;
+
   return (
     <div className="palette-backdrop" onPointerDown={closeDialog}>
       <div className="palette" onPointerDown={(event) => event.stopPropagation()}>
@@ -275,11 +371,36 @@ export function CommandPalette() {
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={onKeyDown}
-            placeholder={t('搜索文件、Agent 或命令…')}
+            placeholder={
+              contentMode
+                ? t('在工作区内容中搜索…（至少 2 个字符）')
+                : t('搜索文件、Agent 或命令…，输入 ? 搜索内容')
+            }
             spellCheck={false}
           />
-          {loading ? <Spinner size={14} /> : <span className="palette-workspace mono">{workspace?.name || ''}</span>}
+          {busy ? <Spinner size={14} /> : <span className="palette-workspace mono">{workspace?.name || ''}</span>}
         </div>
+        {contentMode ? (
+          <div className="palette-search-note">
+            {searchMeta?.error ? (
+              <span className="palette-search-error">{searchMeta.error}</span>
+            ) : searchMeta?.loading ? (
+              <span>{t('正在扫描工作区…')}</span>
+            ) : searchMeta?.timedOut ? (
+              <span>{t('扫描超时，只显示部分结果')}</span>
+            ) : searchMeta?.truncated ? (
+              <span>{t('结果过多，只显示前 {n} 条', { n: hits.length })}</span>
+            ) : searchMeta ? (
+              <span>
+                {t('{n} 个结果', { n: hits.length })} · {searchMeta.elapsedMs} ms
+                {caseSensitive ? ` · ${t('区分大小写')}` : ''}
+                {regexMode ? ' · regex' : ''}
+              </span>
+            ) : (
+              <span>{t('输入至少 2 个字符开始内容搜索')}</span>
+            )}
+          </div>
+        ) : null}
         <div className="palette-list" ref={listRef}>
           {items.map((item, index) => {
             const header = item.section !== lastSection ? item.section : null;
@@ -296,13 +417,15 @@ export function CommandPalette() {
                 >
                   <span className="palette-icon">{item.icon}</span>
                   <span className="palette-label">{item.label}</span>
-                  {item.sub ? <span className="palette-sub mono">{item.sub}</span> : null}
+                  {item.subNode ?? (item.sub ? <span className="palette-sub mono">{item.sub}</span> : null)}
                   {index === selected ? <CornerDownLeft size={13} className="palette-enter" /> : null}
                 </button>
               </div>
             );
           })}
-          {!items.length && !loading ? <div className="palette-empty">{t('没有结果')}</div> : null}
+          {!items.length && !busy ? (
+            <div className="palette-empty">{contentMode ? t('没有匹配的内容') : t('没有结果')}</div>
+          ) : null}
         </div>
         <div className="palette-foot">
           <span>
@@ -315,6 +438,34 @@ export function CommandPalette() {
             <kbd>Esc</kbd> {t('关闭')}
           </span>
           <span className="palette-foot-right">
+            <button
+              type="button"
+              className={`palette-toggle ${contentMode ? 'active' : ''}`}
+              title={t('搜索工作区内容')}
+              onClick={() => setQuery((value) => (value.startsWith('?') ? value.slice(1) : `?${value}`))}
+            >
+              ? {t('内容')}
+            </button>
+            {contentMode ? (
+              <>
+                <button
+                  type="button"
+                  className={`palette-toggle ${caseSensitive ? 'active' : ''}`}
+                  title={t('区分大小写')}
+                  onClick={() => setCaseSensitive((value) => !value)}
+                >
+                  Aa
+                </button>
+                <button
+                  type="button"
+                  className={`palette-toggle ${regexMode ? 'active' : ''}`}
+                  title={t('正则表达式')}
+                  onClick={() => setRegexMode((value) => !value)}
+                >
+                  .*
+                </button>
+              </>
+            ) : null}
             <Boxes size={12} /> HIVE COMMAND
           </span>
         </div>

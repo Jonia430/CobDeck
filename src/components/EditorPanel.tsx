@@ -13,16 +13,20 @@ import {
 import { ApiError, getToken } from '../lib/api';
 import { baseName, bytes, dirName } from '../lib/format';
 import { t } from '../lib/t';
-import { useApp } from '../store';
+import { activeEditor, useApp, type EditorTab } from '../store';
 import { CodeEditor } from './CodeEditor';
 import { DiffView } from './DiffView';
 import { ErrorBox, FileGlyph, Spinner } from './common';
 
 export function EditorPanel() {
-  const editor = useApp((s) => s.editor);
+  const editors = useApp((s) => s.editors);
+  const activeId = useApp((s) => s.activeEditorId);
+  const editor = useApp(activeEditor);
   const workspaceId = useApp((s) => s.activeWorkspaceId);
   const width = useApp((s) => s.editorWidth);
+  const fullscreen = useApp((s) => s.editorFullscreen);
   const setWidth = useApp((s) => s.setEditorWidth);
+  const activateEditor = useApp((s) => s.activateEditor);
   const closeEditor = useApp((s) => s.closeEditor);
   const setFullscreen = useApp((s) => s.setEditorFullscreen);
   const saveEditor = useApp((s) => s.saveEditor);
@@ -32,20 +36,18 @@ export function EditorPanel() {
   const askConfirm = useApp((s) => s.askConfirm);
 
   const panelRef = useRef<HTMLDivElement>(null);
-  const textRef = useRef('');
   const saveRef = useRef<() => void>(() => {});
-  const [dragWidth, setDragWidth] = useState<number | null>(null);
   const dragWidthRef = useRef<number | null>(null);
-  const [conflict, setConflict] = useState<{ text: string } | null>(null);
+  const [dragWidth, setDragWidth] = useState<number | null>(null);
+  const [conflict, setConflict] = useState<{ id: string; text: string } | null>(null);
   const [imageUrl, setImageUrl] = useState<string | null>(null);
 
   const file = editor?.file;
   const diff = editor?.diff;
 
   useEffect(() => {
-    if (file) textRef.current = file.text;
     setConflict(null);
-  }, [editor?.path, file?.etag, file?.text]);
+  }, [activeId]);
 
   useEffect(() => {
     if (!editor?.file?.image || !workspaceId) {
@@ -74,22 +76,22 @@ export function EditorPanel() {
     };
   }, [editor?.path, editor?.file?.image, workspaceId]);
 
-  const save = async (force = false) => {
-    if (!editor || editor.kind !== 'file') return;
+  const save = async (tab: EditorTab | null, force = false) => {
+    if (!tab || tab.kind !== 'file' || !tab.file) return;
     try {
-      await saveEditor(textRef.current, force);
+      await saveEditor(tab.id, tab.text, force);
       setConflict(null);
       toast('success', t('已保存'));
     } catch (err) {
       if (err instanceof ApiError && (err.code === 'CONFLICT' || err.status === 409)) {
-        setConflict({ text: textRef.current });
+        setConflict({ id: tab.id, text: tab.text });
         return;
       }
       toast('error', err instanceof Error ? err.message : t('保存失败'));
     }
   };
 
-  saveRef.current = () => void save();
+  saveRef.current = () => void save(editor);
 
   useEffect(() => {
     if (!editor) return;
@@ -105,19 +107,19 @@ export function EditorPanel() {
     };
     window.addEventListener('keydown', handler, true);
     return () => window.removeEventListener('keydown', handler, true);
-  }, [editor?.path, editor?.kind]);
+  }, [editor?.id, editor?.kind]);
 
-  const requestClose = async () => {
-    if (editor?.dirty) {
+  const requestClose = async (tab: EditorTab) => {
+    if (tab.dirty) {
       const ok = await askConfirm({
         title: t('放弃未保存的修改？'),
-        message: t('当前文件有未保存的编辑，关闭后这些修改会丢失。'),
+        message: t('「{name}」有未保存的编辑，关闭后这些修改会丢失。', { name: baseName(tab.path) }),
         confirmLabel: t('放弃并关闭'),
         danger: true,
       });
       if (!ok) return;
     }
-    closeEditor();
+    closeEditor(tab.id);
   };
 
   const startResize = (event: React.PointerEvent) => {
@@ -152,10 +154,56 @@ export function EditorPanel() {
   return (
     <section
       ref={panelRef}
-      className={`editor-panel ${editor.fullscreen ? 'fullscreen' : ''} ${dragWidth !== null ? 'resizing' : ''}`}
-      style={editor.fullscreen ? undefined : { width: `min(${actualWidth}px, 64vw)` }}
+      className={`editor-panel ${fullscreen ? 'fullscreen' : ''} ${dragWidth !== null ? 'resizing' : ''}`}
+      style={fullscreen ? undefined : { width: `min(${actualWidth}px, 64vw)` }}
     >
-      {!editor.fullscreen ? <div className="editor-resizer" onPointerDown={startResize} title={t('拖动调整编辑器宽度')} /> : null}
+      {!fullscreen ? <div className="editor-resizer" onPointerDown={startResize} title={t('拖动调整编辑器宽度')} /> : null}
+
+      <div className="editor-tabs" role="tablist" aria-label={t('打开的文件')}>
+        {editors.map((tab) => {
+          const active = tab.id === editor.id;
+          return (
+            <div
+              key={tab.id}
+              role="tab"
+              tabIndex={active ? 0 : -1}
+              aria-selected={active}
+              className={`editor-tab ${active ? 'active' : ''} ${tab.dirty ? 'dirty' : ''}`}
+              title={`${tab.path}${tab.dirty ? ` · ${t('未保存')}` : ''}`}
+              onPointerDown={() => activateEditor(tab.id)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  activateEditor(tab.id);
+                }
+              }}
+            >
+              {tab.kind === 'diff' ? (
+                <GitCompareArrows size={11} className="editor-tab-icon" />
+              ) : (
+                <FileGlyph name={baseName(tab.path)} size={11} />
+              )}
+              <span className="editor-tab-name">{baseName(tab.path)}</span>
+              {tab.kind === 'diff' ? (
+                <span className={`editor-tab-badge ${tab.staged ? 'staged' : ''}`}>{tab.staged ? 'S' : 'W'}</span>
+              ) : null}
+              {tab.dirty ? <span className="editor-tab-dot" aria-label={t('未保存')} /> : null}
+              <button
+                type="button"
+                className="editor-tab-close"
+                title={t('关闭')}
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  void requestClose(tab);
+                }}
+              >
+                <X size={10} />
+              </button>
+            </div>
+          );
+        })}
+      </div>
 
       <div className="editor-head">
         <div className="editor-head-main">
@@ -198,19 +246,19 @@ export function EditorPanel() {
               className="icon-btn"
               title={t('保存 (Ctrl+S)')}
               disabled={!editor.dirty}
-              onClick={() => void save()}
+              onClick={() => void save(editor)}
             >
               <Save size={15} />
             </button>
           ) : null}
           <button
             className="icon-btn"
-            title={editor.fullscreen ? t('退出全屏 (Esc)') : t('全屏查看')}
-            onClick={() => setFullscreen(!editor.fullscreen)}
+            title={fullscreen ? t('退出全屏 (Esc)') : t('全屏查看')}
+            onClick={() => setFullscreen(!fullscreen)}
           >
-            {editor.fullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+            {fullscreen ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
           </button>
-          <button className="icon-btn" title={t('关闭')} onClick={() => void requestClose()}>
+          <button className="icon-btn" title={t('关闭')} onClick={() => void requestClose(editor)}>
             <X size={16} />
           </button>
         </div>
@@ -226,7 +274,7 @@ export function EditorPanel() {
         {editor.error ? (
           <div className="editor-pad">
             <ErrorBox title={t('无法打开文件')} message={editor.error} />
-            <button className="ghost-btn" onClick={() => void reloadEditor()}>
+            <button className="ghost-btn" onClick={() => void reloadEditor(editor.id)}>
               <RotateCcw size={13} /> {t('重试')}
             </button>
           </div>
@@ -268,22 +316,23 @@ export function EditorPanel() {
             <>
               {file.truncated ? <div className="editor-notice">{t('文件超过 5 MB，仅载入前 5 MB。')}</div> : null}
               <CodeEditor
-                value={file.text}
-                path={file.path}
+                key={editor.id}
+                value={editor.text}
+                path={editor.path}
                 readonly={editor.readonly}
+                reveal={editor.reveal}
                 onChange={(text) => {
-                  textRef.current = text;
                   const normalize = (value: string) => value.replace(/\r\n/g, '\n');
-                  markDirty(normalize(text) !== normalize(file.text));
+                  markDirty(editor.id, normalize(text) !== normalize(file.text), text);
                 }}
-                onSave={() => void save()}
+                onSave={() => void save(editor)}
               />
             </>
           )
         ) : null}
       </div>
 
-      {conflict ? (
+      {conflict && conflict.id === editor.id ? (
         <div className="conflict-overlay">
           <div className="conflict-dialog">
             <div className="conflict-icon">
@@ -299,7 +348,7 @@ export function EditorPanel() {
                 className="ghost-btn"
                 onClick={() => {
                   setConflict(null);
-                  void reloadEditor();
+                  void reloadEditor(editor.id);
                 }}
               >
                 <RotateCcw size={13} /> {t('重新载入')}
@@ -307,7 +356,7 @@ export function EditorPanel() {
               <button
                 className="danger-btn"
                 onClick={() => {
-                  void save(true);
+                  void save(editor, true);
                 }}
               >
                 <Check size={13} /> {t('强制覆盖')}

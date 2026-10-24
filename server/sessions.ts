@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { spawn as spawnPty, type IPty } from 'node-pty';
 import type { AgentRef, SessionMeta, SessionStatus, TermServerMessage } from '../shared/types.ts';
 import { config } from './config.ts';
-import { matchAgentCommand } from './agents.ts';
+import { agentById, matchAgentCommand, resolveAgentLaunch } from './agents.ts';
 import type { PersistedSession, Store } from './state.ts';
 import { StatusTracker } from './status.ts';
 import {
@@ -41,6 +41,7 @@ export interface SessionEvents {
 
 interface SessionHooks extends SessionEvents {
   resolveAgent(line: string): AgentRef | null;
+  resolveAgentById(id: string): AgentRef | null;
   uniqueName(base: string, excludeId: string): string;
 }
 
@@ -72,7 +73,11 @@ function resolveShell(): ShellSpec {
   throw new HttpError(500, '找不到可用的 shell', 'NO_SHELL');
 }
 
-function buildEnv(sessionId: string, workspaceRoot: string): NodeJS.ProcessEnv {
+function buildEnv(
+  sessionId: string,
+  workspaceRoot: string,
+  extra: Record<string, string> = {},
+): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   const git = findGit();
   const parts = [
@@ -100,6 +105,12 @@ function buildEnv(sessionId: string, workspaceRoot: string): NodeJS.ProcessEnv {
   env.HIVE = '1';
   env.HIVE_SESSION_ID = sessionId;
   env.HIVE_WORKSPACE = workspaceRoot;
+  delete env.HIVE_TOKEN;
+  // Agent-specific env comes last so it can extend PATH/tokens; HIVE_* stays
+  // reserved by normalizeAgentDefinition, and the token is never inherited.
+  for (const [key, value] of Object.entries(extra)) {
+    if (typeof value === 'string') env[key] = value;
+  }
   delete env.HIVE_TOKEN;
   return env;
 }
@@ -149,11 +160,20 @@ export class Session {
   private shellSpec: ShellSpec | null = null;
   private agent: AgentRef | null = null;
   private agentSince: number | null = null;
+  /** Agent chosen at launch time (as opposed to one recognized from input). */
+  private launchAgentId: string | null = null;
+  private extraEnv: Record<string, string> = {};
   private autoName: boolean;
   private inputLine = '';
   private escState: 0 | 1 | 2 = 0;
 
-  constructor(record: PersistedSession, store: Store, hooks: SessionHooks, dead = false) {
+  constructor(
+    record: PersistedSession,
+    store: Store,
+    hooks: SessionHooks,
+    dead = false,
+    extraEnv: Record<string, string> = {},
+  ) {
     this.id = record.id;
     this.workspaceId = record.workspaceId;
     this.name = record.name;
@@ -168,6 +188,14 @@ export class Session {
     this.hooks = hooks;
     this.dead = dead;
     this.deadSince = Date.now();
+    this.extraEnv = { ...extraEnv };
+    this.launchAgentId = record.agentId ?? null;
+    if (this.launchAgentId) {
+      // Reseed the agent for a persisted/dead session so the sidebar still
+      // explains what this session ran.
+      this.agent = hooks.resolveAgentById(this.launchAgentId);
+      this.agentSince = this.agent ? Date.now() : null;
+    }
     this.autoName = /^shell( #\d+)?$/i.test(record.name) || !record.name.trim();
     this.term = new HeadlessTerminal({
       cols: this.cols,
@@ -230,11 +258,11 @@ export class Session {
         cols: this.cols,
         rows: this.rows,
         cwd: this.cwd,
-        env: buildEnv(this.id, this.workspaceRoot),
+        env: buildEnv(this.id, this.workspaceRoot, this.extraEnv),
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      throw new HttpError(400, `无法启动终端: ${message}`, 'SPAWN_FAILED');
+      throw new HttpError(400, `无法启动终端: ${message}`, 'SPAWN_FAILED', {}, { detail: message.slice(0, 300) });
     }
     this.pty = child;
     this.dead = false;
@@ -527,6 +555,10 @@ export class Session {
     }
     this.broadcast({ t: 'reset' });
     this.start();
+    if (this.launchAgentId) {
+      this.agent = this.hooks.resolveAgentById(this.launchAgentId);
+      this.agentSince = this.agent ? Date.now() : null;
+    }
     const meta = this.meta();
     this.hooks.onUpdate(meta);
     return meta;
@@ -543,6 +575,7 @@ export class Session {
       createdAt: this.createdAt,
       cols: this.cols,
       rows: this.rows,
+      agentId: this.launchAgentId,
     };
   }
 
@@ -583,6 +616,7 @@ export class SessionManager {
     this.hooks = {
       ...events,
       resolveAgent: (line) => matchAgentCommand(line, this.store),
+      resolveAgentById: (id) => agentById(id, this.store),
       uniqueName: (base, excludeId) => this.uniqueName(base, excludeId),
     };
   }
@@ -636,17 +670,22 @@ export class SessionManager {
     cwdRel?: string;
     cols?: number;
     rows?: number;
+    agentId?: string;
   }): Promise<SessionMeta> {
     const workspace = this.store.getWorkspace(input.workspaceId);
     if (!workspace) throw new HttpError(404, '工作区不存在', 'WORKSPACE_MISSING');
-    const command = (input.command || '').trim();
+    const launch = input.agentId ? resolveAgentLaunch(this.store, input.agentId) : null;
+    if (input.agentId && !launch) throw new HttpError(404, 'Agent 不存在', 'NOT_FOUND');
+    if (launch && !launch.definition.enabled) throw new HttpError(400, '该 Agent 已禁用', 'AGENT_DISABLED');
+    const command = ((input.command || '').trim() || launch?.command || '').trim();
     if (command.length > 2000) throw new HttpError(400, '命令过长', 'BAD_COMMAND');
     const resolved = await resolveInWorkspace(workspace.root, input.cwdRel || '', { mustExist: true });
     const stat = await fsp.stat(resolved.abs);
     if (!stat.isDirectory()) throw new HttpError(400, '工作目录不是目录', 'BAD_CWD');
     if (!isInside(workspace.root, resolved.abs)) throw new HttpError(403, '工作目录越界', 'BAD_CWD');
 
-    const base = (input.name || '').trim() || defaultSessionName(command);
+    const base =
+      (input.name || '').trim() || launch?.agent.name || defaultSessionName(command);
     const existingNames = [...this.sessions.values()].map((s) => s.name);
     const record: PersistedSession = {
       id: rid('s'),
@@ -658,8 +697,9 @@ export class SessionManager {
       createdAt: Date.now(),
       cols: clamp(Math.round(input.cols || 120), 20, 500),
       rows: clamp(Math.round(input.rows || 32), 5, 300),
+      agentId: launch?.agent.id ?? null,
     };
-    const session = new Session(record, this.store, this.hooks);
+    const session = new Session(record, this.store, this.hooks, false, launch?.env ?? {});
     try {
       session.start();
     } catch (err) {

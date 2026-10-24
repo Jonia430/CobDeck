@@ -1,7 +1,7 @@
 import { Minus, Plus, Wifi, WifiOff } from 'lucide-react';
 import { keyLabel } from '../lib/keys';
 import { t } from '../lib/t';
-import { activeWorkspace, useApp } from '../store';
+import { activeEditor, activeWorkspace, useApp } from '../store';
 
 export function StatusBar() {
   const socket = useApp((s) => s.socket);
@@ -11,7 +11,7 @@ export function StatusBar() {
   const prefixActive = useApp((s) => s.prefixActive);
   const fontSize = useApp((s) => s.fontSize);
   const setFontSize = useApp((s) => s.setFontSize);
-  const editor = useApp((s) => s.editor);
+  const editor = useApp(activeEditor);
   const shortcuts = useApp((s) => s.settings.shortcuts);
 
   const working = sessions.filter((s) => s.status === 'working' || s.status === 'thinking').length;

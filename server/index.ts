@@ -5,10 +5,15 @@ import path from 'node:path';
 import { handleApi, type ApiContext } from './api.ts';
 import { config } from './config.ts';
 import { EventHub } from './events.ts';
+import { discoverLocales, errorMessage, negotiateLanguage } from './i18n.ts';
 import { SessionManager } from './sessions.ts';
 import { Store } from './state.ts';
 import { isInside, json, log, mimeFor } from './util.ts';
 import { setupWebSockets } from './ws.ts';
+
+// Populate the server-side error dictionaries from shared/locales. New locale
+// files are picked up here without code changes.
+await discoverLocales();
 
 const startedAt = Date.now();
 const store = new Store();
@@ -27,15 +32,28 @@ sessions.init();
 
 const ctx: ApiContext = { store, sessions, hub, startedAt };
 
+function headerValue(value: string | string[] | undefined): string {
+  return Array.isArray(value) ? value[0] || '' : value || '';
+}
+
 const server = http.createServer((req, res) => {
   void (async () => {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const language = negotiateLanguage(
+      headerValue(req.headers['x-hive-language']),
+      headerValue(req.headers['accept-language']),
+    );
     if (url.pathname.startsWith('/api/')) {
       const handled = await handleApi(req, res, url, ctx);
-      if (!handled) json(res, 404, { error: '接口不存在', code: 'NOT_FOUND' });
+      if (!handled) {
+        json(res, 404, {
+          error: errorMessage(language, 'NOT_FOUND', undefined, '接口不存在'),
+          code: 'NOT_FOUND',
+        });
+      }
       return;
     }
-    await serveStatic(req, res, url);
+    await serveStatic(req, res, url, language);
   })().catch((err) => {
     console.error('[hive] unhandled request error:', err);
     if (!res.headersSent) json(res, 500, { error: '服务器错误', code: 'INTERNAL' });
@@ -45,7 +63,12 @@ const server = http.createServer((req, res) => {
 
 const wss = setupWebSockets(server, store, sessions, hub);
 
-async function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<void> {
+async function serveStatic(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  url: URL,
+  language: string,
+): Promise<void> {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     res.writeHead(405, { allow: 'GET, HEAD' });
     res.end();
@@ -72,7 +95,7 @@ a{color:#9ad8ff}</style></head>
 </body></html>`);
       return;
     }
-    json(res, 404, { error: '前端未构建', code: 'NO_BUILD' });
+    json(res, 404, { error: errorMessage(language, 'NO_BUILD', undefined, '前端未构建'), code: 'NO_BUILD' });
     return;
   }
 

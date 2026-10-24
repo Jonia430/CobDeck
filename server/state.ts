@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import type { AppSettings, Workspace, WorkspaceLayout } from '../shared/types.ts';
+import type { AgentDefinition, AppSettings, Workspace, WorkspaceLayout } from '../shared/types.ts';
+import { mergeAgentDefinitions, normalizeAgentList, sanitizeAgentDefinition } from '../shared/agents.ts';
 import { DEFAULT_SHORTCUTS, normalizeShortcuts } from '../shared/shortcuts.ts';
 import { DEFAULT_LANGUAGE } from '../shared/settings.ts';
 import { config } from './config.ts';
@@ -18,6 +19,8 @@ export interface PersistedSession {
   createdAt: number;
   cols: number;
   rows: number;
+  /** Set when the session was started from a registered agent. */
+  agentId?: string | null;
 }
 
 interface PersistedState {
@@ -35,7 +38,7 @@ const EMPTY: PersistedState = {
   workspaces: [],
   layouts: {},
   sessions: [],
-  settings: { disabledAgents: [], shortcuts: { ...DEFAULT_SHORTCUTS }, language: DEFAULT_LANGUAGE },
+  settings: { disabledAgents: [], shortcuts: { ...DEFAULT_SHORTCUTS }, language: DEFAULT_LANGUAGE, agents: [] },
 };
 
 export class Store {
@@ -78,6 +81,8 @@ export class Store {
               typeof parsed.settings?.language === 'string' && /^[A-Za-z-]{2,20}$/.test(parsed.settings.language)
                 ? parsed.settings.language
                 : DEFAULT_LANGUAGE,
+            // Older state files only had disabledAgents; agents defaults to [].
+            agents: normalizeAgentList(parsed.settings?.agents),
           },
         };
       } catch (err) {
@@ -133,10 +138,40 @@ export class Store {
       disabledAgents: [...this.state.settings.disabledAgents],
       shortcuts: { ...DEFAULT_SHORTCUTS, ...this.state.settings.shortcuts },
       language: this.state.settings.language || DEFAULT_LANGUAGE,
+      // env values stay on the server; the browser only receives key names.
+      agents: this.state.settings.agents.map(sanitizeAgentDefinition),
     };
   }
 
-  updateSettings(patch: { disabledAgents?: unknown; shortcuts?: unknown; language?: unknown }): AppSettings {
+  /** Full definitions including env values; server-side use only. */
+  getAgentDefinitions(): AgentDefinition[] {
+    return this.state.settings.agents.map((agent) => ({
+      ...agent,
+      aliases: [...agent.aliases],
+      args: [...(agent.args ?? [])],
+      env: { ...(agent.env ?? {}) },
+    }));
+  }
+
+  /**
+   * Internal settings view that keeps env values. Never serialized to a client
+   * response; use getSettings() for the wire format.
+   */
+  getInternalSettings(): AppSettings {
+    return {
+      disabledAgents: [...this.state.settings.disabledAgents],
+      shortcuts: { ...DEFAULT_SHORTCUTS, ...this.state.settings.shortcuts },
+      language: this.state.settings.language || DEFAULT_LANGUAGE,
+      agents: this.getAgentDefinitions(),
+    };
+  }
+
+  updateSettings(patch: {
+    disabledAgents?: unknown;
+    shortcuts?: unknown;
+    language?: unknown;
+    agents?: unknown;
+  }): AppSettings {
     if (Array.isArray(patch.disabledAgents)) {
       const values = patch.disabledAgents.filter((id): id is string => typeof id === 'string' && id.length < 80);
       this.state.settings.disabledAgents = [...new Set(values)];
@@ -149,6 +184,13 @@ export class Store {
     }
     if (typeof patch.language === 'string' && /^[A-Za-z-]{2,20}$/.test(patch.language)) {
       this.state.settings.language = patch.language;
+    }
+    if (Array.isArray(patch.agents)) {
+      // Empty env values keep the stored secret; see mergeAgentDefinitions.
+      this.state.settings.agents = mergeAgentDefinitions(
+        this.state.settings.agents,
+        normalizeAgentList(patch.agents),
+      );
     }
     this.saveSoon();
     return this.getSettings();

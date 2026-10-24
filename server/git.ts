@@ -178,7 +178,9 @@ export async function gitDiff(workspaceRoot: string, rel: string, staged: boolea
   args.push('--', safeRel);
   const res = await runGit(workspaceRoot, args);
   if (res.code !== 0) {
-    throw new HttpError(400, res.stderr.trim() || 'git diff 失败', 'GIT_FAILED');
+    throw new HttpError(400, res.stderr.trim() || 'git diff 失败', 'GIT_FAILED', {}, {
+      detail: (res.stderr.trim() || 'git diff').slice(0, 400),
+    });
   }
   let diff = res.stdout;
   let binary = /^Binary files /m.test(diff) || /^GIT binary patch$/m.test(diff);
@@ -245,7 +247,11 @@ export async function gitStage(workspaceRoot: string, paths: unknown): Promise<v
   const res = await runGit(workspaceRoot, ['add', '--pathspec-from-file=-', '--pathspec-file-nul'], {
     input: nulInput(list),
   });
-  if (res.code !== 0) throw new HttpError(400, res.stderr.trim() || 'git add 失败', 'GIT_FAILED');
+  if (res.code !== 0) {
+    throw new HttpError(400, res.stderr.trim() || 'git add 失败', 'GIT_FAILED', {}, {
+      detail: (res.stderr.trim() || 'git add').slice(0, 400),
+    });
+  }
   invalidateGit(workspaceRoot);
 }
 
@@ -261,7 +267,11 @@ export async function gitUnstage(workspaceRoot: string, paths: unknown): Promise
       input: nulInput(list),
     });
   }
-  if (res.code !== 0) throw new HttpError(400, res.stderr.trim() || 'git restore --staged 失败', 'GIT_FAILED');
+  if (res.code !== 0) {
+    throw new HttpError(400, res.stderr.trim() || 'git restore --staged 失败', 'GIT_FAILED', {}, {
+      detail: (res.stderr.trim() || 'git restore --staged').slice(0, 400),
+    });
+  }
   invalidateGit(workspaceRoot);
 }
 
@@ -270,7 +280,9 @@ export async function gitCommit(workspaceRoot: string, message: unknown): Promis
   if (message.length > 10_000) throw new HttpError(400, '提交信息过长', 'BAD_MESSAGE');
   const res = await runGit(workspaceRoot, ['commit', '-F', '-'], { input: message });
   if (res.code !== 0) {
-    throw new HttpError(400, res.stderr.trim() || res.stdout.trim() || 'git commit 失败', 'GIT_FAILED');
+    throw new HttpError(400, res.stderr.trim() || res.stdout.trim() || 'git commit 失败', 'GIT_FAILED', {}, {
+      detail: (res.stderr.trim() || res.stdout.trim() || 'git commit').slice(0, 400),
+    });
   }
   invalidateGit(workspaceRoot);
   return res.stdout.trim();
@@ -288,13 +300,21 @@ export async function gitDiscard(workspaceRoot: string, paths: unknown): Promise
       ['restore', '--worktree', '--pathspec-from-file=-', '--pathspec-file-nul'],
       { input: nulInput(tracked) },
     );
-    if (res.code !== 0) throw new HttpError(400, res.stderr.trim() || 'git restore 失败', 'GIT_FAILED');
+    if (res.code !== 0) {
+      throw new HttpError(400, res.stderr.trim() || 'git restore 失败', 'GIT_FAILED', {}, {
+        detail: (res.stderr.trim() || 'git restore').slice(0, 400),
+      });
+    }
   }
   if (remove.length) {
     // git clean has no --pathspec-from-file on older Git versions; pass paths as
     // argv (no shell) after `--`, with GIT_LITERAL_PATHSPECS disabling glob magic.
     const res = await runGit(workspaceRoot, ['clean', '-f', '-d', '--', ...remove]);
-    if (res.code !== 0) throw new HttpError(400, res.stderr.trim() || 'git clean 失败', 'GIT_FAILED');
+    if (res.code !== 0) {
+      throw new HttpError(400, res.stderr.trim() || 'git clean 失败', 'GIT_FAILED', {}, {
+        detail: (res.stderr.trim() || 'git clean').slice(0, 400),
+      });
+    }
   }
   invalidateGit(workspaceRoot);
 }

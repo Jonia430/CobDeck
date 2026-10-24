@@ -4,13 +4,16 @@ import os from 'node:os';
 import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AppSettings, WorkspaceLayout } from '../shared/types.ts';
+import { normalizeAgentDefinition } from '../shared/agents.ts';
 import { AGENT_CATALOG, discoverAgents } from './agents.ts';
 import { config } from './config.ts';
 import type { EventHub } from './events.ts';
 import { findFiles, invalidateFileList, listDirectory, readFileContent, writeFileContent } from './files.ts';
 import { gitCommit, gitDiff, gitDiscard, gitStage, gitStatus, gitUnstage } from './git.ts';
+import { searchWorkspace } from './search.ts';
 import type { SessionManager } from './sessions.ts';
 import type { Store } from './state.ts';
+import { negotiateLanguage } from './i18n.ts';
 import {
   HttpError,
   execCollect,
@@ -84,6 +87,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
   const { pathname } = url;
   if (!pathname.startsWith('/api/')) return false;
   const method = (req.method || 'GET').toUpperCase();
+  const language = negotiateLanguage(getHeader(req, 'x-hive-language'), getHeader(req, 'accept-language'));
 
   try {
     if (pathname === '/api/health') {
@@ -118,8 +122,17 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     }
 
     if (pathname === '/api/settings' && method === 'PATCH') {
-      const body = await readJson<{ disabledAgents?: unknown; shortcuts?: unknown; language?: unknown }>(req, 256 * 1024);
+      const body = await readJson<{
+        disabledAgents?: unknown;
+        shortcuts?: unknown;
+        language?: unknown;
+        agents?: unknown;
+      }>(req, 256 * 1024);
+      const agentDefinitions =
+        body.agents === undefined ? undefined : requireAgentList(body.agents);
       const known = new Set(AGENT_CATALOG.map((agent) => agent.id));
+      for (const definition of ctx.store.getAgentDefinitions()) known.add(definition.id);
+      for (const definition of agentDefinitions ?? []) known.add(definition.id);
       const disabledAgents = Array.isArray(body.disabledAgents)
         ? body.disabledAgents.filter((id): id is string => typeof id === 'string' && known.has(id))
         : undefined;
@@ -127,6 +140,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
         disabledAgents,
         shortcuts: body.shortcuts,
         language: body.language,
+        agents: agentDefinitions,
       });
       ctx.hub.broadcast({ t: 'settings:update', settings });
       json(res, 200, { settings });
@@ -136,6 +150,37 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
     if (pathname === '/api/agents' && method === 'GET') {
       const agents = await discoverAgents(ctx.store, url.searchParams.get('refresh') === '1');
       json(res, 200, { agents, settings: ctx.store.getSettings() });
+      return true;
+    }
+
+    if (pathname === '/api/agents' && method === 'POST') {
+      const body = await readJson<unknown>(req, 256 * 1024);
+      const result = normalizeAgentDefinition(body);
+      if (!result.ok) throw badAgent(result.field);
+      const definition = result.value;
+      const next = ctx.store.getAgentDefinitions().filter((agent) => agent.id !== definition.id);
+      next.push(definition);
+      const settings = ctx.store.updateSettings({ agents: next });
+      ctx.hub.broadcast({ t: 'settings:update', settings });
+      const agents = await discoverAgents(ctx.store, true);
+      json(res, 200, { settings, agents });
+      return true;
+    }
+
+    const agentDelete = pathname.match(/^\/api\/agents\/([^/]+)$/);
+    if (agentDelete && method === 'DELETE') {
+      const id = decodeURIComponent(agentDelete[1]);
+      const definitions = ctx.store.getAgentDefinitions();
+      if (!definitions.some((agent) => agent.id === id)) {
+        throw new HttpError(404, 'Agent 不存在', 'NOT_FOUND');
+      }
+      const settings = ctx.store.updateSettings({
+        agents: definitions.filter((agent) => agent.id !== id),
+        disabledAgents: ctx.store.getSettings().disabledAgents.filter((value) => value !== id),
+      });
+      ctx.hub.broadcast({ t: 'settings:update', settings });
+      const agents = await discoverAgents(ctx.store, true);
+      json(res, 200, { settings, agents });
       return true;
     }
 
@@ -203,6 +248,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
           cwdRel?: string;
           cols?: number;
           rows?: number;
+          agentId?: string;
         }>(req);
         if (typeof body.workspaceId !== 'string') throw new HttpError(400, '缺少工作区', 'BAD_BODY');
         const meta = await ctx.sessions.create({
@@ -212,6 +258,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
           cwdRel: typeof body.cwdRel === 'string' ? body.cwdRel : '',
           cols: typeof body.cols === 'number' ? body.cols : undefined,
           rows: typeof body.rows === 'number' ? body.rows : undefined,
+          agentId: typeof body.agentId === 'string' ? body.agentId : undefined,
         });
         json(res, 201, meta);
         return true;
@@ -307,7 +354,7 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       const resolved = await resolveInWorkspace(workspace.root, rel, { mustExist: true });
       const stat = await fsp.stat(resolved.abs);
       if (!stat.isFile()) throw new HttpError(400, '不是文件', 'NOT_FILE');
-      if (stat.size > 30 * 1024 * 1024) throw new HttpError(413, '文件过大', 'TOO_LARGE');
+      if (stat.size > 30 * 1024 * 1024) throw new HttpError(413, '文件过大', 'TOO_LARGE', {}, { limit: '30 MB' });
       res.writeHead(200, {
         'content-type': isImageFile(resolved.abs) ? mimeFor(resolved.abs) : 'application/octet-stream',
         'content-length': String(stat.size),
@@ -342,6 +389,33 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
       const q = url.searchParams.get('q') || '';
       const limit = Math.max(1, Math.min(100, Number(url.searchParams.get('limit') || 50)));
       json(res, 200, await findFiles(workspace.root, q, limit));
+      return true;
+    }
+
+    if (pathname === '/api/fs/search' && method === 'GET') {
+      const workspace = requireWorkspace(ctx, url.searchParams.get('workspace'));
+      let aborted = false;
+      const onClose = () => {
+        // The client aborted the fetch; stop scanning instead of finishing the
+        // whole tree just to discard the response.
+        if (!res.writableEnded) aborted = true;
+      };
+      res.on('close', onClose);
+      try {
+        const limitParam = url.searchParams.get('limit');
+        const timeoutParam = url.searchParams.get('timeout');
+        const response = await searchWorkspace(workspace.root, {
+          query: url.searchParams.get('q') || '',
+          caseSensitive: url.searchParams.get('case') === '1',
+          regex: url.searchParams.get('regex') === '1',
+          limit: limitParam === null ? undefined : Number(limitParam),
+          timeoutMs: timeoutParam === null ? undefined : Number(timeoutParam),
+          shouldStop: () => aborted,
+        });
+        json(res, 200, response);
+      } finally {
+        res.off('close', onClose);
+      }
       return true;
     }
 
@@ -382,12 +456,25 @@ export async function handleApi(req: IncomingMessage, res: ServerResponse, url: 
 
     return false;
   } catch (err) {
-    sendError(res, err);
+    sendError(res, err, language);
     return true;
   }
 }
 
 const MAX_WRITE_BODY = 12 * 1024 * 1024;
+
+function badAgent(field: string): HttpError {
+  return new HttpError(400, `Agent 定义有误: ${field}`, 'BAD_AGENT', {}, { field });
+}
+
+function requireAgentList(value: unknown) {
+  if (!Array.isArray(value)) throw badAgent('agents');
+  return value.map((item) => {
+    const result = normalizeAgentDefinition(item);
+    if (!result.ok) throw badAgent(result.field);
+    return result.value;
+  });
+}
 
 function requireWorkspace(ctx: ApiContext, id: string | null) {
   if (!id) throw new HttpError(400, '缺少工作区', 'BAD_WORKSPACE');

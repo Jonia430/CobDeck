@@ -1,7 +1,17 @@
-import zhCN from '../locales/zh-CN';
-import type { LocaleFile } from '../locales/zh-CN';
+import zhCN from '@shared/locales/zh-CN';
+import type { LocaleFile, TextDirection } from '@shared/locales/types';
 
-const modules = import.meta.glob('../locales/*.ts', { eager: true, import: 'default' }) as Record<string, LocaleFile>;
+// Locale files live in shared/locales so the server can format the same error
+// catalog. Any *.ts file dropped there is picked up by the eager glob; the
+// shared type module and tests are excluded (no default export / node:test).
+const modules = import.meta.glob(
+  [
+    '../../shared/locales/*.ts',
+    '!../../shared/locales/*.test.ts',
+    '!../../shared/locales/types.ts',
+  ],
+  { eager: true, import: 'default' },
+) as Record<string, LocaleFile | undefined>;
 
 const byCode = new Map<string, LocaleFile>();
 byCode.set(zhCN.meta.code, zhCN);
@@ -26,6 +36,13 @@ export function resolveLocale(language: string | undefined): LocaleFile {
   return zhCN;
 }
 
+function interpolate(template: string, vars?: Record<string, string | number>): string {
+  if (!vars) return template;
+  return template.replace(/\{(\w+)\}/g, (match, name: string) =>
+    Object.prototype.hasOwnProperty.call(vars, name) ? String(vars[name]) : match,
+  );
+}
+
 export function translate(
   language: string | undefined,
   key: string,
@@ -35,12 +52,30 @@ export function translate(
   let template = locale.messages[key];
   if (template === undefined) template = zhCN.messages[key];
   if (template === undefined) template = key;
-  if (!vars) return template;
-  return template.replace(/\{(\w+)\}/g, (match, name: string) =>
-    Object.prototype.hasOwnProperty.call(vars, name) ? String(vars[name]) : match,
-  );
+  return interpolate(template, vars);
+}
+
+/**
+ * Translate a stable server error code. Returns null when neither the active
+ * locale nor the Chinese fallback knows the code, so callers can keep the
+ * server-provided message instead of showing the raw code.
+ */
+export function translateError(
+  language: string | undefined,
+  code: string | undefined,
+  vars?: Record<string, string | number>,
+): string | null {
+  if (!code) return null;
+  const locale = resolveLocale(language);
+  const template = locale.errors?.[code] ?? zhCN.errors?.[code];
+  if (template === undefined) return null;
+  return interpolate(template, vars);
 }
 
 export function localeLabel(code: string): string {
   return resolveLocale(code).meta.name;
+}
+
+export function directionFor(language: string | undefined): TextDirection {
+  return resolveLocale(language).meta.dir || 'ltr';
 }

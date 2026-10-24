@@ -1,10 +1,17 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { AgentRef, DiscoveredAgent } from '../shared/types.ts';
+import type {
+  AgentDefinition,
+  AgentHealth,
+  AgentRef,
+  AppSettings,
+  DiscoveredAgent,
+} from '../shared/types.ts';
+import { buildLaunchCommand, type ShellKind } from '../shared/agents.ts';
 import { config } from './config.ts';
 import type { Store } from './state.ts';
-import { execCollect, whichSync } from './util.ts';
+import { detectShellKind, execCollect, HttpError, whichSync } from './util.ts';
 
 interface CatalogAgent {
   id: string;
@@ -17,9 +24,9 @@ interface CatalogAgent {
 }
 
 /**
- * A deliberately small catalog: these are the CLIs people actually run as
- * terminal agents today. Detection is by executable name, not by guessing from
- * output, so a session is only marked after the command really exists here.
+ * Built-in defaults. Users can disable these and can override an entry with the
+ * same id (display name, color, aliases, args/env/launch) from Settings.
+ * Detection is by executable name, not by guessing from output.
  */
 export const AGENT_CATALOG: CatalogAgent[] = [
   {
@@ -113,14 +120,124 @@ export const AGENT_CATALOG: CatalogAgent[] = [
   },
 ];
 
+/** A registry entry after merging the built-in catalog with user overrides. */
+export interface RegistryAgent {
+  id: string;
+  name: string;
+  command: string;
+  aliases: string[];
+  description: string;
+  color: string;
+  icon?: string;
+  args: string[];
+  launch?: string;
+  env: Record<string, string>;
+  builtin: boolean;
+  /** Repository-shipped demo agent (hive-demo): version is not probed. */
+  demo: boolean;
+  overridden: boolean;
+  source: 'builtin' | 'user';
+  /** User intent (definition.enabled); disabledAgents is applied on top. */
+  enabled: boolean;
+}
+
+function toRegistryEntry(agent: CatalogAgent): RegistryAgent {
+  return {
+    id: agent.id,
+    name: agent.name,
+    command: agent.command,
+    aliases: [...agent.aliases],
+    description: agent.description,
+    color: agent.color,
+    args: [],
+    env: {},
+    builtin: true,
+    demo: !!agent.builtin,
+    overridden: false,
+    source: 'builtin',
+    enabled: true,
+  };
+}
+
+/**
+ * Merge built-ins with persisted definitions. A user definition with a built-in
+ * id overrides display fields and extends aliases instead of hiding the
+ * built-in command set.
+ */
+export function resolveRegistry(settings: AppSettings): RegistryAgent[] {
+  const registry = new Map<string, RegistryAgent>();
+  for (const agent of AGENT_CATALOG) registry.set(agent.id, toRegistryEntry(agent));
+  for (const def of settings.agents ?? []) {
+    const base = registry.get(def.id);
+    if (base) {
+      registry.set(def.id, {
+        ...base,
+        name: def.name || base.name,
+        command: def.bin || base.command,
+        aliases: [...new Set([...base.aliases, ...(def.aliases ?? [])])],
+        description: def.description || base.description,
+        color: def.color || base.color,
+        ...(def.icon ? { icon: def.icon } : {}),
+        args: def.args ?? [],
+        ...(def.launch ? { launch: def.launch } : {}),
+        env: def.env ?? {},
+        overridden: true,
+        enabled: def.enabled !== false,
+        source: 'builtin',
+      });
+      continue;
+    }
+    registry.set(def.id, {
+      id: def.id,
+      name: def.name,
+      command: def.bin,
+      // Aliases are explicit for custom agents; the executable name is matched
+      // separately (`entry.command`), so a generic `echo` never becomes one.
+      aliases: [...new Set(def.aliases?.length ? def.aliases : [def.bin])],
+      description: def.description || '',
+      color: def.color || '#8b9bb4',
+      ...(def.icon ? { icon: def.icon } : {}),
+      args: def.args ?? [],
+      ...(def.launch ? { launch: def.launch } : {}),
+      env: def.env ?? {},
+      builtin: false,
+      demo: false,
+      overridden: false,
+      source: 'user',
+      enabled: def.enabled !== false,
+    });
+  }
+  const disabled = new Set(settings.disabledAgents ?? []);
+  for (const entry of registry.values()) {
+    entry.enabled = entry.enabled && !disabled.has(entry.id);
+  }
+  return [...registry.values()];
+}
+
+export function agentRefFor(entry: RegistryAgent): AgentRef {
+  return { id: entry.id, name: entry.name, command: entry.command, color: entry.color };
+}
+
+export function agentById(id: string, store: Store): AgentRef | null {
+  const entry = resolveRegistry(store.getInternalSettings()).find((item) => item.id === id);
+  return entry ? agentRefFor(entry) : null;
+}
+
+// ---------------------------------------------------------------------------
+// executable discovery + version probing
+// ---------------------------------------------------------------------------
+
 interface InstalledInfo {
   installed: boolean;
   path: string | null;
   version: string | null;
+  health: AgentHealth;
+  probeError: string | null;
 }
 
 const installCache = new Map<string, { at: number; info: InstalledInfo }>();
-const CACHE_MS = 15_000;
+/** Task requirement: cache probes for 5 minutes; refresh bypasses the cache. */
+const CACHE_MS = 5 * 60_000;
 
 function extraDirs(): string[] {
   const dirs = [
@@ -159,60 +276,123 @@ function findExecutable(command: string): string | null {
   return null;
 }
 
-async function readVersion(file: string, builtin: boolean): Promise<string | null> {
-  if (builtin) return 'built-in';
-  const result = await execCollect(file, ['--version'], { timeoutMs: 1800, maxBytes: 64 * 1024 }).catch(() => null);
-  if (!result || result.code !== 0) return null;
-  const line = (result.stdout || result.stderr).split(/\r?\n/).map((value) => value.trim()).find(Boolean);
-  return line ? line.slice(0, 80) : null;
+function demoBinary(): string | null {
+  const win = path.join(config.projectRoot, 'bin', 'hive-demo.cmd');
+  const unix = path.join(config.projectRoot, 'bin', 'hive-demo');
+  return fs.existsSync(win) ? win : fs.existsSync(unix) ? unix : null;
 }
 
-async function inspect(agent: CatalogAgent): Promise<InstalledInfo> {
-  const cached = installCache.get(agent.id);
-  if (cached && Date.now() - cached.at < CACHE_MS) return cached.info;
-  let file: string | null = null;
-  if (agent.builtin) {
-    const win = path.join(config.projectRoot, 'bin', 'hive-demo.cmd');
-    const unix = path.join(config.projectRoot, 'bin', 'hive-demo');
-    file = fs.existsSync(win) ? win : fs.existsSync(unix) ? unix : null;
+function isDemo(entry: RegistryAgent): boolean {
+  return entry.demo;
+}
+
+async function readVersion(
+  file: string,
+): Promise<{ version: string | null; error: string | null }> {
+  try {
+    const result = await execCollect(file, ['--version'], { timeoutMs: 1800, maxBytes: 64 * 1024 });
+    if (result.code !== 0) {
+      return { version: null, error: (result.stderr || result.stdout).trim().slice(0, 120) || 'exit' };
+    }
+    const line = (result.stdout || result.stderr)
+      .split(/\r?\n/)
+      .map((value) => value.trim())
+      .find(Boolean);
+    return { version: line ? line.slice(0, 80) : null, error: line ? null : 'empty' };
+  } catch (err) {
+    // A single timeout is not proof the agent is unavailable; keep it installed
+    // and surface a non-blocking health state instead.
+    const timeout = err instanceof HttpError && err.code === 'TIMEOUT';
+    return { version: null, error: timeout ? 'timeout' : err instanceof Error ? err.message.slice(0, 120) : 'failed' };
   }
+}
+
+function cacheKey(entry: RegistryAgent): string {
+  return `${entry.id}|${entry.command}|${entry.launch ?? ''}|${(entry.args ?? []).join('\u0001')}`;
+}
+
+async function inspect(entry: RegistryAgent): Promise<InstalledInfo> {
+  const key = cacheKey(entry);
+  const cached = installCache.get(key);
+  if (cached && Date.now() - cached.at < CACHE_MS) return cached.info;
+
+  let file: string | null = null;
+  if (isDemo(entry)) file = demoBinary();
   if (!file) {
-    for (const candidate of [agent.command, ...agent.aliases]) {
+    const executable = entry.launch ? entry.launch.trim().split(/\s+/)[0] : entry.command;
+    for (const candidate of [executable, entry.command, ...entry.aliases]) {
+      if (!candidate) continue;
       file = findExecutable(candidate);
       if (file) break;
     }
   }
-  const info: InstalledInfo = {
-    installed: !!file,
-    path: file,
-    version: file ? await readVersion(file, !!agent.builtin) : null,
-  };
-  installCache.set(agent.id, { at: Date.now(), info });
+
+  let info: InstalledInfo;
+  if (!file) {
+    info = { installed: false, path: null, version: null, health: 'missing', probeError: null };
+  } else if (isDemo(entry)) {
+    info = { installed: true, path: file, version: 'built-in', health: 'ok', probeError: null };
+  } else if (entry.launch) {
+    // Probing `<npx> --version` would be slow and misleading; the launch
+    // template is considered healthy once its first token resolves.
+    info = { installed: true, path: file, version: null, health: 'ok', probeError: null };
+  } else {
+    const probe = await readVersion(file);
+    info = {
+      installed: true,
+      path: file,
+      version: probe.version,
+      health: probe.version ? 'ok' : 'probe-failed',
+      probeError: probe.error,
+    };
+  }
+  installCache.set(key, { at: Date.now(), info });
   return info;
+}
+
+export function invalidateAgentCache(): void {
+  installCache.clear();
 }
 
 export async function discoverAgents(store: Store, refresh = false): Promise<DiscoveredAgent[]> {
   if (refresh) installCache.clear();
-  const settings = store.getSettings();
+  const settings = store.getInternalSettings();
+  const registry = resolveRegistry(settings);
   return await Promise.all(
-    AGENT_CATALOG.map(async (agent) => {
-      const info = await inspect(agent);
+    registry.map(async (entry) => {
+      const info = await inspect(entry);
+      const enabled =
+        entry.enabled && (entry.builtin ? info.installed : true);
       return {
-        id: agent.id,
-        name: agent.name,
-        command: agent.command,
-        aliases: [...agent.aliases],
-        description: agent.description,
-        color: agent.color,
-        builtin: !!agent.builtin,
+        id: entry.id,
+        name: entry.name,
+        command: entry.command,
+        aliases: [...entry.aliases],
+        description: entry.description,
+        color: entry.color,
+        ...(entry.icon ? { icon: entry.icon } : {}),
+        builtin: entry.builtin,
         installed: info.installed,
-        enabled: info.installed && !settings.disabledAgents.includes(agent.id),
+        enabled,
         path: info.path,
         version: info.version,
-      };
+        args: [...(entry.args ?? [])],
+        ...(entry.launch ? { launch: entry.launch } : {}),
+        envKeys: Object.keys(entry.env ?? {}),
+        source: entry.source,
+        overridden: entry.overridden,
+        health: info.health,
+        probeError: info.probeError,
+      } satisfies DiscoveredAgent;
     }),
   );
 }
+
+// ---------------------------------------------------------------------------
+// command recognition
+// ---------------------------------------------------------------------------
+
+const wrapperCommands = new Set(['sudo', 'command', 'exec', 'env']);
 
 function shellTokens(line: string): string[] {
   const tokens: string[] = [];
@@ -224,20 +404,30 @@ function shellTokens(line: string): string[] {
   return tokens;
 }
 
-function agentForToken(token: string, store: Store): AgentRef | null {
+function normalizedCommand(value: string): string {
+  return path.basename(value).replace(/\.(exe|cmd|bat|ps1)$/i, '').toLowerCase();
+}
+
+function isInstalled(entry: RegistryAgent): boolean {
+  if (isDemo(entry)) return !!demoBinary();
+  return [entry.command, ...entry.aliases].some((name) => !!findExecutable(name));
+}
+
+function agentForToken(token: string, registry: RegistryAgent[]): AgentRef | null {
   const normalized = normalizedCommand(token);
-  const settings = store.getSettings();
-  for (const agent of AGENT_CATALOG) {
-    if (settings.disabledAgents.includes(agent.id)) continue;
-    const names = [agent.command, ...agent.aliases].map(normalizedCommand);
+  for (const entry of registry) {
+    if (!entry.enabled) continue;
+    // Built-ins match their executable and aliases; custom agents match their
+    // declared aliases only, so a custom entry with bin `node` cannot swallow
+    // every `node` command typed in the terminal.
+    const names = (entry.builtin ? [entry.command, ...entry.aliases] : entry.aliases).map(normalizedCommand);
+    if (!names.length) names.push(normalizedCommand(entry.command));
     if (!names.includes(normalized)) continue;
-    const installed =
-      agent.builtin
-        ? fs.existsSync(path.join(config.projectRoot, 'bin', 'hive-demo.cmd')) ||
-          fs.existsSync(path.join(config.projectRoot, 'bin', 'hive-demo'))
-        : !!findExecutable(agent.command) || agent.aliases.some((alias) => !!findExecutable(alias));
-    if (!installed) return null;
-    return { id: agent.id, name: agent.name, command: agent.command, color: agent.color };
+    // Built-ins stay "installed-only" so a random shell command is never
+    // misidentified. A user-defined agent is trusted: its binary may live in a
+    // directory this server cannot see (remote shells, containers, npx).
+    if (entry.builtin && !isInstalled(entry)) continue;
+    return agentRefFor(entry);
   }
   return null;
 }
@@ -245,9 +435,10 @@ function agentForToken(token: string, store: Store): AgentRef | null {
 /**
  * Resolve the first executable of a shell line to a registered agent.
  * Runs on Enter, so interactive keystrokes inside an agent never match.
- * We also look at later segments so `cd repo && claude` is recognized.
+ * Later segments are checked too so `cd repo && claude` is recognized.
  */
 export function matchAgentCommand(line: string, store: Store): AgentRef | null {
+  const registry = resolveRegistry(store.getInternalSettings());
   const segments = line
     .split(/&&|\|\||;|\n/)
     .map((segment) => segment.trim())
@@ -256,7 +447,7 @@ export function matchAgentCommand(line: string, store: Store): AgentRef | null {
     const tokens = shellTokens(segment);
     const token = commandToken(tokens);
     if (!token) continue;
-    const agent = agentForToken(token, store);
+    const agent = agentForToken(token, registry);
     if (agent) return agent;
   }
   return null;
@@ -270,7 +461,7 @@ function commandToken(tokens: string[]): string | null {
       index += 1;
       continue;
     }
-    if (['sudo', 'command', 'exec', 'env'].includes(token)) {
+    if (wrapperCommands.has(token)) {
       index += 1;
       while (tokens[index]?.startsWith('-')) index += 1;
       continue;
@@ -292,11 +483,37 @@ function commandToken(tokens: string[]): string | null {
   return first;
 }
 
-function normalizedCommand(value: string): string {
-  return path.basename(value).replace(/\.(exe|cmd|bat|ps1)$/i, '').toLowerCase();
+// ---------------------------------------------------------------------------
+// launch
+// ---------------------------------------------------------------------------
+
+export interface AgentLaunchSpec {
+  agent: AgentRef;
+  definition: RegistryAgent;
+  /** Shell-quoted argv, safe to write into an interactive PTY. */
+  command: string;
+  env: Record<string, string>;
 }
 
-export function agentById(id: string): AgentRef | null {
-  const agent = AGENT_CATALOG.find((item) => item.id === id);
-  return agent ? { id: agent.id, name: agent.name, command: agent.command, color: agent.color } : null;
+/**
+ * Build the launch command for a registered agent. Only argv quoting happens
+ * here; the server never invokes a shell on the user's behalf.
+ */
+export function resolveAgentLaunch(
+  store: Store,
+  id: string,
+  kind: ShellKind = detectShellKind(config.shell),
+): AgentLaunchSpec | null {
+  const settings = store.getInternalSettings();
+  const entry = resolveRegistry(settings).find((item) => item.id === id);
+  if (!entry) return null;
+  return {
+    agent: agentRefFor(entry),
+    definition: entry,
+    command: buildLaunchCommand({ bin: entry.command, args: entry.args, launch: entry.launch }, kind),
+    env: { ...entry.env },
+  };
 }
+
+/** Resolve a definition for a persisted session id (env values included). */
+export type { AgentDefinition };

@@ -76,6 +76,36 @@ export interface AgentRef {
   color: string;
 }
 
+/**
+ * A user-defined agent, persisted in settings. Built-in catalog entries use the
+ * same shape when they are overridden (same `id`, only display fields change).
+ *
+ * `env` values are server-side only; GET /api/settings replaces them with
+ * `envKeys` so the browser never echoes a secret back into the page.
+ */
+export interface AgentDefinition {
+  id: string;
+  name: string;
+  /** Executable name or path on the agent server. */
+  bin: string;
+  aliases: string[];
+  /** Extra argv appended after `bin` (or after the launch template). */
+  args?: string[];
+  /** Optional launch template, e.g. `npx -y @scope/agent`; tokenized as argv, never run through a shell. */
+  launch?: string;
+  env?: Record<string, string>;
+  /** Read-only view returned by the server: environment variable names only. */
+  envKeys?: string[];
+  description?: string;
+  color?: string;
+  /** Emoji or short letter shown in the sidebar/settings. */
+  icon?: string;
+  enabled?: boolean;
+  workspaceId?: string;
+}
+
+export type AgentHealth = 'ok' | 'missing' | 'probe-failed';
+
 export interface DiscoveredAgent {
   id: string;
   name: string;
@@ -83,17 +113,26 @@ export interface DiscoveredAgent {
   aliases: string[];
   description: string;
   color: string;
+  icon?: string;
   builtin: boolean;
   installed: boolean;
   enabled: boolean;
   path: string | null;
   version: string | null;
+  args: string[];
+  launch?: string;
+  envKeys: string[];
+  source: 'builtin' | 'user';
+  overridden: boolean;
+  health: AgentHealth;
+  probeError?: string | null;
 }
 
 export interface AppSettings {
   disabledAgents: string[];
   shortcuts: Record<string, string>;
   language: string;
+  agents: AgentDefinition[];
 }
 
 export type LayoutNode =
@@ -205,6 +244,37 @@ export interface FindResult {
   type: 'file' | 'dir';
 }
 
+/* --------------------------------- search -------------------------------- */
+
+export interface SearchHit {
+  /** Workspace-relative path, POSIX separators. */
+  path: string;
+  /** 1-based line number. */
+  line: number;
+  /** 1-based column of the match. */
+  column: number;
+  /** Trimmed window of the matched line containing the match. */
+  preview: string;
+  /** Match offset inside `preview`, for client-side highlighting. */
+  matchStart: number;
+  matchLength: number;
+}
+
+export interface SearchResponse {
+  query: string;
+  hits: SearchHit[];
+  /** Hit limit reached (more matches may exist). */
+  truncated: boolean;
+  /** Time budget or file cap reached. */
+  timedOut: boolean;
+  filesScanned: number;
+  filesSkipped: number;
+  limit: number;
+  elapsedMs: number;
+  regex: boolean;
+  caseSensitive: boolean;
+}
+
 /* ------------------------------- WebSocket ------------------------------- */
 
 export type TermClientMessage =
@@ -219,7 +289,7 @@ export type TermServerMessage =
   | { t: 'reset' }
   | { t: 'status'; meta: SessionMeta }
   | { t: 'exit'; code: number | null; signal?: string | null; meta: SessionMeta }
-  | { t: 'error'; message: string };
+  | { t: 'error'; message: string; code?: string };
 
 export type EventMessage =
   | { t: 'session:created'; session: SessionMeta }

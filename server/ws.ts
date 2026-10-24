@@ -3,6 +3,7 @@ import type { Duplex } from 'node:stream';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { TermClientMessage, TermServerMessage } from '../shared/types.ts';
 import type { EventHub } from './events.ts';
+import { errorMessage, negotiateLanguage } from './i18n.ts';
 import type { SessionManager, TermConnection } from './sessions.ts';
 import type { Store } from './state.ts';
 import { clamp, timingSafeEqual } from './util.ts';
@@ -11,8 +12,12 @@ interface AliveSocket extends WebSocket {
   isAlive?: boolean;
 }
 
-function reject(socket: Duplex, status: number, message: string): void {
-  const body = JSON.stringify({ error: message });
+function headerValue(value: string | string[] | undefined): string {
+  return Array.isArray(value) ? value[0] || '' : value || '';
+}
+
+function reject(socket: Duplex, status: number, code: string, language: string): void {
+  const body = JSON.stringify({ error: errorMessage(language, code, undefined, code), code });
   socket.write(
     `HTTP/1.1 ${status} ${status === 401 ? 'Unauthorized' : 'Error'}\r\n` +
       'Content-Type: application/json\r\n' +
@@ -33,23 +38,25 @@ export function setupWebSockets(server: Server, store: Store, sessions: SessionM
 
   server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     let url: URL;
+    const headerLanguage = negotiateLanguage('', headerValue(req.headers['accept-language']));
     try {
       url = new URL(req.url || '/', 'http://localhost');
     } catch {
-      reject(socket, 400, 'bad url');
+      reject(socket, 400, 'BAD_PATH', headerLanguage);
       return;
     }
+    const language = negotiateLanguage(url.searchParams.get('lang') || '', headerValue(req.headers['accept-language']));
     if (!url.pathname.startsWith('/ws/')) {
-      reject(socket, 404, 'not found');
+      reject(socket, 404, 'NOT_FOUND', language);
       return;
     }
     if (!authToken(url, store)) {
-      reject(socket, 401, 'unauthorized');
+      reject(socket, 401, 'UNAUTHORIZED', language);
       return;
     }
     const sessionId = url.searchParams.get('session') || '';
     if (url.pathname === '/ws/term' && !sessionId) {
-      reject(socket, 400, 'missing session');
+      reject(socket, 400, 'BAD_BODY', language);
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
@@ -64,7 +71,7 @@ export function setupWebSockets(server: Server, store: Store, sessions: SessionM
         return;
       }
       if (url.pathname === '/ws/term') {
-        handleTerm(ws as AliveSocket, sessionId, sessions);
+        handleTerm(ws as AliveSocket, sessionId, sessions, language);
         return;
       }
       ws.close(4404, 'not found');
@@ -92,7 +99,7 @@ export function setupWebSockets(server: Server, store: Store, sessions: SessionM
   return wss;
 }
 
-function handleTerm(ws: WebSocket, sessionId: string, sessions: SessionManager): void {
+function handleTerm(ws: WebSocket, sessionId: string, sessions: SessionManager, language: string): void {
   const session = sessions.get(sessionId);
   if (!session) {
     ws.close(4404, 'session not found');
@@ -136,7 +143,7 @@ function handleTerm(ws: WebSocket, sessionId: string, sessions: SessionManager):
     try {
       msg = JSON.parse(String(raw)) as TermClientMessage;
     } catch {
-      sendRaw({ t: 'error', message: 'bad message' });
+      sendRaw({ t: 'error', code: 'BAD_WS_MESSAGE', message: errorMessage(language, 'BAD_WS_MESSAGE') });
       return;
     }
     if (msg.t === 'attach') {
@@ -163,9 +170,15 @@ function handleTerm(ws: WebSocket, sessionId: string, sessions: SessionManager):
       if (!attached) return;
       try {
         const ok = session.writeInput(String(msg.data ?? ''));
-        if (!ok) sendRaw({ t: 'error', message: '会话已退出，请重新启动' });
+        if (!ok) sendRaw({ t: 'error', code: 'SESSION_EXITED', message: errorMessage(language, 'SESSION_EXITED') });
       } catch (err) {
-        sendRaw({ t: 'error', message: err instanceof Error ? err.message : '写入失败' });
+        sendRaw({
+          t: 'error',
+          code: 'WRITE_FAILED',
+          message: errorMessage(language, 'WRITE_FAILED', {
+            detail: err instanceof Error ? err.message : String(err),
+          }),
+        });
       }
       return;
     }

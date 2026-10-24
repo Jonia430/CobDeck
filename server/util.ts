@@ -5,17 +5,27 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isWindows } from './config.ts';
+import { errorMessage } from './i18n.ts';
+import { DEFAULT_LANGUAGE } from '../shared/settings.ts';
 
 export class HttpError extends Error {
   status: number;
   code: string;
   extra: Record<string, unknown>;
+  params?: Record<string, string | number>;
 
-  constructor(status: number, message: string, code = 'ERROR', extra: Record<string, unknown> = {}) {
+  constructor(
+    status: number,
+    message: string,
+    code = 'ERROR',
+    extra: Record<string, unknown> = {},
+    params?: Record<string, string | number>,
+  ) {
     super(message);
     this.status = status;
     this.code = code;
     this.extra = extra;
+    this.params = params;
   }
 }
 
@@ -52,14 +62,24 @@ export async function readJson<T = Record<string, unknown>>(req: IncomingMessage
   }
 }
 
-export function sendError(res: ServerResponse, err: unknown): void {
+export function sendError(res: ServerResponse, err: unknown, language = DEFAULT_LANGUAGE): void {
   if (err instanceof HttpError) {
-    json(res, err.status, { error: err.message, code: err.code, ...err.extra });
+    json(res, err.status, {
+      error: errorMessage(language, err.code, err.params, err.message),
+      code: err.code,
+      ...(err.params ? { params: err.params } : {}),
+      ...err.extra,
+    });
     return;
   }
   const message = err instanceof Error ? err.message : String(err);
-  console.error('[hive] request failed:', err);
-  json(res, 500, { error: message || '内部错误', code: 'INTERNAL' });
+  // Keep diagnostics short: a failing command can echo a lot of user content.
+  const summary = message.replace(/\s+/g, ' ').slice(0, 300);
+  console.error('[hive] request failed:', err instanceof Error ? err.stack?.slice(0, 2000) : summary);
+  json(res, 500, {
+    error: errorMessage(language, 'INTERNAL', undefined, '服务器内部错误'),
+    code: 'INTERNAL',
+  });
 }
 
 export function rid(prefix: string): string {

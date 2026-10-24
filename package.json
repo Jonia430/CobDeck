@@ -12,7 +12,8 @@
     "build": "tsc -p tsconfig.json --noEmit && vite build",
     "start": "tsx server/index.ts --serve",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsx --test server/util.test.ts server/agents.test.ts",
+    "test": "tsx --test server/util.test.ts server/agents.test.ts shared/agents.test.ts server/i18n.test.ts server/state.test.ts shared/locales/locales.test.ts server/search.test.ts",
+    "locales:check": "tsx scripts/check-locales.ts",
     "demo:seed": "node scripts/seed-demo.mjs",
     "screenshot": "node scripts/screenshot.mjs"
   },

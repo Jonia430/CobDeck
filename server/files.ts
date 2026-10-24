@@ -17,8 +17,8 @@ import {
   toPosix,
 } from './util.ts';
 
-const IGNORE_ALWAYS = new Set(['.git', '.hg', '.svn']);
-const IGNORE_DIRS = new Set([
+export const IGNORE_ALWAYS = new Set(['.git', '.hg', '.svn']);
+export const IGNORE_DIRS = new Set([
   'node_modules',
   'dist',
   'build',
@@ -53,7 +53,7 @@ export async function listDirectory(
   const st = await fsp.stat(resolved.abs);
   if (!st.isDirectory()) throw new HttpError(400, '不是目录', 'NOT_DIR');
   const dirents = await fsp.readdir(resolved.abs, { withFileTypes: true }).catch((err) => {
-    throw new HttpError(403, `无法读取目录: ${err.message}`, 'READ_FAILED');
+    throw new HttpError(403, `无法读取目录: ${err.message}`, 'READ_FAILED', {}, { detail: err.message });
   });
 
   const status = await gitStatus(workspaceRoot).catch(() => null);
@@ -129,7 +129,7 @@ function decorationMap(status: GitStatus | null, dirRel: string): Map<string, st
   return map;
 }
 
-function looksBinary(buf: Buffer): boolean {
+export function looksBinary(buf: Buffer): boolean {
   const len = Math.min(buf.length, 8192);
   let control = 0;
   for (let i = 0; i < len; i += 1) {
@@ -148,7 +148,7 @@ export async function readFileContent(workspaceRoot: string, rel: string): Promi
   const resolved = await resolveInWorkspace(workspaceRoot, rel, { mustExist: true });
   const stat = await fsp.stat(resolved.abs);
   if (stat.isDirectory()) throw new HttpError(400, '这是一个目录', 'IS_DIR');
-  if (stat.size > 50 * 1024 * 1024) throw new HttpError(413, '文件超过 50 MB', 'TOO_LARGE');
+  if (stat.size > 50 * 1024 * 1024) throw new HttpError(413, '文件超过 50 MB', 'TOO_LARGE', {}, { limit: '50 MB' });
 
   const handle = await fsp.open(resolved.abs, 'r');
   let head: Buffer;
@@ -205,7 +205,7 @@ export async function writeFileContent(
   force: boolean,
 ): Promise<{ etag: string; mtime: number; size: number; lineCount: number }> {
   if (typeof text !== 'string') throw new HttpError(400, '内容必须是文本', 'BAD_BODY');
-  if (Buffer.byteLength(text) > MAX_WRITE) throw new HttpError(413, '内容超过 10 MB', 'TOO_LARGE');
+  if (Buffer.byteLength(text) > MAX_WRITE) throw new HttpError(413, '内容超过 10 MB', 'TOO_LARGE', {}, { limit: '10 MB' });
   const resolved = await resolveInWorkspace(workspaceRoot, rel, { mustExist: false, forWrite: true });
 
   let current: fs.Stats | null = null;
