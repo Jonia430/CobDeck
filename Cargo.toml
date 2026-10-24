@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = [
+    "apps/desktop",
+    "crates/hive-term",
+    "crates/hive-session",
+    "crates/hive-ssh",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.90"
+authors = ["hive-deck contributors"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+crossbeam-channel = "0.5"
+async-channel = "2.5"
+parking_lot = "0.12"
+log = "0.4"
+env_logger = "0.11"
+alacritty_terminal = "0.26"
+portable-pty = "0.9"
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
+russh = { version = "0.64", default-features = false, features = ["ring", "rsa", "flate2"] }
+dirs = "6.0"
+
+hive-term = { path = "crates/hive-term" }
+hive-session = { path = "crates/hive-session" }
+hive-ssh = { path = "crates/hive-ssh" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# GPUI compiles HLSL with the Windows SDK's fxc.exe when assertions are off.
+# Keeping assertions on lets it use the runtime shader compiler, so a release
+# build also works with the GNU toolchain and no Visual Studio/SDK.
+debug-assertions = true

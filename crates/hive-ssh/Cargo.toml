@@ -1,0 +1,18 @@
+[package]
+name = "hive-ssh"
+description = "SSH transport for hive-deck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hive-session.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+russh.workspace = true
+dirs.workspace = true
+
+[dev-dependencies]
+getrandom = "0.4"
+tempfile = "3"

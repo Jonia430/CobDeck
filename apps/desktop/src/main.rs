@@ -1,0 +1,55 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod app;
+mod runtime;
+mod ui;
+
+use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+
+fn init_logging() {
+    let mut builder =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    if let Some(dir) = dirs::data_local_dir() {
+        let path = dir.join("hive-deck").join("hive.log");
+        if std::fs::create_dir_all(path.parent().unwrap_or(&dir)).is_ok() {
+            if let Ok(file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                builder.target(env_logger::Target::Pipe(Box::new(file)));
+            }
+        }
+    }
+    let _ = builder.try_init();
+}
+
+fn main() {
+    init_logging();
+
+    gpui::Application::new().run(|cx| {
+        let bounds = Bounds::centered(None, size(px(1100.0), px(680.0)), cx);
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("hive-deck".into()),
+                    ..Default::default()
+                }),
+                window_min_size: Some(size(px(760.0), px(480.0))),
+                ..Default::default()
+            },
+            |window, cx| cx.new(|cx| app::HiveApp::new(window, cx)),
+        )
+        .expect("failed to open hive-deck window");
+
+        cx.activate(true);
+    });
+}

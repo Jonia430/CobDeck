@@ -1,0 +1,184 @@
+//! Immutable snapshots handed from the session thread to the UI.
+//!
+//! The UI never parses bytes and never owns terminal state. It paints the
+//! latest `Frame`; the next frame is a complete, coherent picture. This is what
+//! makes fast output and live window resizing safe: there is exactly one
+//! writer to the terminal state.
+
+use crate::color::Rgb;
+use alacritty_terminal::term::TermMode;
+
+/// Per-cell SGR attributes that affect painting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Style {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikeout: bool,
+    pub dim: bool,
+    pub inverse: bool,
+    pub hidden: bool,
+}
+
+/// A single grid cell prepared for rendering.
+///
+/// `ch` is the base character. Combining marks live in `zero`; they are rare,
+/// so a fixed two-char buffer keeps the whole frame allocation-free per cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameCell {
+    pub ch: char,
+    pub zero: [char; 2],
+    pub zero_len: u8,
+    pub fg: Rgb,
+    pub bg: Rgb,
+    pub style: Style,
+    /// This cell is the left half of a double-width character.
+    pub wide: bool,
+    /// This cell is the right half of a double-width character; it must not
+    /// paint its own glyph.
+    pub spacer: bool,
+}
+
+impl Default for FrameCell {
+    fn default() -> Self {
+        Self {
+            ch: ' ',
+            zero: ['\0'; 2],
+            zero_len: 0,
+            fg: Rgb::default(),
+            bg: Rgb::default(),
+            style: Style::default(),
+            wide: false,
+            spacer: false,
+        }
+    }
+}
+
+impl FrameCell {
+    /// The cell's text, including combining marks. Empty for wide spacers.
+    pub fn text(&self) -> String {
+        if self.spacer {
+            return String::new();
+        }
+        let mut text = String::with_capacity(1 + self.zero_len as usize);
+        text.push(self.ch);
+        for ch in self.zero.iter().take(self.zero_len as usize) {
+            text.push(*ch);
+        }
+        text
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorShape {
+    #[default]
+    Block,
+    Underline,
+    Beam,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cursor {
+    pub col: u16,
+    pub row: u16,
+    pub shape: CursorShape,
+    pub blinking: bool,
+    pub visible: bool,
+}
+
+/// The subset of terminal modes the renderer and input encoder need.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modes {
+    pub app_cursor: bool,
+    pub bracketed_paste: bool,
+    pub mouse_reporting: bool,
+    pub sgr_mouse: bool,
+    pub alternate_screen: bool,
+    pub show_cursor: bool,
+    pub focus_events: bool,
+}
+
+impl Modes {
+    pub fn from_term_mode(mode: TermMode) -> Self {
+        Self {
+            app_cursor: mode.contains(TermMode::APP_CURSOR),
+            bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
+            mouse_reporting: mode.intersects(TermMode::MOUSE_MODE),
+            sgr_mouse: mode.contains(TermMode::SGR_MOUSE),
+            alternate_screen: mode.contains(TermMode::ALT_SCREEN),
+            show_cursor: mode.contains(TermMode::SHOW_CURSOR),
+            focus_events: mode.contains(TermMode::FOCUS_IN_OUT),
+        }
+    }
+}
+
+/// A complete visible viewport plus cursor metadata.
+#[derive(Clone, Debug)]
+pub struct Frame {
+    pub cols: u16,
+    pub rows: u16,
+    pub cells: Vec<FrameCell>,
+    pub cursor: Cursor,
+    pub title: String,
+    pub display_offset: usize,
+    pub history_size: usize,
+    pub modes: Modes,
+    pub bell: bool,
+    pub generation: u64,
+}
+
+impl Frame {
+    pub fn empty(cols: u16, rows: u16) -> Self {
+        Self {
+            cols,
+            rows,
+            cells: vec![FrameCell::default(); cols as usize * rows as usize],
+            cursor: Cursor::default(),
+            title: String::new(),
+            display_offset: 0,
+            history_size: 0,
+            modes: Modes::default(),
+            bell: false,
+            generation: 0,
+        }
+    }
+
+    #[inline]
+    pub fn cell(&self, row: usize, col: usize) -> Option<&FrameCell> {
+        if row >= self.rows as usize || col >= self.cols as usize {
+            return None;
+        }
+        self.cells.get(row * self.cols as usize + col)
+    }
+
+    /// Plain text of one visible row. Useful for tests, search previews and
+    /// accessibility.
+    pub fn row_text(&self, row: usize) -> String {
+        if row >= self.rows as usize {
+            return String::new();
+        }
+        let start = row * self.cols as usize;
+        let mut text = String::with_capacity(self.cols as usize);
+        for cell in &self.cells[start..start + self.cols as usize] {
+            if cell.spacer {
+                continue;
+            }
+            text.push(cell.ch);
+            for ch in cell.zero.iter().take(cell.zero_len as usize) {
+                text.push(*ch);
+            }
+        }
+        text
+    }
+
+    pub fn visible_text(&self) -> String {
+        let mut text = String::new();
+        for row in 0..self.rows as usize {
+            text.push_str(self.row_text(row).trim_end());
+            if row + 1 < self.rows as usize {
+                text.push('\n');
+            }
+        }
+        text
+    }
+}

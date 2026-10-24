@@ -1,0 +1,22 @@
+[package]
+name = "hive-deck"
+description = "Native, GPU-accelerated terminal workspace for coding agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "hive-deck"
+path = "src/main.rs"
+
+[dependencies]
+hive-term.workspace = true
+hive-session.workspace = true
+hive-ssh.workspace = true
+log.workspace = true
+env_logger.workspace = true
+async-channel.workspace = true
+tokio.workspace = true
+dirs.workspace = true
+gpui = { version = "0.2.2", default-features = false, features = ["windows-manifest"] }

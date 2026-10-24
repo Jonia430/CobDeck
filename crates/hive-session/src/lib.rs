@@ -1,0 +1,49 @@
+//! Session orchestration.
+//!
+//! Each session owns exactly one thread that feeds a [`hive_term::Terminal`].
+//! PTY/SSH output, keyboard input and window resizes all go through that
+//! thread's queue. The UI receives immutable frames and never parses bytes,
+//! which is what keeps fast output and live resizes coherent.
+
+mod actor;
+mod shell;
+
+use std::path::PathBuf;
+
+pub use actor::{
+    Feed, FrameSink, SessionEvent, SessionHandle, SessionId, SessionKind, StreamCommand,
+    StreamPeer, spawn_local, spawn_stream,
+};
+
+/// How to start a local session.
+#[derive(Clone, Debug)]
+pub struct SessionConfig {
+    /// Program to run. `None` picks the user's login shell.
+    pub program: Option<String>,
+    /// Arguments for `program`.
+    pub args: Vec<String>,
+    /// Working directory. `None` inherits the app's directory.
+    pub cwd: Option<PathBuf>,
+    /// Extra environment variables for the child only.
+    pub env: Vec<(String, String)>,
+    pub cols: u16,
+    pub rows: u16,
+    pub scrollback: usize,
+    /// Display name in the sidebar.
+    pub label: String,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            program: None,
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            cols: 100,
+            rows: 30,
+            scrollback: 10_000,
+            label: String::new(),
+        }
+    }
+}

@@ -1,9 +1,16 @@
-node_modules/
-.pnpm-store/
-web/dist/
-.hive/
-.hive-data/
-.scratch/
-*.log
-*.tmp
+# Rust
+/target/
+**/target/
+*.rs.bk
+
+# Local editor / OS
+.idea/
+.vscode/
 .DS_Store
+Thumbs.db
+
+# Runtime state (never commit credentials)
+.hive/
+*.log
+.scratch/
+.worktrees/

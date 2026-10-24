@@ -1,0 +1,4 @@
+# Windows GNU toolchain (no Visual Studio required).
+# The project works with the MSVC toolchain too; this only affects the GNU target.
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld"

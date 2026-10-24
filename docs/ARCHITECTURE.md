@@ -1,0 +1,143 @@
+# 架构
+
+## 目标
+
+1. **原生**：一个可执行文件，直接开窗口、直接开 PTY；没有本地 HTTP 服务、没有浏览器、没有 WebView。
+2. **本地与远程同构**：本地 shell 和 SSH shell 都是“一串字节 + 一个 resize 通道”，终端内核不关心来源。
+3. **拖动窗口不重复/不串行**：终端状态只有一个写者；resize 与输出严格有序；UI 只画快照。
+4. **可演进**：终端、会话、SSH、UI 分开，后续加 Agent 状态、文件树、Git 不碰终端正确性。
+
+##  crate 边界
+
+```text
+apps/desktop  (GPUI)
+   │  只读 Frame，只发输入/滚动/resize
+   ▼
+crates/hive-session  (actor, threads)
+   │  唯一持有 Terminal；本地 PTY / stream 桥
+   ├── portable-pty ── 本地 shell
+   └── StreamPeer ◄──── hive-ssh (russh + tokio)
+   ▼
+crates/hive-term  (pure)
+   alacritty_terminal VT + grid + reflow
+```
+
+- `hive-term` 不依赖 GPUI、不依赖 PTY/SSH，可单测。
+- `hive-session` 不依赖 GPUI，只暴露 `SessionHandle` / `FrameSink` / `StreamPeer`。
+- `hive-ssh` 不依赖窗口，只把 SSH 通道桥成 `StreamPeer`。
+- `apps/desktop` 不解析 ANSI，只消费 `Frame` 并编码按键。
+
+## 一个会话的数据流
+
+```text
+             ┌──────────────── session actor thread ────────────────┐
+PTY reader ─►│ Feed::Bytes ─► Terminal::feed ─► grid/scrollback     │
+SSH task   ─►│                              │                       │
+             │                              ├─► TerminalOutput      │
+             │                              │   (DSR/DA/OSC reply)  │
+             │                              ▼                       │
+             │                         frame throttle ─► FrameSink │
+             └───────────────▲───────────────────────┬──────────────┘
+                             │ Command::Resize       │ wake + latest Frame
+                             │ Command::Write        ▼
+                        SessionHandle ◄──────── UI (GPUI)
+```
+
+- `SessionHandle::write` / `resize` / `scroll` 只是往 actor 的 crossbeam 队列投递命令。
+- actor 线程同时 `select!` 命令和字节；字节优先被处理，保证输出不会因为命令而丢失。
+- 每 8 ms 最多发布一帧；快速输出时中间帧被覆盖，最新帧始终完整。
+- 会话结束发布最后一帧并发送 `SessionEvent::Exited`。
+
+## resize 的顺序契约
+
+这是整个设计最关键的 20 行：
+
+```rust
+Command::Resize { cols, rows } => {
+    // 1. 先把已经到达的旧尺寸输出解析完
+    while budget > 0 {
+        match feed_rx.try_recv() {
+            Ok(Feed::Bytes(bytes)) => { budget -= len; terminal.feed(&bytes); }
+            Ok(Feed::Exit(code)) => { pending_exit = Some(code); break; }
+            ...
+        }
+    }
+    // 2. 网格 reflow（alacritty_terminal）
+    if terminal.resize(cols, rows) {
+        // 3. 再通知 PTY/SSH 新尺寸
+        backend.resize(cols, rows);
+    }
+    // 4. 立即发布一帧
+    publish_now();
+}
+```
+
+要点：
+
+- **先消化已到达的输出，再 resize**。旧尺寸下产生的字节按旧宽度解析，避免把半行按新宽度重新折行。
+- **网格 resize 与 PTY resize 在同一线程、同一顺序**。不存在“客户端已经变宽、服务端还在发旧宽度字节”的第二个模拟器。
+- **不重放**。没有快照、没有 `reset()`、没有“把 ANSI 快照写给前端”。画面来自当前网格的完整帧。
+- **不丢字节**。输出队列满时 PTY/SSH 反压，而不是丢包；UI 帧可以丢，字节不可以。
+
+## Frame 契约
+
+`Frame` 是一次完整、不可变的视口快照：
+
+- `cols` / `rows`；
+- 每个 cell 的字符、组合字符、fg/bg、粗体/斜体/下划线/删除线/反显/隐藏、宽字符标记；
+- 光标位置、形状、可见性；
+- 标题、display offset、history size、模式位；
+- `generation` 单调递增。
+
+UI 不做增量 patch，也不假设两帧之间的差异。这样即使 UI 掉帧、窗口被遮挡、tab 切换，下一次绘制一定是正确画面。
+
+## 线程模型
+
+| 线程 | 职责 | 不做 |
+| --- | --- | --- |
+| GPUI 主线程 | 窗口、输入、绘制 Frame | 不解析 ANSI、不持有 VT |
+| session actor | 唯一写 Terminal；命令/字节排序；发布帧 | 不阻塞在 UI 上 |
+| PTY reader | `read()` → `Feed::Bytes` | 不改 Terminal |
+| PTY waiter | `wait()` → `Feed::Exit` | 不改 Terminal |
+| Tokio worker | SSH 连接/认证/通道读写 | 不改 Terminal |
+| UI wake task | 取 latest frame → `cx.notify()` | 不解析字节 |
+
+背压：
+
+- actor 的 feed 队列无界，但 PTY 读取线程只有 64 KiB buffer；actor 慢时，OS pipe 满，子进程自然被阻塞，不会无限占内存。
+- 帧是 latest-wins，UI 慢不会积压帧，只会错过中间画面。
+
+## SSH
+
+`hive-ssh::connect`：
+
+1. `russh::client::connect`，`ClientHandler::check_server_key` 读 `~/.ssh/known_hosts`；
+   - 已知且匹配 → 接受；
+   - 已知但变化 → 拒绝（`KeyChanged`）；
+   - 未知 + `accept_unknown_host_key` → 追加后接受；
+   - 未知且未授权 → 拒绝，并给出 SHA256 指纹。
+2. 认证：password 或 private key（支持 passphrase；RSA 自动协商 hash）。
+3. `channel_open_session` → `request_pty("xterm-256color", cols, rows)` → `request_shell`。
+4. `spawn_stream` 创建 session actor 和 `StreamPeer`。
+5. Tokio task 循环 `select!`：
+   - `StreamCommand::Write` → `channel.data_bytes`；
+   - `StreamCommand::Resize` → `channel.window_change`；
+   - `StreamCommand::Close` → 关闭通道；
+   - `channel.wait()` → `Feed::Bytes` / `Feed::Exit`。
+
+SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令，没有终端状态复制。
+
+## 测试策略
+
+- **纯核心测试**：`hive-term` 不启动 PTY，直接用编号文本 + 连续 resize 断言每个 token 恰好出现一次。
+- **本地 PTY 测试**：`hive-session` 启动真实 ConPTY 进程，验证输出到达 Frame。
+- **SSH 端到端**：`hive-ssh/tests/ssh_e2e.rs` 在进程内起 `russh` server，真实走 TCP、host key、公钥认证、PTY、shell、数据回显，最终在 Frame 里看到 `ECHO:hello`。
+- **UI 冒烟**：Windows 上实际启动窗口并截图（见 `docs/overview.png` / `docs/ssh.png`）。
+
+## 后续扩展点
+
+- **split pane**：布局树放在 `apps/desktop`，每个 pane 仍是一个独立 `TerminalView` + `SessionHandle`；终端层不需要改。
+- **选择/搜索**：在 `hive-term` 里基于 `alacritty_terminal` 的 selection API 生成选区，Frame 增加 selection 字段。
+- **Agent 状态**：在 actor 的字节入口旁挂 OSC 扫描器，把状态作为 `SessionEvent` 发布，不影响 VT。
+- **文件树/编辑器/Git**：直接走本地文件系统或 SFTP，不需要 PTY 通道。
+- **替换终端内核**：`hive-term` 的公开 API 是 `feed/resize/frame`，可以在不改 UI 的情况下换成 Ghostty 的 `libghostty-vt`。
