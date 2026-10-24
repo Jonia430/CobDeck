@@ -22,7 +22,8 @@
 | 原生编辑器（单 tab、保存、冲突、图片/二进制） | ✅ | `app.rs` editor |
 | 编辑器多 tab / 新建/重命名/删除文件 | ⏳ | `hive-fs` + UI |
 | 全文搜索 / 命令面板 / 路径插入 | ⏳ | `hive-search` + UI |
-| Git（status/diff/stage/unstage/commit/discard/hunks） | ⏳ | `hive-git` |
+| Git（status/stage/unstage/commit/discard/diff） | ✅ | `hive-git` + right dock |
+| Git hunk stage / branch switch / fetch/pull/push / log | ⏳ | `hive-git` |
 | Settings / 快捷键录制 / 中英文 | ⏳ | `hive-config` + locales |
 | SSH 远程文件 / Git / 搜索 / Agent | ⏳ | `SshControl` + `WorkspaceFs` |
 

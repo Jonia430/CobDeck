@@ -38,6 +38,11 @@ impl TextField {
         &self.value
     }
 
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.value.clear();
+        cx.notify();
+    }
+
     pub fn focus(&self, window: &mut Window) {
         window.focus(&self.focus);
     }

@@ -55,6 +55,7 @@ hive-deck/
 │   ├── hive-layout/             # tab、递归 split、ratio、序列化
 │   ├── hive-workspace/          # workspace 列表、root 校验、state.json
 │   ├── hive-fs/                 # workspace 相对路径、原子写、etag、文件树数据
+│   ├── hive-git/                # status/diff/stage/unstage/commit/discard
 │   ├── hive-term/               # 纯终端核心：VT、颜色、Frame、按键编码
 │   ├── hive-session/            # 单写者 actor、本地 PTY、stream 传输桥
 │   └── hive-ssh/                # SSH 连接、认证、PTY/shell、known_hosts
@@ -142,6 +143,7 @@ cargo run -p hive-deck
 - 左侧 **WORKSPACES**：一个 workspace 就是一个本地目录；`+` 添加目录，点击切换，`×` 移除。每个 workspace 有独立的 tab/窗格/会话；新建 shell 从 workspace 根目录启动；
 - 左侧 **AGENTS** 会扫描 PATH 并列出已安装 Agent；点击即在新 tab 中启动。仓库自带 `Hive Demo`（`target/debug/hive-demo.exe`），不调用模型，用来演示 `working → waiting → idle` 状态；
 - 右侧 **FILES** 是当前 workspace 的文件树：点目录展开、点文件在 **EDITOR** 中打开；支持隐藏文件、刷新、文本编辑、`Ctrl+S` 保存、外部修改冲突提示、图片/二进制只读预览；`Ctrl+Shift+E` 折叠/展开右侧栏；
+- 右侧 **GIT** 显示分支、ahead/behind、staged/changes；逐文件 `+` stage、`−` unstage、`↺` discard，支持 stage all/unstage all、commit 和点击文件查看 unified diff；
 - 会话状态来自 OSC 7501/133 + 输出/静默启发式：`starting / working / thinking / waiting / blocked / idle / exited / error`，会显示在侧栏、窗格标题和状态栏；
 - 拖动分隔条调整比例，双击分隔条恢复 50%；
 - 标签/窗格标题双击改名；
@@ -185,11 +187,12 @@ cargo test --workspace
 
 这一版先把“原生终端 + 本地/SSH + resize 正确性”跑通，旧版的工作台能力还没有全部迁移：
 
-- 还没有编辑器多 tab、文件新建/重命名/删除、全文搜索、Git 面板；
+- 还没有编辑器多 tab、文件新建/重命名/删除、全文搜索；
+- Git 还没有 hunk 级 stage、分支切换、fetch/pull/push、历史提交列表；
 - 还没有布局/窗口尺寸持久化；workspace 列表已保存到用户配置目录（不可写时回退到可执行文件旁的 `.hive-deck/state.json`）；
 - 还没有终端内文本选择/搜索；复制目前是“复制可见区域”；
 - 还没有 TUI 鼠标上报、IME 预编辑、sixel/kitty graphics；
-- 还没有 Agent 自定义设置/管理界面、Git 面板；
+- 还没有 Agent 自定义设置/管理界面；
 - SSH 还没有 Agent 认证、SFTP、多跳 ProxyJump；
 - 还没有安装包、签名、自动更新；
 - Linux/macOS 的 GPUI 构建尚未在真实机器上回归。

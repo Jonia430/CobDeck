@@ -16,6 +16,7 @@ use hive_agent::{
     resolve_registry,
 };
 use hive_fs::{Entry, EntryKind, FileContent, FsError, LocalFs};
+use hive_git::{GitRepo, GitStatus};
 use hive_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use hive_session::{SessionConfig, SessionHandle, SessionKind, spawn_local};
 use hive_ssh::{SshAuth, SshConfig};
@@ -77,6 +78,7 @@ struct FileTreeState {
 enum DockTab {
     Files,
     Editor,
+    Git,
 }
 
 #[derive(Clone, Debug)]
@@ -98,6 +100,7 @@ struct OpenFile {
     binary: bool,
     image: bool,
     truncated: bool,
+    read_only: bool,
     cursor: usize,
     error: Option<String>,
     conflict: Option<ConflictState>,
@@ -118,6 +121,32 @@ impl OpenFile {
             binary: content.binary,
             image: content.image,
             truncated: content.truncated,
+            read_only: false,
+            cursor: 0,
+            error: None,
+            conflict: None,
+            close_confirm: false,
+        }
+    }
+
+    fn from_diff(path: &str, diff: hive_git::GitDiff) -> Self {
+        Self {
+            path: if diff.staged {
+                format!("diff (staged): {path}")
+            } else {
+                format!("diff: {path}")
+            },
+            abs_path: PathBuf::new(),
+            original: diff.text.clone(),
+            text: diff.text,
+            etag: String::new(),
+            mtime: 0,
+            size: 0,
+            language: "diff".to_string(),
+            binary: false,
+            image: false,
+            truncated: diff.truncated,
+            read_only: true,
             cursor: 0,
             error: None,
             conflict: None,
@@ -205,6 +234,10 @@ pub struct HiveApp {
     dock_tab: DockTab,
     open_file: Option<OpenFile>,
     editor_focus: gpui::FocusHandle,
+    git: Option<GitRepo>,
+    git_status: Option<GitStatus>,
+    git_error: Option<String>,
+    git_message: Entity<TextField>,
 }
 
 impl HiveApp {
@@ -225,6 +258,7 @@ impl HiveApp {
             busy: false,
         };
         let editor_focus = cx.focus_handle();
+        let git_message = cx.new(|cx| TextField::new("", "commit message", false, cx));
         let mut app = Self {
             layout: Layout::new(),
             panes: HashMap::new(),
@@ -250,6 +284,10 @@ impl HiveApp {
             dock_tab: DockTab::Files,
             open_file: None,
             editor_focus,
+            git: None,
+            git_status: None,
+            git_error: None,
+            git_message,
         };
         app.spawn_local_tab(window, cx);
         app.sync_workspace_fs();
@@ -944,6 +982,111 @@ impl HiveApp {
             .active_root()
             .and_then(|root| LocalFs::new(root).ok());
         self.reload_tree();
+        self.sync_git();
+    }
+
+    fn sync_git(&mut self) {
+        let Some(root) = self.workspaces.active_root() else {
+            self.git = None;
+            self.git_status = None;
+            self.git_error = Some("no workspace".to_string());
+            return;
+        };
+        match GitRepo::new(root) {
+            Ok(repo) => {
+                self.git_status = repo.status().ok();
+                self.git_error = match self.git_status {
+                    Some(_) => None,
+                    None => Some("could not read git status".to_string()),
+                };
+                self.git = Some(repo);
+            }
+            Err(error) => {
+                self.git = None;
+                self.git_status = None;
+                self.git_error = Some(error.to_string());
+            }
+        }
+    }
+
+    fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        if let Some(repo) = self.git.as_ref() {
+            match repo.status() {
+                Ok(status) => {
+                    self.git_status = Some(status);
+                    self.git_error = None;
+                }
+                Err(error) => self.git_error = Some(error.to_string()),
+            }
+        }
+        cx.notify();
+    }
+
+    fn git_stage(&mut self, path: String, cx: &mut Context<Self>) {
+        if let Some(repo) = self.git.as_ref() {
+            if let Err(error) = repo.stage(&[path]) {
+                self.git_error = Some(error.to_string());
+            }
+        }
+        self.refresh_git(cx);
+    }
+
+    fn git_unstage(&mut self, path: String, cx: &mut Context<Self>) {
+        if let Some(repo) = self.git.as_ref() {
+            if let Err(error) = repo.unstage(&[path]) {
+                self.git_error = Some(error.to_string());
+            }
+        }
+        self.refresh_git(cx);
+    }
+
+    fn git_discard(&mut self, path: String, cx: &mut Context<Self>) {
+        if let Some(repo) = self.git.as_ref() {
+            if let Err(error) = repo.discard(&[path]) {
+                self.git_error = Some(error.to_string());
+            }
+        }
+        self.refresh_git(cx);
+    }
+
+    fn git_stage_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(repo) = self.git.as_ref() {
+            if let Err(error) = repo.stage_all() {
+                self.git_error = Some(error.to_string());
+            }
+        }
+        self.refresh_git(cx);
+    }
+
+    fn git_unstage_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(repo) = self.git.as_ref() {
+            if let Err(error) = repo.unstage_all() {
+                self.git_error = Some(error.to_string());
+            }
+        }
+        self.refresh_git(cx);
+    }
+
+    fn git_commit(&mut self, cx: &mut Context<Self>) {
+        let message = self.git_message.read(cx).value().trim().to_string();
+        if message.is_empty() {
+            self.git_error = Some("commit message is empty".to_string());
+            cx.notify();
+            return;
+        }
+        let result = self
+            .git
+            .as_ref()
+            .ok_or_else(|| "not a git repository".to_string())
+            .and_then(|repo| repo.commit(&message).map_err(|error| error.to_string()));
+        match result {
+            Ok(_) => {
+                self.git_message.update(cx, |field, cx| field.clear(cx));
+                self.git_error = None;
+            }
+            Err(error) => self.git_error = Some(error),
+        }
+        self.refresh_git(cx);
     }
 
     fn reload_tree(&mut self) {
@@ -1010,11 +1153,29 @@ impl HiveApp {
         cx.notify();
     }
 
+    fn open_diff(&mut self, path: &str, staged: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = self.git.as_ref() else {
+            self.git_error = Some("not a git repository".to_string());
+            cx.notify();
+            return;
+        };
+        match repo.diff(path, staged) {
+            Ok(diff) => {
+                self.open_file = Some(OpenFile::from_diff(path, diff));
+                self.dock_tab = DockTab::Editor;
+                self.show_dock = true;
+                window.focus(&self.editor_focus);
+            }
+            Err(error) => self.git_error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
     fn save_open_file(&mut self, force: bool, cx: &mut Context<Self>) {
         let Some(file) = self.open_file.as_mut() else {
             return;
         };
-        if file.binary {
+        if file.binary || file.read_only {
             return;
         }
         let Some(fs) = self.fs.as_ref() else {
@@ -1085,7 +1246,7 @@ impl HiveApp {
         let Some(file) = self.open_file.as_mut() else {
             return;
         };
-        if file.binary {
+        if file.binary || file.read_only {
             return;
         }
         match keystroke.key.as_str() {
@@ -1204,12 +1365,21 @@ impl HiveApp {
 
     fn render_dock(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let editor_tab_active = self.dock_tab == DockTab::Editor;
+        let git_tab_active = self.dock_tab == DockTab::Git;
         let has_editor = self.open_file.is_some();
         let files_active = self.dock_tab == DockTab::Files;
-        let width = if editor_tab_active { 560.0 } else { 280.0 };
+        let width = if editor_tab_active {
+            560.0
+        } else if git_tab_active {
+            320.0
+        } else {
+            280.0
+        };
 
         let body = if editor_tab_active {
             self.render_editor(cx)
+        } else if git_tab_active {
+            self.render_git(cx)
         } else {
             let mut rows = Vec::new();
             self.render_file_nodes(&self.file_tree.nodes, 0, &mut rows, cx);
@@ -1360,6 +1530,22 @@ impl HiveApp {
                             })
                             .child("EDITOR"),
                     )
+                    .child(
+                        div()
+                            .id("dock-git")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(rgba(if git_tab_active { TEXT } else { MUTED }))
+                            .when(git_tab_active, |this| this.bg(rgba(0x1a2330)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.dock_tab = DockTab::Git;
+                                this.refresh_git(cx);
+                            }))
+                            .child("GIT"),
+                    )
                     .child(div().flex_1())
                     .child(
                         div()
@@ -1377,6 +1563,290 @@ impl HiveApp {
                     ),
             )
             .child(body)
+            .into_any_element()
+    }
+
+    fn render_git(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(status) = self.git_status.as_ref() else {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgba(TEXT))
+                        .child("Git unavailable"),
+                )
+                .child(
+                    div().text_xs().text_color(rgba(MUTED)).child(
+                        self.git_error
+                            .clone()
+                            .unwrap_or_else(|| "not a git repository".to_string()),
+                    ),
+                )
+                .into_any_element();
+        };
+
+        let branch = status.branch.clone();
+        let ahead = status.ahead;
+        let behind = status.behind;
+        let staged: Vec<_> = status.staged().cloned().collect();
+        let unstaged: Vec<_> = status.unstaged().cloned().collect();
+        let mut rows: Vec<AnyElement> = Vec::new();
+
+        rows.push(
+            div()
+                .px_2()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(rgba(BORDER))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_sm()
+                        .text_color(rgba(TEXT))
+                        .child(format!("⑂ {branch}")),
+                )
+                .when(ahead > 0, |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(ACCENT))
+                            .child(format!("↑{ahead}")),
+                    )
+                })
+                .when(behind > 0, |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(DANGER))
+                            .child(format!("↓{behind}")),
+                    )
+                })
+                .child(
+                    div()
+                        .id("git-refresh")
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgba(MUTED))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.refresh_git(cx);
+                        }))
+                        .child("↻"),
+                )
+                .into_any_element(),
+        );
+
+        rows.push(
+            div()
+                .px_2()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .text_color(rgba(MUTED))
+                .child(div().flex_1().child(format!("STAGED · {}", staged.len())))
+                .child(
+                    div()
+                        .id("git-unstage-all")
+                        .px_1()
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgba(TEXT)))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.git_unstage_all(cx);
+                        }))
+                        .child("unstage all"),
+                )
+                .into_any_element(),
+        );
+        for file in &staged {
+            let path = file.path.clone();
+            let open_path = file.path.clone();
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("git-staged-{}", file.path)))
+                    .px_3()
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.open_diff(&open_path, true, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(12.0))
+                            .text_xs()
+                            .text_color(rgba(git_label_color(&file.label)))
+                            .child(file.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .text_xs()
+                            .child(file.path.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("git-unstage-{}", file.path)))
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(MUTED))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(TEXT)))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.git_unstage(path.clone(), cx);
+                            }))
+                            .child("−"),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        rows.push(
+            div()
+                .px_2()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .text_color(rgba(MUTED))
+                .child(
+                    div()
+                        .flex_1()
+                        .child(format!("CHANGES · {}", unstaged.len())),
+                )
+                .child(
+                    div()
+                        .id("git-stage-all")
+                        .px_1()
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgba(TEXT)))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.git_stage_all(cx);
+                        }))
+                        .child("stage all"),
+                )
+                .into_any_element(),
+        );
+        for file in &unstaged {
+            let path = file.path.clone();
+            let discard_path = file.path.clone();
+            let open_path = file.path.clone();
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("git-changed-{}", file.path)))
+                    .px_3()
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.open_diff(&open_path, false, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(12.0))
+                            .text_xs()
+                            .text_color(rgba(git_label_color(&file.label)))
+                            .child(file.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .text_xs()
+                            .child(file.path.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("git-stage-{}", file.path)))
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(ACCENT))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.git_stage(path.clone(), cx);
+                            }))
+                            .child("+"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("git-discard-{}", file.path)))
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(MUTED))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(DANGER)))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.git_discard(discard_path.clone(), cx);
+                            }))
+                            .child("↺"),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let error = self.git_error.clone();
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .children(rows)
+            .child(div().flex_1())
+            .when(error.is_some(), |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(rgba(DANGER))
+                        .child(error.clone().unwrap_or_default()),
+                )
+            })
+            .child(
+                div()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(rgba(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(self.git_message.clone())
+                    .child(
+                        div()
+                            .id("git-commit")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(rgba(0x1d2a1c))
+                            .text_xs()
+                            .text_color(rgba(ACCENT))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.git_commit(cx);
+                            }))
+                            .child("Commit"),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -1414,21 +1884,23 @@ impl HiveApp {
                 file.size,
                 if dirty { " · modified" } else { "" }
             )))
-            .child(
-                div()
-                    .id("save-file")
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .text_xs()
-                    .text_color(rgba(ACCENT))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(0x1d2a1c)))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.save_open_file(false, cx);
-                    }))
-                    .child("Save"),
-            )
+            .when(!file.read_only, |this| {
+                this.child(
+                    div()
+                        .id("save-file")
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(rgba(ACCENT))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgba(0x1d2a1c)))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.save_open_file(false, cx);
+                        }))
+                        .child("Save"),
+                )
+            })
             .child(
                 div()
                     .id("close-file")
@@ -3119,6 +3591,17 @@ fn status_color(status: SessionStatus) -> u32 {
         SessionStatus::Idle => 0x8b95a5,
         SessionStatus::Exited => 0x667080,
         SessionStatus::Error => DANGER,
+    }
+}
+
+fn git_label_color(label: &str) -> u32 {
+    match label {
+        "A" => ACCENT,
+        "D" => DANGER,
+        "U" => DANGER,
+        "R" => 0x7cc4ff,
+        "C" => 0x7cc4ff,
+        _ => 0xf0b866,
     }
 }
 

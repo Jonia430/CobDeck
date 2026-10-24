@@ -2576,6 +2576,7 @@ dependencies = [
  "gpui",
  "hive-agent",
  "hive-fs",
+ "hive-git",
  "hive-layout",
  "hive-session",
  "hive-ssh",
@@ -2592,6 +2593,10 @@ dependencies = [
  "serde",
  "sha1",
 ]
+
+[[package]]
+name = "hive-git"
+version = "0.1.0"
 
 [[package]]
 name = "hive-layout"

@@ -4,6 +4,7 @@ members = [
     "apps/desktop",
     "crates/hive-agent",
     "crates/hive-fs",
+    "crates/hive-git",
     "crates/hive-layout",
     "crates/hive-term",
     "crates/hive-session",
@@ -42,6 +43,7 @@ hive-layout = { path = "crates/hive-layout" }
 hive-agent = { path = "crates/hive-agent" }
 hive-workspace = { path = "crates/hive-workspace" }
 hive-fs = { path = "crates/hive-fs" }
+hive-git = { path = "crates/hive-git" }
 
 [profile.dev]
 opt-level = 1
