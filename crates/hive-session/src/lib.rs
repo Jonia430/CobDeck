@@ -15,14 +15,6 @@ pub use actor::{
     StreamPeer, spawn_local, spawn_stream,
 };
 
-/// Whether a local shell gets Hive's colored prompt or keeps its own.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PromptStyle {
-    #[default]
-    Hive,
-    Off,
-}
-
 /// How to start a local session.
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
@@ -34,8 +26,6 @@ pub struct SessionConfig {
     pub cwd: Option<PathBuf>,
     /// Extra environment variables for the child only.
     pub env: Vec<(String, String)>,
-    /// Style the prompt for shells Hive knows how to integrate with.
-    pub prompt: PromptStyle,
     pub cols: u16,
     pub rows: u16,
     pub scrollback: usize,
@@ -50,7 +40,6 @@ impl Default for SessionConfig {
             args: Vec::new(),
             cwd: None,
             env: Vec::new(),
-            prompt: PromptStyle::Hive,
             cols: 100,
             rows: 30,
             scrollback: 10_000,

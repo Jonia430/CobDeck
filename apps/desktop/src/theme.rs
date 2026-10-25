@@ -7,7 +7,7 @@
 use std::sync::{LazyLock, RwLock};
 
 use gpui::Rgba;
-use hive_config::{TerminalTheme, Theme};
+use hive_config::Theme;
 use hive_term::{Palette as TerminalPalette, Rgb};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,193 +143,6 @@ impl ThemeSpec {
                 dim_background: Rgb::from_hex(mix(bg, panel, 0.50)),
             },
         }
-    }
-}
-
-/// A terminal-only color scheme. Unlike [`ThemeSpec`] these are complete
-/// palettes: the user may combine any terminal scheme with any UI theme.
-#[derive(Clone, Copy, Debug)]
-pub struct TerminalThemeSpec {
-    pub theme: TerminalTheme,
-    pub name: &'static str,
-    pub bg: u32,
-    pub fg: u32,
-    pub cursor: u32,
-    /// ANSI 0-15.
-    pub ansi: [u32; 16],
-}
-
-impl TerminalThemeSpec {
-    pub fn palette(&self) -> TerminalPalette {
-        TerminalPalette {
-            ansi: self.ansi.map(Rgb::from_hex),
-            foreground: Rgb::from_hex(self.fg),
-            background: Rgb::from_hex(self.bg),
-            cursor: Rgb::from_hex(self.cursor),
-            bright_foreground: Rgb::from_hex(self.fg),
-            dim_foreground: Rgb::from_hex(mix(self.fg, self.bg, 0.35)),
-            dim_background: Rgb::from_hex(mix(self.bg, self.fg, 0.08)),
-        }
-    }
-}
-
-/// Every terminal scheme except `FollowUi`, whose palette comes from the UI.
-pub const TERMINAL_CATALOG: [TerminalThemeSpec; 13] = [
-    TerminalThemeSpec {
-        theme: TerminalTheme::CatppuccinMocha,
-        name: "Catppuccin Mocha",
-        bg: 0x1e1e2e,
-        fg: 0xcdd6f4,
-        cursor: 0xf5e0dc,
-        ansi: [
-            0x45475a, 0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xf5c2e7, 0x94e2d5, 0xbac2de,
-            0x585b70, 0xf7aec2, 0xc2ecbf, 0xfcd682, 0xaeccfc, 0xf398da, 0xb1eae1, 0xa6adc8,
-        ],
-    },
-    TerminalThemeSpec {
-        theme: TerminalTheme::CatppuccinMacchiato,
-        name: "Catppuccin Macchiato",
-        bg: 0x24273a,
-        fg: 0xcad3f5,
-        cursor: 0xf4dbd6,
-        ansi: [
-            0x494d64, 0xed8796, 0xa6da95, 0xeed49f, 0x8aadf4, 0xf5bde6, 0x8bd5ca, 0xb8c0e0,
-            0x5b6078, 0xf2a7b2, 0xbde3b0, 0xf4e3c1, 0xadc5f7, 0xf493da, 0xa5ded6, 0xa5adcb,
-        ],
-    },
-    TerminalThemeSpec {
-        theme: TerminalTheme::CatppuccinFrappe,
-        name: "Catppuccin Frappé",
-        bg: 0x303446,
-        fg: 0xc6d0f5,
-        cursor: 0xf2d5cf,
-        ansi: [
-            0x51576d, 0xe78284, 0xa6d189, 0xe5c890, 0x8caaee, 0xf4b8e4, 0x81c8be, 0xb5bfe2,
-            0x626880, 0xeda0a2, 0xb9dba2, 0xecd7ae, 0xadc2f3, 0xf38ed8, 0x98d2ca, 0xa5adce,
-        ],
-    },
-    TerminalThemeSpec {
-        theme: TerminalTheme::CatppuccinLatte,
-        name: "Catppuccin Latte",
-        bg: 0xeff1f5,
-        fg: 0x4c4f69,
-        cursor: 0xdc8a78,
-        ansi: [
-            0x5c5f77, 0xd20f39, 0x40a02b, 0xdf8e1d, 0x1e66f5, 0xea76cb, 0x179299, 0xacb0be,
-            0x6c6f85, 0xe7103f, 0x46b02f, 0xe49931, 0x3878f6, 0xef95d7, 0x19a1a8, 0xdc8a78,
-        ],
-    },
-    TerminalThemeSpec {
-        theme: TerminalTheme::TokyoNight,
-        name: "Tokyo Night",
-        bg: 0x1a1b26,
-        fg: 0xc0caf5,
-        cursor: 0xc0caf5,
-        ansi: [
-            0x15161e, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xa9b1d6,
-            0x414868, 0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff, 0xc0caf5,
-        ],
-    },
-    TerminalThemeSpec {
-        theme: TerminalTheme::Nord,
-        name: "Nord",
-        bg: 0x2e3440,
-        fg: 0xd8dee9,
-        cursor: 0xeceff4,
-        ansi: [
-            0x3b4252, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x88c0d0, 0xe5e9f0,
-            0x596377, 0xbf616a, 0xa3be8c, 0xebcb8b, 0x81a1c1, 0xb48ead, 0x8fbcbb, 0xeceff4,
-        ],
-    },
-    TerminalThemeSpec {
-        theme: TerminalTheme::Dracula,
-        name: "Dracula",
-        bg: 0x282a36,
-        fg: 0xf8f8f2,
-        cursor: 0xf8f8f2,
-        ansi: [
-            0x21222c, 0xff5555, 0x50fa7b, 0xf1fa8c, 0xbd93f9, 0xff79c6, 0x8be9fd, 0xf8f8f2,
-            0x6272a4, 0xff6e6e, 0x69ff94, 0xffffa5, 0xd6acff, 0xff92df, 0xa4ffff, 0xffffff,
-        ],
-    },
-    TerminalThemeSpec {
-        theme: TerminalTheme::GruvboxDark,
-        name: "Gruvbox Dark",
-        bg: 0x282828,
-        fg: 0xebdbb2,
-        cursor: 0xebdbb2,
-        ansi: [
-            0x282828, 0xcc241d, 0x98971a, 0xd79921, 0x458588, 0xb16286, 0x689d6a, 0xa89984,
-            0x928374, 0xfb4934, 0xb8bb26, 0xfabd2f, 0x83a598, 0xd3869b, 0x8ec07c, 0xebdbb2,
-        ],
-    },
-    TerminalThemeSpec {
-        theme: TerminalTheme::RosePine,
-        name: "Rosé Pine",
-        bg: 0x191724,
-        fg: 0xe0def4,
-        cursor: 0xe0def4,
-        ansi: [
-            0x26233a, 0xeb6f92, 0x31748f, 0xf6c177, 0x9ccfd8, 0xc4a7e7, 0xebbcba, 0xe0def4,
-            0x6e6a86, 0xeb6f92, 0x31748f, 0xf6c177, 0x9ccfd8, 0xc4a7e7, 0xebbcba, 0xe0def4,
-        ],
-    },
-    TerminalThemeSpec {
-        theme: TerminalTheme::SolarizedDark,
-        name: "Solarized Dark",
-        bg: 0x002b36,
-        fg: 0x839496,
-        cursor: 0x93a1a1,
-        ansi: [
-            0x073642, 0xdc322f, 0x859900, 0xb58900, 0x268bd2, 0xd33682, 0x2aa198, 0xeee8d5,
-            0x002b36, 0xcb4b16, 0x586e75, 0x657b83, 0x839496, 0x6c71c4, 0x93a1a1, 0xfdf6e3,
-        ],
-    },
-    TerminalThemeSpec {
-        theme: TerminalTheme::SolarizedLight,
-        name: "Solarized Light",
-        bg: 0xfdf6e3,
-        fg: 0x657b83,
-        cursor: 0x657b83,
-        ansi: [
-            0x073642, 0xdc322f, 0x859900, 0xb58900, 0x268bd2, 0xd33682, 0x2aa198, 0xbbb5a2,
-            0x002b36, 0xcb4b16, 0x586e75, 0x657b83, 0x839496, 0x6c71c4, 0x93a1a1, 0xfdf6e3,
-        ],
-    },
-    TerminalThemeSpec {
-        theme: TerminalTheme::KanagawaWave,
-        name: "Kanagawa Wave",
-        bg: 0x1f1f28,
-        fg: 0xdcd7ba,
-        cursor: 0xdcd7ba,
-        ansi: [
-            0x090618, 0xc34043, 0x76946a, 0xc0a36e, 0x7e9cd8, 0x957fb8, 0x6a9589, 0xc8c093,
-            0x727169, 0xe82424, 0x98bb6c, 0xe6c384, 0x7fb4ca, 0x938aa9, 0x7aa89f, 0xdcd7ba,
-        ],
-    },
-    TerminalThemeSpec {
-        theme: TerminalTheme::OneLight,
-        name: "One Light",
-        bg: 0xf9f9f9,
-        fg: 0x2a2c33,
-        cursor: 0xbbbbbb,
-        ansi: [
-            0x000000, 0xde3e35, 0x3f953a, 0xd2b67c, 0x2f5af3, 0x950095, 0x3f953a, 0xbbbbbb,
-            0x000000, 0xde3e35, 0x3f953a, 0xd2b67c, 0x2f5af3, 0xa00095, 0x3f953a, 0xffffff,
-        ],
-    },
-];
-
-pub fn terminal_spec(theme: TerminalTheme) -> Option<&'static TerminalThemeSpec> {
-    TERMINAL_CATALOG.iter().find(|spec| spec.theme == theme)
-}
-
-/// The exact palette a terminal paints with. `FollowUi` derives from the UI
-/// theme; every other choice is independent and survives a UI theme switch.
-pub fn terminal_palette_for(theme: TerminalTheme, ui_theme: Theme) -> TerminalPalette {
-    match terminal_spec(theme) {
-        Some(spec) => spec.palette(),
-        None => spec(ui_theme).palette().terminal,
     }
 }
 
@@ -627,25 +440,20 @@ pub struct UiPalette {
 struct ActiveTheme {
     ui: UiPalette,
     terminal: TerminalPalette,
-    ui_theme: Theme,
-    terminal_theme: TerminalTheme,
 }
 
 impl ActiveTheme {
-    fn new(ui_theme: Theme, terminal_theme: TerminalTheme) -> Self {
-        let ui = spec(ui_theme).palette();
-        let terminal = terminal_palette_for(terminal_theme, ui_theme);
+    fn new(theme: Theme) -> Self {
+        let palette = spec(theme).palette();
         Self {
-            ui,
-            terminal,
-            ui_theme,
-            terminal_theme,
+            terminal: palette.terminal.clone(),
+            ui: palette,
         }
     }
 }
 
 static ACTIVE: LazyLock<RwLock<ActiveTheme>> =
-    LazyLock::new(|| RwLock::new(ActiveTheme::new(Theme::Hive, TerminalTheme::FollowUi)));
+    LazyLock::new(|| RwLock::new(ActiveTheme::new(Theme::Hive)));
 
 fn read() -> std::sync::RwLockReadGuard<'static, ActiveTheme> {
     ACTIVE
@@ -653,37 +461,12 @@ fn read() -> std::sync::RwLockReadGuard<'static, ActiveTheme> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Apply the saved pair at startup, or after an external settings edit.
-pub fn apply_theme(ui_theme: Theme, terminal_theme: TerminalTheme) {
+/// Apply a built-in theme to every subsequent paint. Cheap enough to call on a
+/// card click / hover preview.
+pub fn set_theme(theme: Theme) {
     *ACTIVE
         .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-        ActiveTheme::new(ui_theme, terminal_theme);
-}
-
-/// Switch the UI palette. An explicit terminal scheme stays in place; the
-/// default `FollowUi` scheme follows the new UI theme.
-pub fn set_theme(theme: Theme) {
-    let mut active = ACTIVE
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if active.ui_theme == theme {
-        return;
-    }
-    let terminal_theme = active.terminal_theme;
-    *active = ActiveTheme::new(theme, terminal_theme);
-}
-
-/// Switch the terminal palette without touching the UI.
-pub fn set_terminal_theme(theme: TerminalTheme) {
-    let mut active = ACTIVE
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if active.terminal_theme == theme {
-        return;
-    }
-    let ui_theme = active.ui_theme;
-    *active = ActiveTheme::new(ui_theme, theme);
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = ActiveTheme::new(theme);
 }
 
 pub fn terminal_palette() -> TerminalPalette {
@@ -808,43 +591,6 @@ mod tests {
             let palette = spec.palette();
             assert_eq!(palette.terminal.background, Rgb::from_hex(spec.bg));
             assert_eq!(palette.terminal.foreground, Rgb::from_hex(spec.text));
-        }
-    }
-
-    #[test]
-    fn every_terminal_scheme_resolves_and_has_readable_text() {
-        for theme in TerminalTheme::ALL {
-            let palette = terminal_palette_for(theme, Theme::Hive);
-            let background = rgb_u32(palette.background);
-            let foreground = rgb_u32(palette.foreground);
-            assert!(
-                contrast(foreground, background) >= 3.5,
-                "{theme:?} foreground is too close to its background"
-            );
-            if theme != TerminalTheme::FollowUi {
-                assert_eq!(terminal_spec(theme).expect("listed").theme, theme);
-            }
-        }
-    }
-
-    #[test]
-    fn follow_ui_derives_from_the_ui_theme_and_explicit_schemes_do_not() {
-        let along = terminal_palette_for(TerminalTheme::FollowUi, Theme::Dracula);
-        let dracula = spec(Theme::Dracula).palette();
-        assert_eq!(along.background, dracula.terminal.background);
-        assert_eq!(along.ansi, dracula.terminal.ansi);
-
-        let tokyo = terminal_palette_for(TerminalTheme::TokyoNight, Theme::Dracula);
-        assert_eq!(tokyo.background, Rgb::from_hex(0x1a1b26));
-        assert_ne!(tokyo.background, dracula.terminal.background);
-    }
-
-    #[test]
-    fn terminal_specs_are_unique() {
-        let mut seen = std::collections::HashSet::new();
-        for spec in TERMINAL_CATALOG {
-            assert!(seen.insert(spec.theme.key()), "duplicate {:?}", spec.theme);
-            assert!(!spec.name.is_empty());
         }
     }
 

@@ -46,9 +46,6 @@ impl TerminalView {
     pub fn new(session: Arc<SessionHandle>, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let meta = session.meta();
-        // The emulator resolves ANSI cells into bitmap colors, so it needs the
-        // active palette as soon as its actor exists.
-        session.set_palette(theme::terminal_palette());
 
         let frames = session.frames.clone();
         let wake = session.wake.clone();

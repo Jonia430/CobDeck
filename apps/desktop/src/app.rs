@@ -12,13 +12,13 @@ use gpui::{
     AnyElement, Bounds, ClickEvent, Context, CursorStyle, ElementInputHandler, Entity,
     EntityInputHandler, ExternalPaths, KeyDownEvent, MouseButton, MouseClickEvent, MouseDownEvent,
     PathPromptOptions, Pixels, Point, Render, Rgba, ScrollHandle, SharedString, UTF16Selection,
-    Window, WindowControlArea, canvas, div, px, relative, rgb,
+    Window, WindowControlArea, canvas, deferred, div, px, relative, rgb,
 };
 use hive_agent::{
     AgentDefinition, AgentHealth, AgentView, DiscoveryOptions, SessionStatus, ShellKind,
     discover_local, resolve_registry, tokenize_args, validate_definition,
 };
-use hive_config::{AppSettings, Language, ShellPrompt, TerminalTheme, Theme};
+use hive_config::{AppSettings, Language, Theme};
 use hive_fs::{Entry, EntryKind, FileContent, FsError, LocalFs};
 use hive_git::{
     GitCommit, GitDiff, GitFile, GitHunk, GitRepo, GitStatus, parse_branches, parse_hunks,
@@ -27,7 +27,7 @@ use hive_git::{
 use hive_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use hive_remote::{RemoteEntry, RemoteFile, RemoteFs, RemoteKind};
 use hive_search::SearchOptions;
-use hive_session::{PromptStyle, SessionConfig, SessionHandle, SessionKind, spawn_local};
+use hive_session::{SessionConfig, SessionHandle, SessionKind, spawn_local};
 use hive_ssh::{SshAuth, SshConfig, SshControl};
 use hive_workspace::WorkspaceSet;
 
@@ -167,7 +167,6 @@ enum DockTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsTab {
     General,
-    Terminal,
     Agents,
     Shortcuts,
     About,
@@ -671,6 +670,7 @@ pub struct HiveApp {
     settings_path: PathBuf,
     show_settings: bool,
     settings_tab: SettingsTab,
+    theme_menu_open: bool,
     new_tab_input: Option<Entity<TextField>>,
     recording_shortcut: Option<String>,
     last_window_size: Option<(f32, f32)>,
@@ -685,7 +685,7 @@ impl HiveApp {
         let stored_layouts = load_layout_store(&state_path);
         let settings_path = hive_config::settings_path(&state_path);
         let settings = AppSettings::load_or_default(&settings_path);
-        theme::apply_theme(settings.theme, settings.terminal_theme);
+        theme::set_theme(settings.theme);
 
         let ssh = SshForm {
             host: cx.new(|cx| TextField::new("", "hostname or IP", false, cx)),
@@ -770,6 +770,7 @@ impl HiveApp {
             settings_path,
             show_settings: false,
             settings_tab: SettingsTab::General,
+            theme_menu_open: false,
             new_tab_input: None,
             recording_shortcut: None,
             last_window_size: None,
@@ -973,7 +974,6 @@ impl HiveApp {
             cols: 100,
             rows: 28,
             label: String::new(),
-            prompt: prompt_style(self.settings.shell_prompt),
             ..SessionConfig::default()
         };
         self.spawn_pane_config(window, cx, config)
@@ -1340,7 +1340,9 @@ impl HiveApp {
         }
         if self.show_settings {
             if key == "escape" {
-                if self.custom_agent_form.is_some() {
+                if self.theme_menu_open {
+                    self.theme_menu_open = false;
+                } else if self.custom_agent_form.is_some() {
                     self.custom_agent_form = None;
                 } else {
                     self.close_settings(cx);
@@ -2333,44 +2335,31 @@ impl HiveApp {
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.show_settings = true;
         self.settings_tab = SettingsTab::General;
-        theme::apply_theme(self.settings.theme, self.settings.terminal_theme);
+        self.theme_menu_open = false;
+        theme::set_theme(self.settings.theme);
         cx.notify();
     }
 
     fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.show_settings = false;
+        self.theme_menu_open = false;
         cx.notify();
     }
 
     fn select_theme(&mut self, value: Theme, cx: &mut Context<Self>) {
         self.settings.theme = value;
+        self.theme_menu_open = false;
         theme::set_theme(value);
         self.save_settings();
         self.repaint_theme(cx);
     }
 
-    fn select_terminal_theme(&mut self, value: TerminalTheme, cx: &mut Context<Self>) {
-        self.settings.terminal_theme = value;
-        theme::set_terminal_theme(value);
-        self.save_settings();
-        self.repaint_theme(cx);
-    }
-
-    fn select_shell_prompt(&mut self, value: ShellPrompt, cx: &mut Context<Self>) {
-        self.settings.shell_prompt = value;
-        self.save_settings();
-        cx.notify();
-    }
-
     fn repaint_theme(&mut self, cx: &mut Context<Self>) {
-        let palette = theme::terminal_palette();
         for pane in self.panes.values() {
-            pane.session.set_palette(palette.clone());
             pane.view.update(cx, |_, cx| cx.notify());
         }
         for space in self.spaces.values() {
             for pane in space.panes.values() {
-                pane.session.set_palette(palette.clone());
                 pane.view.update(cx, |_, cx| cx.notify());
             }
         }
@@ -2552,7 +2541,6 @@ impl HiveApp {
                 cols: 100,
                 rows: 28,
                 label: pane.title.clone(),
-                prompt: prompt_style(self.settings.shell_prompt),
                 ..SessionConfig::default()
             };
             match spawn_local(config) {
@@ -7462,251 +7450,88 @@ impl HiveApp {
             })
     }
 
-    /// A compact card for one UI theme: name, accent and the colors a user
-    /// actually sees, without opening a dropdown for each one.
-    fn ui_theme_card(
-        &self,
-        spec: &'static theme::ThemeSpec,
-        selected: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let value = spec.theme;
-        let scheme = match spec.scheme {
-            theme::Scheme::Dark => self.tr("Dark", "深色"),
-            theme::Scheme::Light => self.tr("Light", "浅色"),
-        };
-        let swatches = [
-            spec.bg,
-            spec.panel,
-            spec.surface,
-            spec.accent,
-            spec.ansi[0],
-            spec.ansi[1],
-            spec.ansi[3],
-            spec.ansi[4],
-        ];
-        div()
-            .id(SharedString::from(format!("ui-theme-{}", value.key())))
-            .w(px(190.0))
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(rgba(if selected {
-                theme::accent_border()
-            } else {
-                theme::border_soft()
-            }))
-            .bg(rgba(if selected {
-                theme::accent_bg()
-            } else {
-                theme::panel_alt()
-            }))
-            .cursor_pointer()
-            .hover(|style| style.border_color(rgba(theme::accent_border())))
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                this.select_theme(value, cx);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_sm()
-                            .text_color(rgba(if selected {
-                                theme::accent()
-                            } else {
-                                theme::text()
-                            }))
-                            .child(spec.name),
-                    )
-                    .when(selected, |this| {
-                        this.child(div().text_xs().text_color(rgba(theme::accent())).child("✓"))
-                    }),
-            )
-            .child(
-                div().mt_1().flex().gap_1().children(
-                    swatches
-                        .into_iter()
-                        .map(|color| div().h(px(5.0)).flex_1().rounded_full().bg(rgba(color))),
-                ),
-            )
-            .child(
-                div()
-                    .mt_1()
-                    .text_xs()
-                    .text_color(rgba(theme::faint()))
-                    .child(scheme),
-            )
-            .into_any_element()
-    }
-
-    /// A terminal palette card, previewed with the same ANSI dots the terminal
-    /// paints. `FollowUi` reads the current UI theme.
-    fn terminal_theme_card(
-        &self,
-        value: TerminalTheme,
-        selected: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let palette = theme::terminal_palette_for(value, self.settings.theme);
-        let name = if value == TerminalTheme::FollowUi {
-            self.tr("Follow UI", "跟随界面")
-        } else {
-            theme::terminal_spec(value)
-                .map(|spec| spec.name)
-                .unwrap_or("Terminal")
-                .to_string()
-        };
-        let swatches = [
-            palette.background,
-            palette.ansi[1],
-            palette.ansi[2],
-            palette.ansi[3],
-            palette.ansi[4],
-            palette.ansi[5],
-            palette.ansi[6],
-            palette.foreground,
-        ];
-        div()
-            .id(SharedString::from(format!(
-                "terminal-theme-{}",
-                value.key()
-            )))
-            .w(px(190.0))
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(rgba(if selected {
-                theme::accent_border()
-            } else {
-                theme::border_soft()
-            }))
-            .bg(rgba(if selected {
-                theme::accent_bg()
-            } else {
-                theme::panel_alt()
-            }))
-            .cursor_pointer()
-            .hover(|style| style.border_color(rgba(theme::accent_border())))
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                this.select_terminal_theme(value, cx);
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .size(px(24.0))
-                            .rounded_sm()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(rgba(color_hex(palette.background)))
-                            .text_xs()
-                            .text_color(rgba(color_hex(palette.foreground)))
-                            .child("Aa"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_sm()
-                            .text_color(rgba(if selected {
-                                theme::accent()
-                            } else {
-                                theme::text()
-                            }))
-                            .child(name),
-                    )
-                    .when(selected, |this| {
-                        this.child(div().text_xs().text_color(rgba(theme::accent())).child("✓"))
-                    }),
-            )
-            .child(
-                div()
-                    .mt_1()
-                    .flex()
-                    .gap_1()
-                    .children(swatches.into_iter().map(|color| {
-                        div()
-                            .h(px(5.0))
-                            .flex_1()
-                            .rounded_full()
-                            .bg(rgba(color_hex(color)))
-                    })),
-            )
-            .into_any_element()
-    }
-
-    /// A fake shell in the selected palette; the error and success lines make
-    /// the ANSI colors explicit before a terminal is opened.
-    fn terminal_palette_preview(&self) -> AnyElement {
-        let palette =
-            theme::terminal_palette_for(self.settings.terminal_theme, self.settings.theme);
-        let bg = color_hex(palette.background);
-        let line = |color: hive_term::Rgb, text: &'static str| {
-            div().text_color(rgba(color_hex(color))).child(text)
-        };
-        div()
-            .w_full()
-            .rounded_md()
-            .border_1()
-            .border_color(rgba(theme::border()))
-            .bg(rgba(bg))
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .font_family("Cascadia Mono")
-            .text_size(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(line(palette.ansi[14], "user"))
-                    .child(line(palette.ansi[12], "~/dev/hive-deck"))
-                    .child(line(palette.ansi[10], "main")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(line(palette.ansi[13], "❯ "))
-                    .child(line(palette.foreground, "cargo test"))
-                    .child(
-                        div()
-                            .ml_1()
-                            .w(px(7.0))
-                            .h(px(14.0))
-                            .bg(rgba(color_hex(palette.cursor))),
-                    ),
-            )
-            .child(line(palette.ansi[9], "error: this is how errors look"))
-            .into_any_element()
-    }
-
     fn settings_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let active = self.settings_tab;
+        let tab = |label: String, value: SettingsTab| {
+            div()
+                .id(SharedString::from(format!("settings-tab-{label}")))
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .text_xs()
+                .text_color(rgba(if active == value {
+                    theme::text()
+                } else {
+                    theme::muted()
+                }))
+                .when(active == value, |this| this.bg(rgba(theme::selected())))
+                .cursor_pointer()
+                .hover(|style| style.text_color(rgba(theme::text())))
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.settings_tab = value;
+                    this.theme_menu_open = false;
+                    cx.notify();
+                }))
+                .child(label)
+        };
+
         let body = match self.settings_tab {
             SettingsTab::General => {
                 let language = self.settings.language;
-                let mut rows = Vec::new();
-                for chunk in theme::CATALOG.chunks(3) {
-                    rows.push(
-                        div().flex().gap_2().children(
-                            chunk
-                                .iter()
-                                .map(|spec| {
-                                    self.ui_theme_card(spec, spec.theme == self.settings.theme, cx)
-                                })
-                                .collect::<Vec<_>>(),
-                        ),
+                let font_size = self.settings.font_size;
+                let current = theme::spec(self.settings.theme);
+                let menu_open = self.theme_menu_open;
+
+                let mut options = Vec::new();
+                for spec in &theme::CATALOG {
+                    let value = spec.theme;
+                    let selected = value == self.settings.theme;
+                    let scheme = match spec.scheme {
+                        theme::Scheme::Dark => self.tr("Dark", "深色"),
+                        theme::Scheme::Light => self.tr("Light", "浅色"),
+                    };
+                    options.push(
+                        div()
+                            .id(SharedString::from(format!("theme-option-{}", value.key())))
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(selected, |this| this.bg(rgba(theme::accent_bg())))
+                            .hover(|style| style.bg(rgba(theme::hover())))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.select_theme(value, cx);
+                            }))
+                            .child(div().size(px(8.0)).rounded_full().bg(rgba(spec.accent)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_sm()
+                                    .text_color(rgba(if selected {
+                                        theme::accent()
+                                    } else {
+                                        theme::text()
+                                    }))
+                                    .child(spec.name),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(theme::faint()))
+                                    .child(scheme),
+                            )
+                            .when(selected, |this| {
+                                this.child(
+                                    div().text_xs().text_color(rgba(theme::accent())).child("✓"),
+                                )
+                            })
+                            .into_any_element(),
                     );
                 }
+
                 div()
                     .flex()
                     .flex_col()
@@ -7726,6 +7551,7 @@ impl HiveApp {
                                         language == Language::En,
                                         cx.listener(|this, _event, _window, cx| {
                                             this.settings.language = Language::En;
+                                            this.theme_menu_open = false;
                                             this.save_settings();
                                             cx.notify();
                                         }),
@@ -7735,6 +7561,7 @@ impl HiveApp {
                                         language == Language::Zh,
                                         cx.listener(|this, _event, _window, cx| {
                                             this.settings.language = Language::Zh;
+                                            this.theme_menu_open = false;
                                             this.save_settings();
                                             cx.notify();
                                         }),
@@ -7743,186 +7570,92 @@ impl HiveApp {
                     )
                     .child(
                         div()
+                            .w(px(320.0))
                             .flex()
                             .flex_col()
-                            .gap_2()
-                            .child(field_label_string(self.tr("UI THEME", "界面主题")))
+                            .gap_1()
+                            .child(field_label_string(self.tr("THEME", "主题")))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(rgba(theme::faint()))
-                                    .child(self.tr(
-                                        "14 built-in palettes · applied immediately",
-                                        "14 套内置配色 · 点击立即生效",
-                                    )),
-                            )
-                            .children(rows),
-                    )
-                    .child(
-                        div().text_xs().text_color(rgba(theme::faint())).child(self.tr(
-                            "The UI theme also sets the default terminal colors; a separate terminal scheme below overrides them.",
-                            "界面主题同时决定默认终端配色；在「终端」里选择独立配色后会覆盖它。",
-                        )),
-                    )
-                    .into_any_element()
-            }
-            SettingsTab::Terminal => {
-                let font_size = self.settings.font_size;
-                let shell_prompt = self.settings.shell_prompt;
-                let mut rows = Vec::new();
-                for chunk in TerminalTheme::ALL.chunks(3) {
-                    rows.push(
-                        div().flex().gap_2().children(
-                            chunk
-                                .iter()
-                                .map(|value| {
-                                    self.terminal_theme_card(
-                                        *value,
-                                        *value == self.settings.terminal_theme,
-                                        cx,
-                                    )
-                                })
-                                .collect::<Vec<_>>(),
-                        ),
-                    );
-                }
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(field_label_string(self.tr("TERMINAL THEME", "终端配色")))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgba(theme::faint()))
-                                    .child(self.tr(
-                                        "Independent from the UI · applies to every open terminal",
-                                        "与界面主题独立 · 所有已打开终端立即生效",
-                                    )),
-                            )
-                            .children(rows),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap_6()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(field_label_string(
-                                        self.tr("TERMINAL FONT SIZE", "终端字号"),
-                                    ))
+                                    .relative()
+                                    .w_full()
                                     .child(
                                         div()
+                                            .id("theme-select")
+                                            .w_full()
+                                            .h(px(32.0))
+                                            .px_3()
                                             .flex()
                                             .items_center()
-                                            .gap_3()
+                                            .gap_2()
+                                            .rounded_md()
+                                            .bg(rgba(theme::input_bg()))
+                                            .border_1()
+                                            .border_color(rgba(if menu_open {
+                                                theme::accent_border()
+                                            } else {
+                                                theme::border_strong()
+                                            }))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgba(theme::hover())))
+                                            .on_click(cx.listener(
+                                                |this, _event, _window, cx| {
+                                                    this.theme_menu_open =
+                                                        !this.theme_menu_open;
+                                                    cx.notify();
+                                                },
+                                            ))
                                             .child(
                                                 div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .rounded_md()
-                                                    .border_1()
-                                                    .border_color(rgba(theme::border_strong()))
-                                                    .bg(rgba(theme::input_bg()))
-                                                    .child(stepper_button(
-                                                        "font-smaller",
-                                                        "−",
-                                                        cx.listener(
-                                                            |this, _event, _window, cx| {
-                                                                this.settings.font_size =
-                                                                    (this.settings.font_size
-                                                                        - 1.0)
-                                                                        .max(10.0);
-                                                                this.apply_font_size(cx);
-                                                                this.save_settings();
-                                                                cx.notify();
-                                                            },
-                                                        ),
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .w(px(58.0))
-                                                            .text_center()
-                                                            .text_sm()
-                                                            .text_color(rgba(theme::text()))
-                                                            .child(format!("{font_size:.0} px")),
-                                                    )
-                                                    .child(stepper_button(
-                                                        "font-larger",
-                                                        "+",
-                                                        cx.listener(
-                                                            |this, _event, _window, cx| {
-                                                                this.settings.font_size =
-                                                                    (this.settings.font_size
-                                                                        + 1.0)
-                                                                        .min(22.0);
-                                                                this.apply_font_size(cx);
-                                                                this.save_settings();
-                                                                cx.notify();
-                                                            },
-                                                        ),
-                                                    )),
+                                                    .size(px(8.0))
+                                                    .rounded_full()
+                                                    .bg(rgba(current.accent)),
                                             )
                                             .child(
                                                 div()
-                                                    .font_family("Cascadia Mono")
-                                                    .text_size(px(font_size))
-                                                    .text_color(rgba(theme::text_secondary()))
-                                                    .child("Aa"),
+                                                    .flex_1()
+                                                    .text_sm()
+                                                    .text_color(rgba(theme::text()))
+                                                    .child(current.name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgba(theme::muted()))
+                                                    .child(if menu_open { "▴" } else { "▾" }),
                                             ),
-                                    ),
+                                    )
+                                    .when(menu_open, |this| {
+                                        this.child(deferred(
+                                            div()
+                                                .id("theme-menu")
+                                                .absolute()
+                                                .top(px(36.0))
+                                                .left_0()
+                                                .w_full()
+                                                .max_h(px(240.0))
+                                                .overflow_y_scroll()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(rgba(theme::border_strong()))
+                                                .bg(rgba(theme::panel()))
+                                                .p_1()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .children(options),
+                                        ))
+                                    }),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(field_label_string(
-                                        self.tr("SHELL PROMPT", "Shell 提示符"),
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap_2()
-                                            .child(seg_button(
-                                                self.tr("Hive colored", "Hive 彩色"),
-                                                shell_prompt == ShellPrompt::Hive,
-                                                cx.listener(|this, _event, _window, cx| {
-                                                    this.select_shell_prompt(
-                                                        ShellPrompt::Hive,
-                                                        cx,
-                                                    );
-                                                }),
-                                            ))
-                                            .child(seg_button(
-                                                self.tr("Keep shell", "跟随 Shell"),
-                                                shell_prompt == ShellPrompt::Off,
-                                                cx.listener(|this, _event, _window, cx| {
-                                                    this.select_shell_prompt(
-                                                        ShellPrompt::Off,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgba(theme::faint()))
-                                            .child(self.tr(
-                                                "New terminals only · PowerShell and Bash",
-                                                "仅对新终端生效 · 支持 PowerShell 与 Bash",
-                                            )),
-                                    ),
+                                    .text_xs()
+                                    .text_color(rgba(theme::faint()))
+                                    .child(format!(
+                                        "{} · {}",
+                                        self.tr("applied immediately", "选择后立即生效"),
+                                        self.tr("also recolors the terminal", "同时重设终端配色")
+                                    )),
                             ),
                     )
                     .child(
@@ -7930,14 +7663,67 @@ impl HiveApp {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label_string(self.tr("PREVIEW", "预览")))
-                            .child(self.terminal_palette_preview()),
+                            .child(field_label_string(self.tr("TERMINAL FONT SIZE", "终端字号")))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(rgba(theme::border_strong()))
+                                            .bg(rgba(theme::input_bg()))
+                                            .child(stepper_button(
+                                                "font-smaller",
+                                                "−",
+                                                cx.listener(|this, _event, _window, cx| {
+                                                    this.settings.font_size =
+                                                        (this.settings.font_size - 1.0).max(10.0);
+                                                    this.apply_font_size(cx);
+                                                    this.save_settings();
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .w(px(58.0))
+                                                    .text_center()
+                                                    .text_sm()
+                                                    .text_color(rgba(theme::text()))
+                                                    .child(format!("{font_size:.0} px")),
+                                            )
+                                            .child(stepper_button(
+                                                "font-larger",
+                                                "+",
+                                                cx.listener(|this, _event, _window, cx| {
+                                                    this.settings.font_size =
+                                                        (this.settings.font_size + 1.0).min(22.0);
+                                                    this.apply_font_size(cx);
+                                                    this.save_settings();
+                                                    cx.notify();
+                                                }),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family("Cascadia Mono")
+                                            .text_size(px(font_size))
+                                            .text_color(rgba(theme::text_secondary()))
+                                            .child("Aa hive-deck"),
+                                    ),
+                            ),
                     )
                     .child(
-                        div().text_xs().text_color(rgba(theme::faint())).child(self.tr(
-                            "Prompt colors come from the ANSI palette, so they switch with the theme.",
-                            "提示符使用 ANSI 颜色，会随终端配色一起变化。",
-                        )),
+                        div().text_xs().text_color(rgba(theme::faint())).child(
+                            self.tr(
+                                "UI language covers the main window, Settings, dialogs, files, editor, Git and SSH controls.",
+                                "界面语言覆盖主窗口、设置、对话框、文件树、编辑器、Git 与 SSH 控件。",
+                            ),
+                        ),
                     )
                     .into_any_element()
             }
@@ -8021,6 +7807,7 @@ impl HiveApp {
                             .cursor_pointer()
                             .hover(|style| style.text_color(rgba(theme::text())))
                             .on_click(cx.listener(|this, _event, window, cx| {
+                                this.theme_menu_open = false;
                                 this.open_custom_agent(window, cx);
                             }))
                             .child(self.tr("+ Register custom agent", "+ 注册自定义 Agent")),
@@ -8122,29 +7909,6 @@ impl HiveApp {
                 .into_any_element(),
         };
 
-        // Built after the body so the click listeners can borrow `cx` freely.
-        let tab = |label: String, value: SettingsTab| {
-            div()
-                .id(SharedString::from(format!("settings-tab-{label}")))
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .text_xs()
-                .text_color(rgba(if active == value {
-                    theme::text()
-                } else {
-                    theme::muted()
-                }))
-                .when(active == value, |this| this.bg(rgba(theme::selected())))
-                .cursor_pointer()
-                .hover(|style| style.text_color(rgba(theme::text())))
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.settings_tab = value;
-                    cx.notify();
-                }))
-                .child(label)
-        };
-
         div()
             .absolute()
             .top_0()
@@ -8157,7 +7921,7 @@ impl HiveApp {
             .child(
                 div()
                     .w(px(640.0))
-                    .max_h(px(740.0))
+                    .max_h(px(600.0))
                     .rounded_lg()
                     .bg(rgba(theme::panel()))
                     .border_1()
@@ -8197,7 +7961,6 @@ impl HiveApp {
                             .flex()
                             .gap_1()
                             .child(tab(self.tr("General", "通用"), SettingsTab::General))
-                            .child(tab(self.tr("Terminal", "终端"), SettingsTab::Terminal))
                             .child(tab(self.tr("Agents", "Agent"), SettingsTab::Agents))
                             .child(tab(self.tr("Shortcuts", "快捷键"), SettingsTab::Shortcuts))
                             .child(tab(self.tr("About", "关于"), SettingsTab::About)),
@@ -10027,10 +9790,6 @@ fn palette_commands(query: &str) -> Vec<PaletteItem> {
         .collect()
 }
 
-fn color_hex(color: hive_term::Rgb) -> u32 {
-    ((color.r as u32) << 16) | ((color.g as u32) << 8) | color.b as u32
-}
-
 fn parse_hex_color(value: &str) -> Option<u32> {
     let hex = value.strip_prefix('#')?;
     let expanded = match hex.len() {
@@ -10097,13 +9856,6 @@ fn stepper_button(
         })
         .on_click(on_click)
         .child(label)
-}
-
-fn prompt_style(prompt: ShellPrompt) -> PromptStyle {
-    match prompt {
-        ShellPrompt::Hive => PromptStyle::Hive,
-        ShellPrompt::Off => PromptStyle::Off,
-    }
 }
 
 fn default_user() -> String {

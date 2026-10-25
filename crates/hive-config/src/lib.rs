@@ -83,93 +83,6 @@ impl Theme {
     }
 }
 
-/// Terminal color schemes. They are independent from the UI theme so a light
-/// window can host a dark terminal and vice versa. `FollowUi` keeps the old
-/// behavior of deriving the terminal palette from the active UI theme.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TerminalTheme {
-    #[default]
-    FollowUi,
-    CatppuccinMocha,
-    CatppuccinMacchiato,
-    CatppuccinFrappe,
-    CatppuccinLatte,
-    TokyoNight,
-    Nord,
-    Dracula,
-    GruvboxDark,
-    RosePine,
-    SolarizedDark,
-    SolarizedLight,
-    KanagawaWave,
-    OneLight,
-}
-
-impl TerminalTheme {
-    pub const ALL: [Self; 14] = [
-        Self::FollowUi,
-        Self::CatppuccinMocha,
-        Self::CatppuccinMacchiato,
-        Self::CatppuccinFrappe,
-        Self::CatppuccinLatte,
-        Self::TokyoNight,
-        Self::Nord,
-        Self::Dracula,
-        Self::GruvboxDark,
-        Self::RosePine,
-        Self::SolarizedDark,
-        Self::SolarizedLight,
-        Self::KanagawaWave,
-        Self::OneLight,
-    ];
-
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::FollowUi => "follow-ui",
-            Self::CatppuccinMocha => "catppuccin-mocha",
-            Self::CatppuccinMacchiato => "catppuccin-macchiato",
-            Self::CatppuccinFrappe => "catppuccin-frappe",
-            Self::CatppuccinLatte => "catppuccin-latte",
-            Self::TokyoNight => "tokyo-night",
-            Self::Nord => "nord",
-            Self::Dracula => "dracula",
-            Self::GruvboxDark => "gruvbox-dark",
-            Self::RosePine => "rose-pine",
-            Self::SolarizedDark => "solarized-dark",
-            Self::SolarizedLight => "solarized-light",
-            Self::KanagawaWave => "kanagawa-wave",
-            Self::OneLight => "one-light",
-        }
-    }
-
-    pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|theme| theme.key() == key)
-    }
-}
-
-/// Whether a new local shell gets Hive's colored prompt, or keeps the prompt
-/// its own startup files install.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ShellPrompt {
-    #[default]
-    Hive,
-    Off,
-}
-
-/// Unknown terminal names keep the default, as UI theme names do above.
-fn deserialize_terminal_theme<'de, D>(deserializer: D) -> Result<TerminalTheme, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<String>::deserialize(deserializer)?;
-    Ok(value
-        .as_deref()
-        .and_then(TerminalTheme::from_key)
-        .unwrap_or_default())
-}
-
 /// Unknown or malformed theme names fall back to the default instead of
 /// invalidating the whole settings file (an old build may not know a newer
 /// theme).
@@ -199,10 +112,6 @@ pub struct AppSettings {
     pub language: Language,
     #[serde(default, deserialize_with = "deserialize_theme")]
     pub theme: Theme,
-    #[serde(default, deserialize_with = "deserialize_terminal_theme")]
-    pub terminal_theme: TerminalTheme,
-    #[serde(default)]
-    pub shell_prompt: ShellPrompt,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
     #[serde(default)]
@@ -244,8 +153,6 @@ impl Default for AppSettings {
         Self {
             language: Language::En,
             theme: Theme::Hive,
-            terminal_theme: TerminalTheme::FollowUi,
-            shell_prompt: ShellPrompt::Hive,
             font_size: default_font_size(),
             disabled_agents: Vec::new(),
             agents: Vec::new(),
@@ -364,8 +271,6 @@ mod tests {
     fn defaults_are_normalized() {
         let settings = AppSettings::default().normalize();
         assert_eq!(settings.theme, Theme::Hive);
-        assert_eq!(settings.terminal_theme, TerminalTheme::FollowUi);
-        assert_eq!(settings.shell_prompt, ShellPrompt::Hive);
         assert_eq!(settings.font_size, 14.0);
         assert_eq!(settings.sidebar_width, 248.0);
         assert_eq!(settings.editor_width, 580.0);
@@ -389,8 +294,6 @@ mod tests {
         let settings: AppSettings =
             serde_json::from_str(r#"{"language":"zh","font_size":15.0}"#).unwrap();
         assert_eq!(settings.theme, Theme::Hive);
-        assert_eq!(settings.terminal_theme, TerminalTheme::FollowUi);
-        assert_eq!(settings.shell_prompt, ShellPrompt::Hive);
         assert_eq!(settings.sidebar_width, 248.0);
         assert_eq!(settings.editor_width, 580.0);
         assert_eq!(settings.dock_width, 288.0);
@@ -421,41 +324,6 @@ mod tests {
             assert_eq!(Theme::from_key(theme.key()), Some(theme));
             assert_eq!(
                 serde_json::from_str::<Theme>(&json).unwrap(),
-                theme,
-                "serde and key() disagree for {json}"
-            );
-        }
-    }
-
-    #[test]
-    fn terminal_theme_and_prompt_roundtrip() {
-        let settings: AppSettings =
-            serde_json::from_str(r#"{"terminal_theme":"tokyo-night","shell_prompt":"off"}"#)
-                .unwrap();
-        assert_eq!(settings.terminal_theme, TerminalTheme::TokyoNight);
-        assert_eq!(settings.shell_prompt, ShellPrompt::Off);
-
-        let json = serde_json::to_string(&settings).unwrap();
-        assert!(json.contains("tokyo-night"));
-        assert!(json.contains("off"));
-
-        let old: AppSettings = serde_json::from_str(r#"{"theme":"nord"}"#).unwrap();
-        assert_eq!(old.terminal_theme, TerminalTheme::FollowUi);
-        assert_eq!(old.shell_prompt, ShellPrompt::Hive);
-
-        let future: AppSettings =
-            serde_json::from_str(r#"{"terminal_theme":"some-future-theme"}"#).unwrap();
-        assert_eq!(future.terminal_theme, TerminalTheme::FollowUi);
-    }
-
-    #[test]
-    fn every_terminal_theme_key_matches_its_serde_name() {
-        for theme in TerminalTheme::ALL {
-            let json = serde_json::to_string(&theme).unwrap();
-            assert_eq!(json, format!("\"{}\"", theme.key()));
-            assert_eq!(TerminalTheme::from_key(theme.key()), Some(theme));
-            assert_eq!(
-                serde_json::from_str::<TerminalTheme>(&json).unwrap(),
                 theme,
                 "serde and key() disagree for {json}"
             );
