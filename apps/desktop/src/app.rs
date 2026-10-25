@@ -1,7 +1,7 @@
 //! The application shell: workspaces sidebar, tabs, recursive split panes and
 //! the SSH connection form.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,8 +19,8 @@ use hive_agent::{
 use hive_config::{AppSettings, Language, Theme};
 use hive_fs::{Entry, EntryKind, FileContent, FsError, LocalFs};
 use hive_git::{
-    GitCommit, GitDiff, GitHunk, GitRepo, GitStatus, parse_branches, parse_hunks, parse_log,
-    parse_status,
+    GitCommit, GitDiff, GitFile, GitHunk, GitRepo, GitStatus, parse_branches, parse_hunks,
+    parse_log, parse_status,
 };
 use hive_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use hive_remote::{RemoteEntry, RemoteFile, RemoteFs, RemoteKind};
@@ -439,6 +439,7 @@ enum ContextMenuTarget {
     Tab(String),
     Pane { tab_id: String, pane_id: String },
     Files { remote: bool },
+    GitCommit,
 }
 
 struct ContextMenuState {
@@ -455,6 +456,78 @@ struct SidebarSession {
     status: SessionStatus,
     kind: String,
     active: bool,
+}
+
+enum GitTreeRow<'a> {
+    Dir {
+        depth: usize,
+        name: String,
+        key: String,
+        count: usize,
+        collapsed: bool,
+    },
+    File {
+        depth: usize,
+        name: String,
+        file: &'a GitFile,
+    },
+}
+
+fn git_tree_rows<'a>(
+    files: &[&'a GitFile],
+    section: &str,
+    collapsed: &HashSet<String>,
+) -> Vec<GitTreeRow<'a>> {
+    let mut rows = Vec::new();
+    collect_git_tree_rows(files, "", 0, section, collapsed, &mut rows);
+    rows
+}
+
+fn collect_git_tree_rows<'a>(
+    files: &[&'a GitFile],
+    prefix: &str,
+    depth: usize,
+    section: &str,
+    collapsed: &HashSet<String>,
+    rows: &mut Vec<GitTreeRow<'a>>,
+) {
+    let mut dirs: BTreeMap<&str, Vec<&'a GitFile>> = BTreeMap::new();
+    let mut direct: Vec<&'a GitFile> = Vec::new();
+    for file in files {
+        let rest = file.path.strip_prefix(prefix).unwrap_or(file.path.as_str());
+        if let Some((head, tail)) = rest.split_once('/') {
+            if !head.is_empty() && !tail.is_empty() {
+                dirs.entry(head).or_default().push(*file);
+                continue;
+            }
+        }
+        direct.push(*file);
+    }
+    for (name, group) in dirs {
+        let key = format!("{section}:{prefix}{name}");
+        let is_collapsed = collapsed.contains(&key);
+        rows.push(GitTreeRow::Dir {
+            depth,
+            name: name.to_string(),
+            key,
+            count: group.len(),
+            collapsed: is_collapsed,
+        });
+        if !is_collapsed {
+            let child_prefix = format!("{prefix}{name}/");
+            collect_git_tree_rows(&group, &child_prefix, depth + 1, section, collapsed, rows);
+        }
+    }
+    direct.sort_by(|a, b| a.path.cmp(&b.path));
+    for file in direct {
+        let name = file
+            .path
+            .rsplit('/')
+            .next()
+            .unwrap_or(file.path.as_str())
+            .to_string();
+        rows.push(GitTreeRow::File { depth, name, file });
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -571,6 +644,11 @@ pub struct HiveApp {
     git_branches: Vec<String>,
     git_log: Vec<GitCommit>,
     show_branches: bool,
+    git_staged_open: bool,
+    git_changes_open: bool,
+    git_graph_open: bool,
+    git_tree_view: bool,
+    git_tree_collapsed: HashSet<String>,
     remote_git: Option<RemoteGit>,
     remote_git_generation: u64,
     hunks: Option<HunkView>,
@@ -588,6 +666,7 @@ pub struct HiveApp {
     show_settings: bool,
     settings_tab: SettingsTab,
     theme_menu_open: bool,
+    new_tab_input: Option<Entity<TextField>>,
     recording_shortcut: Option<String>,
     last_window_size: Option<(f32, f32)>,
     last_window_save: Instant,
@@ -663,6 +742,11 @@ impl HiveApp {
             git_branches: Vec::new(),
             git_log: Vec::new(),
             show_branches: false,
+            git_staged_open: true,
+            git_changes_open: true,
+            git_graph_open: true,
+            git_tree_view: true,
+            git_tree_collapsed: HashSet::new(),
             remote_git: None,
             remote_git_generation: 0,
             hunks: None,
@@ -680,6 +764,7 @@ impl HiveApp {
             show_settings: false,
             settings_tab: SettingsTab::General,
             theme_menu_open: false,
+            new_tab_input: None,
             recording_shortcut: None,
             last_window_size: None,
             last_window_save: Instant::now() - Duration::from_secs(1),
@@ -792,6 +877,15 @@ impl HiveApp {
     }
 
     fn spawn_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.spawn_local_tab_named(None, window, cx)
+    }
+
+    fn spawn_local_tab_named(
+        &mut self,
+        name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let cwd = self
             .workspaces
             .active_root()
@@ -799,10 +893,9 @@ impl HiveApp {
             .or_else(|| std::env::current_dir().ok());
         match self.spawn_local_pane(window, cx, cwd) {
             Ok(pane_id) => {
-                let title = self
-                    .panes
-                    .get(&pane_id)
-                    .map(|pane| pane.title.clone())
+                let title = name
+                    .filter(|name| !name.trim().is_empty())
+                    .or_else(|| self.panes.get(&pane_id).map(|pane| pane.title.clone()))
                     .unwrap_or_else(|| "shell".to_string());
                 let tab_id = self.next_id("t");
                 self.layout
@@ -819,6 +912,48 @@ impl HiveApp {
                 false
             }
         }
+    }
+
+    fn next_tab_name(&self) -> String {
+        let used: std::collections::HashSet<&str> = self
+            .layout
+            .tabs
+            .iter()
+            .map(|tab| tab.title.as_str())
+            .collect();
+        let mut number = 1usize;
+        loop {
+            let candidate = number.to_string();
+            if !used.contains(candidate.as_str()) {
+                return candidate;
+            }
+            number += 1;
+        }
+    }
+
+    fn open_new_tab_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default_name = self.next_tab_name();
+        let input =
+            cx.new(|cx| TextField::new(default_name, "tab name", false, cx).select_all_on_type());
+        input.read(cx).focus(window);
+        self.new_tab_input = Some(input);
+        cx.notify();
+    }
+
+    fn commit_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.new_tab_input.clone() else {
+            return;
+        };
+        let typed = input.read(cx).value().trim().to_string();
+        let name = if typed.is_empty() {
+            self.next_tab_name()
+        } else {
+            typed
+        };
+        if self.spawn_local_tab_named(Some(name), window, cx) {
+            self.new_tab_input = None;
+        }
+        cx.notify();
     }
 
     fn spawn_local_pane(
@@ -1087,6 +1222,19 @@ impl HiveApp {
             cx.notify();
             return;
         }
+
+        if self.new_tab_input.is_some() {
+            if key == "escape" {
+                self.new_tab_input = None;
+                cx.stop_propagation();
+                cx.notify();
+            } else if key == "enter" {
+                self.commit_new_tab(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
         if !self.prefix_active {
             if let Some(action) = self.single_shortcut_action(keystroke) {
                 self.execute_shortcut(&action, window, cx);
@@ -1332,6 +1480,14 @@ impl HiveApp {
         };
         let max_x = (viewport_width - menu_width).max(8.0);
         let max_y = (viewport_height - menu_height).max(8.0);
+        // The commit split button sits on the right edge of the dock. Anchor its
+        // dropdown under the arrow (right-aligned) instead of letting the clamp
+        // shove it far to the left.
+        let x = if matches!(&target, ContextMenuTarget::GitCommit) {
+            (x - menu_width).max(8.0)
+        } else {
+            x
+        };
         self.context_menu = Some(ContextMenuState {
             x: x.clamp(8.0, max_x),
             y: y.clamp(8.0, max_y),
@@ -1644,6 +1800,22 @@ impl HiveApp {
                             cx.notify();
                         }
                     },
+                    cx,
+                ));
+            }
+            ContextMenuTarget::GitCommit => {
+                items.push(self.context_item(
+                    "ctx-git-commit",
+                    self.tr("Commit", "提交"),
+                    false,
+                    |this, _window, cx| this.git_commit(cx),
+                    cx,
+                ));
+                items.push(self.context_item(
+                    "ctx-git-commit-push",
+                    self.tr("Commit & Push", "提交并推送"),
+                    false,
+                    |this, _window, cx| this.git_commit_and_push(cx),
                     cx,
                 ));
             }
@@ -5023,32 +5195,181 @@ impl HiveApp {
                     .border_color(rgba(theme::border()))
                     .child(files_button)
                     .child(git_button)
-                    .child(div().flex_1())
-                    .when(self.show_dock, |this| {
-                        this.child(
-                            div()
-                                .id("rail-close")
-                                .w(px(38.0))
-                                .h(px(32.0))
-                                .rounded_md()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .text_color(rgba(theme::muted()))
-                                .cursor_pointer()
-                                .hover(|style| {
-                                    style
-                                        .bg(rgba(theme::hover()))
-                                        .text_color(rgba(theme::text()))
-                                })
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.show_dock = false;
-                                    cx.notify();
-                                }))
-                                .child("×"),
-                        )
-                    }),
+                    .child(div().flex_1()),
+            )
+            .into_any_element()
+    }
+
+    fn git_file_row(
+        &self,
+        file: &GitFile,
+        staged: bool,
+        depth: usize,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let path = file.path.clone();
+        let open_path = file.path.clone();
+        let hunk_path = file.path.clone();
+        let discard_path = file.path.clone();
+        let label = file.label.clone();
+        let display = name.to_string();
+        let section = if staged { "staged" } else { "changed" };
+        let mut row = div()
+            .id(SharedString::from(format!("git-{section}-{}", file.path)))
+            .pl(px(8.0 + depth as f32 * 14.0))
+            .pr_2()
+            .h(px(22.0))
+            .flex()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(theme::hover())))
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                this.open_diff(&open_path, staged, window, cx);
+            }))
+            .child(
+                div()
+                    .w(px(12.0))
+                    .text_xs()
+                    .text_color(rgba(git_label_color(&label)))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .text_xs()
+                    .text_color(rgba(theme::text()))
+                    .child(display),
+            );
+        if staged {
+            row = row
+                .child(
+                    div()
+                        .id(SharedString::from(format!("git-unstage-{}", file.path)))
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgba(theme::muted()))
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgba(theme::text())))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.git_unstage(path.clone(), cx);
+                        }))
+                        .child("−"),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("git-hunks-{}", file.path)))
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgba(theme::muted()))
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgba(theme::text())))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.open_hunks(hunk_path.clone(), true, cx);
+                        }))
+                        .child("▤"),
+                );
+        } else {
+            row = row
+                .child(
+                    div()
+                        .id(SharedString::from(format!("git-stage-{}", file.path)))
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgba(theme::accent()))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.git_stage(path.clone(), cx);
+                        }))
+                        .child("+"),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "git-hunks-changed-{}",
+                            file.path
+                        )))
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgba(theme::muted()))
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgba(theme::text())))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.open_hunks(hunk_path.clone(), false, cx);
+                        }))
+                        .child("▤"),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("git-discard-{}", file.path)))
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgba(theme::muted()))
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgba(theme::danger())))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.git_discard(discard_path.clone(), cx);
+                        }))
+                        .child("↺"),
+                );
+        }
+        row.into_any_element()
+    }
+
+    fn git_folder_row(
+        &self,
+        depth: usize,
+        name: &str,
+        key: &str,
+        count: usize,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key_for_click = key.to_string();
+        let display = name.to_string();
+        div()
+            .id(SharedString::from(format!("git-tree-{key}")))
+            .pl(px(6.0 + depth as f32 * 14.0))
+            .pr_2()
+            .h(px(22.0))
+            .flex()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(theme::hover())))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                if !this.git_tree_collapsed.remove(&key_for_click) {
+                    this.git_tree_collapsed.insert(key_for_click.clone());
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(12.0))
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(if collapsed { "▸" } else { "▾" }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .text_xs()
+                    .text_color(rgba(theme::text_secondary()))
+                    .child(display),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(theme::faint()))
+                    .child(count.to_string()),
             )
             .into_any_element()
     }
@@ -5080,107 +5401,130 @@ impl HiveApp {
         let branch = status.branch.clone();
         let ahead = status.ahead;
         let behind = status.behind;
-        let staged: Vec<_> = status.staged().cloned().collect();
-        let unstaged: Vec<_> = status.unstaged().cloned().collect();
-        let mut rows: Vec<AnyElement> = Vec::new();
+        let staged: Vec<GitFile> = status.staged().cloned().collect();
+        let unstaged: Vec<GitFile> = status.unstaged().cloned().collect();
+        let tree_view = self.git_tree_view;
+        let staged_open = self.git_staged_open;
+        let changes_open = self.git_changes_open;
+        let graph_open = self.git_graph_open;
 
-        rows.push(
-            div()
-                .px_2()
-                .py_1()
-                .flex()
-                .items_center()
-                .gap_2()
-                .border_b_1()
-                .border_color(rgba(theme::border()))
-                .child(
+        let top = div()
+            .px_2()
+            .py_1()
+            .flex()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(rgba(theme::border()))
+            .child(
+                div()
+                    .id("git-branch")
+                    .flex_1()
+                    .text_sm()
+                    .text_color(rgba(theme::text()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.show_branches = !this.show_branches;
+                        cx.notify();
+                    }))
+                    .child(format!("⑂ {branch}")),
+            )
+            .when(ahead > 0, |this| {
+                this.child(
                     div()
-                        .id("git-branch")
-                        .flex_1()
-                        .text_sm()
-                        .text_color(rgba(theme::text()))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.show_branches = !this.show_branches;
-                            cx.notify();
-                        }))
-                        .child(format!("⑂ {branch}")),
-                )
-                .when(ahead > 0, |this| {
-                    this.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(theme::accent()))
-                            .child(format!("↑{ahead}")),
-                    )
-                })
-                .when(behind > 0, |this| {
-                    this.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(theme::danger()))
-                            .child(format!("↓{behind}")),
-                    )
-                })
-                .child(
-                    div()
-                        .id("git-fetch")
-                        .px_1()
                         .text_xs()
-                        .text_color(rgba(theme::muted()))
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(theme::text())))
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.git_remote(GitRemote::Fetch, cx);
-                        }))
-                        .child("F"),
+                        .text_color(rgba(theme::accent()))
+                        .child(format!("↑{ahead}")),
                 )
-                .child(
+            })
+            .when(behind > 0, |this| {
+                this.child(
                     div()
-                        .id("git-pull")
-                        .px_1()
                         .text_xs()
-                        .text_color(rgba(theme::muted()))
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(theme::text())))
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.git_remote(GitRemote::Pull, cx);
-                        }))
-                        .child("P"),
+                        .text_color(rgba(theme::danger()))
+                        .child(format!("↓{behind}")),
                 )
-                .child(
-                    div()
-                        .id("git-push")
-                        .px_1()
-                        .text_xs()
-                        .text_color(rgba(theme::muted()))
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(theme::text())))
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.git_remote(GitRemote::Push, cx);
-                        }))
-                        .child("↑"),
-                )
-                .child(
-                    div()
-                        .id("git-refresh")
-                        .px_1()
-                        .text_xs()
-                        .text_color(rgba(theme::muted()))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.refresh_git(cx);
-                        }))
-                        .child("↻"),
-                )
-                .into_any_element(),
-        );
+            })
+            .child(
+                div()
+                    .id("git-view-toggle")
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgba(if tree_view {
+                        theme::accent()
+                    } else {
+                        theme::muted()
+                    }))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgba(theme::text())))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.git_tree_view = !this.git_tree_view;
+                        cx.notify();
+                    }))
+                    .child(if tree_view {
+                        format!("⊞ {}", self.tr("tree", "树形"))
+                    } else {
+                        format!("☰ {}", self.tr("list", "列表"))
+                    }),
+            )
+            .child(
+                div()
+                    .id("git-fetch")
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgba(theme::text())))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.git_remote(GitRemote::Fetch, cx);
+                    }))
+                    .child("F"),
+            )
+            .child(
+                div()
+                    .id("git-pull")
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgba(theme::text())))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.git_remote(GitRemote::Pull, cx);
+                    }))
+                    .child("P"),
+            )
+            .child(
+                div()
+                    .id("git-push")
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgba(theme::text())))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.git_remote(GitRemote::Push, cx);
+                    }))
+                    .child("↑"),
+            )
+            .child(
+                div()
+                    .id("git-refresh")
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.refresh_git(cx);
+                    }))
+                    .child("↻"),
+            );
 
+        let mut branches: Vec<AnyElement> = Vec::new();
         if self.show_branches {
             for candidate in &self.git_branches {
                 let is_current = candidate == &branch;
                 let candidate_name = candidate.clone();
-                rows.push(
+                branches.push(
                     div()
                         .id(SharedString::from(format!("git-branch-{candidate}")))
                         .px_3()
@@ -5214,108 +5558,97 @@ impl HiveApp {
             }
         }
 
-        rows.push(
-            div()
-                .px_2()
-                .py_1()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_xs()
-                .text_color(rgba(theme::muted()))
-                .child(div().flex_1().child(format!(
-                    "{} · {}",
-                    self.tr("STAGED", "已暂存"),
-                    staged.len()
-                )))
-                .child(
-                    div()
-                        .id("git-unstage-all")
-                        .px_1()
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(theme::text())))
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.git_unstage_all(cx);
-                        }))
-                        .child(self.tr("unstage all", "全部取消暂存")),
-                )
-                .into_any_element(),
-        );
-        for file in &staged {
-            let path = file.path.clone();
-            let open_path = file.path.clone();
-            let hunk_path = file.path.clone();
-            rows.push(
+        let mut changes: Vec<AnyElement> = Vec::new();
+        changes.extend(branches);
+
+        if !staged.is_empty() {
+            changes.push(
                 div()
-                    .id(SharedString::from(format!("git-staged-{}", file.path)))
-                    .px_3()
-                    .h(px(22.0))
+                    .id("git-staged-header")
+                    .px_2()
+                    .py_1()
                     .flex()
                     .items_center()
                     .gap_1()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgba(theme::hover())))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.open_diff(&open_path, true, window, cx);
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.git_staged_open = !this.git_staged_open;
+                        cx.notify();
                     }))
+                    .child(div().w(px(12.0)).child(if staged_open { "▾" } else { "▸" }))
+                    .child(div().flex_1().child(format!(
+                        "{} · {}",
+                        self.tr("STAGED CHANGES", "已暂存的更改"),
+                        staged.len()
+                    )))
                     .child(
                         div()
-                            .w(px(12.0))
-                            .text_xs()
-                            .text_color(rgba(git_label_color(&file.label)))
-                            .child(file.label.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .text_xs()
-                            .child(file.path.clone()),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("git-unstage-{}", file.path)))
+                            .id("git-unstage-all")
                             .px_1()
-                            .text_xs()
-                            .text_color(rgba(theme::muted()))
                             .cursor_pointer()
                             .hover(|style| style.text_color(rgba(theme::text())))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                            .on_click(cx.listener(|this, _event, _window, cx| {
                                 cx.stop_propagation();
-                                this.git_unstage(path.clone(), cx);
+                                this.git_unstage_all(cx);
                             }))
-                            .child("−"),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("git-hunks-{}", file.path)))
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(theme::muted()))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(theme::text())))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.open_hunks(hunk_path.clone(), true, cx);
-                            }))
-                            .child("▤"),
+                            .child(self.tr("unstage all", "全部取消暂存")),
                     )
                     .into_any_element(),
             );
+            if staged_open {
+                if tree_view {
+                    let files: Vec<&GitFile> = staged.iter().collect();
+                    for row in git_tree_rows(&files, "staged", &self.git_tree_collapsed) {
+                        match row {
+                            GitTreeRow::Dir {
+                                depth,
+                                name,
+                                key,
+                                count,
+                                collapsed,
+                            } => changes.push(
+                                self.git_folder_row(depth, &name, &key, count, collapsed, cx),
+                            ),
+                            GitTreeRow::File { depth, name, file } => {
+                                changes.push(self.git_file_row(file, true, depth, &name, cx));
+                            }
+                        }
+                    }
+                } else {
+                    for file in &staged {
+                        changes.push(self.git_file_row(file, true, 0, &file.path, cx));
+                    }
+                }
+            }
         }
 
-        rows.push(
+        changes.push(
             div()
+                .id("git-changes-header")
                 .px_2()
                 .py_1()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap_1()
                 .text_xs()
                 .text_color(rgba(theme::muted()))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgba(theme::hover())))
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.git_changes_open = !this.git_changes_open;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .w(px(12.0))
+                        .child(if changes_open { "▾" } else { "▸" }),
+                )
                 .child(div().flex_1().child(format!(
                     "{} · {}",
-                    self.tr("CHANGES", "未暂存"),
+                    self.tr("CHANGES", "更改"),
                     unstaged.len()
                 )))
                 .child(
@@ -5325,112 +5658,66 @@ impl HiveApp {
                         .cursor_pointer()
                         .hover(|style| style.text_color(rgba(theme::text())))
                         .on_click(cx.listener(|this, _event, _window, cx| {
+                            cx.stop_propagation();
                             this.git_stage_all(cx);
                         }))
                         .child(self.tr("stage all", "全部暂存")),
                 )
                 .into_any_element(),
         );
-        for file in &unstaged {
-            let path = file.path.clone();
-            let discard_path = file.path.clone();
-            let open_path = file.path.clone();
-            let hunk_path = file.path.clone();
-            rows.push(
-                div()
-                    .id(SharedString::from(format!("git-changed-{}", file.path)))
-                    .px_3()
-                    .h(px(22.0))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(theme::hover())))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.open_diff(&open_path, false, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .w(px(12.0))
-                            .text_xs()
-                            .text_color(rgba(git_label_color(&file.label)))
-                            .child(file.label.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .text_xs()
-                            .child(file.path.clone()),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("git-stage-{}", file.path)))
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(theme::accent()))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.git_stage(path.clone(), cx);
-                            }))
-                            .child("+"),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "git-hunks-changed-{}",
-                                file.path
-                            )))
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(theme::muted()))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(theme::text())))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.open_hunks(hunk_path.clone(), false, cx);
-                            }))
-                            .child("▤"),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("git-discard-{}", file.path)))
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(theme::muted()))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(theme::danger())))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.git_discard(discard_path.clone(), cx);
-                            }))
-                            .child("↺"),
-                    )
-                    .into_any_element(),
-            );
+        if changes_open {
+            if unstaged.is_empty() {
+                changes.push(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_xs()
+                        .text_color(rgba(theme::faint()))
+                        .child(self.tr("No changes", "没有更改"))
+                        .into_any_element(),
+                );
+            } else if tree_view {
+                let files: Vec<&GitFile> = unstaged.iter().collect();
+                for row in git_tree_rows(&files, "changed", &self.git_tree_collapsed) {
+                    match row {
+                        GitTreeRow::Dir {
+                            depth,
+                            name,
+                            key,
+                            count,
+                            collapsed,
+                        } => changes
+                            .push(self.git_folder_row(depth, &name, &key, count, collapsed, cx)),
+                        GitTreeRow::File { depth, name, file } => {
+                            changes.push(self.git_file_row(file, false, depth, &name, cx));
+                        }
+                    }
+                }
+            } else {
+                for file in &unstaged {
+                    changes.push(self.git_file_row(file, false, 0, &file.path, cx));
+                }
+            }
         }
 
-        if !self.git_log.is_empty() {
-            rows.push(
+        let mut graph_rows: Vec<AnyElement> = Vec::new();
+        if self.git_log.is_empty() {
+            graph_rows.push(
                 div()
-                    .px_2()
-                    .py_1()
+                    .px_3()
+                    .py_2()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
-                    .child(format!(
-                        "{} · {}",
-                        self.tr("RECENT", "最近提交"),
-                        self.git_log.len()
-                    ))
+                    .text_color(rgba(theme::faint()))
+                    .child(self.tr("No commits", "没有提交"))
                     .into_any_element(),
             );
+        } else {
             for commit in &self.git_log {
                 let hash = commit.hash.clone();
                 let hash_for_click = hash.clone();
                 let subject = commit.subject.clone();
                 let date = commit.date.clone();
-                rows.push(
+                graph_rows.push(
                     div()
                         .id(SharedString::from(format!("git-commit-{hash}")))
                         .px_3()
@@ -5443,6 +5730,13 @@ impl HiveApp {
                         .on_click(cx.listener(move |this, _event, window, cx| {
                             this.open_commit(hash_for_click.clone(), window, cx);
                         }))
+                        .child(
+                            div()
+                                .w(px(8.0))
+                                .text_xs()
+                                .text_color(rgba(theme::accent()))
+                                .child("●"),
+                        )
                         .child(
                             div()
                                 .w(px(54.0))
@@ -5464,12 +5758,47 @@ impl HiveApp {
             }
         }
 
+        let graph_header = div()
+            .id("git-graph-header")
+            .px_2()
+            .py_1()
+            .border_t_1()
+            .border_color(rgba(theme::border()))
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .text_color(rgba(theme::muted()))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(theme::hover())))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.git_graph_open = !this.git_graph_open;
+                cx.notify();
+            }))
+            .child(div().w(px(12.0)).child(if graph_open { "▾" } else { "▸" }))
+            .child(div().flex_1().child(format!(
+                "{} · {}",
+                self.tr("GRAPH", "提交图"),
+                self.git_log.len()
+            )))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(theme::faint()))
+                    .child(if graph_open {
+                        self.tr("collapse", "收起")
+                    } else {
+                        self.tr("expand", "展开")
+                    }),
+            );
+
         let error = self.git_error.clone();
         div()
             .flex_1()
             .flex()
             .flex_col()
             .overflow_hidden()
+            .child(top)
             .child(
                 div()
                     .p_2()
@@ -5482,20 +5811,22 @@ impl HiveApp {
                     .child(
                         div()
                             .flex()
-                            .gap_2()
+                            .h(px(30.0))
+                            .w_full()
+                            .overflow_hidden()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgba(theme::accent_border_strong()))
+                            .bg(rgba(theme::accent_bg()))
                             .child(
                                 div()
                                     .id("git-commit")
                                     .flex_1()
-                                    .px_2()
-                                    .py_1()
+                                    .h_full()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded_sm()
-                                    .bg(rgba(theme::accent_bg()))
-                                    .border_1()
-                                    .border_color(rgba(theme::accent_border_strong()))
+                                    .gap_1()
                                     .text_xs()
                                     .text_color(rgba(theme::accent()))
                                     .cursor_pointer()
@@ -5503,33 +5834,41 @@ impl HiveApp {
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.git_commit(cx);
                                     }))
-                                    .child(self.tr("✓ Commit", "✓ 提交")),
+                                    .child("✓")
+                                    .child(self.tr("Commit", "提交")),
                             )
                             .child(
                                 div()
-                                    .id("git-commit-push")
-                                    .flex_1()
-                                    .px_2()
-                                    .py_1()
+                                    .w(px(1.0))
+                                    .h_full()
+                                    .bg(rgba(theme::accent_border_strong())),
+                            )
+                            .child(
+                                div()
+                                    .id("git-commit-menu")
+                                    .w(px(30.0))
+                                    .h_full()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded_sm()
-                                    .bg(rgba(theme::input_bg()))
-                                    .border_1()
-                                    .border_color(rgba(theme::border()))
                                     .text_xs()
-                                    .text_color(rgba(theme::text()))
+                                    .text_color(rgba(theme::accent()))
                                     .cursor_pointer()
-                                    .hover(|style| {
-                                        style
-                                            .bg(rgba(theme::selected()))
-                                            .text_color(rgba(theme::accent()))
-                                    })
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.git_commit_and_push(cx);
-                                    }))
-                                    .child(self.tr("Commit & Push", "提交并推送")),
+                                    .hover(|style| style.bg(rgba(theme::accent_hover())))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_context_menu(
+                                                ContextMenuTarget::GitCommit,
+                                                f32::from(event.position.x),
+                                                f32::from(event.position.y),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child("▾"),
                             ),
                     ),
             )
@@ -5541,8 +5880,21 @@ impl HiveApp {
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .children(rows),
+                    .children(changes),
             )
+            .child(graph_header)
+            .when(graph_open, |this| {
+                this.child(
+                    div()
+                        .id("git-graph-scroll")
+                        .flex_shrink_0()
+                        .max_h(px(220.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .children(graph_rows),
+                )
+            })
             .when(error.is_some(), |this| {
                 this.child(
                     div()
@@ -6546,7 +6898,7 @@ impl HiveApp {
                             .text_color(rgba(theme::text()))
                     })
                     .on_click(cx.listener(|this, _event, window, cx| {
-                        this.spawn_local_tab(window, cx);
+                        this.open_new_tab_dialog(window, cx);
                     }))
                     .child("+"),
             )
@@ -8367,6 +8719,103 @@ impl HiveApp {
             .into_any_element()
     }
 
+    fn new_tab_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(input) = self.new_tab_input.clone() else {
+            return div().into_any_element();
+        };
+        let default_name = self.next_tab_name();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::overlay())
+            .child(
+                div()
+                    .w(px(440.0))
+                    .rounded_lg()
+                    .bg(rgba(theme::panel()))
+                    .border_1()
+                    .border_color(rgba(theme::border_strong()))
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(self.tr("New tab", "新建标签")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .child(self.tr(
+                                "Name this tab. Press Enter to create it.",
+                                "给标签起个名字，按 Enter 创建。",
+                            )),
+                    )
+                    .child(field_label_string(self.tr("TAB NAME", "标签名称")))
+                    .child(input)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(theme::faint()))
+                            .child(format!(
+                                "{}: {default_name}",
+                                self.tr("default name", "默认名称")
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("new-tab-cancel")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgba(theme::input_bg()))
+                                    .border_1()
+                                    .border_color(rgba(theme::border_soft()))
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgba(theme::hover_strong())))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.new_tab_input = None;
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("Cancel", "取消")),
+                            )
+                            .child(
+                                div()
+                                    .id("new-tab-create")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgba(theme::accent_bg()))
+                                    .border_1()
+                                    .border_color(rgba(theme::accent_border()))
+                                    .text_sm()
+                                    .text_color(rgba(theme::accent()))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgba(theme::accent_hover())))
+                                    .on_click(cx.listener(|this, _event, window, cx| {
+                                        this.commit_new_tab(window, cx);
+                                    }))
+                                    .child(self.tr("Create", "创建")),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn workspace_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(input) = self.workspace_input.clone() else {
             return div().into_any_element();
@@ -8516,6 +8965,7 @@ impl Render for HiveApp {
             .workspace_input
             .is_some()
             .then(|| self.workspace_modal(cx));
+        let new_tab_modal = self.new_tab_input.is_some().then(|| self.new_tab_modal(cx));
         let palette_modal = self.palette_open.then(|| self.palette_modal(cx));
         let file_dialog_modal = self
             .file_dialog
@@ -8595,6 +9045,7 @@ impl Render for HiveApp {
             .children(ssh_modal)
             .children(rename_modal)
             .children(workspace_modal)
+            .children(new_tab_modal)
             .children(file_dialog_modal)
             .children(hunk_modal)
             .children(settings_modal)
@@ -9108,5 +9559,74 @@ mod tests {
             EDITOR_PADDING + EDITOR_LINE_HEIGHT * 500.0,
         );
         assert_eq!(line_column_offset(text, line, column), text.len());
+    }
+
+    fn tree_file(path: &str) -> GitFile {
+        GitFile {
+            path: path.to_string(),
+            orig_path: None,
+            index: 'M',
+            worktree: ' ',
+            staged: true,
+            unstaged: false,
+            kind: "modified".to_string(),
+            label: "M".to_string(),
+        }
+    }
+
+    fn tree_labels(rows: &[GitTreeRow<'_>]) -> Vec<String> {
+        rows.iter()
+            .map(|row| match row {
+                GitTreeRow::Dir {
+                    depth,
+                    name,
+                    count,
+                    collapsed,
+                    ..
+                } => format!(
+                    "{}dir {name} ({count}){}",
+                    "  ".repeat(*depth),
+                    if *collapsed { " [x]" } else { "" }
+                ),
+                GitTreeRow::File { depth, name, .. } => {
+                    format!("{}file {name}", "  ".repeat(*depth))
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn git_tree_groups_paths_and_hides_collapsed_children() {
+        let files = [
+            tree_file("apps/desktop/src/ui/text_field.rs"),
+            tree_file("apps/desktop/src/app.rs"),
+            tree_file("Cargo.toml"),
+        ];
+        let refs: Vec<&GitFile> = files.iter().collect();
+        let rows = git_tree_rows(&refs, "changed", &HashSet::new());
+        assert_eq!(
+            tree_labels(&rows),
+            vec![
+                "dir apps (2)",
+                "  dir desktop (2)",
+                "    dir src (2)",
+                "      dir ui (1)",
+                "        file text_field.rs",
+                "      file app.rs",
+                "file Cargo.toml",
+            ]
+        );
+
+        let collapsed = HashSet::from(["changed:apps/desktop/src".to_string()]);
+        let rows = git_tree_rows(&refs, "changed", &collapsed);
+        assert_eq!(
+            tree_labels(&rows),
+            vec![
+                "dir apps (2)",
+                "  dir desktop (2)",
+                "    dir src (2) [x]",
+                "file Cargo.toml",
+            ]
+        );
     }
 }

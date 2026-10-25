@@ -13,6 +13,8 @@ pub struct TextField {
     placeholder: SharedString,
     masked: bool,
     focus: FocusHandle,
+    /// Treat the initial value as selected: the first edit replaces it.
+    select_all_on_type: bool,
 }
 
 impl TextField {
@@ -27,6 +29,20 @@ impl TextField {
             placeholder: placeholder.into(),
             masked,
             focus: cx.focus_handle(),
+            select_all_on_type: false,
+        }
+    }
+
+    /// Pre-select the initial value so typing replaces it, like a rename box.
+    pub fn select_all_on_type(mut self) -> Self {
+        self.select_all_on_type = true;
+        self
+    }
+
+    fn begin_edit(&mut self) {
+        if self.select_all_on_type {
+            self.value.clear();
+            self.select_all_on_type = false;
         }
     }
 
@@ -48,6 +64,7 @@ impl TextField {
         if keystroke.modifiers.control || keystroke.modifiers.platform {
             if keystroke.key == "v" {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.begin_edit();
                     self.value.push_str(&text);
                     cx.notify();
                 }
@@ -61,7 +78,11 @@ impl TextField {
 
         match keystroke.key.as_str() {
             "backspace" => {
-                self.value.pop();
+                if self.select_all_on_type {
+                    self.begin_edit();
+                } else {
+                    self.value.pop();
+                }
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -69,6 +90,7 @@ impl TextField {
                 // Leave navigation to the surrounding view.
             }
             "space" => {
+                self.begin_edit();
                 self.value.push(' ');
                 cx.stop_propagation();
                 cx.notify();
@@ -77,6 +99,7 @@ impl TextField {
                 if let Some(text) = &keystroke.key_char {
                     if let Some(ch) = text.chars().next() {
                         if !ch.is_control() && text.chars().count() == 1 {
+                            self.begin_edit();
                             self.value.push(ch);
                             cx.stop_propagation();
                             cx.notify();
@@ -91,6 +114,7 @@ impl TextField {
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
+        let selected = focused && self.select_all_on_type && !self.value.is_empty();
         let display = if self.value.is_empty() {
             if focused {
                 "▌".to_string()
@@ -99,6 +123,8 @@ impl Render for TextField {
             }
         } else if self.masked {
             format!("{}▌", "•".repeat(self.value.chars().count()))
+        } else if selected {
+            self.value.clone()
         } else if focused {
             format!("{}▌", self.value)
         } else {
@@ -136,6 +162,10 @@ impl Render for TextField {
                     } else {
                         theme::text()
                     }))
+                    .when(selected, |this| {
+                        this.bg(gpui::rgb(theme::accent_bg()))
+                            .text_color(gpui::rgb(theme::accent()))
+                    })
                     .child(display),
             )
     }

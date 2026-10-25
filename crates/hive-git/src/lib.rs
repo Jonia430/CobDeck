@@ -9,6 +9,18 @@ use std::process::{Command, Stdio};
 
 const DIFF_LIMIT: usize = 2 * 1024 * 1024;
 
+/// Spawn Git without flashing a console window behind the GUI app on Windows.
+fn git_command() -> Command {
+    let mut command = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 #[derive(Clone, Debug)]
 pub struct GitError(pub String);
 
@@ -313,7 +325,7 @@ impl GitRepo {
     }
 
     fn run(&self, args: &[&str]) -> Result<String, GitError> {
-        let mut command = Command::new("git");
+        let mut command = git_command();
         command
             .arg("-C")
             .arg(&self.root)
@@ -342,7 +354,7 @@ impl GitRepo {
     }
 
     fn run_stdin(&self, args: &[&str], input: &str) -> Result<String, GitError> {
-        let mut command = Command::new("git");
+        let mut command = git_command();
         command
             .arg("-C")
             .arg(&self.root)
@@ -608,7 +620,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).ok()?;
         let run = |args: &[&str]| {
-            Command::new("git")
+            git_command()
                 .arg("-C")
                 .arg(&dir)
                 .args(args)

@@ -132,6 +132,12 @@ enum Probe {
 
 fn probe_version(path: &Path) -> Probe {
     let mut command = Command::new(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command
         .arg("--version")
         .stdin(Stdio::null())
