@@ -150,8 +150,8 @@ cargo run -p hive-deck
 - 底部状态栏最左侧 **⇄ SSH** 是连接入口：未连接时显示 `SSH`，当前窗格是 SSH 时显示 `user@host`；不再在侧栏放单独的连接按钮；
 - 左侧 **WORKSPACES**：一个 workspace 就是一个本地目录；`+` 添加目录，点击切换，`×` 移除。每个 workspace 有独立的 tab/窗格/会话；新建 shell 从 workspace 根目录启动；
 - 左侧只有 **WORKSPACES** 和 **SESSIONS**：会话按 workspace 分组列出，组头显示 workspace 名和会话数；点击其他 workspace 的组或会话会切换 workspace。Agent 的安装/启停/自定义在 **Settings → Agents**，不再占用侧栏分类；
-- 右侧 **FILES** 是当前 workspace 的文件树：本地 workspace 用本地文件系统；选中 SSH 窗格时自动切换为远程 SFTP 文件树，支持浏览、打开文本/图片、保存回远端、新建/重命名/删除、`↑` 上传、`↓` 下载到 workspace；从系统拖文件到窗口会复制到本地 workspace（或上传到当前远程目录）；文件树会显示 Git 状态字母（M/A/U…）；GIT 面板在同一 SSH 连接上通过 `git -C` 执行远程状态/暂存/提交/分支/拉取；本地和 SSH 模式均支持这些操作；`Ctrl+Shift+E` 折叠/展开右侧栏；
-- 右侧 **GIT** 显示分支、ahead/behind、staged/changes；逐文件 `+` stage、`−` unstage、`↺` discard，`▤` 查看并按 hunk 暂存/取消暂存，支持 stage all/unstage all、commit、点击文件查看 unified diff；点分支可切换分支，`F/P/↑` 分别 fetch/pull/push；下方 **RECENT** 列出最近 15 个提交，点击查看只读 `git show` diff；编辑器支持自动保存、`Ctrl+Z` / `Ctrl+Y` 撤销/重做；
+- 右侧 **FILES** 是当前 workspace 的文件树：本地 workspace 用本地文件系统；选中 SSH 窗格时自动切换为远程 SFTP 文件树，支持浏览、打开文本/图片、保存回远端、新建/重命名/删除、上传、下载到 workspace；从系统拖文件到窗口会复制到本地 workspace（或上传到当前远程目录）；文件树会显示 Git 状态字母（M/A/U…）；头部只保留根路径，新建文件/目录、重命名、删除、插入路径、上传/下载、刷新、显示隐藏文件都在文件区域右键菜单里；GIT 面板在同一 SSH 连接上通过 `git -C` 执行远程状态/暂存/提交/分支/拉取；本地和 SSH 模式均支持这些操作；`Ctrl+Shift+E` 折叠/展开右侧栏；
+- 右侧 **GIT** 顶部是 commit message 输入框和 **✓ Commit / Commit & Push** 两个按钮；下方显示分支、ahead/behind、staged/changes；逐文件 `+` stage、`−` unstage、`↺` discard，`▤` 查看并按 hunk 暂存/取消暂存，支持 stage all/unstage all、提交、提交并推送、点击文件查看 unified diff；点分支可切换分支，`F/P/↑` 分别 fetch/pull/push；下方 **RECENT** 列出最近 15 个提交，点击查看只读 `git show` diff；编辑器支持自动保存、`Ctrl+Z` / `Ctrl+Y` 撤销/重做；
 - 每个 workspace 的 tab/分屏比例/窗格标题/本地 cwd/SSH 主机与公钥路径会写入 `layouts.json`，下次启动自动恢复；SSH 使用公钥认证时会重新连接（密码/带 passphrase 的私钥暂不自动重连，会回退成新的本地 shell）；窗口默认 1600×900，可自由缩放；窗口尺寸、侧栏/编辑器/右侧栏宽度写入 `settings.json`；
 - `Ctrl+K` / `Ctrl+P` 打开命令面板：输入文件名快速打开，或输入 `?关键词` 做全文搜索（结果显示 `path:line`，Enter 跳到对应行；SSH 窗格下改为远端 `grep`）；命令面板也提供 new shell / split / git / SSH 等动作；
 - `Ctrl+,` 或侧栏 **⚙ Settings**：切换 English/中文（主窗口、设置、对话框、文件/编辑器/Git/SSH 控件）、调整终端字号、禁用/启用 Agent、注册自定义 Agent、点击快捷键行按新组合键重绑；设置写入 `settings.json`；

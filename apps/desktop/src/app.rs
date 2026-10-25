@@ -445,6 +445,7 @@ struct RenameState {
 enum ContextMenuTarget {
     Tab(String),
     Pane { tab_id: String, pane_id: String },
+    Files { remote: bool },
 }
 
 struct ContextMenuState {
@@ -1311,8 +1312,12 @@ impl HiveApp {
         cx: &mut Context<Self>,
     ) {
         let (viewport_width, viewport_height) = logical_window_size(window);
-        let max_x = (viewport_width - 198.0).max(8.0);
-        let max_y = (viewport_height - 154.0).max(8.0);
+        let (menu_width, menu_height) = match &target {
+            ContextMenuTarget::Files { remote } => (210.0, if *remote { 332.0 } else { 296.0 }),
+            _ => (198.0, 154.0),
+        };
+        let max_x = (viewport_width - menu_width).max(8.0);
+        let max_y = (viewport_height - menu_height).max(8.0);
         self.context_menu = Some(ContextMenuState {
             x: x.clamp(8.0, max_x),
             y: y.clamp(8.0, max_y),
@@ -1329,6 +1334,25 @@ impl HiveApp {
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.context_item_enabled(id, label, danger, true, action, cx)
+    }
+
+    fn context_item_enabled(
+        &self,
+        id: &'static str,
+        label: String,
+        danger: bool,
+        enabled: bool,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let color = if !enabled {
+            0x4a5564
+        } else if danger {
+            DANGER
+        } else {
+            TEXT
+        };
         div()
             .id(id)
             .px_3()
@@ -1336,13 +1360,18 @@ impl HiveApp {
             .flex()
             .items_center()
             .text_xs()
-            .text_color(rgba(if danger { DANGER } else { TEXT }))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgba(0x1a2330)))
+            .text_color(rgba(color))
+            .when(enabled, |this| {
+                this.cursor_pointer()
+                    .hover(|style| style.bg(rgba(0x1a2330)))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _event, window, cx| {
                     cx.stop_propagation();
+                    if !enabled {
+                        return;
+                    }
                     this.context_menu = None;
                     action(this, window, cx);
                     cx.notify();
@@ -1452,6 +1481,154 @@ impl HiveApp {
                     true,
                     move |this, _window, cx| {
                         this.close_pane(&pane_for_close, cx);
+                    },
+                    cx,
+                ));
+            }
+            ContextMenuTarget::Files { remote } => {
+                let remote = *remote;
+                let has_selection = if remote {
+                    self.remote_tree.selected.is_some()
+                } else {
+                    self.file_tree.selected.is_some()
+                };
+                let separator = || {
+                    div()
+                        .mx_2()
+                        .my_1()
+                        .h(px(1.0))
+                        .bg(rgba(0x232e3b))
+                        .into_any_element()
+                };
+                items.push(self.context_item(
+                    "ctx-files-new-file",
+                    self.tr("New file", "新建文件"),
+                    false,
+                    move |this, window, cx| {
+                        this.open_file_dialog(FileAction::NewFile, window, cx);
+                    },
+                    cx,
+                ));
+                items.push(self.context_item(
+                    "ctx-files-new-dir",
+                    self.tr("New folder", "新建目录"),
+                    false,
+                    move |this, window, cx| {
+                        this.open_file_dialog(FileAction::NewDir, window, cx);
+                    },
+                    cx,
+                ));
+                items.push(separator());
+                items.push(self.context_item_enabled(
+                    "ctx-files-rename",
+                    self.tr("Rename", "重命名"),
+                    false,
+                    has_selection,
+                    move |this, window, cx| {
+                        let selected = if remote {
+                            this.remote_tree.selected.clone()
+                        } else {
+                            this.file_tree.selected.clone()
+                        };
+                        if let Some(path) = selected {
+                            this.open_file_dialog(FileAction::Rename(path), window, cx);
+                        }
+                    },
+                    cx,
+                ));
+                items.push(self.context_item_enabled(
+                    "ctx-files-delete",
+                    self.tr("Delete", "删除"),
+                    true,
+                    has_selection,
+                    move |this, window, cx| {
+                        let selected = if remote {
+                            this.remote_tree.selected.clone()
+                        } else {
+                            this.file_tree.selected.clone()
+                        };
+                        if let Some(path) = selected {
+                            this.open_file_dialog(FileAction::Delete(path), window, cx);
+                        }
+                    },
+                    cx,
+                ));
+                items.push(separator());
+                items.push(self.context_item_enabled(
+                    "ctx-files-insert-path",
+                    self.tr("Insert path in terminal", "插入路径到终端"),
+                    false,
+                    has_selection,
+                    move |this, _window, cx| {
+                        this.insert_selected_path(cx);
+                    },
+                    cx,
+                ));
+                if remote {
+                    items.push(self.context_item(
+                        "ctx-files-upload",
+                        self.tr("Upload file…", "上传文件…"),
+                        false,
+                        move |this, _window, cx| {
+                            this.upload_remote_file(cx);
+                        },
+                        cx,
+                    ));
+                    let can_download = self
+                        .remote_tree
+                        .selected
+                        .as_deref()
+                        .is_some_and(|path| !self.remote_is_dir(path));
+                    items.push(self.context_item_enabled(
+                        "ctx-files-download",
+                        self.tr("Download file…", "下载文件…"),
+                        false,
+                        can_download,
+                        move |this, _window, cx| {
+                            this.download_remote_file(cx);
+                        },
+                        cx,
+                    ));
+                }
+                items.push(separator());
+                items.push(self.context_item(
+                    "ctx-files-refresh",
+                    self.tr("Refresh", "刷新"),
+                    false,
+                    move |this, _window, cx| {
+                        if remote {
+                            this.remote_tree.nodes.clear();
+                            this.reload_remote_tree(cx);
+                        } else {
+                            this.reload_tree();
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ));
+                let show_hidden = if remote {
+                    self.remote_tree.show_hidden
+                } else {
+                    self.file_tree.show_hidden
+                };
+                items.push(self.context_item(
+                    "ctx-files-hidden",
+                    format!(
+                        "{}{}",
+                        if show_hidden { "✓ " } else { "   " },
+                        self.tr("Show hidden files", "显示隐藏文件")
+                    ),
+                    false,
+                    move |this, _window, cx| {
+                        if remote {
+                            this.remote_tree.show_hidden = !this.remote_tree.show_hidden;
+                            this.remote_tree.nodes.clear();
+                            this.reload_remote_tree(cx);
+                        } else {
+                            this.file_tree.show_hidden = !this.file_tree.show_hidden;
+                            this.reload_tree();
+                            cx.notify();
+                        }
                     },
                     cx,
                 ));
@@ -2738,6 +2915,45 @@ impl HiveApp {
                 self.git_error = None;
             }
             Err(error) => self.git_error = Some(error),
+        }
+        self.refresh_git(cx);
+    }
+
+    fn git_commit_and_push(&mut self, cx: &mut Context<Self>) {
+        let message = self.git_message.read(cx).value().trim().to_string();
+        if message.is_empty() {
+            self.git_error = Some("commit message is empty".to_string());
+            cx.notify();
+            return;
+        }
+        if let Some(remote) = self.remote_git.clone() {
+            let command = format!(
+                "git -C {} commit -m {} && git -C {} push",
+                shq(&remote.root),
+                shq(&message),
+                shq(&remote.root)
+            );
+            self.git_message.update(cx, |field, cx| field.clear(cx));
+            self.remote_git_run(command, cx);
+            return;
+        }
+        let Some(repo) = self.git.as_ref() else {
+            self.git_error = Some("not a git repository".to_string());
+            cx.notify();
+            return;
+        };
+        match repo.commit(&message) {
+            Ok(_) => {
+                self.git_message.update(cx, |field, cx| field.clear(cx));
+                match repo.push() {
+                    Ok(output) => {
+                        let first = output.lines().next().unwrap_or("").trim();
+                        self.git_error = (!first.is_empty()).then(|| first.to_string());
+                    }
+                    Err(error) => self.git_error = Some(error.to_string()),
+                }
+            }
+            Err(error) => self.git_error = Some(error.to_string()),
         }
         self.refresh_git(cx);
     }
@@ -4223,6 +4439,7 @@ impl HiveApp {
         for node in nodes {
             let entry = &node.entry;
             let path = entry.path.clone();
+            let path_for_menu = entry.path.clone();
             let name = entry.name.clone();
             let is_dir = entry.kind == EntryKind::Dir;
             let expanded = node.expanded;
@@ -4245,6 +4462,20 @@ impl HiveApp {
                     .cursor_pointer()
                     .when(selected, |this| this.bg(rgba(0x1b2735)))
                     .hover(|style| style.bg(rgba(0x151d27)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.file_tree.selected = Some(path_for_menu.clone());
+                            this.open_context_menu(
+                                ContextMenuTarget::Files { remote: false },
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.file_tree.selected = Some(path.clone());
                         if is_dir {
@@ -4301,6 +4532,7 @@ impl HiveApp {
     ) {
         for node in nodes {
             let path = node.entry.path.clone();
+            let path_for_menu = node.entry.path.clone();
             let name = node.entry.name.clone();
             let is_dir = node.entry.kind == RemoteKind::Dir;
             let expanded = node.expanded;
@@ -4323,6 +4555,20 @@ impl HiveApp {
                     .cursor_pointer()
                     .when(selected, |this| this.bg(rgba(0x1b2735)))
                     .hover(|style| style.bg(rgba(0x151d27)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.remote_tree.selected = Some(path_for_menu.clone());
+                            this.open_context_menu(
+                                ContextMenuTarget::Files { remote: true },
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.remote_tree.selected = Some(path.clone());
                         if is_dir {
@@ -4375,9 +4621,6 @@ impl HiveApp {
                 .into_any_element();
         };
         let root = fs.root().to_string();
-        let selected = self.remote_tree.selected.clone();
-        let rename_selected = selected.clone();
-        let delete_selected = selected.clone();
         let mut rows = Vec::new();
         self.render_remote_nodes(&self.remote_tree.nodes, 0, &mut rows, cx);
         div()
@@ -4394,6 +4637,19 @@ impl HiveApp {
                     .gap_2()
                     .border_b_1()
                     .border_color(rgba(BORDER))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_context_menu(
+                                ContextMenuTarget::Files { remote: true },
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -4401,129 +4657,6 @@ impl HiveApp {
                             .text_xs()
                             .text_color(rgba(0x7cc4ff))
                             .child(format!("REMOTE {root}")),
-                    )
-                    .child(
-                        div()
-                            .id("refresh-remote-files")
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(MUTED))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(TEXT)))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.remote_tree.nodes.clear();
-                                this.reload_remote_tree(cx);
-                            }))
-                            .child("↻"),
-                    )
-                    .child(
-                        div()
-                            .id("remote-new-file")
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(MUTED))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(TEXT)))
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                this.open_file_dialog(FileAction::NewFile, window, cx);
-                            }))
-                            .child("+"),
-                    )
-                    .child(
-                        div()
-                            .id("remote-new-dir")
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(MUTED))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(TEXT)))
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                this.open_file_dialog(FileAction::NewDir, window, cx);
-                            }))
-                            .child("▣"),
-                    )
-                    .child(
-                        div()
-                            .id("remote-upload")
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(MUTED))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(TEXT)))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.upload_remote_file(cx);
-                            }))
-                            .child("↑"),
-                    )
-                    .child(
-                        div()
-                            .id("remote-download")
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(if selected.is_some() { MUTED } else { 0x3a4452 }))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.download_remote_file(cx);
-                            }))
-                            .child("↓"),
-                    )
-                    .child(
-                        div()
-                            .id("remote-rename")
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(if selected.is_some() { MUTED } else { 0x3a4452 }))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _event, window, cx| {
-                                if let Some(path) = rename_selected.clone() {
-                                    this.open_file_dialog(FileAction::Rename(path), window, cx);
-                                }
-                            }))
-                            .child("✎"),
-                    )
-                    .child(
-                        div()
-                            .id("remote-delete")
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(if selected.is_some() { DANGER } else { 0x3a4452 }))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _event, window, cx| {
-                                if let Some(path) = delete_selected.clone() {
-                                    this.open_file_dialog(FileAction::Delete(path), window, cx);
-                                }
-                            }))
-                            .child("×"),
-                    )
-                    .child(
-                        div()
-                            .id("remote-insert-path")
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(MUTED))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.insert_selected_path(cx);
-                            }))
-                            .child("↪"),
-                    )
-                    .child(
-                        div()
-                            .id("toggle-remote-hidden")
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(if self.remote_tree.show_hidden {
-                                ACCENT
-                            } else {
-                                MUTED
-                            }))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.remote_tree.show_hidden = !this.remote_tree.show_hidden;
-                                this.remote_tree.nodes.clear();
-                                this.reload_remote_tree(cx);
-                            }))
-                            .child(".*"),
                     ),
             )
             .child(
@@ -4532,6 +4665,19 @@ impl HiveApp {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_context_menu(
+                                ContextMenuTarget::Files { remote: true },
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .children(rows)
                     .when(self.remote_tree.loading, |this| {
                         this.child(
@@ -4586,6 +4732,19 @@ impl HiveApp {
                         .gap_2()
                         .border_b_1()
                         .border_color(rgba(BORDER))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.open_context_menu(
+                                    ContextMenuTarget::Files { remote: false },
+                                    f32::from(event.position.x),
+                                    f32::from(event.position.y),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -4593,107 +4752,6 @@ impl HiveApp {
                                 .text_xs()
                                 .text_color(rgba(0x667080))
                                 .child(root),
-                        )
-                        .child(
-                            div()
-                                .id("new-file")
-                                .px_1()
-                                .text_xs()
-                                .text_color(rgba(MUTED))
-                                .cursor_pointer()
-                                .hover(|style| style.text_color(rgba(TEXT)))
-                                .on_click(cx.listener(|this, _event, window, cx| {
-                                    this.open_file_dialog(FileAction::NewFile, window, cx);
-                                }))
-                                .child("+"),
-                        )
-                        .child(
-                            div()
-                                .id("new-dir")
-                                .px_1()
-                                .text_xs()
-                                .text_color(rgba(MUTED))
-                                .cursor_pointer()
-                                .hover(|style| style.text_color(rgba(TEXT)))
-                                .on_click(cx.listener(|this, _event, window, cx| {
-                                    this.open_file_dialog(FileAction::NewDir, window, cx);
-                                }))
-                                .child("▣"),
-                        )
-                        .child(
-                            div()
-                                .id("rename-file")
-                                .px_1()
-                                .text_xs()
-                                .text_color(rgba(MUTED))
-                                .cursor_pointer()
-                                .hover(|style| style.text_color(rgba(TEXT)))
-                                .on_click(cx.listener(|this, _event, window, cx| {
-                                    if let Some(path) = this.file_tree.selected.clone() {
-                                        this.open_file_dialog(FileAction::Rename(path), window, cx);
-                                    }
-                                }))
-                                .child("✎"),
-                        )
-                        .child(
-                            div()
-                                .id("delete-file")
-                                .px_1()
-                                .text_xs()
-                                .text_color(rgba(MUTED))
-                                .cursor_pointer()
-                                .hover(|style| style.text_color(rgba(DANGER)))
-                                .on_click(cx.listener(|this, _event, window, cx| {
-                                    if let Some(path) = this.file_tree.selected.clone() {
-                                        this.open_file_dialog(FileAction::Delete(path), window, cx);
-                                    }
-                                }))
-                                .child("×"),
-                        )
-                        .child(
-                            div()
-                                .id("insert-path")
-                                .px_1()
-                                .text_xs()
-                                .text_color(rgba(MUTED))
-                                .cursor_pointer()
-                                .hover(|style| style.text_color(rgba(TEXT)))
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.insert_selected_path(cx);
-                                }))
-                                .child("↪"),
-                        )
-                        .child(
-                            div()
-                                .id("refresh-files")
-                                .px_1()
-                                .text_xs()
-                                .text_color(rgba(MUTED))
-                                .cursor_pointer()
-                                .hover(|style| style.text_color(rgba(TEXT)))
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.reload_tree();
-                                    cx.notify();
-                                }))
-                                .child("↻"),
-                        )
-                        .child(
-                            div()
-                                .id("toggle-hidden")
-                                .px_1()
-                                .text_xs()
-                                .text_color(rgba(if self.file_tree.show_hidden {
-                                    ACCENT
-                                } else {
-                                    MUTED
-                                }))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.file_tree.show_hidden = !this.file_tree.show_hidden;
-                                    this.reload_tree();
-                                    cx.notify();
-                                }))
-                                .child(".*"),
                         ),
                 )
                 .child(
@@ -4704,6 +4762,19 @@ impl HiveApp {
                         .overflow_y_scroll()
                         .flex()
                         .flex_col()
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.open_context_menu(
+                                    ContextMenuTarget::Files { remote: false },
+                                    f32::from(event.position.x),
+                                    f32::from(event.position.y),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
                         .children(rows)
                         .when(self.file_tree.nodes.is_empty(), |this| {
                             this.child(
@@ -5330,6 +5401,67 @@ impl HiveApp {
             .overflow_hidden()
             .child(
                 div()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(rgba(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(self.git_message.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("git-commit")
+                                    .flex_1()
+                                    .px_2()
+                                    .py_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .bg(rgba(0x1d2a1c))
+                                    .border_1()
+                                    .border_color(rgba(0x2f4a2c))
+                                    .text_xs()
+                                    .text_color(rgba(ACCENT))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgba(0x24361f)))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.git_commit(cx);
+                                    }))
+                                    .child(self.tr("✓ Commit", "✓ 提交")),
+                            )
+                            .child(
+                                div()
+                                    .id("git-commit-push")
+                                    .flex_1()
+                                    .px_2()
+                                    .py_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .bg(rgba(0x141c26))
+                                    .border_1()
+                                    .border_color(rgba(BORDER))
+                                    .text_xs()
+                                    .text_color(rgba(TEXT))
+                                    .cursor_pointer()
+                                    .hover(|style| {
+                                        style.bg(rgba(0x1a2330)).text_color(rgba(ACCENT))
+                                    })
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.git_commit_and_push(cx);
+                                    }))
+                                    .child(self.tr("Commit & Push", "提交并推送")),
+                            ),
+                    ),
+            )
+            .child(
+                div()
                     .id("git-scroll")
                     .flex_1()
                     .min_h(px(0.0))
@@ -5348,31 +5480,6 @@ impl HiveApp {
                         .child(error.clone().unwrap_or_default()),
                 )
             })
-            .child(
-                div()
-                    .p_2()
-                    .border_t_1()
-                    .border_color(rgba(BORDER))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(self.git_message.clone())
-                    .child(
-                        div()
-                            .id("git-commit")
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(rgba(0x1d2a1c))
-                            .text_xs()
-                            .text_color(rgba(ACCENT))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.git_commit(cx);
-                            }))
-                            .child(self.tr("Commit", "提交")),
-                    ),
-            )
             .into_any_element()
     }
 
