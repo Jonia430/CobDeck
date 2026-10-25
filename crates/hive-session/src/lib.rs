@@ -15,6 +15,14 @@ pub use actor::{
     StreamPeer, spawn_local, spawn_stream,
 };
 
+/// A bundled Starship executable and the config selected for this session.
+#[derive(Clone, Debug)]
+pub struct StarshipLaunch {
+    pub exe: PathBuf,
+    pub config: PathBuf,
+    pub cache: PathBuf,
+}
+
 /// How to start a local session.
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
@@ -26,6 +34,8 @@ pub struct SessionConfig {
     pub cwd: Option<PathBuf>,
     /// Extra environment variables for the child only.
     pub env: Vec<(String, String)>,
+    /// The selected Starship prompt, when one was chosen.
+    pub starship: Option<StarshipLaunch>,
     pub cols: u16,
     pub rows: u16,
     pub scrollback: usize,
@@ -40,6 +50,7 @@ impl Default for SessionConfig {
             args: Vec::new(),
             cwd: None,
             env: Vec::new(),
+            starship: None,
             cols: 100,
             rows: 30,
             scrollback: 10_000,

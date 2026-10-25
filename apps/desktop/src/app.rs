@@ -18,7 +18,7 @@ use hive_agent::{
     AgentDefinition, AgentHealth, AgentView, DiscoveryOptions, SessionStatus, ShellKind,
     discover_local, resolve_registry, tokenize_args, validate_definition,
 };
-use hive_config::{AppSettings, Language, Theme};
+use hive_config::{AppSettings, Language, ShellPrompt, Theme};
 use hive_fs::{Entry, EntryKind, FileContent, FsError, LocalFs};
 use hive_git::{
     GitCommit, GitDiff, GitFile, GitHunk, GitRepo, GitStatus, parse_branches, parse_hunks,
@@ -32,6 +32,7 @@ use hive_ssh::{SshAuth, SshConfig, SshControl};
 use hive_workspace::WorkspaceSet;
 
 use crate::runtime;
+use crate::starship;
 use crate::theme;
 use crate::ui::terminal_view::TerminalView;
 use crate::ui::text_field::TextField;
@@ -668,9 +669,11 @@ pub struct HiveApp {
     stored_layouts: LayoutStore,
     settings: AppSettings,
     settings_path: PathBuf,
+    starship: Option<starship::Tools>,
     show_settings: bool,
     settings_tab: SettingsTab,
     theme_menu_open: bool,
+    prompt_menu_open: bool,
     new_tab_input: Option<Entity<TextField>>,
     recording_shortcut: Option<String>,
     last_window_size: Option<(f32, f32)>,
@@ -686,6 +689,7 @@ impl HiveApp {
         let settings_path = hive_config::settings_path(&state_path);
         let settings = AppSettings::load_or_default(&settings_path);
         theme::set_theme(settings.theme);
+        let starship = starship::install(&state_path);
 
         let ssh = SshForm {
             host: cx.new(|cx| TextField::new("", "hostname or IP", false, cx)),
@@ -768,9 +772,11 @@ impl HiveApp {
             stored_layouts,
             settings,
             settings_path,
+            starship,
             show_settings: false,
             settings_tab: SettingsTab::General,
             theme_menu_open: false,
+            prompt_menu_open: false,
             new_tab_input: None,
             recording_shortcut: None,
             last_window_size: None,
@@ -974,6 +980,7 @@ impl HiveApp {
             cols: 100,
             rows: 28,
             label: String::new(),
+            starship: self.starship_launch(),
             ..SessionConfig::default()
         };
         self.spawn_pane_config(window, cx, config)
@@ -1342,6 +1349,8 @@ impl HiveApp {
             if key == "escape" {
                 if self.theme_menu_open {
                     self.theme_menu_open = false;
+                } else if self.prompt_menu_open {
+                    self.prompt_menu_open = false;
                 } else if self.custom_agent_form.is_some() {
                     self.custom_agent_form = None;
                 } else {
@@ -2336,6 +2345,7 @@ impl HiveApp {
         self.show_settings = true;
         self.settings_tab = SettingsTab::General;
         self.theme_menu_open = false;
+        self.prompt_menu_open = false;
         theme::set_theme(self.settings.theme);
         cx.notify();
     }
@@ -2343,6 +2353,7 @@ impl HiveApp {
     fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.show_settings = false;
         self.theme_menu_open = false;
+        self.prompt_menu_open = false;
         cx.notify();
     }
 
@@ -2352,6 +2363,31 @@ impl HiveApp {
         theme::set_theme(value);
         self.save_settings();
         self.repaint_theme(cx);
+    }
+
+    fn select_shell_prompt(&mut self, value: ShellPrompt, cx: &mut Context<Self>) {
+        self.settings.shell_prompt = value;
+        self.prompt_menu_open = false;
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn starship_launch(&self) -> Option<hive_session::StarshipLaunch> {
+        if self.settings.shell_prompt == ShellPrompt::System {
+            return None;
+        }
+        self.starship
+            .as_ref()
+            .and_then(|tools| tools.launch(self.settings.shell_prompt))
+    }
+
+    fn prompt_label(&self, value: ShellPrompt) -> String {
+        if value == ShellPrompt::System {
+            return self.tr("System default", "系统默认");
+        }
+        starship::preset(value)
+            .map(|preset| self.tr(preset.label_en, preset.label_zh))
+            .unwrap_or_else(|| self.tr("Starship", "Starship"))
     }
 
     fn repaint_theme(&mut self, cx: &mut Context<Self>) {
@@ -2541,6 +2577,7 @@ impl HiveApp {
                 cols: 100,
                 rows: 28,
                 label: pane.title.clone(),
+                starship: self.starship_launch(),
                 ..SessionConfig::default()
             };
             match spawn_local(config) {
@@ -7470,6 +7507,7 @@ impl HiveApp {
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     this.settings_tab = value;
                     this.theme_menu_open = false;
+                    this.prompt_menu_open = false;
                     cx.notify();
                 }))
                 .child(label)
@@ -7479,8 +7517,49 @@ impl HiveApp {
             SettingsTab::General => {
                 let language = self.settings.language;
                 let font_size = self.settings.font_size;
+                let shell_prompt = self.settings.shell_prompt;
+                let prompt_open = self.prompt_menu_open;
+                let starship_ready = self.starship.is_some();
                 let current = theme::spec(self.settings.theme);
                 let menu_open = self.theme_menu_open;
+
+                let mut prompt_options = Vec::new();
+                for value in ShellPrompt::ALL {
+                    let selected = value == shell_prompt;
+                    prompt_options.push(
+                        div()
+                            .id(SharedString::from(format!("prompt-option-{}", value.key())))
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(selected, |this| this.bg(rgba(theme::accent_bg())))
+                            .hover(|style| style.bg(rgba(theme::hover())))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.select_shell_prompt(value, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_sm()
+                                    .text_color(rgba(if selected {
+                                        theme::accent()
+                                    } else {
+                                        theme::text()
+                                    }))
+                                    .child(self.prompt_label(value)),
+                            )
+                            .when(selected, |this| {
+                                this.child(
+                                    div().text_xs().text_color(rgba(theme::accent())).child("✓"),
+                                )
+                            })
+                            .into_any_element(),
+                    );
+                }
 
                 let mut options = Vec::new();
                 for spec in &theme::CATALOG {
@@ -7602,6 +7681,7 @@ impl HiveApp {
                                                 |this, _event, _window, cx| {
                                                     this.theme_menu_open =
                                                         !this.theme_menu_open;
+                                                    this.prompt_menu_open = false;
                                                     cx.notify();
                                                 },
                                             ))
@@ -7715,6 +7795,101 @@ impl HiveApp {
                                             .text_color(rgba(theme::text_secondary()))
                                             .child("Aa hive-deck"),
                                     ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(320.0))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(field_label_string(self.tr("SHELL THEME", "Shell 主题")))
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .id("prompt-select")
+                                            .w_full()
+                                            .h(px(32.0))
+                                            .px_3()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .rounded_md()
+                                            .bg(rgba(theme::input_bg()))
+                                            .border_1()
+                                            .border_color(rgba(if prompt_open {
+                                                theme::accent_border()
+                                            } else {
+                                                theme::border_strong()
+                                            }))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgba(theme::hover())))
+                                            .on_click(cx.listener(
+                                                |this, _event, _window, cx| {
+                                                    this.prompt_menu_open =
+                                                        !this.prompt_menu_open;
+                                                    this.theme_menu_open = false;
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_sm()
+                                                    .text_color(rgba(theme::text()))
+                                                    .child(self.prompt_label(shell_prompt)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgba(theme::muted()))
+                                                    .child(if prompt_open { "▴" } else { "▾" }),
+                                            ),
+                                    )
+                                    .when(prompt_open, |this| {
+                                        this.child(deferred(
+                                            div()
+                                                .id("prompt-menu")
+                                                .absolute()
+                                                .top(px(36.0))
+                                                .left_0()
+                                                .w_full()
+                                                .max_h(px(260.0))
+                                                .overflow_y_scroll()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(rgba(theme::border_strong()))
+                                                .bg(rgba(theme::panel()))
+                                                .p_1()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .children(prompt_options),
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(if starship_ready {
+                                        theme::faint()
+                                    } else {
+                                        theme::danger()
+                                    }))
+                                    .child(if starship_ready {
+                                        self.tr(
+                                            "Starship 1.27.0 · new terminals · PowerShell / Bash",
+                                            "Starship 1.27.0 · 新终端生效 · PowerShell / Bash",
+                                        )
+                                    } else {
+                                        self.tr(
+                                            "Starship is unavailable; using the system prompt.",
+                                            "Starship 组件不可用，当前回退系统提示符。",
+                                        )
+                                    }),
                             ),
                     )
                     .child(

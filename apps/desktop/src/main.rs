@@ -2,6 +2,7 @@
 
 mod app;
 mod runtime;
+mod starship;
 mod theme;
 mod ui;
 

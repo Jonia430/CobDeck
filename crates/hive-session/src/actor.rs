@@ -247,7 +247,10 @@ impl Backend for StreamBackend {
 }
 
 pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
-    let spec = shell::resolve(config.program.as_deref(), &config.args, &config.label);
+    let mut spec = shell::resolve(config.program.as_deref(), &config.args, &config.label);
+    if let Some(starship) = &config.starship {
+        spec = shell::with_starship(spec, starship);
+    }
     let rows = config.rows.max(1);
     let cols = config.cols.max(2);
 
@@ -273,6 +276,9 @@ pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
     command.env("TERM_PROGRAM", "hive-deck");
     command.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
     for (key, value) in &config.env {
+        command.env(key, value);
+    }
+    for (key, value) in &spec.env {
         command.env(key, value);
     }
 
