@@ -11,10 +11,6 @@ truncate_to_repo = true
 style = "bold green"
 format = " on [$branch]($style)"
 
-[git_status]
-style = "bold red"
-format = " [$all_status]($style)"
-
 [character]
 success_symbol = "[>](bold purple)"
 error_symbol = "[>](bold red)"

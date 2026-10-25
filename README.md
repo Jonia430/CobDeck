@@ -154,7 +154,7 @@ cargo run -p hive-deck
 - 右侧 **GIT** 顶部是 commit message 输入框和 **✓ Commit / Commit & Push** 两个按钮；下方显示分支、ahead/behind、staged/changes；逐文件 `+` stage、`−` unstage、`↺` discard，`▤` 查看并按 hunk 暂存/取消暂存，支持 stage all/unstage all、提交、提交并推送、点击文件查看 unified diff；点分支可切换分支，`F/P/↑` 分别 fetch/pull/push；下方 **RECENT** 列出最近 15 个提交，点击查看只读 `git show` diff；编辑器支持自动保存、`Ctrl+Z` / `Ctrl+Y` 撤销/重做；
 - 每个 workspace 的 tab/分屏比例/窗格标题/本地 cwd/SSH 主机与公钥路径会写入 `layouts.json`，下次启动自动恢复；SSH 使用公钥认证时会重新连接（密码/带 passphrase 的私钥暂不自动重连，会回退成新的本地 shell）；窗口默认 1600×900，可自由缩放；窗口尺寸、侧栏/编辑器/右侧栏宽度写入 `settings.json`；
 - `Ctrl+K` / `Ctrl+P` 打开命令面板：输入文件名快速打开，或输入 `?关键词` 做全文搜索（结果显示 `path:line`，Enter 跳到对应行；SSH 窗格下改为远端 `grep`）；命令面板也提供 new shell / split / git / SSH 等动作；
-- `Ctrl+,` 或侧栏 **⚙ Settings**：切换 English/中文（主窗口、设置、对话框、文件/编辑器/Git/SSH 控件）、调整终端字号、从下拉框选择 Starship 提示符主题（经典/极简/柔和/东京夜/Gruvbox/Catppuccin/单色，下一次回车或新终端生效；也可关闭回系统默认）、禁用/启用 Agent、注册自定义 Agent、点击快捷键行按新组合键重绑；设置写入 `settings.json`；
+- `Ctrl+,` 或侧栏 **⚙ Settings**：切换 English/中文（主窗口、设置、对话框、文件/编辑器/Git/SSH 控件）、调整终端字号、从下拉框选择 Starship 提示符主题（经典单行/极简单行/双行框线/方括号分段/分段底色/双行时间/紧凑单色，布局和颜色都不同，切换后立即刷新当前本地终端；也可关闭回系统默认）、禁用/启用 Agent、注册自定义 Agent、点击快捷键行按新组合键重绑；设置写入 `settings.json`；
 - 会话状态来自 OSC 7501/133 + 输出/静默启发式：`starting / working / thinking / waiting / blocked / idle / exited / error`，会显示在侧栏、窗格标题和状态栏；
 - 拖动分隔条调整比例，双击分隔条恢复 50%；
 - 标签/窗格标题双击或右键菜单重命名；右键菜单还提供关闭标签、分屏和关闭窗格；

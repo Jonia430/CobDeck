@@ -1,5 +1,6 @@
 add_newline = false
-format = '[$directory](bold purple)$git_branch$character'
+format = """+-- [$directory](bold purple)$git_branch  [$time](bold cyan)
+`-$character"""
 
 [directory]
 style = "bold purple"
@@ -9,11 +10,13 @@ truncate_to_repo = true
 
 [git_branch]
 style = "bold cyan"
-format = " on [$branch]($style)"
+format = " [$branch]($style)"
 
-[git_status]
-style = "bold blue"
-format = " [$all_status]($style)"
+[time]
+disabled = false
+time_format = "%H:%M"
+style = "bold cyan"
+format = "[$time]($style)"
 
 [character]
 success_symbol = "[>](bold cyan)"

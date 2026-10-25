@@ -1,19 +1,15 @@
 add_newline = false
-format = '[$directory](bold yellow)$git_branch$character'
+format = '[$directory](bg:yellow fg:black) [$git_branch](bg:green fg:black) $character'
 
 [directory]
-style = "bold yellow"
+style = "bg:yellow fg:black"
 read_only = ""
 truncation_length = 3
 truncate_to_repo = true
 
 [git_branch]
-style = "bold green"
-format = " on [$branch]($style)"
-
-[git_status]
-style = "bold red"
-format = " [$all_status]($style)"
+style = "bg:green fg:black"
+format = "[$branch]($style)"
 
 [character]
 success_symbol = "[>](bold yellow)"

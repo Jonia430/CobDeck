@@ -2374,8 +2374,28 @@ impl HiveApp {
         if let Some(tools) = &self.starship {
             tools.set_theme(value);
         }
+        if value != ShellPrompt::System {
+            self.refresh_shell_prompt(cx);
+        }
         self.save_settings();
         cx.notify();
+    }
+
+    /// A shell prompt is redrawn only when the shell prints its next prompt.
+    /// Sending one empty line is the safe way to make the change visible in
+    /// the active local terminal without restarting it.
+    fn refresh_shell_prompt(&mut self, cx: &mut Context<Self>) {
+        let Some((_, pane_id)) = self.active_ids() else {
+            return;
+        };
+        let Some(pane) = self.panes.get(&pane_id) else {
+            return;
+        };
+        if pane.kind != SessionKind::Local {
+            return;
+        }
+        pane.session.write(b"\r");
+        pane.view.update(cx, |_, cx| cx.notify());
     }
 
     fn starship_launch(&self) -> Option<hive_session::StarshipLaunch> {
@@ -7885,8 +7905,8 @@ impl HiveApp {
                                     }))
                                     .child(if starship_ready {
                                         self.tr(
-                                            "Starship 1.27.0 · next prompt or new terminal · PowerShell / Bash",
-                                            "Starship 1.27.0 · 下一次回车或新终端生效 · PowerShell / Bash",
+                                            "Starship 1.27.0 · refreshes the current local terminal · PowerShell / Bash",
+                                            "Starship 1.27.0 · 切换后立即刷新当前本地终端 · PowerShell / Bash",
                                         )
                                     } else {
                                         self.tr(

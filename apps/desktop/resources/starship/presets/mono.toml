@@ -1,5 +1,5 @@
 add_newline = false
-format = '[$directory](bold white)$git_branch$character'
+format = '[$directory](bold white):[$git_branch](white)$character'
 
 [directory]
 style = "bold white"
@@ -9,11 +9,7 @@ truncate_to_repo = true
 
 [git_branch]
 style = "white"
-format = " on [$branch]($style)"
-
-[git_status]
-style = "bold red"
-format = " [$all_status]($style)"
+format = "[$branch]($style)"
 
 [character]
 success_symbol = "[>](bold white)"

@@ -218,15 +218,31 @@ impl TerminalView {
         }
     }
 
+    /// Copy-on-select: finishing a mouse drag puts the selected text on the
+    /// clipboard, matching the default behaviour of native terminal panes.
+    /// A plain click selects one cell and leaves the clipboard untouched.
+    fn copy_selection(&self, cx: &mut Context<Self>) {
+        let Some(frame) = self.frame.as_deref() else {
+            return;
+        };
+        if let Some(text) = copyable_selection_text(frame, self.selection) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
     fn paste_clipboard(&self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let modes = self
-                .frame
-                .as_ref()
-                .map(|frame| frame.modes)
-                .unwrap_or_default();
-            self.session.write(encode_paste(&text, modes));
+            self.write_paste(&text);
         }
+    }
+
+    fn write_paste(&self, text: &str) {
+        let modes = self
+            .frame
+            .as_ref()
+            .map(|frame| frame.modes)
+            .unwrap_or_default();
+        self.session.write(encode_paste(text, modes));
     }
 
     fn open_search(&mut self, cx: &mut Context<Self>) {
@@ -398,13 +414,14 @@ impl TerminalView {
         &mut self,
         event: &gpui::MouseUpEvent,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         let modes = self
             .frame
             .as_ref()
             .map(|frame| frame.modes)
             .unwrap_or_default();
+        let was_selecting = self.selecting;
         if modes.mouse_reporting {
             if let Some(button) = translate_mouse_button(event.button) {
                 if let Some((row, col)) = self.cell_at(event.position, window) {
@@ -415,8 +432,104 @@ impl TerminalView {
                     }
                 }
             }
+            self.selecting = false;
+            return;
         }
         self.selecting = false;
+        if was_selecting {
+            self.copy_selection(cx);
+        }
+    }
+
+    /// A drag may end outside the pane (over the sidebar, the dock or even
+    /// another window). The regular mouse-up listener only runs while the pane
+    /// is hovered, so finish the selection here as well.
+    fn on_mouse_up_out(
+        &mut self,
+        _event: &gpui::MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.selecting {
+            return;
+        }
+        self.selecting = false;
+        self.copy_selection(cx);
+    }
+
+    /// SSH terminals paste on right-click. When the shell reports mouse
+    /// events, the click belongs to the program instead.
+    fn on_right_mouse_down(
+        &mut self,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle);
+        self.session.focus(true);
+        let modes = self
+            .frame
+            .as_ref()
+            .map(|frame| frame.modes)
+            .unwrap_or_default();
+        if modes.mouse_reporting {
+            if let Some((row, col)) = self.cell_at(event.position, window) {
+                if let Some(bytes) = encode_mouse(
+                    hive_term::MouseButton::Right,
+                    MouseKind::Press,
+                    col as u16,
+                    row as u16,
+                    modes,
+                ) {
+                    self.session.write(bytes);
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            cx.stop_propagation();
+            return;
+        };
+        if text.is_empty() {
+            cx.stop_propagation();
+            return;
+        }
+        self.selection = None;
+        if self.search_open {
+            self.search_query.push_str(&text);
+            self.update_search();
+        } else {
+            self.write_paste(&text);
+        }
+        cx.notify();
+        cx.stop_propagation();
+    }
+
+    fn on_right_mouse_up(
+        &mut self,
+        event: &gpui::MouseUpEvent,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        let modes = self
+            .frame
+            .as_ref()
+            .map(|frame| frame.modes)
+            .unwrap_or_default();
+        if modes.mouse_reporting {
+            if let Some((row, col)) = self.cell_at(event.position, window) {
+                if let Some(bytes) = encode_mouse(
+                    hive_term::MouseButton::Right,
+                    MouseKind::Release,
+                    col as u16,
+                    row as u16,
+                    modes,
+                ) {
+                    self.session.write(bytes);
+                }
+            }
+        }
     }
 
     fn on_wheel(
@@ -589,6 +702,9 @@ impl Render for TerminalView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_out))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_right_mouse_up))
             .on_scroll_wheel(cx.listener(Self::on_wheel))
             .child(element)
             .child(
@@ -722,6 +838,26 @@ fn link_at(frame: &Frame, row: usize, col: usize) -> Option<String> {
     None
 }
 
+/// Whether a selection covers more than the single cell placed on mouse-down.
+/// A drag that starts and ends on the same cell must not overwrite the
+/// clipboard.
+fn selection_spans_text(selection: Selection) -> bool {
+    let selection = selection.normalized();
+    selection.start != selection.end
+}
+
+/// The text a copy-on-select drag should place on the clipboard, or `None`
+/// when the drag did not select anything worth copying (no selection, a single
+/// cell, or only cell padding).
+fn copyable_selection_text(frame: &Frame, selection: Option<Selection>) -> Option<String> {
+    let selection = selection?;
+    if !selection_spans_text(selection) {
+        return None;
+    }
+    let text = selected_text(frame, selection)?;
+    (!text.is_empty()).then_some(text)
+}
+
 fn selected_text(frame: &Frame, selection: Selection) -> Option<String> {
     let selection = selection.normalized();
     let mut rows = Vec::new();
@@ -815,5 +951,105 @@ fn to_color(color: hive_term::Rgb) -> gpui::Rgba {
         g: color.g as f32 / 255.0,
         b: color.b as f32 / 255.0,
         a: 1.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame_with(lines: &[&str]) -> Frame {
+        let cols = lines
+            .iter()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(1) as u16;
+        let rows = lines.len().max(1) as u16;
+        let mut frame = Frame::empty(cols, rows);
+        for (row, line) in lines.iter().enumerate() {
+            for (col, ch) in line.chars().enumerate() {
+                frame.cells[row * cols as usize + col].ch = ch;
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn selected_text_covers_partial_and_full_rows() {
+        let frame = frame_with(&["hello world", "second line"]);
+        let selection = Selection {
+            start: (0, 6),
+            end: (1, 5),
+        };
+        assert_eq!(
+            selected_text(&frame, selection).as_deref(),
+            Some("world\nsecond")
+        );
+
+        let reversed = Selection {
+            start: (1, 5),
+            end: (0, 6),
+        };
+        assert_eq!(
+            selected_text(&frame, reversed).as_deref(),
+            Some("world\nsecond")
+        );
+    }
+
+    #[test]
+    fn plain_clicks_do_not_replace_the_clipboard() {
+        let frame = frame_with(&["hello"]);
+        assert_eq!(copyable_selection_text(&frame, None), None);
+        assert_eq!(
+            copyable_selection_text(
+                &frame,
+                Some(Selection {
+                    start: (3, 7),
+                    end: (3, 7),
+                })
+            ),
+            None
+        );
+        assert!(!selection_spans_text(Selection {
+            start: (3, 7),
+            end: (3, 7),
+        }));
+        assert!(selection_spans_text(Selection {
+            start: (0, 1),
+            end: (0, 2),
+        }));
+        assert!(selection_spans_text(Selection {
+            start: (2, 4),
+            end: (1, 0),
+        }));
+
+        // Backwards drags still copy from the normalized range.
+        assert_eq!(
+            copyable_selection_text(
+                &frame,
+                Some(Selection {
+                    start: (0, 3),
+                    end: (0, 1),
+                })
+            )
+            .as_deref(),
+            Some("ell")
+        );
+    }
+
+    #[test]
+    fn whitespace_only_drags_do_not_clear_the_clipboard() {
+        let frame = frame_with(&["   "]);
+        assert_eq!(
+            copyable_selection_text(
+                &frame,
+                Some(Selection {
+                    start: (0, 0),
+                    end: (0, 2),
+                })
+            ),
+            None
+        );
     }
 }
