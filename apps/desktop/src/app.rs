@@ -690,6 +690,9 @@ impl HiveApp {
         let settings = AppSettings::load_or_default(&settings_path);
         theme::set_theme(settings.theme);
         let starship = starship::install(&state_path);
+        if let Some(tools) = &starship {
+            tools.set_theme(settings.shell_prompt);
+        }
 
         let ssh = SshForm {
             host: cx.new(|cx| TextField::new("", "hostname or IP", false, cx)),
@@ -2368,6 +2371,9 @@ impl HiveApp {
     fn select_shell_prompt(&mut self, value: ShellPrompt, cx: &mut Context<Self>) {
         self.settings.shell_prompt = value;
         self.prompt_menu_open = false;
+        if let Some(tools) = &self.starship {
+            tools.set_theme(value);
+        }
         self.save_settings();
         cx.notify();
     }
@@ -2376,9 +2382,7 @@ impl HiveApp {
         if self.settings.shell_prompt == ShellPrompt::System {
             return None;
         }
-        self.starship
-            .as_ref()
-            .and_then(|tools| tools.launch(self.settings.shell_prompt))
+        self.starship.as_ref().map(|tools| tools.launch())
     }
 
     fn prompt_label(&self, value: ShellPrompt) -> String {
@@ -7881,8 +7885,8 @@ impl HiveApp {
                                     }))
                                     .child(if starship_ready {
                                         self.tr(
-                                            "Starship 1.27.0 · new terminals · PowerShell / Bash",
-                                            "Starship 1.27.0 · 新终端生效 · PowerShell / Bash",
+                                            "Starship 1.27.0 · next prompt or new terminal · PowerShell / Bash",
+                                            "Starship 1.27.0 · 下一次回车或新终端生效 · PowerShell / Bash",
                                         )
                                     } else {
                                         self.tr(

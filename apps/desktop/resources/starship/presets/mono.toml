@@ -1,0 +1,20 @@
+add_newline = false
+format = '[$directory](bold white)$git_branch$character'
+
+[directory]
+style = "bold white"
+read_only = ""
+truncation_length = 3
+truncate_to_repo = true
+
+[git_branch]
+style = "white"
+format = " on [$branch]($style)"
+
+[git_status]
+style = "bold red"
+format = " [$all_status]($style)"
+
+[character]
+success_symbol = "[>](bold white)"
+error_symbol = "[>](bold red)"

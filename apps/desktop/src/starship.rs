@@ -21,85 +21,58 @@ pub struct Preset {
     pub toml: &'static str,
 }
 
-/// Presets in the order the dropdown presents them. Plain text is first
-/// because the shipped Cascadia Mono has no Nerd Font glyphs.
+/// The styles the dropdown presents. Every one uses ASCII/ANSI symbols that
+/// Cascadia Mono can draw; Powerline and Nerd Font glyphs are intentionally
+/// left to the user's shell config, not the bundled themes.
 pub const PRESETS: &[Preset] = &[
     Preset {
-        theme: ShellPrompt::StarshipPlainText,
-        label_en: "Starship Plain Text",
-        label_zh: "Starship 纯文本（兼容）",
-        file: "plain-text-symbols.toml",
-        toml: include_str!("../resources/starship/presets/plain-text-symbols.toml"),
+        theme: ShellPrompt::StarshipClassic,
+        label_en: "Starship Classic",
+        label_zh: "Starship 经典",
+        file: "classic.toml",
+        toml: include_str!("../resources/starship/presets/classic.toml"),
     },
     Preset {
-        theme: ShellPrompt::StarshipDefault,
-        label_en: "Starship Default",
-        label_zh: "Starship 默认",
-        file: "default.toml",
-        toml: include_str!("../resources/starship/presets/default.toml"),
-    },
-    Preset {
-        theme: ShellPrompt::StarshipNoNerdFont,
-        label_en: "No Nerd Font",
-        label_zh: "无 Nerd Font",
-        file: "no-nerd-font.toml",
-        toml: include_str!("../resources/starship/presets/no-nerd-font.toml"),
-    },
-    Preset {
-        theme: ShellPrompt::StarshipBracketed,
-        label_en: "Bracketed Segments",
-        label_zh: "方括号分段",
-        file: "bracketed-segments.toml",
-        toml: include_str!("../resources/starship/presets/bracketed-segments.toml"),
+        theme: ShellPrompt::StarshipMinimal,
+        label_en: "Starship Minimal",
+        label_zh: "Starship 极简",
+        file: "minimal.toml",
+        toml: include_str!("../resources/starship/presets/minimal.toml"),
     },
     Preset {
         theme: ShellPrompt::StarshipPastel,
-        label_en: "Pastel Powerline",
-        label_zh: "柔和 Powerline",
-        file: "pastel-powerline.toml",
-        toml: include_str!("../resources/starship/presets/pastel-powerline.toml"),
+        label_en: "Starship Pastel",
+        label_zh: "Starship 柔和",
+        file: "pastel.toml",
+        toml: include_str!("../resources/starship/presets/pastel.toml"),
     },
     Preset {
         theme: ShellPrompt::StarshipTokyoNight,
-        label_en: "Tokyo Night",
-        label_zh: "Tokyo Night",
+        label_en: "Starship Tokyo Night",
+        label_zh: "Starship 东京夜",
         file: "tokyo-night.toml",
         toml: include_str!("../resources/starship/presets/tokyo-night.toml"),
     },
     Preset {
         theme: ShellPrompt::StarshipGruvbox,
-        label_en: "Gruvbox Rainbow",
-        label_zh: "Gruvbox 彩虹",
-        file: "gruvbox-rainbow.toml",
-        toml: include_str!("../resources/starship/presets/gruvbox-rainbow.toml"),
+        label_en: "Starship Gruvbox",
+        label_zh: "Starship Gruvbox",
+        file: "gruvbox.toml",
+        toml: include_str!("../resources/starship/presets/gruvbox.toml"),
     },
     Preset {
         theme: ShellPrompt::StarshipCatppuccin,
-        label_en: "Catppuccin Powerline",
-        label_zh: "Catppuccin Powerline",
-        file: "catppuccin-powerline.toml",
-        toml: include_str!("../resources/starship/presets/catppuccin-powerline.toml"),
+        label_en: "Starship Catppuccin",
+        label_zh: "Starship Catppuccin",
+        file: "catppuccin.toml",
+        toml: include_str!("../resources/starship/presets/catppuccin.toml"),
     },
     Preset {
-        theme: ShellPrompt::StarshipPure,
-        label_en: "Pure",
-        label_zh: "Pure",
-        file: "pure-preset.toml",
-        toml: include_str!("../resources/starship/presets/pure-preset.toml"),
-    },
-    Preset {
-        theme: ShellPrompt::StarshipJetpack,
-        label_en: "Jetpack",
-        label_zh: "Jetpack",
-        file: "jetpack.toml",
-        toml: include_str!("../resources/starship/presets/jetpack.toml"),
-    },
-    Preset {
-        theme: ShellPrompt::StarshipNerdFont,
-        label_en: "Nerd Font Symbols",
-        label_zh: "Nerd Font 符号",
-        file: "nerd-font-symbols.toml",
-        toml: include_str!("../resources/starship/presets/nerd-font-symbols.toml"),
+        theme: ShellPrompt::StarshipMono,
+        label_en: "Starship Mono",
+        label_zh: "Starship 单色",
+        file: "mono.toml",
+        toml: include_str!("../resources/starship/presets/mono.toml"),
     },
 ];
 
@@ -107,22 +80,33 @@ pub fn preset(theme: ShellPrompt) -> Option<&'static Preset> {
     PRESETS.iter().find(|preset| preset.theme == theme)
 }
 
-/// The unpacked tool, shared by every local session.
+/// The unpacked tool, shared by every local session. `current.toml` is the
+/// one file all sessions point at, so a theme switch reaches already-running
+/// terminals on their next prompt.
 #[derive(Clone, Debug)]
 pub struct Tools {
     exe: PathBuf,
-    config_dir: PathBuf,
+    current: PathBuf,
     cache_dir: PathBuf,
 }
 
 impl Tools {
-    pub fn launch(&self, theme: ShellPrompt) -> Option<StarshipLaunch> {
-        let preset = preset(theme)?;
-        Some(StarshipLaunch {
+    pub fn launch(&self) -> StarshipLaunch {
+        StarshipLaunch {
             exe: self.exe.clone(),
-            config: self.config_dir.join(preset.file),
+            config: self.current.clone(),
             cache: self.cache_dir.clone(),
-        })
+        }
+    }
+
+    /// Rewrite the shared config. Existing prompts read it when they next run.
+    pub fn set_theme(&self, theme: ShellPrompt) {
+        let Some(preset) = preset(theme) else {
+            return;
+        };
+        if let Err(error) = fs::write(&self.current, preset.toml) {
+            log::warn!("starship: cannot write {}: {error}", self.current.display());
+        }
     }
 }
 
@@ -172,12 +156,19 @@ pub fn install(state_path: &Path) -> Option<Tools> {
         log::warn!("starship: cannot create {}: {error}", cache_dir.display());
         return None;
     }
+    let current = dir.join("current.toml");
+    if !current.exists() {
+        if let Err(error) = fs::write(&current, PRESETS[0].toml) {
+            log::warn!("starship: cannot write {}: {error}", current.display());
+            return None;
+        }
+    }
     let _ = fs::write(dir.join("LICENSE"), LICENSE);
 
     log::info!("starship: ready at {}", exe.display());
     Some(Tools {
         exe,
-        config_dir,
+        current,
         cache_dir,
     })
 }
@@ -209,8 +200,8 @@ mod tests {
     }
 
     #[test]
-    fn plain_text_is_the_default_and_is_bundled() {
-        assert_eq!(ShellPrompt::default(), ShellPrompt::StarshipPlainText);
-        assert!(preset(ShellPrompt::StarshipPlainText).is_some());
+    fn classic_is_the_default_and_is_bundled() {
+        assert_eq!(ShellPrompt::default(), ShellPrompt::StarshipClassic);
+        assert!(preset(ShellPrompt::StarshipClassic).is_some());
     }
 }

@@ -90,67 +90,60 @@ pub enum ShellPrompt {
     /// Keep the shell's own prompt.
     #[serde(rename = "system")]
     System,
-    #[serde(rename = "starship-default")]
-    StarshipDefault,
-    #[serde(rename = "no-nerd-font")]
-    StarshipNoNerdFont,
-    #[serde(rename = "bracketed")]
-    StarshipBracketed,
-    #[serde(rename = "pastel-powerline")]
+    /// Safe with the bundled Cascadia Mono, which has no Nerd Font glyphs.
+    #[serde(rename = "classic")]
+    #[default]
+    StarshipClassic,
+    #[serde(rename = "minimal")]
+    StarshipMinimal,
+    #[serde(rename = "pastel")]
     StarshipPastel,
     #[serde(rename = "tokyo-night")]
     StarshipTokyoNight,
-    #[serde(rename = "gruvbox-rainbow")]
+    #[serde(rename = "gruvbox")]
     StarshipGruvbox,
-    #[serde(rename = "catppuccin-powerline")]
+    #[serde(rename = "catppuccin")]
     StarshipCatppuccin,
-    #[serde(rename = "pure")]
-    StarshipPure,
-    #[serde(rename = "jetpack")]
-    StarshipJetpack,
-    #[serde(rename = "nerd-font")]
-    StarshipNerdFont,
-    /// Safe with the bundled Cascadia Mono, which has no Nerd Font glyphs.
-    #[serde(rename = "plain-text")]
-    #[default]
-    StarshipPlainText,
+    #[serde(rename = "mono")]
+    StarshipMono,
 }
 
 impl ShellPrompt {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 8] = [
         Self::System,
-        Self::StarshipPlainText,
-        Self::StarshipDefault,
-        Self::StarshipNoNerdFont,
-        Self::StarshipBracketed,
+        Self::StarshipClassic,
+        Self::StarshipMinimal,
         Self::StarshipPastel,
         Self::StarshipTokyoNight,
         Self::StarshipGruvbox,
         Self::StarshipCatppuccin,
-        Self::StarshipPure,
-        Self::StarshipJetpack,
-        Self::StarshipNerdFont,
+        Self::StarshipMono,
     ];
 
     pub fn key(self) -> &'static str {
         match self {
             Self::System => "system",
-            Self::StarshipDefault => "starship-default",
-            Self::StarshipNoNerdFont => "no-nerd-font",
-            Self::StarshipBracketed => "bracketed",
-            Self::StarshipPastel => "pastel-powerline",
+            Self::StarshipClassic => "classic",
+            Self::StarshipMinimal => "minimal",
+            Self::StarshipPastel => "pastel",
             Self::StarshipTokyoNight => "tokyo-night",
-            Self::StarshipGruvbox => "gruvbox-rainbow",
-            Self::StarshipCatppuccin => "catppuccin-powerline",
-            Self::StarshipPure => "pure",
-            Self::StarshipJetpack => "jetpack",
-            Self::StarshipNerdFont => "nerd-font",
-            Self::StarshipPlainText => "plain-text",
+            Self::StarshipGruvbox => "gruvbox",
+            Self::StarshipCatppuccin => "catppuccin",
+            Self::StarshipMono => "mono",
         }
     }
 
     pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|prompt| prompt.key() == key)
+        // Names written by the first Starship build (and official presets that
+        // need Nerd Fonts) keep the closest safe style.
+        match key {
+            "pastel-powerline" => Some(Self::StarshipPastel),
+            "gruvbox-rainbow" => Some(Self::StarshipGruvbox),
+            "catppuccin-powerline" => Some(Self::StarshipCatppuccin),
+            "plain-text" | "starship-default" | "no-nerd-font" | "bracketed" | "pure"
+            | "jetpack" | "nerd-font" => Some(Self::StarshipClassic),
+            _ => Self::ALL.into_iter().find(|prompt| prompt.key() == key),
+        }
     }
 }
 
@@ -239,7 +232,7 @@ impl Default for AppSettings {
         Self {
             language: Language::En,
             theme: Theme::Hive,
-            shell_prompt: ShellPrompt::StarshipPlainText,
+            shell_prompt: ShellPrompt::StarshipClassic,
             font_size: default_font_size(),
             disabled_agents: Vec::new(),
             agents: Vec::new(),
@@ -358,7 +351,7 @@ mod tests {
     fn defaults_are_normalized() {
         let settings = AppSettings::default().normalize();
         assert_eq!(settings.theme, Theme::Hive);
-        assert_eq!(settings.shell_prompt, ShellPrompt::StarshipPlainText);
+        assert_eq!(settings.shell_prompt, ShellPrompt::StarshipClassic);
         assert_eq!(settings.font_size, 14.0);
         assert_eq!(settings.sidebar_width, 248.0);
         assert_eq!(settings.editor_width, 580.0);
@@ -382,7 +375,7 @@ mod tests {
         let settings: AppSettings =
             serde_json::from_str(r#"{"language":"zh","font_size":15.0}"#).unwrap();
         assert_eq!(settings.theme, Theme::Hive);
-        assert_eq!(settings.shell_prompt, ShellPrompt::StarshipPlainText);
+        assert_eq!(settings.shell_prompt, ShellPrompt::StarshipClassic);
         assert_eq!(settings.sidebar_width, 248.0);
         assert_eq!(settings.editor_width, 580.0);
         assert_eq!(settings.dock_width, 288.0);
@@ -429,7 +422,7 @@ mod tests {
 
         let future: AppSettings =
             serde_json::from_str(r#"{"shell_prompt":"some-future-prompt"}"#).unwrap();
-        assert_eq!(future.shell_prompt, ShellPrompt::StarshipPlainText);
+        assert_eq!(future.shell_prompt, ShellPrompt::StarshipClassic);
     }
 
     #[test]
@@ -440,6 +433,10 @@ mod tests {
             assert_eq!(ShellPrompt::from_key(prompt.key()), Some(prompt));
             assert_eq!(serde_json::from_str::<ShellPrompt>(&json).unwrap(), prompt);
         }
+        assert_eq!(
+            ShellPrompt::from_key("pastel-powerline"),
+            Some(ShellPrompt::StarshipPastel)
+        );
     }
 
     #[test]

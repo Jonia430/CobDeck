@@ -141,7 +141,7 @@ cargo run -p hive-deck
 
 ![SSH connect](docs/ssh.png)
 
-- 启动后默认打开一个本地 PowerShell / `$SHELL` 会话；默认使用内置 Starship 的纯文本主题（兼容 Cascadia Mono），可在设置里切换其他 Starship 预设；
+- 启动后默认打开一个本地 PowerShell / `$SHELL` 会话；默认使用内置 Starship 的经典主题（兼容 Cascadia Mono），可在设置里切换其他 Starship 配色；
 - 新建 tab 用标签栏的 **+**、`Ctrl+B c` 或命令面板；窗格标题栏有左右/上下分屏和关闭按钮；
 - 右侧是独立纵向布局：打开文件时，编辑器在终端与 FILES/GIT 栏之间展开，不会替换 FILES/GIT；终端与编辑器之间是 6px 分隔条，鼠标在整条分隔条上都能拖动；最右侧竖条切换 FILES / GIT，点击已激活项可收起面板；
 - 左侧栏、编辑器、FILES/GIT 栏之间都可以拖动分隔条调宽（双击分屏分隔条恢复 50%）；三个面板宽度都会写入 `settings.json`，下次启动恢复；
@@ -154,7 +154,7 @@ cargo run -p hive-deck
 - 右侧 **GIT** 顶部是 commit message 输入框和 **✓ Commit / Commit & Push** 两个按钮；下方显示分支、ahead/behind、staged/changes；逐文件 `+` stage、`−` unstage、`↺` discard，`▤` 查看并按 hunk 暂存/取消暂存，支持 stage all/unstage all、提交、提交并推送、点击文件查看 unified diff；点分支可切换分支，`F/P/↑` 分别 fetch/pull/push；下方 **RECENT** 列出最近 15 个提交，点击查看只读 `git show` diff；编辑器支持自动保存、`Ctrl+Z` / `Ctrl+Y` 撤销/重做；
 - 每个 workspace 的 tab/分屏比例/窗格标题/本地 cwd/SSH 主机与公钥路径会写入 `layouts.json`，下次启动自动恢复；SSH 使用公钥认证时会重新连接（密码/带 passphrase 的私钥暂不自动重连，会回退成新的本地 shell）；窗口默认 1600×900，可自由缩放；窗口尺寸、侧栏/编辑器/右侧栏宽度写入 `settings.json`；
 - `Ctrl+K` / `Ctrl+P` 打开命令面板：输入文件名快速打开，或输入 `?关键词` 做全文搜索（结果显示 `path:line`，Enter 跳到对应行；SSH 窗格下改为远端 `grep`）；命令面板也提供 new shell / split / git / SSH 等动作；
-- `Ctrl+,` 或侧栏 **⚙ Settings**：切换 English/中文（主窗口、设置、对话框、文件/编辑器/Git/SSH 控件）、调整终端字号、从下拉框选择 Starship 提示符主题（默认/纯文本/方括号/Pastel/Tokyo Night/Gruvbox/Catppuccin/Pure/Jetpack 等，新终端生效；也可关闭回系统默认）、禁用/启用 Agent、注册自定义 Agent、点击快捷键行按新组合键重绑；设置写入 `settings.json`；
+- `Ctrl+,` 或侧栏 **⚙ Settings**：切换 English/中文（主窗口、设置、对话框、文件/编辑器/Git/SSH 控件）、调整终端字号、从下拉框选择 Starship 提示符主题（经典/极简/柔和/东京夜/Gruvbox/Catppuccin/单色，下一次回车或新终端生效；也可关闭回系统默认）、禁用/启用 Agent、注册自定义 Agent、点击快捷键行按新组合键重绑；设置写入 `settings.json`；
 - 会话状态来自 OSC 7501/133 + 输出/静默启发式：`starting / working / thinking / waiting / blocked / idle / exited / error`，会显示在侧栏、窗格标题和状态栏；
 - 拖动分隔条调整比例，双击分隔条恢复 50%；
 - 标签/窗格标题双击或右键菜单重命名；右键菜单还提供关闭标签、分屏和关闭窗格；
@@ -165,7 +165,7 @@ cargo run -p hive-deck
   - 第一次连接未知主机时，需要勾选 **Trust a new host key**，才会追加到 `~/.ssh/known_hosts`；key 变化永远拒绝；
   - 密码不会持久化，只存在当前连接的内存里；
   - SSH Agent 认证暂未接入。
-- 终端支持滚轮回看 scrollback、鼠标拖选（`Ctrl+Shift+C/V` 复制粘贴；Windows/Linux；macOS 用 `Cmd+C/V`）；`Ctrl+F` 打开可见区域搜索，Enter/Shift+Enter 跳转；`Ctrl+点击` 打开输出中的 http(s) 链接；TUI 声明鼠标模式时，滚轮/点击/拖动会转成 xterm 鼠标序列发送给程序；
+- 终端支持滚轮回看 scrollback、鼠标拖选（松开鼠标即自动复制选中文本到剪贴板；无选区时 `Ctrl+Shift+C` 复制整个可见区域，`Ctrl+Shift+V` 粘贴；Windows/Linux，macOS 用 `Cmd+C/V`）；`Ctrl+F` 打开可见区域搜索，Enter/Shift+Enter 跳转；`Ctrl+点击` 打开输出中的 http(s) 链接；TUI 声明鼠标模式时，滚轮/点击/拖动会转成 xterm 鼠标序列发送给程序；
 
 ## 验证
 
