@@ -101,7 +101,19 @@ impl Tools {
     }
 
     /// Rewrite the shared config. Existing prompts read it when they next run.
+    ///
+    /// `System` also leaves a marker in the cache directory so a prompt
+    /// function that is already running in a local PowerShell can delegate to
+    /// the saved original prompt on its next redraw.
     pub fn set_theme(&self, theme: ShellPrompt) {
+        let disabled = self.cache_dir.join(".hive-prompt-disabled");
+        if theme == ShellPrompt::System {
+            if let Err(error) = fs::write(&disabled, b"1") {
+                log::warn!("starship: cannot write {}: {error}", disabled.display());
+            }
+            return;
+        }
+        let _ = fs::remove_file(&disabled);
         let Some(preset) = preset(theme) else {
             return;
         };
@@ -205,5 +217,27 @@ mod tests {
     fn classic_is_the_default_and_is_bundled() {
         assert_eq!(ShellPrompt::default(), ShellPrompt::StarshipClassic);
         assert!(preset(ShellPrompt::StarshipClassic).is_some());
+    }
+
+    #[test]
+    fn system_toggles_the_prompt_disable_marker() {
+        let root = std::env::temp_dir().join(format!("hive-starship-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let tools = Tools {
+            exe: root.join("starship.exe"),
+            current: root.join("current.toml"),
+            cache_dir: root.join("cache"),
+        };
+        fs::create_dir_all(&tools.cache_dir).unwrap();
+
+        tools.set_theme(ShellPrompt::System);
+        assert!(tools.cache_dir.join(".hive-prompt-disabled").exists());
+
+        tools.set_theme(ShellPrompt::StarshipClassic);
+        assert!(!tools.cache_dir.join(".hive-prompt-disabled").exists());
+        assert!(tools.current.exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -5,6 +5,11 @@ use std::path::{Path, PathBuf};
 
 use crate::StarshipLaunch;
 
+/// PowerShell ships PSReadLine with Windows-style bindings: Ctrl+A selects the
+/// whole line and Ctrl+K/U are unbound. Emacs mode exposes the readline chords
+/// Linux terminal users expect (beginning/end of line, kill/yank, history).
+const PSREADLINE_EMACS: &str = "try { Import-Module PSReadLine -ErrorAction Stop; Set-PSReadLineOption -EditMode Emacs } catch {};";
+
 #[derive(Clone, Debug)]
 pub struct ShellSpec {
     pub program: PathBuf,
@@ -136,8 +141,19 @@ pub fn with_starship(mut spec: ShellSpec, starship: &StarshipLaunch) -> ShellSpe
             // writable even when TEMP is restricted. Join the output because
             // PowerShell's prompt only renders the first object a function
             // returns, and Starship emits a leading blank.
+            //
+            // Keep the profile's original prompt before replacing it. The app
+            // writes `.hive-prompt-disabled` when the user selects System, and
+            // this function then delegates back to that prompt on its next
+            // redraw instead of requiring a new shell.
             spec.args.push(format!(
-                "function global:prompt {{ $ok = $?; $status = if ($ok) {{ 0 }} else {{ 1 }}; \
+                "{PSREADLINE_EMACS} $global:__hive_original_prompt = if (Test-Path Function:\\prompt) {{ $function:prompt }} else {{ $null }}; \
+                 function global:prompt {{ \
+                 if (Test-Path (Join-Path $env:STARSHIP_CACHE '.hive-prompt-disabled')) {{ \
+                 if ($null -ne $global:__hive_original_prompt) {{ & $global:__hive_original_prompt }} else {{ \"PS $($executionContext.SessionState.Path.CurrentLocation)$('>' * ($nestedPromptLevel + 1)) \" }}; \
+                 return \
+                 }}; \
+                 $ok = $?; $status = if ($ok) {{ 0 }} else {{ 1 }}; \
                  $file = Join-Path $env:STARSHIP_CACHE (\"hive-prompt-\" + $PID + \".txt\"); \
                  $cmd = '\"\"' + '{exe}' + '\" prompt --status ' + $status + ' > \"' + $file + '\" 2>nul\"'; \
                  & cmd.exe /d /c $cmd; \
@@ -160,9 +176,18 @@ pub fn with_starship(mut spec: ShellSpec, starship: &StarshipLaunch) -> ShellSpe
                 );
                 return spec;
             }
+            if starship.cache.join(".hive-prompt-disabled").exists() {
+                log::info!("starship: system prompt selected for bash");
+                return spec;
+            }
             let exe = posix_quote(&starship.exe.to_string_lossy());
+            // Windows PowerShell can switch between System and Starship at
+            // runtime through the marker. Bash only reads this rcfile at
+            // startup, so skip Starship init when the app starts in System
+            // mode; a new Bash session picks up a later theme switch.
             let script = format!(
-                "[ -f \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\neval \"$({exe} init bash)\"\n"
+                "[ -f \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\n\
+                 if [ ! -f \"$STARSHIP_CACHE/.hive-prompt-disabled\" ]; then eval \"$({exe} init bash)\"; fi\n"
             );
             let Some(path) = write_prompt_script("hive-starship.bash", &script) else {
                 return spec;
@@ -176,6 +201,36 @@ pub fn with_starship(mut spec: ShellSpec, starship: &StarshipLaunch) -> ShellSpe
             spec.program.display()
         ),
     }
+    spec
+}
+
+/// Give an interactive PowerShell the line-editing keys of a Linux shell.
+/// A session that already starts its own `-Command`/`-File` keeps it, since
+/// the caller asked for that exact command.
+pub fn with_readline(mut spec: ShellSpec) -> ShellSpec {
+    let stem = Path::new(&spec.program)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(stem.as_str(), "pwsh" | "powershell") {
+        return spec;
+    }
+    let has = |flag: &str| spec.args.iter().any(|arg| arg.eq_ignore_ascii_case(flag));
+    let custom_command = has("-command") || has("-c") || has("-file") || has("-encodedcommand");
+    if custom_command {
+        return spec;
+    }
+    let has_noexit = has("-noexit");
+    let has_policy = has("-executionpolicy");
+    if !has_noexit {
+        spec.args.push("-NoExit".to_string());
+    }
+    if cfg!(windows) && !has_policy {
+        spec.args.push("-ExecutionPolicy".to_string());
+        spec.args.push("Bypass".to_string());
+    }
+    spec.args.push("-Command".to_string());
+    spec.args.push(PSREADLINE_EMACS.to_string());
     spec
 }
 
@@ -287,9 +342,43 @@ mod tests {
         assert!(spec.args[at + 1].contains("prompt --status"));
         assert!(spec.args[at + 1].contains("Get-Content"));
         assert!(spec.args[at + 1].contains("-Encoding UTF8"));
+        assert!(spec.args[at + 1].contains("Set-PSReadLineOption -EditMode Emacs"));
         assert!(!spec.args[at + 1].contains("[Console]::OutputEncoding"));
         assert!(spec.env.iter().any(|(key, _)| key == "STARSHIP_CONFIG"));
         assert!(spec.env.iter().any(|(key, _)| key == "PATH"));
+    }
+
+    #[test]
+    fn powershell_gets_readline_emacs() {
+        let spec = with_readline(spec("pwsh.exe", &["-NoLogo"]));
+        assert!(spec.args.iter().any(|arg| arg == "-NoExit"));
+        if cfg!(windows) {
+            assert!(spec.args.iter().any(|arg| arg == "-ExecutionPolicy"));
+        }
+        let at = spec
+            .args
+            .iter()
+            .position(|arg| arg == "-Command")
+            .expect("a command");
+        assert!(spec.args[at + 1].contains("Set-PSReadLineOption -EditMode Emacs"));
+    }
+
+    #[test]
+    fn readline_does_not_replace_a_custom_command() {
+        let spec = with_readline(spec("powershell.exe", &["-NoLogo", "-Command", "Get-Date"]));
+        assert_eq!(spec.args, ["-NoLogo", "-Command", "Get-Date"]);
+    }
+
+    #[test]
+    fn readline_leaves_cmd_alone() {
+        let spec = with_readline(spec("cmd.exe", &[]));
+        assert!(spec.args.is_empty());
+    }
+
+    #[test]
+    fn starship_and_readline_share_one_command() {
+        let spec = with_readline(with_starship(spec("pwsh.exe", &["-NoLogo"]), &launch()));
+        assert_eq!(spec.args.iter().filter(|arg| *arg == "-Command").count(), 1);
     }
 
     #[test]
@@ -307,6 +396,23 @@ mod tests {
         assert!(prompted.args.iter().any(|arg| arg == "--rcfile"));
         let kept = with_starship(spec("bash", &["--rcfile", "mine"]), &launch());
         assert_eq!(kept.args, ["--rcfile", "mine"]);
+    }
+
+    #[test]
+    fn bash_skips_starship_when_system_is_selected() {
+        let cache = std::env::temp_dir().join(format!("hive-bash-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cache);
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join(".hive-prompt-disabled"), b"1").unwrap();
+        let system = StarshipLaunch {
+            exe: PathBuf::from("C:\\tools\\starship.exe"),
+            config: PathBuf::from("C:\\state\\current.toml"),
+            cache: cache.clone(),
+        };
+        let spec = with_starship(spec("bash", &["-l"]), &system);
+        assert_eq!(spec.args, ["-l"]);
+        assert!(spec.env.is_empty());
+        let _ = fs::remove_dir_all(&cache);
     }
 
     #[test]

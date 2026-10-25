@@ -158,14 +158,15 @@ cargo run -p hive-deck
 - 会话状态来自 OSC 7501/133 + 输出/静默启发式：`starting / working / thinking / waiting / blocked / idle / exited / error`，会显示在侧栏、窗格标题和状态栏；
 - 拖动分隔条调整比例，双击分隔条恢复 50%；
 - 标签/窗格标题双击或右键菜单重命名；右键菜单还提供关闭标签、分屏和关闭窗格；
-- 前缀键 `Ctrl+B`：`%` 左右分屏、`"` 上下分屏、`x` 关闭窗格、`c` 新 tab、`n`/`p` 切换 tab、方向键切换窗格；`Ctrl+Shift+B` 折叠侧栏；前缀会显示在底部状态栏，1.8 秒后自动取消；
+- 前缀键 `Ctrl+B`：`%` 左右分屏、`"` 上下分屏、`x` 关闭窗格、`c` 新 tab、`n`/`p` 切换 tab、方向键切换窗格；终端聚焦时前缀改为 `Ctrl+Alt+B`（`Ctrl+B` 留给 shell 的光标左移）；`Ctrl+Shift+B` 折叠侧栏；前缀会显示在底部状态栏，1.8 秒后自动取消；
 - 点击底部状态栏左侧 **⇄ SSH** 打开连接表单：
   - Password 或 Private key（支持 `~/.ssh/id_ed25519` 等路径，可带 passphrase）；
   - `known_hosts` 里的 host key 会正常校验；
   - 第一次连接未知主机时，需要勾选 **Trust a new host key**，才会追加到 `~/.ssh/known_hosts`；key 变化永远拒绝；
   - 密码不会持久化，只存在当前连接的内存里；
   - SSH Agent 认证暂未接入。
-- 终端支持滚轮回看 scrollback、鼠标拖选后松开自动复制到剪贴板、右键单击直接粘贴（TUI 声明鼠标模式时右键/拖动会转成 xterm 鼠标序列发送给程序）；无选区时 `Ctrl+Shift+C` 复制整个可见区域，`Ctrl+Shift+V` 粘贴（Windows/Linux；macOS 用 `Cmd+C/V`）；`Ctrl+F` 打开可见区域搜索，Enter/Shift+Enter 跳转；`Ctrl+点击` 打开输出中的 http(s) 链接；
+- 终端支持滚轮回看 scrollback、鼠标拖选后松开自动复制到剪贴板（复制后自动取消高亮）、右键单击直接粘贴（TUI 声明鼠标模式时右键/拖动会转成 xterm 鼠标序列发送给程序）；无选区时 `Ctrl+Shift+C` 复制整个可见区域，`Ctrl+Shift+V` 粘贴（Windows/Linux；macOS 用 `Cmd+C/V`）；`Ctrl+F` 打开可见区域搜索，Enter/Shift+Enter 跳转；`Ctrl+点击` 打开输出中的 http(s) 链接；
+- 终端聚焦时把裸 `Ctrl+字母` 交给 shell，Linux/readline 键位可用：`Ctrl+A` 行首、`Ctrl+E` 行尾、`Ctrl+U` 清空到行首、`Ctrl+K` 清空到行尾、`Ctrl+W` 删除前一个词、`Ctrl+Y` 粘贴（yank）、`Ctrl+P/N` 历史、`Ctrl+R` 反向搜索等；本地 PowerShell 会自动启用 PSReadLine 的 Emacs 模式。命令面板在终端里用 `Ctrl+Shift+P` 打开；
 
 ## 验证
 

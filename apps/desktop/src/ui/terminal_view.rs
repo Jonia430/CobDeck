@@ -208,13 +208,16 @@ impl TerminalView {
         cx.stop_propagation();
     }
 
-    fn copy_visible(&self, cx: &mut Context<Self>) {
+    fn copy_visible(&mut self, cx: &mut Context<Self>) {
         if let Some(frame) = &self.frame {
             let text = self
                 .selection
                 .and_then(|selection| selected_text(frame, selection))
                 .unwrap_or_else(|| frame.visible_text());
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        if self.selection.take().is_some() {
+            cx.notify();
         }
     }
 
@@ -439,6 +442,10 @@ impl TerminalView {
         if was_selecting {
             self.copy_selection(cx);
         }
+        // The copy is done; drop the highlight so the terminal looks clean.
+        if self.selection.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// A drag may end outside the pane (over the sidebar, the dock or even
@@ -455,6 +462,8 @@ impl TerminalView {
         }
         self.selecting = false;
         self.copy_selection(cx);
+        self.selection = None;
+        cx.notify();
     }
 
     /// SSH terminals paste on right-click. When the shell reports mouse

@@ -251,6 +251,7 @@ pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
     if let Some(starship) = &config.starship {
         spec = shell::with_starship(spec, starship);
     }
+    spec = shell::with_readline(spec);
     let rows = config.rows.max(1);
     let cols = config.cols.max(2);
 
@@ -716,6 +717,53 @@ mod tests {
             thread::sleep(Duration::from_millis(15));
         }
         false
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_uses_readline_chords() {
+        let config = SessionConfig {
+            cols: 100,
+            rows: 30,
+            scrollback: 2_000,
+            ..SessionConfig::default()
+        };
+        let handle = spawn_local(config).expect("spawn");
+        assert!(
+            wait_for_text(&handle, "PS ", Duration::from_secs(15)),
+            "PowerShell prompt did not appear"
+        );
+
+        handle.write(b"echo AAA");
+        thread::sleep(Duration::from_millis(250));
+        handle.write(b"\x15"); // Ctrl+U: kill the whole input line
+        thread::sleep(Duration::from_millis(250));
+        handle.write(b"echo BBB\r");
+        assert!(
+            wait_for_text(&handle, "BBB", Duration::from_secs(5)),
+            "Ctrl+U test command did not run"
+        );
+        let text = handle.frames.peek().unwrap().visible_text();
+        assert!(
+            !text.contains("AAAecho"),
+            "Ctrl+U did not clear the line:\n{text}"
+        );
+
+        handle.write(b"echo TARGET");
+        thread::sleep(Duration::from_millis(250));
+        handle.write(b"\x01"); // Ctrl+A: beginning of line
+        handle.write(b"\x0b"); // Ctrl+K: kill to end of line
+        thread::sleep(Duration::from_millis(250));
+        handle.write(b"echo KEPT\r");
+        assert!(
+            wait_for_text(&handle, "KEPT", Duration::from_secs(5)),
+            "Ctrl+A/Ctrl+K test command did not run"
+        );
+        let text = handle.frames.peek().unwrap().visible_text();
+        assert!(
+            !text.contains("TARGET"),
+            "Ctrl+A/Ctrl+K did not replace the line:\n{text}"
+        );
     }
 
     #[test]

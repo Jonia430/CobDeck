@@ -873,6 +873,15 @@ impl HiveApp {
             .and_then(|pane_id| self.panes.get(pane_id))
     }
 
+    /// Whether keyboard focus currently sits in a terminal pane. A pane can be
+    /// focused without being the layout's active pane (for example after
+    /// clicking its text area), so inspect the focus handles directly.
+    fn terminal_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.panes
+            .values()
+            .any(|pane| pane.view.read(cx).focus_handle.is_focused(window))
+    }
+
     fn active_ids(&self) -> Option<(String, String)> {
         let tab = self.layout.active()?;
         let pane = tab.active_pane.clone()?;
@@ -1259,6 +1268,36 @@ impl HiveApp {
                 self.commit_new_tab(window, cx);
                 cx.stop_propagation();
             }
+            return;
+        }
+
+        // A focused terminal owns bare Ctrl+letter chords: readline-style
+        // shells bind them to editing commands (Ctrl+A/E/K/U/W, history
+        // navigation, ...). App shortcuts keep working with Shift or Alt, and
+        // Ctrl+Shift+P still opens the palette.
+        let terminal_focused = self.terminal_has_focus(window, cx);
+        if terminal_focused
+            && keystroke.modifiers.control
+            && keystroke.modifiers.alt
+            && !shift
+            && !keystroke.modifiers.platform
+            && key == "b"
+        {
+            // Ctrl+B belongs to the shell (backward-char), so the pane prefix
+            // moves to Ctrl+Alt+B while a terminal has focus.
+            self.prefix_active = true;
+            self.prefix_since = Instant::now();
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if terminal_focused
+            && keystroke.modifiers.control
+            && !shift
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.platform
+            && is_readline_control_key(&key)
+        {
             return;
         }
 
@@ -2375,9 +2414,9 @@ impl HiveApp {
         if let Some(tools) = &self.starship {
             tools.set_theme(value);
         }
-        if value != ShellPrompt::System {
-            self.refresh_shell_prompt(cx);
-        }
+        // This also applies to `System`: the running prompt function checks the
+        // disable marker and delegates to the original prompt on this redraw.
+        self.refresh_shell_prompt(cx);
         self.save_settings();
         cx.notify();
     }
@@ -2400,9 +2439,9 @@ impl HiveApp {
     }
 
     fn starship_launch(&self) -> Option<hive_session::StarshipLaunch> {
-        if self.settings.shell_prompt == ShellPrompt::System {
-            return None;
-        }
+        // Keep the integration attached even in System mode: the marker file
+        // makes the running prompt delegate to the original prompt, and lets a
+        // System shell switch back to Starship later without being restarted.
         self.starship.as_ref().map(|tools| tools.launch())
     }
 
@@ -7564,6 +7603,7 @@ impl HiveApp {
                             .hover(|style| style.bg(rgba(theme::hover())))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
                                 this.select_shell_prompt(value, cx);
                             }))
                             .child(
@@ -7607,6 +7647,7 @@ impl HiveApp {
                             .hover(|style| style.bg(rgba(theme::hover())))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
                                 this.select_theme(value, cx);
                             }))
                             .child(div().size(px(8.0)).rounded_full().bg(rgba(spec.accent)))
@@ -7734,6 +7775,7 @@ impl HiveApp {
                                         this.child(deferred(
                                             div()
                                                 .id("theme-menu")
+                                                .occlude()
                                                 .absolute()
                                                 .top(px(36.0))
                                                 .left_0()
@@ -7878,6 +7920,7 @@ impl HiveApp {
                                         this.child(deferred(
                                             div()
                                                 .id("prompt-menu")
+                                                .occlude()
                                                 .absolute()
                                                 .bottom(px(36.0))
                                                 .left_0()
@@ -9796,6 +9839,12 @@ fn format_shortcut(keystroke: &gpui::Keystroke) -> String {
     parts.join("+")
 }
 
+/// Chords a readline-style shell interprets as line editing. Ctrl+Space sets
+/// the mark; Ctrl+A..Z cover beginning/end of line, kill/yank and history.
+fn is_readline_control_key(key: &str) -> bool {
+    key == "space" || (key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic())
+}
+
 fn chord_matches(chord: &str, keystroke: &gpui::Keystroke) -> bool {
     let mut ctrl = false;
     let mut shift = false;
@@ -10123,6 +10172,16 @@ mod tests {
             EDITOR_PADDING + EDITOR_LINE_HEIGHT * 500.0,
         );
         assert_eq!(line_column_offset(text, line, column), text.len());
+    }
+
+    #[test]
+    fn readline_control_keys_are_limited_to_letters_and_space() {
+        for key in ["a", "e", "k", "u", "w", "p", "n", "b", "r", "space"] {
+            assert!(is_readline_control_key(key), "{key}");
+        }
+        for key in ["enter", "tab", "escape", "up", "f1", ",", "1"] {
+            assert!(!is_readline_control_key(key), "{key}");
+        }
     }
 
     fn tree_file(path: &str) -> GitFile {
