@@ -1,12 +1,14 @@
 //! A terminal pane view: owns the session handle, consumes frames, and routes
 //! keyboard, wheel and clipboard events to the session actor.
 
+use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use gpui::prelude::*;
 use gpui::{
-    Bounds, ClipboardItem, Context, CursorStyle, FocusHandle, Font, KeyDownEvent, MouseButton,
-    Pixels, Render, ScrollDelta, Window, div, px,
+    Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, EntityInputHandler,
+    FocusHandle, Font, KeyDownEvent, MouseButton, Pixels, Point, Render, ScrollDelta,
+    UTF16Selection, Window, canvas, div, px,
 };
 use hive_agent::SessionMeta;
 use hive_session::{SessionEvent, SessionHandle};
@@ -37,6 +39,7 @@ pub struct TerminalView {
     search_query: String,
     search_matches: Vec<Selection>,
     search_index: usize,
+    ime_composing: bool,
 }
 
 impl TerminalView {
@@ -100,6 +103,7 @@ impl TerminalView {
             search_query: String::new(),
             search_matches: Vec::new(),
             search_index: 0,
+            ime_composing: false,
         }
     }
 
@@ -112,7 +116,7 @@ impl TerminalView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if event.is_held {
+        if event.is_held || self.ime_composing {
             return;
         }
         let keystroke = &event.keystroke;
@@ -146,16 +150,7 @@ impl TerminalView {
                     cx.notify();
                 }
                 _ => {
-                    if !mods.ctrl && !mods.alt {
-                        if let Some(text) = &keystroke.key_char {
-                            if text.chars().count() == 1 && text.chars().all(|ch| !ch.is_control())
-                            {
-                                self.search_query.push_str(text);
-                                self.update_search();
-                                cx.notify();
-                            }
-                        }
-                    }
+                    // Committed characters arrive through the input handler.
                 }
             }
             cx.stop_propagation();
@@ -182,6 +177,18 @@ impl TerminalView {
             self.paste_clipboard(cx);
             cx.stop_propagation();
             return;
+        }
+
+        // Printable text is delivered through WM_CHAR and the input handler so
+        // IME commits and plain typing follow the same path.
+        if !mods.ctrl && !mods.alt && !mods.meta {
+            if let Some(text) = &keystroke.key_char {
+                if text.chars().count() == 1
+                    && text.chars().next().is_some_and(|ch| !ch.is_control())
+                {
+                    return;
+                }
+            }
         }
 
         let (key, mods) = match translate_key(keystroke) {
@@ -455,6 +462,93 @@ impl TerminalView {
     }
 }
 
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        _adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: 0..0,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.ime_composing = false;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !text.is_empty() {
+            if self.search_open {
+                self.search_query.push_str(text);
+                self.update_search();
+            } else {
+                self.session.write(text.as_bytes());
+            }
+        }
+        self.ime_composing = false;
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_composing = !new_text.is_empty();
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.palette();
@@ -482,6 +576,8 @@ impl Render for TerminalView {
         };
 
         let exited = self.exit.is_some();
+        let focus = self.focus_handle.clone();
+        let entity = cx.entity();
         div()
             .size_full()
             .relative()
@@ -495,6 +591,22 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll_wheel(cx.listener(Self::on_wheel))
             .child(element)
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        window.handle_input(
+                            &focus,
+                            ElementInputHandler::new(bounds, entity.clone()),
+                            cx,
+                        );
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
             .when(self.search_open, |this| {
                 let query = if self.search_query.is_empty() {
                     "search…".to_string()

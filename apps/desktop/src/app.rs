@@ -2,15 +2,17 @@
 //! the SSH connection form.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, CursorStyle, Entity, ExternalPaths, KeyDownEvent, MouseButton,
-    MouseClickEvent, MouseDownEvent, PathPromptOptions, Render, Rgba, ScrollHandle, SharedString,
-    Window, deferred, div, px, relative, rgb,
+    AnyElement, Bounds, ClickEvent, Context, CursorStyle, ElementInputHandler, Entity,
+    EntityInputHandler, ExternalPaths, KeyDownEvent, MouseButton, MouseClickEvent, MouseDownEvent,
+    PathPromptOptions, Pixels, Point, Render, Rgba, ScrollHandle, SharedString, UTF16Selection,
+    Window, WindowControlArea, canvas, deferred, div, px, relative, rgb,
 };
 use hive_agent::{
     AgentDefinition, AgentHealth, AgentView, DiscoveryOptions, SessionStatus, ShellKind,
@@ -34,6 +36,7 @@ use crate::theme;
 use crate::ui::terminal_view::TerminalView;
 use crate::ui::text_field::TextField;
 
+const TITLEBAR_HEIGHT: f32 = 30.0;
 const DOCK_RAIL_WIDTH: f32 = 46.0;
 const SPLITTER_WIDTH: f32 = 6.0;
 const MIN_TERMINAL_WIDTH: f32 = 240.0;
@@ -635,6 +638,7 @@ pub struct HiveApp {
     active_editor: usize,
     editor_focus: gpui::FocusHandle,
     editor_scroll: ScrollHandle,
+    editor_ime_marked: Option<Range<usize>>,
     editor_fullscreen: bool,
     autosave_generation: u64,
     git: Option<GitRepo>,
@@ -733,6 +737,7 @@ impl HiveApp {
             active_editor: 0,
             editor_focus,
             editor_scroll,
+            editor_ime_marked: None,
             editor_fullscreen: false,
             autosave_generation: 0,
             git: None,
@@ -4526,7 +4531,7 @@ impl HiveApp {
     }
 
     fn editor_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.is_held {
+        if event.is_held || self.editor_ime_marked.is_some() {
             return;
         }
         let keystroke = &event.keystroke;
@@ -4625,13 +4630,9 @@ impl HiveApp {
                 file.cursor += 2;
             }
             _ => {
-                if let Some(text) = &keystroke.key_char {
-                    if !text.is_empty() && text.chars().all(|ch| !ch.is_control()) {
-                        push_undo(file);
-                        file.text.insert_str(file.cursor, text);
-                        file.cursor += text.len();
-                    }
-                }
+                // Don't consume printable keys: the platform translates them
+                // into WM_CHAR, which reaches the input handler (and IME).
+                return;
             }
         }
         file.error = None;
@@ -4640,6 +4641,24 @@ impl HiveApp {
         self.schedule_autosave(cx);
         let _ = window;
         cx.stop_propagation();
+    }
+
+    fn editor_replace_ime_range(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+    ) -> Option<Range<usize>> {
+        let file = self.active_file_mut()?;
+        if file.binary || file.read_only {
+            return None;
+        }
+        let start = editor_floor_char_boundary(&file.text, range.start);
+        let end = editor_floor_char_boundary(&file.text, range.end).max(start);
+        push_undo(file);
+        file.text.replace_range(start..end, text);
+        file.cursor = start + text.len();
+        file.error = None;
+        Some(start..file.cursor)
     }
 
     fn render_file_nodes(
@@ -6005,6 +6024,8 @@ impl HiveApp {
                 .child(self.tr("No file open", "未打开文件"))
                 .into_any_element();
         };
+        let editor_focus = self.editor_focus.clone();
+        let editor_entity = cx.entity();
         let dirty = file.dirty();
         let mut editor_tabs = Vec::new();
         for (index, tab) in self.editors.iter().enumerate() {
@@ -6258,6 +6279,7 @@ impl HiveApp {
         };
 
         div()
+            .relative()
             .flex_1()
             .flex()
             .flex_col()
@@ -6351,6 +6373,22 @@ impl HiveApp {
                         ),
                 )
             })
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        window.handle_input(
+                            &editor_focus,
+                            ElementInputHandler::new(bounds, editor_entity.clone()),
+                            cx,
+                        );
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
             .into_any_element()
     }
 
@@ -6628,13 +6666,7 @@ impl HiveApp {
                             .text_color(rgba(theme::text()))
                             .text_lg()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .child("hive-deck"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(theme::muted()))
-                            .child(self.tr("native", "原生")),
+                            .child("HiveDeck"),
                     ),
             )
             .child(
@@ -8909,6 +8941,221 @@ impl HiveApp {
             )
             .into_any_element()
     }
+
+    fn titlebar(&self, window: &Window) -> AnyElement {
+        let maximized = window.is_maximized();
+        let button = |id: &'static str,
+                      glyph: &'static str,
+                      area: WindowControlArea,
+                      danger: bool|
+         -> AnyElement {
+            div()
+                .id(id)
+                .w(px(44.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(rgba(if danger {
+                    theme::muted()
+                } else {
+                    theme::text_secondary()
+                }))
+                .cursor_pointer()
+                .hover(move |style| {
+                    if danger {
+                        style
+                            .bg(rgba(theme::danger_bg()))
+                            .text_color(rgba(theme::danger()))
+                    } else {
+                        style.bg(rgba(theme::hover_strong()))
+                    }
+                })
+                .window_control_area(area)
+                .child(glyph)
+                .into_any_element()
+        };
+
+        div()
+            .h(px(TITLEBAR_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .bg(rgba(theme::panel()))
+            .border_b_1()
+            .border_color(rgba(theme::border()))
+            .child(
+                div()
+                    .id("titlebar-drag")
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(button("titlebar-min", "—", WindowControlArea::Min, false))
+            .child(button(
+                "titlebar-max",
+                if maximized { "❐" } else { "□" },
+                WindowControlArea::Max,
+                false,
+            ))
+            .child(button(
+                "titlebar-close",
+                "×",
+                WindowControlArea::Close,
+                true,
+            ))
+            .into_any_element()
+    }
+}
+
+fn editor_utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+fn editor_floor_char_boundary(text: &str, mut offset: usize) -> usize {
+    offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+fn editor_utf16_to_byte(text: &str, offset: usize) -> usize {
+    let mut utf16 = 0;
+    for (byte, ch) in text.char_indices() {
+        if utf16 >= offset {
+            return byte;
+        }
+        utf16 += ch.len_utf16();
+        if utf16 > offset {
+            return byte;
+        }
+    }
+    text.len()
+}
+
+fn editor_byte_to_utf16(text: &str, offset: usize) -> usize {
+    editor_utf16_len(&text[..editor_floor_char_boundary(text, offset)])
+}
+
+impl EntityInputHandler for HiveApp {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let file = self.active_file()?;
+        let start = editor_utf16_to_byte(&file.text, range_utf16.start);
+        let end = editor_utf16_to_byte(&file.text, range_utf16.end).max(start);
+        *adjusted_range = Some(range_utf16);
+        Some(file.text[start..end].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let file = self.active_file()?;
+        let cursor = editor_byte_to_utf16(&file.text, file.cursor);
+        Some(UTF16Selection {
+            range: cursor..cursor,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let file = self.active_file()?;
+        self.editor_ime_marked.clone().map(|range| {
+            editor_byte_to_utf16(&file.text, range.start)
+                ..editor_byte_to_utf16(&file.text, range.end)
+        })
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.editor_ime_marked = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let marked = self.editor_ime_marked.take();
+        let range = range_utf16
+            .and_then(|range| {
+                self.active_file().map(|file| {
+                    editor_utf16_to_byte(&file.text, range.start)
+                        ..editor_utf16_to_byte(&file.text, range.end)
+                })
+            })
+            .or(marked)
+            .or_else(|| self.active_file().map(|file| file.cursor..file.cursor))
+            .unwrap_or(0..0);
+        if self.editor_replace_ime_range(range, text).is_some() {
+            self.reveal_editor_cursor();
+            self.schedule_autosave(cx);
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let marked = self.editor_ime_marked.take();
+        let range = range_utf16
+            .and_then(|range| {
+                self.active_file().map(|file| {
+                    editor_utf16_to_byte(&file.text, range.start)
+                        ..editor_utf16_to_byte(&file.text, range.end)
+                })
+            })
+            .or(marked)
+            .or_else(|| self.active_file().map(|file| file.cursor..file.cursor))
+            .unwrap_or(0..0);
+        if let Some(replaced) = self.editor_replace_ime_range(range, new_text) {
+            self.editor_ime_marked = Some(replaced);
+        }
+        self.reveal_editor_cursor();
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let file = self.active_file()?;
+        Some(editor_byte_to_utf16(&file.text, file.cursor))
+    }
 }
 
 impl Render for HiveApp {
@@ -9002,12 +9249,13 @@ impl Render for HiveApp {
                     });
                 }
             })
+            .child(self.titlebar(window))
             .child(
                 div()
                     .relative()
-                    .h(px((root_height - 26.0).max(0.0)))
+                    .flex_1()
+                    .min_h(px(0.0))
                     .w(px(root_width))
-                    .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .overflow_hidden()
