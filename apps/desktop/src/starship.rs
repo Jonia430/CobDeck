@@ -21,58 +21,59 @@ pub struct Preset {
     pub toml: &'static str,
 }
 
-/// The styles the dropdown presents. Every one uses ASCII/ANSI symbols that
-/// Cascadia Mono can draw; Powerline and Nerd Font glyphs are intentionally
-/// left to the user's shell config, not the bundled themes.
+/// The styles the dropdown presents. These files are copied verbatim from
+/// Starship's own `docs/public/presets/toml` directory, so the prompt is the
+/// same one the Starship preset gallery shows. The app bundles the Nerd Font
+/// those presets expect; see `crate::fonts`.
 pub const PRESETS: &[Preset] = &[
     Preset {
         theme: ShellPrompt::StarshipClassic,
-        label_en: "Classic line",
-        label_zh: "经典单行",
-        file: "classic.toml",
-        toml: include_str!("../resources/starship/presets/classic.toml"),
+        label_en: "Starship default",
+        label_zh: "Starship 默认",
+        file: "nerd-font-symbols.toml",
+        toml: include_str!("../resources/starship/presets/nerd-font-symbols.toml"),
     },
     Preset {
         theme: ShellPrompt::StarshipMinimal,
-        label_en: "Minimal line",
-        label_zh: "极简单行",
-        file: "minimal.toml",
-        toml: include_str!("../resources/starship/presets/minimal.toml"),
+        label_en: "Pure two-line",
+        label_zh: "Pure 极简双行",
+        file: "pure-preset.toml",
+        toml: include_str!("../resources/starship/presets/pure-preset.toml"),
     },
     Preset {
         theme: ShellPrompt::StarshipPastel,
-        label_en: "Two-line frame",
-        label_zh: "双行框线",
-        file: "pastel.toml",
-        toml: include_str!("../resources/starship/presets/pastel.toml"),
+        label_en: "Pastel Powerline",
+        label_zh: "Pastel 柔和分段",
+        file: "pastel-powerline.toml",
+        toml: include_str!("../resources/starship/presets/pastel-powerline.toml"),
     },
     Preset {
         theme: ShellPrompt::StarshipTokyoNight,
-        label_en: "Bracketed",
-        label_zh: "方括号分段",
+        label_en: "Tokyo Night",
+        label_zh: "Tokyo Night 东京夜",
         file: "tokyo-night.toml",
         toml: include_str!("../resources/starship/presets/tokyo-night.toml"),
     },
     Preset {
         theme: ShellPrompt::StarshipGruvbox,
-        label_en: "Color blocks",
-        label_zh: "分段底色",
-        file: "gruvbox.toml",
-        toml: include_str!("../resources/starship/presets/gruvbox.toml"),
+        label_en: "Gruvbox Rainbow",
+        label_zh: "Gruvbox 彩虹分段",
+        file: "gruvbox-rainbow.toml",
+        toml: include_str!("../resources/starship/presets/gruvbox-rainbow.toml"),
     },
     Preset {
         theme: ShellPrompt::StarshipCatppuccin,
-        label_en: "Two-line + time",
-        label_zh: "双行时间",
-        file: "catppuccin.toml",
-        toml: include_str!("../resources/starship/presets/catppuccin.toml"),
+        label_en: "Catppuccin Powerline",
+        label_zh: "Catppuccin 分段",
+        file: "catppuccin-powerline.toml",
+        toml: include_str!("../resources/starship/presets/catppuccin-powerline.toml"),
     },
     Preset {
         theme: ShellPrompt::StarshipMono,
-        label_en: "Compact mono",
-        label_zh: "紧凑单色",
-        file: "mono.toml",
-        toml: include_str!("../resources/starship/presets/mono.toml"),
+        label_en: "Plain text symbols",
+        label_zh: "纯文本符号",
+        file: "plain-text-symbols.toml",
+        toml: include_str!("../resources/starship/presets/plain-text-symbols.toml"),
     },
 ];
 
@@ -164,6 +165,7 @@ pub fn install(state_path: &Path) -> Option<Tools> {
         }
     }
     let _ = fs::write(dir.join("LICENSE"), LICENSE);
+    let _ = fs::write(dir.join("FONT-LICENSE.txt"), crate::fonts::LICENSE);
 
     log::info!("starship: ready at {}", exe.display());
     Some(Tools {

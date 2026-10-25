@@ -31,6 +31,7 @@ use hive_session::{SessionConfig, SessionHandle, SessionKind, spawn_local};
 use hive_ssh::{SshAuth, SshConfig, SshControl};
 use hive_workspace::WorkspaceSet;
 
+use crate::fonts::TERMINAL_FONT_FAMILY;
 use crate::runtime;
 use crate::starship;
 use crate::theme;
@@ -6353,7 +6354,7 @@ impl HiveApp {
                 .p_2()
                 .flex()
                 .flex_col()
-                .font_family("Cascadia Mono")
+                .font_family(TERMINAL_FONT_FAMILY)
                 .cursor(CursorStyle::IBeam)
                 .track_focus(&self.editor_focus)
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::editor_mouse_down))
@@ -7554,7 +7555,7 @@ impl HiveApp {
                         div()
                             .id(SharedString::from(format!("prompt-option-{}", value.key())))
                             .px_2()
-                            .py_1()
+                            .py_0p5()
                             .rounded_sm()
                             .flex()
                             .items_center()
@@ -7814,7 +7815,7 @@ impl HiveApp {
                                     )
                                     .child(
                                         div()
-                                            .font_family("Cascadia Mono")
+                                            .font_family(TERMINAL_FONT_FAMILY)
                                             .text_size(px(font_size))
                                             .text_color(rgba(theme::text_secondary()))
                                             .child("Aa hive-deck"),
@@ -7878,10 +7879,10 @@ impl HiveApp {
                                             div()
                                                 .id("prompt-menu")
                                                 .absolute()
-                                                .top(px(36.0))
+                                                .bottom(px(36.0))
                                                 .left_0()
                                                 .w_full()
-                                                .max_h(px(260.0))
+                                                .max_h(px(300.0))
                                                 .overflow_y_scroll()
                                                 .rounded_md()
                                                 .border_1()
@@ -7890,7 +7891,7 @@ impl HiveApp {
                                                 .p_1()
                                                 .flex()
                                                 .flex_col()
-                                                .gap_1()
+                                                .gap_0p5()
                                                 .children(prompt_options),
                                         ))
                                     }),
@@ -7905,8 +7906,8 @@ impl HiveApp {
                                     }))
                                     .child(if starship_ready {
                                         self.tr(
-                                            "Starship 1.27.0 · refreshes the current local terminal · PowerShell / Bash",
-                                            "Starship 1.27.0 · 切换后立即刷新当前本地终端 · PowerShell / Bash",
+                                            "Starship 1.27.0 · official presets · bundled Nerd Font · refreshes the current local terminal",
+                                            "Starship 1.27.0 · 官方预设 · 内置 Nerd Font · 切换后立即刷新当前本地终端",
                                         )
                                     } else {
                                         self.tr(

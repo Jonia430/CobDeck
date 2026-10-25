@@ -84,16 +84,18 @@ impl Theme {
 }
 
 /// The shell prompt theme. `System` leaves the user's own prompt alone; every
-/// other variant selects a bundled Starship preset.
+/// other variant selects a bundled Starship preset. The presets are copied
+/// verbatim from Starship's `docs/public/presets/toml` directory.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShellPrompt {
     /// Keep the shell's own prompt.
     #[serde(rename = "system")]
     System,
-    /// Safe with the bundled Cascadia Mono, which has no Nerd Font glyphs.
+    /// Starship's default layout with Nerd Font symbols.
     #[serde(rename = "classic")]
     #[default]
     StarshipClassic,
+    /// The official `pure-preset` two-line layout.
     #[serde(rename = "minimal")]
     StarshipMinimal,
     #[serde(rename = "pastel")]
@@ -134,14 +136,17 @@ impl ShellPrompt {
     }
 
     pub fn from_key(key: &str) -> Option<Self> {
-        // Names written by the first Starship build (and official presets that
-        // need Nerd Fonts) keep the closest safe style.
+        // Settings written by the first bundled build used the official preset
+        // names; map them onto the variant that now stores that exact preset.
         match key {
             "pastel-powerline" => Some(Self::StarshipPastel),
             "gruvbox-rainbow" => Some(Self::StarshipGruvbox),
             "catppuccin-powerline" => Some(Self::StarshipCatppuccin),
-            "plain-text" | "starship-default" | "no-nerd-font" | "bracketed" | "pure"
-            | "jetpack" | "nerd-font" => Some(Self::StarshipClassic),
+            "pure" | "pure-preset" => Some(Self::StarshipMinimal),
+            "nerd-font" | "nerd-font-symbols" | "starship-default" => Some(Self::StarshipClassic),
+            "plain-text" | "plain-text-symbols" | "no-nerd-font" => Some(Self::StarshipMono),
+            // Not exposed in the compact dropdown; keep old settings usable.
+            "bracketed" | "bracketed-segments" | "jetpack" => Some(Self::StarshipClassic),
             _ => Self::ALL.into_iter().find(|prompt| prompt.key() == key),
         }
     }
@@ -436,6 +441,14 @@ mod tests {
         assert_eq!(
             ShellPrompt::from_key("pastel-powerline"),
             Some(ShellPrompt::StarshipPastel)
+        );
+        assert_eq!(
+            ShellPrompt::from_key("bracketed-segments"),
+            Some(ShellPrompt::StarshipClassic)
+        );
+        assert_eq!(
+            ShellPrompt::from_key("plain-text-symbols"),
+            Some(ShellPrompt::StarshipMono)
         );
     }
 

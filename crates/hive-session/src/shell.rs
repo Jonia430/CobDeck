@@ -125,10 +125,25 @@ pub fn with_starship(mut spec: ShellSpec, starship: &StarshipLaunch) -> ShellSpe
             // Call `starship prompt` directly instead of `starship init
             // powershell`: the init script uses .NET APIs that some Windows
             // application-control policies refuse in ConstrainedLanguage.
-            // Join the output: PowerShell's prompt only renders the first
-            // object a function returns, and Starship emits a leading blank.
+            //
+            // Starship writes UTF-8, while Windows PowerShell decodes native
+            // command output with the console code page (GBK on a Chinese
+            // system) and refuses `[Console]::OutputEncoding = ...` in
+            // ConstrainedLanguage. Redirect Starship's bytes to a file with
+            // cmd.exe and read it back explicitly as UTF-8; this needs no
+            // property setters and works in both language modes. The file lives
+            // beside Starship's cache because the app state directory is
+            // writable even when TEMP is restricted. Join the output because
+            // PowerShell's prompt only renders the first object a function
+            // returns, and Starship emits a leading blank.
             spec.args.push(format!(
-                "function global:prompt {{ $ok = $?; $status = if ($ok) {{ 0 }} else {{ 1 }}; $out = & '{exe}' prompt --status $status 2>$null; ($out -join \"`n\") }}"
+                "function global:prompt {{ $ok = $?; $status = if ($ok) {{ 0 }} else {{ 1 }}; \
+                 $file = Join-Path $env:STARSHIP_CACHE (\"hive-prompt-\" + $PID + \".txt\"); \
+                 $cmd = '\"\"' + '{exe}' + '\" prompt --status ' + $status + ' > \"' + $file + '\" 2>nul\"'; \
+                 & cmd.exe /d /c $cmd; \
+                 $out = Get-Content -LiteralPath $file -Raw -Encoding UTF8 -ErrorAction SilentlyContinue; \
+                 Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue; \
+                 if ($null -eq $out) {{ '' }} else {{ $out -replace \"(`r`n|`n|`r)+$\", '' }} }}"
             ));
             add_starship_env(&mut spec, starship, "powershell");
         }
@@ -270,6 +285,9 @@ mod tests {
             .position(|arg| arg == "-Command")
             .expect("a command");
         assert!(spec.args[at + 1].contains("prompt --status"));
+        assert!(spec.args[at + 1].contains("Get-Content"));
+        assert!(spec.args[at + 1].contains("-Encoding UTF8"));
+        assert!(!spec.args[at + 1].contains("[Console]::OutputEncoding"));
         assert!(spec.env.iter().any(|(key, _)| key == "STARSHIP_CONFIG"));
         assert!(spec.env.iter().any(|(key, _)| key == "PATH"));
     }

@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod fonts;
 mod runtime;
 mod starship;
 mod theme;
@@ -31,6 +32,7 @@ fn main() {
     init_logging();
 
     gpui::Application::new().run(|cx| {
+        fonts::install(cx);
         let state_path = app::default_state_path();
         let settings =
             hive_config::AppSettings::load_or_default(&hive_config::settings_path(&state_path));

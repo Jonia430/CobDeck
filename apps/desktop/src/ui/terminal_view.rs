@@ -803,13 +803,7 @@ impl Render for TerminalView {
 }
 
 fn terminal_font_family() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "Cascadia Mono"
-    } else if cfg!(target_os = "macos") {
-        "Menlo"
-    } else {
-        "DejaVu Sans Mono"
-    }
+    crate::fonts::TERMINAL_FONT_FAMILY
 }
 
 fn translate_mouse_button(button: gpui::MouseButton) -> Option<hive_term::MouseButton> {
