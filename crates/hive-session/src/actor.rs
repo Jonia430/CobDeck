@@ -11,15 +11,15 @@ use crossbeam_channel::{Receiver as CbReceiver, Sender as CbSender, select};
 use parking_lot::Mutex;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use hive_term::{Frame, Terminal, encode_paste};
+use hive_term::{Frame, Palette, Terminal, encode_paste};
 
 use hive_agent::{
     AgentRef, AgentSource, LineEditor, MetaChange, RegistryAgent, SessionMeta, StatusTracker,
     is_agent_exit, recognize_command, resolve_registry,
 };
 
-use crate::SessionConfig;
 use crate::shell;
+use crate::{PromptStyle, SessionConfig};
 
 pub type SessionId = u64;
 
@@ -133,6 +133,12 @@ impl SessionHandle {
     pub fn set_agent(&self, agent: Option<AgentRef>) {
         let _ = self.cmd.send(Command::SetAgent(agent));
     }
+
+    /// Recolor the terminal's ANSI cells; existing scrollback is rebuilt with
+    /// the new palette on the next frame.
+    pub fn set_palette(&self, palette: Palette) {
+        let _ = self.cmd.send(Command::SetPalette(palette));
+    }
 }
 
 impl Drop for SessionHandle {
@@ -149,6 +155,7 @@ enum Command {
     ScrollToBottom,
     Focus(bool),
     SetAgent(Option<AgentRef>),
+    SetPalette(Palette),
     Kill,
 }
 
@@ -247,7 +254,10 @@ impl Backend for StreamBackend {
 }
 
 pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
-    let spec = shell::resolve(config.program.as_deref(), &config.args, &config.label);
+    let mut spec = shell::resolve(config.program.as_deref(), &config.args, &config.label);
+    if config.prompt == PromptStyle::Hive {
+        spec = shell::with_prompt(spec);
+    }
     let rows = config.rows.max(1);
     let cols = config.cols.max(2);
 
@@ -578,6 +588,11 @@ impl Actor {
             Command::SetAgent(agent) => {
                 let change = self.tracker.set_agent(agent, None);
                 self.sync_meta(change, true);
+                true
+            }
+            Command::SetPalette(palette) => {
+                self.terminal.set_palette(palette);
+                self.publish_now();
                 true
             }
             Command::Kill => {

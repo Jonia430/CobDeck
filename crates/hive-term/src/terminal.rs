@@ -384,6 +384,26 @@ mod tests {
     }
 
     #[test]
+    fn palette_recolors_existing_cells() {
+        let mut term = Terminal::new(20, 4, 100);
+        term.feed(b"\x1b[31mRED\x1b[0m");
+        assert_eq!(
+            term.frame().cell(0, 0).unwrap().fg,
+            Palette::default().ansi[1],
+            "red starts as the built-in palette's red"
+        );
+
+        let mut palette = Palette::default();
+        palette.ansi[1] = Rgb::new(1, 2, 3);
+        term.set_palette(palette);
+        assert_eq!(
+            term.frame().cell(0, 0).unwrap().fg,
+            Rgb::new(1, 2, 3),
+            "changing the palette rebuilds existing cells"
+        );
+    }
+
+    #[test]
     fn terminal_reports_cursor_position() {
         let mut term = Terminal::new(20, 5, 100);
         let output = term.feed(b"\x1b[6n");
