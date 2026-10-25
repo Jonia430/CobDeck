@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, Context, CursorStyle, Entity, ExternalPaths, KeyDownEvent, MouseButton,
-    MouseClickEvent, PathPromptOptions, Render, Rgba, SharedString, Window, div, px, relative, rgb,
+    MouseClickEvent, MouseDownEvent, PathPromptOptions, Render, Rgba, ScrollHandle, SharedString,
+    Window, div, px, relative, rgb,
 };
 use hive_agent::{
     AgentDefinition, AgentHealth, AgentView, DiscoveryOptions, SessionStatus, ShellKind,
@@ -43,6 +44,13 @@ const DANGER: u32 = 0xff6b6b;
 const DOCK_RAIL_WIDTH: f32 = 46.0;
 const SPLITTER_WIDTH: f32 = 6.0;
 const MIN_TERMINAL_WIDTH: f32 = 240.0;
+// Painted geometry of the plain-text editor. The editor layout is intentionally
+// simple (one fixed-height row per line), so these constants are also what maps
+// a mouse position back to a line/column.
+const EDITOR_LINE_HEIGHT: f32 = 18.0;
+const EDITOR_PADDING: f32 = 8.0;
+const EDITOR_GUTTER: f32 = 44.0;
+const EDITOR_CHAR_WIDTH: f32 = 7.2;
 
 struct PaneRuntime {
     session: Arc<SessionHandle>,
@@ -559,6 +567,7 @@ pub struct HiveApp {
     editors: Vec<OpenFile>,
     active_editor: usize,
     editor_focus: gpui::FocusHandle,
+    editor_scroll: ScrollHandle,
     editor_fullscreen: bool,
     autosave_generation: u64,
     git: Option<GitRepo>,
@@ -610,6 +619,7 @@ impl HiveApp {
             busy: false,
         };
         let editor_focus = cx.focus_handle();
+        let editor_scroll = ScrollHandle::new();
         let git_message = cx.new(|cx| TextField::new("", "commit message", false, cx));
         let palette_input = cx.new(|cx| TextField::new("", "search files · ?content", false, cx));
         let mut app = Self {
@@ -647,6 +657,7 @@ impl HiveApp {
             editors: Vec::new(),
             active_editor: 0,
             editor_focus,
+            editor_scroll,
             editor_fullscreen: false,
             autosave_generation: 0,
             git: None,
@@ -713,6 +724,7 @@ impl HiveApp {
             self.active_editor = self.editors.len() - 1;
         }
         self.focus_editor_pending = true;
+        self.editor_scroll.scroll_to_item(0);
     }
 
     fn close_editor_at(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -728,6 +740,11 @@ impl HiveApp {
         self.active_editor = self.active_editor.min(self.editors.len().saturating_sub(1));
         if self.editors.is_empty() {
             self.editor_fullscreen = false;
+            // Closing the last file returns the keyboard to the terminal, the
+            // way a normal IDE does, instead of leaving focus on a dead handle.
+            self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
+        } else {
+            self.focus_editor_pending = true;
         }
         cx.notify();
     }
@@ -3134,6 +3151,16 @@ impl HiveApp {
     }
 
     fn open_remote_at(&mut self, path: &str, line: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(index) = self.editors.iter().position(|file| file.path == path) {
+            self.active_editor = index;
+            self.focus_editor_pending = true;
+            if let (Some(line), Some(file)) = (line, self.active_file_mut()) {
+                file.cursor = line_offset(&file.text, line);
+                self.reveal_editor_cursor();
+            }
+            cx.notify();
+            return;
+        }
         let Some(fs) = self.active_remote() else {
             return;
         };
@@ -3156,6 +3183,7 @@ impl HiveApp {
                             file.cursor = line_offset(&file.text, line);
                         }
                         this.set_active_file(file);
+                        this.reveal_editor_cursor();
                         this.focus_editor_pending = true;
                     }
                     Err(error) => this.remote_tree.error = Some(error.to_string()),
@@ -3213,6 +3241,15 @@ impl HiveApp {
     }
 
     fn open_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Clicking a file that is already open should focus its tab, not
+        // reload it from disk and throw away edits that have not been saved.
+        if let Some(index) = self.editors.iter().position(|file| file.path == path) {
+            self.active_editor = index;
+            self.focus_editor_pending = true;
+            window.activate_window();
+            cx.notify();
+            return;
+        }
         let Some(fs) = self.fs.as_ref() else {
             return;
         };
@@ -3878,6 +3915,7 @@ impl HiveApp {
             }
             file.cursor = offset.min(file.text.len());
         }
+        self.reveal_editor_cursor();
         cx.notify();
     }
 
@@ -4024,6 +4062,40 @@ impl HiveApp {
         self.close_editor_at(index, cx);
     }
 
+    /// Focus the text area and move the caret to the character under the
+    /// pointer. Without this, typing after clicking a line would silently edit
+    /// the previous caret position, which is usually somewhere off screen.
+    fn editor_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.editor_focus);
+        self.focus_editor_pending = false;
+        let bounds = self.editor_scroll.bounds();
+        let offset = self.editor_scroll.offset();
+        let Some(file) = self.active_file_mut() else {
+            return;
+        };
+        if file.binary || file.read_only {
+            return;
+        }
+        let local_x = f32::from(event.position.x - bounds.origin.x) - f32::from(offset.x);
+        let local_y = f32::from(event.position.y - bounds.origin.y) - f32::from(offset.y);
+        let (line, column) = editor_line_column(local_x, local_y);
+        file.cursor = line_column_offset(&file.text, line, column);
+        cx.notify();
+    }
+
+    /// Scroll the smallest amount that keeps the caret line visible.
+    fn reveal_editor_cursor(&self) {
+        if let Some(file) = self.active_file() {
+            let (line, _) = file.cursor_line_column();
+            self.editor_scroll.scroll_to_item(line);
+        }
+    }
+
     fn editor_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.is_held {
             return;
@@ -4054,6 +4126,7 @@ impl HiveApp {
                     undo_edit(file);
                 }
             }
+            self.reveal_editor_cursor();
             cx.notify();
             self.schedule_autosave(cx);
             cx.stop_propagation();
@@ -4063,6 +4136,7 @@ impl HiveApp {
             if let Some(file) = self.active_file_mut() {
                 redo_edit(file);
             }
+            self.reveal_editor_cursor();
             cx.notify();
             self.schedule_autosave(cx);
             cx.stop_propagation();
@@ -4133,6 +4207,7 @@ impl HiveApp {
         }
         file.error = None;
         cx.notify();
+        self.reveal_editor_cursor();
         self.schedule_autosave(cx);
         let _ = window;
         cx.stop_propagation();
@@ -5312,6 +5387,13 @@ impl HiveApp {
             .flex_col()
             .overflow_hidden()
             .bg(rgba(BG))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, window, _cx| {
+                    window.focus(&this.editor_focus);
+                    this.focus_editor_pending = false;
+                }),
+            )
             .child(self.render_editor(cx))
             .into_any_element()
     }
@@ -5360,6 +5442,13 @@ impl HiveApp {
                     .flex_col()
                     .overflow_hidden()
                     .bg(rgba(0x0b0e12))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, window, _cx| {
+                            window.focus(&this.editor_focus);
+                            this.focus_editor_pending = false;
+                        }),
+                    )
                     .on_drag_move::<EditorResizeDrag>(cx.listener(
                         |this, event: &gpui::DragMoveEvent<EditorResizeDrag>, window, cx| {
                             let width = f32::from(event.bounds.right() - event.event.position.x);
@@ -5614,17 +5703,14 @@ impl HiveApp {
                 .flex_1()
                 .min_h(px(0.0))
                 .overflow_scroll()
+                .track_scroll(&self.editor_scroll)
                 .p_2()
                 .flex()
                 .flex_col()
                 .font_family("Cascadia Mono")
+                .cursor(CursorStyle::IBeam)
                 .track_focus(&self.editor_focus)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _event, window, _cx| {
-                        window.focus(&this.editor_focus);
-                    }),
-                )
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::editor_mouse_down))
                 .on_key_down(cx.listener(Self::editor_key))
                 .children(lines)
                 .into_any_element()
@@ -8332,6 +8418,29 @@ fn line_offset(text: &str, line: usize) -> usize {
         .min(text.len())
 }
 
+/// Convert a zero-based line and character column into a byte offset, clamping
+/// both to what the buffer actually contains.
+fn line_column_offset(text: &str, line: usize, column: usize) -> usize {
+    let mut offset = 0;
+    for (index, segment) in text.split('\n').enumerate() {
+        if index == line {
+            let within: usize = segment.chars().take(column).map(char::len_utf8).sum();
+            return offset + within;
+        }
+        offset += segment.len() + 1;
+    }
+    text.len()
+}
+
+/// Map a point in editor-body coordinates (scroll offset already applied) to a
+/// zero-based line and character column.
+fn editor_line_column(x: f32, y: f32) -> (usize, usize) {
+    let line = ((y - EDITOR_PADDING).max(0.0) / EDITOR_LINE_HEIGHT).floor() as usize;
+    let text_x = (x - EDITOR_PADDING - EDITOR_GUTTER).max(0.0);
+    let column = (text_x / EDITOR_CHAR_WIDTH).round() as usize;
+    (line, column)
+}
+
 fn move_cursor_line(file: &mut OpenFile, down: bool) {
     let (line, column) = file.cursor_line_column();
     let lines: Vec<&str> = file.text.split('\n').collect();
@@ -8458,4 +8567,50 @@ fn expand_tilde(raw: &str) -> PathBuf {
         }
     }
     PathBuf::from(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_column_offset_round_trips_multibyte_text() {
+        let text = "alpha\n中文字\n\ntail";
+        assert_eq!(line_column_offset(text, 0, 0), 0);
+        assert_eq!(line_column_offset(text, 0, 3), 3);
+        assert_eq!(line_column_offset(text, 1, 0), 6);
+        assert_eq!(line_column_offset(text, 1, 2), 6 + "中文".len());
+        assert_eq!(line_column_offset(text, 2, 0), 6 + "中文字".len() + 1);
+        assert_eq!(line_column_offset(text, 3, 2), text.len() - 2);
+        assert_eq!(line_column_offset(text, 99, 99), text.len());
+    }
+
+    #[test]
+    fn editor_point_maps_to_the_clicked_character() {
+        // First character of the first line (padding + gutter).
+        assert_eq!(
+            editor_line_column(EDITOR_PADDING + EDITOR_GUTTER, EDITOR_PADDING),
+            (0, 0)
+        );
+        // Third line, fourth column.
+        assert_eq!(
+            editor_line_column(
+                EDITOR_PADDING + EDITOR_GUTTER + EDITOR_CHAR_WIDTH * 3.0,
+                EDITOR_PADDING + EDITOR_LINE_HEIGHT * 2.4,
+            ),
+            (2, 3)
+        );
+        // Clicks in the gutter or above the text clamp to column zero.
+        assert_eq!(editor_line_column(2.0, 1.0), (0, 0));
+    }
+
+    #[test]
+    fn click_in_last_visible_line_does_not_overflow() {
+        let text = "one\ntwo\nthree";
+        let (line, column) = editor_line_column(
+            EDITOR_PADDING + EDITOR_GUTTER + 500.0,
+            EDITOR_PADDING + EDITOR_LINE_HEIGHT * 500.0,
+        );
+        assert_eq!(line_column_offset(text, line, column), text.len());
+    }
 }
