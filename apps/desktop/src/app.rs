@@ -625,6 +625,7 @@ pub struct HiveApp {
     state_path: PathBuf,
     workspace_input: Option<Entity<TextField>>,
     workspace_error: Option<String>,
+    pending_workspace_close: Option<String>,
     fs: Option<LocalFs>,
     file_tree: FileTreeState,
     file_dialog: Option<FileDialog>,
@@ -724,6 +725,7 @@ impl HiveApp {
             state_path,
             workspace_input: None,
             workspace_error: None,
+            pending_workspace_close: None,
             fs: None,
             file_tree: FileTreeState::default(),
             file_dialog: None,
@@ -1225,6 +1227,15 @@ impl HiveApp {
             }
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+
+        if self.pending_workspace_close.is_some() {
+            if key == "escape" {
+                self.pending_workspace_close = None;
+                cx.stop_propagation();
+                cx.notify();
+            }
             return;
         }
 
@@ -2677,6 +2688,18 @@ impl HiveApp {
         }
         self.apply_font_size(cx);
         self.sync_workspace_fs();
+    }
+
+    fn request_remove_workspace(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.pending_workspace_close = Some(id.to_string());
+        cx.notify();
+    }
+
+    fn confirm_remove_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.pending_workspace_close.take() else {
+            return;
+        };
+        self.remove_workspace(&id, window, cx);
     }
 
     fn remove_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -6467,9 +6490,9 @@ impl HiveApp {
                                     .bg(rgba(theme::danger_bg()))
                                     .text_color(rgba(theme::danger()))
                             })
-                            .on_click(cx.listener(move |this, _event, window, cx| {
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
-                                this.remove_workspace(&remove_id, window, cx);
+                                this.request_remove_workspace(&remove_id, cx);
                             }))
                             .child("×"),
                     ),
@@ -6654,25 +6677,8 @@ impl HiveApp {
             ))
             .child(
                 div()
-                    .px_4()
-                    .pt_4()
-                    .pb_3()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().size(px(6.0)).rounded_full().bg(rgba(theme::accent())))
-                    .child(
-                        div()
-                            .text_color(rgba(theme::text()))
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("HiveDeck"),
-                    ),
-            )
-            .child(
-                div()
                     .px_5()
-                    .pt_3()
+                    .pt_4()
                     .pb_1()
                     .flex()
                     .items_center()
@@ -8755,7 +8761,6 @@ impl HiveApp {
         let Some(input) = self.new_tab_input.clone() else {
             return div().into_any_element();
         };
-        let default_name = self.next_tab_name();
         div()
             .absolute()
             .top_0()
@@ -8793,15 +8798,6 @@ impl HiveApp {
                     )
                     .child(field_label_string(self.tr("TAB NAME", "标签名称")))
                     .child(input)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(theme::faint()))
-                            .child(format!(
-                                "{}: {default_name}",
-                                self.tr("default name", "默认名称")
-                            )),
-                    )
                     .child(
                         div()
                             .flex()
@@ -8942,6 +8938,109 @@ impl HiveApp {
             .into_any_element()
     }
 
+    fn close_workspace_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(id) = self.pending_workspace_close.clone() else {
+            return div().into_any_element();
+        };
+        let name = self
+            .workspaces
+            .get(&id)
+            .map(|workspace| workspace.name.clone())
+            .unwrap_or_else(|| self.tr("this workspace", "此工作区").to_string());
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::overlay())
+            .child(
+                div()
+                    .w(px(460.0))
+                    .rounded_lg()
+                    .bg(rgba(theme::panel()))
+                    .border_1()
+                    .border_color(rgba(theme::border_strong()))
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(self.tr("Close workspace", "关闭工作区")),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgba(theme::text_secondary()))
+                            .child(match self.settings.language {
+                                Language::En => format!("Close \"{name}\"?"),
+                                Language::Zh => format!("要关闭“{name}”吗？"),
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .child(self.tr(
+                                "Its tabs and terminal sessions will end. The folder itself is not deleted.",
+                                "该工作区里的标签页和终端会话会结束，文件夹本身不会被删除。",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("close-workspace-cancel")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgba(theme::input_bg()))
+                                    .border_1()
+                                    .border_color(rgba(theme::border_soft()))
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgba(theme::hover_strong())))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.pending_workspace_close = None;
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("Cancel", "取消")),
+                            )
+                            .child(
+                                div()
+                                    .id("close-workspace-confirm")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgba(theme::danger_bg()))
+                                    .border_1()
+                                    .border_color(rgba(theme::danger_border()))
+                                    .text_sm()
+                                    .text_color(rgba(theme::danger_text()))
+                                    .cursor_pointer()
+                                    .hover(|style| {
+                                        style
+                                            .bg(rgba(theme::danger()))
+                                            .text_color(rgba(theme::bg()))
+                                    })
+                                    .on_click(cx.listener(|this, _event, window, cx| {
+                                        this.confirm_remove_workspace(window, cx);
+                                    }))
+                                    .child(self.tr("Close workspace", "关闭工作区")),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn titlebar(&self, window: &Window) -> AnyElement {
         let maximized = window.is_maximized();
         let button = |id: &'static str,
@@ -8991,7 +9090,19 @@ impl HiveApp {
                     .id("titlebar-drag")
                     .flex_1()
                     .h_full()
-                    .window_control_area(WindowControlArea::Drag),
+                    .pl_4()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(div().size(px(6.0)).rounded_full().bg(rgba(theme::accent())))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgba(theme::text()))
+                            .child("HiveDeck"),
+                    ),
             )
             .child(button("titlebar-min", "—", WindowControlArea::Min, false))
             .child(button(
@@ -9213,6 +9324,10 @@ impl Render for HiveApp {
             .is_some()
             .then(|| self.workspace_modal(cx));
         let new_tab_modal = self.new_tab_input.is_some().then(|| self.new_tab_modal(cx));
+        let close_workspace_modal = self
+            .pending_workspace_close
+            .is_some()
+            .then(|| self.close_workspace_modal(cx));
         let palette_modal = self.palette_open.then(|| self.palette_modal(cx));
         let file_dialog_modal = self
             .file_dialog
@@ -9294,6 +9409,7 @@ impl Render for HiveApp {
             .children(rename_modal)
             .children(workspace_modal)
             .children(new_tab_modal)
+            .children(close_workspace_modal)
             .children(file_dialog_modal)
             .children(hunk_modal)
             .children(settings_modal)
