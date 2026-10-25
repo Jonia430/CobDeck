@@ -10,13 +10,13 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, Context, CursorStyle, Entity, ExternalPaths, KeyDownEvent, MouseButton,
     MouseClickEvent, MouseDownEvent, PathPromptOptions, Render, Rgba, ScrollHandle, SharedString,
-    Window, div, px, relative, rgb,
+    Window, deferred, div, px, relative, rgb,
 };
 use hive_agent::{
     AgentDefinition, AgentHealth, AgentView, DiscoveryOptions, SessionStatus, ShellKind,
     discover_local, resolve_registry, tokenize_args, validate_definition,
 };
-use hive_config::{AppSettings, Language};
+use hive_config::{AppSettings, Language, Theme};
 use hive_fs::{Entry, EntryKind, FileContent, FsError, LocalFs};
 use hive_git::{
     GitCommit, GitDiff, GitHunk, GitRepo, GitStatus, parse_branches, parse_hunks, parse_log,
@@ -30,17 +30,10 @@ use hive_ssh::{SshAuth, SshConfig, SshControl};
 use hive_workspace::WorkspaceSet;
 
 use crate::runtime;
+use crate::theme;
 use crate::ui::terminal_view::TerminalView;
 use crate::ui::text_field::TextField;
 
-const BG: u32 = 0x080a0d;
-const PANEL: u32 = 0x0d1117;
-const PANEL_ALT: u32 = 0x111821;
-const BORDER: u32 = 0x1c2430;
-const TEXT: u32 = 0xd6dbe2;
-const MUTED: u32 = 0x8b95a5;
-const ACCENT: u32 = 0xc8f56a;
-const DANGER: u32 = 0xff6b6b;
 const DOCK_RAIL_WIDTH: f32 = 46.0;
 const SPLITTER_WIDTH: f32 = 6.0;
 const MIN_TERMINAL_WIDTH: f32 = 240.0;
@@ -483,7 +476,7 @@ struct DragGhost;
 
 impl Render for DragGhost {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().w(px(2.0)).h(px(28.0)).bg(rgba(ACCENT))
+        div().w(px(2.0)).h(px(28.0)).bg(rgba(theme::accent()))
     }
 }
 
@@ -594,6 +587,7 @@ pub struct HiveApp {
     settings_path: PathBuf,
     show_settings: bool,
     settings_tab: SettingsTab,
+    theme_menu_open: bool,
     recording_shortcut: Option<String>,
     last_window_size: Option<(f32, f32)>,
     last_window_save: Instant,
@@ -607,6 +601,7 @@ impl HiveApp {
         let stored_layouts = load_layout_store(&state_path);
         let settings_path = hive_config::settings_path(&state_path);
         let settings = AppSettings::load_or_default(&settings_path);
+        theme::set_theme(settings.theme);
 
         let ssh = SshForm {
             host: cx.new(|cx| TextField::new("", "hostname or IP", false, cx)),
@@ -684,6 +679,7 @@ impl HiveApp {
             settings_path,
             show_settings: false,
             settings_tab: SettingsTab::General,
+            theme_menu_open: false,
             recording_shortcut: None,
             last_window_size: None,
             last_window_save: Instant::now() - Duration::from_secs(1),
@@ -1106,6 +1102,13 @@ impl HiveApp {
             return;
         }
 
+        if self.custom_agent_form.is_some() && key == "escape" {
+            self.custom_agent_form = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         if self.editor_fullscreen
             && key == "escape"
             && !self.palette_open
@@ -1163,7 +1166,7 @@ impl HiveApp {
         }
         if ctrl && key == "," {
             if self.show_settings {
-                self.show_settings = false;
+                self.close_settings(cx);
             } else {
                 self.open_settings(cx);
             }
@@ -1172,6 +1175,17 @@ impl HiveApp {
             return;
         }
         if self.show_settings {
+            if key == "escape" {
+                if self.theme_menu_open {
+                    self.theme_menu_open = false;
+                } else if self.custom_agent_form.is_some() {
+                    self.custom_agent_form = None;
+                } else {
+                    self.close_settings(cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
             return;
         }
 
@@ -1347,11 +1361,11 @@ impl HiveApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let color = if !enabled {
-            0x4a5564
+            theme::disabled()
         } else if danger {
-            DANGER
+            theme::danger()
         } else {
-            TEXT
+            theme::text()
         };
         div()
             .id(id)
@@ -1363,7 +1377,7 @@ impl HiveApp {
             .text_color(rgba(color))
             .when(enabled, |this| {
                 this.cursor_pointer()
-                    .hover(|style| style.bg(rgba(0x1a2330)))
+                    .hover(|style| style.bg(rgba(theme::selected())))
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -1497,7 +1511,7 @@ impl HiveApp {
                         .mx_2()
                         .my_1()
                         .h(px(1.0))
-                        .bg(rgba(0x232e3b))
+                        .bg(rgba(theme::separator()))
                         .into_any_element()
                 };
                 items.push(self.context_item(
@@ -1642,9 +1656,9 @@ impl HiveApp {
             .w(px(190.0))
             .py_1()
             .rounded_md()
-            .bg(rgba(0x111821))
+            .bg(rgba(theme::panel_alt()))
             .border_1()
-            .border_color(rgba(0x2a3441))
+            .border_color(rgba(theme::border_strong()))
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2133,9 +2147,36 @@ impl HiveApp {
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.show_settings = true;
         self.settings_tab = SettingsTab::General;
+        self.theme_menu_open = false;
+        theme::set_theme(self.settings.theme);
         cx.notify();
     }
 
+    fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.show_settings = false;
+        self.theme_menu_open = false;
+        cx.notify();
+    }
+
+    fn select_theme(&mut self, value: Theme, cx: &mut Context<Self>) {
+        self.settings.theme = value;
+        self.theme_menu_open = false;
+        theme::set_theme(value);
+        self.save_settings();
+        self.repaint_theme(cx);
+    }
+
+    fn repaint_theme(&mut self, cx: &mut Context<Self>) {
+        for pane in self.panes.values() {
+            pane.view.update(cx, |_, cx| cx.notify());
+        }
+        for space in self.spaces.values() {
+            for pane in space.panes.values() {
+                pane.view.update(cx, |_, cx| cx.notify());
+            }
+        }
+        cx.notify();
+    }
     fn tr(&self, en: &'static str, zh: &'static str) -> String {
         match self.settings.language {
             Language::En => en.to_string(),
@@ -4460,8 +4501,8 @@ impl HiveApp {
                     .items_center()
                     .gap_1()
                     .cursor_pointer()
-                    .when(selected, |this| this.bg(rgba(0x1b2735)))
-                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .when(selected, |this| this.bg(rgba(theme::selected())))
+                    .hover(|style| style.bg(rgba(theme::hover())))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -4488,7 +4529,7 @@ impl HiveApp {
                         div()
                             .w(px(12.0))
                             .text_xs()
-                            .text_color(rgba(if is_dir { 0x8b95a5 } else { 0x4f5b6a }))
+                            .text_color(rgba(if is_dir { theme::muted() } else { theme::dim() }))
                             .child(icon),
                     )
                     .when(badge.is_some(), |this| {
@@ -4506,7 +4547,11 @@ impl HiveApp {
                             .flex_1()
                             .overflow_hidden()
                             .text_sm()
-                            .text_color(rgba(if is_dir { 0xc2c8d2 } else { 0xaeb8c5 }))
+                            .text_color(rgba(if is_dir {
+                                theme::text_secondary()
+                            } else {
+                                theme::text_secondary()
+                            }))
                             .child(name),
                     )
                     .into_any_element(),
@@ -4553,8 +4598,8 @@ impl HiveApp {
                     .items_center()
                     .gap_1()
                     .cursor_pointer()
-                    .when(selected, |this| this.bg(rgba(0x1b2735)))
-                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .when(selected, |this| this.bg(rgba(theme::selected())))
+                    .hover(|style| style.bg(rgba(theme::hover())))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -4581,7 +4626,7 @@ impl HiveApp {
                         div()
                             .w(px(12.0))
                             .text_xs()
-                            .text_color(rgba(if is_dir { 0x8b95a5 } else { 0x4f5b6a }))
+                            .text_color(rgba(if is_dir { theme::muted() } else { theme::dim() }))
                             .child(icon),
                     )
                     .when(badge.is_some(), |this| {
@@ -4599,7 +4644,11 @@ impl HiveApp {
                             .flex_1()
                             .overflow_hidden()
                             .text_sm()
-                            .text_color(rgba(if is_dir { 0xc2c8d2 } else { 0xaeb8c5 }))
+                            .text_color(rgba(if is_dir {
+                                theme::text_secondary()
+                            } else {
+                                theme::text_secondary()
+                            }))
                             .child(name),
                     )
                     .into_any_element(),
@@ -4616,7 +4665,7 @@ impl HiveApp {
                 .flex_1()
                 .p_3()
                 .text_xs()
-                .text_color(rgba(MUTED))
+                .text_color(rgba(theme::muted()))
                 .child(self.tr("remote workspace is connecting…", "远程工作区连接中…"))
                 .into_any_element();
         };
@@ -4636,7 +4685,7 @@ impl HiveApp {
                     .items_center()
                     .gap_2()
                     .border_b_1()
-                    .border_color(rgba(BORDER))
+                    .border_color(rgba(theme::border()))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -4655,7 +4704,7 @@ impl HiveApp {
                             .flex_1()
                             .overflow_hidden()
                             .text_xs()
-                            .text_color(rgba(0x7cc4ff))
+                            .text_color(rgba(theme::info()))
                             .child(format!("REMOTE {root}")),
                     ),
             )
@@ -4684,7 +4733,7 @@ impl HiveApp {
                             div()
                                 .p_2()
                                 .text_xs()
-                                .text_color(rgba(MUTED))
+                                .text_color(rgba(theme::muted()))
                                 .child(self.tr("loading…", "加载中…")),
                         )
                     })
@@ -4693,7 +4742,7 @@ impl HiveApp {
                             div()
                                 .p_2()
                                 .text_xs()
-                                .text_color(rgba(DANGER))
+                                .text_color(rgba(theme::danger()))
                                 .child(self.remote_tree.error.clone().unwrap_or_default()),
                         )
                     }),
@@ -4731,7 +4780,7 @@ impl HiveApp {
                         .items_center()
                         .gap_2()
                         .border_b_1()
-                        .border_color(rgba(BORDER))
+                        .border_color(rgba(theme::border()))
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -4750,7 +4799,7 @@ impl HiveApp {
                                 .flex_1()
                                 .overflow_hidden()
                                 .text_xs()
-                                .text_color(rgba(0x667080))
+                                .text_color(rgba(theme::faint()))
                                 .child(root),
                         ),
                 )
@@ -4781,7 +4830,7 @@ impl HiveApp {
                                 div()
                                     .p_3()
                                     .text_xs()
-                                    .text_color(rgba(0x667080))
+                                    .text_color(rgba(theme::faint()))
                                     .child(self.tr("empty folder", "空目录")),
                             )
                         })
@@ -4790,7 +4839,7 @@ impl HiveApp {
                                 div()
                                     .p_2()
                                     .text_xs()
-                                    .text_color(rgba(DANGER))
+                                    .text_color(rgba(theme::danger()))
                                     .child(self.file_tree.error.clone().unwrap_or_default()),
                             )
                         }),
@@ -4808,7 +4857,7 @@ impl HiveApp {
                 .h_full()
                 .flex()
                 .flex_col()
-                .bg(rgba(PANEL))
+                .bg(rgba(theme::panel()))
                 .on_drag_move::<DockResizeDrag>(cx.listener(
                     |this, event: &gpui::DragMoveEvent<DockResizeDrag>, window, cx| {
                         let width = f32::from(event.bounds.right() - event.event.position.x);
@@ -4825,21 +4874,23 @@ impl HiveApp {
                         .items_center()
                         .gap_2()
                         .border_b_1()
-                        .border_color(rgba(BORDER))
-                        .child(div().text_xs().text_color(rgba(TEXT)).child(if git_active {
-                            self.tr("GIT", "GIT")
-                        } else {
-                            self.tr("FILES", "文件")
-                        }))
+                        .border_color(rgba(theme::border()))
+                        .child(div().text_xs().text_color(rgba(theme::text())).child(
+                            if git_active {
+                                self.tr("GIT", "GIT")
+                            } else {
+                                self.tr("FILES", "文件")
+                            },
+                        ))
                         .child(div().flex_1())
                         .child(
                             div()
                                 .id("dock-close")
                                 .px_1()
                                 .text_xs()
-                                .text_color(rgba(MUTED))
+                                .text_color(rgba(theme::muted()))
                                 .cursor_pointer()
-                                .hover(|style| style.text_color(rgba(TEXT)))
+                                .hover(|style| style.text_color(rgba(theme::text())))
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.show_dock = false;
                                     cx.notify();
@@ -4856,9 +4907,9 @@ impl HiveApp {
                 .w(px(6.0))
                 .h_full()
                 .flex_shrink_0()
-                .bg(rgba(0x1a2330))
+                .bg(rgba(theme::selected()))
                 .cursor(CursorStyle::ResizeLeftRight)
-                .hover(|style| style.bg(rgba(0x3a4a2a)))
+                .hover(|style| style.bg(rgba(theme::accent_border())))
                 .on_drag(DockResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
                 .on_mouse_up(
                     MouseButton::Left,
@@ -4893,8 +4944,8 @@ impl HiveApp {
                 .justify_center()
                 .gap_0p5()
                 .cursor_pointer()
-                .when(active, |this| this.bg(rgba(0x1a2330)))
-                .hover(|style| style.bg(rgba(0x151d27)))
+                .when(active, |this| this.bg(rgba(theme::selected())))
+                .hover(|style| style.bg(rgba(theme::hover())))
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     if this.show_dock && this.dock_tab == tab {
                         this.show_dock = false;
@@ -4910,13 +4961,21 @@ impl HiveApp {
                 .child(
                     div()
                         .text_sm()
-                        .text_color(rgba(if active { ACCENT } else { MUTED }))
+                        .text_color(rgba(if active {
+                            theme::accent()
+                        } else {
+                            theme::muted()
+                        }))
                         .child(glyph),
                 )
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgba(if active { TEXT } else { MUTED }))
+                        .text_color(rgba(if active {
+                            theme::text()
+                        } else {
+                            theme::muted()
+                        }))
                         .child(label),
                 )
         };
@@ -4959,9 +5018,9 @@ impl HiveApp {
                     .items_center()
                     .gap_1()
                     .py_2()
-                    .bg(rgba(PANEL))
+                    .bg(rgba(theme::panel()))
                     .border_l_1()
-                    .border_color(rgba(BORDER))
+                    .border_color(rgba(theme::border()))
                     .child(files_button)
                     .child(git_button)
                     .child(div().flex_1())
@@ -4976,9 +5035,13 @@ impl HiveApp {
                                 .items_center()
                                 .justify_center()
                                 .text_xs()
-                                .text_color(rgba(MUTED))
+                                .text_color(rgba(theme::muted()))
                                 .cursor_pointer()
-                                .hover(|style| style.bg(rgba(0x151d27)).text_color(rgba(TEXT)))
+                                .hover(|style| {
+                                    style
+                                        .bg(rgba(theme::hover()))
+                                        .text_color(rgba(theme::text()))
+                                })
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.show_dock = false;
                                     cx.notify();
@@ -5001,11 +5064,11 @@ impl HiveApp {
                 .child(
                     div()
                         .text_sm()
-                        .text_color(rgba(TEXT))
+                        .text_color(rgba(theme::text()))
                         .child(self.tr("Git unavailable", "Git 不可用")),
                 )
                 .child(
-                    div().text_xs().text_color(rgba(MUTED)).child(
+                    div().text_xs().text_color(rgba(theme::muted())).child(
                         self.git_error
                             .clone()
                             .unwrap_or_else(|| "not a git repository".to_string()),
@@ -5029,13 +5092,13 @@ impl HiveApp {
                 .items_center()
                 .gap_2()
                 .border_b_1()
-                .border_color(rgba(BORDER))
+                .border_color(rgba(theme::border()))
                 .child(
                     div()
                         .id("git-branch")
                         .flex_1()
                         .text_sm()
-                        .text_color(rgba(TEXT))
+                        .text_color(rgba(theme::text()))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.show_branches = !this.show_branches;
@@ -5047,7 +5110,7 @@ impl HiveApp {
                     this.child(
                         div()
                             .text_xs()
-                            .text_color(rgba(ACCENT))
+                            .text_color(rgba(theme::accent()))
                             .child(format!("↑{ahead}")),
                     )
                 })
@@ -5055,7 +5118,7 @@ impl HiveApp {
                     this.child(
                         div()
                             .text_xs()
-                            .text_color(rgba(DANGER))
+                            .text_color(rgba(theme::danger()))
                             .child(format!("↓{behind}")),
                     )
                 })
@@ -5064,9 +5127,9 @@ impl HiveApp {
                         .id("git-fetch")
                         .px_1()
                         .text_xs()
-                        .text_color(rgba(MUTED))
+                        .text_color(rgba(theme::muted()))
                         .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(TEXT)))
+                        .hover(|style| style.text_color(rgba(theme::text())))
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.git_remote(GitRemote::Fetch, cx);
                         }))
@@ -5077,9 +5140,9 @@ impl HiveApp {
                         .id("git-pull")
                         .px_1()
                         .text_xs()
-                        .text_color(rgba(MUTED))
+                        .text_color(rgba(theme::muted()))
                         .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(TEXT)))
+                        .hover(|style| style.text_color(rgba(theme::text())))
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.git_remote(GitRemote::Pull, cx);
                         }))
@@ -5090,9 +5153,9 @@ impl HiveApp {
                         .id("git-push")
                         .px_1()
                         .text_xs()
-                        .text_color(rgba(MUTED))
+                        .text_color(rgba(theme::muted()))
                         .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(TEXT)))
+                        .hover(|style| style.text_color(rgba(theme::text())))
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.git_remote(GitRemote::Push, cx);
                         }))
@@ -5103,7 +5166,7 @@ impl HiveApp {
                         .id("git-refresh")
                         .px_1()
                         .text_xs()
-                        .text_color(rgba(MUTED))
+                        .text_color(rgba(theme::muted()))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.refresh_git(cx);
@@ -5127,17 +5190,25 @@ impl HiveApp {
                         .gap_2()
                         .text_xs()
                         .cursor_pointer()
-                        .when(is_current, |this| this.bg(rgba(0x1a2330)))
-                        .hover(|style| style.bg(rgba(0x151d27)))
+                        .when(is_current, |this| this.bg(rgba(theme::selected())))
+                        .hover(|style| style.bg(rgba(theme::hover())))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.switch_git_branch(candidate_name.clone(), cx);
                         }))
                         .child(
                             div()
-                                .text_color(rgba(if is_current { ACCENT } else { MUTED }))
+                                .text_color(rgba(if is_current {
+                                    theme::accent()
+                                } else {
+                                    theme::muted()
+                                }))
                                 .child(if is_current { "●" } else { "○" }),
                         )
-                        .child(div().text_color(rgba(TEXT)).child(candidate.clone()))
+                        .child(
+                            div()
+                                .text_color(rgba(theme::text()))
+                                .child(candidate.clone()),
+                        )
                         .into_any_element(),
                 );
             }
@@ -5151,7 +5222,7 @@ impl HiveApp {
                 .items_center()
                 .gap_2()
                 .text_xs()
-                .text_color(rgba(MUTED))
+                .text_color(rgba(theme::muted()))
                 .child(div().flex_1().child(format!(
                     "{} · {}",
                     self.tr("STAGED", "已暂存"),
@@ -5162,7 +5233,7 @@ impl HiveApp {
                         .id("git-unstage-all")
                         .px_1()
                         .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(TEXT)))
+                        .hover(|style| style.text_color(rgba(theme::text())))
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.git_unstage_all(cx);
                         }))
@@ -5183,7 +5254,7 @@ impl HiveApp {
                     .items_center()
                     .gap_1()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .hover(|style| style.bg(rgba(theme::hover())))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.open_diff(&open_path, true, window, cx);
                     }))
@@ -5206,9 +5277,9 @@ impl HiveApp {
                             .id(SharedString::from(format!("git-unstage-{}", file.path)))
                             .px_1()
                             .text_xs()
-                            .text_color(rgba(MUTED))
+                            .text_color(rgba(theme::muted()))
                             .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(TEXT)))
+                            .hover(|style| style.text_color(rgba(theme::text())))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
                                 this.git_unstage(path.clone(), cx);
@@ -5220,9 +5291,9 @@ impl HiveApp {
                             .id(SharedString::from(format!("git-hunks-{}", file.path)))
                             .px_1()
                             .text_xs()
-                            .text_color(rgba(MUTED))
+                            .text_color(rgba(theme::muted()))
                             .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(TEXT)))
+                            .hover(|style| style.text_color(rgba(theme::text())))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
                                 this.open_hunks(hunk_path.clone(), true, cx);
@@ -5241,7 +5312,7 @@ impl HiveApp {
                 .items_center()
                 .gap_2()
                 .text_xs()
-                .text_color(rgba(MUTED))
+                .text_color(rgba(theme::muted()))
                 .child(div().flex_1().child(format!(
                     "{} · {}",
                     self.tr("CHANGES", "未暂存"),
@@ -5252,7 +5323,7 @@ impl HiveApp {
                         .id("git-stage-all")
                         .px_1()
                         .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(TEXT)))
+                        .hover(|style| style.text_color(rgba(theme::text())))
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.git_stage_all(cx);
                         }))
@@ -5274,7 +5345,7 @@ impl HiveApp {
                     .items_center()
                     .gap_1()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .hover(|style| style.bg(rgba(theme::hover())))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.open_diff(&open_path, false, window, cx);
                     }))
@@ -5297,7 +5368,7 @@ impl HiveApp {
                             .id(SharedString::from(format!("git-stage-{}", file.path)))
                             .px_1()
                             .text_xs()
-                            .text_color(rgba(ACCENT))
+                            .text_color(rgba(theme::accent()))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
@@ -5313,9 +5384,9 @@ impl HiveApp {
                             )))
                             .px_1()
                             .text_xs()
-                            .text_color(rgba(MUTED))
+                            .text_color(rgba(theme::muted()))
                             .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(TEXT)))
+                            .hover(|style| style.text_color(rgba(theme::text())))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
                                 this.open_hunks(hunk_path.clone(), false, cx);
@@ -5327,9 +5398,9 @@ impl HiveApp {
                             .id(SharedString::from(format!("git-discard-{}", file.path)))
                             .px_1()
                             .text_xs()
-                            .text_color(rgba(MUTED))
+                            .text_color(rgba(theme::muted()))
                             .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(DANGER)))
+                            .hover(|style| style.text_color(rgba(theme::danger())))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
                                 this.git_discard(discard_path.clone(), cx);
@@ -5346,7 +5417,7 @@ impl HiveApp {
                     .px_2()
                     .py_1()
                     .text_xs()
-                    .text_color(rgba(MUTED))
+                    .text_color(rgba(theme::muted()))
                     .child(format!(
                         "{} · {}",
                         self.tr("RECENT", "最近提交"),
@@ -5368,7 +5439,7 @@ impl HiveApp {
                         .items_center()
                         .gap_2()
                         .cursor_pointer()
-                        .hover(|style| style.bg(rgba(0x151d27)))
+                        .hover(|style| style.bg(rgba(theme::hover())))
                         .on_click(cx.listener(move |this, _event, window, cx| {
                             this.open_commit(hash_for_click.clone(), window, cx);
                         }))
@@ -5376,7 +5447,7 @@ impl HiveApp {
                             div()
                                 .w(px(54.0))
                                 .text_xs()
-                                .text_color(rgba(ACCENT))
+                                .text_color(rgba(theme::accent()))
                                 .child(hash),
                         )
                         .child(
@@ -5384,10 +5455,10 @@ impl HiveApp {
                                 .flex_1()
                                 .overflow_hidden()
                                 .text_xs()
-                                .text_color(rgba(TEXT))
+                                .text_color(rgba(theme::text()))
                                 .child(subject),
                         )
-                        .child(div().text_xs().text_color(rgba(MUTED)).child(date))
+                        .child(div().text_xs().text_color(rgba(theme::muted())).child(date))
                         .into_any_element(),
                 );
             }
@@ -5403,7 +5474,7 @@ impl HiveApp {
                 div()
                     .p_2()
                     .border_b_1()
-                    .border_color(rgba(BORDER))
+                    .border_color(rgba(theme::border()))
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -5422,13 +5493,13 @@ impl HiveApp {
                                     .items_center()
                                     .justify_center()
                                     .rounded_sm()
-                                    .bg(rgba(0x1d2a1c))
+                                    .bg(rgba(theme::accent_bg()))
                                     .border_1()
-                                    .border_color(rgba(0x2f4a2c))
+                                    .border_color(rgba(theme::accent_border_strong()))
                                     .text_xs()
-                                    .text_color(rgba(ACCENT))
+                                    .text_color(rgba(theme::accent()))
                                     .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(0x24361f)))
+                                    .hover(|style| style.bg(rgba(theme::accent_hover())))
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.git_commit(cx);
                                     }))
@@ -5444,14 +5515,16 @@ impl HiveApp {
                                     .items_center()
                                     .justify_center()
                                     .rounded_sm()
-                                    .bg(rgba(0x141c26))
+                                    .bg(rgba(theme::input_bg()))
                                     .border_1()
-                                    .border_color(rgba(BORDER))
+                                    .border_color(rgba(theme::border()))
                                     .text_xs()
-                                    .text_color(rgba(TEXT))
+                                    .text_color(rgba(theme::text()))
                                     .cursor_pointer()
                                     .hover(|style| {
-                                        style.bg(rgba(0x1a2330)).text_color(rgba(ACCENT))
+                                        style
+                                            .bg(rgba(theme::selected()))
+                                            .text_color(rgba(theme::accent()))
                                     })
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.git_commit_and_push(cx);
@@ -5476,7 +5549,7 @@ impl HiveApp {
                         .px_2()
                         .py_1()
                         .text_xs()
-                        .text_color(rgba(DANGER))
+                        .text_color(rgba(theme::danger()))
                         .child(error.clone().unwrap_or_default()),
                 )
             })
@@ -5493,7 +5566,7 @@ impl HiveApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(rgba(BG))
+            .bg(rgba(theme::bg()))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event, window, _cx| {
@@ -5520,9 +5593,9 @@ impl HiveApp {
                     .w(px(6.0))
                     .h_full()
                     .flex_shrink_0()
-                    .bg(rgba(0x1a2330))
+                    .bg(rgba(theme::selected()))
                     .cursor(CursorStyle::ResizeLeftRight)
-                    .hover(|style| style.bg(rgba(0x3a4a2a)))
+                    .hover(|style| style.bg(rgba(theme::accent_border())))
                     .on_drag(EditorResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
                     .on_mouse_up(
                         MouseButton::Left,
@@ -5548,7 +5621,7 @@ impl HiveApp {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .bg(rgba(0x0b0e12))
+                    .bg(rgba(theme::editor_bg()))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _event, window, _cx| {
@@ -5576,7 +5649,7 @@ impl HiveApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgba(MUTED))
+                .text_color(rgba(theme::muted()))
                 .child(self.tr("No file open", "未打开文件"))
                 .into_any_element();
         };
@@ -5601,10 +5674,10 @@ impl HiveApp {
                     .items_center()
                     .gap_1()
                     .border_r_1()
-                    .border_color(rgba(BORDER))
+                    .border_color(rgba(theme::border()))
                     .cursor_pointer()
-                    .when(active, |this| this.bg(rgba(0x1a2330)))
-                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .when(active, |this| this.bg(rgba(theme::selected())))
+                    .hover(|style| style.bg(rgba(theme::hover())))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.active_editor = index;
                         this.focus_editor_pending = true;
@@ -5613,19 +5686,23 @@ impl HiveApp {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgba(if active { TEXT } else { MUTED }))
+                            .text_color(rgba(if active {
+                                theme::text()
+                            } else {
+                                theme::muted()
+                            }))
                             .child(label),
                     )
                     .when(modified, |this| {
-                        this.child(div().text_xs().text_color(rgba(ACCENT)).child("●"))
+                        this.child(div().text_xs().text_color(rgba(theme::accent())).child("●"))
                     })
                     .child(
                         div()
                             .id(SharedString::from(format!("editor-tab-close-{index}")))
                             .px_1()
                             .text_xs()
-                            .text_color(rgba(MUTED))
-                            .hover(|style| style.text_color(rgba(TEXT)))
+                            .text_color(rgba(theme::muted()))
+                            .hover(|style| style.text_color(rgba(theme::text())))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
                                 this.close_editor_at(close_index, cx);
@@ -5641,7 +5718,7 @@ impl HiveApp {
             .items_center()
             .overflow_hidden()
             .border_b_1()
-            .border_color(rgba(BORDER))
+            .border_color(rgba(theme::border()))
             .children(editor_tabs);
         let header = div()
             .px_2()
@@ -5650,29 +5727,34 @@ impl HiveApp {
             .items_center()
             .gap_2()
             .border_b_1()
-            .border_color(rgba(BORDER))
+            .border_color(rgba(theme::border()))
             .child(
                 div()
                     .flex_1()
                     .overflow_hidden()
                     .text_sm()
-                    .text_color(rgba(TEXT))
+                    .text_color(rgba(theme::text()))
                     .child(file.path.clone()),
             )
-            .child(div().text_xs().text_color(rgba(MUTED)).child(format!(
-                "{} · {} B · {}",
-                file.language,
-                file.size,
-                if file.read_only {
-                    self.tr("read-only", "只读")
-                } else if file.conflict.is_some() {
-                    self.tr("conflict", "有冲突")
-                } else if dirty {
-                    self.tr("saving…", "保存中…")
-                } else {
-                    self.tr("saved", "已保存")
-                }
-            )))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(format!(
+                        "{} · {} B · {}",
+                        file.language,
+                        file.size,
+                        if file.read_only {
+                            self.tr("read-only", "只读")
+                        } else if file.conflict.is_some() {
+                            self.tr("conflict", "有冲突")
+                        } else if dirty {
+                            self.tr("saving…", "保存中…")
+                        } else {
+                            self.tr("saved", "已保存")
+                        }
+                    )),
+            )
             .child(
                 div()
                     .id("editor-fullscreen")
@@ -5680,9 +5762,9 @@ impl HiveApp {
                     .py_1()
                     .rounded_sm()
                     .text_xs()
-                    .text_color(rgba(ACCENT))
+                    .text_color(rgba(theme::accent()))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(0x1d2a1c)))
+                    .hover(|style| style.bg(rgba(theme::accent_bg())))
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.editor_fullscreen = !this.editor_fullscreen;
                         this.focus_editor_pending = true;
@@ -5699,9 +5781,9 @@ impl HiveApp {
                     .id("close-file")
                     .px_1()
                     .text_xs()
-                    .text_color(rgba(MUTED))
+                    .text_color(rgba(theme::muted()))
                     .cursor_pointer()
-                    .hover(|style| style.text_color(rgba(TEXT)))
+                    .hover(|style| style.text_color(rgba(theme::text())))
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.close_open_file(cx);
                     }))
@@ -5720,7 +5802,7 @@ impl HiveApp {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgba(MUTED))
+                            .text_color(rgba(theme::muted()))
                             .child(format!("image · {} B", file.size)),
                     )
                     .child(
@@ -5737,7 +5819,7 @@ impl HiveApp {
                     .items_center()
                     .justify_center()
                     .text_sm()
-                    .text_color(rgba(MUTED))
+                    .text_color(rgba(theme::muted()))
                     .child(format!(
                         "binary file · {} B · {}",
                         file.size,
@@ -5765,17 +5847,17 @@ impl HiveApp {
                                     .pr_2()
                                     .text_right()
                                     .text_xs()
-                                    .text_color(rgba(0x4f5b6a))
+                                    .text_color(rgba(theme::dim()))
                                     .child(line_no),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .text_xs()
-                                    .text_color(rgba(0xd6dbe2))
+                                    .text_color(rgba(theme::text()))
                                     .whitespace_nowrap()
                                     .child(before)
-                                    .child(div().w(px(2.0)).h(px(15.0)).bg(rgba(ACCENT)))
+                                    .child(div().w(px(2.0)).h(px(15.0)).bg(rgba(theme::accent())))
                                     .child(after),
                             )
                             .into_any_element(),
@@ -5791,13 +5873,13 @@ impl HiveApp {
                                     .pr_2()
                                     .text_right()
                                     .text_xs()
-                                    .text_color(rgba(0x4f5b6a))
+                                    .text_color(rgba(theme::dim()))
                                     .child(line_no),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgba(0xc2c8d2))
+                                    .text_color(rgba(theme::text_secondary()))
                                     .whitespace_nowrap()
                                     .child(line.to_string()),
                             )
@@ -5834,7 +5916,7 @@ impl HiveApp {
                         .px_2()
                         .py_1()
                         .text_xs()
-                        .text_color(rgba(0xf0b866))
+                        .text_color(rgba(theme::warn()))
                         .child(self.tr(
                             "file is larger than 5 MB; showing the first 5 MB",
                             "文件超过 5 MB，仅显示前 5 MB",
@@ -5848,9 +5930,9 @@ impl HiveApp {
                 this.child(
                     div()
                         .p_2()
-                        .bg(rgba(0x3a1518))
+                        .bg(rgba(theme::danger_bg()))
                         .text_xs()
-                        .text_color(rgba(0xffb4b4))
+                        .text_color(rgba(theme::danger_text()))
                         .child(file.error.clone().unwrap_or_default()),
                 )
             })
@@ -5864,16 +5946,16 @@ impl HiveApp {
                     div()
                         .p_2()
                         .border_t_1()
-                        .border_color(rgba(BORDER))
+                        .border_color(rgba(theme::border()))
                         .flex()
                         .items_center()
                         .gap_2()
-                        .bg(rgba(0x2a2114))
+                        .bg(rgba(theme::warn_bg()))
                         .child(
                             div()
                                 .flex_1()
                                 .text_xs()
-                                .text_color(rgba(0xf0b866))
+                                .text_color(rgba(theme::warn()))
                                 .child(format!(
                                     "changed on disk ({} B, mtime {}, etag {})",
                                     conflict.size, conflict.mtime, conflict.current_etag
@@ -5908,7 +5990,7 @@ impl HiveApp {
                                 .px_2()
                                 .py_1()
                                 .text_xs()
-                                .text_color(rgba(DANGER))
+                                .text_color(rgba(theme::danger()))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.save_open_file(true, cx);
@@ -5954,15 +6036,15 @@ impl HiveApp {
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .when(active, |this| this.bg(rgba(0x1a2330)))
-                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .when(active, |this| this.bg(rgba(theme::selected())))
+                    .hover(|style| style.bg(rgba(theme::hover())))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.switch_workspace(&id, window, cx);
                     }))
                     .child(div().size(px(5.0)).rounded_full().bg(if active {
-                        rgba(ACCENT)
+                        rgba(theme::accent())
                     } else {
-                        rgba(0x4a5565)
+                        rgba(theme::disabled())
                     }))
                     .child(
                         div()
@@ -5973,10 +6055,14 @@ impl HiveApp {
                             .child(
                                 div()
                                     .text_sm()
-                                    .text_color(if active { rgba(TEXT) } else { rgba(0xb8c0cc) })
+                                    .text_color(if active {
+                                        rgba(theme::text())
+                                    } else {
+                                        rgba(theme::text_secondary())
+                                    })
                                     .child(name),
                             )
-                            .child(div().text_xs().text_color(rgba(0x5f6a7a)).child(root)),
+                            .child(div().text_xs().text_color(rgba(theme::dim())).child(root)),
                     )
                     .child(
                         div()
@@ -5984,9 +6070,13 @@ impl HiveApp {
                             .px_1()
                             .rounded_sm()
                             .text_xs()
-                            .text_color(rgba(MUTED))
+                            .text_color(rgba(theme::muted()))
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgba(0x3a1518)).text_color(rgba(DANGER)))
+                            .hover(|style| {
+                                style
+                                    .bg(rgba(theme::danger_bg()))
+                                    .text_color(rgba(theme::danger()))
+                            })
                             .on_click(cx.listener(move |this, _event, window, cx| {
                                 cx.stop_propagation();
                                 this.remove_workspace(&remove_id, window, cx);
@@ -6047,16 +6137,16 @@ impl HiveApp {
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .hover(|style| style.bg(rgba(theme::hover())))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         if this.workspaces.active_id() != Some(workspace_id_for_group.as_str()) {
                             this.switch_workspace(&workspace_id_for_group, window, cx);
                         }
                     }))
                     .child(div().size(px(5.0)).rounded_full().bg(if is_active {
-                        rgba(ACCENT)
+                        rgba(theme::accent())
                     } else {
-                        rgba(0x4a5565)
+                        rgba(theme::disabled())
                     }))
                     .child(
                         div()
@@ -6064,16 +6154,16 @@ impl HiveApp {
                             .overflow_hidden()
                             .text_xs()
                             .text_color(if is_active {
-                                rgba(TEXT)
+                                rgba(theme::text())
                             } else {
-                                rgba(0x8b95a5)
+                                rgba(theme::muted())
                             })
                             .child(workspace_name),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgba(0x5f6a7a))
+                            .text_color(rgba(theme::dim()))
                             .child(session_count.to_string()),
                     )
                     .into_any_element(),
@@ -6084,7 +6174,7 @@ impl HiveApp {
                         .px_6()
                         .py_1()
                         .text_xs()
-                        .text_color(rgba(0x5f6a7a))
+                        .text_color(rgba(theme::dim()))
                         .child(self.tr("no sessions", "没有会话"))
                         .into_any_element(),
                 );
@@ -6110,8 +6200,8 @@ impl HiveApp {
                         .items_center()
                         .gap_2()
                         .cursor_pointer()
-                        .when(active, |this| this.bg(rgba(0x1a2330)))
-                        .hover(|style| style.bg(rgba(0x151d27)))
+                        .when(active, |this| this.bg(rgba(theme::selected())))
+                        .hover(|style| style.bg(rgba(theme::hover())))
                         .on_click(cx.listener(move |this, _event, window, cx| {
                             if this.workspaces.active_id() != Some(workspace_id.as_str()) {
                                 this.switch_workspace(&workspace_id, window, cx);
@@ -6131,7 +6221,11 @@ impl HiveApp {
                                 .flex_1()
                                 .overflow_hidden()
                                 .text_sm()
-                                .text_color(if active { rgba(TEXT) } else { rgba(0xb8c0cc) })
+                                .text_color(if active {
+                                    rgba(theme::text())
+                                } else {
+                                    rgba(theme::text_secondary())
+                                })
                                 .child(session.title),
                         )
                         .child(
@@ -6145,7 +6239,7 @@ impl HiveApp {
                                 .px_1()
                                 .rounded_sm()
                                 .text_xs()
-                                .text_color(rgba(MUTED))
+                                .text_color(rgba(theme::muted()))
                                 .child(session.kind),
                         )
                         .into_any_element(),
@@ -6160,7 +6254,7 @@ impl HiveApp {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .bg(rgba(PANEL))
+            .bg(rgba(theme::panel()))
             .on_drag_move::<SidebarResizeDrag>(cx.listener(
                 |this, event: &gpui::DragMoveEvent<SidebarResizeDrag>, _window, cx| {
                     let width = f32::from(event.event.position.x - event.bounds.origin.x);
@@ -6176,10 +6270,10 @@ impl HiveApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().size(px(6.0)).rounded_full().bg(rgba(ACCENT)))
+                    .child(div().size(px(6.0)).rounded_full().bg(rgba(theme::accent())))
                     .child(
                         div()
-                            .text_color(rgba(TEXT))
+                            .text_color(rgba(theme::text()))
                             .text_lg()
                             .font_weight(gpui::FontWeight::BOLD)
                             .child("hive-deck"),
@@ -6187,7 +6281,7 @@ impl HiveApp {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgba(MUTED))
+                            .text_color(rgba(theme::muted()))
                             .child(self.tr("native", "原生")),
                     ),
             )
@@ -6202,7 +6296,7 @@ impl HiveApp {
                         div()
                             .flex_1()
                             .text_xs()
-                            .text_color(rgba(0x667080))
+                            .text_color(rgba(theme::faint()))
                             .child(self.tr("WORKSPACES", "工作区")),
                     )
                     .child(
@@ -6211,9 +6305,13 @@ impl HiveApp {
                             .px_1()
                             .rounded_sm()
                             .text_xs()
-                            .text_color(rgba(MUTED))
+                            .text_color(rgba(theme::muted()))
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgba(0x151d27)).text_color(rgba(TEXT)))
+                            .hover(|style| {
+                                style
+                                    .bg(rgba(theme::hover()))
+                                    .text_color(rgba(theme::text()))
+                            })
                             .on_click(cx.listener(|this, _event, window, cx| {
                                 this.open_workspace_modal(window, cx);
                             }))
@@ -6233,7 +6331,7 @@ impl HiveApp {
                                 .px_5()
                                 .py_1()
                                 .text_xs()
-                                .text_color(rgba(0x5f6a7a))
+                                .text_color(rgba(theme::dim()))
                                 .child(self.tr("no workspace", "没有工作区")),
                         )
                     }),
@@ -6244,7 +6342,7 @@ impl HiveApp {
                     .pt_3()
                     .pb_1()
                     .text_xs()
-                    .text_color(rgba(0x667080))
+                    .text_color(rgba(theme::faint()))
                     .child(self.tr("SESSIONS", "会话")),
             )
             .child(
@@ -6264,9 +6362,9 @@ impl HiveApp {
                         .mb_2()
                         .p_2()
                         .rounded_md()
-                        .bg(rgba(0x3a1518))
+                        .bg(rgba(theme::danger_bg()))
                         .text_xs()
-                        .text_color(rgba(0xffb4b4))
+                        .text_color(rgba(theme::danger_text()))
                         .child(self.error.clone().unwrap_or_default()),
                 )
             })
@@ -6275,7 +6373,7 @@ impl HiveApp {
                     .px_4()
                     .py_3()
                     .border_t_1()
-                    .border_color(rgba(BORDER))
+                    .border_color(rgba(theme::border()))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -6283,9 +6381,9 @@ impl HiveApp {
                         div()
                             .id("open-settings")
                             .text_xs()
-                            .text_color(rgba(MUTED))
+                            .text_color(rgba(theme::muted()))
                             .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(TEXT)))
+                            .hover(|style| style.text_color(rgba(theme::text())))
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.open_settings(cx);
                             }))
@@ -6295,7 +6393,7 @@ impl HiveApp {
                         div()
                             .flex_1()
                             .text_xs()
-                            .text_color(rgba(0x5f6a7a))
+                            .text_color(rgba(theme::dim()))
                             .child("v0.1 · gpui"),
                     ),
             )
@@ -6307,9 +6405,9 @@ impl HiveApp {
             .w(px(SPLITTER_WIDTH))
             .h_full()
             .flex_shrink_0()
-            .bg(rgba(0x1a2330))
+            .bg(rgba(theme::selected()))
             .cursor(CursorStyle::ResizeLeftRight)
-            .hover(|style| style.bg(rgba(0x3a4a2a)))
+            .hover(|style| style.bg(rgba(theme::accent_border())))
             .on_drag(SidebarResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
             .on_mouse_up(
                 MouseButton::Left,
@@ -6355,10 +6453,10 @@ impl HiveApp {
                     .items_center()
                     .gap_2()
                     .border_r_1()
-                    .border_color(rgba(BORDER))
+                    .border_color(rgba(theme::border()))
                     .cursor_pointer()
-                    .when(is_active, |this| this.bg(rgba(PANEL_ALT)))
-                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .when(is_active, |this| this.bg(rgba(theme::panel_alt())))
+                    .hover(|style| style.bg(rgba(theme::hover())))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -6390,14 +6488,18 @@ impl HiveApp {
                         }
                     }))
                     .child(div().size(px(6.0)).rounded_full().bg(if exited {
-                        rgba(DANGER)
+                        rgba(theme::danger())
                     } else {
-                        rgba(ACCENT)
+                        rgba(theme::accent())
                     }))
                     .child(
                         div()
                             .text_sm()
-                            .text_color(if is_active { rgba(TEXT) } else { rgba(MUTED) })
+                            .text_color(if is_active {
+                                rgba(theme::text())
+                            } else {
+                                rgba(theme::muted())
+                            })
                             .child(title_for_label),
                     )
                     .child(
@@ -6406,8 +6508,12 @@ impl HiveApp {
                             .px_1()
                             .rounded_sm()
                             .text_xs()
-                            .text_color(rgba(MUTED))
-                            .hover(|style| style.text_color(rgba(TEXT)).bg(rgba(0x293545)))
+                            .text_color(rgba(theme::muted()))
+                            .hover(|style| {
+                                style
+                                    .text_color(rgba(theme::text()))
+                                    .bg(rgba(theme::hover_strong()))
+                            })
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 this.close_tab(&tab_id_for_close, cx);
@@ -6421,9 +6527,9 @@ impl HiveApp {
             .h(px(38.0))
             .flex()
             .items_center()
-            .bg(rgba(PANEL))
+            .bg(rgba(theme::panel()))
             .border_b_1()
-            .border_color(rgba(BORDER))
+            .border_color(rgba(theme::border()))
             .children(tabs)
             .child(
                 div()
@@ -6432,9 +6538,13 @@ impl HiveApp {
                     .h_full()
                     .flex()
                     .items_center()
-                    .text_color(rgba(MUTED))
+                    .text_color(rgba(theme::muted()))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(0x151d27)).text_color(rgba(TEXT)))
+                    .hover(|style| {
+                        style
+                            .bg(rgba(theme::hover()))
+                            .text_color(rgba(theme::text()))
+                    })
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.spawn_local_tab(window, cx);
                     }))
@@ -6445,7 +6555,7 @@ impl HiveApp {
                 div()
                     .px_3()
                     .text_xs()
-                    .text_color(rgba(0x5f6a7a))
+                    .text_color(rgba(theme::dim()))
                     .child(self.tr("native · gpu", "原生 · GPU")),
             )
     }
@@ -6482,8 +6592,8 @@ impl HiveApp {
                         SplitDirection::Row => CursorStyle::ResizeLeftRight,
                         SplitDirection::Column => CursorStyle::ResizeUpDown,
                     })
-                    .bg(rgba(0x1a2330))
-                    .hover(|style| style.bg(rgba(0x3a4a2a)))
+                    .bg(rgba(theme::selected()))
+                    .hover(|style| style.bg(rgba(theme::accent_border())))
                     .on_click(move |event, _window, cx| {
                         let is_double = matches!(
                             event,
@@ -6582,7 +6692,7 @@ impl HiveApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgba(MUTED))
+                .text_color(rgba(theme::muted()))
                 .child(self.tr("pane unavailable", "窗格不可用"))
                 .into_any_element();
         };
@@ -6606,7 +6716,7 @@ impl HiveApp {
             (agent.name != title).then(|| {
                 (
                     agent.name.clone(),
-                    parse_hex_color(&agent.color).unwrap_or(MUTED),
+                    parse_hex_color(&agent.color).unwrap_or(theme::muted()),
                 )
             })
         });
@@ -6625,9 +6735,13 @@ impl HiveApp {
             .flex()
             .items_center()
             .gap_2()
-            .bg(rgba(if active { 0x121a23 } else { 0x0d131a }))
+            .bg(rgba(if active {
+                theme::tab_active_bg()
+            } else {
+                theme::tab_inactive_bg()
+            }))
             .border_b_1()
-            .border_color(rgba(BORDER))
+            .border_color(rgba(theme::border()))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
@@ -6676,7 +6790,11 @@ impl HiveApp {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgba(if active { TEXT } else { MUTED }))
+                    .text_color(rgba(if active {
+                        theme::text()
+                    } else {
+                        theme::muted()
+                    }))
                     .child(title_for_label),
             )
             .child(
@@ -6693,7 +6811,7 @@ impl HiveApp {
                         .max_w(px(180.0))
                         .overflow_hidden()
                         .text_xs()
-                        .text_color(rgba(0x667080))
+                        .text_color(rgba(theme::faint()))
                         .child(child_task),
                 )
             })
@@ -6703,7 +6821,7 @@ impl HiveApp {
                     div()
                         .px_1()
                         .rounded_sm()
-                        .bg(rgba(0x18211a))
+                        .bg(rgba(theme::accent_bg_dim()))
                         .text_xs()
                         .text_color(rgba(color))
                         .child(name),
@@ -6714,7 +6832,7 @@ impl HiveApp {
                     .px_1()
                     .rounded_sm()
                     .text_xs()
-                    .text_color(rgba(0x667080))
+                    .text_color(rgba(theme::faint()))
                     .child(match kind {
                         SessionKind::Local => "local",
                         SessionKind::Ssh => "ssh",
@@ -6726,7 +6844,7 @@ impl HiveApp {
                         .max_w(px(160.0))
                         .overflow_hidden()
                         .text_xs()
-                        .text_color(rgba(0x7cc4ff))
+                        .text_color(rgba(theme::info()))
                         .child(ssh_label.clone().unwrap_or_default()),
                 )
             })
@@ -6737,8 +6855,12 @@ impl HiveApp {
                     .px_1()
                     .rounded_sm()
                     .text_xs()
-                    .text_color(rgba(MUTED))
-                    .hover(|style| style.bg(rgba(0x293545)).text_color(rgba(TEXT)))
+                    .text_color(rgba(theme::muted()))
+                    .hover(|style| {
+                        style
+                            .bg(rgba(theme::hover_strong()))
+                            .text_color(rgba(theme::text()))
+                    })
                     .cursor_pointer()
                     .on_click(cx.listener({
                         let tab_id = tab_id.to_string();
@@ -6761,8 +6883,12 @@ impl HiveApp {
                     .px_1()
                     .rounded_sm()
                     .text_xs()
-                    .text_color(rgba(MUTED))
-                    .hover(|style| style.bg(rgba(0x293545)).text_color(rgba(TEXT)))
+                    .text_color(rgba(theme::muted()))
+                    .hover(|style| {
+                        style
+                            .bg(rgba(theme::hover_strong()))
+                            .text_color(rgba(theme::text()))
+                    })
                     .cursor_pointer()
                     .on_click(cx.listener({
                         let tab_id = tab_id.to_string();
@@ -6785,8 +6911,12 @@ impl HiveApp {
                     .px_1()
                     .rounded_sm()
                     .text_xs()
-                    .text_color(rgba(MUTED))
-                    .hover(|style| style.bg(rgba(0x293545)).text_color(rgba(TEXT)))
+                    .text_color(rgba(theme::muted()))
+                    .hover(|style| {
+                        style
+                            .bg(rgba(theme::hover_strong()))
+                            .text_color(rgba(theme::text()))
+                    })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.close_pane(&pane_id_close, cx);
@@ -6799,7 +6929,10 @@ impl HiveApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .when(active, |this| this.border_1().border_color(rgba(0x4a6b2a)))
+            .when(active, |this| {
+                this.border_1()
+                    .border_color(rgba(theme::accent_border_strong()))
+            })
             .child(header)
             .child(
                 div()
@@ -6873,11 +7006,11 @@ impl HiveApp {
             .flex()
             .items_center()
             .gap_3()
-            .bg(rgba(PANEL))
+            .bg(rgba(theme::panel()))
             .border_t_1()
-            .border_color(rgba(BORDER))
+            .border_color(rgba(theme::border()))
             .text_xs()
-            .text_color(rgba(MUTED))
+            .text_color(rgba(theme::muted()))
             .child(
                 div()
                     .id("status-ssh")
@@ -6888,20 +7021,28 @@ impl HiveApp {
                     .items_center()
                     .gap_1()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .hover(|style| style.bg(rgba(theme::hover())))
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.open_ssh(window, cx);
                     }))
                     .child(
                         div()
-                            .text_color(rgba(if ssh_label.is_some() { ACCENT } else { MUTED }))
+                            .text_color(rgba(if ssh_label.is_some() {
+                                theme::accent()
+                            } else {
+                                theme::muted()
+                            }))
                             .child("⇄"),
                     )
                     .child(
                         div()
                             .max_w(px(190.0))
                             .overflow_hidden()
-                            .text_color(rgba(if ssh_label.is_some() { TEXT } else { MUTED }))
+                            .text_color(rgba(if ssh_label.is_some() {
+                                theme::text()
+                            } else {
+                                theme::muted()
+                            }))
                             .child(ssh_label.unwrap_or_else(|| "SSH".to_string())),
                     ),
             )
@@ -6913,7 +7054,7 @@ impl HiveApp {
             .when(self.prefix_active, |this| {
                 this.child(
                     div()
-                        .text_color(rgba(ACCENT))
+                        .text_color(rgba(theme::accent()))
                         .child("PREFIX  % split · \" split down · x close · c tab"),
                 )
             })
@@ -6928,11 +7069,17 @@ impl HiveApp {
                 .py_1()
                 .rounded_sm()
                 .text_xs()
-                .text_color(rgba(if active == value { TEXT } else { MUTED }))
-                .when(active == value, |this| this.bg(rgba(0x1a2330)))
+                .text_color(rgba(if active == value {
+                    theme::text()
+                } else {
+                    theme::muted()
+                }))
+                .when(active == value, |this| this.bg(rgba(theme::selected())))
                 .cursor_pointer()
+                .hover(|style| style.text_color(rgba(theme::text())))
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     this.settings_tab = value;
+                    this.theme_menu_open = false;
                     cx.notify();
                 }))
                 .child(label)
@@ -6942,6 +7089,59 @@ impl HiveApp {
             SettingsTab::General => {
                 let language = self.settings.language;
                 let font_size = self.settings.font_size;
+                let current = theme::spec(self.settings.theme);
+                let menu_open = self.theme_menu_open;
+
+                let mut options = Vec::new();
+                for spec in &theme::CATALOG {
+                    let value = spec.theme;
+                    let selected = value == self.settings.theme;
+                    let scheme = match spec.scheme {
+                        theme::Scheme::Dark => self.tr("Dark", "深色"),
+                        theme::Scheme::Light => self.tr("Light", "浅色"),
+                    };
+                    options.push(
+                        div()
+                            .id(SharedString::from(format!("theme-option-{}", value.key())))
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(selected, |this| this.bg(rgba(theme::accent_bg())))
+                            .hover(|style| style.bg(rgba(theme::hover())))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.select_theme(value, cx);
+                            }))
+                            .child(div().size(px(8.0)).rounded_full().bg(rgba(spec.accent)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_sm()
+                                    .text_color(rgba(if selected {
+                                        theme::accent()
+                                    } else {
+                                        theme::text()
+                                    }))
+                                    .child(spec.name),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(theme::faint()))
+                                    .child(scheme),
+                            )
+                            .when(selected, |this| {
+                                this.child(
+                                    div().text_xs().text_color(rgba(theme::accent())).child("✓"),
+                                )
+                            })
+                            .into_any_element(),
+                    );
+                }
+
                 div()
                     .flex()
                     .flex_col()
@@ -6961,6 +7161,7 @@ impl HiveApp {
                                         language == Language::En,
                                         cx.listener(|this, _event, _window, cx| {
                                             this.settings.language = Language::En;
+                                            this.theme_menu_open = false;
                                             this.save_settings();
                                             cx.notify();
                                         }),
@@ -6970,9 +7171,100 @@ impl HiveApp {
                                         language == Language::Zh,
                                         cx.listener(|this, _event, _window, cx| {
                                             this.settings.language = Language::Zh;
+                                            this.theme_menu_open = false;
                                             this.save_settings();
                                             cx.notify();
                                         }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(320.0))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(field_label_string(self.tr("THEME", "主题")))
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .id("theme-select")
+                                            .w_full()
+                                            .h(px(32.0))
+                                            .px_3()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .rounded_md()
+                                            .bg(rgba(theme::input_bg()))
+                                            .border_1()
+                                            .border_color(rgba(if menu_open {
+                                                theme::accent_border()
+                                            } else {
+                                                theme::border_strong()
+                                            }))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgba(theme::hover())))
+                                            .on_click(cx.listener(
+                                                |this, _event, _window, cx| {
+                                                    this.theme_menu_open =
+                                                        !this.theme_menu_open;
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .size(px(8.0))
+                                                    .rounded_full()
+                                                    .bg(rgba(current.accent)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_sm()
+                                                    .text_color(rgba(theme::text()))
+                                                    .child(current.name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgba(theme::muted()))
+                                                    .child(if menu_open { "▴" } else { "▾" }),
+                                            ),
+                                    )
+                                    .when(menu_open, |this| {
+                                        this.child(deferred(
+                                            div()
+                                                .id("theme-menu")
+                                                .absolute()
+                                                .top(px(36.0))
+                                                .left_0()
+                                                .w_full()
+                                                .max_h(px(240.0))
+                                                .overflow_y_scroll()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(rgba(theme::border_strong()))
+                                                .bg(rgba(theme::panel()))
+                                                .p_1()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .children(options),
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(theme::faint()))
+                                    .child(format!(
+                                        "{} · {}",
+                                        self.tr("applied immediately", "选择后立即生效"),
+                                        self.tr("also recolors the terminal", "同时重设终端配色")
                                     )),
                             ),
                     )
@@ -6989,53 +7281,57 @@ impl HiveApp {
                                     .gap_3()
                                     .child(
                                         div()
-                                            .id("font-smaller")
-                                            .px_3()
-                                            .py_1()
-                                            .rounded_sm()
-                                            .bg(rgba(0x141b24))
-                                            .text_sm()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                                this.settings.font_size =
-                                                    (this.settings.font_size - 1.0).max(10.0);
-                                                this.apply_font_size(cx);
-                                                this.save_settings();
-                                                cx.notify();
-                                            }))
-                                            .child("−"),
+                                            .flex()
+                                            .items_center()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(rgba(theme::border_strong()))
+                                            .bg(rgba(theme::input_bg()))
+                                            .child(stepper_button(
+                                                "font-smaller",
+                                                "−",
+                                                cx.listener(|this, _event, _window, cx| {
+                                                    this.settings.font_size =
+                                                        (this.settings.font_size - 1.0).max(10.0);
+                                                    this.apply_font_size(cx);
+                                                    this.save_settings();
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .w(px(58.0))
+                                                    .text_center()
+                                                    .text_sm()
+                                                    .text_color(rgba(theme::text()))
+                                                    .child(format!("{font_size:.0} px")),
+                                            )
+                                            .child(stepper_button(
+                                                "font-larger",
+                                                "+",
+                                                cx.listener(|this, _event, _window, cx| {
+                                                    this.settings.font_size =
+                                                        (this.settings.font_size + 1.0).min(22.0);
+                                                    this.apply_font_size(cx);
+                                                    this.save_settings();
+                                                    cx.notify();
+                                                }),
+                                            )),
                                     )
                                     .child(
                                         div()
-                                            .text_sm()
-                                            .text_color(rgba(TEXT))
-                                            .child(format!("{font_size:.0} px")),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("font-larger")
-                                            .px_3()
-                                            .py_1()
-                                            .rounded_sm()
-                                            .bg(rgba(0x141b24))
-                                            .text_sm()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                                this.settings.font_size =
-                                                    (this.settings.font_size + 1.0).min(22.0);
-                                                this.apply_font_size(cx);
-                                                this.save_settings();
-                                                cx.notify();
-                                            }))
-                                            .child("+"),
+                                            .font_family("Cascadia Mono")
+                                            .text_size(px(font_size))
+                                            .text_color(rgba(theme::text_secondary()))
+                                            .child("Aa hive-deck"),
                                     ),
                             ),
                     )
                     .child(
-                        div().text_xs().text_color(rgba(0x667080)).child(
+                        div().text_xs().text_color(rgba(theme::faint())).child(
                             self.tr(
-                                "UI language currently covers the main window, Settings, dialogs, files, editor, Git and SSH controls.",
-                                "界面语言目前覆盖主窗口、设置、对话框、文件/编辑器/Git/SSH 控件；诊断错误可能仍为英文。",
+                                "UI language covers the main window, Settings, dialogs, files, editor, Git and SSH controls.",
+                                "界面语言覆盖主窗口、设置、对话框、文件树、编辑器、Git 与 SSH 控件。",
                             ),
                         ),
                     )
@@ -7059,7 +7355,7 @@ impl HiveApp {
                             .items_center()
                             .gap_2()
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgba(0x151d27)))
+                            .hover(|style| style.bg(rgba(theme::hover())))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 let next = !this.settings.disabled(&id);
                                 this.settings.set_disabled(&id, next);
@@ -7070,20 +7366,32 @@ impl HiveApp {
                             .child(
                                 div()
                                     .text_sm()
-                                    .text_color(rgba(if enabled { ACCENT } else { MUTED }))
+                                    .text_color(rgba(if enabled {
+                                        theme::accent()
+                                    } else {
+                                        theme::muted()
+                                    }))
                                     .child(if enabled { "[x]" } else { "[ ]" }),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .text_sm()
-                                    .text_color(rgba(if installed { TEXT } else { 0x5f6a7a }))
+                                    .text_color(rgba(if installed {
+                                        theme::text()
+                                    } else {
+                                        theme::dim()
+                                    }))
                                     .child(definition.name.clone()),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgba(if installed { MUTED } else { DANGER }))
+                                    .text_color(rgba(if installed {
+                                        theme::muted()
+                                    } else {
+                                        theme::danger()
+                                    }))
                                     .child(if installed {
                                         view.version
                                             .clone()
@@ -7105,10 +7413,11 @@ impl HiveApp {
                             .id("add-custom-agent")
                             .pt_2()
                             .text_xs()
-                            .text_color(rgba(ACCENT))
+                            .text_color(rgba(theme::accent()))
                             .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(TEXT)))
+                            .hover(|style| style.text_color(rgba(theme::text())))
                             .on_click(cx.listener(|this, _event, window, cx| {
+                                this.theme_menu_open = false;
                                 this.open_custom_agent(window, cx);
                             }))
                             .child(self.tr("+ Register custom agent", "+ 注册自定义 Agent")),
@@ -7117,7 +7426,7 @@ impl HiveApp {
                         this.child(
                             div()
                                 .text_xs()
-                                .text_color(rgba(MUTED))
+                                .text_color(rgba(theme::muted()))
                                 .child(self.tr("No agents discovered yet.", "还没有发现 Agent。")),
                         )
                     })
@@ -7137,24 +7446,28 @@ impl HiveApp {
                             .px_1()
                             .rounded_sm()
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgba(0x151d27)))
+                            .hover(|style| style.bg(rgba(theme::hover())))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 this.recording_shortcut = Some(action.clone());
                                 cx.notify();
                             }))
                             .border_b_1()
-                            .border_color(rgba(0x1a2230))
+                            .border_color(rgba(theme::border()))
                             .child(
                                 div()
                                     .flex_1()
                                     .text_xs()
-                                    .text_color(rgba(MUTED))
+                                    .text_color(rgba(theme::muted()))
                                     .child(key.clone()),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgba(if recording { 0xf0b866 } else { ACCENT }))
+                                    .text_color(rgba(if recording {
+                                        theme::warn()
+                                    } else {
+                                        theme::accent()
+                                    }))
                                     .child(if recording {
                                         self.tr("press keys…", "按下快捷键…")
                                     } else {
@@ -7172,7 +7485,7 @@ impl HiveApp {
                         div()
                             .pt_2()
                             .text_xs()
-                            .text_color(rgba(0x667080))
+                            .text_color(rgba(theme::faint()))
                             .child(self.tr(
                             "Click a shortcut, then press the new key combination. Esc cancels.",
                             "点击一个快捷键，然后按下新的组合键；Esc 取消。",
@@ -7189,14 +7502,20 @@ impl HiveApp {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgba(MUTED))
+                        .text_color(rgba(theme::muted()))
                         .child("Rust 2024 · GPUI · alacritty_terminal · russh"),
                 )
-                .child(div().text_xs().text_color(rgba(MUTED)).child(format!(
-                    "state: {}\nsettings: {}",
-                    self.state_path.display(),
-                    self.settings_path.display()
-                )))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(theme::muted()))
+                        .child(format!(
+                            "theme: {}\nstate: {}\nsettings: {}",
+                            theme::name(self.settings.theme),
+                            self.state_path.display(),
+                            self.settings_path.display()
+                        )),
+                )
                 .into_any_element(),
         };
 
@@ -7208,15 +7527,15 @@ impl HiveApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::rgba(0x05070bcc))
+            .bg(theme::overlay())
             .child(
                 div()
-                    .w(px(620.0))
-                    .max_h(px(560.0))
+                    .w(px(640.0))
+                    .max_h(px(600.0))
                     .rounded_lg()
-                    .bg(rgba(0x0d1117))
+                    .bg(rgba(theme::panel()))
                     .border_1()
-                    .border_color(rgba(0x263241))
+                    .border_color(rgba(theme::border_strong()))
                     .p_4()
                     .flex()
                     .flex_col()
@@ -7238,11 +7557,11 @@ impl HiveApp {
                                     .id("settings-close")
                                     .px_1()
                                     .text_xs()
-                                    .text_color(rgba(MUTED))
+                                    .text_color(rgba(theme::muted()))
                                     .cursor_pointer()
+                                    .hover(|style| style.text_color(rgba(theme::text())))
                                     .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.show_settings = false;
-                                        cx.notify();
+                                        this.close_settings(cx);
                                     }))
                                     .child("×"),
                             ),
@@ -7256,7 +7575,15 @@ impl HiveApp {
                             .child(tab(self.tr("Shortcuts", "快捷键"), SettingsTab::Shortcuts))
                             .child(tab(self.tr("About", "关于"), SettingsTab::About)),
                     )
-                    .child(div().flex_1().overflow_hidden().pt_2().child(body)),
+                    .child(
+                        div()
+                            .id("settings-body")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
+                            .pt_2()
+                            .child(body),
+                    ),
             )
             .into_any_element()
     }
@@ -7279,9 +7606,9 @@ impl HiveApp {
         let mut panel = div()
             .w(px(500.0))
             .rounded_lg()
-            .bg(rgba(0x0d1117))
+            .bg(rgba(theme::panel()))
             .border_1()
-            .border_color(rgba(0x263241))
+            .border_color(rgba(theme::border_strong()))
             .p_4()
             .flex()
             .flex_col()
@@ -7294,11 +7621,11 @@ impl HiveApp {
             );
         if let Some(path) = delete_path.clone() {
             panel = panel
-                .child(div().text_sm().text_color(rgba(TEXT)).child(path))
+                .child(div().text_sm().text_color(rgba(theme::text())).child(path))
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgba(DANGER))
+                        .text_color(rgba(theme::danger()))
                         .child(self.tr("This cannot be undone.", "此操作不可撤销。")),
                 );
         } else {
@@ -7312,9 +7639,9 @@ impl HiveApp {
                     div()
                         .p_2()
                         .rounded_md()
-                        .bg(rgba(0x3a1518))
+                        .bg(rgba(theme::danger_bg()))
                         .text_xs()
-                        .text_color(rgba(0xffb4b4))
+                        .text_color(rgba(theme::danger_text()))
                         .child(error.clone().unwrap_or_default()),
                 )
             })
@@ -7329,9 +7656,9 @@ impl HiveApp {
                             .px_3()
                             .py_2()
                             .rounded_md()
-                            .bg(rgba(0x141b24))
+                            .bg(rgba(theme::input_bg()))
                             .border_1()
-                            .border_color(rgba(0x25303d))
+                            .border_color(rgba(theme::border_soft()))
                             .text_sm()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _event, _window, cx| {
@@ -7348,21 +7675,21 @@ impl HiveApp {
                             .py_2()
                             .rounded_md()
                             .bg(rgba(if delete_path.is_some() {
-                                0x3a1518
+                                theme::danger_bg()
                             } else {
-                                0x1d2a1c
+                                theme::accent_bg()
                             }))
                             .border_1()
                             .border_color(rgba(if delete_path.is_some() {
-                                0x6b2a2a
+                                theme::danger_border()
                             } else {
-                                0x3a4a2a
+                                theme::accent_border()
                             }))
                             .text_sm()
                             .text_color(rgba(if delete_path.is_some() {
-                                DANGER
+                                theme::danger()
                             } else {
-                                ACCENT
+                                theme::accent()
                             }))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _event, window, cx| {
@@ -7379,7 +7706,7 @@ impl HiveApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::rgba(0x05070bcc))
+            .bg(theme::overlay())
             .child(panel)
             .into_any_element()
     }
@@ -7396,11 +7723,11 @@ impl HiveApp {
                 .take(12)
                 .map(|line| {
                     let color = if line.starts_with('+') {
-                        ACCENT
+                        theme::accent()
                     } else if line.starts_with('-') {
-                        DANGER
+                        theme::danger()
                     } else {
-                        MUTED
+                        theme::muted()
                     };
                     div()
                         .text_xs()
@@ -7417,7 +7744,7 @@ impl HiveApp {
                 div()
                     .rounded_md()
                     .border_1()
-                    .border_color(rgba(BORDER))
+                    .border_color(rgba(theme::border()))
                     .p_2()
                     .flex()
                     .flex_col()
@@ -7431,7 +7758,7 @@ impl HiveApp {
                                 div()
                                     .flex_1()
                                     .text_xs()
-                                    .text_color(rgba(TEXT))
+                                    .text_color(rgba(theme::text()))
                                     .child(hunk.header.clone()),
                             )
                             .child(
@@ -7440,9 +7767,9 @@ impl HiveApp {
                                     .px_2()
                                     .py_1()
                                     .rounded_sm()
-                                    .bg(rgba(0x1d2a1c))
+                                    .bg(rgba(theme::accent_bg()))
                                     .text_xs()
-                                    .text_color(rgba(ACCENT))
+                                    .text_color(rgba(theme::accent()))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _event, _window, cx| {
                                         this.apply_hunk(index, cx);
@@ -7462,16 +7789,16 @@ impl HiveApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::rgba(0x05070bcc))
+            .bg(theme::overlay())
             .child(
                 div()
                     .w(px(720.0))
                     .max_h(px(620.0))
                     .overflow_hidden()
                     .rounded_lg()
-                    .bg(rgba(0x0d1117))
+                    .bg(rgba(theme::panel()))
                     .border_1()
-                    .border_color(rgba(0x263241))
+                    .border_color(rgba(theme::border_strong()))
                     .p_4()
                     .flex()
                     .flex_col()
@@ -7493,7 +7820,7 @@ impl HiveApp {
                                     .id("close-hunks")
                                     .px_2()
                                     .text_sm()
-                                    .text_color(rgba(MUTED))
+                                    .text_color(rgba(theme::muted()))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.hunks = None;
@@ -7523,7 +7850,12 @@ impl HiveApp {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(div().text_xs().text_color(rgba(MUTED)).child(label))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(theme::muted()))
+                        .child(label),
+                )
                 .child(input)
         };
         div()
@@ -7534,14 +7866,14 @@ impl HiveApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::rgba(0x05070bcc))
+            .bg(theme::overlay())
             .child(
                 div()
                     .w(px(460.0))
                     .rounded_lg()
-                    .bg(rgba(0x0d1117))
+                    .bg(rgba(theme::panel()))
                     .border_1()
-                    .border_color(rgba(0x263241))
+                    .border_color(rgba(theme::border_strong()))
                     .p_4()
                     .flex()
                     .flex_col()
@@ -7552,7 +7884,7 @@ impl HiveApp {
                             .font_weight(gpui::FontWeight::BOLD)
                             .child("Register custom agent"),
                     )
-                    .child(div().text_xs().text_color(rgba(MUTED)).child(
+                    .child(div().text_xs().text_color(rgba(theme::muted())).child(
                         "It is appended to your settings and discovered on the current PATH.",
                     ))
                     .child(field("ID", form.id.clone()))
@@ -7563,7 +7895,7 @@ impl HiveApp {
                         this.child(
                             div()
                                 .text_xs()
-                                .text_color(rgba(DANGER))
+                                .text_color(rgba(theme::danger()))
                                 .child(form.error.clone().unwrap_or_default()),
                         )
                     })
@@ -7579,9 +7911,9 @@ impl HiveApp {
                                     .py_1()
                                     .rounded_sm()
                                     .border_1()
-                                    .border_color(rgba(0x263241))
+                                    .border_color(rgba(theme::border_strong()))
                                     .text_sm()
-                                    .text_color(rgba(MUTED))
+                                    .text_color(rgba(theme::muted()))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.custom_agent_form = None;
@@ -7595,9 +7927,9 @@ impl HiveApp {
                                     .px_3()
                                     .py_1()
                                     .rounded_sm()
-                                    .bg(rgba(0x1d2a1c))
+                                    .bg(rgba(theme::accent_bg()))
                                     .text_sm()
-                                    .text_color(rgba(ACCENT))
+                                    .text_color(rgba(theme::accent()))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.save_custom_agent(cx);
@@ -7632,8 +7964,8 @@ impl HiveApp {
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .when(active, |this| this.bg(rgba(0x1a2330)))
-                    .hover(|style| style.bg(rgba(0x151d27)))
+                    .when(active, |this| this.bg(rgba(theme::selected())))
+                    .hover(|style| style.bg(rgba(theme::hover())))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.palette_execute(index, window, cx);
                     }))
@@ -7641,7 +7973,11 @@ impl HiveApp {
                         div()
                             .w(px(14.0))
                             .text_xs()
-                            .text_color(rgba(if active { ACCENT } else { MUTED }))
+                            .text_color(rgba(if active {
+                                theme::accent()
+                            } else {
+                                theme::muted()
+                            }))
                             .child(icon),
                     )
                     .child(
@@ -7649,7 +7985,7 @@ impl HiveApp {
                             .max_w(px(280.0))
                             .overflow_hidden()
                             .text_sm()
-                            .text_color(rgba(TEXT))
+                            .text_color(rgba(theme::text()))
                             .child(label),
                     )
                     .child(
@@ -7657,7 +7993,7 @@ impl HiveApp {
                             .flex_1()
                             .overflow_hidden()
                             .text_xs()
-                            .text_color(rgba(0x667080))
+                            .text_color(rgba(theme::faint()))
                             .child(detail),
                     )
                     .into_any_element(),
@@ -7668,7 +8004,7 @@ impl HiveApp {
                 div()
                     .p_3()
                     .text_xs()
-                    .text_color(rgba(MUTED))
+                    .text_color(rgba(theme::muted()))
                     .child(if self.palette_busy {
                         "searching…"
                     } else {
@@ -7683,9 +8019,9 @@ impl HiveApp {
             .max_h(px(520.0))
             .mt(px(80.0))
             .rounded_lg()
-            .bg(rgba(0x0d1117))
+            .bg(rgba(theme::panel()))
             .border_1()
-            .border_color(rgba(0x263241))
+            .border_color(rgba(theme::border_strong()))
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -7704,7 +8040,7 @@ impl HiveApp {
                     .px_3()
                     .py_1()
                     .text_xs()
-                    .text_color(rgba(DANGER))
+                    .text_color(rgba(theme::danger()))
                     .child(error.clone()),
             );
         }
@@ -7713,9 +8049,9 @@ impl HiveApp {
                 .px_3()
                 .py_2()
                 .border_t_1()
-                .border_color(rgba(BORDER))
+                .border_color(rgba(theme::border()))
                 .text_xs()
-                .text_color(rgba(0x5f6a7a))
+                .text_color(rgba(theme::dim()))
                 .child(self.tr(
                     "↑↓ select · Enter open · Esc close · ? content search",
                     "↑↓ 选择 · Enter 打开 · Esc 关闭 · ? 搜索内容",
@@ -7730,7 +8066,7 @@ impl HiveApp {
             .flex()
             .items_start()
             .justify_center()
-            .bg(gpui::rgba(0x05070bcc))
+            .bg(theme::overlay())
             .child(panel)
             .into_any_element()
     }
@@ -7753,10 +8089,15 @@ impl HiveApp {
                 .gap_1()
                 .child(field_label_string(self.tr("PRIVATE KEY", "私钥")))
                 .child(key_path)
-                .child(div().text_xs().text_color(rgba(0x667080)).child(self.tr(
-                    "Leave blank for ~/.ssh/id_ed25519",
-                    "留空使用 ~/.ssh/id_ed25519",
-                )))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(theme::faint()))
+                        .child(self.tr(
+                            "Leave blank for ~/.ssh/id_ed25519",
+                            "留空使用 ~/.ssh/id_ed25519",
+                        )),
+                )
                 .into_any_element()
         } else {
             div()
@@ -7771,9 +8112,9 @@ impl HiveApp {
         let panel = div()
             .w(px(480.0))
             .rounded_lg()
-            .bg(rgba(0x0d1117))
+            .bg(rgba(theme::panel()))
             .border_1()
-            .border_color(rgba(0x263241))
+            .border_color(rgba(theme::border_strong()))
             .p_5()
             .flex()
             .flex_col()
@@ -7782,13 +8123,18 @@ impl HiveApp {
                 div()
                     .text_lg()
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgba(TEXT))
+                    .text_color(rgba(theme::text()))
                     .child(self.tr("Connect to SSH", "连接 SSH")),
             )
-            .child(div().text_xs().text_color(rgba(MUTED)).child(self.tr(
-                "The remote shell runs on the same terminal core as local sessions.",
-                "远程 shell 与本地会话使用同一套终端内核。",
-            )))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(self.tr(
+                        "The remote shell runs on the same terminal core as local sessions.",
+                        "远程 shell 与本地会话使用同一套终端内核。",
+                    )),
+            )
             .child(
                 div()
                     .flex()
@@ -7856,22 +8202,31 @@ impl HiveApp {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgba(if trust_new { ACCENT } else { MUTED }))
+                            .text_color(rgba(if trust_new {
+                                theme::accent()
+                            } else {
+                                theme::muted()
+                            }))
                             .child(if trust_new { "[x]" } else { "[ ]" }),
                     )
-                    .child(div().text_xs().text_color(rgba(MUTED)).child(self.tr(
-                        "Trust a new host key (appended to ~/.ssh/known_hosts)",
-                        "信任新主机密钥（追加到 ~/.ssh/known_hosts）",
-                    ))),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .child(self.tr(
+                                "Trust a new host key (appended to ~/.ssh/known_hosts)",
+                                "信任新主机密钥（追加到 ~/.ssh/known_hosts）",
+                            )),
+                    ),
             )
             .when(error.is_some(), |this| {
                 this.child(
                     div()
                         .p_2()
                         .rounded_md()
-                        .bg(rgba(0x3a1518))
+                        .bg(rgba(theme::danger_bg()))
                         .text_xs()
-                        .text_color(rgba(0xffb4b4))
+                        .text_color(rgba(theme::danger_text()))
                         .child(error.clone().unwrap_or_default()),
                 )
             })
@@ -7887,12 +8242,12 @@ impl HiveApp {
                             .px_3()
                             .py_2()
                             .rounded_md()
-                            .bg(rgba(0x141b24))
+                            .bg(rgba(theme::input_bg()))
                             .border_1()
-                            .border_color(rgba(0x25303d))
+                            .border_color(rgba(theme::border_soft()))
                             .text_sm()
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgba(0x202a37)))
+                            .hover(|style| style.bg(rgba(theme::hover_strong())))
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.show_ssh = false;
                                 cx.notify();
@@ -7905,13 +8260,13 @@ impl HiveApp {
                             .px_3()
                             .py_2()
                             .rounded_md()
-                            .bg(rgba(0x1d2a1c))
+                            .bg(rgba(theme::accent_bg()))
                             .border_1()
-                            .border_color(rgba(0x3a4a2a))
+                            .border_color(rgba(theme::accent_border()))
                             .text_sm()
-                            .text_color(rgba(ACCENT))
+                            .text_color(rgba(theme::accent()))
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgba(0x26351f)))
+                            .hover(|style| style.bg(rgba(theme::accent_hover())))
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.connect_ssh(cx);
                             }))
@@ -7931,7 +8286,7 @@ impl HiveApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::rgba(0x05070bcc))
+            .bg(theme::overlay())
             .child(panel)
     }
 
@@ -7948,14 +8303,14 @@ impl HiveApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::rgba(0x05070bcc))
+            .bg(theme::overlay())
             .child(
                 div()
                     .w(px(360.0))
                     .rounded_lg()
-                    .bg(rgba(0x0d1117))
+                    .bg(rgba(theme::panel()))
                     .border_1()
-                    .border_color(rgba(0x263241))
+                    .border_color(rgba(theme::border_strong()))
                     .p_4()
                     .flex()
                     .flex_col()
@@ -7979,9 +8334,9 @@ impl HiveApp {
                                     .px_3()
                                     .py_2()
                                     .rounded_md()
-                                    .bg(rgba(0x141b24))
+                                    .bg(rgba(theme::input_bg()))
                                     .border_1()
-                                    .border_color(rgba(0x25303d))
+                                    .border_color(rgba(theme::border_soft()))
                                     .text_sm()
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _event, _window, cx| {
@@ -7996,11 +8351,11 @@ impl HiveApp {
                                     .px_3()
                                     .py_2()
                                     .rounded_md()
-                                    .bg(rgba(0x1d2a1c))
+                                    .bg(rgba(theme::accent_bg()))
                                     .border_1()
-                                    .border_color(rgba(0x3a4a2a))
+                                    .border_color(rgba(theme::accent_border()))
                                     .text_sm()
-                                    .text_color(rgba(ACCENT))
+                                    .text_color(rgba(theme::accent()))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.commit_rename(cx);
@@ -8025,14 +8380,14 @@ impl HiveApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::rgba(0x05070bcc))
+            .bg(theme::overlay())
             .child(
                 div()
                     .w(px(520.0))
                     .rounded_lg()
-                    .bg(rgba(0x0d1117))
+                    .bg(rgba(theme::panel()))
                     .border_1()
-                    .border_color(rgba(0x263241))
+                    .border_color(rgba(theme::border_strong()))
                     .p_5()
                     .flex()
                     .flex_col()
@@ -8043,7 +8398,7 @@ impl HiveApp {
                             .font_weight(gpui::FontWeight::BOLD)
                             .child(self.tr("Add workspace", "添加工作区")),
                     )
-                    .child(div().text_xs().text_color(rgba(MUTED)).child(
+                    .child(div().text_xs().text_color(rgba(theme::muted())).child(
                         "A workspace is a local folder. New shells and the file tree start here.",
                     ))
                     .child(field_label_string(self.tr("FOLDER", "目录")))
@@ -8053,9 +8408,9 @@ impl HiveApp {
                             div()
                                 .p_2()
                                 .rounded_md()
-                                .bg(rgba(0x3a1518))
+                                .bg(rgba(theme::danger_bg()))
                                 .text_xs()
-                                .text_color(rgba(0xffb4b4))
+                                .text_color(rgba(theme::danger_text()))
                                 .child(error.clone().unwrap_or_default()),
                         )
                     })
@@ -8070,12 +8425,12 @@ impl HiveApp {
                                     .px_3()
                                     .py_2()
                                     .rounded_md()
-                                    .bg(rgba(0x141b24))
+                                    .bg(rgba(theme::input_bg()))
                                     .border_1()
-                                    .border_color(rgba(0x25303d))
+                                    .border_color(rgba(theme::border_soft()))
                                     .text_sm()
                                     .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(0x202a37)))
+                                    .hover(|style| style.bg(rgba(theme::hover_strong())))
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.workspace_input = None;
                                         this.workspace_error = None;
@@ -8089,13 +8444,13 @@ impl HiveApp {
                                     .px_3()
                                     .py_2()
                                     .rounded_md()
-                                    .bg(rgba(0x1d2a1c))
+                                    .bg(rgba(theme::accent_bg()))
                                     .border_1()
-                                    .border_color(rgba(0x3a4a2a))
+                                    .border_color(rgba(theme::accent_border()))
                                     .text_sm()
-                                    .text_color(rgba(ACCENT))
+                                    .text_color(rgba(theme::accent()))
                                     .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(0x26351f)))
+                                    .hover(|style| style.bg(rgba(theme::accent_hover())))
                                     .on_click(cx.listener(|this, _event, window, cx| {
                                         this.commit_workspace(window, cx);
                                     }))
@@ -8138,7 +8493,7 @@ impl Render for HiveApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgba(MUTED))
+                .text_color(rgba(theme::muted()))
                 .child(self.tr(
                     "No session. Press + in the tab bar.",
                     "没有会话。点击标签栏的 + 新建。",
@@ -8184,8 +8539,8 @@ impl Render for HiveApp {
             .flex_col()
             .w(px(root_width))
             .h(px(root_height))
-            .bg(rgba(BG))
-            .text_color(rgba(TEXT))
+            .bg(rgba(theme::bg()))
+            .text_color(rgba(theme::text()))
             .font_family("Segoe UI")
             .capture_key_down(cx.listener(Self::capture_key))
             .on_drop::<ExternalPaths>({
@@ -8241,9 +8596,9 @@ impl Render for HiveApp {
             .children(rename_modal)
             .children(workspace_modal)
             .children(file_dialog_modal)
-            .children(custom_agent_modal)
             .children(hunk_modal)
             .children(settings_modal)
+            .children(custom_agent_modal)
             .children(palette_modal)
             .children(context_menu)
     }
@@ -8260,25 +8615,25 @@ fn rgba(hex: u32) -> Rgba {
 
 fn status_color(status: SessionStatus) -> u32 {
     match status {
-        SessionStatus::Starting => 0x8b95a5,
-        SessionStatus::Working => ACCENT,
-        SessionStatus::Thinking => 0x7cc4ff,
-        SessionStatus::Waiting => 0xf0b866,
-        SessionStatus::Blocked => DANGER,
-        SessionStatus::Idle => 0x8b95a5,
-        SessionStatus::Exited => 0x667080,
-        SessionStatus::Error => DANGER,
+        SessionStatus::Starting => theme::muted(),
+        SessionStatus::Working => theme::accent(),
+        SessionStatus::Thinking => theme::info(),
+        SessionStatus::Waiting => theme::warn(),
+        SessionStatus::Blocked => theme::danger(),
+        SessionStatus::Idle => theme::muted(),
+        SessionStatus::Exited => theme::faint(),
+        SessionStatus::Error => theme::danger(),
     }
 }
 
 fn git_label_color(label: &str) -> u32 {
     match label {
-        "A" => ACCENT,
-        "D" => DANGER,
-        "U" => DANGER,
-        "R" => 0x7cc4ff,
-        "C" => 0x7cc4ff,
-        _ => 0xf0b866,
+        "A" => theme::accent(),
+        "D" => theme::danger(),
+        "U" => theme::danger(),
+        "R" => theme::info(),
+        "C" => theme::info(),
+        _ => theme::warn(),
     }
 }
 
@@ -8631,7 +8986,7 @@ fn parse_hex_color(value: &str) -> Option<u32> {
 }
 
 fn field_label_string(text: String) -> impl IntoElement {
-    div().text_xs().text_color(rgba(0x667080)).child(text)
+    div().text_xs().text_color(rgba(theme::faint())).child(text)
 }
 
 fn seg_button(
@@ -8644,12 +8999,46 @@ fn seg_button(
         .px_3()
         .py_1()
         .rounded_md()
-        .bg(rgba(if active { 0x1d2a1c } else { 0x141b24 }))
+        .bg(rgba(if active {
+            theme::accent_bg()
+        } else {
+            theme::input_bg()
+        }))
         .border_1()
-        .border_color(rgba(if active { 0x3a4a2a } else { 0x25303d }))
+        .border_color(rgba(if active {
+            theme::accent_border()
+        } else {
+            theme::border_soft()
+        }))
         .text_xs()
-        .text_color(rgba(if active { ACCENT } else { MUTED }))
+        .text_color(rgba(if active {
+            theme::accent()
+        } else {
+            theme::muted()
+        }))
         .cursor_pointer()
+        .hover(|style| style.text_color(rgba(theme::text())))
+        .on_click(on_click)
+        .child(label)
+}
+
+fn stepper_button(
+    id: &'static str,
+    label: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px_3()
+        .py_1()
+        .text_sm()
+        .text_color(rgba(theme::muted()))
+        .cursor_pointer()
+        .hover(|style| {
+            style
+                .bg(rgba(theme::hover()))
+                .text_color(rgba(theme::text()))
+        })
         .on_click(on_click)
         .child(label)
 }

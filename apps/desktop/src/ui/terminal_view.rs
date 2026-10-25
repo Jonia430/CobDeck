@@ -18,6 +18,7 @@ use regex::Regex;
 static LINK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://[^\s<>()\[\]{}"']+"#).expect("url regex"));
 
+use crate::theme;
 use crate::ui::terminal::{Selection, TerminalElement, metrics};
 
 pub struct TerminalView {
@@ -107,7 +108,7 @@ impl TerminalView {
     }
 
     pub fn palette(&self) -> Palette {
-        Palette::default()
+        theme::terminal_palette()
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -514,9 +515,9 @@ impl Render for TerminalView {
                         .px_2()
                         .py_1()
                         .rounded_md()
-                        .bg(gpui::rgba(0x0d1117f0))
+                        .bg(theme::panel_overlay())
                         .border_1()
-                        .border_color(gpui::rgb(0x263241))
+                        .border_color(gpui::rgb(theme::border_strong()))
                         .flex()
                         .items_center()
                         .gap_2()
@@ -525,13 +526,13 @@ impl Render for TerminalView {
                             div()
                                 .flex_1()
                                 .overflow_hidden()
-                                .text_color(gpui::rgb(0xd6dbe2))
+                                .text_color(gpui::rgb(theme::text()))
                                 .child(query),
                         )
-                        .child(div().text_color(gpui::rgb(0x8b95a5)).child(count))
+                        .child(div().text_color(gpui::rgb(theme::muted())).child(count))
                         .child(
                             div()
-                                .text_color(gpui::rgb(0x5f6a7a))
+                                .text_color(gpui::rgb(theme::dim()))
                                 .child("Enter next · Esc"),
                         ),
                 )
@@ -545,8 +546,8 @@ impl Render for TerminalView {
                         .bottom_2()
                         .p_2()
                         .rounded_md()
-                        .bg(gpui::rgb(0x3a1518))
-                        .text_color(gpui::rgb(0xffb4b4))
+                        .bg(gpui::rgb(theme::danger_bg()))
+                        .text_color(gpui::rgb(theme::danger_text()))
                         .text_sm()
                         .child(self.error.clone().unwrap_or_default()),
                 )
@@ -561,8 +562,8 @@ impl Render for TerminalView {
                         .p_2()
                         .flex()
                         .justify_center()
-                        .bg(gpui::rgba(0x080a0de0))
-                        .text_color(gpui::rgb(0x8b95a5))
+                        .bg(theme::bg_overlay())
+                        .text_color(gpui::rgb(theme::muted()))
                         .text_sm()
                         .child(match self.exit {
                             Some(Some(code)) => format!("process exited with code {code}"),

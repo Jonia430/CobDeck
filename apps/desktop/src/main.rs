@@ -2,6 +2,7 @@
 
 mod app;
 mod runtime;
+mod theme;
 mod ui;
 
 use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};

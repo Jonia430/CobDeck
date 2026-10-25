@@ -6,11 +6,7 @@ use gpui::{
     div, px,
 };
 
-const BG: u32 = 0x0b1016;
-const BORDER: u32 = 0x263241;
-const TEXT: u32 = 0xd6dbe2;
-const MUTED: u32 = 0x667080;
-const ACCENT: u32 = 0xc8f56a;
+use crate::theme;
 
 pub struct TextField {
     value: String,
@@ -116,9 +112,13 @@ impl Render for TextField {
             .flex()
             .items_center()
             .rounded_md()
-            .bg(gpui::rgb(BG))
+            .bg(gpui::rgb(theme::input_bg()))
             .border_1()
-            .border_color(gpui::rgb(if focused { ACCENT } else { BORDER }))
+            .border_color(gpui::rgb(if focused {
+                theme::accent()
+            } else {
+                theme::border_strong()
+            }))
             .cursor(CursorStyle::IBeam)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
@@ -131,7 +131,11 @@ impl Render for TextField {
             .child(
                 div()
                     .text_sm()
-                    .text_color(gpui::rgb(if empty { MUTED } else { TEXT }))
+                    .text_color(gpui::rgb(if empty {
+                        theme::faint()
+                    } else {
+                        theme::text()
+                    }))
                     .child(display),
             )
     }

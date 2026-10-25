@@ -1,5 +1,5 @@
-//! User settings: language, editor/terminal font size, disabled agents, custom
-//! agent definitions and shortcut overrides.
+//! User settings: language, theme, editor/terminal font size, disabled agents,
+//! custom agent definitions and shortcut overrides.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hive_agent::{AgentDefinition, normalize_list};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -15,6 +15,86 @@ pub enum Language {
     #[default]
     En,
     Zh,
+}
+
+/// Built-in color themes. The palette itself lives in the desktop crate so the
+/// settings layer stays free of rendering dependencies; this is only the
+/// durable identifier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Theme {
+    #[default]
+    Hive,
+    CatppuccinMocha,
+    TokyoNight,
+    Nord,
+    Dracula,
+    GruvboxDark,
+    RosePine,
+    SolarizedDark,
+    Kanagawa,
+    Vesper,
+    CatppuccinLatte,
+    SolarizedLight,
+    GruvboxLight,
+    OneLight,
+}
+
+impl Theme {
+    pub const ALL: [Self; 14] = [
+        Self::Hive,
+        Self::CatppuccinMocha,
+        Self::TokyoNight,
+        Self::Nord,
+        Self::Dracula,
+        Self::GruvboxDark,
+        Self::RosePine,
+        Self::SolarizedDark,
+        Self::Kanagawa,
+        Self::Vesper,
+        Self::CatppuccinLatte,
+        Self::SolarizedLight,
+        Self::GruvboxLight,
+        Self::OneLight,
+    ];
+
+    /// Stable key used by `settings.json`. Kept in sync with the serde rename.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Hive => "hive",
+            Self::CatppuccinMocha => "catppuccin-mocha",
+            Self::TokyoNight => "tokyo-night",
+            Self::Nord => "nord",
+            Self::Dracula => "dracula",
+            Self::GruvboxDark => "gruvbox-dark",
+            Self::RosePine => "rose-pine",
+            Self::SolarizedDark => "solarized-dark",
+            Self::Kanagawa => "kanagawa",
+            Self::Vesper => "vesper",
+            Self::CatppuccinLatte => "catppuccin-latte",
+            Self::SolarizedLight => "solarized-light",
+            Self::GruvboxLight => "gruvbox-light",
+            Self::OneLight => "one-light",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|theme| theme.key() == key)
+    }
+}
+
+/// Unknown or malformed theme names fall back to the default instead of
+/// invalidating the whole settings file (an old build may not know a newer
+/// theme).
+fn deserialize_theme<'de, D>(deserializer: D) -> Result<Theme, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value
+        .as_deref()
+        .and_then(Theme::from_key)
+        .unwrap_or_default())
 }
 
 impl Language {
@@ -30,6 +110,8 @@ impl Language {
 pub struct AppSettings {
     #[serde(default)]
     pub language: Language,
+    #[serde(default, deserialize_with = "deserialize_theme")]
+    pub theme: Theme,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
     #[serde(default)]
@@ -70,6 +152,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             language: Language::En,
+            theme: Theme::Hive,
             font_size: default_font_size(),
             disabled_agents: Vec::new(),
             agents: Vec::new(),
@@ -187,6 +270,7 @@ mod tests {
     #[test]
     fn defaults_are_normalized() {
         let settings = AppSettings::default().normalize();
+        assert_eq!(settings.theme, Theme::Hive);
         assert_eq!(settings.font_size, 14.0);
         assert_eq!(settings.sidebar_width, 248.0);
         assert_eq!(settings.editor_width, 580.0);
@@ -209,11 +293,41 @@ mod tests {
     fn old_settings_get_layout_defaults() {
         let settings: AppSettings =
             serde_json::from_str(r#"{"language":"zh","font_size":15.0}"#).unwrap();
+        assert_eq!(settings.theme, Theme::Hive);
         assert_eq!(settings.sidebar_width, 248.0);
         assert_eq!(settings.editor_width, 580.0);
         assert_eq!(settings.dock_width, 288.0);
         let normalized = settings.normalize();
         assert!(!normalized.shortcuts.is_empty());
+    }
+
+    #[test]
+    fn theme_roundtrip_and_unknown_fallback() {
+        let settings: AppSettings = serde_json::from_str(r#"{"theme":"tokyo-night"}"#).unwrap();
+        assert_eq!(settings.theme, Theme::TokyoNight);
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains("tokyo-night"));
+
+        // A theme written by a newer build must not invalidate every other
+        // preference in this file.
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"theme":"some-future-theme","font_size":18.0}"#).unwrap();
+        assert_eq!(settings.theme, Theme::Hive);
+        assert_eq!(settings.font_size, 18.0);
+    }
+
+    #[test]
+    fn every_theme_key_matches_its_serde_name() {
+        for theme in Theme::ALL {
+            let json = serde_json::to_string(&theme).unwrap();
+            assert_eq!(json, format!("\"{}\"", theme.key()));
+            assert_eq!(Theme::from_key(theme.key()), Some(theme));
+            assert_eq!(
+                serde_json::from_str::<Theme>(&json).unwrap(),
+                theme,
+                "serde and key() disagree for {json}"
+            );
+        }
     }
 
     #[test]
@@ -233,6 +347,7 @@ mod tests {
         let path = dir.join("settings.json");
         let mut settings = AppSettings {
             language: Language::Zh,
+            theme: Theme::Nord,
             font_size: 16.0,
             ..AppSettings::default()
         };
@@ -243,6 +358,7 @@ mod tests {
         settings.save(&path).unwrap();
         let loaded = AppSettings::load_or_default(&path);
         assert_eq!(loaded.language, Language::Zh);
+        assert_eq!(loaded.theme, Theme::Nord);
         assert_eq!(loaded.font_size, 16.0);
         assert_eq!(loaded.agents.len(), 1);
         assert!(loaded.disabled("codex"));
