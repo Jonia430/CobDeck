@@ -1,18 +1,21 @@
 //! The application shell: workspaces sidebar, tabs, recursive split panes and
 //! the SSH connection form.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Bounds, ClickEvent, Context, CursorStyle, ElementInputHandler, Entity,
-    EntityInputHandler, ExternalPaths, KeyDownEvent, MouseButton, MouseClickEvent, MouseDownEvent,
-    PathPromptOptions, Pixels, Point, Render, Rgba, ScrollHandle, SharedString, UTF16Selection,
-    Window, WindowControlArea, canvas, deferred, div, px, relative, rgb,
+    AnyElement, Bounds, ClickEvent, Context, Corners, CursorStyle, ElementInputHandler, Entity,
+    EntityInputHandler, ExternalPaths, ImgResourceLoader, KeyDownEvent, MouseButton,
+    MouseClickEvent, MouseDownEvent, NavigationDirection, PathPromptOptions, Pixels, Point, Render,
+    Resource, Rgba, ScrollDelta, ScrollHandle, SharedString, Size, UTF16Selection, Window,
+    WindowControlArea, canvas, deferred, div, px, relative, rgb,
 };
 use hive_agent::{
     AgentDefinition, AgentHealth, AgentView, DiscoveryOptions, SessionStatus, ShellKind,
@@ -39,6 +42,8 @@ use crate::ui::terminal_view::TerminalView;
 use crate::ui::text_field::TextField;
 
 const TITLEBAR_HEIGHT: f32 = 30.0;
+const TITLEBAR_NAV_BUTTON: f32 = 30.0;
+const TITLEBAR_NAV_GAP: f32 = 4.0;
 const DOCK_RAIL_WIDTH: f32 = 46.0;
 const SPLITTER_WIDTH: f32 = 6.0;
 const MIN_TERMINAL_WIDTH: f32 = 240.0;
@@ -243,6 +248,13 @@ struct OpenFile {
     remote: Option<RemoteFs>,
     undo: Vec<(String, usize)>,
     redo: Vec<(String, usize)>,
+    /// Image files only. `None` means "fit the image to the viewer", `Some`
+    /// keeps an absolute scale (1.0 = one image pixel per logical pixel) while
+    /// the window is resized. Kept per tab so switching files does not reset
+    /// an inspection zoom.
+    image_zoom: Option<f32>,
+    /// Pan offset of the image centre from the viewer centre, in logical px.
+    image_pan: Point<Pixels>,
 }
 
 impl OpenFile {
@@ -266,6 +278,8 @@ impl OpenFile {
             remote: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            image_zoom: None,
+            image_pan: Point::default(),
         }
     }
 
@@ -317,6 +331,8 @@ impl OpenFile {
             remote: Some(fs),
             undo: Vec::new(),
             redo: Vec::new(),
+            image_zoom: None,
+            image_pan: Point::default(),
         }
     }
 
@@ -344,6 +360,8 @@ impl OpenFile {
             remote: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            image_zoom: None,
+            image_pan: Point::default(),
         }
     }
 
@@ -362,6 +380,220 @@ impl OpenFile {
             .map(Iterator::count)
             .unwrap_or(0);
         (line, column)
+    }
+}
+
+// Image viewer geometry. GPUI lays an `img()` element out at the bitmap's own
+// size and `max_w_full`/`max_h_full` clamp each axis independently, which both
+// crops large bitmaps and distorts their aspect ratio. The viewer therefore
+// paints the bitmap itself into a rectangle computed from the space it
+// actually got: `contain` at rest, then scaled around the pointer by Ctrl+wheel.
+
+/// Smallest and largest absolute image scale the viewer allows. 1.0 is one
+/// image pixel per logical pixel.
+const IMAGE_MIN_SCALE: f32 = 0.01;
+const IMAGE_MAX_SCALE: f32 = 32.0;
+/// One Ctrl+wheel button step.
+const IMAGE_ZOOM_STEP: f32 = 1.2;
+/// Buttons are coarser than the wheel so a click is clearly visible.
+const IMAGE_ZOOM_BUTTON_STEP: f32 = 1.25;
+/// gpui rasterises SVGs into an image whose pixels are this many times the
+/// SVG's logical size (`SMOOTH_SVG_SCALE_FACTOR` in gpui).
+const IMAGE_SVG_SUPERSAMPLE: f32 = 2.0;
+
+/// Where the viewer painted last frame. Wheel and drag handlers run outside
+/// layout, so they take the bounds of the previous frame instead of measuring
+/// again. Only `Copy` numbers are stored so the whole value can live in a
+/// `Cell` shared between the render and its event listeners.
+#[derive(Clone, Copy)]
+struct ImageViewerMetrics {
+    /// Viewer bounds in window coordinates.
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    /// Logical size of the decoded bitmap.
+    natural_width: f32,
+    natural_height: f32,
+    /// Effective absolute scale used for the painted frame.
+    scale: f32,
+    /// Effective pan used for the painted frame.
+    pan_x: f32,
+    pan_y: f32,
+    loaded: bool,
+}
+
+impl Default for ImageViewerMetrics {
+    fn default() -> Self {
+        Self {
+            left: 0.0,
+            top: 0.0,
+            width: 0.0,
+            height: 0.0,
+            natural_width: 0.0,
+            natural_height: 0.0,
+            scale: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            loaded: false,
+        }
+    }
+}
+
+/// Scale that fits the whole image into `viewport` without cropping it. The
+/// tighter of the two axes wins; small images keep their native size instead of
+/// being blown up until they turn blurry.
+fn image_fit_scale(viewport: (f32, f32), natural: (f32, f32)) -> f32 {
+    if natural.0 <= 0.0 || natural.1 <= 0.0 || viewport.0 <= 0.0 || viewport.1 <= 0.0 {
+        return 1.0;
+    }
+    (viewport.0 / natural.0)
+        .min(viewport.1 / natural.1)
+        .min(1.0)
+}
+
+/// Keep the image centre close enough to the viewer centre that no empty gap
+/// opens up next to an edge that is already inside the viewport. `pan` is the
+/// image centre offset from the viewer centre, all in logical pixels.
+fn image_clamp_pan(pan: (f32, f32), content: (f32, f32), viewport: (f32, f32)) -> (f32, f32) {
+    let max_x = ((content.0 - viewport.0) * 0.5).max(0.0);
+    let max_y = ((content.1 - viewport.1) * 0.5).max(0.0);
+    (pan.0.clamp(-max_x, max_x), pan.1.clamp(-max_y, max_y))
+}
+
+/// Pan that keeps the image point under `cursor` pinned while the scale changes
+/// from `from_scale` to `to_scale`. `cursor` and `pan` are relative to the
+/// viewer centre.
+fn image_anchor_zoom(
+    cursor: (f32, f32),
+    pan: (f32, f32),
+    from_scale: f32,
+    to_scale: f32,
+) -> (f32, f32) {
+    if from_scale <= 0.0 || to_scale <= 0.0 || (from_scale - to_scale).abs() < f32::EPSILON {
+        return pan;
+    }
+    let image_x = (cursor.0 - pan.0) / from_scale;
+    let image_y = (cursor.1 - pan.1) / from_scale;
+    (cursor.0 - image_x * to_scale, cursor.1 - image_y * to_scale)
+}
+
+/// Playback position of an animated image. `gpui::img` advances frames from
+/// element state; a canvas has no element state, so the app owns the clock.
+#[derive(Default)]
+struct ImageAnimation {
+    path: String,
+    frame: usize,
+    last_frame: Option<Instant>,
+}
+
+/// Advance the frame of an animated image (and schedule the next repaint).
+/// Static images simply return frame 0.
+fn image_frame_index(
+    animation: &Rc<RefCell<ImageAnimation>>,
+    path: &str,
+    data: &gpui::RenderImage,
+    window: &mut Window,
+) -> usize {
+    let frame_count = data.frame_count();
+    if frame_count <= 1 {
+        return 0;
+    }
+    let mut animation = animation.borrow_mut();
+    if animation.path != path {
+        animation.path = path.to_string();
+        animation.frame = 0;
+        animation.last_frame = None;
+    }
+    let now = Instant::now();
+    if let Some(last_frame) = animation.last_frame {
+        let delay = Duration::from(data.delay(animation.frame.min(frame_count - 1)));
+        if now.duration_since(last_frame) >= delay {
+            animation.frame = (animation.frame + 1) % frame_count;
+            animation.last_frame = Some(now);
+        }
+    } else {
+        animation.last_frame = Some(now);
+    }
+    let frame = animation.frame.min(frame_count - 1);
+    drop(animation);
+    window.request_animation_frame();
+    frame
+}
+
+#[derive(Clone, Debug)]
+struct ImagePanDrag;
+
+/// Dragging an image should pan it, not show a ghost of the file.
+struct ImagePanGhost;
+
+impl Render for ImagePanGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+const NAV_HISTORY_LIMIT: usize = 100;
+
+/// A caret position the editor can jump back to. Line and column are stored
+/// rather than a byte offset because the file can be reloaded from disk before
+/// the jump happens.
+#[derive(Clone, Debug, PartialEq)]
+struct NavPosition {
+    path: String,
+    line: usize,
+    column: usize,
+}
+
+/// Alt+Left / Alt+Right history. It lives on the app, not on a single
+/// `OpenFile`, because retracing jumps across files is the point.
+#[derive(Default)]
+struct NavigationHistory {
+    back: Vec<NavPosition>,
+    forward: Vec<NavPosition>,
+}
+
+impl NavigationHistory {
+    /// Remember `position` before a deliberate jump to `target`. Jumping to
+    /// where the caret already is does not create a step, and repeating the
+    /// note for one jump (palette selection -> `open_path`) stays a single
+    /// entry.
+    fn note(&mut self, position: Option<NavPosition>, target: &NavPosition) {
+        let Some(position) = position else {
+            return;
+        };
+        if &position == target || self.back.last() == Some(&position) {
+            return;
+        }
+        push_bounded(&mut self.back, position);
+        self.forward.clear();
+    }
+
+    fn go_back(&mut self, current: Option<NavPosition>) -> Option<NavPosition> {
+        let target = self.back.pop()?;
+        if let Some(current) = current {
+            if current != target {
+                push_bounded(&mut self.forward, current);
+            }
+        }
+        Some(target)
+    }
+
+    fn go_forward(&mut self, current: Option<NavPosition>) -> Option<NavPosition> {
+        let target = self.forward.pop()?;
+        if let Some(current) = current {
+            if current != target {
+                push_bounded(&mut self.back, current);
+            }
+        }
+        Some(target)
+    }
+}
+
+fn push_bounded(stack: &mut Vec<NavPosition>, position: NavPosition) {
+    stack.push(position);
+    if stack.len() > NAV_HISTORY_LIMIT {
+        stack.remove(0);
     }
 }
 
@@ -639,10 +871,14 @@ pub struct HiveApp {
     dock_tab: DockTab,
     editors: Vec<OpenFile>,
     active_editor: usize,
+    nav: NavigationHistory,
     editor_focus: gpui::FocusHandle,
     editor_scroll: ScrollHandle,
     editor_ime_marked: Option<Range<usize>>,
     editor_fullscreen: bool,
+    /// Mouse position and image pan when the current image pan drag started.
+    image_drag_origin: Option<(Point<Pixels>, Point<Pixels>)>,
+    image_animation: Rc<RefCell<ImageAnimation>>,
     autosave_generation: u64,
     git: Option<GitRepo>,
     git_status: Option<GitStatus>,
@@ -745,10 +981,13 @@ impl HiveApp {
             dock_tab: DockTab::Files,
             editors: Vec::new(),
             active_editor: 0,
+            nav: NavigationHistory::default(),
             editor_focus,
             editor_scroll,
             editor_ime_marked: None,
             editor_fullscreen: false,
+            image_drag_origin: None,
+            image_animation: Rc::new(RefCell::new(ImageAnimation::default())),
             autosave_generation: 0,
             git: None,
             git_status: None,
@@ -882,6 +1121,21 @@ impl HiveApp {
             .any(|pane| pane.view.read(cx).focus_handle.is_focused(window))
     }
 
+    /// Whether a dialog or the command palette is capturing keys, in which
+    /// case editor navigation shortcuts should leave the keys alone.
+    fn modal_is_open(&self) -> bool {
+        self.palette_open
+            || self.show_settings
+            || self.show_ssh
+            || self.rename.is_some()
+            || self.workspace_input.is_some()
+            || self.file_dialog.is_some()
+            || self.new_tab_input.is_some()
+            || self.custom_agent_form.is_some()
+            || self.hunks.is_some()
+            || self.pending_workspace_close.is_some()
+    }
+
     fn active_ids(&self) -> Option<(String, String)> {
         let tab = self.layout.active()?;
         let pane = tab.active_pane.clone()?;
@@ -902,6 +1156,38 @@ impl HiveApp {
         })
     }
 
+    /// Directory a new local shell should start in.
+    ///
+    /// Every tab belongs to the active workspace, so the workspace root wins
+    /// even when the pane a split starts from was launched elsewhere. Saved
+    /// layouts used to keep whatever directory the app happened to run in, so
+    /// preferring the pane's own directory would keep resurrecting that stale
+    /// path. The pane directory and the process directory only matter for
+    /// layouts restored without a workspace.
+    fn shell_cwd(&self, pane_cwd: Option<PathBuf>) -> Option<PathBuf> {
+        preferred_shell_cwd(
+            self.workspaces.active_root(),
+            pane_cwd,
+            std::env::current_dir().ok(),
+        )
+    }
+
+    /// Tell a local shell where the app's writable state lives. PSReadLine
+    /// keeps its history under `%APPDATA%`, which sandboxed or policy-restricted
+    /// launches cannot write, and then prints a history error after every
+    /// command; the shell moves history here when its default path is denied.
+    fn shell_env(&self) -> Vec<(String, String)> {
+        self.state_path
+            .parent()
+            .map(|dir| {
+                vec![(
+                    "HIVE_DECK_STATE_DIR".to_string(),
+                    dir.to_string_lossy().into_owned(),
+                )]
+            })
+            .unwrap_or_default()
+    }
+
     fn spawn_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.spawn_local_tab_named(None, window, cx)
     }
@@ -912,11 +1198,7 @@ impl HiveApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let cwd = self
-            .workspaces
-            .active_root()
-            .or_else(|| self.active_pane().and_then(|pane| pane.cwd.clone()))
-            .or_else(|| std::env::current_dir().ok());
+        let cwd = self.shell_cwd(self.active_pane().and_then(|pane| pane.cwd.clone()));
         match self.spawn_local_pane(window, cx, cwd) {
             Ok(pane_id) => {
                 let title = name
@@ -988,8 +1270,10 @@ impl HiveApp {
         cx: &mut Context<Self>,
         cwd: Option<PathBuf>,
     ) -> Result<String, String> {
+        let cwd = cwd.or_else(|| self.shell_cwd(None));
         let config = SessionConfig {
             cwd,
+            env: self.shell_env(),
             cols: 100,
             rows: 28,
             label: String::new(),
@@ -1054,7 +1338,7 @@ impl HiveApp {
             cx.notify();
             return;
         }
-        let cwd = pane.cwd.clone();
+        let cwd = self.shell_cwd(pane.cwd.clone());
         match self.spawn_local_pane(window, cx, cwd) {
             Ok(new_pane_id) => {
                 let split_id = self.next_id("s");
@@ -1303,9 +1587,14 @@ impl HiveApp {
 
         if !self.prefix_active {
             if let Some(action) = self.single_shortcut_action(keystroke) {
-                self.execute_shortcut(&action, window, cx);
-                cx.stop_propagation();
-                return;
+                // A focused terminal owns Alt+Arrow (word-wise movement in a
+                // shell), and dialogs own every key they can see.
+                let navigation = matches!(action.as_str(), "go_back" | "go_forward");
+                if !(navigation && (terminal_focused || self.modal_is_open())) {
+                    self.execute_shortcut(&action, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
             }
         }
 
@@ -1515,6 +1804,8 @@ impl HiveApp {
             "palette" | "quick_open" => self.open_palette(window, cx),
             "save" => self.save_open_file(false, cx),
             "focus_pane" => self.focus_next_pane(true, window, cx),
+            "go_back" => self.navigate_back(cx),
+            "go_forward" => self.navigate_forward(cx),
             _ => {}
         }
         cx.notify();
@@ -2634,10 +2925,12 @@ impl HiveApp {
                 }
                 continue;
             }
+            let cwd = self.shell_cwd(pane.cwd.clone());
             let config = SessionConfig {
                 program: pane.program.clone(),
                 args: pane.args.clone(),
-                cwd: pane.cwd.clone(),
+                cwd: cwd.clone(),
+                env: self.shell_env(),
                 cols: 100,
                 rows: 28,
                 label: pane.title.clone(),
@@ -2655,7 +2948,7 @@ impl HiveApp {
                             view,
                             title: pane.title.clone(),
                             kind: SessionKind::Local,
-                            cwd: pane.cwd.clone(),
+                            cwd,
                             program: pane.program.clone(),
                             args: pane.args.clone(),
                             ssh_control: None,
@@ -3705,16 +3998,32 @@ impl HiveApp {
     }
 
     fn open_remote_path(&mut self, path: &str, _window: &mut Window, cx: &mut Context<Self>) {
-        self.open_remote_at(path, None, cx);
+        // Re-clicking the file that is already active is not a jump.
+        if self.active_file().map(|file| file.path.as_str()) != Some(path) {
+            self.remember_position(&NavPosition {
+                path: path.to_string(),
+                line: 0,
+                column: 0,
+            });
+        }
+        self.open_remote_at(path, None, 0, cx);
     }
 
-    fn open_remote_at(&mut self, path: &str, line: Option<usize>, cx: &mut Context<Self>) {
+    fn open_remote_at(
+        &mut self,
+        path: &str,
+        line: Option<usize>,
+        column: usize,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(index) = self.editors.iter().position(|file| file.path == path) {
             self.active_editor = index;
             self.focus_editor_pending = true;
-            if let (Some(line), Some(file)) = (line, self.active_file_mut()) {
-                file.cursor = line_offset(&file.text, line);
-                self.reveal_editor_cursor();
+            if let Some(file) = self.active_file_mut() {
+                if let Some(line) = line {
+                    file.cursor = line_column_offset(&file.text, line.saturating_sub(1), column);
+                    self.reveal_editor_cursor();
+                }
             }
             cx.notify();
             return;
@@ -3738,7 +4047,8 @@ impl HiveApp {
                     Ok(content) => {
                         let mut file = OpenFile::from_remote(content, fs_for_open);
                         if let Some(line) = line {
-                            file.cursor = line_offset(&file.text, line);
+                            file.cursor =
+                                line_column_offset(&file.text, line.saturating_sub(1), column);
                         }
                         this.set_active_file(file);
                         this.reveal_editor_cursor();
@@ -3799,9 +4109,18 @@ impl HiveApp {
     }
 
     fn open_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let target = NavPosition {
+            path: path.to_string(),
+            line: 0,
+            column: 0,
+        };
         // Clicking a file that is already open should focus its tab, not
         // reload it from disk and throw away edits that have not been saved.
         if let Some(index) = self.editors.iter().position(|file| file.path == path) {
+            // Re-clicking the file that is already active is not a jump.
+            if index != self.active_editor {
+                self.remember_position(&target);
+            }
             self.active_editor = index;
             self.focus_editor_pending = true;
             window.activate_window();
@@ -3811,16 +4130,18 @@ impl HiveApp {
         let Some(fs) = self.fs.as_ref() else {
             return;
         };
-        match fs.read_file(path) {
-            Ok(content) => {
-                self.set_active_file(OpenFile::from_content(content));
-                window.activate_window();
-                self.focus_editor_pending = true;
-            }
+        let content = match fs.read_file(path) {
+            Ok(content) => content,
             Err(error) => {
                 self.file_tree.error = Some(error.to_string());
+                cx.notify();
+                return;
             }
-        }
+        };
+        self.remember_position(&target);
+        self.set_active_file(OpenFile::from_content(content));
+        window.activate_window();
+        self.focus_editor_pending = true;
         cx.notify();
     }
 
@@ -4094,6 +4415,13 @@ impl HiveApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Keep the file we are leaving in the back history; the diff view
+        // itself is generated, so it never becomes a history entry.
+        self.remember_position(&NavPosition {
+            path: format!("diff: {path}"),
+            line: 0,
+            column: 0,
+        });
         if let Some(remote) = self.remote_git.clone() {
             let command = format!(
                 "git -C {} diff --no-color --no-ext-diff --unified=3{} -- {}",
@@ -4166,6 +4494,11 @@ impl HiveApp {
             cx.notify();
             return;
         }
+        self.remember_position(&NavPosition {
+            path: format!("commit: {hash}"),
+            line: 0,
+            column: 0,
+        });
         if let Some(remote) = self.remote_git.clone() {
             let command = format!(
                 "git -C {} show --no-color --no-ext-diff --format=fuller --stat --patch {}",
@@ -4458,22 +4791,96 @@ impl HiveApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.remember_position(&NavPosition {
+            path: path.to_string(),
+            line: line.unwrap_or(1).saturating_sub(1),
+            column: 0,
+        });
         if self.active_remote().is_some() {
-            self.open_remote_at(path, line, cx);
+            self.open_remote_at(path, line, 0, cx);
             return;
         }
         self.open_path(path, window, cx);
         if let (Some(line), Some(file)) = (line, self.active_file_mut()) {
-            let mut offset = 0;
-            for _ in 1..line {
-                let Some(index) = file.text[offset..].find('\n') else {
-                    break;
-                };
-                offset += index + 1;
-            }
-            file.cursor = offset.min(file.text.len());
+            file.cursor = line_offset(&file.text, line);
         }
         self.reveal_editor_cursor();
+        cx.notify();
+    }
+
+    /// Where the caret is right now, if Alt+Left could come back to it. Diff
+    /// and commit views are rendered on demand, so they are not positions the
+    /// history can restore.
+    fn nav_position(&self) -> Option<NavPosition> {
+        self.position_of(self.active_editor)
+    }
+
+    fn position_of(&self, index: usize) -> Option<NavPosition> {
+        let file = self.editors.get(index)?;
+        if file.read_only {
+            return None;
+        }
+        let (line, column) = file.cursor_line_column();
+        Some(NavPosition {
+            path: file.path.clone(),
+            line,
+            column,
+        })
+    }
+
+    /// Remember the caret before a deliberate jump (opening a file, a click,
+    /// a palette result) so Alt+Left can retrace it.
+    fn remember_position(&mut self, target: &NavPosition) {
+        let current = self.nav_position();
+        self.nav.note(current, target);
+    }
+
+    fn navigate_back(&mut self, cx: &mut Context<Self>) {
+        let current = self.nav_position();
+        if let Some(target) = self.nav.go_back(current) {
+            self.navigate_to(&target, cx);
+        }
+    }
+
+    fn navigate_forward(&mut self, cx: &mut Context<Self>) {
+        let current = self.nav_position();
+        if let Some(target) = self.nav.go_forward(current) {
+            self.navigate_to(&target, cx);
+        }
+    }
+
+    fn navigate_to(&mut self, target: &NavPosition, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .editors
+            .iter()
+            .position(|file| file.path == target.path)
+        {
+            self.active_editor = index;
+            if let Some(file) = self.active_file_mut() {
+                file.cursor = line_column_offset(&file.text, target.line, target.column);
+            }
+            self.focus_editor_pending = true;
+            self.reveal_editor_cursor();
+            cx.notify();
+            return;
+        }
+        if self.active_remote().is_some() {
+            self.open_remote_at(&target.path, Some(target.line + 1), target.column, cx);
+            return;
+        }
+        let Some(fs) = self.fs.as_ref() else {
+            return;
+        };
+        match fs.read_file(&target.path) {
+            Ok(content) => {
+                let mut file = OpenFile::from_content(content);
+                file.cursor = line_column_offset(&file.text, target.line, target.column);
+                self.set_active_file(file);
+                self.focus_editor_pending = true;
+                self.reveal_editor_cursor();
+            }
+            Err(error) => self.file_tree.error = Some(error.to_string()),
+        }
         cx.notify();
     }
 
@@ -4633,16 +5040,24 @@ impl HiveApp {
         self.focus_editor_pending = false;
         let bounds = self.editor_scroll.bounds();
         let offset = self.editor_scroll.offset();
-        let Some(file) = self.active_file_mut() else {
+        let local_x = f32::from(event.position.x - bounds.origin.x) - f32::from(offset.x);
+        let local_y = f32::from(event.position.y - bounds.origin.y) - f32::from(offset.y);
+        let (line, column) = editor_line_column(local_x, local_y);
+        let Some(file) = self.active_file() else {
             return;
         };
         if file.binary || file.read_only {
             return;
         }
-        let local_x = f32::from(event.position.x - bounds.origin.x) - f32::from(offset.x);
-        let local_y = f32::from(event.position.y - bounds.origin.y) - f32::from(offset.y);
-        let (line, column) = editor_line_column(local_x, local_y);
-        file.cursor = line_column_offset(&file.text, line, column);
+        let target = NavPosition {
+            path: file.path.clone(),
+            line,
+            column,
+        };
+        self.remember_position(&target);
+        if let Some(file) = self.active_file_mut() {
+            file.cursor = line_column_offset(&file.text, line, column);
+        }
         cx.notify();
     }
 
@@ -4771,18 +5186,13 @@ impl HiveApp {
         &mut self,
         range: Range<usize>,
         text: &str,
+        record_history: bool,
     ) -> Option<Range<usize>> {
         let file = self.active_file_mut()?;
         if file.binary || file.read_only {
             return None;
         }
-        let start = editor_floor_char_boundary(&file.text, range.start);
-        let end = editor_floor_char_boundary(&file.text, range.end).max(start);
-        push_undo(file);
-        file.text.replace_range(start..end, text);
-        file.cursor = start + text.len();
-        file.error = None;
-        Some(start..file.cursor)
+        Some(replace_editor_text(file, range, text, record_history))
     }
 
     fn render_file_nodes(
@@ -6150,6 +6560,7 @@ impl HiveApp {
         };
         let editor_focus = self.editor_focus.clone();
         let editor_entity = cx.entity();
+        let image_metrics = Rc::new(Cell::new(ImageViewerMetrics::default()));
         let dirty = file.dirty();
         let mut editor_tabs = Vec::new();
         for (index, tab) in self.editors.iter().enumerate() {
@@ -6176,6 +6587,9 @@ impl HiveApp {
                     .when(active, |this| this.bg(rgba(theme::selected())))
                     .hover(|style| style.bg(rgba(theme::hover())))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
+                        if let Some(target) = this.position_of(index) {
+                            this.remember_position(&target);
+                        }
                         this.active_editor = index;
                         this.focus_editor_pending = true;
                         cx.notify();
@@ -6217,6 +6631,11 @@ impl HiveApp {
             .border_b_1()
             .border_color(rgba(theme::border()))
             .children(editor_tabs);
+        let image_controls = if file.image {
+            Some(self.image_zoom_controls(&image_metrics, cx))
+        } else {
+            None
+        };
         let header = div()
             .px_2()
             .py_1()
@@ -6252,6 +6671,7 @@ impl HiveApp {
                         }
                     )),
             )
+            .children(image_controls)
             .child(
                 div()
                     .id("editor-fullscreen")
@@ -6289,26 +6709,7 @@ impl HiveApp {
 
         let body = if file.binary {
             if file.image {
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(theme::muted()))
-                            .child(format!("image · {} B", file.size)),
-                    )
-                    .child(
-                        div()
-                            .max_w_full()
-                            .max_h_full()
-                            .child(gpui::img(file.abs_path.clone())),
-                    )
-                    .into_any_element()
+                self.render_image_viewer(&file, &image_metrics, cx)
             } else {
                 div()
                     .flex_1()
@@ -6514,6 +6915,434 @@ impl HiveApp {
                 .size_full(),
             )
             .into_any_element()
+    }
+
+    /// Zoom controls shown in the editor header while an image is open.
+    fn image_zoom_controls(
+        &self,
+        metrics: &Rc<Cell<ImageViewerMetrics>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = match self.active_file().and_then(|file| file.image_zoom) {
+            Some(zoom) => format!("{:.0}%", zoom * 100.0),
+            None => self.tr("Fit", "适应"),
+        };
+        let metrics_out = metrics.clone();
+        let metrics_in = metrics.clone();
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .id("image-zoom-out")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.image_zoom_by(1.0 / IMAGE_ZOOM_BUTTON_STEP, &metrics_out, cx);
+                    }))
+                    .child("−"),
+            )
+            .child(
+                div()
+                    .w(px(42.0))
+                    .text_center()
+                    .text_xs()
+                    .text_color(rgba(theme::text_secondary()))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .id("image-zoom-in")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.image_zoom_by(IMAGE_ZOOM_BUTTON_STEP, &metrics_in, cx);
+                    }))
+                    .child("+"),
+            )
+            .child(
+                div()
+                    .id("image-zoom-actual")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.image_set_zoom(Some(1.0), cx);
+                    }))
+                    .child("1:1"),
+            )
+            .child(
+                div()
+                    .id("image-zoom-fit")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.image_set_zoom(None, cx);
+                    }))
+                    .child(self.tr("Fit", "适应")),
+            )
+            .into_any_element()
+    }
+
+    /// The image body. A canvas is used instead of `gpui::img()` so the bitmap
+    /// can be fitted to the available rectangle (and zoomed/panned) instead of
+    /// being laid out at its native pixel size.
+    fn render_image_viewer(
+        &self,
+        file: &OpenFile,
+        metrics: &Rc<Cell<ImageViewerMetrics>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let path = file.abs_path.clone();
+        let source_path = file.path.clone();
+        let is_svg = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"));
+        let zoom = file.image_zoom;
+        let pan = (f32::from(file.image_pan.x), f32::from(file.image_pan.y));
+        let metrics_prepaint = metrics.clone();
+        let metrics_paint = metrics.clone();
+        let metrics_wheel = metrics.clone();
+        let metrics_drag = metrics.clone();
+        let animation = self.image_animation.clone();
+
+        let canvas = canvas(
+            move |bounds, window, cx| {
+                let resource = Resource::from(path.clone());
+                let data = window.use_asset::<ImgResourceLoader>(&resource, cx);
+                if let Some(Ok(data)) = &data {
+                    let natural = {
+                        let size = data.size(0);
+                        let factor = if is_svg { IMAGE_SVG_SUPERSAMPLE } else { 1.0 };
+                        (
+                            i32::from(size.width) as f32 / factor,
+                            i32::from(size.height) as f32 / factor,
+                        )
+                    };
+                    let viewport = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                    let scale = match zoom {
+                        Some(zoom) => zoom.clamp(IMAGE_MIN_SCALE, IMAGE_MAX_SCALE),
+                        None => image_fit_scale(viewport, natural),
+                    };
+                    let content = (natural.0 * scale, natural.1 * scale);
+                    let (pan_x, pan_y) = image_clamp_pan(pan, content, viewport);
+                    metrics_prepaint.set(ImageViewerMetrics {
+                        left: f32::from(bounds.origin.x),
+                        top: f32::from(bounds.origin.y),
+                        width: viewport.0,
+                        height: viewport.1,
+                        natural_width: natural.0,
+                        natural_height: natural.1,
+                        scale,
+                        pan_x,
+                        pan_y,
+                        loaded: true,
+                    });
+                }
+                data
+            },
+            move |bounds, data, window, _cx| {
+                let Some(Ok(data)) = data else {
+                    return;
+                };
+                let frame_metrics = metrics_paint.get();
+                if frame_metrics.natural_width <= 0.0 || frame_metrics.natural_height <= 0.0 {
+                    return;
+                }
+                let width = frame_metrics.natural_width * frame_metrics.scale;
+                let height = frame_metrics.natural_height * frame_metrics.scale;
+                let x = f32::from(bounds.origin.x)
+                    + (f32::from(bounds.size.width) - width) * 0.5
+                    + frame_metrics.pan_x;
+                let y = f32::from(bounds.origin.y)
+                    + (f32::from(bounds.size.height) - height) * 0.5
+                    + frame_metrics.pan_y;
+                let frame = image_frame_index(&animation, &source_path, &data, window);
+                let _ = window.paint_image(
+                    Bounds::new(
+                        Point { x: px(x), y: px(y) },
+                        Size::new(px(width), px(height)),
+                    ),
+                    Corners::default(),
+                    data,
+                    frame,
+                    false,
+                );
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        div()
+            .id("image-viewer")
+            .relative()
+            .flex_1()
+            .w_full()
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .cursor(if self.image_drag_origin.is_some() {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::OpenHand
+            })
+            .on_scroll_wheel(cx.listener(move |this, event, _window, cx| {
+                this.image_on_wheel(event, &metrics_wheel, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    if event.click_count >= 2 {
+                        // Double click is the usual "back to fit" gesture.
+                        this.image_set_zoom(None, cx);
+                        this.image_drag_origin = None;
+                    } else {
+                        this.image_drag_origin = this
+                            .active_file()
+                            .map(|file| (event.position, file.image_pan));
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    if this.image_drag_origin.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    if this.image_drag_origin.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_drag(ImagePanDrag, |_, _, _, cx| cx.new(|_| ImagePanGhost))
+            .on_drag_move::<ImagePanDrag>(cx.listener(
+                move |this, event: &gpui::DragMoveEvent<ImagePanDrag>, _window, cx| {
+                    this.image_on_drag(event.event.position, &metrics_drag, cx);
+                },
+            ))
+            .child(canvas)
+            .into_any_element()
+    }
+
+    /// Ctrl+wheel zooms around the pointer; a plain wheel pans a zoomed image.
+    fn image_on_wheel(
+        &mut self,
+        event: &gpui::ScrollWheelEvent,
+        metrics: &Rc<Cell<ImageViewerMetrics>>,
+        cx: &mut Context<Self>,
+    ) {
+        let metrics = metrics.get();
+        if metrics.natural_width <= 0.0
+            || metrics.natural_height <= 0.0
+            || metrics.width <= 0.0
+            || metrics.height <= 0.0
+        {
+            return;
+        }
+        let viewport = (metrics.width, metrics.height);
+        // Several notches can arrive between two frames. The painted metrics
+        // are one frame old, so take the live zoom/pan from the file and only
+        // use the painted metrics for the bitmap size and the viewer bounds.
+        let (current_scale, stored_pan) = match self.active_file() {
+            Some(file) => (
+                file.image_zoom.unwrap_or(metrics.scale),
+                (f32::from(file.image_pan.x), f32::from(file.image_pan.y)),
+            ),
+            None => (metrics.scale, (metrics.pan_x, metrics.pan_y)),
+        };
+        let content = (
+            metrics.natural_width * current_scale,
+            metrics.natural_height * current_scale,
+        );
+        let base_pan = image_clamp_pan(stored_pan, content, viewport);
+        let (delta_x, delta_y) = match event.delta {
+            ScrollDelta::Lines(delta) => (f32::from(delta.x) * 20.0, f32::from(delta.y) * 20.0),
+            ScrollDelta::Pixels(delta) => (f32::from(delta.x), f32::from(delta.y)),
+        };
+        if event.modifiers.control {
+            if delta_y == 0.0 {
+                return;
+            }
+            let notches = match event.delta {
+                ScrollDelta::Lines(delta) => f32::from(delta.y) / 3.0,
+                ScrollDelta::Pixels(delta) => f32::from(delta.y) / 100.0,
+            };
+            let target = (current_scale * IMAGE_ZOOM_STEP.powf(notches))
+                .clamp(IMAGE_MIN_SCALE, IMAGE_MAX_SCALE);
+            if (target - current_scale).abs() < 0.0001 {
+                return;
+            }
+            let cursor = (
+                f32::from(event.position.x) - (metrics.left + metrics.width * 0.5),
+                f32::from(event.position.y) - (metrics.top + metrics.height * 0.5),
+            );
+            let new_content = (
+                metrics.natural_width * target,
+                metrics.natural_height * target,
+            );
+            let (pan_x, pan_y) = image_clamp_pan(
+                image_anchor_zoom(cursor, base_pan, current_scale, target),
+                new_content,
+                viewport,
+            );
+            if let Some(file) = self.active_file_mut() {
+                file.image_zoom = Some(target);
+                file.image_pan = Point {
+                    x: px(pan_x),
+                    y: px(pan_y),
+                };
+            }
+        } else {
+            if delta_x == 0.0 && delta_y == 0.0 {
+                return;
+            }
+            if content.0 <= viewport.0 && content.1 <= viewport.1 {
+                return;
+            }
+            let (pan_x, pan_y) = image_clamp_pan(
+                (base_pan.0 + delta_x, base_pan.1 + delta_y),
+                content,
+                viewport,
+            );
+            if let Some(file) = self.active_file_mut() {
+                file.image_pan = Point {
+                    x: px(pan_x),
+                    y: px(pan_y),
+                };
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn image_on_drag(
+        &mut self,
+        position: Point<Pixels>,
+        metrics: &Rc<Cell<ImageViewerMetrics>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((origin, start_pan)) = self.image_drag_origin else {
+            return;
+        };
+        let metrics = metrics.get();
+        if metrics.natural_width <= 0.0
+            || metrics.natural_height <= 0.0
+            || metrics.width <= 0.0
+            || metrics.height <= 0.0
+        {
+            return;
+        }
+        let dx = f32::from(position.x) - f32::from(origin.x);
+        let dy = f32::from(position.y) - f32::from(origin.y);
+        let content = (
+            metrics.natural_width * metrics.scale,
+            metrics.natural_height * metrics.scale,
+        );
+        let (pan_x, pan_y) = image_clamp_pan(
+            (f32::from(start_pan.x) + dx, f32::from(start_pan.y) + dy),
+            content,
+            (metrics.width, metrics.height),
+        );
+        if let Some(file) = self.active_file_mut() {
+            file.image_pan = Point {
+                x: px(pan_x),
+                y: px(pan_y),
+            };
+        }
+        cx.notify();
+    }
+
+    /// Multiply the current absolute scale by `factor`, keeping the centre of
+    /// the viewer fixed. Until the bitmap has been decoded there is no scale to
+    /// multiply, so the click is ignored.
+    fn image_zoom_by(
+        &mut self,
+        factor: f32,
+        metrics: &Rc<Cell<ImageViewerMetrics>>,
+        cx: &mut Context<Self>,
+    ) {
+        let metrics = metrics.get();
+        if !metrics.loaded
+            || metrics.scale <= 0.0
+            || metrics.natural_width <= 0.0
+            || metrics.width <= 0.0
+            || metrics.height <= 0.0
+        {
+            return;
+        }
+        // Rapid clicks can land between frames; the file holds the newest
+        // scale, the painted metrics only the last frame's.
+        let (current, stored_pan) = match self.active_file() {
+            Some(file) => (
+                file.image_zoom.unwrap_or(metrics.scale),
+                (f32::from(file.image_pan.x), f32::from(file.image_pan.y)),
+            ),
+            None => (metrics.scale, (metrics.pan_x, metrics.pan_y)),
+        };
+        let target = (current * factor).clamp(IMAGE_MIN_SCALE, IMAGE_MAX_SCALE);
+        if (target - current).abs() < 0.0001 {
+            return;
+        }
+        let viewport = (metrics.width, metrics.height);
+        let visible_content = (
+            metrics.natural_width * current,
+            metrics.natural_height * current,
+        );
+        let base_pan = image_clamp_pan(stored_pan, visible_content, viewport);
+        let content = (
+            metrics.natural_width * target,
+            metrics.natural_height * target,
+        );
+        let (pan_x, pan_y) = image_clamp_pan(
+            image_anchor_zoom((0.0, 0.0), base_pan, current, target),
+            content,
+            viewport,
+        );
+        if let Some(file) = self.active_file_mut() {
+            file.image_zoom = Some(target);
+            file.image_pan = Point {
+                x: px(pan_x),
+                y: px(pan_y),
+            };
+        }
+        cx.notify();
+    }
+
+    /// `None` returns to fit-to-window, `Some(scale)` pins an absolute scale.
+    fn image_set_zoom(&mut self, zoom: Option<f32>, cx: &mut Context<Self>) {
+        if let Some(file) = self.active_file_mut() {
+            file.image_zoom = zoom.map(|zoom| zoom.clamp(IMAGE_MIN_SCALE, IMAGE_MAX_SCALE));
+            file.image_pan = Point::default();
+            cx.notify();
+        }
     }
 
     fn sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -9284,7 +10113,51 @@ impl HiveApp {
             .into_any_element()
     }
 
-    fn titlebar(&self, window: &Window) -> AnyElement {
+    /// Back / forward buttons that float in the middle of the title bar. The
+    /// mouse equivalent of Alt+Left / Alt+Right: greyed out and inert until the
+    /// jump history has somewhere to go.
+    fn titlebar_nav_button(
+        &self,
+        id: &'static str,
+        glyph: &'static str,
+        enabled: bool,
+        forward: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .w(px(TITLEBAR_NAV_BUTTON))
+            .h(px(22.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .text_sm()
+            .text_color(rgba(if enabled {
+                theme::text_secondary()
+            } else {
+                theme::disabled()
+            }))
+            .when(enabled, |this| {
+                this.cursor_pointer()
+                    .hover(|style| {
+                        style
+                            .bg(rgba(theme::hover_strong()))
+                            .text_color(rgba(theme::text()))
+                    })
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        if forward {
+                            this.navigate_forward(cx);
+                        } else {
+                            this.navigate_back(cx);
+                        }
+                    }))
+            })
+            .child(glyph)
+            .into_any_element()
+    }
+
+    fn titlebar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let maximized = window.is_maximized();
         let button = |id: &'static str,
                       glyph: &'static str,
@@ -9318,6 +10191,17 @@ impl HiveApp {
                 .child(glyph)
                 .into_any_element()
         };
+        let can_back = !self.nav.back.is_empty();
+        let can_forward = !self.nav.forward.is_empty();
+        // The jump buttons sit at the exact centre of the window. The title bar
+        // is split into two drag regions around them instead of one full-width
+        // region: Windows treats a "drag" hitbox as the caption, which would
+        // swallow the button clicks and turn a double click into maximise. The
+        // left region is as wide as the centre plus the right region so the
+        // buttons land on the window's vertical centre line.
+        let (window_width, _) = logical_window_size(window);
+        let nav_width = TITLEBAR_NAV_BUTTON * 2.0 + TITLEBAR_NAV_GAP;
+        let left_width = ((window_width - nav_width) / 2.0).max(0.0);
 
         div()
             .h(px(TITLEBAR_HEIGHT))
@@ -9331,7 +10215,8 @@ impl HiveApp {
             .child(
                 div()
                     .id("titlebar-drag")
-                    .flex_1()
+                    .w(px(left_width))
+                    .flex_shrink_0()
                     .h_full()
                     .pl_4()
                     .flex()
@@ -9346,6 +10231,28 @@ impl HiveApp {
                             .text_color(rgba(theme::text()))
                             .child("HiveDeck"),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(TITLEBAR_NAV_GAP))
+                    .flex_shrink_0()
+                    .child(self.titlebar_nav_button("titlebar-back", "←", can_back, false, cx))
+                    .child(self.titlebar_nav_button(
+                        "titlebar-forward",
+                        "→",
+                        can_forward,
+                        true,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .id("titlebar-drag-right")
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
             )
             .child(button("titlebar-min", "—", WindowControlArea::Min, false))
             .child(button(
@@ -9455,10 +10362,13 @@ impl EntityInputHandler for HiveApp {
                         ..editor_utf16_to_byte(&file.text, range.end)
                 })
             })
-            .or(marked)
+            .or(marked.clone())
             .or_else(|| self.active_file().map(|file| file.cursor..file.cursor))
             .unwrap_or(0..0);
-        if self.editor_replace_ime_range(range, text).is_some() {
+        if self
+            .editor_replace_ime_range(range, text, marked.is_none())
+            .is_some()
+        {
             self.reveal_editor_cursor();
             self.schedule_autosave(cx);
         }
@@ -9481,10 +10391,13 @@ impl EntityInputHandler for HiveApp {
                         ..editor_utf16_to_byte(&file.text, range.end)
                 })
             })
-            .or(marked)
+            .or(marked.clone())
             .or_else(|| self.active_file().map(|file| file.cursor..file.cursor))
             .unwrap_or(0..0);
-        if let Some(replaced) = self.editor_replace_ime_range(range, new_text) {
+        // Only the first update of a composition records history; the rest are
+        // intermediate spellings of the same input.
+        let record_history = marked.is_none();
+        if let Some(replaced) = self.editor_replace_ime_range(range, new_text, record_history) {
             self.editor_ime_marked = Some(replaced);
         }
         self.reveal_editor_cursor();
@@ -9598,6 +10511,14 @@ impl Render for HiveApp {
             .text_color(rgba(theme::text()))
             .font_family("Segoe UI")
             .capture_key_down(cx.listener(Self::capture_key))
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _event, _window, cx| this.navigate_back(cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _event, _window, cx| this.navigate_forward(cx)),
+            )
             .on_drop::<ExternalPaths>({
                 let view = cx.entity().downgrade();
                 move |paths, _window, cx| {
@@ -9607,7 +10528,7 @@ impl Render for HiveApp {
                     });
                 }
             })
-            .child(self.titlebar(window))
+            .child(self.titlebar(window, cx))
             .child(
                 div()
                     .relative()
@@ -9845,6 +10766,17 @@ fn is_readline_control_key(key: &str) -> bool {
     key == "space" || (key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic())
 }
 
+/// Where a fresh local shell starts: the active workspace, then the directory
+/// the pane was created with, then the process directory. Kept separate from
+/// [`HiveApp::shell_cwd`] so the precedence can be tested without a window.
+fn preferred_shell_cwd(
+    workspace_root: Option<PathBuf>,
+    pane_cwd: Option<PathBuf>,
+    process_cwd: Option<PathBuf>,
+) -> Option<PathBuf> {
+    workspace_root.or(pane_cwd).or(process_cwd)
+}
+
 fn chord_matches(chord: &str, keystroke: &gpui::Keystroke) -> bool {
     let mut ctrl = false;
     let mut shift = false;
@@ -9903,6 +10835,42 @@ fn find_remote_node_mut<'a>(nodes: &'a mut [RemoteNode], path: &str) -> Option<&
         }
     }
     None
+}
+
+/// Replace `range` in the editor buffer with `text`.
+///
+/// `record_history` controls whether an undo snapshot is pushed. IME
+/// composition updates pass `false`: Windows reports every intermediate
+/// pinyin string through `replace_and_mark_text_in_range`, and the snapshot
+/// taken when the composition started already restores the whole word. Making
+/// each update a step of its own is what turned Ctrl+Z into "letters first,
+/// then character by character".
+fn replace_editor_text(
+    file: &mut OpenFile,
+    range: Range<usize>,
+    text: &str,
+    record_history: bool,
+) -> Range<usize> {
+    let start = editor_floor_char_boundary(&file.text, range.start);
+    let end = editor_floor_char_boundary(&file.text, range.end).max(start);
+    if record_history {
+        push_undo(file);
+    }
+    file.text.replace_range(start..end, text);
+    file.cursor = start + text.len();
+    file.error = None;
+    // A composition that commits nothing (cancelled candidate, empty result)
+    // must not leave its start snapshot behind: Ctrl+Z would appear to do
+    // nothing until the stale entry was consumed.
+    if !record_history
+        && file
+            .undo
+            .last()
+            .is_some_and(|(snapshot, _)| snapshot == &file.text)
+    {
+        file.undo.pop();
+    }
+    start..file.cursor
 }
 
 fn push_undo(file: &mut OpenFile) {
@@ -10184,6 +11152,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shells_prefer_the_workspace_root_over_a_stale_pane_directory() {
+        let root = Some(PathBuf::from(r"D:\"));
+        let stale = Some(PathBuf::from(r"D:\workspace\hive-deck"));
+        let process = Some(PathBuf::from(r"C:\Users"));
+        assert_eq!(
+            preferred_shell_cwd(root.clone(), stale.clone(), process.clone()),
+            root
+        );
+        assert_eq!(
+            preferred_shell_cwd(None, stale.clone(), process.clone()),
+            stale
+        );
+        assert_eq!(preferred_shell_cwd(None, None, process.clone()), process);
+        assert_eq!(preferred_shell_cwd(None, None, None), None);
+    }
+
     fn tree_file(path: &str) -> GitFile {
         GitFile {
             path: path.to_string(),
@@ -10250,6 +11235,224 @@ mod tests {
                 "    dir src (2) [x]",
                 "file Cargo.toml",
             ]
+        );
+    }
+
+    fn test_file(text: &str) -> OpenFile {
+        OpenFile {
+            path: "test.txt".to_string(),
+            abs_path: PathBuf::from("test.txt"),
+            text: text.to_string(),
+            original: text.to_string(),
+            etag: String::new(),
+            mtime: 0,
+            size: text.len() as u64,
+            language: "text".to_string(),
+            binary: false,
+            image: false,
+            truncated: false,
+            read_only: false,
+            cursor: text.len(),
+            error: None,
+            conflict: None,
+            remote: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            image_zoom: None,
+            image_pan: Point::default(),
+        }
+    }
+
+    /// Feed a composition the way Windows does: every keystroke replaces the
+    /// marked range, then the result arrives as a plain replacement.
+    fn compose(file: &mut OpenFile, steps: &[&str], result: &str) {
+        let mut marked: Option<Range<usize>> = None;
+        for step in steps {
+            let record_history = marked.is_none();
+            let range = marked.unwrap_or(file.cursor..file.cursor);
+            let replaced = replace_editor_text(file, range, step, record_history);
+            marked = Some(replaced);
+        }
+        replace_editor_text(file, marked.unwrap(), result, false);
+    }
+
+    #[test]
+    fn ime_composition_undoes_as_one_step() {
+        let mut file = test_file("abc");
+        compose(&mut file, &["z", "zh", "zho", "zhong", "zhongwen"], "中文");
+        assert_eq!(file.text, "abc中文");
+        assert_eq!(file.undo.len(), 1, "one undo step per committed word");
+
+        undo_edit(&mut file);
+        assert_eq!(file.text, "abc", "Ctrl+Z drops the word, not the pinyin");
+        undo_edit(&mut file);
+        assert_eq!(file.text, "abc", "history is exhausted");
+    }
+
+    #[test]
+    fn cancelled_composition_leaves_no_undo_step() {
+        let mut file = test_file("abc");
+        let cursor = file.cursor;
+        let marked = replace_editor_text(&mut file, cursor..cursor, "zhong", true);
+        assert_eq!(file.undo.len(), 1);
+        // Escape cancels the composition: the marked text is replaced by "".
+        replace_editor_text(&mut file, marked, "", false);
+        assert_eq!(file.text, "abc");
+        assert!(file.undo.is_empty(), "stale snapshot would break Ctrl+Z");
+
+        compose(&mut file, &["hao"], "好");
+        undo_edit(&mut file);
+        assert_eq!(file.text, "abc");
+    }
+
+    fn nav_at(path: &str, line: usize, column: usize) -> NavPosition {
+        NavPosition {
+            path: path.to_string(),
+            line,
+            column,
+        }
+    }
+
+    #[test]
+    fn navigation_shortcut_matches_alt_arrows() {
+        let alt = gpui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let keystroke = |modifiers: gpui::Modifiers, key: &str| gpui::Keystroke {
+            modifiers,
+            key: key.to_string(),
+            key_char: None,
+        };
+        assert!(chord_matches("Alt+Left", &keystroke(alt, "left")));
+        assert!(chord_matches("Alt+Right", &keystroke(alt, "right")));
+        // Plain arrows stay with the editor; Ctrl+Alt+Left is not the chord.
+        assert!(!chord_matches(
+            "Alt+Left",
+            &keystroke(Default::default(), "left")
+        ));
+        assert!(!chord_matches(
+            "Alt+Left",
+            &keystroke(
+                gpui::Modifiers {
+                    control: true,
+                    ..alt
+                },
+                "left"
+            )
+        ));
+    }
+
+    #[test]
+    fn navigation_history_walks_back_and_forward_across_files() {
+        let mut history = NavigationHistory::default();
+        let a = nav_at("a.rs", 0, 0);
+        let b = nav_at("b.rs", 3, 5);
+        let c = nav_at("c.rs", 7, 1);
+
+        history.note(Some(a.clone()), &b);
+        history.note(Some(b.clone()), &c);
+
+        assert_eq!(history.go_back(Some(c.clone())), Some(b.clone()));
+        assert_eq!(history.go_back(Some(b.clone())), Some(a.clone()));
+        assert_eq!(history.go_back(Some(a.clone())), None);
+
+        assert_eq!(history.go_forward(Some(a.clone())), Some(b.clone()));
+        assert_eq!(history.go_forward(Some(b.clone())), Some(c.clone()));
+        assert_eq!(history.go_forward(Some(c)), None);
+    }
+
+    #[test]
+    fn navigation_history_skips_no_op_jumps_and_stale_notes() {
+        let mut history = NavigationHistory::default();
+        let a = nav_at("a.rs", 2, 4);
+        let b = nav_at("b.rs", 0, 0);
+
+        // Jumping to where the caret already is is not a step.
+        history.note(Some(a.clone()), &a);
+        assert!(history.back.is_empty());
+
+        // The palette records the jump and open_path records it again.
+        history.note(Some(a.clone()), &b);
+        history.note(Some(a.clone()), &b);
+        assert_eq!(history.back.len(), 1);
+
+        // A new jump after going back drops the forward branch.
+        assert_eq!(history.go_back(Some(b.clone())), Some(a.clone()));
+        assert_eq!(history.forward.len(), 1);
+        let c = nav_at("c.rs", 9, 0);
+        history.note(Some(a.clone()), &c);
+        assert!(history.forward.is_empty());
+        assert_eq!(history.back.len(), 1);
+    }
+
+    #[test]
+    fn navigation_history_is_bounded() {
+        let mut history = NavigationHistory::default();
+        for line in 0..(NAV_HISTORY_LIMIT + 20) {
+            let from = nav_at("long.rs", line, 0);
+            history.note(Some(from), &nav_at("long.rs", line + 1, 0));
+        }
+        assert_eq!(history.back.len(), NAV_HISTORY_LIMIT);
+        // The oldest entries were dropped, the newest jump is still there.
+        assert_eq!(
+            history.back.last(),
+            Some(&nav_at("long.rs", NAV_HISTORY_LIMIT + 19, 0))
+        );
+    }
+
+    #[test]
+    fn image_fit_uses_the_tighter_axis_and_never_crops() {
+        // A landscape photo in a portrait-ish viewer is limited by width.
+        assert_eq!(image_fit_scale((800.0, 1000.0), (4000.0, 1000.0)), 0.2);
+        // A portrait image is limited by height.
+        assert_eq!(image_fit_scale((1000.0, 600.0), (1000.0, 3000.0)), 0.2);
+        // Both axes reach the border at the same time for a matching ratio.
+        assert_eq!(image_fit_scale((800.0, 600.0), (1600.0, 1200.0)), 0.5);
+        // Small images keep their native size instead of being upscaled.
+        assert_eq!(image_fit_scale((800.0, 600.0), (320.0, 240.0)), 1.0);
+        // Degenerate sizes are harmless.
+        assert_eq!(image_fit_scale((0.0, 600.0), (320.0, 240.0)), 1.0);
+        assert_eq!(image_fit_scale((800.0, 600.0), (0.0, 0.0)), 1.0);
+    }
+
+    #[test]
+    fn image_pan_cannot_expose_empty_space() {
+        // Content smaller than the viewer is always centred.
+        assert_eq!(
+            image_clamp_pan((50.0, -50.0), (400.0, 300.0), (800.0, 600.0)),
+            (0.0, 0.0)
+        );
+        // Content larger than the viewer can only move until its edge meets
+        // the viewer edge.
+        assert_eq!(
+            image_clamp_pan((1000.0, -1000.0), (1600.0, 1200.0), (800.0, 600.0)),
+            (400.0, -300.0)
+        );
+        // A single overflowing axis clamps independently of the other.
+        assert_eq!(
+            image_clamp_pan((1000.0, 1000.0), (1600.0, 300.0), (800.0, 600.0)),
+            (400.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn image_zoom_keeps_the_point_under_the_cursor() {
+        // At scale 1 the point 100px right of centre sits at image x=100.
+        // Doubling the scale must keep it there, so the centre moves left.
+        assert_eq!(
+            image_anchor_zoom((100.0, 0.0), (0.0, 0.0), 1.0, 2.0),
+            (-100.0, 0.0)
+        );
+        // Zooming around the centre leaves the pan untouched.
+        assert_eq!(
+            image_anchor_zoom((0.0, 0.0), (40.0, -20.0), 2.0, 1.0),
+            (20.0, -10.0)
+        );
+        // An existing pan is preserved under the anchor point.
+        assert_eq!(
+            image_anchor_zoom((100.0, 100.0), (100.0, 100.0), 2.0, 4.0),
+            (100.0, 100.0)
         );
     }
 }

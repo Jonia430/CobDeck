@@ -145,14 +145,15 @@ cargo run -p hive-deck
 - 新建 tab 用标签栏的 **+**、`Ctrl+B c` 或命令面板；窗格标题栏有左右/上下分屏和关闭按钮；
 - 右侧是独立纵向布局：打开文件时，编辑器在终端与 FILES/GIT 栏之间展开，不会替换 FILES/GIT；终端与编辑器之间是 6px 分隔条，鼠标在整条分隔条上都能拖动；最右侧竖条切换 FILES / GIT，点击已激活项可收起面板；
 - 左侧栏、编辑器、FILES/GIT 栏之间都可以拖动分隔条调宽（双击分屏分隔条恢复 50%）；三个面板宽度都会写入 `settings.json`，下次启动恢复；
-- 编辑器是可编辑即保存的：点击文本即可把光标放到点击位置并直接输入，停止输入约 350ms 自动写盘；关闭文件会先落盘；`Ctrl+S` 仍可手动强制保存；点击已打开的文件只会切回它的标签，不会重新读盘丢掉未保存内容；图片/二进制只读；
+- 编辑器是可编辑即保存的：点击文本即可把光标放到点击位置并直接输入，停止输入约 350ms 自动写盘；关闭文件会先落盘；`Ctrl+S` 仍可手动强制保存；点击已打开的文件只会切回它的标签，不会重新读盘丢掉未保存内容；图片默认按可用区域等比缩放显示（整张图完整可见），`Ctrl+滚轮`以鼠标位置为中心缩放、滚轮/拖动平移，头部提供 `−` / `+` / `1:1` / 适应 按钮；图片/二进制只读；
+- 编辑器支持跨文件的跳转历史：打开文件、点击文本、命令面板跳转都会记一个位置，窗口标题栏正中的 **← / →** 按钮回到上一个/下一个光标位置（没有可跳转的位置时按钮置灰不可点），`Alt+←` / `Alt+→` 与鼠标侧键效果相同，跨文件也能回去；两个组合键在 Settings → Shortcuts 里可以重绑，终端聚焦时 `Alt+←/→` 仍交给 shell；
 - 编辑器头部有 **全屏 / 还原** 按钮，全屏时编辑器覆盖整个应用内容区域，`Esc` 或再次点击还原；
 - 底部状态栏最左侧 **⇄ SSH** 是连接入口：未连接时显示 `SSH`，当前窗格是 SSH 时显示 `user@host`；不再在侧栏放单独的连接按钮；
-- 左侧 **WORKSPACES**：一个 workspace 就是一个本地目录；`+` 添加目录，点击切换，`×` 移除。每个 workspace 有独立的 tab/窗格/会话；新建 shell 从 workspace 根目录启动；
+- 左侧 **WORKSPACES**：一个 workspace 就是一个本地目录；`+` 添加目录，点击切换，`×` 移除。每个 workspace 有独立的 tab/窗格/会话；新建 tab、分屏和恢复的本地 shell 都从当前 workspace 根目录启动；
 - 左侧只有 **WORKSPACES** 和 **SESSIONS**：会话按 workspace 分组列出，组头显示 workspace 名和会话数；点击其他 workspace 的组或会话会切换 workspace。Agent 的安装/启停/自定义在 **Settings → Agents**，不再占用侧栏分类；
 - 右侧 **FILES** 是当前 workspace 的文件树：本地 workspace 用本地文件系统；选中 SSH 窗格时自动切换为远程 SFTP 文件树，支持浏览、打开文本/图片、保存回远端、新建/重命名/删除、上传、下载到 workspace；从系统拖文件到窗口会复制到本地 workspace（或上传到当前远程目录）；文件树会显示 Git 状态字母（M/A/U…）；头部只保留根路径，新建文件/目录、重命名、删除、插入路径、上传/下载、刷新、显示隐藏文件都在文件区域右键菜单里；GIT 面板在同一 SSH 连接上通过 `git -C` 执行远程状态/暂存/提交/分支/拉取；本地和 SSH 模式均支持这些操作；`Ctrl+Shift+E` 折叠/展开右侧栏；
 - 右侧 **GIT** 顶部是 commit message 输入框和 **✓ Commit / Commit & Push** 两个按钮；下方显示分支、ahead/behind、staged/changes；逐文件 `+` stage、`−` unstage、`↺` discard，`▤` 查看并按 hunk 暂存/取消暂存，支持 stage all/unstage all、提交、提交并推送、点击文件查看 unified diff；点分支可切换分支，`F/P/↑` 分别 fetch/pull/push；下方 **RECENT** 列出最近 15 个提交，点击查看只读 `git show` diff；编辑器支持自动保存、`Ctrl+Z` / `Ctrl+Y` 撤销/重做；
-- 每个 workspace 的 tab/分屏比例/窗格标题/本地 cwd/SSH 主机与公钥路径会写入 `layouts.json`，下次启动自动恢复；SSH 使用公钥认证时会重新连接（密码/带 passphrase 的私钥暂不自动重连，会回退成新的本地 shell）；窗口默认 1600×900，可自由缩放；窗口尺寸、侧栏/编辑器/右侧栏宽度写入 `settings.json`；
+- 每个 workspace 的 tab/分屏比例/窗格标题/本地 cwd/SSH 主机与公钥路径会写入 `layouts.json`，下次启动自动恢复（本地 shell 仍以当前 workspace 根目录为准，旧布局里记录的目录只作回退）；SSH 使用公钥认证时会重新连接（密码/带 passphrase 的私钥暂不自动重连，会回退成新的本地 shell）；窗口默认 1600×900，可自由缩放；窗口尺寸、侧栏/编辑器/右侧栏宽度写入 `settings.json`；
 - `Ctrl+K` / `Ctrl+P` 打开命令面板：输入文件名快速打开，或输入 `?关键词` 做全文搜索（结果显示 `path:line`，Enter 跳到对应行；SSH 窗格下改为远端 `grep`）；命令面板也提供 new shell / split / git / SSH 等动作；
 - `Ctrl+,` 或侧栏 **⚙ Settings**：切换 English/中文（主窗口、设置、对话框、文件/编辑器/Git/SSH 控件）、调整终端字号、从下拉框选择 Starship 官方提示符预设（Starship 默认 / Pure 极简双行 / Pastel Powerline / Tokyo Night / Gruvbox Rainbow / Catppuccin Powerline / 纯文本符号，原样使用 Starship 仓库的 TOML；内置 Nerd Font，切换后立即刷新当前本地终端；也可关闭回系统默认）、禁用/启用 Agent、注册自定义 Agent、点击快捷键行按新组合键重绑；设置写入 `settings.json`；
 - 会话状态来自 OSC 7501/133 + 输出/静默启发式：`starting / working / thinking / waiting / blocked / idle / exited / error`，会显示在侧栏、窗格标题和状态栏；
@@ -166,7 +167,7 @@ cargo run -p hive-deck
   - 密码不会持久化，只存在当前连接的内存里；
   - SSH Agent 认证暂未接入。
 - 终端支持滚轮回看 scrollback、鼠标拖选后松开自动复制到剪贴板（复制后自动取消高亮）、右键单击直接粘贴（TUI 声明鼠标模式时右键/拖动会转成 xterm 鼠标序列发送给程序）；无选区时 `Ctrl+Shift+C` 复制整个可见区域，`Ctrl+Shift+V` 粘贴（Windows/Linux；macOS 用 `Cmd+C/V`）；`Ctrl+F` 打开可见区域搜索，Enter/Shift+Enter 跳转；`Ctrl+点击` 打开输出中的 http(s) 链接；
-- 终端聚焦时把裸 `Ctrl+字母` 交给 shell，Linux/readline 键位可用：`Ctrl+A` 行首、`Ctrl+E` 行尾、`Ctrl+U` 清空到行首、`Ctrl+K` 清空到行尾、`Ctrl+W` 删除前一个词、`Ctrl+Y` 粘贴（yank）、`Ctrl+P/N` 历史、`Ctrl+R` 反向搜索等；本地 PowerShell 会自动启用 PSReadLine 的 Emacs 模式。命令面板在终端里用 `Ctrl+Shift+P` 打开；
+- 终端聚焦时把裸 `Ctrl+字母` 交给 shell，Linux/readline 键位可用：`Ctrl+A` 行首、`Ctrl+E` 行尾、`Ctrl+U` 清空到行首、`Ctrl+K` 清空到行尾、`Ctrl+W` 删除前一个词、`Ctrl+Y` 粘贴（yank）、`Ctrl+P/N` 历史、`Ctrl+R` 反向搜索等；本地 PowerShell 会自动启用 PSReadLine 的 Emacs 模式（默认历史文件不可写时自动改存到应用状态目录/TEMP，避免受限启动下每个命令都报历史文件错误）。命令面板在终端里用 `Ctrl+Shift+P` 打开；
 
 ## 验证
 

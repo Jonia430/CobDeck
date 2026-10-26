@@ -264,6 +264,12 @@ impl AppSettings {
         self.disabled_agents.dedup();
         if self.shortcuts.is_empty() {
             self.shortcuts = default_shortcuts();
+        } else {
+            // Actions added in later versions get their default chord without
+            // touching chords the user has customised.
+            for (action, chord) in default_shortcuts() {
+                self.shortcuts.entry(action).or_insert(chord);
+            }
         }
         self
     }
@@ -334,6 +340,8 @@ pub fn default_shortcuts() -> BTreeMap<String, String> {
         ("next_tab", "Ctrl+B n"),
         ("prev_tab", "Ctrl+B p"),
         ("focus_pane", "Ctrl+B ↑/↓"),
+        ("go_back", "Alt+Left"),
+        ("go_forward", "Alt+Right"),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -373,6 +381,33 @@ mod tests {
         assert_eq!(clamped.sidebar_width, 200.0);
         assert_eq!(clamped.editor_width, 1200.0);
         assert_eq!(clamped.dock_width, 240.0);
+    }
+
+    #[test]
+    fn settings_with_old_shortcut_map_get_new_actions() {
+        // A settings.json written before go_back/go_forward existed must still
+        // gain them, without changing the chords the user already has.
+        let mut shortcuts = default_shortcuts();
+        shortcuts.remove("go_back");
+        shortcuts.remove("go_forward");
+        shortcuts.insert("save".to_string(), "Ctrl+Shift+S".to_string());
+        let settings = AppSettings {
+            shortcuts,
+            ..AppSettings::default()
+        }
+        .normalize();
+        assert_eq!(
+            settings.shortcuts.get("go_back"),
+            Some(&"Alt+Left".to_string())
+        );
+        assert_eq!(
+            settings.shortcuts.get("go_forward"),
+            Some(&"Alt+Right".to_string())
+        );
+        assert_eq!(
+            settings.shortcuts.get("save"),
+            Some(&"Ctrl+Shift+S".to_string())
+        );
     }
 
     #[test]
