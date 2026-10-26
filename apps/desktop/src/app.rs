@@ -603,6 +603,18 @@ fn push_bounded(stack: &mut Vec<NavPosition>, position: NavPosition) {
     }
 }
 
+/// Fold or unfold one workspace's sessions. Other workspaces keep their own
+/// state, so the sidebar behaves like a tree instead of a single accordion.
+/// Returns whether the workspace is expanded after the toggle.
+fn toggle_workspace_fold(collapsed: &mut HashSet<String>, id: &str) -> bool {
+    if collapsed.remove(id) {
+        true
+    } else {
+        collapsed.insert(id.to_string());
+        false
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PaletteCommand {
     NewShell,
@@ -861,6 +873,9 @@ pub struct HiveApp {
     remote_agents_scanning: bool,
     remote_agents_root: Option<String>,
     workspaces: WorkspaceSet,
+    /// Workspaces whose session list is folded in the sidebar. Absent means
+    /// expanded, so a fresh launch keeps every workspace's sessions visible.
+    collapsed_workspaces: HashSet<String>,
     spaces: HashMap<String, SpaceRuntime>,
     state_path: PathBuf,
     workspace_input: Option<Entity<TextField>>,
@@ -973,6 +988,7 @@ impl HiveApp {
             remote_agents_scanning: false,
             remote_agents_root: None,
             workspaces,
+            collapsed_workspaces: HashSet::new(),
             spaces: HashMap::new(),
             state_path,
             workspace_input: None,
@@ -3027,6 +3043,9 @@ impl HiveApp {
 
     fn switch_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let id = id.to_string();
+        // Selecting a workspace always reveals its sessions; the chevron is
+        // the one place that folds them back up.
+        self.collapsed_workspaces.remove(&id);
         if self.workspaces.active_id() == Some(id.as_str()) {
             if self.layout.tabs.is_empty() && !self.load_workspace_runtime(&id, window, cx) {
                 self.spawn_local_tab(window, cx);
@@ -3113,6 +3132,7 @@ impl HiveApp {
 
     fn remove_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let was_active = self.workspaces.active_id() == Some(id);
+        self.collapsed_workspaces.remove(id);
         self.stored_layouts.spaces.remove(id);
         if was_active {
             for pane in self.panes.values() {
@@ -7420,92 +7440,9 @@ impl HiveApp {
     }
 
     fn sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut workspace_items = Vec::new();
-        let active_workspace = self.workspaces.active_id().map(str::to_string);
-        for workspace in self.workspaces.workspaces() {
-            let active = active_workspace.as_deref() == Some(workspace.id.as_str());
-            let name = workspace.name.clone();
-            let root = display_path(&workspace.root);
-            let root = if root.chars().count() > 34 {
-                format!(
-                    "…{}",
-                    root.chars()
-                        .rev()
-                        .take(33)
-                        .collect::<String>()
-                        .chars()
-                        .rev()
-                        .collect::<String>()
-                )
-            } else {
-                root
-            };
-            let id = workspace.id.clone();
-            let remove_id = workspace.id.clone();
-            workspace_items.push(
-                div()
-                    .id(SharedString::from(format!("workspace-{}", workspace.id)))
-                    .mx_2()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .when(active, |this| this.bg(rgba(theme::selected())))
-                    .hover(|style| style.bg(rgba(theme::hover())))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.switch_workspace(&id, window, cx);
-                    }))
-                    .child(div().size(px(5.0)).rounded_full().bg(if active {
-                        rgba(theme::accent())
-                    } else {
-                        rgba(theme::disabled())
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(if active {
-                                        rgba(theme::text())
-                                    } else {
-                                        rgba(theme::text_secondary())
-                                    })
-                                    .child(name),
-                            )
-                            .child(div().text_xs().text_color(rgba(theme::dim())).child(root)),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("remove-workspace-{remove_id}")))
-                            .px_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(rgba(theme::muted()))
-                            .cursor_pointer()
-                            .hover(|style| {
-                                style
-                                    .bg(rgba(theme::danger_bg()))
-                                    .text_color(rgba(theme::danger()))
-                            })
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.request_remove_workspace(&remove_id, cx);
-                            }))
-                            .child("×"),
-                    ),
-            );
-        }
-        let workspaces_empty = workspace_items.is_empty();
-
         let active_workspace_id = self.workspaces.active_id().map(str::to_string);
-        let mut session_groups = Vec::new();
+        let workspaces_empty = self.workspaces.workspaces().is_empty();
+        let mut workspace_groups = Vec::new();
         for workspace in self.workspaces.workspaces() {
             let is_active = active_workspace_id.as_deref() == Some(workspace.id.as_str());
             let sessions = if is_active {
@@ -7539,129 +7476,232 @@ impl HiveApp {
                 Vec::new()
             };
             let session_count = sessions.len();
-            let workspace_id_for_group = workspace.id.clone();
+            let expanded = !self.collapsed_workspaces.contains(&workspace.id);
+            let workspace_id = workspace.id.clone();
+            let toggle_id = workspace.id.clone();
+            let remove_id = workspace.id.clone();
             let workspace_name = workspace.name.clone();
-            session_groups.push(
-                div()
-                    .id(SharedString::from(format!(
-                        "session-group-{}",
-                        workspace.id
-                    )))
-                    .px_4()
-                    .pt_2()
-                    .pb_1()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(theme::hover())))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        if this.workspaces.active_id() != Some(workspace_id_for_group.as_str()) {
-                            this.switch_workspace(&workspace_id_for_group, window, cx);
-                        }
-                    }))
-                    .child(div().size(px(5.0)).rounded_full().bg(if is_active {
-                        rgba(theme::accent())
-                    } else {
-                        rgba(theme::disabled())
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .text_xs()
-                            .text_color(if is_active {
-                                rgba(theme::text())
-                            } else {
-                                rgba(theme::muted())
-                            })
-                            .child(workspace_name),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(theme::dim()))
-                            .child(session_count.to_string()),
-                    )
-                    .into_any_element(),
-            );
-            if sessions.is_empty() {
-                session_groups.push(
+            let root = display_path(&workspace.root);
+            let root = if root.chars().count() > 30 {
+                format!(
+                    "…{}",
+                    root.chars()
+                        .rev()
+                        .take(29)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect::<String>()
+                )
+            } else {
+                root
+            };
+
+            let header = div()
+                .id(SharedString::from(format!("workspace-{}", workspace.id)))
+                .mx_2()
+                .px_1()
+                .py_1()
+                .rounded_md()
+                .flex()
+                .items_center()
+                .gap_1()
+                .cursor_pointer()
+                .when(is_active, |this| this.bg(rgba(theme::selected())))
+                .hover(|style| style.bg(rgba(theme::hover())))
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.switch_workspace(&workspace_id, window, cx);
+                }))
+                .child(
                     div()
-                        .px_6()
+                        .id(SharedString::from(format!(
+                            "toggle-workspace-{}",
+                            toggle_id
+                        )))
+                        .w(px(16.0))
                         .py_1()
-                        .text_xs()
-                        .text_color(rgba(theme::dim()))
-                        .child(self.tr("no sessions", "没有会话"))
-                        .into_any_element(),
-                );
-                continue;
-            }
-            for session in sessions {
-                let session_id = format!("{}:{}", session.workspace_id, session.pane_id);
-                let workspace_id = session.workspace_id.clone();
-                let tab_id = session.tab_id.clone();
-                let pane_id = session.pane_id.clone();
-                let active = session.active;
-                let status = session.status;
-                let status_label = self.tr_status(status);
-                session_groups.push(
-                    div()
-                        .id(SharedString::from(format!("session-{session_id}")))
-                        .mx_2()
-                        .pl(px(14.0))
-                        .pr_2()
-                        .py_2()
-                        .rounded_md()
+                        .rounded_sm()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(rgba(theme::muted()))
                         .cursor_pointer()
-                        .when(active, |this| this.bg(rgba(theme::selected())))
-                        .hover(|style| style.bg(rgba(theme::hover())))
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            if this.workspaces.active_id() != Some(workspace_id.as_str()) {
-                                this.switch_workspace(&workspace_id, window, cx);
-                            }
-                            if this.layout.activate_tab(&tab_id) {
-                                this.activate_pane(&tab_id, &pane_id, window, cx);
-                            }
+                        .hover(|style| style.text_color(rgba(theme::text())))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            toggle_workspace_fold(&mut this.collapsed_workspaces, &toggle_id);
+                            cx.notify();
                         }))
+                        .child(if expanded { "▾" } else { "▸" }),
+                )
+                .child(div().size(px(5.0)).rounded_full().bg(if is_active {
+                    rgba(theme::accent())
+                } else {
+                    rgba(theme::disabled())
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
                         .child(
                             div()
-                                .size(px(6.0))
-                                .rounded_full()
-                                .bg(rgba(status_color(status))),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
+                                .truncate()
                                 .text_sm()
-                                .text_color(if active {
+                                .text_color(if is_active {
                                     rgba(theme::text())
                                 } else {
                                     rgba(theme::text_secondary())
                                 })
-                                .child(session.title),
+                                .child(workspace_name),
                         )
                         .child(
                             div()
+                                .truncate()
                                 .text_xs()
-                                .text_color(rgba(status_color(status)))
-                                .child(status_label),
-                        )
-                        .child(
-                            div()
-                                .px_1()
-                                .rounded_sm()
-                                .text_xs()
-                                .text_color(rgba(theme::muted()))
-                                .child(session.kind),
-                        )
-                        .into_any_element(),
+                                .text_color(rgba(theme::dim()))
+                                .child(root),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_1()
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(rgba(theme::dim()))
+                        .child(session_count.to_string()),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("remove-workspace-{remove_id}")))
+                        .px_1()
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(rgba(theme::muted()))
+                        .cursor_pointer()
+                        .hover(|style| {
+                            style
+                                .bg(rgba(theme::danger_bg()))
+                                .text_color(rgba(theme::danger()))
+                        })
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.request_remove_workspace(&remove_id, cx);
+                        }))
+                        .child("×"),
                 );
+
+            let mut group = div()
+                .id(SharedString::from(format!(
+                    "workspace-group-{}",
+                    workspace.id
+                )))
+                .flex()
+                .flex_col()
+                .child(header);
+
+            if expanded {
+                let mut session_column = div()
+                    .ml(px(18.0))
+                    .mr_2()
+                    .pl(px(4.0))
+                    .border_l_1()
+                    .border_color(rgba(theme::border()))
+                    .flex()
+                    .flex_col();
+
+                if sessions.is_empty() {
+                    session_column = session_column.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .text_color(rgba(theme::dim()))
+                            .child(self.tr("no sessions", "没有会话")),
+                    );
+                } else {
+                    for session in sessions {
+                        let session_id = format!("{}:{}", session.workspace_id, session.pane_id);
+                        let workspace_id = session.workspace_id.clone();
+                        let tab_id = session.tab_id.clone();
+                        let pane_id = session.pane_id.clone();
+                        let active = session.active;
+                        let status = session.status;
+                        let status_label = self.tr_status(status);
+                        let show_status = status != SessionStatus::Idle;
+                        let kind = session.kind;
+                        session_column = session_column.child(
+                            div()
+                                .id(SharedString::from(format!("session-{session_id}")))
+                                .mx_1()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .when(active, |this| this.bg(rgba(theme::selected())))
+                                .hover(|style| style.bg(rgba(theme::hover())))
+                                .on_click(cx.listener(move |this, _event, window, cx| {
+                                    if this.workspaces.active_id() != Some(workspace_id.as_str()) {
+                                        this.switch_workspace(&workspace_id, window, cx);
+                                    }
+                                    if this.layout.activate_tab(&tab_id) {
+                                        this.activate_pane(&tab_id, &pane_id, window, cx);
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .size(px(6.0))
+                                        .rounded_full()
+                                        .bg(rgba(status_color(status))),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_sm()
+                                        .text_color(if active {
+                                            rgba(theme::text())
+                                        } else {
+                                            rgba(theme::text_secondary())
+                                        })
+                                        .child(session.title),
+                                )
+                                .when(show_status, |this| {
+                                    this.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .text_color(rgba(status_color(status)))
+                                            .child(status_label),
+                                    )
+                                })
+                                .when(kind == "ssh", |this| {
+                                    this.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_1()
+                                            .rounded_sm()
+                                            .text_xs()
+                                            .text_color(rgba(theme::muted()))
+                                            .child(kind),
+                                    )
+                                }),
+                        );
+                    }
+                }
+
+                group = group.child(session_column);
             }
+
+            workspace_groups.push(group.into_any_element());
         }
 
         div()
@@ -7691,7 +7731,7 @@ impl HiveApp {
                             .flex_1()
                             .text_xs()
                             .text_color(rgba(theme::faint()))
-                            .child(self.tr("WORKSPACES", "工作区")),
+                            .child(self.tr("WORKSPACE", "工作区")),
                     )
                     .child(
                         div()
@@ -7714,11 +7754,14 @@ impl HiveApp {
             )
             .child(
                 div()
+                    .id("workspace-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .max_h(px(146.0))
-                    .overflow_hidden()
-                    .children(workspace_items)
+                    .gap_1()
+                    .children(workspace_groups)
                     .when(workspaces_empty, |this| {
                         this.child(
                             div()
@@ -7729,25 +7772,6 @@ impl HiveApp {
                                 .child(self.tr("no workspace", "没有工作区")),
                         )
                     }),
-            )
-            .child(
-                div()
-                    .px_5()
-                    .pt_3()
-                    .pb_1()
-                    .text_xs()
-                    .text_color(rgba(theme::faint()))
-                    .child(self.tr("SESSIONS", "会话")),
-            )
-            .child(
-                div()
-                    .id("session-scroll")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .children(session_groups),
             )
             .when(self.error.is_some(), |this| {
                 this.child(
@@ -11386,6 +11410,25 @@ mod tests {
             line,
             column,
         }
+    }
+
+    #[test]
+    fn workspace_folds_are_independent_and_start_expanded() {
+        let mut collapsed = HashSet::new();
+        // Fold "one"; "two" stays expanded.
+        assert!(!toggle_workspace_fold(&mut collapsed, "one"));
+        assert!(collapsed.contains("one"));
+        assert!(!collapsed.contains("two"));
+
+        // Folding another workspace does not change the first.
+        assert!(!toggle_workspace_fold(&mut collapsed, "two"));
+        assert!(collapsed.contains("one"));
+        assert!(collapsed.contains("two"));
+
+        // Unfolding returns to the expanded state.
+        assert!(toggle_workspace_fold(&mut collapsed, "one"));
+        assert!(!collapsed.contains("one"));
+        assert!(collapsed.contains("two"));
     }
 
     #[test]
