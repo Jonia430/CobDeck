@@ -35,6 +35,7 @@ use hive_ssh::{SshAuth, SshConfig, SshControl};
 use hive_workspace::WorkspaceSet;
 
 use crate::fonts::TERMINAL_FONT_FAMILY;
+use crate::markdown;
 use crate::runtime;
 use crate::starship;
 use crate::theme;
@@ -248,6 +249,8 @@ struct OpenFile {
     remote: Option<RemoteFs>,
     undo: Vec<(String, usize)>,
     redo: Vec<(String, usize)>,
+    /// Markdown tabs can be shown as rendered prose instead of plain text.
+    preview: bool,
     /// Image files only. `None` means "fit the image to the viewer", `Some`
     /// keeps an absolute scale (1.0 = one image pixel per logical pixel) while
     /// the window is resized. Kept per tab so switching files does not reset
@@ -278,6 +281,7 @@ impl OpenFile {
             remote: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            preview: false,
             image_zoom: None,
             image_pan: Point::default(),
         }
@@ -331,6 +335,7 @@ impl OpenFile {
             remote: Some(fs),
             undo: Vec::new(),
             redo: Vec::new(),
+            preview: false,
             image_zoom: None,
             image_pan: Point::default(),
         }
@@ -360,6 +365,7 @@ impl OpenFile {
             remote: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            preview: false,
             image_zoom: None,
             image_pan: Point::default(),
         }
@@ -874,6 +880,7 @@ pub struct HiveApp {
     nav: NavigationHistory,
     editor_focus: gpui::FocusHandle,
     editor_scroll: ScrollHandle,
+    preview_scroll: ScrollHandle,
     editor_ime_marked: Option<Range<usize>>,
     editor_fullscreen: bool,
     /// Mouse position and image pan when the current image pan drag started.
@@ -944,6 +951,7 @@ impl HiveApp {
         };
         let editor_focus = cx.focus_handle();
         let editor_scroll = ScrollHandle::new();
+        let preview_scroll = ScrollHandle::new();
         let git_message = cx.new(|cx| TextField::new("", "commit message", false, cx));
         let palette_input = cx.new(|cx| TextField::new("", "search files · ?content", false, cx));
         let mut app = Self {
@@ -984,6 +992,7 @@ impl HiveApp {
             nav: NavigationHistory::default(),
             editor_focus,
             editor_scroll,
+            preview_scroll,
             editor_ime_marked: None,
             editor_fullscreen: false,
             image_drag_origin: None,
@@ -1033,6 +1042,7 @@ impl HiveApp {
         app.persist_state();
         app.persist_layouts();
         app.scan_agents(cx);
+
         app
     }
 
@@ -1588,9 +1598,13 @@ impl HiveApp {
         if !self.prefix_active {
             if let Some(action) = self.single_shortcut_action(keystroke) {
                 // A focused terminal owns Alt+Arrow (word-wise movement in a
-                // shell), and dialogs own every key they can see.
-                let navigation = matches!(action.as_str(), "go_back" | "go_forward");
-                if !(navigation && (terminal_focused || self.modal_is_open())) {
+                // shell) and Ctrl+Shift+V (paste), and dialogs own every key
+                // they can see.
+                let editor_only = matches!(
+                    action.as_str(),
+                    "go_back" | "go_forward" | "markdown_preview"
+                );
+                if !(editor_only && (terminal_focused || self.modal_is_open())) {
                     self.execute_shortcut(&action, window, cx);
                     cx.stop_propagation();
                     return;
@@ -1806,6 +1820,7 @@ impl HiveApp {
             "focus_pane" => self.focus_next_pane(true, window, cx),
             "go_back" => self.navigate_back(cx),
             "go_forward" => self.navigate_forward(cx),
+            "markdown_preview" => self.toggle_markdown_preview(cx),
             _ => {}
         }
         cx.notify();
@@ -5027,6 +5042,36 @@ impl HiveApp {
         self.close_editor_at(index, cx);
     }
 
+    /// Show the rendered Markdown view instead of the source, or go back to
+    /// editing. Only Markdown tabs have a preview.
+    fn toggle_markdown_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.active_file_mut() else {
+            return;
+        };
+        if file.binary || file.language != "markdown" {
+            return;
+        }
+        file.preview = !file.preview;
+        let previewing = file.preview;
+        if previewing {
+            self.preview_scroll.scroll_to_item(0);
+        } else {
+            self.focus_editor_pending = true;
+        }
+        cx.notify();
+    }
+
+    fn render_markdown_preview(&self, file: &OpenFile, width: f32) -> AnyElement {
+        div()
+            .id("markdown-preview")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_scroll()
+            .track_scroll(&self.preview_scroll)
+            .child(markdown::render(&file.text, width))
+            .into_any_element()
+    }
+
     /// Focus the text area and move the caret to the character under the
     /// pointer. Without this, typing after clicking a line would silently edit
     /// the previous caret position, which is usually somewhere off screen.
@@ -6461,7 +6506,7 @@ impl HiveApp {
             .into_any_element()
     }
 
-    fn render_editor_fullscreen(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_editor_fullscreen(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         div()
             .id("editor-fullscreen-panel")
             .absolute()
@@ -6479,7 +6524,7 @@ impl HiveApp {
                     this.focus_editor_pending = false;
                 }),
             )
-            .child(self.render_editor(cx))
+            .child(self.render_editor(width, cx))
             .into_any_element()
     }
 
@@ -6542,12 +6587,12 @@ impl HiveApp {
                             cx.notify();
                         },
                     ))
-                    .child(self.render_editor(cx)),
+                    .child(self.render_editor(width, cx)),
             )
             .into_any_element()
     }
 
-    fn render_editor(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_editor(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let Some(file) = self.active_file().cloned() else {
             return div()
                 .flex_1()
@@ -6672,6 +6717,31 @@ impl HiveApp {
                     )),
             )
             .children(image_controls)
+            .when(file.language == "markdown" && !file.binary, |this| {
+                this.child(
+                    div()
+                        .id("editor-preview-toggle")
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(rgba(if file.preview {
+                            theme::accent()
+                        } else {
+                            theme::muted()
+                        }))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgba(theme::accent_bg())))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.toggle_markdown_preview(cx);
+                        }))
+                        .child(if file.preview {
+                            self.tr("Edit", "编辑")
+                        } else {
+                            self.tr("Preview", "预览")
+                        }),
+                )
+            })
             .child(
                 div()
                     .id("editor-fullscreen")
@@ -6725,6 +6795,8 @@ impl HiveApp {
                     ))
                     .into_any_element()
             }
+        } else if file.preview {
+            self.render_markdown_preview(&file, width)
         } else {
             let (cursor_line, cursor_col) = file.cursor_line_column();
             let mut lines = Vec::new();
@@ -6742,6 +6814,7 @@ impl HiveApp {
                             .child(
                                 div()
                                     .w(px(44.0))
+                                    .flex_shrink_0()
                                     .pr_2()
                                     .text_right()
                                     .text_xs()
@@ -6768,6 +6841,7 @@ impl HiveApp {
                             .child(
                                 div()
                                     .w(px(44.0))
+                                    .flex_shrink_0()
                                     .pr_2()
                                     .text_right()
                                     .text_xs()
@@ -10471,7 +10545,7 @@ impl Render for HiveApp {
         let editor_panel = (!self.editors.is_empty() && !self.editor_fullscreen)
             .then(|| self.render_editor_panel(window, cx).into_any_element());
         let editor_overlay = (self.editor_fullscreen && !self.editors.is_empty())
-            .then(|| self.render_editor_fullscreen(cx));
+            .then(|| self.render_editor_fullscreen(root_width, cx));
         let dock = self.render_dock(window, cx);
         let ssh_modal = self.show_ssh.then(|| self.ssh_modal(cx).into_any_element());
         let rename_modal = self.rename.is_some().then(|| self.rename_modal(cx));
@@ -11258,6 +11332,7 @@ mod tests {
             remote: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            preview: false,
             image_zoom: None,
             image_pan: Point::default(),
         }

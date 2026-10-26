@@ -2,6 +2,7 @@
 
 mod app;
 mod fonts;
+mod markdown;
 mod runtime;
 mod starship;
 mod theme;

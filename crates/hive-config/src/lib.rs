@@ -342,6 +342,7 @@ pub fn default_shortcuts() -> BTreeMap<String, String> {
         ("focus_pane", "Ctrl+B ↑/↓"),
         ("go_back", "Alt+Left"),
         ("go_forward", "Alt+Right"),
+        ("markdown_preview", "Ctrl+Shift+V"),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_string(), value.to_string()))
