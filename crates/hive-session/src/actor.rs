@@ -704,6 +704,7 @@ impl Actor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     fn wait_for_text(handle: &SessionHandle, needle: &str, timeout: Duration) -> bool {
@@ -719,13 +720,45 @@ mod tests {
         false
     }
 
+    /// Mirrors the probe in the PowerShell init script: a normal desktop can
+    /// write PSReadLine's `%APPDATA%` directory, a sandboxed launch cannot.
+    #[cfg(windows)]
+    fn appdata_history_writable() -> bool {
+        let Some(appdata) = std::env::var_os("APPDATA") else {
+            return true;
+        };
+        let dir = PathBuf::from(appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("PowerShell")
+            .join("PSReadLine");
+        if std::fs::create_dir_all(&dir).is_err() {
+            return false;
+        }
+        let probe = dir.join(format!(".hive-probe-{}", std::process::id()));
+        let writable = std::fs::write(&probe, b"").is_ok();
+        let _ = std::fs::remove_file(probe);
+        writable
+    }
+
     #[cfg(windows)]
     #[test]
-    fn powershell_uses_readline_chords() {
+    fn powershell_uses_readline_chords_and_a_writable_history() {
+        // The app passes the same variable; its state directory is writable
+        // even when `%APPDATA%` (PSReadLine's default) is denied.
+        let state = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("psreadline-test");
+        let _ = std::fs::remove_dir_all(&state);
         let config = SessionConfig {
-            cols: 100,
+            cols: 200,
             rows: 30,
             scrollback: 2_000,
+            env: vec![(
+                "HIVE_DECK_STATE_DIR".to_string(),
+                state.display().to_string(),
+            )],
             ..SessionConfig::default()
         };
         let handle = spawn_local(config).expect("spawn");
@@ -759,11 +792,34 @@ mod tests {
             wait_for_text(&handle, "KEPT", Duration::from_secs(5)),
             "Ctrl+A/Ctrl+K test command did not run"
         );
+        thread::sleep(Duration::from_millis(400));
+        handle.write(b"(Get-PSReadLineOption).HistorySavePath\r");
+        assert!(
+            wait_for_text(&handle, "ConsoleHost_history", Duration::from_secs(5)),
+            "history path did not print"
+        );
         let text = handle.frames.peek().unwrap().visible_text();
         assert!(
             !text.contains("TARGET"),
             "Ctrl+A/Ctrl+K did not replace the line:\n{text}"
         );
+        assert!(
+            !text.contains("Access is denied") && !text.contains("访问被拒绝"),
+            "PSReadLine reported a history permission error:\n{text}"
+        );
+        if !appdata_history_writable() {
+            let expected = state.join("psreadline").join("ConsoleHost_history.txt");
+            assert!(
+                text.contains(&expected.display().to_string()),
+                "PSReadLine did not move history to {:?}:\n{text}",
+                expected
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !expected.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert!(expected.exists(), "PSReadLine did not write {:?}", expected);
+        }
     }
 
     #[test]

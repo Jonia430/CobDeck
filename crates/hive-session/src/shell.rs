@@ -8,7 +8,25 @@ use crate::StarshipLaunch;
 /// PowerShell ships PSReadLine with Windows-style bindings: Ctrl+A selects the
 /// whole line and Ctrl+K/U are unbound. Emacs mode exposes the readline chords
 /// Linux terminal users expect (beginning/end of line, kill/yank, history).
-const PSREADLINE_EMACS: &str = "try { Import-Module PSReadLine -ErrorAction Stop; Set-PSReadLineOption -EditMode Emacs } catch {};";
+///
+/// PSReadLine saves history under `%APPDATA%`, which restricted launches (a
+/// sandbox, an application-control policy, a roaming profile that cannot be
+/// written) deny. It then prints "error reading or writing history file" after
+/// every command. Probe the configured path once, and only when it is not
+/// writable move history to the app state directory (or TEMP); a writable
+/// default keeps sharing history with standalone PowerShell.
+const PSREADLINE_EMACS: &str = "try { Import-Module PSReadLine -ErrorAction Stop; Set-PSReadLineOption -EditMode Emacs; \
+$hiveHistory = (Get-PSReadLineOption).HistorySavePath; $hiveWritable = $false; \
+try { $hiveDir = Split-Path -Parent $hiveHistory; \
+if ($hiveDir) { New-Item -ItemType Directory -Force -Path $hiveDir -ErrorAction Stop | Out-Null }; \
+$hiveProbe = Join-Path $hiveDir ('.hive-write-' + $PID + '-' + (Get-Random)); \
+Set-Content -LiteralPath $hiveProbe -Value '' -ErrorAction Stop; \
+Remove-Item -LiteralPath $hiveProbe -Force -ErrorAction Stop; $hiveWritable = $true } catch {}; \
+if (-not $hiveWritable) { \
+$hiveDir = if ($env:HIVE_DECK_STATE_DIR) { Join-Path $env:HIVE_DECK_STATE_DIR 'psreadline' } else { Join-Path $env:TEMP 'hive-deck\\psreadline' }; \
+try { New-Item -ItemType Directory -Force -Path $hiveDir -ErrorAction Stop | Out-Null; \
+Set-PSReadLineOption -HistorySavePath (Join-Path $hiveDir 'ConsoleHost_history.txt') } \
+catch { try { Set-PSReadLineOption -HistorySaveStyle SaveNothing } catch {} } } } catch {};";
 
 #[derive(Clone, Debug)]
 pub struct ShellSpec {
@@ -343,6 +361,7 @@ mod tests {
         assert!(spec.args[at + 1].contains("Get-Content"));
         assert!(spec.args[at + 1].contains("-Encoding UTF8"));
         assert!(spec.args[at + 1].contains("Set-PSReadLineOption -EditMode Emacs"));
+        assert!(spec.args[at + 1].contains("HIVE_DECK_STATE_DIR"));
         assert!(!spec.args[at + 1].contains("[Console]::OutputEncoding"));
         assert!(spec.env.iter().any(|(key, _)| key == "STARSHIP_CONFIG"));
         assert!(spec.env.iter().any(|(key, _)| key == "PATH"));
@@ -361,6 +380,63 @@ mod tests {
             .position(|arg| arg == "-Command")
             .expect("a command");
         assert!(spec.args[at + 1].contains("Set-PSReadLineOption -EditMode Emacs"));
+        assert!(spec.args[at + 1].contains("HIVE_DECK_STATE_DIR"));
+        assert!(spec.args[at + 1].contains("HistorySavePath"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_history_moves_when_the_default_is_unwritable() {
+        let Some(program) = find_on_path("powershell.exe").or_else(|| find_on_path("pwsh.exe"))
+        else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("hive-history-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let state = root.join("state");
+
+        let shell = with_readline(spec("powershell.exe", &["-NoLogo"]));
+        let at = shell
+            .args
+            .iter()
+            .position(|arg| arg == "-Command")
+            .expect("a command");
+        let init = shell.args[at + 1].clone();
+        let run = |history: &Path| {
+            let command = format!(
+                "Import-Module PSReadLine; Set-PSReadLineOption -HistorySavePath '{}'; \
+                 $env:HIVE_DECK_STATE_DIR = '{}'; {init}; (Get-PSReadLineOption).HistorySavePath",
+                history.display(),
+                state.display()
+            );
+            let output = std::process::Command::new(&program)
+                .args(["-NoLogo", "-NoProfile", "-Command", &command])
+                .output()
+                .expect("run powershell");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+
+        // Invalid path characters make the probe fail, the same way an
+        // ACL-denied AppData directory does on a sandboxed launch.
+        let denied = root.join("bad<dir>").join("ConsoleHost_history.txt");
+        assert_eq!(
+            run(&denied),
+            state
+                .join("psreadline")
+                .join("ConsoleHost_history.txt")
+                .display()
+                .to_string()
+        );
+
+        // A writable default stays where it is so history keeps matching the
+        // user's other PowerShell windows.
+        let writable_dir = root.join("writable");
+        fs::create_dir_all(&writable_dir).unwrap();
+        let writable = writable_dir.join("ConsoleHost_history.txt");
+        assert_eq!(run(&writable), writable.display().to_string());
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
