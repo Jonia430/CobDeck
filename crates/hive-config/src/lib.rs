@@ -214,6 +214,10 @@ pub struct AppSettings {
     pub editor_width: f32,
     #[serde(default = "default_dock_width")]
     pub dock_width: f32,
+    /// Save SSH profiles after a successful connection. Passwords and key
+    /// passphrases are encrypted by the platform before they reach disk.
+    #[serde(default = "default_remember_ssh")]
+    pub remember_ssh_sessions: bool,
 }
 
 fn default_font_size() -> f32 {
@@ -232,6 +236,10 @@ fn default_dock_width() -> f32 {
     288.0
 }
 
+fn default_remember_ssh() -> bool {
+    true
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -247,6 +255,7 @@ impl Default for AppSettings {
             sidebar_width: default_sidebar_width(),
             editor_width: default_editor_width(),
             dock_width: default_dock_width(),
+            remember_ssh_sessions: default_remember_ssh(),
         }
     }
 }
@@ -343,6 +352,8 @@ pub fn default_shortcuts() -> BTreeMap<String, String> {
         ("go_back", "Alt+Left"),
         ("go_forward", "Alt+Right"),
         ("markdown_preview", "Ctrl+Shift+V"),
+        ("find", "Ctrl+F"),
+        ("replace", "Ctrl+H"),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -420,6 +431,7 @@ mod tests {
         assert_eq!(settings.sidebar_width, 248.0);
         assert_eq!(settings.editor_width, 580.0);
         assert_eq!(settings.dock_width, 288.0);
+        assert!(settings.remember_ssh_sessions);
         let normalized = settings.normalize();
         assert!(!normalized.shortcuts.is_empty());
     }

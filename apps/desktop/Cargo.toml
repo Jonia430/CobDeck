@@ -22,6 +22,8 @@ hive-layout.workspace = true
 hive-agent.workspace = true
 hive-config.workspace = true
 hive-workspace.workspace = true
+hive-connections.workspace = true
+hive-secret.workspace = true
 hive-fs.workspace = true
 hive-git.workspace = true
 hive-remote.workspace = true
@@ -35,3 +37,6 @@ async-channel.workspace = true
 tokio.workspace = true
 dirs.workspace = true
 gpui = { version = "0.2.2", default-features = false, features = ["windows-manifest"] }
+
+[build-dependencies]
+embed-resource = "3.0"

@@ -80,6 +80,9 @@ impl ThemeSpec {
         } else {
             mix(muted, bg, 0.25)
         };
+        let success = self.ansi[1];
+        let diff_added_bg = mix(panel, success, if dark { 0.15 } else { 0.13 });
+        let diff_removed_bg = mix(panel, self.danger, if dark { 0.16 } else { 0.13 });
 
         UiPalette {
             bg,
@@ -114,6 +117,9 @@ impl ThemeSpec {
             danger_border: mix(panel, self.danger, 0.40),
             warn: self.warn,
             warn_bg: mix(panel, self.warn, 0.15),
+            success_text: mix(success, text, 0.35),
+            diff_added_bg,
+            diff_removed_bg,
             info: self.info,
             overlay: with_alpha(bg, 0xcc),
             terminal: TerminalPalette {
@@ -432,6 +438,9 @@ pub struct UiPalette {
     pub danger_border: u32,
     pub warn: u32,
     pub warn_bg: u32,
+    pub success_text: u32,
+    pub diff_added_bg: u32,
+    pub diff_removed_bg: u32,
     pub info: u32,
     pub overlay: Rgba,
     pub terminal: TerminalPalette,
@@ -530,6 +539,9 @@ accessors!(
     danger_border,
     warn,
     warn_bg,
+    success_text,
+    diff_added_bg,
+    diff_removed_bg,
     info,
 );
 

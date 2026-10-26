@@ -2609,20 +2609,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "hive-connections"
+version = "0.1.0"
+dependencies = [
+ "hive-secret",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hive-deck"
 version = "0.1.0"
 dependencies = [
  "async-channel 2.5.0",
  "dirs 6.0.0",
+ "embed-resource",
  "env_logger",
  "gpui",
  "hive-agent",
  "hive-config",
+ "hive-connections",
  "hive-fs",
  "hive-git",
  "hive-layout",
  "hive-remote",
  "hive-search",
+ "hive-secret",
  "hive-session",
  "hive-ssh",
  "hive-term",
@@ -2673,6 +2686,10 @@ version = "0.1.0"
 dependencies = [
  "regex",
 ]
+
+[[package]]
+name = "hive-secret"
+version = "0.1.0"
 
 [[package]]
 name = "hive-session"

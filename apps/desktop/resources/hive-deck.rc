@@ -1,0 +1,3 @@
+// Application icon for Explorer, the taskbar and the GPUI window class.
+// Resource id 1 is required: GPUI's Windows backend calls LoadImageW with it.
+1 ICON "assets/icon.ico"

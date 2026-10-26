@@ -3,11 +3,20 @@
 //! All commands are argv-based, run with a pinned environment, and pass paths
 //! after `--`. Commit messages and pathspecs go through stdin where possible.
 
-use std::io::Write;
+use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const DIFF_LIMIT: usize = 2 * 1024 * 1024;
+/// Files larger than this are not presented in the side-by-side viewer.
+const SIDE_LIMIT: usize = 2 * 1024 * 1024;
+/// Lines of context shown around each change, matching Git's default.
+const CONTEXT_LINES: usize = 3;
+/// Hunk rows are not rendered past this point; the viewer shows a notice and
+/// disables per-change reversions instead.
+const MAX_DIFF_LINES: usize = 50_000;
+const UTF8_BOM: &[u8] = &[0xef, 0xbb, 0xbf];
 
 /// Spawn Git without flashing a console window behind the GUI app on Windows.
 fn git_command() -> Command {
@@ -82,6 +91,550 @@ pub struct GitHunk {
     pub new_start: usize,
     pub new_lines: usize,
     pub body: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffRowKind {
+    Context,
+    Added,
+    Removed,
+    Modified,
+}
+
+/// One aligned row of a side-by-side diff. `old_pos`/`new_pos` are the
+/// zero-based line cursors *before* the row, which is what makes a hunk's
+/// line ranges exact even when the first row only exists on one side.
+#[derive(Clone, Debug)]
+pub struct DiffRow {
+    pub kind: DiffRowKind,
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+    pub old_text: Option<String>,
+    pub new_text: Option<String>,
+    pub old_pos: usize,
+    pub new_pos: usize,
+}
+
+impl DiffRow {
+    fn consumes_old(&self) -> bool {
+        self.old_text.is_some()
+    }
+
+    fn consumes_new(&self) -> bool {
+        self.new_text.is_some()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DiffHunk {
+    /// Zero-based first line on each side, including leading context.
+    pub old_start: usize,
+    pub old_len: usize,
+    pub new_start: usize,
+    pub new_len: usize,
+    /// Row range in [`FileDiff::rows`], end exclusive.
+    pub first_row: usize,
+    pub last_row: usize,
+    /// Absolute row index of the first added/removed/modified row.
+    pub first_change_row: usize,
+    pub change_rows: usize,
+}
+
+/// A whole-file, two-sided diff suitable for a VS Code-style diff editor.
+///
+/// The old side is HEAD for staged changes and the index for unstaged ones;
+/// the new side is the index and the working tree respectively.
+#[derive(Clone, Debug)]
+pub struct FileDiff {
+    pub path: String,
+    pub old_path: String,
+    pub staged: bool,
+    pub old_exists: bool,
+    pub new_exists: bool,
+    pub old_lines: Vec<String>,
+    pub new_lines: Vec<String>,
+    pub old_ends_with_newline: bool,
+    pub new_ends_with_newline: bool,
+    pub old_crlf: bool,
+    pub old_bom: bool,
+    pub new_crlf: bool,
+    pub new_bom: bool,
+    pub binary: bool,
+    pub truncated: bool,
+    pub rows: Vec<DiffRow>,
+    pub hunks: Vec<DiffHunk>,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+impl FileDiff {
+    /// Build the model from raw bytes. `None` means the side does not exist
+    /// (for example a newly added file has no HEAD contents).
+    pub fn build(
+        path: &str,
+        old_path: &str,
+        staged: bool,
+        old: Option<&[u8]>,
+        new: Option<&[u8]>,
+        truncated: bool,
+    ) -> Self {
+        let mut diff = Self {
+            path: path.to_string(),
+            old_path: old_path.to_string(),
+            staged,
+            old_exists: old.is_some(),
+            new_exists: new.is_some(),
+            old_lines: Vec::new(),
+            new_lines: Vec::new(),
+            old_ends_with_newline: false,
+            new_ends_with_newline: false,
+            old_crlf: false,
+            old_bom: false,
+            new_crlf: false,
+            new_bom: false,
+            binary: false,
+            truncated,
+            rows: Vec::new(),
+            hunks: Vec::new(),
+            additions: 0,
+            deletions: 0,
+        };
+
+        let old_decoded = old.and_then(decode_text);
+        let new_decoded = new.and_then(decode_text);
+        if old.is_some() && old_decoded.is_none() || new.is_some() && new_decoded.is_none() {
+            diff.binary = true;
+            return diff;
+        }
+        let old_decoded = old_decoded.unwrap_or_default();
+        let new_decoded = new_decoded.unwrap_or_default();
+        diff.old_ends_with_newline = old_decoded.ends_with_newline;
+        diff.new_ends_with_newline = new_decoded.ends_with_newline;
+        diff.old_crlf = old_decoded.crlf;
+        diff.old_bom = old_decoded.bom;
+        diff.new_crlf = new_decoded.crlf;
+        diff.new_bom = new_decoded.bom;
+        diff.old_lines = old_decoded.lines;
+        diff.new_lines = new_decoded.lines;
+
+        if diff.truncated
+            || diff.old_lines.len().saturating_add(diff.new_lines.len()) > MAX_DIFF_LINES
+        {
+            diff.truncated = true;
+            diff.old_lines.clear();
+            diff.new_lines.clear();
+            return diff;
+        }
+
+        let (rows, hunks) = build_aligned_diff(&diff.old_lines, &diff.new_lines);
+        for row in &rows {
+            match row.kind {
+                DiffRowKind::Added => diff.additions += 1,
+                DiffRowKind::Removed => diff.deletions += 1,
+                DiffRowKind::Modified => {
+                    diff.additions += 1;
+                    diff.deletions += 1;
+                }
+                DiffRowKind::Context => {}
+            }
+        }
+        diff.rows = rows;
+        diff.hunks = hunks;
+        diff
+    }
+
+    /// The working-tree bytes that result from reverting exactly one hunk.
+    /// The boolean is true when the file should be removed because reverting
+    /// leaves a newly added file empty.
+    pub fn reverted_worktree_bytes(&self, hunk: &DiffHunk) -> Result<(Vec<u8>, bool), GitError> {
+        if self.binary {
+            return Err(GitError(
+                "binary file cannot be reverted hunk by hunk".into(),
+            ));
+        }
+        if self.truncated {
+            return Err(GitError(
+                "diff is truncated; discard the whole file instead".into(),
+            ));
+        }
+        let new_end = hunk.new_start + hunk.new_len;
+        if hunk.old_start + hunk.old_len > self.old_lines.len() || new_end > self.new_lines.len() {
+            return Err(GitError("hunk is out of range".into()));
+        }
+        let mut lines = Vec::new();
+        lines.extend_from_slice(&self.new_lines[..hunk.new_start]);
+        lines.extend_from_slice(&self.old_lines[hunk.old_start..hunk.old_start + hunk.old_len]);
+        lines.extend_from_slice(&self.new_lines[new_end..]);
+
+        let delete = lines.is_empty() && !self.old_exists && self.new_exists;
+        if delete {
+            return Ok((Vec::new(), true));
+        }
+        let ends_with_newline = if lines.is_empty() {
+            false
+        } else if new_end == self.new_lines.len() {
+            self.old_ends_with_newline
+        } else {
+            self.new_ends_with_newline
+        };
+        let (crlf, bom) = if self.new_exists {
+            (self.new_crlf, self.new_bom)
+        } else {
+            (self.old_crlf, self.old_bom)
+        };
+        Ok((encode_lines(&lines, ends_with_newline, crlf, bom), delete))
+    }
+
+    /// Unified patch for one hunk, used to revert a staged change in the index.
+    pub fn patch_for_hunk(&self, hunk: &DiffHunk) -> Result<String, GitError> {
+        if self.binary || self.truncated {
+            return Err(GitError(
+                "binary or truncated diff cannot be reverted by hunk".into(),
+            ));
+        }
+        let old_start = if self.old_exists {
+            hunk.old_start + 1
+        } else {
+            0
+        };
+        let old_lines = if self.old_exists { hunk.old_len } else { 0 };
+        let new_start = if self.new_exists {
+            hunk.new_start + 1
+        } else {
+            0
+        };
+        let new_lines = if self.new_exists { hunk.new_len } else { 0 };
+
+        let mut patch = String::new();
+        patch.push_str(&format!("diff --git a/{} b/{}\n", self.old_path, self.path));
+        if !self.old_exists && self.new_exists {
+            patch.push_str("new file mode 100644\n");
+        } else if self.old_exists && !self.new_exists {
+            patch.push_str("deleted file mode 100644\n");
+        }
+        let old_name = if self.old_exists {
+            format!("a/{}", self.old_path)
+        } else {
+            "/dev/null".to_string()
+        };
+        let new_name = if self.new_exists {
+            format!("b/{}", self.path)
+        } else {
+            "/dev/null".to_string()
+        };
+        patch.push_str(&format!("--- {old_name}\n+++ {new_name}\n"));
+        patch.push_str(&format!(
+            "@@ -{old_start},{old_lines} +{new_start},{new_lines} @@\n"
+        ));
+        for row in &self.rows[hunk.first_row..hunk.last_row] {
+            match row.kind {
+                DiffRowKind::Context => {
+                    let text = row.old_text.as_deref().unwrap_or("");
+                    patch.push(' ');
+                    patch.push_str(text);
+                    patch.push('\n');
+                }
+                DiffRowKind::Removed => {
+                    patch.push('-');
+                    patch.push_str(row.old_text.as_deref().unwrap_or(""));
+                    patch.push('\n');
+                }
+                DiffRowKind::Added => {
+                    patch.push('+');
+                    patch.push_str(row.new_text.as_deref().unwrap_or(""));
+                    patch.push('\n');
+                }
+                DiffRowKind::Modified => {
+                    patch.push('-');
+                    patch.push_str(row.old_text.as_deref().unwrap_or(""));
+                    patch.push('\n');
+                    patch.push('+');
+                    patch.push_str(row.new_text.as_deref().unwrap_or(""));
+                    patch.push('\n');
+                }
+            }
+        }
+        Ok(patch)
+    }
+
+    /// Whether `bytes` are still exactly the working-tree content this diff was
+    /// computed from. Used to refuse a stale revert instead of clobbering edits.
+    pub fn worktree_matches(&self, bytes: &[u8]) -> bool {
+        match decode_text(bytes) {
+            Some(decoded) => {
+                decoded.lines == self.new_lines
+                    && decoded.ends_with_newline == self.new_ends_with_newline
+            }
+            None => false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DecodedText {
+    lines: Vec<String>,
+    ends_with_newline: bool,
+    crlf: bool,
+    bom: bool,
+}
+
+enum RawSide {
+    Missing,
+    Data(Vec<u8>),
+    TooLarge,
+}
+
+/// Decode UTF-8 text, normalising CRLF for comparison/display. Returns `None`
+/// for binary or non-UTF-8 content.
+fn decode_text(bytes: &[u8]) -> Option<DecodedText> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    let (bom, body) = match bytes.strip_prefix(UTF8_BOM) {
+        Some(body) => (true, body),
+        None => (false, bytes),
+    };
+    let text = std::str::from_utf8(body).ok()?;
+    let crlf = text.contains("\r\n");
+    let normalized = if crlf {
+        text.replace("\r\n", "\n")
+    } else {
+        text.to_string()
+    };
+    let ends_with_newline = normalized.ends_with('\n');
+    let lines = if normalized.is_empty() {
+        Vec::new()
+    } else {
+        let body = if ends_with_newline {
+            &normalized[..normalized.len() - 1]
+        } else {
+            normalized.as_str()
+        };
+        body.split('\n').map(str::to_string).collect()
+    };
+    Some(DecodedText {
+        lines,
+        ends_with_newline,
+        crlf,
+        bom,
+    })
+}
+
+fn encode_lines(lines: &[String], ends_with_newline: bool, crlf: bool, bom: bool) -> Vec<u8> {
+    let mut text = lines.join("\n");
+    if ends_with_newline {
+        text.push('\n');
+    }
+    if crlf {
+        text = text.replace('\n', "\r\n");
+    }
+    let mut bytes = Vec::with_capacity(text.len() + if bom { 3 } else { 0 });
+    if bom {
+        bytes.extend_from_slice(UTF8_BOM);
+    }
+    bytes.extend_from_slice(text.as_bytes());
+    bytes
+}
+
+#[derive(Clone, Copy)]
+enum LineOp {
+    Equal(usize, usize),
+    Delete(usize),
+    Insert(usize),
+}
+
+/// Greedy line diff with a bounded look-ahead. The bounds keep a workspace of
+/// unrelated files fast while still aligning ordinary code edits the way a
+/// side-by-side editor expects.
+fn diff_line_ops(old: &[String], new: &[String]) -> Vec<LineOp> {
+    const WINDOW: usize = 64;
+    let mut ops = Vec::new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < old.len() && j < new.len() {
+        if old[i] == new[j] {
+            ops.push(LineOp::Equal(i, j));
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let mut insert = None;
+        for k in 1..=WINDOW.min(new.len() - j - 1) {
+            if new[j + k] == old[i] {
+                insert = Some(k);
+                break;
+            }
+        }
+        let mut delete = None;
+        for k in 1..=WINDOW.min(old.len() - i - 1) {
+            if old[i + k] == new[j] {
+                delete = Some(k);
+                break;
+            }
+        }
+        match (insert, delete) {
+            (Some(a), Some(b)) if a <= b => {
+                for _ in 0..a {
+                    ops.push(LineOp::Insert(j));
+                    j += 1;
+                }
+            }
+            (Some(_), Some(b)) => {
+                for _ in 0..b {
+                    ops.push(LineOp::Delete(i));
+                    i += 1;
+                }
+            }
+            (Some(a), None) => {
+                for _ in 0..a {
+                    ops.push(LineOp::Insert(j));
+                    j += 1;
+                }
+            }
+            (None, Some(b)) => {
+                for _ in 0..b {
+                    ops.push(LineOp::Delete(i));
+                    i += 1;
+                }
+            }
+            (None, None) => {
+                ops.push(LineOp::Delete(i));
+                ops.push(LineOp::Insert(j));
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    while i < old.len() {
+        ops.push(LineOp::Delete(i));
+        i += 1;
+    }
+    while j < new.len() {
+        ops.push(LineOp::Insert(j));
+        j += 1;
+    }
+    ops
+}
+
+fn build_aligned_diff(old: &[String], new: &[String]) -> (Vec<DiffRow>, Vec<DiffHunk>) {
+    let ops = diff_line_ops(old, new);
+    let mut rows: Vec<DiffRow> = Vec::new();
+    let mut old_cursor = 0usize;
+    let mut new_cursor = 0usize;
+    let mut op_index = 0usize;
+    while op_index < ops.len() {
+        match ops[op_index] {
+            LineOp::Equal(o, n) => {
+                rows.push(DiffRow {
+                    kind: DiffRowKind::Context,
+                    old_line: Some(o + 1),
+                    new_line: Some(n + 1),
+                    old_text: Some(old[o].clone()),
+                    new_text: Some(new[n].clone()),
+                    old_pos: o,
+                    new_pos: n,
+                });
+                old_cursor = o + 1;
+                new_cursor = n + 1;
+                op_index += 1;
+            }
+            _ => {
+                let mut deletes = Vec::new();
+                let mut inserts = Vec::new();
+                while op_index < ops.len() && !matches!(ops[op_index], LineOp::Equal(..)) {
+                    match ops[op_index] {
+                        LineOp::Delete(o) => deletes.push(o),
+                        LineOp::Insert(n) => inserts.push(n),
+                        LineOp::Equal(..) => unreachable!(),
+                    }
+                    op_index += 1;
+                }
+                let pairs = deletes.len().max(inserts.len());
+                for pair in 0..pairs {
+                    match (deletes.get(pair), inserts.get(pair)) {
+                        (Some(&o), Some(&n)) => rows.push(DiffRow {
+                            kind: DiffRowKind::Modified,
+                            old_line: Some(o + 1),
+                            new_line: Some(n + 1),
+                            old_text: Some(old[o].clone()),
+                            new_text: Some(new[n].clone()),
+                            old_pos: o,
+                            new_pos: n,
+                        }),
+                        (Some(&o), None) => rows.push(DiffRow {
+                            kind: DiffRowKind::Removed,
+                            old_line: Some(o + 1),
+                            new_line: None,
+                            old_text: Some(old[o].clone()),
+                            new_text: None,
+                            old_pos: o,
+                            new_pos: new_cursor + inserts.len(),
+                        }),
+                        (None, Some(&n)) => rows.push(DiffRow {
+                            kind: DiffRowKind::Added,
+                            old_line: None,
+                            new_line: Some(n + 1),
+                            old_text: None,
+                            new_text: Some(new[n].clone()),
+                            old_pos: old_cursor + deletes.len(),
+                            new_pos: n,
+                        }),
+                        (None, None) => {}
+                    }
+                }
+                old_cursor += deletes.len();
+                new_cursor += inserts.len();
+            }
+        }
+    }
+
+    let changed: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.kind != DiffRowKind::Context)
+        .map(|(index, _)| index)
+        .collect();
+    let mut hunks = Vec::new();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for &row in &changed {
+        let start = row.saturating_sub(CONTEXT_LINES);
+        let end = (row + 1 + CONTEXT_LINES).min(rows.len());
+        match ranges.last_mut() {
+            // Merge hunks whose unchanged gap is at most twice the context,
+            // like Git does, so one edit does not produce a wall of hunks.
+            Some(last) if start <= last.1 + CONTEXT_LINES * 2 => {
+                last.1 = last.1.max(end);
+            }
+            _ => ranges.push((start, end)),
+        }
+    }
+    for (start, end) in ranges {
+        let first = &rows[start];
+        let last = &rows[end - 1];
+        let old_start = first.old_pos;
+        let old_end = last.old_pos + usize::from(last.consumes_old());
+        let new_start = first.new_pos;
+        let new_end = last.new_pos + usize::from(last.consumes_new());
+        let first_change_row = changed
+            .iter()
+            .copied()
+            .find(|&row| row >= start && row < end)
+            .unwrap_or(start);
+        let change_rows = (start..end)
+            .filter(|&row| rows[row].kind != DiffRowKind::Context)
+            .count();
+        hunks.push(DiffHunk {
+            old_start,
+            old_len: old_end.saturating_sub(old_start),
+            new_start,
+            new_len: new_end.saturating_sub(new_start),
+            first_row: start,
+            last_row: end,
+            first_change_row,
+            change_rows,
+        });
+    }
+    (rows, hunks)
 }
 
 #[derive(Clone, Debug)]
@@ -168,6 +721,133 @@ impl GitRepo {
         Ok(parse_hunks(&output))
     }
 
+    /// Whole-file, two-sided diff. Unstaged changes compare the index against
+    /// the working tree; staged changes compare HEAD against the index.
+    pub fn file_diff(
+        &self,
+        path: &str,
+        orig_path: Option<&str>,
+        staged: bool,
+    ) -> Result<FileDiff, GitError> {
+        check_rel(path)?;
+        let old_path = orig_path.unwrap_or(path);
+        check_rel(old_path)?;
+        let (old, new) = if staged {
+            (
+                self.read_blob(&format!("HEAD:{old_path}"))?,
+                self.read_blob(&format!(":{path}"))?,
+            )
+        } else {
+            (
+                self.read_blob(&format!(":{old_path}"))?,
+                self.read_worktree(path)?,
+            )
+        };
+        let truncated = matches!(old, RawSide::TooLarge) || matches!(new, RawSide::TooLarge);
+        let old_bytes = match old {
+            RawSide::Data(bytes) => Some(bytes),
+            _ => None,
+        };
+        let new_bytes = match new {
+            RawSide::Data(bytes) => Some(bytes),
+            _ => None,
+        };
+        Ok(FileDiff::build(
+            path,
+            old_path,
+            staged,
+            old_bytes.as_deref(),
+            new_bytes.as_deref(),
+            truncated,
+        ))
+    }
+
+    /// Revert one hunk in the working tree by rewriting the file from the new
+    /// side and the hunk's old side. The write is refused if the file changed
+    /// since the diff was loaded.
+    pub fn revert_worktree_hunk(&self, diff: &FileDiff, hunk: &DiffHunk) -> Result<(), GitError> {
+        check_rel(&diff.path)?;
+        let current = self.read_worktree(&diff.path)?;
+        let matches = match (&current, diff.new_exists) {
+            (RawSide::Missing, false) => true,
+            (RawSide::Data(bytes), true) => diff.worktree_matches(bytes),
+            _ => false,
+        };
+        if !matches {
+            return Err(GitError(
+                "file changed on disk since the diff was loaded; reopen it".into(),
+            ));
+        }
+        let (bytes, delete) = diff.reverted_worktree_bytes(hunk)?;
+        let target = self.root.join(&diff.path);
+        if delete {
+            match fs::remove_file(&target) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(GitError(format!("cannot remove file: {error}"))),
+            }
+        }
+        if let Some(parent) = target.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(&target, bytes)
+            .map_err(|error| GitError(format!("cannot write {}: {error}", diff.path)))
+    }
+
+    /// Revert one hunk in the index, used for staged changes.
+    pub fn revert_index_hunk(&self, diff: &FileDiff, hunk: &DiffHunk) -> Result<(), GitError> {
+        let patch = diff.patch_for_hunk(hunk)?;
+        self.run_stdin(
+            &["apply", "--cached", "--reverse", "--whitespace=nowarn", "-"],
+            &patch,
+        )
+        .map(|_| ())
+    }
+
+    fn read_blob(&self, spec: &str) -> Result<RawSide, GitError> {
+        match self.run_bytes(&["show", spec]) {
+            Ok(bytes) if bytes.len() > SIDE_LIMIT => Ok(RawSide::TooLarge),
+            Ok(bytes) => Ok(RawSide::Data(bytes)),
+            Err(error)
+                if error.0.contains("does not exist")
+                    || error.0.contains("exists on disk, but not in")
+                    || error.0.contains("unknown revision")
+                    || error.0.contains("not in the working tree") =>
+            {
+                Ok(RawSide::Missing)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read_worktree(&self, path: &str) -> Result<RawSide, GitError> {
+        let target = self.root.join(path);
+        let metadata = match fs::metadata(&target) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(RawSide::Missing);
+            }
+            Err(error) => {
+                return Err(GitError(format!("cannot read {path}: {error}")));
+            }
+        };
+        if metadata.is_dir() {
+            return Err(GitError(format!("{path} is a directory")));
+        }
+        if metadata.len() > SIDE_LIMIT as u64 {
+            return Ok(RawSide::TooLarge);
+        }
+        let mut file = fs::File::open(&target)
+            .map_err(|error| GitError(format!("cannot read {path}: {error}")))?;
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.read_to_end(&mut bytes)
+            .map_err(|error| GitError(format!("cannot read {path}: {error}")))?;
+        if bytes.len() > SIDE_LIMIT {
+            return Ok(RawSide::TooLarge);
+        }
+        Ok(RawSide::Data(bytes))
+    }
+
     pub fn stage_hunk(&self, path: &str, hunk: &GitHunk, reverse: bool) -> Result<(), GitError> {
         check_rel(path)?;
         let patch = format!(
@@ -235,6 +915,22 @@ impl GitRepo {
             self.run(&args)?;
         }
         Ok(())
+    }
+
+    /// Throw away both the index entry and the working-tree change for a file
+    /// that appears in the staged section. Unstages first so newly added files
+    /// become untracked and can be removed by [`Self::discard`].
+    pub fn discard_staged(&self, paths: &[String]) -> Result<(), GitError> {
+        for path in paths {
+            check_rel(path)?;
+        }
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["reset", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        self.run(&args)?;
+        self.discard(paths)
     }
 
     pub fn branches(&self) -> Result<Vec<String>, GitError> {
@@ -325,6 +1021,11 @@ impl GitRepo {
     }
 
     fn run(&self, args: &[&str]) -> Result<String, GitError> {
+        self.run_bytes(args)
+            .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    fn run_bytes(&self, args: &[&str]) -> Result<Vec<u8>, GitError> {
         let mut command = git_command();
         command
             .arg("-C")
@@ -345,7 +1046,7 @@ impl GitRepo {
             .output()
             .map_err(|error| GitError(format!("git not available: {error}")))?;
         if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).to_string())
+            Ok(output.stdout)
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -631,6 +1332,7 @@ mod tests {
         run(&["init"]).or_else(|| run(&["init", "-b", "main"]))?;
         run(&["config", "user.email", "test@example.com"])?;
         run(&["config", "user.name", "Test"])?;
+        run(&["config", "core.autocrlf", "false"])?;
         std::fs::write(dir.join("a.txt"), "one\n").ok()?;
         run(&["add", "a.txt"])?;
         run(&["commit", "-m", "initial"])?;
@@ -738,5 +1440,256 @@ mod tests {
         assert!(check_rel("-rf").is_err());
         assert!(check_rel("/etc/passwd").is_err());
         assert!(check_rel("src/main.rs").is_ok());
+    }
+
+    fn numbered(lines: usize) -> String {
+        (1..=lines).map(|line| format!("line {line}\n")).collect()
+    }
+
+    #[test]
+    fn side_by_side_diff_shows_two_aligned_hunks() {
+        let Some((dir, repo)) = temp_repo("side-by-side") else {
+            return;
+        };
+        let base = numbered(20);
+        std::fs::write(dir.join("a.txt"), &base).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.commit("base").unwrap();
+        let changed = base
+            .replace("line 2\n", "line two\n")
+            .replace("line 18\n", "line eighteen\n");
+        std::fs::write(dir.join("a.txt"), &changed).unwrap();
+
+        let diff = repo.file_diff("a.txt", None, false).unwrap();
+        assert!(!diff.binary);
+        assert!(!diff.truncated);
+        assert_eq!(diff.old_lines.len(), 20);
+        assert_eq!(diff.new_lines.len(), 20);
+        assert_eq!(diff.hunks.len(), 2);
+        assert_eq!(diff.additions, 2);
+        assert_eq!(diff.deletions, 2);
+        let modified: Vec<_> = diff
+            .rows
+            .iter()
+            .filter(|row| row.kind == DiffRowKind::Modified)
+            .collect();
+        assert_eq!(modified.len(), 2);
+        assert_eq!(modified[0].old_text.as_deref(), Some("line 2"));
+        assert_eq!(modified[0].new_text.as_deref(), Some("line two"));
+        assert_eq!(modified[0].old_line, Some(2));
+        assert_eq!(modified[0].new_line, Some(2));
+
+        let first = &diff.hunks[0];
+        assert_eq!(first.old_start, 0);
+        assert_eq!(first.new_start, 0);
+        assert_eq!(first.old_len, 5);
+        assert_eq!(first.new_len, 5);
+        let second = &diff.hunks[1];
+        assert_eq!(second.old_start, 14);
+        assert_eq!(second.new_start, 14);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn revert_one_worktree_hunk_keeps_the_others() {
+        let Some((dir, repo)) = temp_repo("revert-hunk") else {
+            return;
+        };
+        let base = numbered(20);
+        std::fs::write(dir.join("a.txt"), &base).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.commit("base").unwrap();
+        let changed = base
+            .replace("line 2\n", "line two\n")
+            .replace("line 18\n", "line eighteen\n");
+        std::fs::write(dir.join("a.txt"), &changed).unwrap();
+
+        let diff = repo.file_diff("a.txt", None, false).unwrap();
+        assert_eq!(diff.hunks.len(), 2);
+        repo.revert_worktree_hunk(&diff, &diff.hunks[0]).unwrap();
+
+        let after = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+        assert!(after.contains("line 2\n"));
+        assert!(!after.contains("line two"));
+        assert!(after.contains("line eighteen"));
+        let status = repo.status().unwrap();
+        let file = status
+            .files
+            .iter()
+            .find(|file| file.path == "a.txt")
+            .unwrap();
+        assert!(file.unstaged);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn revert_one_index_hunk_keeps_the_other_staged() {
+        let Some((dir, repo)) = temp_repo("revert-index-hunk") else {
+            return;
+        };
+        let base = numbered(20);
+        std::fs::write(dir.join("a.txt"), &base).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.commit("base").unwrap();
+        let changed = base
+            .replace("line 2\n", "line two\n")
+            .replace("line 18\n", "line eighteen\n");
+        std::fs::write(dir.join("a.txt"), &changed).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+
+        let diff = repo.file_diff("a.txt", None, true).unwrap();
+        assert_eq!(diff.hunks.len(), 2);
+        assert!(
+            diff.patch_for_hunk(&diff.hunks[0])
+                .unwrap()
+                .contains("+line two")
+        );
+        repo.revert_index_hunk(&diff, &diff.hunks[0]).unwrap();
+
+        let cached = repo.run(&["diff", "--cached"]).unwrap();
+        assert!(!cached.contains("+line two"));
+        assert!(cached.contains("+line eighteen"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn revert_added_and_deleted_files_by_hunk() {
+        let Some((dir, repo)) = temp_repo("revert-file-kinds") else {
+            return;
+        };
+        // Staged new file: reverting its only hunk removes it from the index.
+        std::fs::write(dir.join("new.txt"), "hello\nworld\n").unwrap();
+        repo.stage(&["new.txt".to_string()]).unwrap();
+        let added = repo.file_diff("new.txt", None, true).unwrap();
+        assert!(!added.old_exists);
+        assert_eq!(added.hunks.len(), 1);
+        repo.revert_index_hunk(&added, &added.hunks[0]).unwrap();
+        assert!(repo.run(&["show", ":new.txt"]).is_err());
+        let status = repo.status().unwrap();
+        assert!(
+            status
+                .files
+                .iter()
+                .any(|file| file.path == "new.txt" && file.index == '?')
+        );
+
+        // Unstaged untracked file: reverting its only hunk deletes the file.
+        let untracked = repo.file_diff("new.txt", None, false).unwrap();
+        assert_eq!(untracked.hunks.len(), 1);
+        repo.revert_worktree_hunk(&untracked, &untracked.hunks[0])
+            .unwrap();
+        assert!(!dir.join("new.txt").exists());
+
+        // Staged deletion: reverting the hunk restores the index entry.
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        let deleted = repo.file_diff("a.txt", None, true).unwrap();
+        assert!(!deleted.new_exists);
+        assert_eq!(deleted.hunks.len(), 1);
+        repo.revert_index_hunk(&deleted, &deleted.hunks[0]).unwrap();
+        assert!(repo.run(&["show", ":a.txt"]).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn revert_index_hunk_with_uneven_line_counts() {
+        let Some((dir, repo)) = temp_repo("uneven-index-hunk") else {
+            return;
+        };
+        let base = "a\nb\nc\nd\ne\nf\ng\nh\n";
+        std::fs::write(dir.join("a.txt"), base).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.commit("base").unwrap();
+
+        // Two old lines become three new lines.
+        let more = "a\nb1\nb2\nb3\ne\nf\ng\nh\n";
+        std::fs::write(dir.join("a.txt"), more).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        let diff = repo.file_diff("a.txt", None, true).unwrap();
+        assert_eq!(diff.hunks.len(), 1);
+        repo.revert_index_hunk(&diff, &diff.hunks[0]).unwrap();
+        assert_eq!(repo.run(&["show", ":a.txt"]).unwrap(), base);
+        assert!(!repo.run(&["diff", "--cached"]).unwrap().contains("b1"));
+
+        // Three old lines become one new line.
+        let fewer = "a\nb1\ne\nf\ng\nh\n";
+        std::fs::write(dir.join("a.txt"), fewer).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        let diff = repo.file_diff("a.txt", None, true).unwrap();
+        repo.revert_index_hunk(&diff, &diff.hunks[0]).unwrap();
+        assert_eq!(repo.run(&["show", ":a.txt"]).unwrap(), base);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn discard_staged_removes_index_and_worktree_changes() {
+        let Some((dir, repo)) = temp_repo("discard-staged") else {
+            return;
+        };
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.discard_staged(&["a.txt".to_string()]).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+        let status = repo.status().unwrap();
+        assert!(status.files.iter().all(|file| file.path != "a.txt"));
+
+        std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+        repo.stage(&["new.txt".to_string()]).unwrap();
+        repo.discard_staged(&["new.txt".to_string()]).unwrap();
+        assert!(!dir.join("new.txt").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn crlf_worktree_diff_and_revert_preserves_line_endings() {
+        let Some((dir, repo)) = temp_repo("crlf") else {
+            return;
+        };
+        let base = "one\r\ntwo\r\nthree\r\n";
+        std::fs::write(dir.join("a.txt"), base).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.commit("crlf").unwrap();
+        let changed = "one\r\ntwo changed\r\nthree\r\n";
+        std::fs::write(dir.join("a.txt"), changed).unwrap();
+
+        let diff = repo.file_diff("a.txt", None, false).unwrap();
+        assert!(!diff.binary);
+        assert_eq!(diff.hunks.len(), 1);
+        assert_eq!(diff.additions, 1);
+        assert_eq!(diff.deletions, 1);
+        assert_eq!(diff.rows[0].new_text.as_deref(), Some("one"));
+        repo.revert_worktree_hunk(&diff, &diff.hunks[0]).unwrap();
+        let bytes = std::fs::read(dir.join("a.txt")).unwrap();
+        assert_eq!(bytes, base.as_bytes());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn refuses_stale_worktree_revert() {
+        let Some((dir, repo)) = temp_repo("stale") else {
+            return;
+        };
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        let diff = repo.file_diff("a.txt", None, false).unwrap();
+        std::fs::write(dir.join("a.txt"), "three\n").unwrap();
+        assert!(repo.revert_worktree_hunk(&diff, &diff.hunks[0]).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "three\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn binary_files_are_marked_not_aligned() {
+        let Some((dir, repo)) = temp_repo("binary") else {
+            return;
+        };
+        std::fs::write(dir.join("a.bin"), [0u8, 1, 2, 3]).unwrap();
+        repo.stage(&["a.bin".to_string()]).unwrap();
+        let diff = repo.file_diff("a.bin", None, true).unwrap();
+        assert!(diff.binary);
+        assert!(diff.hunks.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

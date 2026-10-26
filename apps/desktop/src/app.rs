@@ -6,34 +6,39 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, Corners, CursorStyle, ElementInputHandler, Entity,
-    EntityInputHandler, ExternalPaths, ImgResourceLoader, KeyDownEvent, MouseButton,
-    MouseClickEvent, MouseDownEvent, NavigationDirection, PathPromptOptions, Pixels, Point, Render,
-    Resource, Rgba, ScrollDelta, ScrollHandle, SharedString, Size, UTF16Selection, Window,
-    WindowControlArea, canvas, deferred, div, px, relative, rgb,
+    EntityInputHandler, ExternalPaths, HighlightStyle, ImgResourceLoader, KeyDownEvent,
+    MouseButton, MouseClickEvent, MouseDownEvent, NavigationDirection, PathPromptOptions, Pixels,
+    Point, Render, Resource, Rgba, ScrollDelta, ScrollHandle, SharedString, Size, StyledText,
+    UTF16Selection, Window, WindowControlArea, canvas, deferred, div, img, px, relative, rgb,
 };
 use hive_agent::{
     AgentDefinition, AgentHealth, AgentView, DiscoveryOptions, SessionStatus, ShellKind,
     discover_local, resolve_registry, tokenize_args, validate_definition,
 };
 use hive_config::{AppSettings, Language, ShellPrompt, Theme};
-use hive_fs::{Entry, EntryKind, FileContent, FsError, LocalFs};
+use hive_fs::{Entry, EntryKind, FileContent, FsError, LocalFs, fuzzy_file_score};
 use hive_git::{
-    GitCommit, GitDiff, GitFile, GitHunk, GitRepo, GitStatus, parse_branches, parse_hunks,
-    parse_log, parse_status,
+    DiffHunk, DiffRow, DiffRowKind, FileDiff, GitCommit, GitDiff, GitFile, GitHunk, GitRepo,
+    GitStatus, parse_branches, parse_hunks, parse_log, parse_status,
 };
 use hive_layout::{Layout, PaneNode, SplitDirection, TabLayout};
-use hive_remote::{RemoteEntry, RemoteFile, RemoteFs, RemoteKind};
+use hive_remote::{RemoteEntry, RemoteFile, RemoteFs, RemoteFsError, RemoteKind};
 use hive_search::SearchOptions;
 use hive_session::{SessionConfig, SessionHandle, SessionKind, spawn_local};
-use hive_ssh::{SshAuth, SshConfig, SshControl};
+use hive_ssh::{SshAuth, SshConfig, SshControl, SshSession};
 use hive_workspace::WorkspaceSet;
 
+mod connections;
+
+use self::connections::Connections;
+
+use crate::find;
 use crate::fonts::TERMINAL_FONT_FAMILY;
 use crate::markdown;
 use crate::runtime;
@@ -45,6 +50,18 @@ use crate::ui::text_field::TextField;
 const TITLEBAR_HEIGHT: f32 = 30.0;
 const TITLEBAR_NAV_BUTTON: f32 = 30.0;
 const TITLEBAR_NAV_GAP: f32 = 4.0;
+
+/// The mark shown before the app name. A 128 px PNG is downscaled into the
+/// titlebar's 16 px slot. It deliberately uses a bitmap: GPUI 0.2.2's embedded
+/// SVG path in `ImageSource::Image` skips the RGBA->BGRA conversion and would
+/// render the lime accent as teal.
+static TITLEBAR_LOGO: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
+    Arc::new(gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        include_bytes!("../assets/icon-titlebar.png").to_vec(),
+    ))
+});
+
 const DOCK_RAIL_WIDTH: f32 = 46.0;
 const SPLITTER_WIDTH: f32 = 6.0;
 const MIN_TERMINAL_WIDTH: f32 = 240.0;
@@ -65,6 +82,8 @@ struct PaneRuntime {
     program: Option<String>,
     args: Vec<String>,
     ssh_control: Option<SshControl>,
+    /// Peer address resolved when this SSH pane connected, used by recents.
+    ssh_ip: Option<String>,
     remote_fs: Option<RemoteFs>,
     remote_root: Option<String>,
 }
@@ -78,6 +97,20 @@ struct SpaceRuntime {
 struct RemoteGit {
     control: SshControl,
     root: String,
+}
+
+/// Open side-by-side diff tab state. Shared behind an `Rc<RefCell<_>>` so the
+/// editor's per-frame `OpenFile::clone` stays cheap even for large files.
+struct DiffView {
+    diff: FileDiff,
+    /// Original path for renames, used when reloading after a revert.
+    orig_path: Option<String>,
+    remote: Option<RemoteGit>,
+    /// Gap indices (the unchanged region after hunk N) that the user expanded.
+    expanded_gaps: HashSet<usize>,
+    current_hunk: Option<usize>,
+    error: Option<String>,
+    busy: bool,
 }
 
 struct HunkView {
@@ -112,6 +145,77 @@ struct FileTreeState {
     show_hidden: bool,
     error: Option<String>,
     selected: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+enum FileSearchHit {
+    File {
+        path: String,
+        name: String,
+    },
+    Content {
+        path: String,
+        line: usize,
+        preview: String,
+    },
+}
+
+impl FileSearchHit {
+    fn path(&self) -> &str {
+        match self {
+            Self::File { path, .. } | Self::Content { path, .. } => path,
+        }
+    }
+
+    fn line(&self) -> Option<usize> {
+        match self {
+            Self::File { .. } => None,
+            Self::Content { line, .. } => Some(*line),
+        }
+    }
+}
+
+struct FileSearchState {
+    input: Entity<TextField>,
+    /// What the input showed the last time a search was started (trimmed).
+    query: String,
+    /// Root/transport the current results belong to, so switching workspace or
+    /// SSH pane cannot show stale hits from another tree.
+    context: String,
+    results: Vec<FileSearchHit>,
+    index: usize,
+    busy: bool,
+    error: Option<String>,
+    truncated: bool,
+    timed_out: bool,
+    generation: u64,
+}
+
+/// The state of the editor's find/replace bar.
+struct FindState {
+    open: bool,
+    /// The replace row is visible under the find row.
+    replace_open: bool,
+    query: Entity<TextField>,
+    replacement: Entity<TextField>,
+    case_sensitive: bool,
+    whole_word: bool,
+    /// Byte ranges of the current matches in the active buffer.
+    matches: Vec<Range<usize>>,
+    /// Which match is highlighted and targeted by replace.
+    index: Option<usize>,
+    /// What `matches` was computed for; a mismatch means it must be rescanned.
+    signature: Option<FindSignature>,
+}
+
+#[derive(Clone, PartialEq)]
+struct FindSignature {
+    path: String,
+    version: u64,
+    len: usize,
+    query: String,
+    case_sensitive: bool,
+    whole_word: bool,
 }
 
 #[derive(Clone)]
@@ -249,6 +353,9 @@ struct OpenFile {
     remote: Option<RemoteFs>,
     undo: Vec<(String, usize)>,
     redo: Vec<(String, usize)>,
+    /// Bumped on every buffer mutation so the find bar knows its cached matches
+    /// are stale.
+    version: u64,
     /// Markdown tabs can be shown as rendered prose instead of plain text.
     preview: bool,
     /// Image files only. `None` means "fit the image to the viewer", `Some`
@@ -258,6 +365,9 @@ struct OpenFile {
     image_zoom: Option<f32>,
     /// Pan offset of the image centre from the viewer centre, in logical px.
     image_pan: Point<Pixels>,
+    /// Side-by-side Git diff. Present only for changed-file tabs, never for
+    /// regular files or the read-only unified commit view.
+    diff: Option<Rc<RefCell<DiffView>>>,
 }
 
 impl OpenFile {
@@ -281,9 +391,11 @@ impl OpenFile {
             remote: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            version: 0,
             preview: false,
             image_zoom: None,
             image_pan: Point::default(),
+            diff: None,
         }
     }
 
@@ -335,9 +447,11 @@ impl OpenFile {
             remote: Some(fs),
             undo: Vec::new(),
             redo: Vec::new(),
+            version: 0,
             preview: false,
             image_zoom: None,
             image_pan: Point::default(),
+            diff: None,
         }
     }
 
@@ -365,9 +479,57 @@ impl OpenFile {
             remote: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            version: 0,
             preview: false,
             image_zoom: None,
             image_pan: Point::default(),
+            diff: None,
+        }
+    }
+
+    fn from_file_diff(
+        diff: FileDiff,
+        orig_path: Option<String>,
+        remote: Option<RemoteGit>,
+    ) -> Self {
+        let path = if diff.staged {
+            format!("diff (staged): {}", diff.path)
+        } else {
+            format!("diff: {}", diff.path)
+        };
+        let current_hunk = (!diff.hunks.is_empty()).then_some(0);
+        Self {
+            path,
+            abs_path: PathBuf::new(),
+            original: String::new(),
+            text: String::new(),
+            etag: String::new(),
+            mtime: 0,
+            size: 0,
+            language: "diff".to_string(),
+            binary: diff.binary,
+            image: false,
+            truncated: diff.truncated,
+            read_only: true,
+            cursor: 0,
+            error: None,
+            conflict: None,
+            remote: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            version: 0,
+            preview: false,
+            image_zoom: None,
+            image_pan: Point::default(),
+            diff: Some(Rc::new(RefCell::new(DiffView {
+                diff,
+                orig_path,
+                remote,
+                expanded_gaps: HashSet::new(),
+                current_hunk,
+                error: None,
+                busy: false,
+            }))),
         }
     }
 
@@ -873,6 +1035,8 @@ pub struct HiveApp {
     remote_agents_scanning: bool,
     remote_agents_root: Option<String>,
     workspaces: WorkspaceSet,
+    /// Recent workspaces and saved SSH sessions.
+    connections: Connections,
     /// Workspaces whose session list is folded in the sidebar. Absent means
     /// expanded, so a fresh launch keeps every workspace's sessions visible.
     collapsed_workspaces: HashSet<String>,
@@ -883,6 +1047,7 @@ pub struct HiveApp {
     pending_workspace_close: Option<String>,
     fs: Option<LocalFs>,
     file_tree: FileTreeState,
+    file_search: FileSearchState,
     file_dialog: Option<FileDialog>,
     custom_agent_form: Option<CustomAgentForm>,
     file_error: Option<String>,
@@ -896,6 +1061,7 @@ pub struct HiveApp {
     editor_focus: gpui::FocusHandle,
     editor_scroll: ScrollHandle,
     preview_scroll: ScrollHandle,
+    find: FindState,
     editor_ime_marked: Option<Range<usize>>,
     editor_fullscreen: bool,
     /// Mouse position and image pan when the current image pan drag started.
@@ -944,6 +1110,7 @@ impl HiveApp {
         let state_path = app_state_path();
         let fallback_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let workspaces = WorkspaceSet::load_or_default(&state_path, fallback_root);
+        let connections = Connections::load(&state_path);
         let stored_layouts = load_layout_store(&state_path);
         let settings_path = hive_config::settings_path(&state_path);
         let settings = AppSettings::load_or_default(&settings_path);
@@ -969,6 +1136,13 @@ impl HiveApp {
         let preview_scroll = ScrollHandle::new();
         let git_message = cx.new(|cx| TextField::new("", "commit message", false, cx));
         let palette_input = cx.new(|cx| TextField::new("", "search files · ?content", false, cx));
+        let file_search_placeholder = match settings.language {
+            Language::En => "Search",
+            Language::Zh => "搜索",
+        };
+        let file_search_input = cx.new(|cx| TextField::new("", file_search_placeholder, false, cx));
+        let find_query = cx.new(|cx| TextField::new("", "find", false, cx));
+        let find_replacement = cx.new(|cx| TextField::new("", "replace with", false, cx));
         let mut app = Self {
             layout: Layout::new(),
             panes: HashMap::new(),
@@ -988,6 +1162,7 @@ impl HiveApp {
             remote_agents_scanning: false,
             remote_agents_root: None,
             workspaces,
+            connections,
             collapsed_workspaces: HashSet::new(),
             spaces: HashMap::new(),
             state_path,
@@ -996,6 +1171,18 @@ impl HiveApp {
             pending_workspace_close: None,
             fs: None,
             file_tree: FileTreeState::default(),
+            file_search: FileSearchState {
+                input: file_search_input,
+                query: String::new(),
+                context: String::new(),
+                results: Vec::new(),
+                index: 0,
+                busy: false,
+                error: None,
+                truncated: false,
+                timed_out: false,
+                generation: 0,
+            },
             file_dialog: None,
             custom_agent_form: None,
             file_error: None,
@@ -1009,6 +1196,17 @@ impl HiveApp {
             editor_focus,
             editor_scroll,
             preview_scroll,
+            find: FindState {
+                open: false,
+                replace_open: false,
+                query: find_query,
+                replacement: find_replacement,
+                case_sensitive: false,
+                whole_word: false,
+                matches: Vec::new(),
+                index: None,
+                signature: None,
+            },
             editor_ime_marked: None,
             editor_fullscreen: false,
             image_drag_origin: None,
@@ -1055,10 +1253,10 @@ impl HiveApp {
         }
         app.apply_font_size(cx);
         app.sync_workspace_fs();
+        app.seed_connections();
         app.persist_state();
         app.persist_layouts();
         app.scan_agents(cx);
-
         app
     }
 
@@ -1340,6 +1538,7 @@ impl HiveApp {
                 program,
                 args,
                 ssh_control: None,
+                ssh_ip: None,
                 remote_fs: None,
                 remote_root: None,
             },
@@ -1581,6 +1780,31 @@ impl HiveApp {
             return;
         }
 
+        if self.show_ssh {
+            if key == "escape" {
+                self.close_ssh(cx);
+                cx.stop_propagation();
+                cx.notify();
+            } else if key == "enter" && !self.ssh.busy {
+                self.connect_ssh(cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        if self.workspace_input.is_some() {
+            if key == "escape" {
+                self.workspace_input = None;
+                self.workspace_error = None;
+                cx.stop_propagation();
+                cx.notify();
+            } else if key == "enter" {
+                self.commit_workspace(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
         // A focused terminal owns bare Ctrl+letter chords: readline-style
         // shells bind them to editing commands (Ctrl+A/E/K/U/W, history
         // navigation, ...). App shortcuts keep working with Shift or Alt, and
@@ -1614,17 +1838,42 @@ impl HiveApp {
         if !self.prefix_active {
             if let Some(action) = self.single_shortcut_action(keystroke) {
                 // A focused terminal owns Alt+Arrow (word-wise movement in a
-                // shell) and Ctrl+Shift+V (paste), and dialogs own every key
-                // they can see.
+                // shell), Ctrl+Shift+V (paste) and Ctrl+F/H (its own search and
+                // backspace), and dialogs own every key they can see.
                 let editor_only = matches!(
                     action.as_str(),
-                    "go_back" | "go_forward" | "markdown_preview"
+                    "go_back" | "go_forward" | "markdown_preview" | "find" | "replace"
                 );
                 if !(editor_only && (terminal_focused || self.modal_is_open())) {
                     self.execute_shortcut(&action, window, cx);
                     cx.stop_propagation();
                     return;
                 }
+            }
+        }
+
+        // While the find bar is open it owns Escape (close it instead of
+        // closing the file) and Enter / F3 (next and previous match).
+        if self.find.open && !self.modal_is_open() {
+            let find_focused = self.find.query.read(cx).is_focused(window)
+                || self.find.replacement.read(cx).is_focused(window);
+            match key.as_str() {
+                "escape" => {
+                    self.close_find(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" if find_focused => {
+                    self.find_step(!shift, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "f3" => {
+                    self.find_step(!shift, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
             }
         }
 
@@ -1690,6 +1939,38 @@ impl HiveApp {
                 cx.stop_propagation();
             }
             return;
+        }
+
+        if self.file_search.input.read(cx).is_focused(window) {
+            let handled = match key.as_str() {
+                "escape" => {
+                    self.clear_file_search(cx);
+                    self.focus_active(window, cx);
+                    true
+                }
+                "enter" => {
+                    self.open_file_search_hit(self.file_search.index, window, cx);
+                    true
+                }
+                "up" => {
+                    if self.file_search.index > 0 {
+                        self.file_search.index -= 1;
+                    }
+                    true
+                }
+                "down" => {
+                    if self.file_search.index + 1 < self.file_search.results.len() {
+                        self.file_search.index += 1;
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
         }
 
         if ctrl && (key == "k" || key == "p") {
@@ -1816,6 +2097,11 @@ impl HiveApp {
     }
 
     fn execute_shortcut(&mut self, action: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(action, "find" | "replace")
+            && self.active_file().is_some_and(|file| file.diff.is_some())
+        {
+            return;
+        }
         match action {
             "new_tab" => {
                 self.spawn_local_tab(window, cx);
@@ -1837,6 +2123,8 @@ impl HiveApp {
             "go_back" => self.navigate_back(cx),
             "go_forward" => self.navigate_forward(cx),
             "markdown_preview" => self.toggle_markdown_preview(cx),
+            "find" => self.open_find(false, window, cx),
+            "replace" => self.open_find(true, window, cx),
             _ => {}
         }
         cx.notify();
@@ -2274,6 +2562,7 @@ impl HiveApp {
     fn open_ssh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_ssh = true;
         self.ssh.error = None;
+        self.ssh.password.update(cx, |field, cx| field.clear(cx));
         let host = self.ssh.host.clone();
         host.read(cx).focus(window);
         cx.notify();
@@ -2299,6 +2588,25 @@ impl HiveApp {
             return;
         }
 
+        let typed_secret = self.ssh.password.read(cx).value().to_string();
+        let saved_secret = if typed_secret.is_empty() {
+            match self.saved_secret_for_form(&host, port, &user, self.ssh.use_key) {
+                Ok(secret) => secret,
+                Err(error) => {
+                    self.ssh.error = Some(format!("{error}. Enter the password again."));
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let secret = if typed_secret.is_empty() {
+            saved_secret.unwrap_or_default()
+        } else {
+            typed_secret
+        };
+
         let auth = if self.ssh.use_key {
             let raw = self.ssh.key_path.read(cx).value().trim().to_string();
             let path = if raw.is_empty() {
@@ -2306,13 +2614,12 @@ impl HiveApp {
             } else {
                 expand_tilde(&raw)
             };
-            let passphrase = self.ssh.password.read(cx).value().to_string();
             SshAuth::Key {
                 path,
-                passphrase: (!passphrase.is_empty()).then_some(passphrase),
+                passphrase: (!secret.is_empty()).then_some(secret),
             }
         } else {
-            SshAuth::Password(self.ssh.password.read(cx).value().to_string())
+            SshAuth::Password(secret)
         };
 
         let config = SshConfig {
@@ -2326,6 +2633,7 @@ impl HiveApp {
             accept_unknown_host_key: self.ssh.trust_new,
             known_hosts_path: None,
         };
+        let config_for_save = config.clone();
         self.ssh.busy = true;
         self.ssh.error = None;
         cx.notify();
@@ -2346,8 +2654,10 @@ impl HiveApp {
                 this.ssh.busy = false;
                 match result {
                     Ok(session) => {
-                        this.add_ssh_tab(session.terminal, session.control, cx);
-                        this.show_ssh = false;
+                        let ip = session.remote_ip.clone();
+                        this.add_ssh_tab(session, cx);
+                        this.remember_connected_ssh(&config_for_save, ip.as_deref());
+                        this.close_ssh(cx);
                     }
                     Err(error) => {
                         this.ssh.error = Some(error);
@@ -2359,8 +2669,13 @@ impl HiveApp {
         .detach();
     }
 
-    fn add_ssh_tab(&mut self, handle: SessionHandle, control: SshControl, cx: &mut Context<Self>) {
-        let handle = Arc::new(handle);
+    fn add_ssh_tab(&mut self, session: SshSession, cx: &mut Context<Self>) {
+        let SshSession {
+            terminal,
+            control,
+            remote_ip,
+        } = session;
+        let handle = Arc::new(terminal);
         let title = self.unique_title(&handle.label);
         let kind = handle.kind;
         let view = cx.new(|cx| TerminalView::new(handle.clone(), cx));
@@ -2377,6 +2692,7 @@ impl HiveApp {
                 program: None,
                 args: Vec::new(),
                 ssh_control: Some(control),
+                ssh_ip: remote_ip,
                 remote_fs: None,
                 remote_root: None,
             },
@@ -2422,9 +2738,10 @@ impl HiveApp {
             };
             let _ = this.update(cx, |this, cx| {
                 if let Some(pane) = this.panes.get_mut(&pane_id) {
-                    pane.remote_root = Some(root);
+                    pane.remote_root = Some(root.clone());
                     pane.remote_fs = fs.ok();
                 }
+                this.record_connected_ssh(&pane_id, &root);
                 this.sync_git();
                 this.sync_remote_tree(cx);
                 this.scan_remote_agents(cx);
@@ -2932,6 +3249,7 @@ impl HiveApp {
                         return false;
                     }
                 };
+                let remote_ip = session.remote_ip.clone();
                 let handle = Arc::new(session.terminal);
                 let control = session.control;
                 let view = cx.new(|cx| TerminalView::new(handle.clone(), cx));
@@ -2946,6 +3264,7 @@ impl HiveApp {
                         program: None,
                         args: Vec::new(),
                         ssh_control: Some(control.clone()),
+                        ssh_ip: remote_ip,
                         remote_fs: None,
                         remote_root: None,
                     },
@@ -2983,6 +3302,7 @@ impl HiveApp {
                             program: pane.program.clone(),
                             args: pane.args.clone(),
                             ssh_control: None,
+                            ssh_ip: None,
                             remote_fs: None,
                             remote_root: None,
                         },
@@ -3063,6 +3383,7 @@ impl HiveApp {
                     self.spawn_local_tab(window, cx);
                 }
                 self.sync_workspace_fs();
+                self.record_local_workspace();
                 self.persist_state();
                 self.persist_layouts();
                 cx.notify();
@@ -3096,6 +3417,7 @@ impl HiveApp {
         }
         self.error = None;
         self.sync_workspace_fs();
+        self.record_local_workspace();
         self.apply_font_size(cx);
         self.persist_state();
         self.persist_layouts();
@@ -3158,6 +3480,7 @@ impl HiveApp {
             }
         }
         self.sync_workspace_fs();
+        self.record_local_workspace();
         self.persist_state();
         self.persist_layouts();
         self.scan_agents(cx);
@@ -3494,11 +3817,12 @@ impl HiveApp {
             return;
         }
         if let Some(repo) = self.git.as_ref() {
-            if let Err(error) = repo.stage(&[path]) {
+            if let Err(error) = repo.stage(&[path.clone()]) {
                 self.git_error = Some(error.to_string());
             }
         }
         self.refresh_git(cx);
+        self.reload_open_diff(&path, cx);
     }
 
     fn git_unstage(&mut self, path: String, cx: &mut Context<Self>) {
@@ -3508,11 +3832,12 @@ impl HiveApp {
             return;
         }
         if let Some(repo) = self.git.as_ref() {
-            if let Err(error) = repo.unstage(&[path]) {
+            if let Err(error) = repo.unstage(&[path.clone()]) {
                 self.git_error = Some(error.to_string());
             }
         }
         self.refresh_git(cx);
+        self.reload_open_diff(&path, cx);
     }
 
     fn git_discard(&mut self, path: String, cx: &mut Context<Self>) {
@@ -3526,11 +3851,53 @@ impl HiveApp {
             return;
         }
         if let Some(repo) = self.git.as_ref() {
-            if let Err(error) = repo.discard(&[path]) {
+            if let Err(error) = repo.discard(&[path.clone()]) {
                 self.git_error = Some(error.to_string());
             }
         }
         self.refresh_git(cx);
+        self.reload_open_diff(&path, cx);
+    }
+
+    /// Discard a staged entry completely: unstage it and throw away the
+    /// working-tree content as well, so the file returns to HEAD.
+    fn git_discard_staged(&mut self, path: String, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_git.clone() {
+            let directory = shq(&remote.root);
+            let file = shq(&path);
+            let command = format!(
+                "git -C {directory} reset -- {file} && git -C {directory} restore --worktree -- {file} || git -C {directory} clean -f -- {file}"
+            );
+            self.remote_git_run(command, cx);
+            return;
+        }
+        if let Some(repo) = self.git.as_ref() {
+            if let Err(error) = repo.discard_staged(&[path.clone()]) {
+                self.git_error = Some(error.to_string());
+            }
+        }
+        self.refresh_git(cx);
+        self.reload_open_diff(&path, cx);
+    }
+
+    /// Refresh an already-open side-by-side tab for `path` after a Git action
+    /// changes its underlying content.
+    fn reload_open_diff(&mut self, path: &str, cx: &mut Context<Self>) {
+        // Only refresh the tab that is actually on screen: replacing an
+        // inactive tab through `set_active_file` would steal the user's focus.
+        let found = self.active_file().and_then(|file| {
+            file.diff.as_ref().and_then(|view| {
+                let borrowed = view.borrow();
+                if borrowed.diff.path == path {
+                    Some((borrowed.diff.staged, borrowed.orig_path.clone()))
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some((staged, orig)) = found {
+            self.load_diff(path, orig.as_deref(), staged, None, cx);
+        }
     }
 
     fn git_stage_all(&mut self, cx: &mut Context<Self>) {
@@ -4097,6 +4464,244 @@ impl HiveApp {
         .detach();
     }
 
+    fn file_search_context(&self) -> String {
+        if let Some(remote) = self.active_remote() {
+            format!("remote:{}", remote.root())
+        } else if let Some(fs) = self.fs.as_ref() {
+            format!("local:{}", fs.root().display())
+        } else {
+            "none".to_string()
+        }
+    }
+
+    fn clear_file_search(&mut self, cx: &mut Context<Self>) {
+        self.file_search.generation += 1;
+        self.file_search.query.clear();
+        self.file_search.results.clear();
+        self.file_search.index = 0;
+        self.file_search.busy = false;
+        self.file_search.error = None;
+        self.file_search.truncated = false;
+        self.file_search.timed_out = false;
+        self.file_search
+            .input
+            .update(cx, |input, cx| input.clear(cx));
+    }
+
+    fn sync_file_search(&mut self, cx: &mut Context<Self>) {
+        let context = self.file_search_context();
+        if context != self.file_search.context {
+            self.file_search.context = context;
+            self.clear_file_search(cx);
+            return;
+        }
+        let query = self.file_search.input.read(cx).value().trim().to_string();
+        if query == self.file_search.query {
+            return;
+        }
+        self.file_search.query = query.clone();
+        self.file_search.index = 0;
+        self.file_search.results.clear();
+        self.file_search.error = None;
+        self.file_search.truncated = false;
+        self.file_search.timed_out = false;
+        self.file_search.generation += 1;
+        if query.is_empty() {
+            self.file_search.busy = false;
+            return;
+        }
+        if self.active_remote().is_some() {
+            self.start_remote_file_search(&query, cx);
+        } else {
+            self.start_local_file_search(&query, cx);
+        }
+    }
+
+    fn start_local_file_search(&mut self, query: &str, cx: &mut Context<Self>) {
+        let Some(fs) = self.fs.as_ref() else {
+            self.file_search.error = Some("no workspace".to_string());
+            self.file_search.busy = false;
+            return;
+        };
+        let root = fs.root().to_path_buf();
+        let query = query.to_string();
+        let show_hidden = self.file_tree.show_hidden;
+        let generation = self.file_search.generation;
+        self.file_search.busy = true;
+        let options = SearchOptions {
+            hidden: show_hidden,
+            limit: 60,
+            timeout_ms: 1500,
+            max_files: 8000,
+            ..SearchOptions::default()
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            // Names are cheap compared with reading file bodies; give them a
+            // shorter budget even inside a drive-sized workspace.
+            let names = LocalFs::new(&root)
+                .ok()
+                .and_then(|fs| {
+                    fs.find_with_timeout(&query, 40, Duration::from_millis(700))
+                        .ok()
+                })
+                .unwrap_or_default();
+            let contents = hive_search::search(&root, &query, &options);
+            let _ = tx.send_blocking((names, contents));
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((names, contents)) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.file_search.generation != generation {
+                    return;
+                }
+                let names_truncated = names.len() >= 40;
+                let mut hits: Vec<FileSearchHit> = names
+                    .into_iter()
+                    .map(|hit| FileSearchHit::File {
+                        path: hit.path,
+                        name: hit.name,
+                    })
+                    .collect();
+                let (truncated, timed_out, error) = match contents {
+                    Ok(response) => {
+                        hits.extend(response.hits.into_iter().map(|hit| FileSearchHit::Content {
+                            path: hit.path,
+                            line: hit.line,
+                            preview: hit.preview,
+                        }));
+                        (
+                            names_truncated || response.truncated,
+                            response.timed_out,
+                            None,
+                        )
+                    }
+                    Err(error) => (names_truncated, false, Some(error.to_string())),
+                };
+                hits.truncate(100);
+                this.apply_file_search_results(generation, hits, truncated, timed_out, error, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn start_remote_file_search(&mut self, query: &str, cx: &mut Context<Self>) {
+        let Some(remote) = self.active_remote_git() else {
+            self.file_search.busy = false;
+            self.file_search.error = Some("remote workspace is not ready".to_string());
+            return;
+        };
+        let generation = self.file_search.generation;
+        self.file_search.busy = true;
+        let query = query.to_string();
+        let command = format!(
+            "cd {} || exit 1; find . -type f 2>/dev/null | grep -vE {} | head -1500; printf '\\n__HIVE_FILE_SEARCH__\\n'; grep -RInF --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude-dir=.venv --exclude-dir=venv --exclude-dir=__pycache__ --binary-files=without-match -e {} . 2>/dev/null | head -80",
+            shq(&remote.root),
+            shq(
+                "(^|/)(\\.git|node_modules|target|dist|build|\\.next|\\.venv|venv|__pycache__)(/|$)"
+            ),
+            shq(&query),
+        );
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result = remote
+                .control
+                .exec(&command, Duration::from_secs(6), 1024 * 1024)
+                .await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(output) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.file_search.generation != generation {
+                    return;
+                }
+                let output = match output {
+                    Ok(output) => output,
+                    Err(error) => {
+                        this.apply_file_search_results(
+                            generation,
+                            Vec::new(),
+                            false,
+                            false,
+                            Some(error.to_string()),
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                let stdout = output.stdout_text();
+                match parse_remote_file_search(&query, &stdout) {
+                    Some((hits, truncated)) => this.apply_file_search_results(
+                        generation,
+                        hits,
+                        truncated,
+                        output.timed_out,
+                        None,
+                        cx,
+                    ),
+                    None => {
+                        let error = output.stderr_text();
+                        let error = if error.trim().is_empty() {
+                            "remote search failed".to_string()
+                        } else {
+                            error.trim().to_string()
+                        };
+                        this.apply_file_search_results(
+                            generation,
+                            Vec::new(),
+                            false,
+                            output.timed_out,
+                            Some(error),
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_file_search_results(
+        &mut self,
+        generation: u64,
+        results: Vec<FileSearchHit>,
+        truncated: bool,
+        timed_out: bool,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.file_search.generation {
+            return;
+        }
+        self.file_search.results = results;
+        self.file_search.index = 0;
+        self.file_search.busy = false;
+        self.file_search.truncated = truncated;
+        self.file_search.timed_out = timed_out;
+        self.file_search.error = error;
+        cx.notify();
+    }
+
+    fn open_file_search_hit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hit) = self.file_search.results.get(index).cloned() else {
+            return;
+        };
+        let path = hit.path().to_string();
+        let line = hit.line();
+        self.clear_file_search(cx);
+        if let Some(line) = line {
+            self.open_at(&path, Some(line), window, cx);
+        } else {
+            self.open_path(&path, window, cx);
+        }
+        cx.notify();
+    }
+
     fn reload_tree(&mut self) {
         let Some(fs) = self.fs.as_ref() else {
             self.file_tree.nodes.clear();
@@ -4446,8 +5051,8 @@ impl HiveApp {
     fn open_diff(
         &mut self,
         path: &str,
+        orig_path: Option<&str>,
         staged: bool,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Keep the file we are leaving in the back history; the diff view
@@ -4457,21 +5062,131 @@ impl HiveApp {
             line: 0,
             column: 0,
         });
+        self.load_diff(path, orig_path, staged, None, cx);
+    }
+
+    /// Rebuild a side-by-side diff tab. Used both for opening it from the Git
+    /// panel and for refreshing it in place after a hunk revert.
+    fn load_diff(
+        &mut self,
+        path: &str,
+        orig_path: Option<&str>,
+        staged: bool,
+        focus_hunk: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(remote) = self.remote_git.clone() {
-            let command = format!(
-                "git -C {} diff --no-color --no-ext-diff --unified=3{} -- {}",
-                shq(&remote.root),
-                if staged { " --cached" } else { "" },
-                shq(path)
-            );
-            let path_owned = path.to_string();
+            let remote_fs = self.active_remote();
+            let path = path.to_string();
+            let orig = orig_path.map(str::to_string);
             let (tx, rx) = async_channel::bounded(1);
+            let orig_for_task = orig.clone();
+            let remote_for_task = remote.clone();
             runtime::runtime().spawn(async move {
-                let result = remote
+                let orig = orig_for_task;
+                let remote = remote_for_task;
+                let old_path = orig.clone().unwrap_or_else(|| path.clone());
+                let old_spec = if staged {
+                    format!("HEAD:{old_path}")
+                } else {
+                    format!(":{old_path}")
+                };
+                let old_command = format!("git -C {} show {}", shq(&remote.root), shq(&old_spec));
+                let old = match remote
                     .control
-                    .exec(&command, Duration::from_secs(15), 2 * 1024 * 1024)
-                    .await;
-                let _ = tx.send(result).await;
+                    .exec(&old_command, Duration::from_secs(15), 2 * 1024 * 1024)
+                    .await
+                {
+                    Ok(output) => {
+                        let mut truncated = output.truncated;
+                        if output.timed_out || output.rejected {
+                            let _ = tx.send(Err("remote git show failed".to_string())).await;
+                            return;
+                        }
+                        let stderr = output.stderr_text();
+                        let bytes = if stderr.is_empty() {
+                            Some(output.stdout)
+                        } else if remote_show_missing(&stderr) {
+                            None
+                        } else {
+                            let _ = tx.send(Err(stderr)).await;
+                            return;
+                        };
+                        if bytes
+                            .as_ref()
+                            .is_some_and(|bytes| bytes.len() > 2 * 1024 * 1024)
+                        {
+                            truncated = true;
+                        }
+                        (bytes, truncated)
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Err(format!("{error:#}"))).await;
+                        return;
+                    }
+                };
+                let new = if staged {
+                    let new_spec = format!(":{path}");
+                    let new_command =
+                        format!("git -C {} show {}", shq(&remote.root), shq(&new_spec));
+                    match remote
+                        .control
+                        .exec(&new_command, Duration::from_secs(15), 2 * 1024 * 1024)
+                        .await
+                    {
+                        Ok(output) => {
+                            if output.timed_out || output.rejected {
+                                let _ = tx.send(Err("remote git show failed".to_string())).await;
+                                return;
+                            }
+                            let stderr = output.stderr_text();
+                            if stderr.is_empty() {
+                                (Some(output.stdout), output.truncated)
+                            } else if remote_show_missing(&stderr) {
+                                (None, output.truncated)
+                            } else {
+                                let _ = tx.send(Err(stderr)).await;
+                                return;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = tx.send(Err(format!("{error:#}"))).await;
+                            return;
+                        }
+                    }
+                } else {
+                    let fs = match remote_fs {
+                        Some(fs) => Some(fs),
+                        None => RemoteFs::connect(remote.control.clone(), remote.root.clone())
+                            .await
+                            .ok(),
+                    };
+                    match fs {
+                        Some(fs) => match fs.read_file(&path).await {
+                            Ok(file) => {
+                                let truncated = file.bytes.len() > 2 * 1024 * 1024;
+                                (Some(file.bytes), truncated)
+                            }
+                            Err(RemoteFsError::NotFound(_)) => (None, false),
+                            Err(RemoteFsError::TooLarge(_)) => (None, true),
+                            Err(error) => {
+                                let _ = tx.send(Err(error.to_string())).await;
+                                return;
+                            }
+                        },
+                        None => (None, false),
+                    }
+                };
+                let truncated = old.1 || new.1;
+                let diff = FileDiff::build(
+                    &path,
+                    &orig.clone().unwrap_or_else(|| path.clone()),
+                    staged,
+                    old.0.as_deref(),
+                    new.0.as_deref(),
+                    truncated,
+                );
+                let _ = tx.send(Ok(diff)).await;
             });
             cx.spawn(async move |this, cx| {
                 let Ok(result) = rx.recv().await else {
@@ -4479,29 +5194,24 @@ impl HiveApp {
                 };
                 let _ = this.update(cx, |this, cx| {
                     match result {
-                        Ok(output) => {
-                            let bytes = output.stdout;
-                            let binary = bytes.iter().any(|byte| *byte == 0);
-                            let truncated = output.truncated;
-                            let text = String::from_utf8_lossy(&bytes).to_string();
-                            this.set_active_file(OpenFile::from_diff(
-                                &path_owned,
-                                GitDiff {
-                                    path: path_owned.clone(),
-                                    staged,
-                                    text,
-                                    binary,
-                                    truncated,
-                                },
+                        Ok(diff) => {
+                            this.set_active_file(OpenFile::from_file_diff(
+                                diff,
+                                orig,
+                                Some(remote),
                             ));
                             this.focus_editor_pending = true;
+                            if let Some(index) = focus_hunk {
+                                this.diff_focus_hunk(index, cx);
+                            }
                         }
-                        Err(error) => this.git_error = Some(format!("{error:#}")),
+                        Err(error) => this.git_error = Some(error),
                     }
                     cx.notify();
                 });
             })
             .detach();
+            cx.notify();
             return;
         }
         let Some(repo) = self.git.as_ref() else {
@@ -4509,14 +5219,371 @@ impl HiveApp {
             cx.notify();
             return;
         };
-        match repo.diff(path, staged) {
+        match repo.file_diff(path, orig_path, staged) {
             Ok(diff) => {
-                self.set_active_file(OpenFile::from_diff(path, diff));
+                self.set_active_file(OpenFile::from_file_diff(
+                    diff,
+                    orig_path.map(str::to_string),
+                    None,
+                ));
                 self.focus_editor_pending = true;
+                if let Some(index) = focus_hunk {
+                    self.diff_focus_hunk(index, cx);
+                }
             }
             Err(error) => self.git_error = Some(error.to_string()),
         }
         cx.notify();
+    }
+
+    fn diff_focus_hunk(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(view) = self.active_file().and_then(|file| file.diff.clone()) else {
+            return;
+        };
+        let mut borrowed = view.borrow_mut();
+        if borrowed.diff.hunks.is_empty() {
+            borrowed.current_hunk = None;
+            drop(borrowed);
+            cx.notify();
+            return;
+        }
+        let index = index.min(borrowed.diff.hunks.len() - 1);
+        borrowed.current_hunk = Some(index);
+        let child = diff_hunk_child_index(&borrowed.diff, index);
+        drop(borrowed);
+        self.editor_scroll.scroll_to_top_of_item(child);
+        cx.notify();
+    }
+
+    /// Move to the next/previous changed block in the active side-by-side
+    /// diff, wrapping at the ends the way VS Code's diff review does.
+    fn diff_nav(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(view) = self.active_file().and_then(|file| file.diff.clone()) else {
+            return;
+        };
+        let next = {
+            let borrowed = view.borrow();
+            let total = borrowed.diff.hunks.len();
+            if total == 0 {
+                return;
+            }
+            match borrowed.current_hunk {
+                Some(current) if delta < 0 => {
+                    if current == 0 {
+                        total - 1
+                    } else {
+                        current - 1
+                    }
+                }
+                Some(current) => (current + 1) % total,
+                None => {
+                    if delta < 0 {
+                        total - 1
+                    } else {
+                        0
+                    }
+                }
+            }
+        };
+        self.diff_focus_hunk(next, cx);
+    }
+
+    /// Discard the whole file shown in the active diff (both index and working
+    /// tree for staged entries).
+    fn diff_discard(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.active_file().and_then(|file| file.diff.clone()) else {
+            return;
+        };
+        let (path, staged, remote, old_exists) = {
+            let borrowed = view.borrow();
+            if borrowed.busy {
+                return;
+            }
+            (
+                borrowed.diff.path.clone(),
+                borrowed.diff.staged,
+                borrowed.remote.clone(),
+                borrowed.diff.old_exists,
+            )
+        };
+        view.borrow_mut().busy = true;
+        view.borrow_mut().error = None;
+        cx.notify();
+
+        if let Some(remote) = remote {
+            let directory = shq(&remote.root);
+            let file = shq(&path);
+            let command = if staged {
+                format!(
+                    "git -C {directory} reset -- {file} && git -C {directory} restore --worktree -- {file} || git -C {directory} clean -f -- {file}"
+                )
+            } else if !old_exists {
+                format!("git -C {directory} clean -f -- {file}")
+            } else {
+                format!("git -C {directory} restore --worktree -- {file}")
+            };
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let result = remote
+                    .control
+                    .exec(&command, Duration::from_secs(20), 64 * 1024)
+                    .await;
+                let _ = tx.send(result).await;
+            });
+            let path_for_reload = path.clone();
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let outcome = match result {
+                    Ok(output) if !output.timed_out && output.stderr.is_empty() => Ok(()),
+                    Ok(output) => Err(if output.stderr.is_empty() {
+                        "remote git command failed".to_string()
+                    } else {
+                        output.stderr_text()
+                    }),
+                    Err(error) => Err(format!("{error:#}")),
+                };
+                let _ = this.update(cx, |this, cx| match outcome {
+                    Ok(()) => {
+                        this.refresh_git(cx);
+                        this.load_diff(&path_for_reload, None, staged, None, cx);
+                    }
+                    Err(error) => {
+                        let mut borrowed = view.borrow_mut();
+                        borrowed.busy = false;
+                        borrowed.error = Some(error);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let result = match self.git.as_ref() {
+            Some(repo) => if staged {
+                repo.discard_staged(&[path.clone()])
+            } else {
+                repo.discard(&[path.clone()])
+            }
+            .map_err(|error| error.to_string()),
+            None => Err("not a git repository".to_string()),
+        };
+        match result {
+            Ok(()) => {
+                self.refresh_git(cx);
+                self.load_diff(&path, None, staged, None, cx);
+            }
+            Err(error) => {
+                let mut borrowed = view.borrow_mut();
+                borrowed.busy = false;
+                borrowed.error = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Revert exactly one changed block, either in the working tree or in the
+    /// index for a staged diff.
+    fn diff_revert_hunk(&mut self, tab_index: usize, hunk_index: usize, cx: &mut Context<Self>) {
+        let Some(view) = self
+            .editors
+            .get(tab_index)
+            .and_then(|file| file.diff.clone())
+        else {
+            return;
+        };
+        let (hunk, path, orig_path, staged, remote) = {
+            let borrowed = view.borrow();
+            if borrowed.busy {
+                return;
+            }
+            let Some(hunk) = borrowed.diff.hunks.get(hunk_index).cloned() else {
+                return;
+            };
+            (
+                hunk,
+                borrowed.diff.path.clone(),
+                borrowed.orig_path.clone(),
+                borrowed.diff.staged,
+                borrowed.remote.clone(),
+            )
+        };
+        {
+            let mut borrowed = view.borrow_mut();
+            borrowed.busy = true;
+            borrowed.error = None;
+        }
+        cx.notify();
+
+        let Some(remote) = remote else {
+            let result = {
+                let borrowed = view.borrow();
+                match self.git.as_ref() {
+                    Some(repo) => if staged {
+                        repo.revert_index_hunk(&borrowed.diff, &hunk)
+                    } else {
+                        repo.revert_worktree_hunk(&borrowed.diff, &hunk)
+                    }
+                    .map_err(|error| error.to_string()),
+                    None => Err("not a git repository".to_string()),
+                }
+            };
+            match result {
+                Ok(()) => {
+                    self.refresh_git(cx);
+                    self.load_diff(&path, orig_path.as_deref(), staged, Some(hunk_index), cx);
+                }
+                Err(error) => {
+                    let mut borrowed = view.borrow_mut();
+                    borrowed.busy = false;
+                    borrowed.error = Some(error);
+                    cx.notify();
+                }
+            }
+            return;
+        };
+
+        if staged {
+            let patch = match view.borrow().diff.patch_for_hunk(&hunk) {
+                Ok(patch) => patch,
+                Err(error) => {
+                    let mut borrowed = view.borrow_mut();
+                    borrowed.busy = false;
+                    borrowed.error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            };
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let command = format!(
+                    "git -C {} apply --cached --reverse --whitespace=nowarn -",
+                    shq(&remote.root)
+                );
+                let result = remote
+                    .control
+                    .exec_with_stdin(
+                        &command,
+                        patch.as_bytes(),
+                        Duration::from_secs(20),
+                        64 * 1024,
+                    )
+                    .await;
+                let _ = tx.send(result).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let outcome = match result {
+                    Ok(output)
+                        if !output.timed_out
+                            && output.stderr.is_empty()
+                            && output.exit_status.unwrap_or(0) == 0 =>
+                    {
+                        Ok(())
+                    }
+                    Ok(output) => Err(if output.stderr.is_empty() {
+                        "remote git apply failed".to_string()
+                    } else {
+                        output.stderr_text()
+                    }),
+                    Err(error) => Err(format!("{error:#}")),
+                };
+                let _ = this.update(cx, |this, cx| match outcome {
+                    Ok(()) => {
+                        this.refresh_git(cx);
+                        this.load_diff(&path, orig_path.as_deref(), staged, Some(hunk_index), cx);
+                    }
+                    Err(error) => {
+                        let mut borrowed = view.borrow_mut();
+                        borrowed.busy = false;
+                        borrowed.error = Some(error);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let (bytes, delete) = match view.borrow().diff.reverted_worktree_bytes(&hunk) {
+            Ok(result) => result,
+            Err(error) => {
+                let mut borrowed = view.borrow_mut();
+                borrowed.busy = false;
+                borrowed.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let Some(fs) = self.active_remote() else {
+            let mut borrowed = view.borrow_mut();
+            borrowed.busy = false;
+            borrowed.error = Some("remote workspace is no longer connected".to_string());
+            cx.notify();
+            return;
+        };
+        let expected = view.borrow().diff.clone();
+        let path_for_task = path.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result = async {
+                if expected.new_exists {
+                    let current = fs
+                        .read_file(&path_for_task)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    if !expected.worktree_matches(&current.bytes) {
+                        return Err(
+                            "file changed on disk since the diff was loaded; reopen it".to_string()
+                        );
+                    }
+                } else {
+                    match fs.read_file(&path_for_task).await {
+                        Ok(_) => {
+                            return Err(
+                                "file changed on disk since the diff was loaded; reopen it"
+                                    .to_string(),
+                            );
+                        }
+                        Err(RemoteFsError::NotFound(_)) => {}
+                        Err(error) => return Err(error.to_string()),
+                    }
+                }
+                if delete {
+                    fs.delete_file(&path_for_task)
+                        .await
+                        .map_err(|error| error.to_string())
+                } else {
+                    fs.write_file(&path_for_task, &bytes)
+                        .await
+                        .map_err(|error| error.to_string())
+                }
+            }
+            .await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    this.refresh_git(cx);
+                    this.load_diff(&path, orig_path.as_deref(), staged, Some(hunk_index), cx);
+                }
+                Err(error) => {
+                    let mut borrowed = view.borrow_mut();
+                    borrowed.busy = false;
+                    borrowed.error = Some(error);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_commit(&mut self, hash: String, _window: &mut Window, cx: &mut Context<Self>) {
@@ -5092,6 +6159,417 @@ impl HiveApp {
             .into_any_element()
     }
 
+    /// Open the find bar (and optionally its replace row) and focus the query.
+    fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if replace {
+            self.find.replace_open = true;
+        }
+        if !self.find.open {
+            self.find.open = true;
+            self.find.signature = None;
+        }
+        // The editor's focus is restored from a pending flag on the next frame;
+        // without clearing it the query input would lose focus immediately.
+        self.focus_editor_pending = false;
+        self.sync_find(cx);
+        let input = self.find.query.clone();
+        input.read(cx).focus(window);
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find.open = false;
+        self.find.matches.clear();
+        self.find.index = None;
+        self.find.signature = None;
+        window.focus(&self.editor_focus);
+        self.focus_editor_pending = false;
+        cx.notify();
+    }
+
+    /// Rescan the buffer when the query, the options or the text changed.
+    /// Called from `render`, so it must stay cheap when nothing changed.
+    fn sync_find(&mut self, cx: &mut Context<Self>) {
+        if !self.find.open {
+            return;
+        }
+        let query = self.find.query.read(cx).value().to_string();
+        let case_sensitive = self.find.case_sensitive;
+        let whole_word = self.find.whole_word;
+        let Some(file) = self.active_file() else {
+            self.find.matches.clear();
+            self.find.index = None;
+            self.find.signature = None;
+            return;
+        };
+        let signature = FindSignature {
+            path: file.path.clone(),
+            version: file.version,
+            len: file.text.len(),
+            query: query.clone(),
+            case_sensitive,
+            whole_word,
+        };
+        if self.find.signature.as_ref() == Some(&signature) {
+            return;
+        }
+        let options_changed = self.find.signature.as_ref().map_or(true, |previous| {
+            previous.query != signature.query
+                || previous.case_sensitive != case_sensitive
+                || previous.whole_word != whole_word
+                || previous.path != signature.path
+        });
+        let text = file.text.clone();
+        let cursor = file.cursor;
+        let matches = find::find_matches(&text, &query, case_sensitive, whole_word);
+        self.find.index = if matches.is_empty() {
+            None
+        } else if options_changed {
+            // Start from the caret the way other editors do: the first match at
+            // or after it, wrapping to the last one before it.
+            matches
+                .iter()
+                .position(|range| range.start >= cursor)
+                .or(Some(matches.len() - 1))
+        } else {
+            self.find
+                .index
+                .filter(|index| *index < matches.len())
+                .or(Some(0))
+        };
+        self.find.matches = matches;
+        self.find.signature = Some(signature);
+        if options_changed {
+            self.reveal_find_match();
+        }
+        cx.notify();
+    }
+
+    /// Drop the cached matches and rescan immediately (query edit, toggles).
+    fn refresh_find(&mut self, cx: &mut Context<Self>) {
+        self.find.signature = None;
+        self.sync_find(cx);
+        cx.notify();
+    }
+
+    fn reveal_find_match(&mut self) {
+        let Some(range) = self
+            .find
+            .index
+            .and_then(|index| self.find.matches.get(index).cloned())
+        else {
+            return;
+        };
+        if let Some(file) = self.active_file_mut() {
+            file.cursor = range.start;
+        }
+        self.reveal_editor_cursor();
+    }
+
+    fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.sync_find(cx);
+        let total = self.find.matches.len();
+        if total == 0 {
+            return;
+        }
+        let next = match (self.find.index, forward) {
+            (Some(index), true) => (index + 1) % total,
+            (Some(index), false) => (index + total - 1) % total,
+            (None, true) => 0,
+            (None, false) => total - 1,
+        };
+        self.find.index = Some(next);
+        self.reveal_find_match();
+        cx.notify();
+    }
+
+    fn replace_current(&mut self, cx: &mut Context<Self>) {
+        self.sync_find(cx);
+        let replacement = self.find.replacement.read(cx).value().to_string();
+        let Some(range) = self
+            .find
+            .index
+            .and_then(|index| self.find.matches.get(index).cloned())
+        else {
+            return;
+        };
+        let Some(file) = self.active_file_mut() else {
+            return;
+        };
+        if file.read_only {
+            return;
+        }
+        push_undo(file);
+        file.text.replace_range(range.clone(), &replacement);
+        file.cursor = range.start + replacement.len();
+        file.version = file.version.wrapping_add(1);
+        self.refresh_find(cx);
+        self.reveal_find_match();
+        self.schedule_autosave(cx);
+        cx.notify();
+    }
+
+    fn replace_all(&mut self, cx: &mut Context<Self>) {
+        self.sync_find(cx);
+        if self.find.matches.is_empty() {
+            return;
+        }
+        let replacement = self.find.replacement.read(cx).value().to_string();
+        let matches = self.find.matches.clone();
+        let Some(file) = self.active_file_mut() else {
+            return;
+        };
+        if file.read_only {
+            return;
+        }
+        push_undo(file);
+        let mut text = String::with_capacity(file.text.len());
+        let mut last = 0;
+        for range in &matches {
+            text.push_str(&file.text[last..range.start]);
+            text.push_str(&replacement);
+            last = range.end;
+        }
+        text.push_str(&file.text[last..]);
+        file.cursor = file.cursor.min(text.len());
+        file.text = text;
+        file.version = file.version.wrapping_add(1);
+        self.refresh_find(cx);
+        self.find.index = None;
+        self.schedule_autosave(cx);
+        cx.notify();
+    }
+
+    /// A small square toggle (case / whole word) in the find bar.
+    fn find_option_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        active: bool,
+        case: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .px_1()
+            .py_1()
+            .rounded_sm()
+            .flex_shrink_0()
+            .text_xs()
+            .text_color(rgba(if active {
+                theme::accent()
+            } else {
+                theme::muted()
+            }))
+            .when(active, |this| this.bg(rgba(theme::accent_bg_dim())))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(theme::hover_strong())))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                if case {
+                    this.find.case_sensitive = !this.find.case_sensitive;
+                } else {
+                    this.find.whole_word = !this.find.whole_word;
+                }
+                this.refresh_find(cx);
+            }))
+            .child(label)
+            .into_any_element()
+    }
+
+    fn find_nav_button(
+        &self,
+        id: &'static str,
+        glyph: &'static str,
+        forward: bool,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .px_1()
+            .py_1()
+            .rounded_sm()
+            .flex_shrink_0()
+            .text_xs()
+            .text_color(rgba(if enabled {
+                theme::text_secondary()
+            } else {
+                theme::disabled()
+            }))
+            .when(enabled, |this| {
+                this.cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover_strong())))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.find_step(forward, cx);
+                    }))
+            })
+            .child(glyph)
+            .into_any_element()
+    }
+
+    fn render_find_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let total = self.find.matches.len();
+        let current = self.find.index.map(|index| index + 1).unwrap_or(0);
+        let query = self.find.query.read(cx).value().to_string();
+        let count = if query.is_empty() {
+            String::new()
+        } else if total == 0 {
+            self.tr("No results", "无结果").to_string()
+        } else {
+            format!("{current}/{total}")
+        };
+        let can_replace = total > 0;
+        let replace_label = self.tr("Replace", "替换");
+        let replace_all_label = self.tr("Replace All", "全部替换");
+
+        let mut bar = div()
+            .id("find-bar")
+            .absolute()
+            .top_2()
+            .right_2()
+            .w(px(360.0))
+            .p_2()
+            .rounded_md()
+            .bg(rgba(theme::panel_alt()))
+            .border_1()
+            .border_color(rgba(theme::border_strong()))
+            .flex()
+            .flex_col()
+            .gap_1()
+            // The bar sits above the editor pane, which focuses the editor on
+            // any click; keep clicks inside it here.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _event, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("find-expand")
+                            .w(px(18.0))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(theme::text())))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.find.replace_open = !this.find.replace_open;
+                                cx.notify();
+                            }))
+                            .child(if self.find.replace_open { "▾" } else { "▸" }),
+                    )
+                    .child(div().flex_1().min_w(px(0.0)).child(self.find.query.clone()))
+                    .child(self.find_option_button(
+                        "find-case",
+                        "Aa",
+                        self.find.case_sensitive,
+                        true,
+                        cx,
+                    ))
+                    .child(self.find_option_button(
+                        "find-word",
+                        "ab",
+                        self.find.whole_word,
+                        false,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .child(count),
+                    )
+                    .child(self.find_nav_button("find-prev", "↑", false, total > 0, cx))
+                    .child(self.find_nav_button("find-next", "↓", true, total > 0, cx))
+                    .child(
+                        div()
+                            .id("find-close")
+                            .px_1()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(theme::text())))
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.close_find(window, cx);
+                            }))
+                            .child("×"),
+                    ),
+            );
+        if self.find.replace_open {
+            bar = bar.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(div().w(px(18.0)).flex_shrink_0())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(self.find.replacement.clone()),
+                    )
+                    .child(self.find_text_button(
+                        "find-replace-one",
+                        replace_label,
+                        can_replace,
+                        false,
+                        cx,
+                    ))
+                    .child(self.find_text_button(
+                        "find-replace-all",
+                        replace_all_label,
+                        can_replace,
+                        true,
+                        cx,
+                    )),
+            );
+        }
+        bar.into_any_element()
+    }
+
+    fn find_text_button(
+        &self,
+        id: &'static str,
+        label: String,
+        enabled: bool,
+        all: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .flex_shrink_0()
+            .text_xs()
+            .text_color(rgba(if enabled {
+                theme::text_secondary()
+            } else {
+                theme::disabled()
+            }))
+            .when(enabled, |this| {
+                this.cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover_strong())))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        if all {
+                            this.replace_all(cx);
+                        } else {
+                            this.replace_current(cx);
+                        }
+                    }))
+            })
+            .child(label)
+            .into_any_element()
+    }
+
     /// Focus the text area and move the caret to the character under the
     /// pointer. Without this, typing after clicking a line would silently edit
     /// the previous caret position, which is usually somewhere off screen.
@@ -5144,6 +6622,19 @@ impl HiveApp {
             self.save_open_file(false, cx);
             cx.stop_propagation();
             return;
+        }
+        if self.active_file().is_some_and(|file| file.diff.is_some()) {
+            let key = keystroke.key.to_ascii_lowercase();
+            if key == "f7" {
+                self.diff_nav(if keystroke.modifiers.shift { -1 } else { 1 }, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if keystroke.modifiers.alt && (key == "down" || key == "up") {
+                self.diff_nav(if key == "down" { 1 } else { -1 }, cx);
+                cx.stop_propagation();
+                return;
+            }
         }
         if keystroke.key == "escape" {
             if self.editor_fullscreen {
@@ -5221,17 +6712,20 @@ impl HiveApp {
                     push_undo(file);
                     file.text.remove(index);
                     file.cursor = index;
+                    file.version = file.version.wrapping_add(1);
                 }
             }
             "enter" => {
                 push_undo(file);
                 file.text.insert(file.cursor, '\n');
                 file.cursor += 1;
+                file.version = file.version.wrapping_add(1);
             }
             "tab" => {
                 push_undo(file);
                 file.text.insert_str(file.cursor, "  ");
                 file.cursor += 2;
+                file.version = file.version.wrapping_add(1);
             }
             _ => {
                 // Don't consume printable keys: the platform translates them
@@ -5540,13 +7034,174 @@ impl HiveApp {
             .into_any_element()
     }
 
+    fn file_search_control(&self) -> impl IntoElement {
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(self.file_search.input.clone()),
+            )
+    }
+
+    fn render_file_search(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut rows = Vec::new();
+        for (index, hit) in self.file_search.results.iter().enumerate() {
+            let selected = index == self.file_search.index;
+            let (primary, secondary) = match hit {
+                FileSearchHit::File { path, name } => {
+                    let parent = path
+                        .rsplit_once('/')
+                        .map(|(parent, _)| parent)
+                        .unwrap_or("");
+                    (name.clone(), parent.to_string())
+                }
+                FileSearchHit::Content {
+                    path,
+                    line,
+                    preview,
+                } => (format!("{path}:{line}"), preview.clone()),
+            };
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("file-search-result-{index}")))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .cursor_pointer()
+                    .when(selected, |this| this.bg(rgba(theme::selected())))
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.open_file_search_hit(index, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .w(px(10.0))
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(rgba(theme::dim()))
+                                    .child("·"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(rgba(if selected {
+                                        theme::text()
+                                    } else {
+                                        theme::text_secondary()
+                                    }))
+                                    .child(primary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pl(px(14.0))
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgba(theme::dim()))
+                            .child(secondary),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let mut summary = if self.file_search.busy {
+            self.tr("searching…", "搜索中…")
+        } else {
+            format!(
+                "{} {}",
+                self.file_search.results.len(),
+                self.tr("results", "个结果")
+            )
+        };
+        if self.file_search.timed_out {
+            summary.push_str(" · ");
+            summary.push_str(&self.tr("timed out", "已超时"));
+        }
+        if self.file_search.truncated {
+            summary.push_str(" · ");
+            summary.push_str(&self.tr("partial results", "结果已截断"));
+        }
+
+        div()
+            .flex_1()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgba(theme::dim()))
+                    .child(summary),
+            )
+            .when(self.file_search.error.is_some(), |this| {
+                this.child(
+                    div()
+                        .mx_2()
+                        .mb_1()
+                        .text_xs()
+                        .text_color(rgba(theme::danger()))
+                        .child(self.file_search.error.clone().unwrap_or_default()),
+                )
+            })
+            .child(
+                div()
+                    .id("file-search-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .children(rows)
+                    .when(
+                        !self.file_search.busy
+                            && self.file_search.results.is_empty()
+                            && self.file_search.error.is_none(),
+                        |this| {
+                            this.child(
+                                div()
+                                    .p_3()
+                                    .text_xs()
+                                    .text_color(rgba(theme::faint()))
+                                    .child(self.tr(
+                                        "no matching files or content",
+                                        "没有匹配的文件或内容",
+                                    )),
+                            )
+                        },
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_dock(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let git_tab_active = self.show_dock && self.dock_tab == DockTab::Git;
         let viewport_width = logical_window_size(window).0;
         let width = self.dock_panel_width(viewport_width);
+        let searching = !self.file_search.query.is_empty();
 
         let body = if git_tab_active {
             self.render_git(cx)
+        } else if searching {
+            self.render_file_search(cx)
         } else if self.active_remote().is_some() {
             self.render_remote_files(cx)
         } else {
@@ -5658,24 +7313,30 @@ impl HiveApp {
                 ))
                 .child(
                     div()
-                        .h(px(30.0))
-                        .px_3()
+                        .h(px(38.0))
+                        .px_2()
                         .flex()
                         .items_center()
                         .gap_2()
                         .border_b_1()
                         .border_color(rgba(theme::border()))
-                        .child(div().text_xs().text_color(rgba(theme::text())).child(
-                            if git_active {
-                                self.tr("GIT", "GIT")
-                            } else {
-                                self.tr("FILES", "文件")
-                            },
-                        ))
-                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(rgba(theme::text()))
+                                .child(if git_active {
+                                    self.tr("GIT", "GIT")
+                                } else {
+                                    self.tr("FILES", "文件")
+                                }),
+                        )
+                        .when(!git_active, |this| this.child(self.file_search_control()))
+                        .when(git_active, |this| this.child(div().flex_1()))
                         .child(
                             div()
                                 .id("dock-close")
+                                .flex_shrink_0()
                                 .px_1()
                                 .text_xs()
                                 .text_color(rgba(theme::muted()))
@@ -5828,6 +7489,7 @@ impl HiveApp {
     ) -> AnyElement {
         let path = file.path.clone();
         let open_path = file.path.clone();
+        let open_orig = file.orig_path.clone();
         let hunk_path = file.path.clone();
         let discard_path = file.path.clone();
         let label = file.label.clone();
@@ -5843,8 +7505,8 @@ impl HiveApp {
             .gap_1()
             .cursor_pointer()
             .hover(|style| style.bg(rgba(theme::hover())))
-            .on_click(cx.listener(move |this, _event, window, cx| {
-                this.open_diff(&open_path, staged, window, cx);
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.open_diff(&open_path, open_orig.as_deref(), staged, cx);
             }))
             .child(
                 div()
@@ -5890,6 +7552,23 @@ impl HiveApp {
                             this.open_hunks(hunk_path.clone(), true, cx);
                         }))
                         .child("▤"),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "git-discard-staged-{}",
+                            file.path
+                        )))
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgba(theme::muted()))
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgba(theme::danger())))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.git_discard_staged(discard_path.clone(), cx);
+                        }))
+                        .child("↺"),
                 );
         } else {
             row = row
@@ -6630,12 +8309,20 @@ impl HiveApp {
         let mut editor_tabs = Vec::new();
         for (index, tab) in self.editors.iter().enumerate() {
             let active = index == self.active_editor;
-            let label = tab
-                .path
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(&tab.path)
-                .to_string();
+            let label = if let Some(rest) = tab.path.strip_prefix("diff (staged): ") {
+                format!(
+                    "{} · staged diff",
+                    rest.rsplit(['/', '\\']).next().unwrap_or(rest)
+                )
+            } else if let Some(rest) = tab.path.strip_prefix("diff: ") {
+                format!("{} · diff", rest.rsplit(['/', '\\']).next().unwrap_or(rest))
+            } else {
+                tab.path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(&tab.path)
+                    .to_string()
+            };
             let modified = tab.dirty();
             let close_index = index;
             editor_tabs.push(
@@ -6696,6 +8383,23 @@ impl HiveApp {
             .border_b_1()
             .border_color(rgba(theme::border()))
             .children(editor_tabs);
+
+        // Side-by-side Git diffs get their own header and body; they are not
+        // editable text buffers, so none of the plain-editor machinery applies.
+        if let Some(view) = file.diff.clone() {
+            let body = self.render_diff_body(&view, cx);
+            return div()
+                .relative()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .child(tabs)
+                .child(self.render_diff_header(&file, &view, cx))
+                .child(body)
+                .into_any_element();
+        }
+
         let image_controls = if file.image {
             Some(self.image_zoom_controls(&image_metrics, cx))
         } else {
@@ -6820,54 +8524,72 @@ impl HiveApp {
         } else {
             let (cursor_line, cursor_col) = file.cursor_line_column();
             let mut lines = Vec::new();
+            let current_match = self
+                .find
+                .index
+                .and_then(|index| self.find.matches.get(index))
+                .cloned();
+            let mut line_start = 0usize;
             for (index, line) in file.text.split('\n').take(5000).enumerate() {
                 let active = index == cursor_line;
                 let line_no = (index + 1).to_string();
+                let line_end = line_start + line.len();
+                let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+                if self.find.open {
+                    for range in &self.find.matches {
+                        if range.start >= line_start && range.end <= line_end {
+                            highlights.push((
+                                range.start - line_start..range.end - line_start,
+                                find::highlight(Some(range) == current_match.as_ref()),
+                            ));
+                        }
+                    }
+                }
+                let gutter = div()
+                    .w(px(44.0))
+                    .flex_shrink_0()
+                    .pr_2()
+                    .text_right()
+                    .text_xs()
+                    .text_color(rgba(theme::dim()))
+                    .child(line_no);
                 if active {
-                    let chars: Vec<char> = line.chars().collect();
-                    let before: String = chars.iter().take(cursor_col).collect();
-                    let after: String = chars.iter().skip(cursor_col).collect();
+                    let cursor_byte = line
+                        .char_indices()
+                        .nth(cursor_col)
+                        .map(|(offset, _)| offset)
+                        .unwrap_or(line.len());
+                    let before = line[..cursor_byte].to_string();
+                    let after = line[cursor_byte..].to_string();
+                    let before_highlights = find::clip(&highlights, 0, cursor_byte);
+                    let after_highlights = find::clip(&highlights, cursor_byte, line.len());
                     lines.push(
                         div()
                             .flex()
                             .h(px(18.0))
-                            .child(
-                                div()
-                                    .w(px(44.0))
-                                    .flex_shrink_0()
-                                    .pr_2()
-                                    .text_right()
-                                    .text_xs()
-                                    .text_color(rgba(theme::dim()))
-                                    .child(line_no),
-                            )
+                            .child(gutter)
                             .child(
                                 div()
                                     .flex()
                                     .text_xs()
                                     .text_color(rgba(theme::text()))
                                     .whitespace_nowrap()
-                                    .child(before)
+                                    .child(
+                                        StyledText::new(before).with_highlights(before_highlights),
+                                    )
                                     .child(div().w(px(2.0)).h(px(15.0)).bg(rgba(theme::accent())))
-                                    .child(after),
+                                    .child(
+                                        StyledText::new(after).with_highlights(after_highlights),
+                                    ),
                             )
                             .into_any_element(),
                     );
-                } else {
+                } else if highlights.is_empty() {
                     lines.push(
                         div()
                             .flex()
                             .h(px(18.0))
-                            .child(
-                                div()
-                                    .w(px(44.0))
-                                    .flex_shrink_0()
-                                    .pr_2()
-                                    .text_right()
-                                    .text_xs()
-                                    .text_color(rgba(theme::dim()))
-                                    .child(line_no),
-                            )
+                            .child(gutter)
                             .child(
                                 div()
                                     .text_xs()
@@ -6877,7 +8599,26 @@ impl HiveApp {
                             )
                             .into_any_element(),
                     );
+                } else {
+                    lines.push(
+                        div()
+                            .flex()
+                            .h(px(18.0))
+                            .child(gutter)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(theme::text_secondary()))
+                                    .whitespace_nowrap()
+                                    .child(
+                                        StyledText::new(line.to_string())
+                                            .with_highlights(highlights),
+                                    ),
+                            )
+                            .into_any_element(),
+                    );
                 }
+                line_start = line_end + 1;
             }
             div()
                 .id("editor-body")
@@ -6918,7 +8659,16 @@ impl HiveApp {
             })
             .child(tabs)
             .child(header)
-            .child(body)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(body)
+                    .when(self.find.open, |this| this.child(self.render_find_bar(cx))),
+            )
             .when(file.error.is_some(), |this| {
                 this.child(
                     div()
@@ -7008,6 +8758,521 @@ impl HiveApp {
                 .left_0()
                 .size_full(),
             )
+            .into_any_element()
+    }
+
+    /// Header for the side-by-side diff tab: file identity, change navigation,
+    /// per-file discard, fullscreen and close.
+    fn render_diff_header(
+        &self,
+        _file: &OpenFile,
+        view: &Rc<RefCell<DiffView>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let borrowed = view.borrow();
+        let diff = &borrowed.diff;
+        let total = diff.hunks.len();
+        let current = borrowed.current_hunk.map(|index| index + 1).unwrap_or(0);
+        let busy = borrowed.busy;
+        let error = borrowed.error.clone();
+        let staged = diff.staged;
+        let old_label = if diff.old_exists {
+            if staged {
+                self.tr("HEAD", "HEAD")
+            } else {
+                self.tr("Index", "暂存区")
+            }
+        } else {
+            self.tr("(empty)", "（空）")
+        };
+        let new_label = if diff.new_exists {
+            if staged {
+                self.tr("Index", "暂存区")
+            } else {
+                self.tr("Working tree", "工作区")
+            }
+        } else {
+            self.tr("(deleted)", "（已删除）")
+        };
+        let stats = format!("+{} −{}", diff.additions, diff.deletions);
+        let busy_label = busy.then(|| self.tr("applying…", "正在应用…"));
+
+        div()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(rgba(theme::border()))
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_sm()
+                                    .text_color(rgba(theme::text()))
+                                    .child(diff.path.clone()),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .text_color(rgba(theme::muted()))
+                                    .child(format!("{old_label} → {new_label} · {stats}")),
+                            ),
+                    )
+                    .when(busy_label.is_some(), |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(theme::accent()))
+                                .child(busy_label.clone().unwrap_or_default()),
+                        )
+                    })
+                    .when(total > 0, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id("diff-prev")
+                                        .px_1()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .text_color(rgba(theme::muted()))
+                                        .cursor_pointer()
+                                        .hover(|style| {
+                                            style
+                                                .bg(rgba(theme::hover()))
+                                                .text_color(rgba(theme::text()))
+                                        })
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.diff_nav(-1, cx);
+                                        }))
+                                        .child("↑"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(52.0))
+                                        .text_center()
+                                        .text_xs()
+                                        .text_color(rgba(theme::text_secondary()))
+                                        .child(format!("{current} / {total}")),
+                                )
+                                .child(
+                                    div()
+                                        .id("diff-next")
+                                        .px_1()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .text_color(rgba(theme::muted()))
+                                        .cursor_pointer()
+                                        .hover(|style| {
+                                            style
+                                                .bg(rgba(theme::hover()))
+                                                .text_color(rgba(theme::text()))
+                                        })
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.diff_nav(1, cx);
+                                        }))
+                                        .child("↓"),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("diff-discard")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(rgba(theme::danger()))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgba(theme::danger_bg())))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.diff_discard(cx);
+                            }))
+                            .child(if staged {
+                                self.tr("Discard staged", "取消暂存并还原")
+                            } else {
+                                self.tr("Discard changes", "取消更改")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("diff-fullscreen")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(rgba(theme::accent()))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgba(theme::accent_bg())))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.editor_fullscreen = !this.editor_fullscreen;
+                                this.focus_editor_pending = true;
+                                cx.notify();
+                            }))
+                            .child(if self.editor_fullscreen {
+                                self.tr("Restore", "还原")
+                            } else {
+                                self.tr("Fullscreen", "全屏")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("diff-close")
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(theme::text())))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.close_open_file(cx);
+                            }))
+                            .child("×"),
+                    ),
+            )
+            .when(error.is_some(), |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(rgba(theme::danger_text()))
+                        .bg(rgba(theme::danger_bg()))
+                        .child(error.clone().unwrap_or_default()),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Side-by-side body: a column header plus a scroll area whose direct
+    /// children are diff rows and one collapsible child per unchanged gap.
+    fn render_diff_body(&self, view: &Rc<RefCell<DiffView>>, cx: &mut Context<Self>) -> AnyElement {
+        let borrowed = view.borrow();
+        let diff = &borrowed.diff;
+        let tab_index = self.active_editor;
+        let staged = diff.staged;
+        let old_label = if diff.old_exists {
+            if staged {
+                self.tr("HEAD", "HEAD")
+            } else {
+                self.tr("Index", "暂存区")
+            }
+        } else {
+            self.tr("(empty)", "（空）")
+        };
+        let new_label = if diff.new_exists {
+            if staged {
+                self.tr("Index", "暂存区")
+            } else {
+                self.tr("Working tree", "工作区")
+            }
+        } else {
+            self.tr("(deleted)", "（已删除）")
+        };
+
+        if diff.binary {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(rgba(theme::muted()))
+                .child(self.tr(
+                    "binary or non-UTF-8 file; no side-by-side diff",
+                    "二进制或非 UTF-8 文件，无法并排对比",
+                ))
+                .into_any_element();
+        }
+        if diff.truncated {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(rgba(theme::warn()))
+                .child(self.tr(
+                    "file is too large for a side-by-side diff",
+                    "文件过大，无法并排对比",
+                ))
+                .into_any_element();
+        }
+        if diff.hunks.is_empty() {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(rgba(theme::muted()))
+                .child(self.tr("no textual changes", "没有文本更改"))
+                .into_any_element();
+        }
+
+        let column_header = div()
+            .flex()
+            .h(px(22.0))
+            .flex_shrink_0()
+            .items_center()
+            .border_b_1()
+            .border_color(rgba(theme::border()))
+            .bg(rgba(theme::panel_alt()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .px_2()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(old_label),
+            )
+            .child(div().w(px(24.0)).flex_shrink_0())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .px_2()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(new_label),
+            );
+
+        let mut children: Vec<AnyElement> = Vec::new();
+        for (hunk_index, hunk) in diff.hunks.iter().enumerate() {
+            if hunk_index > 0 {
+                let previous = &diff.hunks[hunk_index - 1];
+                children.push(self.render_diff_gap(view, diff, hunk_index - 1, previous, hunk, cx));
+            }
+            for row_index in hunk.first_row..hunk.last_row {
+                let row = &diff.rows[row_index];
+                let show_revert = row_index == hunk.first_change_row;
+                children.push(self.render_diff_row(
+                    row,
+                    tab_index,
+                    show_revert.then_some(hunk_index),
+                    cx,
+                ));
+            }
+        }
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(column_header)
+            .child(
+                div()
+                    .id("diff-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.editor_scroll)
+                    .track_focus(&self.editor_focus)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, window, _cx| {
+                            window.focus(&this.editor_focus);
+                            this.focus_editor_pending = false;
+                        }),
+                    )
+                    .on_key_down(cx.listener(Self::editor_key))
+                    .font_family(TERMINAL_FONT_FAMILY)
+                    .flex()
+                    .flex_col()
+                    .children(children),
+            )
+            .into_any_element()
+    }
+
+    fn render_diff_row(
+        &self,
+        row: &DiffRow,
+        tab_index: usize,
+        revert_hunk: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let removed = matches!(row.kind, DiffRowKind::Removed | DiffRowKind::Modified);
+        let added = matches!(row.kind, DiffRowKind::Added | DiffRowKind::Modified);
+        let left_color = if removed {
+            theme::danger_text()
+        } else {
+            theme::text_secondary()
+        };
+        let right_color = if added {
+            theme::success_text()
+        } else {
+            theme::text_secondary()
+        };
+        let left_bg = removed.then(|| theme::diff_removed_bg());
+        let right_bg = added.then(|| theme::diff_added_bg());
+
+        let left = div()
+            .flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .overflow_hidden()
+            .when_some(left_bg, |this, color| this.bg(rgba(color)))
+            .child(diff_gutter(row.old_line, removed))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(rgba(left_color))
+                    .child(row.old_text.clone().unwrap_or_default()),
+            );
+        let right = div()
+            .flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .overflow_hidden()
+            .when_some(right_bg, |this, color| this.bg(rgba(color)))
+            .child(diff_gutter(row.new_line, added))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(rgba(right_color))
+                    .child(row.new_text.clone().unwrap_or_default()),
+            );
+
+        let middle = match revert_hunk {
+            Some(hunk_index) => div()
+                .id(SharedString::from(format!(
+                    "diff-revert-{tab_index}-{hunk_index}"
+                )))
+                .w(px(24.0))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(rgba(theme::accent()))
+                .cursor_pointer()
+                .hover(|style| style.text_color(rgba(theme::danger())))
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.diff_revert_hunk(tab_index, hunk_index, cx);
+                }))
+                .child("→")
+                .into_any_element(),
+            None => div()
+                .w(px(24.0))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().w(px(1.0)).h_full().bg(rgba(theme::border_soft())))
+                .into_any_element(),
+        };
+
+        div()
+            .flex()
+            .h(px(18.0))
+            .flex_shrink_0()
+            .w_full()
+            .child(left)
+            .child(middle)
+            .child(right)
+            .into_any_element()
+    }
+
+    /// A collapsed "N unchanged lines" bar, expandable into real context rows.
+    fn render_diff_gap(
+        &self,
+        view: &Rc<RefCell<DiffView>>,
+        diff: &FileDiff,
+        gap_index: usize,
+        previous: &DiffHunk,
+        next: &DiffHunk,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let old_start = previous.old_start + previous.old_len;
+        let new_start = previous.new_start + previous.new_len;
+        let count = next.old_start.saturating_sub(old_start);
+        if count == 0 {
+            return div().into_any_element();
+        }
+        let expanded = view.borrow().expanded_gaps.contains(&gap_index);
+        let gap_view = view.clone();
+        let label = if expanded {
+            format!("⌃ {} {}", count, self.tr("unchanged lines", "行未更改"))
+        } else {
+            format!("⋯ {} {}", count, self.tr("unchanged lines", "行未更改"))
+        };
+        let mut lines: Vec<AnyElement> = Vec::new();
+        if expanded {
+            for offset in 0..count {
+                let old_line = old_start + offset;
+                let new_line = new_start + offset;
+                lines.push(diff_context_row(
+                    old_line + 1,
+                    new_line + 1,
+                    diff.old_lines.get(old_line),
+                    diff.new_lines.get(new_line),
+                ));
+            }
+        }
+        div()
+            .id(SharedString::from(format!("diff-gap-{gap_index}")))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id(SharedString::from(format!("diff-gap-toggle-{gap_index}")))
+                    .h(px(20.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .bg(rgba(theme::panel_alt()))
+                    .border_b_1()
+                    .border_t_1()
+                    .border_color(rgba(theme::border_soft()))
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(move |_this, _event, _window, cx| {
+                        let mut borrowed = gap_view.borrow_mut();
+                        if !borrowed.expanded_gaps.remove(&gap_index) {
+                            borrowed.expanded_gaps.insert(gap_index);
+                        }
+                        drop(borrowed);
+                        cx.notify();
+                    }))
+                    .child(label),
+            )
+            .children(lines)
             .into_any_element()
     }
 
@@ -9641,6 +11906,8 @@ impl HiveApp {
         let trust_new = self.ssh.trust_new;
         let busy = self.ssh.busy;
         let error = self.ssh.error.clone();
+        let saved_section = self.ssh_saved_section(cx);
+        let password_hint = self.ssh_password_hint(cx);
 
         let auth_field = if use_key {
             div()
@@ -9670,7 +11937,7 @@ impl HiveApp {
         };
 
         let panel = div()
-            .w(px(480.0))
+            .w(px(520.0))
             .rounded_lg()
             .bg(rgba(theme::panel()))
             .border_1()
@@ -9695,6 +11962,7 @@ impl HiveApp {
                         "远程 shell 与本地会话使用同一套终端内核。",
                     )),
             )
+            .child(saved_section)
             .child(
                 div()
                     .flex()
@@ -9748,6 +12016,7 @@ impl HiveApp {
                     )),
             )
             .child(auth_field)
+            .child(password_hint)
             .child(
                 div()
                     .id("trust-new-host")
@@ -9809,7 +12078,7 @@ impl HiveApp {
                             .cursor_pointer()
                             .hover(|style| style.bg(rgba(theme::hover_strong())))
                             .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.show_ssh = false;
+                                this.close_ssh(cx);
                                 cx.notify();
                             }))
                             .child(self.tr("Cancel", "取消")),
@@ -10019,6 +12288,7 @@ impl HiveApp {
             return div().into_any_element();
         };
         let error = self.workspace_error.clone();
+        let recent_section = self.workspace_recent_section(cx);
         div()
             .absolute()
             .top_0()
@@ -10030,7 +12300,7 @@ impl HiveApp {
             .bg(theme::overlay())
             .child(
                 div()
-                    .w(px(520.0))
+                    .w(px(560.0))
                     .rounded_lg()
                     .bg(rgba(theme::panel()))
                     .border_1()
@@ -10045,11 +12315,13 @@ impl HiveApp {
                             .font_weight(gpui::FontWeight::BOLD)
                             .child(self.tr("Add workspace", "添加工作区")),
                     )
-                    .child(div().text_xs().text_color(rgba(theme::muted())).child(
-                        "A workspace is a local folder. New shells and the file tree start here.",
-                    ))
+                    .child(div().text_xs().text_color(rgba(theme::muted())).child(self.tr(
+                        "A workspace is a local folder. Recent local folders and SSH sessions are listed below.",
+                        "工作区是本地目录。下面可以快速选择最近打开的本机目录或 SSH 会话。",
+                    )))
                     .child(field_label_string(self.tr("FOLDER", "目录")))
                     .child(input)
+                    .child(recent_section)
                     .when(error.is_some(), |this| {
                         this.child(
                             div()
@@ -10204,7 +12476,7 @@ impl HiveApp {
                                     .on_click(cx.listener(|this, _event, window, cx| {
                                         this.confirm_remove_workspace(window, cx);
                                     }))
-                                    .child(self.tr("Close workspace", "关闭工作区")),
+                                    .child(self.tr("Close", "关闭")),
                             ),
                     ),
             )
@@ -10321,7 +12593,7 @@ impl HiveApp {
                     .items_center()
                     .gap_2()
                     .window_control_area(WindowControlArea::Drag)
-                    .child(div().size(px(6.0)).rounded_full().bg(rgba(theme::accent())))
+                    .child(img(TITLEBAR_LOGO.clone()).flex_shrink_0().size(px(16.0)))
                     .child(
                         div()
                             .text_sm()
@@ -10527,6 +12799,8 @@ impl Render for HiveApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.remember_window_size(window);
         self.sync_palette(cx);
+        self.sync_file_search(cx);
+        self.sync_find(cx);
         let (root_width, root_height) = logical_window_size(window);
         if let Some(pane_id) = self.focus_pending.take() {
             if let Some(pane) = self.panes.get(&pane_id) {
@@ -10686,6 +12960,95 @@ fn logical_window_size(window: &Window) -> (f32, f32) {
     (f32::from(size.width), f32::from(size.height))
 }
 
+/// Child index of a hunk's first row in the diff scroll container. Every gap
+/// between hunks is a single child, no matter how many context lines it shows,
+/// and every hunk row is a direct child.
+fn diff_hunk_child_index(diff: &FileDiff, hunk: usize) -> usize {
+    let mut index = 0usize;
+    for (position, entry) in diff.hunks.iter().enumerate() {
+        if position > 0 {
+            index += 1;
+        }
+        if position == hunk {
+            return index;
+        }
+        index += entry.last_row - entry.first_row;
+    }
+    index
+}
+
+fn diff_gutter(line: Option<usize>, changed: bool) -> AnyElement {
+    div()
+        .w(px(38.0))
+        .flex_shrink_0()
+        .pr_1()
+        .text_right()
+        .text_xs()
+        .text_color(rgba(if changed {
+            theme::text_secondary()
+        } else {
+            theme::dim()
+        }))
+        .child(line.map(|line| line.to_string()).unwrap_or_default())
+        .into_any_element()
+}
+
+fn diff_cell_text(text: Option<&String>, color: u32) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_xs()
+        .text_color(rgba(color))
+        .child(text.cloned().unwrap_or_default())
+        .into_any_element()
+}
+
+fn diff_context_row(
+    old_line: usize,
+    new_line: usize,
+    old_text: Option<&String>,
+    new_text: Option<&String>,
+) -> AnyElement {
+    div()
+        .flex()
+        .h(px(18.0))
+        .flex_shrink_0()
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .overflow_hidden()
+                .child(diff_gutter(Some(old_line), false))
+                .child(diff_cell_text(old_text, theme::text_secondary())),
+        )
+        .child(
+            div()
+                .w(px(24.0))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().w(px(1.0)).h_full().bg(rgba(theme::border_soft()))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .overflow_hidden()
+                .child(diff_gutter(Some(new_line), false))
+                .child(diff_cell_text(new_text, theme::text_secondary())),
+        )
+        .into_any_element()
+}
+
 fn rgba(hex: u32) -> Rgba {
     rgb(hex)
 }
@@ -10838,6 +13201,79 @@ fn shq(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// Whether `git show <rev>:<path>` failed only because the path does not exist
+/// on that side of the diff (a newly added or deleted file).
+fn remote_show_missing(stderr: &str) -> bool {
+    stderr.contains("does not exist")
+        || stderr.contains("exists on disk, but not in")
+        || stderr.contains("unknown revision")
+        || stderr.contains("not in the working tree")
+}
+
+/// Parse the combined `find`/`grep` output from a remote search. Returns
+/// `None` when the command never reached the marker, which means the remote
+/// shell failed before running the searches.
+fn parse_remote_file_search(query: &str, output: &str) -> Option<(Vec<FileSearchHit>, bool)> {
+    let (names_text, content_text) = output.split_once("__HIVE_FILE_SEARCH__")?;
+    let name_lines: Vec<&str> = names_text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let content_lines: Vec<&str> = content_text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    let mut files = Vec::new();
+    for line in name_lines.iter().take(1500) {
+        let Some(path) = line.strip_prefix("./") else {
+            continue;
+        };
+        if path_is_hidden(path) {
+            continue;
+        }
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if let Some(score) = fuzzy_file_score(query, name, path) {
+            files.push((score, path.to_string(), name.to_string()));
+        }
+    }
+    files.sort_by_key(|(score, _, _)| *score);
+
+    let mut hits: Vec<FileSearchHit> = files
+        .into_iter()
+        .take(40)
+        .map(|(_, path, name)| FileSearchHit::File { path, name })
+        .collect();
+    for line in content_lines.iter().take(60) {
+        let mut parts = line.splitn(3, ':');
+        let Some(path) = parts.next() else {
+            continue;
+        };
+        let Some(line_number) = parts.next() else {
+            continue;
+        };
+        let path = path.trim_start_matches("./");
+        let Ok(line_number) = line_number.parse::<usize>() else {
+            continue;
+        };
+        if path.is_empty() || path_is_hidden(path) {
+            continue;
+        }
+        hits.push(FileSearchHit::Content {
+            path: path.to_string(),
+            line: line_number,
+            preview: parts.next().unwrap_or("").trim_end().to_string(),
+        });
+    }
+    Some((hits, name_lines.len() >= 1500 || content_lines.len() >= 60))
+}
+
+fn path_is_hidden(path: &str) -> bool {
+    path.split('/').any(|part| part.starts_with('.'))
+}
+
 fn format_shortcut(keystroke: &gpui::Keystroke) -> String {
     let mut parts = Vec::new();
     if keystroke.modifiers.control || keystroke.modifiers.platform {
@@ -10957,6 +13393,7 @@ fn replace_editor_text(
     file.text.replace_range(start..end, text);
     file.cursor = start + text.len();
     file.error = None;
+    file.version = file.version.wrapping_add(1);
     // A composition that commits nothing (cancelled candidate, empty result)
     // must not leave its start snapshot behind: Ctrl+Z would appear to do
     // nothing until the stale entry was consumed.
@@ -10990,6 +13427,7 @@ fn undo_edit(file: &mut OpenFile) {
     file.text = text;
     file.cursor = cursor.min(file.text.len());
     file.error = None;
+    file.version = file.version.wrapping_add(1);
 }
 
 fn redo_edit(file: &mut OpenFile) {
@@ -11000,6 +13438,7 @@ fn redo_edit(file: &mut OpenFile) {
     file.text = text;
     file.cursor = cursor.min(file.text.len());
     file.error = None;
+    file.version = file.version.wrapping_add(1);
 }
 
 fn line_offset(text: &str, line: usize) -> usize {
@@ -11356,9 +13795,11 @@ mod tests {
             remote: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            version: 0,
             preview: false,
             image_zoom: None,
             image_pan: Point::default(),
+            diff: None,
         }
     }
 
@@ -11429,6 +13870,36 @@ mod tests {
         assert!(toggle_workspace_fold(&mut collapsed, "one"));
         assert!(!collapsed.contains("one"));
         assert!(collapsed.contains("two"));
+    }
+
+    #[test]
+    fn remote_file_search_splits_names_from_content() {
+        let output =
+            "./src/main.rs\n./README.md\n__HIVE_FILE_SEARCH__\n./src/main.rs:3:fn main() {}\n";
+        let (hits, truncated) = parse_remote_file_search("main", output).unwrap();
+        assert!(!truncated);
+        assert_eq!(hits.len(), 2);
+        match &hits[0] {
+            FileSearchHit::File { path, name } => {
+                assert_eq!(path, "src/main.rs");
+                assert_eq!(name, "main.rs");
+            }
+            other => panic!("expected a file hit, got {other:?}"),
+        }
+        match &hits[1] {
+            FileSearchHit::Content {
+                path,
+                line,
+                preview,
+            } => {
+                assert_eq!(path, "src/main.rs");
+                assert_eq!(*line, 3);
+                assert_eq!(preview, "fn main() {}");
+            }
+            other => panic!("expected a content hit, got {other:?}"),
+        }
+
+        assert!(parse_remote_file_search("main", "find: not found").is_none());
     }
 
     #[test]

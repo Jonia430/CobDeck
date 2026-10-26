@@ -9,9 +9,11 @@ members = [
     "crates/hive-layout",
     "crates/hive-remote",
     "crates/hive-search",
-    "crates/hive-term",
+    "crates/hive-secret",
     "crates/hive-session",
     "crates/hive-ssh",
+    "crates/hive-connections",
+    "crates/hive-term",
     "crates/hive-workspace",
 ]
 
@@ -50,6 +52,8 @@ hive-fs = { path = "crates/hive-fs" }
 hive-git = { path = "crates/hive-git" }
 hive-search = { path = "crates/hive-search" }
 hive-remote = { path = "crates/hive-remote" }
+hive-secret = { path = "crates/hive-secret" }
+hive-connections = { path = "crates/hive-connections" }
 
 [profile.dev]
 opt-level = 1

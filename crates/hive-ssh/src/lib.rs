@@ -143,6 +143,9 @@ impl client::Handler for ClientHandler {
 pub struct SshSession {
     pub terminal: SessionHandle,
     pub control: SshControl,
+    /// Peer address resolved for this connection. Used only for display, so
+    /// reconnecting to the same account later keeps the `(ip)` suffix stable.
+    pub remote_ip: Option<String>,
 }
 
 #[derive(Clone)]
@@ -422,6 +425,7 @@ pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
         nodelay: true,
         ..Default::default()
     });
+    let remote_ip = resolve_remote_ip(&config.host, config.port).await;
 
     let mut session = client::connect(ssh_config, (config.host.as_str(), config.port), handler)
         .await
@@ -465,7 +469,26 @@ pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
     Ok(SshSession {
         terminal: handle,
         control,
+        remote_ip,
     })
+}
+
+/// Best-effort peer address for the UI. The transport still connects with the
+/// configured hostname so DNS failover and `known_hosts` checking keep their
+/// usual semantics; this value is metadata only.
+async fn resolve_remote_ip(host: &str, port: u16) -> Option<String> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Some(ip.to_string());
+    }
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .next()
+    .map(|address| address.ip().to_string())
 }
 
 async fn authenticate(

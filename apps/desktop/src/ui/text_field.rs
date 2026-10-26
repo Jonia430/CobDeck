@@ -1,25 +1,90 @@
 //! A small single-line text field, enough for dialogs and forms.
+//!
+//! Every input in the app (workspace rename, git commit message, palette,
+//! search bars, find/replace) is this widget, so caret and selection behaviour
+//! only has to be implemented once: `Ctrl+A` selects everything, arrows move
+//! the caret (and collapse a selection), `Shift+arrows` extend it, and typing /
+//! pasting replaces the selection.
 
 use std::ops::Range;
 
 use gpui::prelude::*;
 use gpui::{
-    Bounds, Context, CursorStyle, ElementInputHandler, EntityInputHandler, FocusHandle,
-    KeyDownEvent, MouseButton, Pixels, Point, Render, SharedString, UTF16Selection, Window, canvas,
-    div, px,
+    Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, EntityInputHandler,
+    FocusHandle, KeyDownEvent, MouseButton, Pixels, Point, Render, SharedString, UTF16Selection,
+    Window, canvas, div, px,
 };
 
 use crate::theme;
+
+/// One step of the input's undo history.
+#[derive(Clone, Debug, PartialEq)]
+struct EditSnapshot {
+    value: String,
+    caret: usize,
+    anchor: Option<usize>,
+}
+
+/// Undo/redo for a single-line input. Typing runs merge into one step so
+/// `Ctrl+Z` removes the whole run instead of one character at a time.
+#[derive(Default)]
+struct EditHistory {
+    undo: Vec<EditSnapshot>,
+    redo: Vec<EditSnapshot>,
+}
+
+impl EditHistory {
+    /// Remember `snapshot`. `merge` extends the previous step (the next
+    /// character of the same typing run) instead of pushing a new one.
+    fn record(&mut self, snapshot: EditSnapshot, merge: bool) {
+        if merge && !self.undo.is_empty() {
+            return;
+        }
+        self.redo.clear();
+        if self.undo.last() == Some(&snapshot) {
+            return;
+        }
+        self.undo.push(snapshot);
+        if self.undo.len() > MAX_HISTORY {
+            self.undo.remove(0);
+        }
+    }
+
+    fn undo(&mut self, current: EditSnapshot) -> Option<EditSnapshot> {
+        let previous = self.undo.pop()?;
+        self.redo.push(current);
+        if self.redo.len() > MAX_HISTORY {
+            self.redo.remove(0);
+        }
+        Some(previous)
+    }
+
+    fn redo(&mut self, current: EditSnapshot) -> Option<EditSnapshot> {
+        let next = self.redo.pop()?;
+        self.undo.push(current);
+        if self.undo.len() > MAX_HISTORY {
+            self.undo.remove(0);
+        }
+        Some(next)
+    }
+}
+
+const MAX_HISTORY: usize = 100;
 
 pub struct TextField {
     value: String,
     placeholder: SharedString,
     masked: bool,
     focus: FocusHandle,
-    /// Treat the initial value as selected: the first edit replaces it.
-    select_all_on_type: bool,
+    /// Caret position as a byte offset into `value`, always on a char boundary.
+    caret: usize,
+    /// The other end of the selection; `Some` only while a selection is active.
+    anchor: Option<usize>,
     /// UTF-8 byte range currently owned by the IME composition.
     marked_range: Option<Range<usize>>,
+    history: EditHistory,
+    /// The last edit was a typed character, so the next one joins its undo step.
+    typing: bool,
 }
 
 impl TextField {
@@ -29,28 +94,26 @@ impl TextField {
         masked: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        let value = value.into();
+        let caret = value.len();
         Self {
-            value: value.into(),
+            value,
             placeholder: placeholder.into(),
             masked,
             focus: cx.focus_handle(),
-            select_all_on_type: false,
+            caret,
+            anchor: None,
             marked_range: None,
+            history: EditHistory::default(),
+            typing: false,
         }
     }
 
     /// Pre-select the initial value so typing replaces it, like a rename box.
     pub fn select_all_on_type(mut self) -> Self {
-        self.select_all_on_type = true;
+        self.anchor = Some(0);
+        self.caret = self.value.len();
         self
-    }
-
-    fn begin_edit(&mut self) {
-        self.marked_range = None;
-        if self.select_all_on_type {
-            self.value.clear();
-            self.select_all_on_type = false;
-        }
     }
 
     pub fn value(&self) -> &str {
@@ -59,8 +122,23 @@ impl TextField {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.value.clear();
+        self.caret = 0;
+        self.anchor = None;
         self.marked_range = None;
-        self.select_all_on_type = false;
+        self.history = EditHistory::default();
+        self.typing = false;
+        cx.notify();
+    }
+
+    /// Replace the whole value, for example when a saved SSH profile is picked.
+    /// The caret goes to the end and the undo history starts clean.
+    pub fn set_value(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
+        self.value = value.into();
+        self.caret = self.value.len();
+        self.anchor = None;
+        self.marked_range = None;
+        self.history = EditHistory::default();
+        self.typing = false;
         cx.notify();
     }
 
@@ -68,11 +146,135 @@ impl TextField {
         window.focus(&self.focus);
     }
 
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+    }
+
+    fn snapshot(&self) -> EditSnapshot {
+        EditSnapshot {
+            value: self.value.clone(),
+            caret: self.caret,
+            anchor: self.anchor,
+        }
+    }
+
+    fn restore(&mut self, snapshot: EditSnapshot) {
+        self.value = snapshot.value;
+        self.caret = snapshot.caret.min(self.value.len());
+        self.anchor = snapshot.anchor.map(|anchor| anchor.min(self.value.len()));
+        self.marked_range = None;
+        self.typing = false;
+    }
+
+    fn undo_step(&mut self) -> bool {
+        let current = self.snapshot();
+        let Some(previous) = self.history.undo(current) else {
+            return false;
+        };
+        self.restore(previous);
+        true
+    }
+
+    fn redo_step(&mut self) -> bool {
+        let current = self.snapshot();
+        let Some(next) = self.history.redo(current) else {
+            return false;
+        };
+        self.restore(next);
+        true
+    }
+
+    /// The selected byte range, if the caret and the anchor differ.
+    fn selection(&self) -> Option<Range<usize>> {
+        let anchor = self.anchor?;
+        let (start, end) = if anchor <= self.caret {
+            (anchor, self.caret)
+        } else {
+            (self.caret, anchor)
+        };
+        (start < end).then_some(start..end)
+    }
+
+    fn select_all(&mut self) {
+        self.anchor = Some(0);
+        self.caret = self.value.len();
+        self.typing = false;
+    }
+
+    fn set_caret(&mut self, caret: usize, extend: bool) {
+        let caret = floor_char_boundary(&self.value, caret);
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.caret);
+            }
+        } else {
+            self.anchor = None;
+        }
+        self.caret = caret;
+        self.typing = false;
+    }
+
+    fn prev_boundary(text: &str, offset: usize) -> usize {
+        text[..floor_char_boundary(text, offset)]
+            .char_indices()
+            .next_back()
+            .map(|(index, _)| index)
+            .unwrap_or(0)
+    }
+
+    fn next_boundary(text: &str, offset: usize) -> usize {
+        let offset = floor_char_boundary(text, offset);
+        text[offset..]
+            .chars()
+            .next()
+            .map(|ch| offset + ch.len_utf8())
+            .unwrap_or(offset)
+    }
+
+    /// Replace `range` and leave the caret after the inserted text.
     fn replace_range(&mut self, range: Range<usize>, text: &str) -> usize {
         let start = range.start.min(self.value.len());
-        let end = range.end.min(self.value.len());
+        let end = range.end.min(self.value.len()).max(start);
         self.value.replace_range(start..end, text);
-        start + text.len()
+        self.anchor = None;
+        self.caret = start + text.len();
+        self.caret
+    }
+
+    /// Insert text over the selection. `typed` marks a single typed character,
+    /// which extends the current undo step instead of starting a new one.
+    fn insert(&mut self, text: &str, typed: bool) {
+        let range = self.selection().unwrap_or_else(|| self.caret..self.caret);
+        self.history.record(self.snapshot(), typed && self.typing);
+        self.replace_range(range, text);
+        self.typing = typed;
+    }
+
+    fn delete_backward(&mut self) -> bool {
+        let range = self.selection().unwrap_or_else(|| {
+            let start = Self::prev_boundary(&self.value, self.caret);
+            start..self.caret
+        });
+        if range.is_empty() {
+            return false;
+        }
+        self.history.record(self.snapshot(), false);
+        self.replace_range(range, "");
+        self.typing = false;
+        true
+    }
+
+    fn delete_forward(&mut self) -> bool {
+        let range = self
+            .selection()
+            .unwrap_or_else(|| self.caret..Self::next_boundary(&self.value, self.caret));
+        if range.is_empty() {
+            return false;
+        }
+        self.history.record(self.snapshot(), false);
+        self.replace_range(range, "");
+        self.typing = false;
+        true
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -82,39 +284,99 @@ impl TextField {
             return;
         }
         let keystroke = &event.keystroke;
+        let shift = keystroke.modifiers.shift;
         if keystroke.modifiers.control || keystroke.modifiers.platform {
-            if keystroke.key == "v" {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.begin_edit();
-                    self.value.push_str(&text);
-                    cx.notify();
+            match keystroke.key.as_str() {
+                "a" => self.select_all(),
+                "c" => {
+                    if let Some(selection) = self.selection() {
+                        let text = self.value[selection].to_string();
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
                 }
-                cx.stop_propagation();
+                "x" => {
+                    if let Some(selection) = self.selection() {
+                        let text = self.value[selection.clone()].to_string();
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        self.history.record(self.snapshot(), false);
+                        self.replace_range(selection, "");
+                        self.typing = false;
+                    }
+                }
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        // Single-line: line breaks from the clipboard become spaces.
+                        let text = text.replace(['\r', '\n'], " ");
+                        self.insert(&text, false);
+                    }
+                }
+                "z" if shift => {
+                    self.redo_step();
+                }
+                "z" => {
+                    self.undo_step();
+                }
+                "y" => {
+                    self.redo_step();
+                }
+                _ => return,
             }
+            cx.notify();
+            cx.stop_propagation();
             return;
         }
         if keystroke.modifiers.alt {
             return;
         }
-
         match keystroke.key.as_str() {
-            "backspace" => {
-                if self.select_all_on_type {
-                    self.begin_edit();
-                } else {
-                    self.value.pop();
+            "left" => {
+                if !shift {
+                    if let Some(selection) = self.selection() {
+                        self.caret = selection.start;
+                        self.anchor = None;
+                        self.typing = false;
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
                 }
-                cx.stop_propagation();
-                cx.notify();
+                let target = Self::prev_boundary(&self.value, self.caret);
+                self.set_caret(target, shift);
+            }
+            "right" => {
+                if !shift {
+                    if let Some(selection) = self.selection() {
+                        self.caret = selection.end;
+                        self.anchor = None;
+                        self.typing = false;
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                let target = Self::next_boundary(&self.value, self.caret);
+                self.set_caret(target, shift);
+            }
+            "home" => self.set_caret(0, shift),
+            "end" => self.set_caret(self.value.len(), shift),
+            "backspace" => {
+                self.delete_backward();
+            }
+            "delete" => {
+                self.delete_forward();
             }
             "enter" | "tab" | "escape" => {
                 // Leave navigation to the surrounding view.
+                return;
             }
             _ => {
                 // Printable characters arrive through WM_CHAR and the input
                 // handler, which also handles IME composition.
+                return;
             }
         }
+        cx.notify();
+        cx.stop_propagation();
     }
 }
 
@@ -148,6 +410,13 @@ fn byte_to_utf16(text: &str, offset: usize) -> usize {
     utf16_len(&text[..floor_char_boundary(text, offset)])
 }
 
+fn text_span(color: u32, text: &str) -> gpui::AnyElement {
+    div()
+        .text_color(gpui::rgb(color))
+        .child(text.to_string())
+        .into_any_element()
+}
+
 impl EntityInputHandler for TextField {
     fn text_for_range(
         &mut self,
@@ -168,18 +437,19 @@ impl EntityInputHandler for TextField {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let len = utf16_len(&self.value);
-        if self.select_all_on_type && len > 0 {
-            Some(UTF16Selection {
-                range: 0..len,
+        let caret = floor_char_boundary(&self.value, self.caret);
+        let Some(selection) = self.selection() else {
+            let caret = byte_to_utf16(&self.value, caret);
+            return Some(UTF16Selection {
+                range: caret..caret,
                 reversed: false,
-            })
-        } else {
-            Some(UTF16Selection {
-                range: len..len,
-                reversed: false,
-            })
-        }
+            });
+        };
+        Some(UTF16Selection {
+            range: byte_to_utf16(&self.value, selection.start)
+                ..byte_to_utf16(&self.value, selection.end),
+            reversed: caret == selection.start,
+        })
     }
 
     fn marked_text_range(
@@ -205,16 +475,22 @@ impl EntityInputHandler for TextField {
         cx: &mut Context<Self>,
     ) {
         let marked = self.marked_range.take();
-        if range_utf16.is_none() && marked.is_none() && self.select_all_on_type {
-            self.value.clear();
-            self.select_all_on_type = false;
-        }
+        let composing = marked.is_some();
+        let platform_character = range_utf16.is_none();
         let range = range_utf16
             .map(|range| {
                 utf16_to_byte(&self.value, range.start)..utf16_to_byte(&self.value, range.end)
             })
             .or(marked)
-            .unwrap_or(self.value.len()..self.value.len());
+            .or_else(|| self.selection())
+            .unwrap_or(self.caret..self.caret);
+        // A composition is committed here; its pre-composition snapshot was
+        // already taken by the first `replace_and_mark_text_in_range`.
+        if !composing {
+            let typed = platform_character && range.is_empty() && text.chars().count() == 1;
+            self.history.record(self.snapshot(), typed && self.typing);
+            self.typing = typed;
+        }
         self.replace_range(range, text);
         cx.notify();
     }
@@ -228,18 +504,22 @@ impl EntityInputHandler for TextField {
         cx: &mut Context<Self>,
     ) {
         let marked = self.marked_range.take();
-        if range_utf16.is_none() && marked.is_none() && self.select_all_on_type {
-            self.value.clear();
-            self.select_all_on_type = false;
-        }
+        let starting = marked.is_none();
         let range = range_utf16
             .map(|range| {
                 utf16_to_byte(&self.value, range.start)..utf16_to_byte(&self.value, range.end)
             })
             .or(marked)
-            .unwrap_or(self.value.len()..self.value.len());
+            .or_else(|| self.selection())
+            .unwrap_or(self.caret..self.caret);
+        // Only the first update of a composition records history: the rest are
+        // intermediate spellings of the same word.
+        if starting {
+            self.history.record(self.snapshot(), false);
+        }
         let end = self.replace_range(range.clone(), new_text);
         self.marked_range = Some(range.start..end);
+        self.typing = false;
         cx.notify();
     }
 
@@ -259,33 +539,76 @@ impl EntityInputHandler for TextField {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(utf16_len(&self.value))
+        Some(byte_to_utf16(&self.value, self.caret))
     }
 }
 
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
-        let selected = focused && self.select_all_on_type && !self.value.is_empty();
+        let empty = self.value.is_empty();
         let composing = self.marked_range.is_some();
-        let display = if self.value.is_empty() {
-            if focused {
-                "▌".to_string()
-            } else {
-                self.placeholder.to_string()
-            }
-        } else if self.masked {
-            format!("{}▌", "•".repeat(self.value.chars().count()))
-        } else if selected {
-            self.value.clone()
-        } else if composing {
-            self.value.clone()
-        } else if focused {
-            format!("{}▌", self.value)
+        let color = if empty && !focused {
+            theme::faint()
         } else {
-            self.value.clone()
+            theme::text()
         };
-        let empty = self.value.is_empty() && !focused;
+        let caret = || {
+            div()
+                .w(px(2.0))
+                .h(px(15.0))
+                .flex_shrink_0()
+                .bg(gpui::rgb(theme::accent()))
+                .into_any_element()
+        };
+
+        let mut content = div().flex().items_center().text_sm();
+        if self.masked {
+            // Never reveal a password, even when it is selected.
+            content = content.child(text_span(color, &"•".repeat(self.value.chars().count())));
+            if focused {
+                content = content.child(caret());
+            }
+        } else if self.value.is_empty() {
+            if focused {
+                content = content.child(caret());
+            } else {
+                content = content.child(text_span(color, &self.placeholder));
+            }
+        } else if focused {
+            match self.selection() {
+                Some(selection) => {
+                    let caret_at_start = self.caret <= selection.start;
+                    content = content.child(text_span(color, &self.value[..selection.start]));
+                    if caret_at_start {
+                        content = content.child(caret());
+                    }
+                    content = content.child(
+                        div()
+                            .bg(gpui::rgb(theme::accent_bg()))
+                            .text_color(gpui::rgb(theme::accent()))
+                            .child(self.value[selection.clone()].to_string()),
+                    );
+                    if !caret_at_start {
+                        content = content.child(caret());
+                    }
+                    content = content.child(text_span(color, &self.value[selection.end..]));
+                }
+                None => {
+                    let caret_byte = floor_char_boundary(&self.value, self.caret);
+                    content = content
+                        .child(text_span(color, &self.value[..caret_byte]))
+                        .child(caret())
+                        .child(text_span(color, &self.value[caret_byte..]));
+                }
+            }
+        } else {
+            content = content.child(text_span(color, &self.value));
+        }
+        if composing {
+            content = content.underline();
+        }
+        let empty_value = self.value.is_empty() && !focused;
         let focus = self.focus.clone();
         let entity = cx.entity();
 
@@ -314,18 +637,12 @@ impl Render for TextField {
             )
             .child(
                 div()
-                    .text_sm()
-                    .text_color(gpui::rgb(if empty {
-                        theme::faint()
-                    } else {
-                        theme::text()
-                    }))
-                    .when(selected, |this| {
-                        this.bg(gpui::rgb(theme::accent_bg()))
-                            .text_color(gpui::rgb(theme::accent()))
+                    .flex()
+                    .items_center()
+                    .when(empty_value, |this| {
+                        this.text_color(gpui::rgb(theme::faint()))
                     })
-                    .when(composing, |this| this.underline())
-                    .child(display),
+                    .child(content),
             )
             .child(
                 canvas(
@@ -343,5 +660,81 @@ impl Render for TextField {
                 .left_0()
                 .size_full(),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boundaries_walk_characters_not_bytes() {
+        let text = "a中b";
+        assert_eq!(TextField::prev_boundary(text, text.len()), "a中".len());
+        assert_eq!(TextField::prev_boundary(text, "a".len()), 0);
+        assert_eq!(TextField::next_boundary(text, 0), 1);
+        assert_eq!(TextField::next_boundary(text, 1), "a中".len());
+        assert_eq!(TextField::next_boundary(text, text.len()), text.len());
+    }
+
+    #[test]
+    fn utf16_offsets_round_trip() {
+        let text = "a中b";
+        assert_eq!(utf16_to_byte(text, 0), 0);
+        assert_eq!(utf16_to_byte(text, 1), 1);
+        assert_eq!(utf16_to_byte(text, 2), 4);
+        assert_eq!(byte_to_utf16(text, 4), 2);
+    }
+
+    fn snapshot(value: &str, caret: usize) -> EditSnapshot {
+        EditSnapshot {
+            value: value.to_string(),
+            caret,
+            anchor: None,
+        }
+    }
+
+    #[test]
+    fn history_undoes_a_typing_run_in_one_step() {
+        let mut history = EditHistory::default();
+        // Typing "abc" into an empty field: only the first key pushes a step.
+        history.record(snapshot("", 0), false);
+        history.record(snapshot("a", 1), true);
+        history.record(snapshot("ab", 2), true);
+        assert_eq!(history.undo.len(), 1);
+        assert_eq!(history.undo(snapshot("abc", 3)), Some(snapshot("", 0)));
+        assert_eq!(history.redo(snapshot("", 0)), Some(snapshot("abc", 3)));
+    }
+
+    #[test]
+    fn history_starts_a_new_step_after_a_break() {
+        let mut history = EditHistory::default();
+        history.record(snapshot("", 0), false);
+        history.record(snapshot("a", 1), true);
+        // The caret moved (or a whole word was pasted), so this is its own step.
+        history.record(snapshot("ab", 2), false);
+        assert_eq!(history.undo.len(), 2);
+        assert_eq!(history.undo(snapshot("abc", 3)), Some(snapshot("ab", 2)));
+        assert_eq!(history.undo(snapshot("ab", 2)), Some(snapshot("", 0)));
+    }
+
+    #[test]
+    fn history_drops_redo_after_a_new_edit() {
+        let mut history = EditHistory::default();
+        history.record(snapshot("", 0), false);
+        history.record(snapshot("a", 1), false);
+        assert_eq!(history.undo(snapshot("ab", 2)), Some(snapshot("a", 1)));
+        assert_eq!(history.redo.len(), 1);
+        history.record(snapshot("a", 1), false);
+        assert!(history.redo.is_empty());
+    }
+
+    #[test]
+    fn history_is_bounded() {
+        let mut history = EditHistory::default();
+        for index in 0..(MAX_HISTORY + 20) {
+            history.record(snapshot(&format!("value{index}"), index), false);
+        }
+        assert_eq!(history.undo.len(), MAX_HISTORY);
     }
 }

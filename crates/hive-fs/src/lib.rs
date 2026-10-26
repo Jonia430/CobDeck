@@ -9,7 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
@@ -465,18 +465,46 @@ impl LocalFs {
     }
 
     pub fn find(&self, query: &str, limit: usize) -> Result<Vec<FindHit>, FsError> {
-        let query = query.trim().to_ascii_lowercase();
+        self.find_with(query, limit, None)
+    }
+
+    /// Like [`find`](Self::find), but stops walking after `timeout`. Large
+    /// workspace roots can be entire drives, so callers that search on every
+    /// keystroke need a bounded scan.
+    pub fn find_with_timeout(
+        &self,
+        query: &str,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<Vec<FindHit>, FsError> {
+        self.find_with(query, limit, Some(timeout))
+    }
+
+    fn find_with(
+        &self,
+        query: &str,
+        limit: usize,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<FindHit>, FsError> {
+        let query = query.trim().to_lowercase();
         if query.is_empty() {
             return Ok(Vec::new());
         }
         let limit = limit.clamp(1, 200);
+        let started = Instant::now();
         let mut hits = Vec::new();
         let mut stack = vec![(self.root.clone(), String::new())];
-        while let Some((dir, rel)) = stack.pop() {
+        'walk: while let Some((dir, rel)) = stack.pop() {
+            if timeout.is_some_and(|timeout| started.elapsed() >= timeout) {
+                break;
+            }
             let Ok(read) = fs::read_dir(&dir) else {
                 continue;
             };
             for item in read.flatten() {
+                if timeout.is_some_and(|timeout| started.elapsed() >= timeout) {
+                    break 'walk;
+                }
                 let Ok(file_type) = item.file_type() else {
                     continue;
                 };
@@ -495,24 +523,14 @@ impl LocalFs {
                 if !file_type.is_file() || name.starts_with('.') {
                     continue;
                 }
-                let lower = name.to_ascii_lowercase();
-                let score = if lower == query {
-                    0
-                } else if lower.starts_with(&query) {
-                    1
-                } else if lower.contains(&query) {
-                    2
-                } else if child_rel.to_ascii_lowercase().contains(&query) {
-                    3
-                } else {
+                let Some(score) = fuzzy_file_score(&query, &name, &child_rel) else {
                     continue;
                 };
-                let path_len = child_rel.len() as i32;
                 hits.push(FindHit {
                     path: child_rel,
                     name,
                     kind: EntryKind::File,
-                    score: score * 1000 + path_len,
+                    score,
                 });
             }
         }
@@ -626,6 +644,54 @@ pub fn join_rel(base: &str, name: &str) -> String {
 
 fn is_inside(root: &Path, candidate: &Path) -> bool {
     candidate == root || candidate.strip_prefix(root).is_ok()
+}
+
+/// Score a filename against a case-insensitive fuzzy query. Exact names win
+/// over prefixes, then substrings, then subsequences such as `mnrs` for
+/// `main.rs`. Lower scores sort first; `None` means no match.
+pub fn fuzzy_file_score(query: &str, name: &str, path: &str) -> Option<i32> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return None;
+    }
+    let name = name.to_lowercase();
+    let path = path.to_lowercase();
+    let rank = if name == query {
+        0
+    } else if name.starts_with(&query) {
+        1
+    } else if name.contains(&query) {
+        2
+    } else if let Some(penalty) = subsequence_penalty(&name, &query) {
+        3 + penalty.min(40) as i32
+    } else if path.contains(&query) {
+        100
+    } else if let Some(penalty) = subsequence_penalty(&path, &query) {
+        200 + penalty.min(80) as i32
+    } else {
+        return None;
+    };
+    Some(rank * 1000 + (path.len() as i32).min(999))
+}
+
+fn subsequence_penalty(haystack: &str, needle: &str) -> Option<usize> {
+    let mut chars = haystack.chars().enumerate();
+    let mut previous = None;
+    let mut penalty = 0;
+    for wanted in needle.chars() {
+        loop {
+            let (index, candidate) = chars.next()?;
+            if candidate != wanted {
+                continue;
+            }
+            if let Some(previous) = previous {
+                penalty += index.saturating_sub(previous + 1);
+            }
+            previous = Some(index);
+            break;
+        }
+    }
+    Some(penalty)
 }
 
 fn directory_has_children(path: &Path) -> bool {
@@ -830,6 +896,26 @@ mod tests {
         assert_eq!(hits[0].name, "main.rs");
         let hits = fs.find("rs", 10).unwrap();
         assert!(!hits.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn find_supports_fuzzy_subsequences() {
+        let root = temp_dir("find-fuzzy");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(root.join("README.md"), "").unwrap();
+        let fs = LocalFs::new(&root).unwrap();
+
+        // "mnrs" is not a substring of "main.rs", but its characters appear in
+        // order. The extension is part of the fuzzy match, like VS Code's quick
+        // open.
+        let hits = fs.find("mnrs", 10).unwrap();
+        assert_eq!(hits[0].name, "main.rs");
+
+        // A full filename still ranks above a path-only match.
+        let hits = fs.find("README.md", 10).unwrap();
+        assert_eq!(hits[0].path, "README.md");
         let _ = std::fs::remove_dir_all(root);
     }
 }
