@@ -1,4 +1,4 @@
-# Build hive-deck on Windows with the Rust GNU + MinGW toolchain.
+# Build CobDeck on Windows with the Rust GNU + MinGW toolchain.
 #
 #   .\scripts\build.ps1                 # debug build
 #   .\scripts\build.ps1 -Release        # release build
@@ -75,7 +75,7 @@ $env:TEMP = $tmp
 $env:TMP = $tmp
 $env:TMPDIR = $tmp
 
-$cargoArgs = @('build', '-p', 'hive-deck')
+$cargoArgs = @('build', '-p', 'cobdeck')
 if ($Release) { $cargoArgs += '--release' }
 
 Write-Host "cargo $($cargoArgs -join ' ')"
@@ -83,7 +83,7 @@ Write-Host "cargo $($cargoArgs -join ' ')"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 if ($Run) {
-    $runArgs = @('run', '-p', 'hive-deck')
+    $runArgs = @('run', '-p', 'cobdeck')
     if ($Release) { $runArgs += '--release' }
     & cargo @runArgs
 }

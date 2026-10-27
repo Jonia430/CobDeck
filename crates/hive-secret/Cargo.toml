@@ -1,7 +1,0 @@
-[package]
-name = "hive-secret"
-description = "OS-backed encryption for the few secrets hive-deck persists"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-rust-version.workspace = true

@@ -537,7 +537,7 @@ fn table_cells(line: &str) -> Vec<String> {
 /// Strip inline markup and return the plain text plus the styled spans.
 ///
 /// Only `*` emphasis is understood: `_` is too common inside identifiers
-/// (`HIVE_DECK_STATE_DIR`) to treat as markup.
+/// (`COBDECK_STATE_DIR`) to treat as markup.
 pub fn inline(source: &str) -> (String, Vec<(Range<usize>, SpanStyle)>) {
     let mut plain = String::with_capacity(source.len());
     let mut spans: Vec<(Range<usize>, SpanStyle)> = Vec::new();
@@ -741,8 +741,8 @@ mod tests {
 
     #[test]
     fn underscores_are_left_alone() {
-        let (plain, spans) = inline("HIVE_DECK_STATE_DIR and __init__");
-        assert_eq!(plain, "HIVE_DECK_STATE_DIR and __init__");
+        let (plain, spans) = inline("COBDECK_STATE_DIR and __init__");
+        assert_eq!(plain, "COBDECK_STATE_DIR and __init__");
         assert!(spans.is_empty());
     }
 

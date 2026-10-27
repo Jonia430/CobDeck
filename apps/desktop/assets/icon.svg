@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="256" height="256" role="img" aria-label="hive-deck">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="256" height="256" role="img" aria-label="CobDeck">
   <!--
-    hive-deck application icon.
+    CobDeck application icon.
     Accent: vertical gradient from the reference pink (#F040B0) through coral
     to white at the bottom. The border is inset so its round caps stay inside
     the rounded frame; the pane divider stops at the status bar.

@@ -2,19 +2,20 @@
 resolver = "3"
 members = [
     "apps/desktop",
-    "crates/hive-agent",
-    "crates/hive-config",
-    "crates/hive-fs",
-    "crates/hive-git",
-    "crates/hive-layout",
-    "crates/hive-remote",
-    "crates/hive-search",
-    "crates/hive-secret",
-    "crates/hive-session",
-    "crates/hive-ssh",
-    "crates/hive-connections",
-    "crates/hive-term",
-    "crates/hive-workspace",
+    "crates/cob-brand",
+    "crates/cob-agent",
+    "crates/cob-config",
+    "crates/cob-fs",
+    "crates/cob-git",
+    "crates/cob-layout",
+    "crates/cob-remote",
+    "crates/cob-search",
+    "crates/cob-secret",
+    "crates/cob-session",
+    "crates/cob-ssh",
+    "crates/cob-connections",
+    "crates/cob-term",
+    "crates/cob-workspace",
 ]
 
 [workspace.package]
@@ -22,7 +23,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.90"
-authors = ["hive-deck contributors"]
+authors = ["CobDeck contributors"]
 
 [workspace.dependencies]
 anyhow = "1.0"
@@ -41,19 +42,20 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "tim
 russh = { version = "0.64", default-features = false, features = ["ring", "rsa", "flate2"] }
 dirs = "6.0"
 
-hive-term = { path = "crates/hive-term" }
-hive-session = { path = "crates/hive-session" }
-hive-ssh = { path = "crates/hive-ssh" }
-hive-layout = { path = "crates/hive-layout" }
-hive-agent = { path = "crates/hive-agent" }
-hive-config = { path = "crates/hive-config" }
-hive-workspace = { path = "crates/hive-workspace" }
-hive-fs = { path = "crates/hive-fs" }
-hive-git = { path = "crates/hive-git" }
-hive-search = { path = "crates/hive-search" }
-hive-remote = { path = "crates/hive-remote" }
-hive-secret = { path = "crates/hive-secret" }
-hive-connections = { path = "crates/hive-connections" }
+cob-brand = { path = "crates/cob-brand" }
+cob-term = { path = "crates/cob-term" }
+cob-session = { path = "crates/cob-session" }
+cob-ssh = { path = "crates/cob-ssh" }
+cob-layout = { path = "crates/cob-layout" }
+cob-agent = { path = "crates/cob-agent" }
+cob-config = { path = "crates/cob-config" }
+cob-workspace = { path = "crates/cob-workspace" }
+cob-fs = { path = "crates/cob-fs" }
+cob-git = { path = "crates/cob-git" }
+cob-search = { path = "crates/cob-search" }
+cob-remote = { path = "crates/cob-remote" }
+cob-secret = { path = "crates/cob-secret" }
+cob-connections = { path = "crates/cob-connections" }
 
 [profile.dev]
 opt-level = 1

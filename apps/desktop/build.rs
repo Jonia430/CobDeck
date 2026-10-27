@@ -5,14 +5,20 @@
 //! `LoadImageW`, so the `.rc` below must keep the icon at that id.
 
 fn main() {
+    let resource = format!("resources/{}.rc", cob_brand::SLUG);
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/icon.ico");
-    println!("cargo:rerun-if-changed=resources/hive-deck.rc");
+    println!("cargo:rerun-if-changed={resource}");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os == "windows" {
-        embed_resource::compile("resources/hive-deck.rc", embed_resource::NONE)
+        embed_resource::compile(&resource, embed_resource::NONE)
             .manifest_required()
-            .expect("failed to embed the hive-deck icon resource");
+            .unwrap_or_else(|error| {
+                panic!(
+                    "failed to embed the {} icon resource: {error}",
+                    cob_brand::NAME
+                )
+            });
     }
 }

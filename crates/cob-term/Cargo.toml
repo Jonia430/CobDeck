@@ -1,0 +1,13 @@
+[package]
+name = "cob-term"
+description = "Terminal state machine, render frames and input encoding for CobDeck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+alacritty_terminal.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]

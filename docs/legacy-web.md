@@ -11,7 +11,7 @@ tag: archive/web-first-2026-10-24
 ```bash
 git show archive/web-first-2026-10-24:src/components/TerminalPane.tsx
 git show archive/web-first-2026-10-24:server/sessions.ts
-git worktree add ../hive-deck-web archive/web-first-2026-10-24
+git worktree add ../cobdeck-web archive/web-first-2026-10-24
 ```
 
 旧版栈：Vite + React 19 + xterm.js + CodeMirror 6；Node 24 + `node-pty` + `ws` + `@xterm/headless`。

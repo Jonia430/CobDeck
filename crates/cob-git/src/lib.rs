@@ -1,0 +1,2051 @@
+//! Workspace-scoped Git status and mutations.
+//!
+//! All commands are argv-based, run with a pinned environment, and pass paths
+//! after `--`. Commit messages and pathspecs go through stdin where possible.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const DIFF_LIMIT: usize = 2 * 1024 * 1024;
+/// Files larger than this are not presented in the side-by-side viewer.
+const SIDE_LIMIT: usize = 2 * 1024 * 1024;
+/// Lines of context shown around each change, matching Git's default.
+const CONTEXT_LINES: usize = 3;
+/// Hunk rows are not rendered past this point; the viewer shows a notice and
+/// disables per-change reversions instead.
+const MAX_DIFF_LINES: usize = 50_000;
+const UTF8_BOM: &[u8] = &[0xef, 0xbb, 0xbf];
+
+/// Spawn Git without flashing a console window behind the GUI app on Windows.
+fn git_command() -> Command {
+    let mut command = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+#[derive(Clone, Debug)]
+pub struct GitError(pub String);
+
+impl std::fmt::Display for GitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GitError {}
+
+#[derive(Clone, Debug)]
+pub struct GitFile {
+    pub path: String,
+    pub orig_path: Option<String>,
+    pub index: char,
+    pub worktree: char,
+    pub staged: bool,
+    pub unstaged: bool,
+    pub kind: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct GitStatus {
+    pub is_repo: bool,
+    pub root: PathBuf,
+    pub branch: String,
+    pub ahead: u32,
+    pub behind: u32,
+    pub files: Vec<GitFile>,
+    pub error: Option<String>,
+}
+
+impl GitStatus {
+    pub fn staged(&self) -> impl Iterator<Item = &GitFile> {
+        self.files.iter().filter(|file| file.staged)
+    }
+
+    pub fn unstaged(&self) -> impl Iterator<Item = &GitFile> {
+        self.files.iter().filter(|file| file.unstaged)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GitDiff {
+    pub path: String,
+    pub staged: bool,
+    pub text: String,
+    pub binary: bool,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct GitHunk {
+    pub header: String,
+    pub old_start: usize,
+    pub old_lines: usize,
+    pub new_start: usize,
+    pub new_lines: usize,
+    pub body: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffRowKind {
+    Context,
+    Added,
+    Removed,
+    Modified,
+}
+
+/// One aligned row of a side-by-side diff. `old_pos`/`new_pos` are the
+/// zero-based line cursors *before* the row, which is what makes a hunk's
+/// line ranges exact even when the first row only exists on one side.
+#[derive(Clone, Debug)]
+pub struct DiffRow {
+    pub kind: DiffRowKind,
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+    pub old_text: Option<String>,
+    pub new_text: Option<String>,
+    pub old_pos: usize,
+    pub new_pos: usize,
+}
+
+impl DiffRow {
+    fn consumes_old(&self) -> bool {
+        self.old_text.is_some()
+    }
+
+    fn consumes_new(&self) -> bool {
+        self.new_text.is_some()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DiffHunk {
+    /// Zero-based first line on each side, including leading context.
+    pub old_start: usize,
+    pub old_len: usize,
+    pub new_start: usize,
+    pub new_len: usize,
+    /// Row range in [`FileDiff::rows`], end exclusive.
+    pub first_row: usize,
+    pub last_row: usize,
+    /// Absolute row index of the first added/removed/modified row.
+    pub first_change_row: usize,
+    pub change_rows: usize,
+}
+
+/// A whole-file, two-sided diff suitable for a VS Code-style diff editor.
+///
+/// The old side is HEAD for staged changes and the index for unstaged ones;
+/// the new side is the index and the working tree respectively.
+#[derive(Clone, Debug)]
+pub struct FileDiff {
+    pub path: String,
+    pub old_path: String,
+    pub staged: bool,
+    pub old_exists: bool,
+    pub new_exists: bool,
+    pub old_lines: Vec<String>,
+    pub new_lines: Vec<String>,
+    pub old_ends_with_newline: bool,
+    pub new_ends_with_newline: bool,
+    pub old_crlf: bool,
+    pub old_bom: bool,
+    pub new_crlf: bool,
+    pub new_bom: bool,
+    pub binary: bool,
+    pub truncated: bool,
+    pub rows: Vec<DiffRow>,
+    pub hunks: Vec<DiffHunk>,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+impl FileDiff {
+    /// Build the model from raw bytes. `None` means the side does not exist
+    /// (for example a newly added file has no HEAD contents).
+    pub fn build(
+        path: &str,
+        old_path: &str,
+        staged: bool,
+        old: Option<&[u8]>,
+        new: Option<&[u8]>,
+        truncated: bool,
+    ) -> Self {
+        let mut diff = Self {
+            path: path.to_string(),
+            old_path: old_path.to_string(),
+            staged,
+            old_exists: old.is_some(),
+            new_exists: new.is_some(),
+            old_lines: Vec::new(),
+            new_lines: Vec::new(),
+            old_ends_with_newline: false,
+            new_ends_with_newline: false,
+            old_crlf: false,
+            old_bom: false,
+            new_crlf: false,
+            new_bom: false,
+            binary: false,
+            truncated,
+            rows: Vec::new(),
+            hunks: Vec::new(),
+            additions: 0,
+            deletions: 0,
+        };
+
+        let old_decoded = old.and_then(decode_text);
+        let new_decoded = new.and_then(decode_text);
+        if old.is_some() && old_decoded.is_none() || new.is_some() && new_decoded.is_none() {
+            diff.binary = true;
+            return diff;
+        }
+        let old_decoded = old_decoded.unwrap_or_default();
+        let new_decoded = new_decoded.unwrap_or_default();
+        diff.old_ends_with_newline = old_decoded.ends_with_newline;
+        diff.new_ends_with_newline = new_decoded.ends_with_newline;
+        diff.old_crlf = old_decoded.crlf;
+        diff.old_bom = old_decoded.bom;
+        diff.new_crlf = new_decoded.crlf;
+        diff.new_bom = new_decoded.bom;
+        diff.old_lines = old_decoded.lines;
+        diff.new_lines = new_decoded.lines;
+
+        if diff.truncated
+            || diff.old_lines.len().saturating_add(diff.new_lines.len()) > MAX_DIFF_LINES
+        {
+            diff.truncated = true;
+            diff.old_lines.clear();
+            diff.new_lines.clear();
+            return diff;
+        }
+
+        let (rows, hunks) = build_aligned_diff(&diff.old_lines, &diff.new_lines);
+        let (additions, deletions) = count_diff_rows(&rows);
+        diff.additions = additions;
+        diff.deletions = deletions;
+        diff.rows = rows;
+        diff.hunks = hunks;
+        diff
+    }
+
+    /// Recompute the right side after it was edited in the diff editor. The
+    /// left side stays the same; only the working-tree text changed.
+    pub fn update_working_text(&mut self, text: &str) {
+        let Some(decoded) = decode_text(text.as_bytes()) else {
+            self.binary = true;
+            self.rows.clear();
+            self.hunks.clear();
+            return;
+        };
+        self.new_lines = decoded.lines;
+        self.new_ends_with_newline = decoded.ends_with_newline;
+        self.new_crlf = decoded.crlf;
+        self.new_bom = decoded.bom;
+        self.new_exists = true;
+        self.binary = false;
+        self.truncated = false;
+        let (rows, hunks) = build_aligned_diff(&self.old_lines, &self.new_lines);
+        let (additions, deletions) = count_diff_rows(&rows);
+        self.additions = additions;
+        self.deletions = deletions;
+        self.rows = rows;
+        self.hunks = hunks;
+    }
+
+    /// The working-tree bytes that result from reverting exactly one hunk.
+    /// The boolean is true when the file should be removed because reverting
+    /// leaves a newly added file empty.
+    pub fn reverted_worktree_bytes(&self, hunk: &DiffHunk) -> Result<(Vec<u8>, bool), GitError> {
+        if self.binary {
+            return Err(GitError(
+                "binary file cannot be reverted hunk by hunk".into(),
+            ));
+        }
+        if self.truncated {
+            return Err(GitError(
+                "diff is truncated; discard the whole file instead".into(),
+            ));
+        }
+        let new_end = hunk.new_start + hunk.new_len;
+        if hunk.old_start + hunk.old_len > self.old_lines.len() || new_end > self.new_lines.len() {
+            return Err(GitError("hunk is out of range".into()));
+        }
+        let mut lines = Vec::new();
+        lines.extend_from_slice(&self.new_lines[..hunk.new_start]);
+        lines.extend_from_slice(&self.old_lines[hunk.old_start..hunk.old_start + hunk.old_len]);
+        lines.extend_from_slice(&self.new_lines[new_end..]);
+
+        let delete = lines.is_empty() && !self.old_exists && self.new_exists;
+        if delete {
+            return Ok((Vec::new(), true));
+        }
+        let ends_with_newline = if lines.is_empty() {
+            false
+        } else if new_end == self.new_lines.len() {
+            self.old_ends_with_newline
+        } else {
+            self.new_ends_with_newline
+        };
+        let (crlf, bom) = if self.new_exists {
+            (self.new_crlf, self.new_bom)
+        } else {
+            (self.old_crlf, self.old_bom)
+        };
+        Ok((encode_lines(&lines, ends_with_newline, crlf, bom), delete))
+    }
+
+    /// Unified patch for one hunk, used to revert a staged change in the index.
+    pub fn patch_for_hunk(&self, hunk: &DiffHunk) -> Result<String, GitError> {
+        if self.binary || self.truncated {
+            return Err(GitError(
+                "binary or truncated diff cannot be reverted by hunk".into(),
+            ));
+        }
+        let old_start = if self.old_exists {
+            hunk.old_start + 1
+        } else {
+            0
+        };
+        let old_lines = if self.old_exists { hunk.old_len } else { 0 };
+        let new_start = if self.new_exists {
+            hunk.new_start + 1
+        } else {
+            0
+        };
+        let new_lines = if self.new_exists { hunk.new_len } else { 0 };
+
+        let mut patch = String::new();
+        patch.push_str(&format!("diff --git a/{} b/{}\n", self.old_path, self.path));
+        if !self.old_exists && self.new_exists {
+            patch.push_str("new file mode 100644\n");
+        } else if self.old_exists && !self.new_exists {
+            patch.push_str("deleted file mode 100644\n");
+        }
+        let old_name = if self.old_exists {
+            format!("a/{}", self.old_path)
+        } else {
+            "/dev/null".to_string()
+        };
+        let new_name = if self.new_exists {
+            format!("b/{}", self.path)
+        } else {
+            "/dev/null".to_string()
+        };
+        patch.push_str(&format!("--- {old_name}\n+++ {new_name}\n"));
+        patch.push_str(&format!(
+            "@@ -{old_start},{old_lines} +{new_start},{new_lines} @@\n"
+        ));
+        for row in &self.rows[hunk.first_row..hunk.last_row] {
+            match row.kind {
+                DiffRowKind::Context => {
+                    let text = row.old_text.as_deref().unwrap_or("");
+                    patch.push(' ');
+                    patch.push_str(text);
+                    patch.push('\n');
+                }
+                DiffRowKind::Removed => {
+                    patch.push('-');
+                    patch.push_str(row.old_text.as_deref().unwrap_or(""));
+                    patch.push('\n');
+                }
+                DiffRowKind::Added => {
+                    patch.push('+');
+                    patch.push_str(row.new_text.as_deref().unwrap_or(""));
+                    patch.push('\n');
+                }
+                DiffRowKind::Modified => {
+                    patch.push('-');
+                    patch.push_str(row.old_text.as_deref().unwrap_or(""));
+                    patch.push('\n');
+                    patch.push('+');
+                    patch.push_str(row.new_text.as_deref().unwrap_or(""));
+                    patch.push('\n');
+                }
+            }
+        }
+        Ok(patch)
+    }
+
+    /// Whether `bytes` are still exactly the working-tree content this diff was
+    /// computed from. Used to refuse a stale revert instead of clobbering edits.
+    pub fn worktree_matches(&self, bytes: &[u8]) -> bool {
+        match decode_text(bytes) {
+            Some(decoded) => {
+                decoded.lines == self.new_lines
+                    && decoded.ends_with_newline == self.new_ends_with_newline
+            }
+            None => false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DecodedText {
+    lines: Vec<String>,
+    ends_with_newline: bool,
+    crlf: bool,
+    bom: bool,
+}
+
+enum RawSide {
+    Missing,
+    Data(Vec<u8>),
+    TooLarge,
+}
+
+/// Decode UTF-8 text, normalising CRLF for comparison/display. Returns `None`
+/// for binary or non-UTF-8 content.
+fn decode_text(bytes: &[u8]) -> Option<DecodedText> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    let (bom, body) = match bytes.strip_prefix(UTF8_BOM) {
+        Some(body) => (true, body),
+        None => (false, bytes),
+    };
+    let text = std::str::from_utf8(body).ok()?;
+    let crlf = text.contains("\r\n");
+    let normalized = if crlf {
+        text.replace("\r\n", "\n")
+    } else {
+        text.to_string()
+    };
+    let ends_with_newline = normalized.ends_with('\n');
+    let lines = if normalized.is_empty() {
+        Vec::new()
+    } else {
+        let body = if ends_with_newline {
+            &normalized[..normalized.len() - 1]
+        } else {
+            normalized.as_str()
+        };
+        body.split('\n').map(str::to_string).collect()
+    };
+    Some(DecodedText {
+        lines,
+        ends_with_newline,
+        crlf,
+        bom,
+    })
+}
+
+fn encode_lines(lines: &[String], ends_with_newline: bool, crlf: bool, bom: bool) -> Vec<u8> {
+    let mut text = lines.join("\n");
+    if ends_with_newline {
+        text.push('\n');
+    }
+    if crlf {
+        text = text.replace('\n', "\r\n");
+    }
+    let mut bytes = Vec::with_capacity(text.len() + if bom { 3 } else { 0 });
+    if bom {
+        bytes.extend_from_slice(UTF8_BOM);
+    }
+    bytes.extend_from_slice(text.as_bytes());
+    bytes
+}
+
+#[derive(Clone, Copy)]
+enum LineOp {
+    Equal(usize, usize),
+    Delete(usize),
+    Insert(usize),
+}
+
+/// Above this many table cells, fall back to the bounded greedy matcher
+/// instead of allocating an LCS table.
+const LCS_CELL_LIMIT: usize = 4_000_000;
+
+/// Line diff. Trimming the common prefix/suffix first is what keeps a
+/// whitespace-only edit from shifting the alignment of the untouched lines
+/// below it; the exact LCS then treats "empty" and "one space" as a change on
+/// the same line instead of inserting the next line to find a match.
+fn diff_line_ops(old: &[String], new: &[String]) -> Vec<LineOp> {
+    let mut prefix = 0usize;
+    while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    let mut old_end = old.len();
+    let mut new_end = new.len();
+    while old_end > prefix && new_end > prefix && old[old_end - 1] == new[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+
+    let mut ops = Vec::with_capacity(old.len().max(new.len()));
+    for index in 0..prefix {
+        ops.push(LineOp::Equal(index, index));
+    }
+    let middle_old = &old[prefix..old_end];
+    let middle_new = &new[prefix..new_end];
+    if middle_old.len().saturating_mul(middle_new.len()) <= LCS_CELL_LIMIT {
+        lcs_line_ops(middle_old, middle_new, prefix, &mut ops);
+    } else {
+        greedy_line_ops(middle_old, middle_new, prefix, &mut ops);
+    }
+    for offset in 0..(old.len() - old_end) {
+        ops.push(LineOp::Equal(old_end + offset, new_end + offset));
+    }
+    ops
+}
+
+/// Exact LCS alignment for the changed middle of a file. The caller has
+/// already removed the common prefix/suffix, so this table only covers lines
+/// that actually differ.
+fn lcs_line_ops(old: &[String], new: &[String], offset: usize, ops: &mut Vec<LineOp>) {
+    let rows = old.len();
+    let columns = new.len();
+    if rows == 0 || columns == 0 {
+        for index in 0..rows {
+            ops.push(LineOp::Delete(offset + index));
+        }
+        for index in 0..columns {
+            ops.push(LineOp::Insert(offset + index));
+        }
+        return;
+    }
+    let width = columns + 1;
+    let mut table = vec![0u32; (rows + 1) * width];
+    for i in (0..rows).rev() {
+        for j in (0..columns).rev() {
+            table[i * width + j] = if old[i] == new[j] {
+                table[(i + 1) * width + j + 1] + 1
+            } else {
+                table[(i + 1) * width + j].max(table[i * width + j + 1])
+            };
+        }
+    }
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < rows && j < columns {
+        if old[i] == new[j] {
+            ops.push(LineOp::Equal(offset + i, offset + j));
+            i += 1;
+            j += 1;
+        } else if table[(i + 1) * width + j] >= table[i * width + j + 1] {
+            ops.push(LineOp::Delete(offset + i));
+            i += 1;
+        } else {
+            ops.push(LineOp::Insert(offset + j));
+            j += 1;
+        }
+    }
+    while i < rows {
+        ops.push(LineOp::Delete(offset + i));
+        i += 1;
+    }
+    while j < columns {
+        ops.push(LineOp::Insert(offset + j));
+        j += 1;
+    }
+}
+
+/// Bounded look-ahead matcher used when the changed region is too large for an
+/// exact table. It keeps huge rewrites responsive while still matching nearby
+/// lines better than treating the whole region as replaced.
+fn greedy_line_ops(old: &[String], new: &[String], offset: usize, ops: &mut Vec<LineOp>) {
+    const WINDOW: usize = 64;
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < old.len() && j < new.len() {
+        if old[i] == new[j] {
+            ops.push(LineOp::Equal(offset + i, offset + j));
+            i += 1;
+            j += 1;
+            continue;
+        }
+        let mut insert = None;
+        for k in 1..=WINDOW.min(new.len() - j - 1) {
+            if new[j + k] == old[i] {
+                insert = Some(k);
+                break;
+            }
+        }
+        let mut delete = None;
+        for k in 1..=WINDOW.min(old.len() - i - 1) {
+            if old[i + k] == new[j] {
+                delete = Some(k);
+                break;
+            }
+        }
+        match (insert, delete) {
+            (Some(a), Some(b)) if a <= b => {
+                for _ in 0..a {
+                    ops.push(LineOp::Insert(offset + j));
+                    j += 1;
+                }
+            }
+            (Some(_), Some(b)) => {
+                for _ in 0..b {
+                    ops.push(LineOp::Delete(offset + i));
+                    i += 1;
+                }
+            }
+            (Some(a), None) => {
+                for _ in 0..a {
+                    ops.push(LineOp::Insert(offset + j));
+                    j += 1;
+                }
+            }
+            (None, Some(b)) => {
+                for _ in 0..b {
+                    ops.push(LineOp::Delete(offset + i));
+                    i += 1;
+                }
+            }
+            (None, None) => {
+                ops.push(LineOp::Delete(offset + i));
+                ops.push(LineOp::Insert(offset + j));
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    while i < old.len() {
+        ops.push(LineOp::Delete(offset + i));
+        i += 1;
+    }
+    while j < new.len() {
+        ops.push(LineOp::Insert(offset + j));
+        j += 1;
+    }
+}
+
+fn count_diff_rows(rows: &[DiffRow]) -> (usize, usize) {
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    for row in rows {
+        match row.kind {
+            DiffRowKind::Added => additions += 1,
+            DiffRowKind::Removed => deletions += 1,
+            DiffRowKind::Modified => {
+                additions += 1;
+                deletions += 1;
+            }
+            DiffRowKind::Context => {}
+        }
+    }
+    (additions, deletions)
+}
+
+#[derive(Clone, Copy)]
+enum BlockAlign {
+    Pair(usize, usize),
+    Delete(usize),
+    Insert(usize),
+}
+
+/// Score used to pair changed lines inside one hunk. Whitespace-only lines
+/// pair with each other, never with a content line; content lines pair with
+/// content lines even when most of the text changed.
+fn line_pair_score(old: &str, new: &str) -> f32 {
+    let old_whitespace = old.chars().all(char::is_whitespace);
+    let new_whitespace = new.chars().all(char::is_whitespace);
+    match (old_whitespace, new_whitespace) {
+        (true, true) => 4.0,
+        (true, false) | (false, true) => -4.0,
+        (false, false) => {
+            let old_len = old.chars().count();
+            let new_len = new.chars().count();
+            let min_len = old_len.min(new_len);
+            let max_len = old_len.max(new_len).max(1);
+            let prefix = old
+                .chars()
+                .zip(new.chars())
+                .take_while(|(left, right)| left == right)
+                .count();
+            let suffix = old
+                .chars()
+                .rev()
+                .zip(new.chars().rev())
+                .take_while(|(left, right)| left == right)
+                .count();
+            let common = (prefix + suffix).min(min_len);
+            1.0 + common as f32 / max_len as f32
+        }
+    }
+}
+
+/// Order-preserving alignment of the deleted and inserted lines in one change
+/// block. This is what makes "insert a content line, then add a space to the
+/// blank line below it" pair the two blank lines instead of pairing the blank
+/// line with the inserted content.
+fn align_change_block(
+    old: &[String],
+    new: &[String],
+    deletes: &[usize],
+    inserts: &[usize],
+) -> Vec<BlockAlign> {
+    const ALIGN_CELL_LIMIT: usize = 4096;
+    let rows = deletes.len();
+    let columns = inserts.len();
+    if rows == 0 {
+        return (0..columns).map(BlockAlign::Insert).collect();
+    }
+    if columns == 0 {
+        return (0..rows).map(BlockAlign::Delete).collect();
+    }
+    if rows.saturating_mul(columns) > ALIGN_CELL_LIMIT {
+        let mut alignment = Vec::with_capacity(rows.max(columns));
+        for index in 0..rows.min(columns) {
+            alignment.push(BlockAlign::Pair(index, index));
+        }
+        for index in columns..rows {
+            alignment.push(BlockAlign::Delete(index));
+        }
+        for index in rows..columns {
+            alignment.push(BlockAlign::Insert(index));
+        }
+        return alignment;
+    }
+
+    let width = columns + 1;
+    let mut scores = vec![0f32; (rows + 1) * width];
+    let mut choices = vec![0u8; (rows + 1) * width];
+    for i in 1..=rows {
+        for j in 1..=columns {
+            let pair = scores[(i - 1) * width + j - 1]
+                + line_pair_score(&old[deletes[i - 1]], &new[inserts[j - 1]]);
+            let delete = scores[(i - 1) * width + j];
+            let insert = scores[i * width + j - 1];
+            let (score, choice) = if pair >= delete && pair >= insert {
+                (pair, 0u8)
+            } else if delete >= insert {
+                (delete, 1u8)
+            } else {
+                (insert, 2u8)
+            };
+            scores[i * width + j] = score;
+            choices[i * width + j] = choice;
+        }
+    }
+
+    let mut alignment = Vec::with_capacity(rows + columns);
+    let (mut i, mut j) = (rows, columns);
+    while i > 0 || j > 0 {
+        if i > 0 && j > 0 {
+            match choices[i * width + j] {
+                0 => {
+                    alignment.push(BlockAlign::Pair(i - 1, j - 1));
+                    i -= 1;
+                    j -= 1;
+                    continue;
+                }
+                1 => {
+                    alignment.push(BlockAlign::Delete(i - 1));
+                    i -= 1;
+                    continue;
+                }
+                _ => {
+                    alignment.push(BlockAlign::Insert(j - 1));
+                    j -= 1;
+                    continue;
+                }
+            }
+        }
+        if i > 0 {
+            alignment.push(BlockAlign::Delete(i - 1));
+            i -= 1;
+        } else {
+            alignment.push(BlockAlign::Insert(j - 1));
+            j -= 1;
+        }
+    }
+    alignment.reverse();
+    alignment
+}
+
+fn build_aligned_diff(old: &[String], new: &[String]) -> (Vec<DiffRow>, Vec<DiffHunk>) {
+    let ops = diff_line_ops(old, new);
+    let mut rows: Vec<DiffRow> = Vec::new();
+    let mut old_cursor = 0usize;
+    let mut new_cursor = 0usize;
+    let mut op_index = 0usize;
+    while op_index < ops.len() {
+        match ops[op_index] {
+            LineOp::Equal(o, n) => {
+                rows.push(DiffRow {
+                    kind: DiffRowKind::Context,
+                    old_line: Some(o + 1),
+                    new_line: Some(n + 1),
+                    old_text: Some(old[o].clone()),
+                    new_text: Some(new[n].clone()),
+                    old_pos: o,
+                    new_pos: n,
+                });
+                old_cursor = o + 1;
+                new_cursor = n + 1;
+                op_index += 1;
+            }
+            _ => {
+                let mut deletes = Vec::new();
+                let mut inserts = Vec::new();
+                while op_index < ops.len() && !matches!(ops[op_index], LineOp::Equal(..)) {
+                    match ops[op_index] {
+                        LineOp::Delete(o) => deletes.push(o),
+                        LineOp::Insert(n) => inserts.push(n),
+                        LineOp::Equal(..) => unreachable!(),
+                    }
+                    op_index += 1;
+                }
+                let block_old_start = deletes.first().copied().unwrap_or(old_cursor);
+                let block_new_start = inserts.first().copied().unwrap_or(new_cursor);
+                let alignment = align_change_block(old, new, &deletes, &inserts);
+                let mut block_old_cursor = block_old_start;
+                let mut block_new_cursor = block_new_start;
+                for step in alignment {
+                    match step {
+                        BlockAlign::Pair(delete, insert) => {
+                            let o = deletes[delete];
+                            let n = inserts[insert];
+                            rows.push(DiffRow {
+                                kind: DiffRowKind::Modified,
+                                old_line: Some(o + 1),
+                                new_line: Some(n + 1),
+                                old_text: Some(old[o].clone()),
+                                new_text: Some(new[n].clone()),
+                                old_pos: o,
+                                new_pos: n,
+                            });
+                            block_old_cursor = o + 1;
+                            block_new_cursor = n + 1;
+                        }
+                        BlockAlign::Delete(delete) => {
+                            let o = deletes[delete];
+                            rows.push(DiffRow {
+                                kind: DiffRowKind::Removed,
+                                old_line: Some(o + 1),
+                                new_line: None,
+                                old_text: Some(old[o].clone()),
+                                new_text: None,
+                                old_pos: o,
+                                new_pos: block_new_cursor,
+                            });
+                            block_old_cursor = o + 1;
+                        }
+                        BlockAlign::Insert(insert) => {
+                            let n = inserts[insert];
+                            rows.push(DiffRow {
+                                kind: DiffRowKind::Added,
+                                old_line: None,
+                                new_line: Some(n + 1),
+                                old_text: None,
+                                new_text: Some(new[n].clone()),
+                                old_pos: block_old_cursor,
+                                new_pos: n,
+                            });
+                            block_new_cursor = n + 1;
+                        }
+                    }
+                }
+                old_cursor = block_old_cursor;
+                new_cursor = block_new_cursor;
+            }
+        }
+    }
+
+    let changed: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.kind != DiffRowKind::Context)
+        .map(|(index, _)| index)
+        .collect();
+    let mut hunks = Vec::new();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for &row in &changed {
+        let start = row.saturating_sub(CONTEXT_LINES);
+        let end = (row + 1 + CONTEXT_LINES).min(rows.len());
+        match ranges.last_mut() {
+            // Merge hunks whose unchanged gap is at most twice the context,
+            // like Git does, so one edit does not produce a wall of hunks.
+            Some(last) if start <= last.1 + CONTEXT_LINES * 2 => {
+                last.1 = last.1.max(end);
+            }
+            _ => ranges.push((start, end)),
+        }
+    }
+    for (start, end) in ranges {
+        let first = &rows[start];
+        let last = &rows[end - 1];
+        let old_start = first.old_pos;
+        let old_end = last.old_pos + usize::from(last.consumes_old());
+        let new_start = first.new_pos;
+        let new_end = last.new_pos + usize::from(last.consumes_new());
+        let first_change_row = changed
+            .iter()
+            .copied()
+            .find(|&row| row >= start && row < end)
+            .unwrap_or(start);
+        let change_rows = (start..end)
+            .filter(|&row| rows[row].kind != DiffRowKind::Context)
+            .count();
+        hunks.push(DiffHunk {
+            old_start,
+            old_len: old_end.saturating_sub(old_start),
+            new_start,
+            new_len: new_end.saturating_sub(new_start),
+            first_row: start,
+            last_row: end,
+            first_change_row,
+            change_rows,
+        });
+    }
+    (rows, hunks)
+}
+
+#[derive(Clone, Debug)]
+pub struct GitCommit {
+    pub hash: String,
+    pub author: String,
+    pub date: String,
+    pub subject: String,
+}
+
+pub struct GitRepo {
+    root: PathBuf,
+}
+
+impl GitRepo {
+    pub fn new(root: impl Into<PathBuf>) -> Result<Self, GitError> {
+        let root = root.into();
+        let root = std::fs::canonicalize(&root)
+            .map_err(|error| GitError(format!("workspace unavailable: {error}")))?;
+        let repo = Self { root };
+        let inside = repo.run(&["rev-parse", "--is-inside-work-tree"])?;
+        if inside.trim() != "true" {
+            return Err(GitError("not a git work tree".to_string()));
+        }
+        Ok(repo)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn status(&self) -> Result<GitStatus, GitError> {
+        let output = self.run(&["status", "--porcelain=v2", "--branch"])?;
+        Ok(parse_status(&output, self.root.clone()))
+    }
+
+    pub fn diff(&self, path: &str, staged: bool) -> Result<GitDiff, GitError> {
+        check_rel(path)?;
+        let mut args = vec![
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--unified=3",
+            "--relative",
+        ];
+        if staged {
+            args.push("--cached");
+        }
+        args.push("--");
+        args.push(path);
+        let output = self.run(&args)?;
+        let bytes = output.as_bytes();
+        let binary = bytes.iter().any(|byte| *byte == 0);
+        let truncated = bytes.len() > DIFF_LIMIT;
+        let text = String::from_utf8_lossy(&bytes[..bytes.len().min(DIFF_LIMIT)]).to_string();
+        Ok(GitDiff {
+            path: path.to_string(),
+            staged,
+            text,
+            binary,
+            truncated,
+        })
+    }
+
+    pub fn stage(&self, paths: &[String]) -> Result<(), GitError> {
+        self.mutate_paths("add", paths)
+    }
+
+    pub fn diff_hunks(&self, path: &str, staged: bool) -> Result<Vec<GitHunk>, GitError> {
+        check_rel(path)?;
+        let mut args = vec![
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--unified=3",
+            "--relative",
+        ];
+        if staged {
+            args.push("--cached");
+        }
+        args.push("--");
+        args.push(path);
+        let output = self.run(&args)?;
+        Ok(parse_hunks(&output))
+    }
+
+    /// Whole-file, two-sided diff. Unstaged changes compare the index against
+    /// the working tree; staged changes compare HEAD against the index.
+    pub fn file_diff(
+        &self,
+        path: &str,
+        orig_path: Option<&str>,
+        staged: bool,
+    ) -> Result<FileDiff, GitError> {
+        check_rel(path)?;
+        let old_path = orig_path.unwrap_or(path);
+        check_rel(old_path)?;
+        let (old, new) = if staged {
+            (
+                self.read_blob(&format!("HEAD:{old_path}"))?,
+                self.read_blob(&format!(":{path}"))?,
+            )
+        } else {
+            (
+                self.read_blob(&format!(":{old_path}"))?,
+                self.read_worktree(path)?,
+            )
+        };
+        let truncated = matches!(old, RawSide::TooLarge) || matches!(new, RawSide::TooLarge);
+        let old_bytes = match old {
+            RawSide::Data(bytes) => Some(bytes),
+            _ => None,
+        };
+        let new_bytes = match new {
+            RawSide::Data(bytes) => Some(bytes),
+            _ => None,
+        };
+        Ok(FileDiff::build(
+            path,
+            old_path,
+            staged,
+            old_bytes.as_deref(),
+            new_bytes.as_deref(),
+            truncated,
+        ))
+    }
+
+    /// Revert one hunk in the working tree by rewriting the file from the new
+    /// side and the hunk's old side. The write is refused if the file changed
+    /// since the diff was loaded.
+    pub fn revert_worktree_hunk(&self, diff: &FileDiff, hunk: &DiffHunk) -> Result<(), GitError> {
+        check_rel(&diff.path)?;
+        let current = self.read_worktree(&diff.path)?;
+        let matches = match (&current, diff.new_exists) {
+            (RawSide::Missing, false) => true,
+            (RawSide::Data(bytes), true) => diff.worktree_matches(bytes),
+            _ => false,
+        };
+        if !matches {
+            return Err(GitError(
+                "file changed on disk since the diff was loaded; reopen it".into(),
+            ));
+        }
+        let (bytes, delete) = diff.reverted_worktree_bytes(hunk)?;
+        let target = self.root.join(&diff.path);
+        if delete {
+            match fs::remove_file(&target) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(GitError(format!("cannot remove file: {error}"))),
+            }
+        }
+        if let Some(parent) = target.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(&target, bytes)
+            .map_err(|error| GitError(format!("cannot write {}: {error}", diff.path)))
+    }
+
+    /// Revert one hunk in the index, used for staged changes.
+    pub fn revert_index_hunk(&self, diff: &FileDiff, hunk: &DiffHunk) -> Result<(), GitError> {
+        let patch = diff.patch_for_hunk(hunk)?;
+        self.run_stdin(
+            &["apply", "--cached", "--reverse", "--whitespace=nowarn", "-"],
+            &patch,
+        )
+        .map(|_| ())
+    }
+
+    fn read_blob(&self, spec: &str) -> Result<RawSide, GitError> {
+        match self.run_bytes(&["show", spec]) {
+            Ok(bytes) if bytes.len() > SIDE_LIMIT => Ok(RawSide::TooLarge),
+            Ok(bytes) => Ok(RawSide::Data(bytes)),
+            Err(error)
+                if error.0.contains("does not exist")
+                    || error.0.contains("exists on disk, but not in")
+                    || error.0.contains("unknown revision")
+                    || error.0.contains("not in the working tree") =>
+            {
+                Ok(RawSide::Missing)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn read_worktree(&self, path: &str) -> Result<RawSide, GitError> {
+        let target = self.root.join(path);
+        let metadata = match fs::metadata(&target) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(RawSide::Missing);
+            }
+            Err(error) => {
+                return Err(GitError(format!("cannot read {path}: {error}")));
+            }
+        };
+        if metadata.is_dir() {
+            return Err(GitError(format!("{path} is a directory")));
+        }
+        if metadata.len() > SIDE_LIMIT as u64 {
+            return Ok(RawSide::TooLarge);
+        }
+        let mut file = fs::File::open(&target)
+            .map_err(|error| GitError(format!("cannot read {path}: {error}")))?;
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.read_to_end(&mut bytes)
+            .map_err(|error| GitError(format!("cannot read {path}: {error}")))?;
+        if bytes.len() > SIDE_LIMIT {
+            return Ok(RawSide::TooLarge);
+        }
+        Ok(RawSide::Data(bytes))
+    }
+
+    pub fn stage_hunk(&self, path: &str, hunk: &GitHunk, reverse: bool) -> Result<(), GitError> {
+        check_rel(path)?;
+        let patch = format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{}\n{}",
+            hunk.header, hunk.body
+        );
+        let mut args = vec!["apply", "--cached", "--whitespace=nowarn"];
+        if reverse {
+            args.push("--reverse");
+        }
+        args.push("-");
+        self.run_stdin(&args, &patch).map(|_| ())
+    }
+
+    pub fn unstage(&self, paths: &[String]) -> Result<(), GitError> {
+        self.mutate_paths("reset", paths)
+    }
+
+    pub fn stage_all(&self) -> Result<(), GitError> {
+        self.run(&["add", "-A", "--", "."]).map(|_| ())
+    }
+
+    pub fn unstage_all(&self) -> Result<(), GitError> {
+        match self.run(&["reset", "--", "."]) {
+            Ok(_) => Ok(()),
+            Err(_) => self.run(&["rm", "--cached", "-r", "--", "."]).map(|_| ()),
+        }
+    }
+
+    pub fn commit(&self, message: &str) -> Result<String, GitError> {
+        let message = message.trim();
+        if message.is_empty() || message.chars().count() > 10_000 {
+            return Err(GitError("commit message is empty or too long".to_string()));
+        }
+        self.run_stdin(&["commit", "-F", "-"], message)
+    }
+
+    pub fn discard(&self, paths: &[String]) -> Result<(), GitError> {
+        for path in paths {
+            check_rel(path)?;
+        }
+        let status = self.status()?;
+        let mut tracked = Vec::new();
+        let mut untracked = Vec::new();
+        for path in paths {
+            if status
+                .files
+                .iter()
+                .find(|file| &file.path == path)
+                .is_some_and(|file| file.index == '?')
+            {
+                untracked.push(path.clone());
+            } else {
+                tracked.push(path.clone());
+            }
+        }
+        if !tracked.is_empty() {
+            let mut args = vec!["restore", "--worktree", "--"];
+            args.extend(tracked.iter().map(String::as_str));
+            self.run(&args)?;
+        }
+        if !untracked.is_empty() {
+            let mut args = vec!["clean", "-f", "--"];
+            args.extend(untracked.iter().map(String::as_str));
+            self.run(&args)?;
+        }
+        Ok(())
+    }
+
+    /// Throw away both the index entry and the working-tree change for a file
+    /// that appears in the staged section. Unstages first so newly added files
+    /// become untracked and can be removed by [`Self::discard`].
+    pub fn discard_staged(&self, paths: &[String]) -> Result<(), GitError> {
+        for path in paths {
+            check_rel(path)?;
+        }
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["reset", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        self.run(&args)?;
+        self.discard(paths)
+    }
+
+    pub fn branches(&self) -> Result<Vec<String>, GitError> {
+        let output = self.run(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])?;
+        Ok(parse_branches(&output))
+    }
+
+    pub fn switch_branch(&self, branch: &str) -> Result<(), GitError> {
+        if branch.is_empty()
+            || branch.starts_with('-')
+            || branch.contains("..")
+            || branch.contains("@{")
+            || branch
+                .chars()
+                .any(|ch| ch.is_control() || " ~^:?*[\\".contains(ch))
+        {
+            return Err(GitError("invalid branch name".to_string()));
+        }
+        self.run(&["switch", "--", branch]).map(|_| ())
+    }
+
+    pub fn fetch(&self) -> Result<String, GitError> {
+        self.run(&["fetch", "--prune", "--no-recurse-submodules"])
+    }
+
+    pub fn pull(&self) -> Result<String, GitError> {
+        self.run(&["pull", "--ff-only", "--no-rebase", "--no-edit"])
+    }
+
+    pub fn push(&self) -> Result<String, GitError> {
+        match self.run(&["push"]) {
+            Ok(output) => Ok(output),
+            Err(error) => {
+                let branch = self
+                    .run(&["rev-parse", "--abbrev-ref", "HEAD"])
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if branch.is_empty() || branch == "HEAD" {
+                    return Err(error);
+                }
+                self.run(&["push", "-u", "origin", &branch])
+            }
+        }
+    }
+
+    pub fn log(&self, limit: usize) -> Result<Vec<GitCommit>, GitError> {
+        let count = limit.clamp(1, 100).to_string();
+        let output = self.run(&[
+            "log",
+            "-n",
+            &count,
+            "--format=%h%x09%an%x09%ad%x09%s",
+            "--date=short",
+        ])?;
+        Ok(parse_log(&output))
+    }
+
+    pub fn show(&self, revision: &str) -> Result<String, GitError> {
+        if revision != "HEAD"
+            && (revision.len() < 4
+                || revision.len() > 40
+                || !revision.chars().all(|ch| ch.is_ascii_hexdigit()))
+        {
+            return Err(GitError(format!("invalid revision: {revision}")));
+        }
+        self.run(&[
+            "show",
+            "--no-color",
+            "--no-ext-diff",
+            "--format=fuller",
+            "--stat",
+            "--patch",
+            revision,
+        ])
+    }
+
+    fn mutate_paths(&self, command: &str, paths: &[String]) -> Result<(), GitError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        for path in paths {
+            check_rel(path)?;
+        }
+        let mut args = vec![command, "--"];
+        args.extend(paths.iter().map(String::as_str));
+        self.run(&args).map(|_| ())
+    }
+
+    fn run(&self, args: &[&str]) -> Result<String, GitError> {
+        self.run_bytes(args)
+            .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    fn run_bytes(&self, args: &[&str]) -> Result<Vec<u8>, GitError> {
+        let mut command = git_command();
+        command
+            .arg("-C")
+            .arg(&self.root)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "")
+            .env("GIT_PAGER", "cat")
+            .env("GIT_MERGE_AUTOEDIT", "no")
+            .env("GIT_LITERAL_PATHSPECS", "1");
+        let output = command
+            .output()
+            .map_err(|error| GitError(format!("git not available: {error}")))?;
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            Err(GitError(if stderr.is_empty() { stdout } else { stderr }))
+        }
+    }
+
+    fn run_stdin(&self, args: &[&str], input: &str) -> Result<String, GitError> {
+        let mut command = git_command();
+        command
+            .arg("-C")
+            .arg(&self.root)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "")
+            .env("GIT_PAGER", "cat")
+            .env("GIT_MERGE_AUTOEDIT", "no")
+            .env("GIT_LITERAL_PATHSPECS", "1");
+        let mut child = command
+            .spawn()
+            .map_err(|error| GitError(format!("git not available: {error}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(input.as_bytes())
+                .map_err(|error| GitError(error.to_string()))?;
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|error| GitError(error.to_string()))?;
+        if output.status.success() {
+            Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            Err(GitError(if stderr.is_empty() {
+                "git command failed".to_string()
+            } else {
+                stderr
+            }))
+        }
+    }
+}
+
+pub fn parse_hunks(text: &str) -> Vec<GitHunk> {
+    let mut hunks = Vec::new();
+    let mut current: Option<GitHunk> = None;
+    for line in text.lines() {
+        if line.starts_with("@@") {
+            if let Some(hunk) = current.take() {
+                hunks.push(hunk);
+            }
+            let (old_start, old_lines, new_start, new_lines) = parse_hunk_range(line);
+            current = Some(GitHunk {
+                header: line.to_string(),
+                old_start,
+                old_lines,
+                new_start,
+                new_lines,
+                body: String::new(),
+            });
+        } else if let Some(hunk) = current.as_mut() {
+            if line.starts_with(' ')
+                || line.starts_with('+')
+                || line.starts_with('-')
+                || line.starts_with('\\')
+            {
+                hunk.body.push_str(line);
+                hunk.body.push('\n');
+            }
+        }
+    }
+    if let Some(hunk) = current {
+        hunks.push(hunk);
+    }
+    hunks
+}
+
+fn parse_hunk_range(header: &str) -> (usize, usize, usize, usize) {
+    let mut old_start = 0;
+    let mut old_lines = 1;
+    let mut new_start = 0;
+    let mut new_lines = 1;
+    for token in header.split_whitespace() {
+        if let Some(value) = token.strip_prefix('-') {
+            let (start, count) = parse_range(value);
+            old_start = start;
+            old_lines = count;
+        } else if let Some(value) = token.strip_prefix('+') {
+            let (start, count) = parse_range(value);
+            new_start = start;
+            new_lines = count;
+        }
+    }
+    (old_start, old_lines, new_start, new_lines)
+}
+
+fn parse_range(value: &str) -> (usize, usize) {
+    match value.split_once(',') {
+        Some((start, count)) => (start.parse().unwrap_or(0), count.parse().unwrap_or(1)),
+        None => (value.parse().unwrap_or(0), 1),
+    }
+}
+
+/// Parse `git status --porcelain=v2 --branch` output. Shared by local and
+/// remote sessions so both panels behave identically.
+pub fn parse_status(output: &str, root: PathBuf) -> GitStatus {
+    let mut status = GitStatus {
+        is_repo: true,
+        root,
+        branch: "detached".to_string(),
+        ahead: 0,
+        behind: 0,
+        files: Vec::new(),
+        error: None,
+    };
+    for line in output.lines() {
+        if let Some(rest) = line.strip_prefix("# branch.head ") {
+            status.branch = rest.trim().to_string();
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            for token in rest.split_whitespace() {
+                if let Some(value) = token.strip_prefix('+') {
+                    status.ahead = value.parse().unwrap_or(0);
+                }
+                if let Some(value) = token.strip_prefix('-') {
+                    status.behind = value.parse().unwrap_or(0);
+                }
+            }
+            continue;
+        }
+        if line.starts_with("1 ") {
+            let fields: Vec<&str> = line.splitn(9, ' ').collect();
+            if fields.len() == 9 {
+                if let Some(file) = parse_file(fields[1], fields[8], None) {
+                    status.files.push(file);
+                }
+            }
+        } else if line.starts_with("2 ") {
+            let fields: Vec<&str> = line.splitn(9, ' ').collect();
+            if fields.len() == 9 {
+                let (path, orig) = fields[8]
+                    .split_once('\t')
+                    .map(|(path, orig)| (path, Some(orig.to_string())))
+                    .unwrap_or((fields[8], None));
+                if let Some(file) = parse_file(fields[1], path, orig) {
+                    status.files.push(file);
+                }
+            }
+        } else if line.starts_with("u ") {
+            let fields: Vec<&str> = line.splitn(11, ' ').collect();
+            if fields.len() == 11 {
+                if let Some(file) = parse_file("UU", fields[10], None) {
+                    status.files.push(file);
+                }
+            }
+        } else if let Some(path) = line.strip_prefix("? ") {
+            status.files.push(GitFile {
+                path: path.to_string(),
+                orig_path: None,
+                index: '?',
+                worktree: '?',
+                staged: false,
+                unstaged: true,
+                kind: "untracked".to_string(),
+                label: "U".to_string(),
+            });
+        }
+    }
+    status
+}
+
+pub fn parse_branches(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+pub fn parse_log(output: &str) -> Vec<GitCommit> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(4, '\t');
+            Some(GitCommit {
+                hash: parts.next()?.to_string(),
+                author: parts.next()?.to_string(),
+                date: parts.next()?.to_string(),
+                subject: parts.next()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn parse_file(xy: &str, path: &str, orig_path: Option<String>) -> Option<GitFile> {
+    let mut chars = xy.chars();
+    let index = chars.next()?;
+    let worktree = chars.next().unwrap_or('.');
+    let staged = index != '.' && index != '?' && index != ' ';
+    let unstaged = worktree != '.' && worktree != ' ';
+    let label_char = if unstaged && worktree != '?' {
+        worktree
+    } else {
+        index
+    };
+    let label = match label_char {
+        'M' => "M",
+        'A' => "A",
+        'D' => "D",
+        'R' => "R",
+        'C' => "C",
+        'U' => "U",
+        'T' => "T",
+        '?' => "U",
+        _ => "M",
+    };
+    let kind = match label {
+        "M" => "modified",
+        "A" => "added",
+        "D" => "deleted",
+        "R" => "renamed",
+        "C" => "copied",
+        "U" => "conflict",
+        "T" => "typechange",
+        _ => "modified",
+    };
+    Some(GitFile {
+        path: path.to_string(),
+        orig_path,
+        index,
+        worktree,
+        staged,
+        unstaged,
+        kind: kind.to_string(),
+        label: label.to_string(),
+    })
+}
+
+fn check_rel(path: &str) -> Result<(), GitError> {
+    if path.is_empty()
+        || path.starts_with('-')
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || path.contains('\0')
+        || path.split(['/', '\\']).any(|part| part == "..")
+    {
+        return Err(GitError(format!("unsafe git path: {path}")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_repo(name: &str) -> Option<(PathBuf, GitRepo)> {
+        let dir = std::env::temp_dir().join(format!(
+            "cob-git-{name}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).ok()?;
+        let run = |args: &[&str]| {
+            git_command()
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+        };
+        run(&["init"]).or_else(|| run(&["init", "-b", "main"]))?;
+        run(&["config", "user.email", "test@example.com"])?;
+        run(&["config", "user.name", "Test"])?;
+        run(&["config", "core.autocrlf", "false"])?;
+        std::fs::write(dir.join("a.txt"), "one\n").ok()?;
+        run(&["add", "a.txt"])?;
+        run(&["commit", "-m", "initial"])?;
+        let repo = GitRepo::new(&dir).ok()?;
+        Some((dir, repo))
+    }
+
+    #[test]
+    fn status_stage_unstage_commit() {
+        let Some((dir, repo)) = temp_repo("status") else {
+            return;
+        };
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "new\n").unwrap();
+        let status = repo.status().unwrap();
+        assert!(status.is_repo);
+        assert!(!status.files.is_empty());
+        assert!(
+            status
+                .files
+                .iter()
+                .any(|file| file.path == "a.txt" && file.unstaged)
+        );
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        let staged = repo.status().unwrap();
+        assert!(
+            staged
+                .files
+                .iter()
+                .any(|file| file.path == "a.txt" && file.staged)
+        );
+        repo.unstage(&["a.txt".to_string()]).unwrap();
+        repo.stage(&["a.txt".to_string(), "b.txt".to_string()])
+            .unwrap();
+        repo.commit("test commit").unwrap();
+        let clean = repo.status().unwrap();
+        assert!(clean.files.iter().all(|file| file.path != "b.txt"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn diff_and_discard() {
+        let Some((dir, repo)) = temp_repo("discard") else {
+            return;
+        };
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        let diff = repo.diff("a.txt", false).unwrap();
+        assert!(diff.text.contains("+two"));
+        repo.discard(&["a.txt".to_string()]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "one\n"
+        );
+        std::fs::write(dir.join("new.txt"), "new").unwrap();
+        repo.discard(&["new.txt".to_string()]).unwrap();
+        assert!(!dir.join("new.txt").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stage_single_hunk() {
+        let Some((dir, repo)) = temp_repo("hunks") else {
+            return;
+        };
+        let original = (1..=20)
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>();
+        std::fs::write(dir.join("a.txt"), &original).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.commit("base").unwrap();
+        let changed = original
+            .replace("line 2", "line two")
+            .replace("line 18", "line eighteen");
+        std::fs::write(dir.join("a.txt"), changed).unwrap();
+        let hunks = repo.diff_hunks("a.txt", false).unwrap();
+        assert_eq!(hunks.len(), 2);
+        repo.stage_hunk("a.txt", &hunks[0], false).unwrap();
+        let cached = repo.run(&["diff", "--cached"]).unwrap();
+        assert!(cached.contains("+line two"));
+        assert!(!cached.contains("+line eighteen"));
+        repo.stage_hunk("a.txt", &hunks[0], true).unwrap();
+        let cached = repo.run(&["diff", "--cached"]).unwrap();
+        assert!(!cached.contains("+line two"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn branches_and_log() {
+        let Some((dir, repo)) = temp_repo("log") else {
+            return;
+        };
+        let branches = repo.branches().unwrap();
+        assert!(!branches.is_empty());
+        let log = repo.log(5).unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].subject, "initial");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejects_unsafe_paths() {
+        assert!(check_rel("../x").is_err());
+        assert!(check_rel("-rf").is_err());
+        assert!(check_rel("/etc/passwd").is_err());
+        assert!(check_rel("src/main.rs").is_ok());
+    }
+
+    fn numbered(lines: usize) -> String {
+        (1..=lines).map(|line| format!("line {line}\n")).collect()
+    }
+
+    #[test]
+    fn editing_working_text_updates_the_alignment() {
+        let mut diff = FileDiff::build(
+            "f.txt",
+            "f.txt",
+            false,
+            Some(b"one\n"),
+            Some(b"two\n"),
+            false,
+        );
+        assert_eq!(diff.additions, 1);
+        assert_eq!(diff.deletions, 1);
+        diff.update_working_text("three\n");
+        assert_eq!(diff.new_lines, vec!["three".to_string()]);
+        assert_eq!(diff.additions, 1);
+        assert_eq!(diff.deletions, 1);
+        assert!(
+            diff.rows
+                .iter()
+                .any(|row| row.new_text.as_deref() == Some("three"))
+        );
+        assert_eq!(diff.hunks.len(), 1);
+    }
+
+    #[test]
+    fn inserted_content_line_keeps_the_space_on_the_blank_line() {
+        let diff = FileDiff::build(
+            "f.txt",
+            "f.txt",
+            false,
+            Some(b"A\n\nB\n"),
+            Some(b"A\nnew line\n \nB\n"),
+            false,
+        );
+        let added = diff.rows.iter().find(|row| {
+            row.kind == DiffRowKind::Added && row.new_text.as_deref() == Some("new line")
+        });
+        assert!(
+            added.is_some(),
+            "the content line should be a plain addition"
+        );
+        let modified = diff.rows.iter().find(|row| {
+            row.kind == DiffRowKind::Modified
+                && row.old_text.as_deref() == Some("")
+                && row.new_text.as_deref() == Some(" ")
+        });
+        assert!(
+            modified.is_some(),
+            "the old blank line should pair with the new space line"
+        );
+        assert!(
+            !diff.rows.iter().any(|row| {
+                row.kind == DiffRowKind::Modified && row.new_text.as_deref() == Some("new line")
+            }),
+            "the content line must not be paired with the old blank line"
+        );
+        assert_eq!(diff.hunks.len(), 1);
+    }
+
+    #[test]
+    fn whitespace_only_line_edit_keeps_following_lines_aligned() {
+        let old = "# cobdeck\n\n> desc\n\nimage\n\n## stack\n";
+        let new = "# cobdeck\n \n> desc\n\nimage\n\n## stack\n";
+        let diff = FileDiff::build(
+            "README.md",
+            "README.md",
+            false,
+            Some(old.as_bytes()),
+            Some(new.as_bytes()),
+            false,
+        );
+        assert_eq!(diff.hunks.len(), 1);
+        let changed: Vec<_> = diff
+            .rows
+            .iter()
+            .filter(|row| row.kind != DiffRowKind::Context)
+            .collect();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].kind, DiffRowKind::Modified);
+        assert_eq!(changed[0].old_text.as_deref(), Some(""));
+        assert_eq!(changed[0].new_text.as_deref(), Some(" "));
+        assert_eq!(changed[0].old_line, Some(2));
+        assert_eq!(changed[0].new_line, Some(2));
+        // `> desc` and everything below it must stay context, not become a
+        // false change caused by shifting lines to find a match.
+        assert!(diff.rows.iter().any(|row| {
+            row.kind == DiffRowKind::Context && row.old_text.as_deref() == Some("> desc")
+        }));
+        assert!(diff.rows.iter().all(|row| {
+            row.kind == DiffRowKind::Context || row.old_text.as_deref() != Some("> desc")
+        }));
+    }
+
+    #[test]
+    fn side_by_side_diff_shows_two_aligned_hunks() {
+        let Some((dir, repo)) = temp_repo("side-by-side") else {
+            return;
+        };
+        let base = numbered(20);
+        std::fs::write(dir.join("a.txt"), &base).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.commit("base").unwrap();
+        let changed = base
+            .replace("line 2\n", "line two\n")
+            .replace("line 18\n", "line eighteen\n");
+        std::fs::write(dir.join("a.txt"), &changed).unwrap();
+
+        let diff = repo.file_diff("a.txt", None, false).unwrap();
+        assert!(!diff.binary);
+        assert!(!diff.truncated);
+        assert_eq!(diff.old_lines.len(), 20);
+        assert_eq!(diff.new_lines.len(), 20);
+        assert_eq!(diff.hunks.len(), 2);
+        assert_eq!(diff.additions, 2);
+        assert_eq!(diff.deletions, 2);
+        let modified: Vec<_> = diff
+            .rows
+            .iter()
+            .filter(|row| row.kind == DiffRowKind::Modified)
+            .collect();
+        assert_eq!(modified.len(), 2);
+        assert_eq!(modified[0].old_text.as_deref(), Some("line 2"));
+        assert_eq!(modified[0].new_text.as_deref(), Some("line two"));
+        assert_eq!(modified[0].old_line, Some(2));
+        assert_eq!(modified[0].new_line, Some(2));
+
+        let first = &diff.hunks[0];
+        assert_eq!(first.old_start, 0);
+        assert_eq!(first.new_start, 0);
+        assert_eq!(first.old_len, 5);
+        assert_eq!(first.new_len, 5);
+        let second = &diff.hunks[1];
+        assert_eq!(second.old_start, 14);
+        assert_eq!(second.new_start, 14);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn revert_one_worktree_hunk_keeps_the_others() {
+        let Some((dir, repo)) = temp_repo("revert-hunk") else {
+            return;
+        };
+        let base = numbered(20);
+        std::fs::write(dir.join("a.txt"), &base).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.commit("base").unwrap();
+        let changed = base
+            .replace("line 2\n", "line two\n")
+            .replace("line 18\n", "line eighteen\n");
+        std::fs::write(dir.join("a.txt"), &changed).unwrap();
+
+        let diff = repo.file_diff("a.txt", None, false).unwrap();
+        assert_eq!(diff.hunks.len(), 2);
+        repo.revert_worktree_hunk(&diff, &diff.hunks[0]).unwrap();
+
+        let after = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+        assert!(after.contains("line 2\n"));
+        assert!(!after.contains("line two"));
+        assert!(after.contains("line eighteen"));
+        let status = repo.status().unwrap();
+        let file = status
+            .files
+            .iter()
+            .find(|file| file.path == "a.txt")
+            .unwrap();
+        assert!(file.unstaged);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn revert_one_index_hunk_keeps_the_other_staged() {
+        let Some((dir, repo)) = temp_repo("revert-index-hunk") else {
+            return;
+        };
+        let base = numbered(20);
+        std::fs::write(dir.join("a.txt"), &base).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.commit("base").unwrap();
+        let changed = base
+            .replace("line 2\n", "line two\n")
+            .replace("line 18\n", "line eighteen\n");
+        std::fs::write(dir.join("a.txt"), &changed).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+
+        let diff = repo.file_diff("a.txt", None, true).unwrap();
+        assert_eq!(diff.hunks.len(), 2);
+        assert!(
+            diff.patch_for_hunk(&diff.hunks[0])
+                .unwrap()
+                .contains("+line two")
+        );
+        repo.revert_index_hunk(&diff, &diff.hunks[0]).unwrap();
+
+        let cached = repo.run(&["diff", "--cached"]).unwrap();
+        assert!(!cached.contains("+line two"));
+        assert!(cached.contains("+line eighteen"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn revert_added_and_deleted_files_by_hunk() {
+        let Some((dir, repo)) = temp_repo("revert-file-kinds") else {
+            return;
+        };
+        // Staged new file: reverting its only hunk removes it from the index.
+        std::fs::write(dir.join("new.txt"), "hello\nworld\n").unwrap();
+        repo.stage(&["new.txt".to_string()]).unwrap();
+        let added = repo.file_diff("new.txt", None, true).unwrap();
+        assert!(!added.old_exists);
+        assert_eq!(added.hunks.len(), 1);
+        repo.revert_index_hunk(&added, &added.hunks[0]).unwrap();
+        assert!(repo.run(&["show", ":new.txt"]).is_err());
+        let status = repo.status().unwrap();
+        assert!(
+            status
+                .files
+                .iter()
+                .any(|file| file.path == "new.txt" && file.index == '?')
+        );
+
+        // Unstaged untracked file: reverting its only hunk deletes the file.
+        let untracked = repo.file_diff("new.txt", None, false).unwrap();
+        assert_eq!(untracked.hunks.len(), 1);
+        repo.revert_worktree_hunk(&untracked, &untracked.hunks[0])
+            .unwrap();
+        assert!(!dir.join("new.txt").exists());
+
+        // Staged deletion: reverting the hunk restores the index entry.
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        let deleted = repo.file_diff("a.txt", None, true).unwrap();
+        assert!(!deleted.new_exists);
+        assert_eq!(deleted.hunks.len(), 1);
+        repo.revert_index_hunk(&deleted, &deleted.hunks[0]).unwrap();
+        assert!(repo.run(&["show", ":a.txt"]).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn revert_index_hunk_with_uneven_line_counts() {
+        let Some((dir, repo)) = temp_repo("uneven-index-hunk") else {
+            return;
+        };
+        let base = "a\nb\nc\nd\ne\nf\ng\nh\n";
+        std::fs::write(dir.join("a.txt"), base).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.commit("base").unwrap();
+
+        // Two old lines become three new lines.
+        let more = "a\nb1\nb2\nb3\ne\nf\ng\nh\n";
+        std::fs::write(dir.join("a.txt"), more).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        let diff = repo.file_diff("a.txt", None, true).unwrap();
+        assert_eq!(diff.hunks.len(), 1);
+        repo.revert_index_hunk(&diff, &diff.hunks[0]).unwrap();
+        assert_eq!(repo.run(&["show", ":a.txt"]).unwrap(), base);
+        assert!(!repo.run(&["diff", "--cached"]).unwrap().contains("b1"));
+
+        // Three old lines become one new line.
+        let fewer = "a\nb1\ne\nf\ng\nh\n";
+        std::fs::write(dir.join("a.txt"), fewer).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        let diff = repo.file_diff("a.txt", None, true).unwrap();
+        repo.revert_index_hunk(&diff, &diff.hunks[0]).unwrap();
+        assert_eq!(repo.run(&["show", ":a.txt"]).unwrap(), base);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn discard_staged_removes_index_and_worktree_changes() {
+        let Some((dir, repo)) = temp_repo("discard-staged") else {
+            return;
+        };
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.discard_staged(&["a.txt".to_string()]).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+        let status = repo.status().unwrap();
+        assert!(status.files.iter().all(|file| file.path != "a.txt"));
+
+        std::fs::write(dir.join("new.txt"), "new\n").unwrap();
+        repo.stage(&["new.txt".to_string()]).unwrap();
+        repo.discard_staged(&["new.txt".to_string()]).unwrap();
+        assert!(!dir.join("new.txt").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn crlf_worktree_diff_and_revert_preserves_line_endings() {
+        let Some((dir, repo)) = temp_repo("crlf") else {
+            return;
+        };
+        let base = "one\r\ntwo\r\nthree\r\n";
+        std::fs::write(dir.join("a.txt"), base).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.commit("crlf").unwrap();
+        let changed = "one\r\ntwo changed\r\nthree\r\n";
+        std::fs::write(dir.join("a.txt"), changed).unwrap();
+
+        let diff = repo.file_diff("a.txt", None, false).unwrap();
+        assert!(!diff.binary);
+        assert_eq!(diff.hunks.len(), 1);
+        assert_eq!(diff.additions, 1);
+        assert_eq!(diff.deletions, 1);
+        assert_eq!(diff.rows[0].new_text.as_deref(), Some("one"));
+        repo.revert_worktree_hunk(&diff, &diff.hunks[0]).unwrap();
+        let bytes = std::fs::read(dir.join("a.txt")).unwrap();
+        assert_eq!(bytes, base.as_bytes());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn refuses_stale_worktree_revert() {
+        let Some((dir, repo)) = temp_repo("stale") else {
+            return;
+        };
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        let diff = repo.file_diff("a.txt", None, false).unwrap();
+        std::fs::write(dir.join("a.txt"), "three\n").unwrap();
+        assert!(repo.revert_worktree_hunk(&diff, &diff.hunks[0]).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "three\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn binary_files_are_marked_not_aligned() {
+        let Some((dir, repo)) = temp_repo("binary") else {
+            return;
+        };
+        std::fs::write(dir.join("a.bin"), [0u8, 1, 2, 3]).unwrap();
+        repo.stage(&["a.bin".to_string()]).unwrap();
+        let diff = repo.file_diff("a.bin", None, true).unwrap();
+        assert!(diff.binary);
+        assert!(diff.hunks.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "cob-secret"
+description = "OS-backed encryption for the few secrets CobDeck persists"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cob-brand.workspace = true

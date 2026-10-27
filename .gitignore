@@ -10,7 +10,7 @@
 Thumbs.db
 
 # Runtime state (never commit credentials)
-.hive/
+.cobdeck/
 *.log
 .scratch/
 .worktrees/

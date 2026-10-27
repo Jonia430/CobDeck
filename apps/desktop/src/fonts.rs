@@ -4,7 +4,7 @@
 //! branch icons and OS symbols. Windows does not ship one and Cascadia Mono has
 //! no private-use glyphs, so the regular/bold/italic faces are embedded here
 //! and registered with GPUI's DirectWrite text system at startup. This keeps a
-//! portable `hive-deck.exe` self-contained and avoids installing a font into
+//! portable executable self-contained and avoids installing a font into
 //! the user's font library.
 
 use std::borrow::Cow;

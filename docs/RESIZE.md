@@ -77,7 +77,7 @@ actor:      feed A,B,C   →   term.resize(40,24) → pty/ssh.resize
 
 ## 测试证据
 
-`crates/hive-term/src/terminal.rs`：
+`crates/cob-term/src/terminal.rs`：
 
 ```rust
 #[test]

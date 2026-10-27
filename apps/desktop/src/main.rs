@@ -15,7 +15,7 @@ fn init_logging() {
     let mut builder =
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
     if let Some(dir) = dirs::data_local_dir() {
-        let path = dir.join("hive-deck").join("hive.log");
+        let path = dir.join(cob_brand::SLUG).join(cob_brand::LOG_FILE);
         if std::fs::create_dir_all(path.parent().unwrap_or(&dir)).is_ok() {
             if let Ok(file) = std::fs::OpenOptions::new()
                 .create(true)
@@ -37,7 +37,7 @@ fn main() {
         fonts::install(cx);
         let state_path = app::default_state_path();
         let settings =
-            hive_config::AppSettings::load_or_default(&hive_config::settings_path(&state_path));
+            cob_config::AppSettings::load_or_default(&cob_config::settings_path(&state_path));
         let width = settings.window_width.unwrap_or(1600.0);
         let height = settings.window_height.unwrap_or(900.0);
         let width = width.clamp(760.0, 1600.0);
@@ -54,16 +54,16 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("HiveDeck".into()),
+                    title: Some(cob_brand::NAME.into()),
                     appears_transparent: true,
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(760.0), px(480.0))),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| app::HiveApp::new(window, cx)),
+            |window, cx| cx.new(|cx| app::CobDeckApp::new(window, cx)),
         )
-        .expect("failed to open hive-deck window");
+        .unwrap_or_else(|error| panic!("failed to open the {} window: {error}", cob_brand::NAME));
 
         cx.activate(true);
     });

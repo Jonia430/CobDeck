@@ -923,6 +923,169 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "cob-agent"
+version = "0.1.0"
+dependencies = [
+ "cob-brand",
+ "dirs 6.0.0",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cob-brand"
+version = "0.1.0"
+
+[[package]]
+name = "cob-config"
+version = "0.1.0"
+dependencies = [
+ "cob-agent",
+ "cob-brand",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cob-connections"
+version = "0.1.0"
+dependencies = [
+ "cob-secret",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cob-fs"
+version = "0.1.0"
+dependencies = [
+ "cob-brand",
+ "serde",
+ "sha1",
+]
+
+[[package]]
+name = "cob-git"
+version = "0.1.0"
+
+[[package]]
+name = "cob-layout"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cob-remote"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cob-brand",
+ "cob-ssh",
+ "getrandom 0.4.3",
+ "russh",
+ "russh-sftp",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "cob-search"
+version = "0.1.0"
+dependencies = [
+ "cob-brand",
+ "regex",
+]
+
+[[package]]
+name = "cob-secret"
+version = "0.1.0"
+dependencies = [
+ "cob-brand",
+]
+
+[[package]]
+name = "cob-session"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-channel 2.5.0",
+ "cob-agent",
+ "cob-brand",
+ "cob-term",
+ "crossbeam-channel",
+ "log",
+ "parking_lot",
+ "portable-pty",
+ "tokio",
+]
+
+[[package]]
+name = "cob-ssh"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cob-session",
+ "dirs 6.0.0",
+ "getrandom 0.4.3",
+ "russh",
+ "russh-sftp",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "cob-term"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "parking_lot",
+]
+
+[[package]]
+name = "cob-workspace"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cobdeck"
+version = "0.1.0"
+dependencies = [
+ "async-channel 2.5.0",
+ "cob-agent",
+ "cob-brand",
+ "cob-config",
+ "cob-connections",
+ "cob-fs",
+ "cob-git",
+ "cob-layout",
+ "cob-remote",
+ "cob-search",
+ "cob-secret",
+ "cob-session",
+ "cob-ssh",
+ "cob-term",
+ "cob-workspace",
+ "dirs 6.0.0",
+ "embed-resource",
+ "env_logger",
+ "gpui",
+ "log",
+ "regex",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "cocoa"
 version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2587,155 +2750,6 @@ name = "hexf-parse"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
-
-[[package]]
-name = "hive-agent"
-version = "0.1.0"
-dependencies = [
- "dirs 6.0.0",
- "regex",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "hive-config"
-version = "0.1.0"
-dependencies = [
- "hive-agent",
- "log",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "hive-connections"
-version = "0.1.0"
-dependencies = [
- "hive-secret",
- "log",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "hive-deck"
-version = "0.1.0"
-dependencies = [
- "async-channel 2.5.0",
- "dirs 6.0.0",
- "embed-resource",
- "env_logger",
- "gpui",
- "hive-agent",
- "hive-config",
- "hive-connections",
- "hive-fs",
- "hive-git",
- "hive-layout",
- "hive-remote",
- "hive-search",
- "hive-secret",
- "hive-session",
- "hive-ssh",
- "hive-term",
- "hive-workspace",
- "log",
- "regex",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "hive-fs"
-version = "0.1.0"
-dependencies = [
- "serde",
- "sha1",
-]
-
-[[package]]
-name = "hive-git"
-version = "0.1.0"
-
-[[package]]
-name = "hive-layout"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "hive-remote"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "getrandom 0.4.3",
- "hive-ssh",
- "russh",
- "russh-sftp",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "hive-search"
-version = "0.1.0"
-dependencies = [
- "regex",
-]
-
-[[package]]
-name = "hive-secret"
-version = "0.1.0"
-
-[[package]]
-name = "hive-session"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-channel 2.5.0",
- "crossbeam-channel",
- "hive-agent",
- "hive-term",
- "log",
- "parking_lot",
- "portable-pty",
- "tokio",
-]
-
-[[package]]
-name = "hive-ssh"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "dirs 6.0.0",
- "getrandom 0.4.3",
- "hive-session",
- "russh",
- "russh-sftp",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "hive-term"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "parking_lot",
-]
-
-[[package]]
-name = "hive-workspace"
-version = "0.1.0"
-dependencies = [
- "log",
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "hkdf"

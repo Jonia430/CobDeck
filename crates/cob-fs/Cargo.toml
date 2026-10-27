@@ -1,0 +1,12 @@
+[package]
+name = "cob-fs"
+description = "Workspace-scoped local filesystem operations for CobDeck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cob-brand.workspace = true
+serde.workspace = true
+sha1.workspace = true

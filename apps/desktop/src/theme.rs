@@ -6,9 +6,9 @@
 
 use std::sync::{LazyLock, RwLock};
 
+use cob_config::Theme;
+use cob_term::{Palette as TerminalPalette, Rgb};
 use gpui::Rgba;
-use hive_config::Theme;
-use hive_term::{Palette as TerminalPalette, Rgb};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scheme {
@@ -83,6 +83,8 @@ impl ThemeSpec {
         let success = self.ansi[1];
         let diff_added_bg = mix(panel, success, if dark { 0.15 } else { 0.13 });
         let diff_removed_bg = mix(panel, self.danger, if dark { 0.16 } else { 0.13 });
+        let diff_added_highlight_bg = mix(panel, success, if dark { 0.42 } else { 0.30 });
+        let diff_removed_highlight_bg = mix(panel, self.danger, if dark { 0.44 } else { 0.30 });
 
         UiPalette {
             bg,
@@ -120,6 +122,8 @@ impl ThemeSpec {
             success_text: mix(success, text, 0.35),
             diff_added_bg,
             diff_removed_bg,
+            diff_added_highlight_bg,
+            diff_removed_highlight_bg,
             info: self.info,
             overlay: with_alpha(bg, 0xcc),
             terminal: TerminalPalette {
@@ -154,8 +158,8 @@ impl ThemeSpec {
 
 pub const CATALOG: [ThemeSpec; 14] = [
     ThemeSpec {
-        theme: Theme::Hive,
-        name: "Hive",
+        theme: Theme::CobDeck,
+        name: cob_brand::NAME,
         scheme: Scheme::Dark,
         bg: 0x080a0d,
         panel: 0x0d1117,
@@ -441,6 +445,8 @@ pub struct UiPalette {
     pub success_text: u32,
     pub diff_added_bg: u32,
     pub diff_removed_bg: u32,
+    pub diff_added_highlight_bg: u32,
+    pub diff_removed_highlight_bg: u32,
     pub info: u32,
     pub overlay: Rgba,
     pub terminal: TerminalPalette,
@@ -462,7 +468,7 @@ impl ActiveTheme {
 }
 
 static ACTIVE: LazyLock<RwLock<ActiveTheme>> =
-    LazyLock::new(|| RwLock::new(ActiveTheme::new(Theme::Hive)));
+    LazyLock::new(|| RwLock::new(ActiveTheme::new(Theme::CobDeck)));
 
 fn read() -> std::sync::RwLockReadGuard<'static, ActiveTheme> {
     ACTIVE
@@ -542,6 +548,8 @@ accessors!(
     success_text,
     diff_added_bg,
     diff_removed_bg,
+    diff_added_highlight_bg,
+    diff_removed_highlight_bg,
     info,
 );
 

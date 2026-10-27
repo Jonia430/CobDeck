@@ -1,0 +1,19 @@
+[package]
+name = "cob-remote"
+description = "Remote workspace filesystem over SFTP for CobDeck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cob-brand.workspace = true
+cob-ssh.workspace = true
+russh-sftp = "2.4"
+anyhow.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+russh.workspace = true
+getrandom = "0.4"
+tempfile = "3"

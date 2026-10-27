@@ -2,12 +2,12 @@
 
 use std::sync::{Arc, Mutex};
 
+use cob_session::SessionHandle;
+use cob_term::{Frame, FrameCell, Palette, Rgb};
 use gpui::{
     Bounds, Element, Font, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, Point,
     SharedString, Style, TextRun, UnderlineStyle, Window, point, px, size,
 };
-use hive_session::SessionHandle;
-use hive_term::{Frame, FrameCell, Palette, Rgb};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
@@ -172,15 +172,15 @@ impl Element for TerminalElement {
             // Cursor is painted behind the glyphs so text remains readable.
             if frame.cursor.visible && frame.cursor.row as usize == row {
                 let col = frame.cursor.col as usize;
+                // A caret sitting on a double-width glyph covers both halves.
+                let cursor_cells = if frame.cell(row, col).is_some_and(|cell| cell.wide) {
+                    2.0
+                } else {
+                    1.0
+                };
                 let rect = Bounds::new(
                     point(origin.x + cell_w * col as f32, y),
-                    size(
-                        cell_w,
-                        match frame.cursor.shape {
-                            hive_term::CursorShape::Beam => line_h,
-                            _ => line_h,
-                        },
-                    ),
+                    size(cell_w * cursor_cells, line_h),
                 );
                 let color = Hsla::from(gpui::Rgba {
                     r: self.palette.cursor.r as f32 / 255.0,
@@ -191,85 +191,121 @@ impl Element for TerminalElement {
                 window.paint_quad(gpui::fill(rect, color));
             }
 
-            let mut text = String::with_capacity(cols);
-            let mut runs: Vec<TextRun> = Vec::new();
-            let mut current: Option<(TextRun, usize)> = None;
-
-            for col in 0..cols {
-                let Some(cell) = frame.cell(row, col) else {
-                    continue;
-                };
-                if cell.spacer {
-                    continue;
+            // Paint the row in grid-aligned segments. A single shaped line for
+            // the whole row would rely on every glyph advancing by its cell
+            // width; the fallback font used for CJK or emoji does not
+            // necessarily advance exactly two cells, which shifts every later
+            // glyph away from the grid and leaves a widening gap before the
+            // cursor. Narrow runs stay batched, double-width cells are shaped
+            // on their own so they start at their own column.
+            for segment in text_segments(&frame, row) {
+                let mut font = self.font.clone();
+                if segment.style.bold {
+                    font = font.bold();
                 }
-                let cell_text = cell.text();
-                if cell_text.is_empty() {
-                    continue;
+                if segment.style.italic {
+                    font = font.italic();
                 }
-                let style = cell.style;
-                let font = if style.bold {
-                    self.font.clone().bold()
-                } else {
-                    self.font.clone()
-                };
-                let font = if style.italic { font.italic() } else { font };
-                let color = to_hsla(cell.fg);
-                let underline = style.underline.then_some(UnderlineStyle {
+                let color = to_hsla(segment.fg);
+                let underline = segment.style.underline.then_some(UnderlineStyle {
                     thickness: px(1.0),
                     color: Some(color),
                     wavy: false,
                 });
-                let key = (font.clone(), color, underline.is_some(), style.strikeout);
-
-                if let Some((run, len)) = &mut current {
-                    if run.font == key.0
-                        && run.color == key.1
-                        && run.underline.is_some() == key.2
-                        && run.strikethrough.is_some() == key.3
-                    {
-                        *len += cell_text.len();
-                        text.push_str(&cell_text);
-                        continue;
-                    }
-                }
-                if let Some((run, len)) = current.take() {
-                    let mut run = run;
-                    run.len = len;
-                    runs.push(run);
-                }
-                text.push_str(&cell_text);
-                current = Some((
-                    TextRun {
-                        len: 0,
-                        font,
-                        color,
-                        background_color: None,
-                        underline,
-                        strikethrough: style.strikeout.then_some(gpui::StrikethroughStyle {
-                            thickness: px(1.0),
-                            color: Some(color),
-                        }),
-                    },
-                    cell_text.len(),
-                ));
-            }
-
-            if let Some((mut run, len)) = current.take() {
-                run.len = len;
-                runs.push(run);
-            }
-
-            if !text.is_empty() && !runs.is_empty() {
+                let run = TextRun {
+                    len: segment.text.len(),
+                    font,
+                    color,
+                    background_color: None,
+                    underline,
+                    strikethrough: segment.style.strikeout.then_some(gpui::StrikethroughStyle {
+                        thickness: px(1.0),
+                        color: Some(color),
+                    }),
+                };
                 let line = window.text_system().shape_line(
-                    SharedString::from(text),
+                    SharedString::from(segment.text),
                     self.font_size,
-                    &runs,
+                    std::slice::from_ref(&run),
                     None,
                 );
-                let _ = line.paint(point(origin.x, y), line_h, window, cx);
+                let _ = line.paint(
+                    point(origin.x + cell_w * segment.col as f32, y),
+                    line_h,
+                    window,
+                    cx,
+                );
             }
         }
     }
+}
+
+/// A horizontal slice of a row that is painted as one shaped line starting at
+/// grid column `col`.
+struct Segment {
+    col: usize,
+    text: String,
+    style: cob_term::Style,
+    fg: Rgb,
+}
+
+/// Split a row into grid-aligned, style-homogeneous runs.
+///
+/// Non-ASCII cells become their own run: fallback fonts commonly render CJK,
+/// emoji or symbols at an advance that is not exactly their cell width, and
+/// shaping them together with their neighbours would drag every later glyph off
+/// the grid (which looks like the cursor drifting away from the text).
+fn text_segments(frame: &Frame, row: usize) -> Vec<Segment> {
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut current: Option<Segment> = None;
+    for col in 0..frame.cols as usize {
+        let Some(cell) = frame.cell(row, col) else {
+            continue;
+        };
+        let text = cell.text();
+        if text.is_empty() {
+            if let Some(segment) = current.take() {
+                segments.push(segment);
+            }
+            continue;
+        }
+        if cell.wide || !text.is_ascii() {
+            if let Some(segment) = current.take() {
+                segments.push(segment);
+            }
+            segments.push(Segment {
+                col,
+                text,
+                style: cell.style,
+                fg: cell.fg,
+            });
+            continue;
+        }
+        let same_style = current
+            .as_ref()
+            .is_some_and(|segment| segment.style == cell.style && segment.fg == cell.fg);
+        if same_style {
+            current
+                .as_mut()
+                .expect("current segment was just checked")
+                .text
+                .push_str(&text);
+            continue;
+        }
+        if let Some(segment) = current.take() {
+            segments.push(segment);
+        }
+        current = Some(Segment {
+            col,
+            text,
+            style: cell.style,
+            fg: cell.fg,
+        });
+    }
+    if let Some(segment) = current.take() {
+        segments.push(segment);
+    }
+    segments
 }
 
 fn palette_bg(frame: &Frame, row: usize, col: usize, selection: Option<Selection>) -> Option<Rgb> {
@@ -317,3 +353,91 @@ pub fn metrics(window: &Window, font: &Font, font_size: Pixels) -> (Pixels, Pixe
 
 #[allow(dead_code)]
 fn _assert_frame_cell(_: &FrameCell, _: Point<Pixels>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame_with(cells: &[(char, bool, bool)]) -> Frame {
+        let mut frame = Frame::empty(cells.len() as u16, 1);
+        for (col, (ch, wide, spacer)) in cells.iter().enumerate() {
+            let cell = &mut frame.cells[col];
+            cell.ch = *ch;
+            cell.wide = *wide;
+            cell.spacer = *spacer;
+        }
+        frame
+    }
+
+    fn layout(frame: &Frame) -> Vec<(usize, String)> {
+        text_segments(frame, 0)
+            .into_iter()
+            .map(|segment| (segment.col, segment.text.trim_end().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn double_width_cells_start_their_own_segment() {
+        // "ab" then a double-width character (with its spacer) then "c". The
+        // wide glyph must be painted at column 2 by itself so its fallback
+        // advance cannot shift "ab" or "c" off the grid.
+        let frame = frame_with(&[
+            ('a', false, false),
+            ('b', false, false),
+            ('中', true, false),
+            ('中', false, true),
+            ('c', false, false),
+        ]);
+        assert_eq!(
+            layout(&frame),
+            vec![
+                (0, "ab".to_string()),
+                (2, "中".to_string()),
+                (4, "c".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn consecutive_double_width_cells_are_not_shaped_together() {
+        let frame = frame_with(&[
+            ('中', true, false),
+            ('中', false, true),
+            ('文', true, false),
+            ('文', false, true),
+        ]);
+        assert_eq!(
+            layout(&frame),
+            vec![(0, "中".to_string()), (2, "文".to_string())]
+        );
+    }
+
+    #[test]
+    fn style_changes_start_a_new_segment() {
+        let mut frame = frame_with(&[('a', false, false), ('b', false, false)]);
+        frame.cells[1].style.bold = true;
+        assert_eq!(
+            layout(&frame),
+            vec![(0, "a".to_string()), (1, "b".to_string())]
+        );
+    }
+
+    #[test]
+    fn non_ascii_narrow_cells_start_their_own_segment() {
+        // A fallback glyph can be narrower or wider than one cell; painting it
+        // by itself keeps the following characters on the grid.
+        let frame = frame_with(&[
+            ('a', false, false),
+            ('é', false, false),
+            ('b', false, false),
+        ]);
+        assert_eq!(
+            layout(&frame),
+            vec![
+                (0, "a".to_string()),
+                (1, "é".to_string()),
+                (2, "b".to_string()),
+            ]
+        );
+    }
+}

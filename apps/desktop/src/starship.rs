@@ -1,14 +1,14 @@
 //! The bundled Starship binary and the preset files the prompt dropdown uses.
 //!
 //! Starship is a single self-contained executable. It is embedded here so a
-//! fresh checkout or a portable `hive-deck.exe` works without a separate
+//! fresh checkout or a portable executable works without a separate
 //! installer; the file is unpacked into the app's state folder on first use.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use hive_config::ShellPrompt;
-use hive_session::StarshipLaunch;
+use cob_config::ShellPrompt;
+use cob_session::StarshipLaunch;
 
 const BINARY: &[u8] = include_bytes!("../resources/starship/starship.exe");
 const LICENSE: &str = include_str!("../resources/starship/LICENSE");
@@ -106,7 +106,9 @@ impl Tools {
     /// function that is already running in a local PowerShell can delegate to
     /// the saved original prompt on its next redraw.
     pub fn set_theme(&self, theme: ShellPrompt) {
-        let disabled = self.cache_dir.join(".hive-prompt-disabled");
+        let disabled = self
+            .cache_dir
+            .join(format!(".{}-prompt-disabled", cob_brand::SLUG));
         if theme == ShellPrompt::System {
             if let Err(error) = fs::write(&disabled, b"1") {
                 log::warn!("starship: cannot write {}: {error}", disabled.display());
@@ -221,7 +223,8 @@ mod tests {
 
     #[test]
     fn system_toggles_the_prompt_disable_marker() {
-        let root = std::env::temp_dir().join(format!("hive-starship-test-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("cobdeck-starship-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let tools = Tools {
@@ -232,10 +235,20 @@ mod tests {
         fs::create_dir_all(&tools.cache_dir).unwrap();
 
         tools.set_theme(ShellPrompt::System);
-        assert!(tools.cache_dir.join(".hive-prompt-disabled").exists());
+        assert!(
+            tools
+                .cache_dir
+                .join(format!(".{}-prompt-disabled", cob_brand::SLUG))
+                .exists()
+        );
 
         tools.set_theme(ShellPrompt::StarshipClassic);
-        assert!(!tools.cache_dir.join(".hive-prompt-disabled").exists());
+        assert!(
+            !tools
+                .cache_dir
+                .join(format!(".{}-prompt-disabled", cob_brand::SLUG))
+                .exists()
+        );
         assert!(tools.current.exists());
 
         let _ = fs::remove_dir_all(&root);

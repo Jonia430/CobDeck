@@ -4,16 +4,14 @@
 use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex};
 
+use cob_agent::SessionMeta;
+use cob_session::{SessionEvent, SessionHandle};
+use cob_term::{Frame, Key, Modifiers, MouseKind, Palette, encode_key, encode_mouse, encode_paste};
 use gpui::prelude::*;
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, EntityInputHandler,
     FocusHandle, Font, KeyDownEvent, MouseButton, Pixels, Point, Render, ScrollDelta,
     UTF16Selection, Window, canvas, div, px,
-};
-use hive_agent::SessionMeta;
-use hive_session::{SessionEvent, SessionHandle};
-use hive_term::{
-    Frame, Key, Modifiers, MouseKind, Palette, encode_key, encode_mouse, encode_paste,
 };
 use regex::Regex;
 
@@ -34,6 +32,9 @@ pub struct TerminalView {
     pub meta: SessionMeta,
     pub selection: Option<Selection>,
     selecting: bool,
+    /// The click only focused an inactive pane; it must not also move the
+    /// shell caret (the first click in a window only focuses).
+    suppress_click_move: bool,
     bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     search_open: bool,
     search_query: String,
@@ -98,6 +99,7 @@ impl TerminalView {
             meta,
             selection: None,
             selecting: false,
+            suppress_click_move: false,
             bounds: Arc::new(Mutex::new(None)),
             search_open: false,
             search_query: String::new(),
@@ -116,7 +118,12 @@ impl TerminalView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if event.is_held || self.ime_composing {
+        // Auto-repeat events must be forwarded: Windows marks every repeat of a
+        // held key with `is_held`, and control keys such as Backspace and the
+        // arrows never reach the text input path, so dropping them would make
+        // the terminal ignore key repeat entirely. Printable characters still
+        // fall through to WM_CHAR below, so repeats are not inserted twice.
+        if self.ime_composing {
             return;
         }
         let keystroke = &event.keystroke;
@@ -126,6 +133,20 @@ impl TerminalView {
             alt: keystroke.modifiers.alt,
             meta: keystroke.modifiers.platform,
         };
+
+        // App-level shortcuts fire once per press: repeats of a held chord must
+        // not toggle search or paste again, nor fall through to the shell as
+        // control characters.
+        let copy_chord = (mods.ctrl && mods.shift) || (cfg!(target_os = "macos") && mods.meta);
+        if event.is_held {
+            let shortcut = (mods.ctrl && !mods.shift && keystroke.key == "f")
+                || (copy_chord && matches!(keystroke.key.as_str(), "c" | "v"))
+                || (mods.shift && keystroke.key == "insert");
+            if shortcut {
+                cx.stop_propagation();
+                return;
+            }
+        }
 
         // Clipboard shortcuts are app-level, not terminal input.
         if mods.ctrl && !mods.shift && keystroke.key == "f" {
@@ -157,7 +178,6 @@ impl TerminalView {
             return;
         }
 
-        let copy_chord = (mods.ctrl && mods.shift) || (cfg!(target_os = "macos") && mods.meta);
         if copy_chord {
             match keystroke.key.as_str() {
                 "c" => {
@@ -313,7 +333,14 @@ impl TerminalView {
         self.selection = Some(self.search_matches[self.search_index]);
     }
 
-    fn cell_at(&self, position: gpui::Point<Pixels>, window: &Window) -> Option<(usize, usize)> {
+    /// Cell under the pointer plus which half of it was hit. The half matters
+    /// for click-to-position: the caret goes before a character when its left
+    /// half is clicked and after it when the right half is clicked.
+    fn hit_cell(
+        &self,
+        position: gpui::Point<Pixels>,
+        window: &Window,
+    ) -> Option<(usize, usize, bool)> {
         let bounds = (*self.bounds.lock().unwrap())?;
         let (cell_width, line_height) = metrics(
             window,
@@ -331,7 +358,37 @@ impl TerminalView {
         if col >= frame.cols as usize || row >= frame.rows as usize {
             return None;
         }
-        Some((row, col))
+        let right_half = (x - cell_width * col as f32) * 2.0 > cell_width;
+        Some((row, col, right_half))
+    }
+
+    fn cell_at(&self, position: gpui::Point<Pixels>, window: &Window) -> Option<(usize, usize)> {
+        self.hit_cell(position, window)
+            .map(|(row, col, _)| (row, col))
+    }
+
+    /// Move the shell's own line editor caret to a clicked cell by sending it
+    /// the arrow-key presses it already understands. This is what makes
+    /// "click inside the command I just typed" work for PowerShell, bash, zsh,
+    /// cmd and anything else with a readline-style editor; a shell is free to
+    /// clamp the motion at the start/end of its buffer.
+    fn move_caret_to(&mut self, row: usize, col: usize, right_half: bool) -> bool {
+        let Some(frame) = self.frame.as_deref() else {
+            return false;
+        };
+        let Some((forward, steps)) = caret_move(frame, row, col, right_half) else {
+            return false;
+        };
+        let key = if forward { Key::Right } else { Key::Left };
+        let Some(arrow) = encode_key(key, Modifiers::NONE, frame.modes) else {
+            return false;
+        };
+        let mut bytes = Vec::with_capacity(arrow.len() * steps);
+        for _ in 0..steps {
+            bytes.extend_from_slice(&arrow);
+        }
+        self.session.write(bytes);
+        true
     }
 
     fn on_mouse_down(
@@ -340,6 +397,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.suppress_click_move = !self.focus_handle.is_focused(window);
         window.focus(&self.focus_handle);
         self.session.focus(true);
         let modes = self
@@ -425,6 +483,9 @@ impl TerminalView {
             .map(|frame| frame.modes)
             .unwrap_or_default();
         let was_selecting = self.selecting;
+        let single_cell = self
+            .selection
+            .is_some_and(|selection| selection.start == selection.end);
         if modes.mouse_reporting {
             if let Some(button) = translate_mouse_button(event.button) {
                 if let Some((row, col)) = self.cell_at(event.position, window) {
@@ -436,11 +497,31 @@ impl TerminalView {
                 }
             }
             self.selecting = false;
+            self.suppress_click_move = false;
             return;
         }
         self.selecting = false;
         if was_selecting {
             self.copy_selection(cx);
+        }
+        // A plain click inside the input line places the shell caret where the
+        // click landed. Drags (selections) and focus-only clicks stay inert.
+        let click_moved = was_selecting
+            && single_cell
+            && event.click_count == 1
+            && !event.modifiers.control
+            && !event.modifiers.alt
+            && !event.modifiers.shift
+            && !event.modifiers.platform
+            && !self.suppress_click_move
+            && !self.search_open
+            && !self.ime_composing
+            && self.exit.is_none();
+        self.suppress_click_move = false;
+        if click_moved {
+            if let Some((row, col, right_half)) = self.hit_cell(event.position, window) {
+                self.move_caret_to(row, col, right_half);
+            }
         }
         // The copy is done; drop the highlight so the terminal looks clean.
         if self.selection.take().is_some() {
@@ -457,6 +538,7 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.suppress_click_move = false;
         if !self.selecting {
             return;
         }
@@ -484,7 +566,7 @@ impl TerminalView {
         if modes.mouse_reporting {
             if let Some((row, col)) = self.cell_at(event.position, window) {
                 if let Some(bytes) = encode_mouse(
-                    hive_term::MouseButton::Right,
+                    cob_term::MouseButton::Right,
                     MouseKind::Press,
                     col as u16,
                     row as u16,
@@ -529,7 +611,7 @@ impl TerminalView {
         if modes.mouse_reporting {
             if let Some((row, col)) = self.cell_at(event.position, window) {
                 if let Some(bytes) = encode_mouse(
-                    hive_term::MouseButton::Right,
+                    cob_term::MouseButton::Right,
                     MouseKind::Release,
                     col as u16,
                     row as u16,
@@ -556,12 +638,12 @@ impl TerminalView {
             if let Some((row, col)) = self.cell_at(event.position, window) {
                 let button = match event.delta {
                     ScrollDelta::Lines(delta) if delta.y > 0.0 => {
-                        Some(hive_term::MouseButton::WheelUp)
+                        Some(cob_term::MouseButton::WheelUp)
                     }
                     ScrollDelta::Pixels(delta) if f32::from(delta.y) > 0.0 => {
-                        Some(hive_term::MouseButton::WheelUp)
+                        Some(cob_term::MouseButton::WheelUp)
                     }
-                    _ => Some(hive_term::MouseButton::WheelDown),
+                    _ => Some(cob_term::MouseButton::WheelDown),
                 };
                 if let Some(button) = button {
                     if let Some(bytes) =
@@ -815,11 +897,11 @@ fn terminal_font_family() -> &'static str {
     crate::fonts::TERMINAL_FONT_FAMILY
 }
 
-fn translate_mouse_button(button: gpui::MouseButton) -> Option<hive_term::MouseButton> {
+fn translate_mouse_button(button: gpui::MouseButton) -> Option<cob_term::MouseButton> {
     match button {
-        MouseButton::Left => Some(hive_term::MouseButton::Left),
-        MouseButton::Middle => Some(hive_term::MouseButton::Middle),
-        MouseButton::Right => Some(hive_term::MouseButton::Right),
+        MouseButton::Left => Some(cob_term::MouseButton::Left),
+        MouseButton::Middle => Some(cob_term::MouseButton::Middle),
+        MouseButton::Right => Some(cob_term::MouseButton::Right),
         _ => None,
     }
 }
@@ -889,6 +971,55 @@ fn selected_text(frame: &Frame, selection: Selection) -> Option<String> {
     (!rows.is_empty()).then(|| rows.join("\n"))
 }
 
+/// One arrow-key move per typed character. `right_half` places the caret after
+/// the clicked character instead of before it, which is what makes clicking
+/// the right side of a glyph feel like a text editor.
+///
+/// Only the cursor row is editable this way: clicks on output belong to text
+/// selection, and the pane refuses to edit while a full-screen or
+/// mouse-reporting program owns the terminal.
+fn caret_move(frame: &Frame, row: usize, col: usize, right_half: bool) -> Option<(bool, usize)> {
+    if frame.modes.mouse_reporting || frame.modes.alternate_screen || frame.display_offset != 0 {
+        return None;
+    }
+    if !frame.cursor.visible || row != frame.cursor.row as usize || col >= frame.cols as usize {
+        return None;
+    }
+    let boundary = (col + usize::from(right_half)).min(row_content_end(frame, row));
+    let target = char_index(frame, row, boundary);
+    let current = char_index(frame, row, frame.cursor.col as usize);
+    match target.cmp(&current) {
+        std::cmp::Ordering::Greater => Some((true, target - current)),
+        std::cmp::Ordering::Less => Some((false, current - target)),
+        std::cmp::Ordering::Equal => None,
+    }
+}
+
+/// One past the last non-blank cell of a row, but never before the cursor:
+/// clicks in the empty space to the right of the input must land at the end of
+/// the line instead of counting padding cells as characters.
+fn row_content_end(frame: &Frame, row: usize) -> usize {
+    let cols = frame.cols as usize;
+    let last_text = (0..cols)
+        .rev()
+        .find(|col| {
+            frame
+                .cell(row, *col)
+                .is_some_and(|cell| !cell.spacer && (cell.ch != ' ' || cell.zero_len > 0))
+        })
+        .map(|col| col + 1)
+        .unwrap_or(0);
+    last_text.max((frame.cursor.col as usize).min(cols))
+}
+
+/// Number of characters whose left edge is before `boundary`. The right half
+/// of a double-width character is a spacer and must not be counted twice.
+fn char_index(frame: &Frame, row: usize, boundary: usize) -> usize {
+    (0..boundary.min(frame.cols as usize))
+        .filter(|col| frame.cell(row, *col).is_some_and(|cell| !cell.spacer))
+        .count()
+}
+
 fn translate_key(keystroke: &gpui::Keystroke) -> Option<(Key, Modifiers)> {
     let mods = Modifiers {
         shift: keystroke.modifiers.shift,
@@ -948,7 +1079,7 @@ fn translate_key(keystroke: &gpui::Keystroke) -> Option<(Key, Modifiers)> {
     Some((base, mods))
 }
 
-fn to_color(color: hive_term::Rgb) -> gpui::Rgba {
+fn to_color(color: cob_term::Rgb) -> gpui::Rgba {
     gpui::Rgba {
         r: color.r as f32 / 255.0,
         g: color.g as f32 / 255.0,
@@ -1054,5 +1185,92 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// A frame wide enough to place the shell caret after the end of the text.
+    fn caret_frame(lines: &[&str], cols: u16) -> Frame {
+        let mut frame = Frame::empty(cols, lines.len().max(1) as u16);
+        for (row, line) in lines.iter().enumerate() {
+            for (col, ch) in line.chars().enumerate() {
+                frame.cells[row * cols as usize + col].ch = ch;
+            }
+        }
+        frame.cursor.visible = true;
+        frame
+    }
+
+    #[test]
+    fn clicking_the_input_line_moves_the_shell_caret() {
+        let mut frame = caret_frame(&["PS D:\\> echo abc"], 40);
+        frame.cursor.col = 16; // after "abc"
+
+        // The left half of a cell puts the caret before that character; the
+        // right half puts it after.
+        assert_eq!(caret_move(&frame, 0, 8, false), Some((false, 8)));
+        assert_eq!(caret_move(&frame, 0, 8, true), Some((false, 7)));
+        assert_eq!(caret_move(&frame, 0, 12, false), Some((false, 4)));
+        assert_eq!(caret_move(&frame, 0, 12, true), Some((false, 3)));
+
+        // Empty space to the right of the input means "end of the line".
+        assert_eq!(caret_move(&frame, 0, 30, false), None);
+        assert_eq!(caret_move(&frame, 0, 16, false), None);
+
+        // Clicking output on another row is selection, not caret placement.
+        let mut frame = caret_frame(&["PS D:\\> echo abc", "done"], 40);
+        frame.cursor.col = 16;
+        assert_eq!(caret_move(&frame, 1, 2, false), None);
+
+        // Moving forward uses right arrows.
+        let mut frame = caret_frame(&["PS> echo abc"], 40);
+        frame.cursor.col = 8; // after "echo"
+        assert_eq!(caret_move(&frame, 0, 10, false), Some((true, 2)));
+    }
+
+    #[test]
+    fn clicking_a_wide_character_counts_it_once() {
+        let mut frame = Frame::empty(40, 1);
+        for (col, ch) in "PS> ".chars().enumerate() {
+            frame.cells[col].ch = ch;
+        }
+        // 中 and 文 occupy two cells each; the right cell is a spacer.
+        frame.cells[4].ch = '中';
+        frame.cells[4].wide = true;
+        frame.cells[5].spacer = true;
+        frame.cells[6].ch = '文';
+        frame.cells[6].wide = true;
+        frame.cells[7].spacer = true;
+        frame.cells[8].ch = 'a';
+        frame.cells[9].ch = 'b';
+        frame.cells[10].ch = 'c';
+        frame.cursor.visible = true;
+        frame.cursor.col = 11; // after "abc"
+
+        // Columns: 4/5 are 中, 6/7 are 文, 8/9/10 are a/b/c.
+        assert_eq!(caret_move(&frame, 0, 4, false), Some((false, 5)));
+        assert_eq!(caret_move(&frame, 0, 5, false), Some((false, 4)));
+        assert_eq!(caret_move(&frame, 0, 7, false), Some((false, 3)));
+        assert_eq!(caret_move(&frame, 0, 9, false), Some((false, 2)));
+    }
+
+    #[test]
+    fn click_to_position_yields_to_full_screen_programs() {
+        let mut frame = caret_frame(&["PS> echo"], 40);
+        frame.cursor.col = 8;
+        assert_eq!(caret_move(&frame, 0, 3, false), Some((false, 5)));
+
+        frame.modes.alternate_screen = true;
+        assert_eq!(caret_move(&frame, 0, 3, false), None);
+        frame.modes.alternate_screen = false;
+
+        frame.modes.mouse_reporting = true;
+        assert_eq!(caret_move(&frame, 0, 3, false), None);
+        frame.modes.mouse_reporting = false;
+
+        frame.display_offset = 3;
+        assert_eq!(caret_move(&frame, 0, 3, false), None);
+        frame.display_offset = 0;
+
+        frame.cursor.visible = false;
+        assert_eq!(caret_move(&frame, 0, 3, false), None);
     }
 }

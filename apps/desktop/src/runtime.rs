@@ -12,7 +12,7 @@ pub fn runtime() -> &'static Runtime {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
-            .thread_name("hive-ssh")
+            .thread_name(format!("{}-ssh", cob_brand::SLUG))
             .build()
             .expect("failed to create the SSH runtime")
     })

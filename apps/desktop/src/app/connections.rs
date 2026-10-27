@@ -7,9 +7,9 @@
 
 use super::*;
 
-use hive_connections::{RecentEntry, RecentStore, SavedAuth, SavedSession, SavedSessions};
+use cob_connections::{RecentEntry, RecentStore, SavedAuth, SavedSession, SavedSessions};
 
-/// Durable state owned by [`HiveApp`].
+/// Durable state owned by [`CobDeckApp`].
 pub(crate) struct Connections {
     recent: RecentStore,
     saved: SavedSessions,
@@ -78,7 +78,7 @@ impl Connections {
     }
 
     /// Persist a successful connection. Passwords and key passphrases are
-    /// encrypted by `hive-secret` before the file is written.
+    /// encrypted by `cob-secret` before the file is written.
     pub(crate) fn remember(&mut self, config: &SshConfig, ip: Option<&str>) -> Result<(), String> {
         let auth = match &config.auth {
             SshAuth::Password(_) => SavedAuth::password(),
@@ -147,7 +147,7 @@ impl Connections {
     }
 }
 
-impl HiveApp {
+impl CobDeckApp {
     pub(crate) fn seed_connections(&mut self) {
         self.connections.seed(&self.workspaces);
         if let Some(root) = self.workspaces.active_root() {
@@ -515,7 +515,7 @@ impl HiveApp {
             );
         }
 
-        let can_remember = hive_secret::is_available();
+        let can_remember = cob_secret::is_available();
         let remember = self.settings.remember_ssh_sessions;
         let remember_label = if can_remember {
             self.tr(
@@ -578,7 +578,7 @@ impl HiveApp {
     }
 
     pub(crate) fn ssh_password_hint(&self, cx: &Context<Self>) -> AnyElement {
-        if !hive_secret::is_available() {
+        if !cob_secret::is_available() {
             return div().into_any_element();
         }
         let host = self.ssh.host.read(cx).value().trim().to_string();

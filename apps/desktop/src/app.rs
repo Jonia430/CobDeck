@@ -9,6 +9,22 @@ use std::rc::Rc;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use cob_agent::{
+    AgentDefinition, AgentHealth, AgentView, DiscoveryOptions, SessionStatus, ShellKind,
+    discover_local, resolve_registry, tokenize_args, validate_definition,
+};
+use cob_config::{AppSettings, Language, ShellPrompt, Theme};
+use cob_fs::{Entry, EntryKind, FileContent, FsError, LocalFs, fuzzy_file_score};
+use cob_git::{
+    DiffHunk, DiffRow, DiffRowKind, FileDiff, GitCommit, GitDiff, GitFile, GitHunk, GitRepo,
+    GitStatus, parse_branches, parse_hunks, parse_log, parse_status,
+};
+use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
+use cob_remote::{RemoteEntry, RemoteFile, RemoteFs, RemoteFsError, RemoteKind};
+use cob_search::SearchOptions;
+use cob_session::{SessionConfig, SessionHandle, SessionKind, spawn_local};
+use cob_ssh::{SshAuth, SshConfig, SshControl, SshSession};
+use cob_workspace::WorkspaceSet;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, Corners, CursorStyle, ElementInputHandler, Entity,
@@ -17,22 +33,6 @@ use gpui::{
     Point, Render, Resource, Rgba, ScrollDelta, ScrollHandle, SharedString, Size, StyledText,
     UTF16Selection, Window, WindowControlArea, canvas, deferred, div, img, px, relative, rgb,
 };
-use hive_agent::{
-    AgentDefinition, AgentHealth, AgentView, DiscoveryOptions, SessionStatus, ShellKind,
-    discover_local, resolve_registry, tokenize_args, validate_definition,
-};
-use hive_config::{AppSettings, Language, ShellPrompt, Theme};
-use hive_fs::{Entry, EntryKind, FileContent, FsError, LocalFs, fuzzy_file_score};
-use hive_git::{
-    DiffHunk, DiffRow, DiffRowKind, FileDiff, GitCommit, GitDiff, GitFile, GitHunk, GitRepo,
-    GitStatus, parse_branches, parse_hunks, parse_log, parse_status,
-};
-use hive_layout::{Layout, PaneNode, SplitDirection, TabLayout};
-use hive_remote::{RemoteEntry, RemoteFile, RemoteFs, RemoteFsError, RemoteKind};
-use hive_search::SearchOptions;
-use hive_session::{SessionConfig, SessionHandle, SessionKind, spawn_local};
-use hive_ssh::{SshAuth, SshConfig, SshControl, SshSession};
-use hive_workspace::WorkspaceSet;
 
 mod connections;
 
@@ -106,11 +106,28 @@ struct DiffView {
     /// Original path for renames, used when reloading after a revert.
     orig_path: Option<String>,
     remote: Option<RemoteGit>,
+    /// Repository root this diff belongs to, so a status refresh for another
+    /// workspace cannot close an unrelated tab.
+    repo_root: PathBuf,
     /// Gap indices (the unchanged region after hunk N) that the user expanded.
     expanded_gaps: HashSet<usize>,
     current_hunk: Option<usize>,
     error: Option<String>,
     busy: bool,
+    /// Working-tree text the current rows were computed from. Edits update the
+    /// rows only after the autosave debounce.
+    working_text: String,
+}
+
+/// Editable working-tree side of an unstaged diff.
+struct DiffWorkingFile {
+    text: String,
+    save_path: String,
+    abs_path: PathBuf,
+    etag: String,
+    mtime: u64,
+    size: u64,
+    remote: Option<RemoteFs>,
 }
 
 struct HunkView {
@@ -118,6 +135,7 @@ struct HunkView {
     staged: bool,
     hunks: Vec<GitHunk>,
     remote: Option<RemoteGit>,
+    repo_root: PathBuf,
 }
 
 #[derive(Clone)]
@@ -189,6 +207,15 @@ struct FileSearchState {
     truncated: bool,
     timed_out: bool,
     generation: u64,
+}
+
+/// A discard waiting for the confirmation dialog: discarding work-tree changes
+/// is irreversible, so the ↺ buttons only open the dialog.
+#[derive(Clone)]
+struct PendingDiscard {
+    path: String,
+    /// `true` when the file came from the staged list: unstage it as well.
+    staged: bool,
 }
 
 /// The state of the editor's find/replace bar.
@@ -368,6 +395,9 @@ struct OpenFile {
     /// Side-by-side Git diff. Present only for changed-file tabs, never for
     /// regular files or the read-only unified commit view.
     diff: Option<Rc<RefCell<DiffView>>>,
+    /// Workspace-relative path used when saving a diff tab's editable right
+    /// side. `OpenFile::path` is a diff label, not a filesystem path.
+    save_path: Option<String>,
 }
 
 impl OpenFile {
@@ -396,11 +426,12 @@ impl OpenFile {
             image_zoom: None,
             image_pan: Point::default(),
             diff: None,
+            save_path: None,
         }
     }
 
     fn from_remote(content: RemoteFile, fs: RemoteFs) -> Self {
-        let language = hive_fs::language_for(
+        let language = cob_fs::language_for(
             std::path::Path::new(&content.path)
                 .extension()
                 .and_then(|extension| extension.to_str())
@@ -419,7 +450,7 @@ impl OpenFile {
                 .and_then(|extension| extension.to_str())
                 .filter(|extension| extension.chars().all(|ch| ch.is_ascii_alphanumeric()))
                 .unwrap_or("img");
-            let cache = std::env::temp_dir().join("hive-deck-remote");
+            let cache = std::env::temp_dir().join(format!("{}-remote", cob_brand::SLUG));
             let _ = std::fs::create_dir_all(&cache);
             let cached = cache.join(format!("{}.{extension}", hasher.finish()));
             if std::fs::write(&cached, &content.bytes).is_ok() {
@@ -452,10 +483,11 @@ impl OpenFile {
             image_zoom: None,
             image_pan: Point::default(),
             diff: None,
+            save_path: None,
         }
     }
 
-    fn from_diff(path: &str, diff: hive_git::GitDiff) -> Self {
+    fn from_diff(path: &str, diff: cob_git::GitDiff) -> Self {
         Self {
             path: if diff.staged {
                 format!("diff (staged): {path}")
@@ -484,6 +516,7 @@ impl OpenFile {
             image_zoom: None,
             image_pan: Point::default(),
             diff: None,
+            save_path: None,
         }
     }
 
@@ -491,30 +524,63 @@ impl OpenFile {
         diff: FileDiff,
         orig_path: Option<String>,
         remote: Option<RemoteGit>,
+        repo_root: PathBuf,
+        working: Option<DiffWorkingFile>,
     ) -> Self {
         let path = if diff.staged {
             format!("diff (staged): {}", diff.path)
         } else {
             format!("diff: {}", diff.path)
         };
+        let editable = working.is_some();
         let current_hunk = (!diff.hunks.is_empty()).then_some(0);
+        let (text, original, remote_fs, save_path, abs_path, etag, mtime, size, working_text) =
+            match working {
+                Some(working) => {
+                    let size = working.size.max(working.text.len() as u64);
+                    let working_text = working.text.clone();
+                    let original = working.text.clone();
+                    (
+                        working.text,
+                        original,
+                        working.remote,
+                        Some(working.save_path),
+                        working.abs_path,
+                        working.etag,
+                        working.mtime,
+                        size,
+                        working_text,
+                    )
+                }
+                None => (
+                    String::new(),
+                    String::new(),
+                    None,
+                    None,
+                    PathBuf::new(),
+                    String::new(),
+                    0,
+                    0,
+                    String::new(),
+                ),
+            };
         Self {
             path,
-            abs_path: PathBuf::new(),
-            original: String::new(),
-            text: String::new(),
-            etag: String::new(),
-            mtime: 0,
-            size: 0,
+            abs_path,
+            original,
+            text,
+            etag,
+            mtime,
+            size,
             language: "diff".to_string(),
-            binary: diff.binary,
+            binary: !editable && diff.binary,
             image: false,
             truncated: diff.truncated,
-            read_only: true,
+            read_only: !editable,
             cursor: 0,
             error: None,
             conflict: None,
-            remote: None,
+            remote: remote_fs,
             undo: Vec::new(),
             redo: Vec::new(),
             version: 0,
@@ -525,11 +591,14 @@ impl OpenFile {
                 diff,
                 orig_path,
                 remote,
+                repo_root,
                 expanded_gaps: HashSet::new(),
                 current_hunk,
                 error: None,
                 busy: false,
+                working_text,
             }))),
+            save_path,
         }
     }
 
@@ -976,7 +1045,7 @@ fn collect_sidebar_sessions(
     panes: Option<&HashMap<String, PaneRuntime>>,
     stored: Option<&StoredSpace>,
     active_workspace: bool,
-    cx: &Context<HiveApp>,
+    cx: &Context<CobDeckApp>,
 ) -> Vec<SidebarSession> {
     let mut sessions = Vec::new();
     for tab in &layout.tabs {
@@ -1016,7 +1085,7 @@ fn collect_sidebar_sessions(
     sessions
 }
 
-pub struct HiveApp {
+pub struct CobDeckApp {
     layout: Layout,
     panes: HashMap<String, PaneRuntime>,
     next_id: u64,
@@ -1045,6 +1114,8 @@ pub struct HiveApp {
     workspace_input: Option<Entity<TextField>>,
     workspace_error: Option<String>,
     pending_workspace_close: Option<String>,
+    /// A discard click waiting for confirmation in the modal.
+    pending_discard: Option<PendingDiscard>,
     fs: Option<LocalFs>,
     file_tree: FileTreeState,
     file_search: FileSearchState,
@@ -1061,6 +1132,8 @@ pub struct HiveApp {
     editor_focus: gpui::FocusHandle,
     editor_scroll: ScrollHandle,
     preview_scroll: ScrollHandle,
+    /// Scroll position of the hunk staging dialog's list.
+    hunk_scroll: ScrollHandle,
     find: FindState,
     editor_ime_marked: Option<Range<usize>>,
     editor_fullscreen: bool,
@@ -1105,14 +1178,14 @@ pub struct HiveApp {
     last_window_save: Instant,
 }
 
-impl HiveApp {
+impl CobDeckApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state_path = app_state_path();
         let fallback_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let workspaces = WorkspaceSet::load_or_default(&state_path, fallback_root);
         let connections = Connections::load(&state_path);
         let stored_layouts = load_layout_store(&state_path);
-        let settings_path = hive_config::settings_path(&state_path);
+        let settings_path = cob_config::settings_path(&state_path);
         let settings = AppSettings::load_or_default(&settings_path);
         theme::set_theme(settings.theme);
         let starship = starship::install(&state_path);
@@ -1134,6 +1207,7 @@ impl HiveApp {
         let editor_focus = cx.focus_handle();
         let editor_scroll = ScrollHandle::new();
         let preview_scroll = ScrollHandle::new();
+        let hunk_scroll = ScrollHandle::new();
         let git_message = cx.new(|cx| TextField::new("", "commit message", false, cx));
         let palette_input = cx.new(|cx| TextField::new("", "search files · ?content", false, cx));
         let file_search_placeholder = match settings.language {
@@ -1169,6 +1243,7 @@ impl HiveApp {
             workspace_input: None,
             workspace_error: None,
             pending_workspace_close: None,
+            pending_discard: None,
             fs: None,
             file_tree: FileTreeState::default(),
             file_search: FileSearchState {
@@ -1196,6 +1271,7 @@ impl HiveApp {
             editor_focus,
             editor_scroll,
             preview_scroll,
+            hunk_scroll,
             find: FindState {
                 open: false,
                 replace_open: false,
@@ -1358,6 +1434,7 @@ impl HiveApp {
             || self.custom_agent_form.is_some()
             || self.hunks.is_some()
             || self.pending_workspace_close.is_some()
+            || self.pending_discard.is_some()
     }
 
     fn active_ids(&self) -> Option<(String, String)> {
@@ -1405,7 +1482,7 @@ impl HiveApp {
             .parent()
             .map(|dir| {
                 vec![(
-                    "HIVE_DECK_STATE_DIR".to_string(),
+                    cob_brand::STATE_DIR_ENV.to_string(),
                     dir.to_string_lossy().into_owned(),
                 )]
             })
@@ -1759,6 +1836,15 @@ impl HiveApp {
             return;
         }
 
+        if self.pending_discard.is_some() {
+            if key == "escape" {
+                self.pending_discard = None;
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+
         if self.pending_workspace_close.is_some() {
             if key == "escape" {
                 self.pending_workspace_close = None;
@@ -1886,6 +1972,13 @@ impl HiveApp {
 
         if self.custom_agent_form.is_some() && key == "escape" {
             self.custom_agent_form = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        if self.hunks.is_some() && key == "escape" {
+            self.hunks = None;
             cx.stop_propagation();
             cx.notify();
             return;
@@ -2640,7 +2733,7 @@ impl HiveApp {
 
         let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
-            let result = hive_ssh::connect_session(config)
+            let result = cob_ssh::connect_session(config)
                 .await
                 .map_err(|error| format!("{error:#}"));
             let _ = tx.send(result).await;
@@ -2953,7 +3046,7 @@ impl HiveApp {
                     self.settings.agents.push(definition);
                 }
                 self.settings.agents =
-                    hive_agent::normalize_list(std::mem::take(&mut self.settings.agents));
+                    cob_agent::normalize_list(std::mem::take(&mut self.settings.agents));
                 self.save_settings();
                 self.custom_agent_form = None;
                 self.scan_agents(cx);
@@ -3077,7 +3170,7 @@ impl HiveApp {
         pane.view.update(cx, |_, cx| cx.notify());
     }
 
-    fn starship_launch(&self) -> Option<hive_session::StarshipLaunch> {
+    fn starship_launch(&self) -> Option<cob_session::StarshipLaunch> {
         // Keep the integration attached even in System mode: the marker file
         // makes the running prompt delegate to the original prompt, and lets a
         // System shell switch back to Starship later without being restarted.
@@ -3238,7 +3331,7 @@ impl HiveApp {
                 };
                 let result = runtime::runtime().block_on(tokio::time::timeout(
                     Duration::from_secs(15),
-                    hive_ssh::connect_session(config),
+                    cob_ssh::connect_session(config),
                 ));
                 let session = match result {
                     Ok(Ok(session)) => session,
@@ -3585,6 +3678,7 @@ impl HiveApp {
                     self.git_branches = repo.branches().unwrap_or_default();
                     self.git_log = repo.log(15).unwrap_or_default();
                     self.git_error = None;
+                    self.close_stale_git_views(cx);
                 }
                 Err(error) => self.git_error = Some(error.to_string()),
             }
@@ -3637,12 +3731,14 @@ impl HiveApp {
                 if this.remote_git_generation != generation {
                     return;
                 }
+                let mut status_refreshed = false;
                 match status {
                     Ok(output) if !output.rejected && !output.timed_out => {
                         this.git_status = Some(parse_status(
                             &output.stdout_text(),
                             PathBuf::from(&root_for_update),
                         ));
+                        status_refreshed = true;
                         if output.stderr.is_empty() {
                             this.git_error = None;
                         } else {
@@ -3669,11 +3765,104 @@ impl HiveApp {
                         this.git_log = parse_log(&output.stdout_text());
                     }
                 }
+                if status_refreshed {
+                    this.close_stale_git_views(cx);
+                }
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
+    }
+
+    /// Close Git views whose changes no longer exist, for example after the
+    /// user committed and pushed a file that was open in a diff tab. Leaving
+    /// the stale tab around invites reverting content that is already in the
+    /// branch.
+    fn close_stale_git_views(&mut self, cx: &mut Context<Self>) {
+        let Some(status) = self.git_status.clone() else {
+            return;
+        };
+        let root = status.root.clone();
+        let active_remote = self.remote_git.is_some();
+
+        if let Some(hunks) = self.hunks.as_ref() {
+            if hunks.repo_root == root
+                && hunks.remote.is_some() == active_remote
+                && git_side_is_stale(&status, &hunks.path, hunks.staged)
+            {
+                self.hunks = None;
+            }
+        }
+
+        let mut stale = Vec::new();
+        for (index, file) in self.editors.iter().enumerate() {
+            let Some(view) = file.diff.as_ref() else {
+                continue;
+            };
+            let view = view.borrow();
+            if view.repo_root != root || view.remote.is_some() != active_remote {
+                continue;
+            }
+            if git_side_is_stale(&status, &view.diff.path, view.diff.staged) {
+                stale.push(index);
+            }
+        }
+        if stale.is_empty() {
+            return;
+        }
+
+        let active_removed = stale.contains(&self.active_editor);
+        let removed_before = stale
+            .iter()
+            .filter(|&&index| index < self.active_editor)
+            .count();
+        for &index in stale.iter().rev() {
+            self.editors.remove(index);
+        }
+        if self.editors.is_empty() {
+            self.active_editor = 0;
+            self.editor_fullscreen = false;
+            self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
+        } else {
+            self.active_editor = self
+                .active_editor
+                .saturating_sub(removed_before)
+                .min(self.editors.len() - 1);
+            if active_removed {
+                self.focus_editor_pending = true;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Remove an open side-by-side diff tab for `path`/`staged`. Used when a
+    /// reload finds that the change being reviewed is gone.
+    fn remove_diff_tab(&mut self, path: &str, staged: bool, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self.editors.iter().position(|file| {
+            file.diff.as_ref().is_some_and(|view| {
+                let view = view.borrow();
+                view.diff.path == path && view.diff.staged == staged
+            })
+        }) else {
+            return false;
+        };
+        let was_active = index == self.active_editor;
+        self.editors.remove(index);
+        if was_active {
+            if self.editors.is_empty() {
+                self.active_editor = 0;
+                self.editor_fullscreen = false;
+                self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
+            } else {
+                self.active_editor = self.active_editor.min(self.editors.len() - 1);
+                self.focus_editor_pending = true;
+            }
+        } else if index < self.active_editor {
+            self.active_editor -= 1;
+        }
+        cx.notify();
+        true
     }
 
     fn open_hunks(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
@@ -3705,8 +3894,10 @@ impl HiveApp {
                                 path: path_for_update,
                                 staged,
                                 hunks: parse_hunks(&output.stdout_text()),
+                                repo_root: PathBuf::from(&remote_for_view.root),
                                 remote: Some(remote_for_view),
                             });
+                            this.hunk_scroll.scroll_to_item(0);
                             this.git_error = None;
                         }
                         Err(error) => this.git_error = Some(format!("{error:#}")),
@@ -3720,14 +3911,17 @@ impl HiveApp {
         let Some(repo) = self.git.as_ref() else {
             return;
         };
+        let repo_root = repo.root().to_path_buf();
         match repo.diff_hunks(&path, staged) {
             Ok(hunks) => {
                 self.hunks = Some(HunkView {
                     path,
                     staged,
                     hunks,
+                    repo_root,
                     remote: None,
                 });
+                self.hunk_scroll.scroll_to_item(0);
                 self.git_error = None;
             }
             Err(error) => self.git_error = Some(error.to_string()),
@@ -3878,6 +4072,125 @@ impl HiveApp {
         }
         self.refresh_git(cx);
         self.reload_open_diff(&path, cx);
+    }
+
+    /// Run the discard that the confirmation dialog is asking about.
+    fn confirm_discard(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_discard.take() else {
+            return;
+        };
+        if pending.staged {
+            self.git_discard_staged(pending.path, cx);
+        } else {
+            self.git_discard(pending.path, cx);
+        }
+        cx.notify();
+    }
+
+    /// Confirmation for the ↺ buttons: discarding throws work away, so it should
+    /// never happen on a single stray click.
+    fn discard_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(pending) = self.pending_discard.as_ref() else {
+            return div().into_any_element();
+        };
+        let path = pending.path.clone();
+        let staged = pending.staged;
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::overlay())
+            .child(
+                div()
+                    .w(px(420.0))
+                    .rounded_lg()
+                    .bg(rgba(theme::panel()))
+                    .border_1()
+                    .border_color(rgba(theme::border_strong()))
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(self.tr("Discard changes?", "丢弃修改？")),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgba(theme::danger()))
+                            .child(path),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .child(if staged {
+                                self.tr(
+                                    "The file is unstaged and restored to HEAD. These changes cannot be recovered.",
+                                    "会取消暂存并把文件恢复到 HEAD，这些改动无法恢复。",
+                                )
+                            } else {
+                                self.tr(
+                                    "The file is restored to HEAD. These changes cannot be recovered.",
+                                    "会把文件恢复到 HEAD，这些改动无法恢复。",
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("discard-cancel")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgba(theme::input_bg()))
+                                    .border_1()
+                                    .border_color(rgba(theme::border_soft()))
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgba(theme::hover_strong())))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.pending_discard = None;
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("Cancel", "取消")),
+                            )
+                            .child(
+                                div()
+                                    .id("discard-confirm")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgba(theme::danger_bg()))
+                                    .border_1()
+                                    .border_color(rgba(theme::danger_border()))
+                                    .text_sm()
+                                    .text_color(rgba(theme::danger_text()))
+                                    .cursor_pointer()
+                                    .hover(|style| {
+                                        style
+                                            .bg(rgba(theme::danger()))
+                                            .text_color(rgba(theme::bg()))
+                                    })
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.confirm_discard(cx);
+                                    }))
+                                    .child(self.tr("Discard", "丢弃")),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// Refresh an already-open side-by-side tab for `path` after a Git action
@@ -4546,7 +4859,7 @@ impl HiveApp {
                         .ok()
                 })
                 .unwrap_or_default();
-            let contents = hive_search::search(&root, &query, &options);
+            let contents = cob_search::search(&root, &query, &options);
             let _ = tx.send_blocking((names, contents));
         });
         cx.spawn(async move |this, cx| {
@@ -4597,7 +4910,7 @@ impl HiveApp {
         self.file_search.busy = true;
         let query = query.to_string();
         let command = format!(
-            "cd {} || exit 1; find . -type f 2>/dev/null | grep -vE {} | head -1500; printf '\\n__HIVE_FILE_SEARCH__\\n'; grep -RInF --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude-dir=.venv --exclude-dir=venv --exclude-dir=__pycache__ --binary-files=without-match -e {} . 2>/dev/null | head -80",
+            "cd {} || exit 1; find . -type f 2>/dev/null | grep -vE {} | head -1500; printf '\\n__COBDECK_FILE_SEARCH__\\n'; grep -RInF --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude-dir=.venv --exclude-dir=venv --exclude-dir=__pycache__ --binary-files=without-match -e {} . 2>/dev/null | head -80",
             shq(&remote.root),
             shq(
                 "(^|/)(\\.git|node_modules|target|dist|build|\\.next|\\.venv|venv|__pycache__)(/|$)"
@@ -4967,7 +5280,7 @@ impl HiveApp {
                             if editor.path == *from {
                                 editor.path = new_path.clone();
                                 editor.abs_path = root.join(&new_path);
-                                editor.language = hive_fs::language_for(
+                                editor.language = cob_fs::language_for(
                                     std::path::Path::new(&new_path)
                                         .extension()
                                         .and_then(|ext| ext.to_str())
@@ -5010,7 +5323,7 @@ impl HiveApp {
                     remote.root().trim_end_matches('/'),
                     path.trim_start_matches('/')
                 );
-                let quoted = hive_agent::quote_shell_token(&text, ShellKind::Posix);
+                let quoted = cob_agent::quote_shell_token(&text, ShellKind::Posix);
                 if let Some((_, pane_id)) = self.active_ids() {
                     if let Some(pane) = self.panes.get(&pane_id) {
                         if pane.kind == SessionKind::Ssh {
@@ -5037,7 +5350,7 @@ impl HiveApp {
         } else {
             ShellKind::Posix
         };
-        let quoted = hive_agent::quote_shell_token(text, shell);
+        let quoted = cob_agent::quote_shell_token(text, shell);
         if let Some((_, pane_id)) = self.active_ids() {
             if let Some(pane) = self.panes.get(&pane_id) {
                 if pane.kind == SessionKind::Local {
@@ -5077,6 +5390,7 @@ impl HiveApp {
     ) {
         if let Some(remote) = self.remote_git.clone() {
             let remote_fs = self.active_remote();
+            let remote_fs_for_update = remote_fs.clone();
             let path = path.to_string();
             let orig = orig_path.map(str::to_string);
             let (tx, rx) = async_channel::bounded(1);
@@ -5195,10 +5509,21 @@ impl HiveApp {
                 let _ = this.update(cx, |this, cx| {
                     match result {
                         Ok(diff) => {
+                            if diff.hunks.is_empty() && focus_hunk.is_some() {
+                                let path = diff.path.clone();
+                                this.remove_diff_tab(&path, staged, cx);
+                                return;
+                            }
+                            let repo_root = PathBuf::from(&remote.root);
+                            let working = remote_fs_for_update
+                                .as_ref()
+                                .and_then(|fs| remote_diff_working(&diff, fs));
                             this.set_active_file(OpenFile::from_file_diff(
                                 diff,
                                 orig,
                                 Some(remote),
+                                repo_root,
+                                working,
                             ));
                             this.focus_editor_pending = true;
                             if let Some(index) = focus_hunk {
@@ -5219,12 +5544,23 @@ impl HiveApp {
             cx.notify();
             return;
         };
+        let repo_root = repo.root().to_path_buf();
         match repo.file_diff(path, orig_path, staged) {
             Ok(diff) => {
+                if diff.hunks.is_empty() && focus_hunk.is_some() {
+                    self.remove_diff_tab(path, staged, cx);
+                    return;
+                }
+                let working = self
+                    .fs
+                    .as_ref()
+                    .and_then(|fs| local_diff_working(&diff, fs));
                 self.set_active_file(OpenFile::from_file_diff(
                     diff,
                     orig_path.map(str::to_string),
                     None,
+                    repo_root,
+                    working,
                 ));
                 self.focus_editor_pending = true;
                 if let Some(index) = focus_hunk {
@@ -5286,102 +5622,6 @@ impl HiveApp {
             }
         };
         self.diff_focus_hunk(next, cx);
-    }
-
-    /// Discard the whole file shown in the active diff (both index and working
-    /// tree for staged entries).
-    fn diff_discard(&mut self, cx: &mut Context<Self>) {
-        let Some(view) = self.active_file().and_then(|file| file.diff.clone()) else {
-            return;
-        };
-        let (path, staged, remote, old_exists) = {
-            let borrowed = view.borrow();
-            if borrowed.busy {
-                return;
-            }
-            (
-                borrowed.diff.path.clone(),
-                borrowed.diff.staged,
-                borrowed.remote.clone(),
-                borrowed.diff.old_exists,
-            )
-        };
-        view.borrow_mut().busy = true;
-        view.borrow_mut().error = None;
-        cx.notify();
-
-        if let Some(remote) = remote {
-            let directory = shq(&remote.root);
-            let file = shq(&path);
-            let command = if staged {
-                format!(
-                    "git -C {directory} reset -- {file} && git -C {directory} restore --worktree -- {file} || git -C {directory} clean -f -- {file}"
-                )
-            } else if !old_exists {
-                format!("git -C {directory} clean -f -- {file}")
-            } else {
-                format!("git -C {directory} restore --worktree -- {file}")
-            };
-            let (tx, rx) = async_channel::bounded(1);
-            runtime::runtime().spawn(async move {
-                let result = remote
-                    .control
-                    .exec(&command, Duration::from_secs(20), 64 * 1024)
-                    .await;
-                let _ = tx.send(result).await;
-            });
-            let path_for_reload = path.clone();
-            cx.spawn(async move |this, cx| {
-                let Ok(result) = rx.recv().await else {
-                    return;
-                };
-                let outcome = match result {
-                    Ok(output) if !output.timed_out && output.stderr.is_empty() => Ok(()),
-                    Ok(output) => Err(if output.stderr.is_empty() {
-                        "remote git command failed".to_string()
-                    } else {
-                        output.stderr_text()
-                    }),
-                    Err(error) => Err(format!("{error:#}")),
-                };
-                let _ = this.update(cx, |this, cx| match outcome {
-                    Ok(()) => {
-                        this.refresh_git(cx);
-                        this.load_diff(&path_for_reload, None, staged, None, cx);
-                    }
-                    Err(error) => {
-                        let mut borrowed = view.borrow_mut();
-                        borrowed.busy = false;
-                        borrowed.error = Some(error);
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-            return;
-        }
-
-        let result = match self.git.as_ref() {
-            Some(repo) => if staged {
-                repo.discard_staged(&[path.clone()])
-            } else {
-                repo.discard(&[path.clone()])
-            }
-            .map_err(|error| error.to_string()),
-            None => Err("not a git repository".to_string()),
-        };
-        match result {
-            Ok(()) => {
-                self.refresh_git(cx);
-                self.load_diff(&path, None, staged, None, cx);
-            }
-            Err(error) => {
-                let mut borrowed = view.borrow_mut();
-                borrowed.busy = false;
-                borrowed.error = Some(error);
-                cx.notify();
-            }
-        }
     }
 
     /// Revert exactly one changed block, either in the working tree or in the
@@ -5785,7 +6025,7 @@ impl HiveApp {
             };
             let (tx, rx) = async_channel::bounded(1);
             std::thread::spawn(move || {
-                let result = hive_search::search(root, &term, &options);
+                let result = cob_search::search(root, &term, &options);
                 let _ = tx.send_blocking(result);
             });
             cx.spawn(async move |this, cx| {
@@ -6002,6 +6242,7 @@ impl HiveApp {
             return;
         };
         let _ = self.save_file_at(index, force, cx);
+        self.refresh_diff_models(cx);
     }
 
     fn save_file_at(&mut self, index: usize, force: bool, cx: &mut Context<Self>) -> bool {
@@ -6011,15 +6252,16 @@ impl HiveApp {
         if file.binary || file.read_only {
             return true;
         }
-        let (path, text, etag, remote) = (
+        let (key, path, text, etag, remote) = (
             file.path.clone(),
+            file.save_path.clone().unwrap_or_else(|| file.path.clone()),
             file.text.clone(),
             file.etag.clone(),
             file.remote.clone(),
         );
         if let Some(remote) = remote {
             let saved_text = text.clone();
-            let path_for_update = path.clone();
+            let path_for_update = key;
             let (tx, rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {
                 let result = remote
@@ -6058,7 +6300,7 @@ impl HiveApp {
             Some(fs) => fs.write_file(&path, &text, Some(&etag), force),
             None => return false,
         };
-        let Some(file) = self.editors.iter_mut().find(|file| file.path == path) else {
+        let Some(file) = self.editors.iter_mut().find(|file| file.path == key) else {
             return false;
         };
         let saved = match result {
@@ -6106,6 +6348,39 @@ impl HiveApp {
                 let _ = self.save_file_at(index, false, cx);
             }
         }
+        self.refresh_diff_models(cx);
+    }
+
+    /// Recompute side-by-side rows after the editable right side changed. The
+    /// text is already visible; this only updates hunk alignment and colours.
+    fn refresh_diff_models(&mut self, cx: &mut Context<Self>) {
+        for file in &mut self.editors {
+            let Some(view) = file.diff.as_ref() else {
+                continue;
+            };
+            if file.read_only {
+                continue;
+            }
+            let text = file.text.clone();
+            let mut borrowed = view.borrow_mut();
+            if borrowed.working_text == text {
+                continue;
+            }
+            borrowed.working_text = text.clone();
+            borrowed.diff.update_working_text(&text);
+            borrowed.expanded_gaps.clear();
+            borrowed.current_hunk = if borrowed.diff.hunks.is_empty() {
+                None
+            } else {
+                Some(
+                    borrowed
+                        .current_hunk
+                        .unwrap_or(0)
+                        .min(borrowed.diff.hunks.len() - 1),
+                )
+            };
+        }
+        cx.notify();
     }
 
     fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
@@ -6607,18 +6882,26 @@ impl HiveApp {
     /// Scroll the smallest amount that keeps the caret line visible.
     fn reveal_editor_cursor(&self) {
         if let Some(file) = self.active_file() {
+            // Diff rows are hunk-aligned, not one child per file line, so the
+            // normal line-index scroll would jump to an unrelated row.
+            if file.diff.is_some() {
+                return;
+            }
             let (line, _) = file.cursor_line_column();
             self.editor_scroll.scroll_to_item(line);
         }
     }
 
     fn editor_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.is_held || self.editor_ime_marked.is_some() {
+        // Key repeat arrives as consecutive key-down events marked `is_held`.
+        // Dropping them would make holding Backspace/arrows a no-op; printable
+        // repeats still fall through to WM_CHAR, so they are not doubled.
+        if self.editor_ime_marked.is_some() {
             return;
         }
         let keystroke = &event.keystroke;
         let ctrl = keystroke.modifiers.control || keystroke.modifiers.platform;
-        if ctrl && keystroke.key.eq_ignore_ascii_case("s") {
+        if ctrl && !event.is_held && keystroke.key.eq_ignore_ascii_case("s") {
             self.save_open_file(false, cx);
             cx.stop_propagation();
             return;
@@ -7566,7 +7849,11 @@ impl HiveApp {
                         .hover(|style| style.text_color(rgba(theme::danger())))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             cx.stop_propagation();
-                            this.git_discard_staged(discard_path.clone(), cx);
+                            this.pending_discard = Some(PendingDiscard {
+                                path: discard_path.clone(),
+                                staged: true,
+                            });
+                            cx.notify();
                         }))
                         .child("↺"),
                 );
@@ -7610,9 +7897,14 @@ impl HiveApp {
                         .text_color(rgba(theme::muted()))
                         .cursor_pointer()
                         .hover(|style| style.text_color(rgba(theme::danger())))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                        .on_click(cx.listener(move |this, _event, window, cx| {
                             cx.stop_propagation();
-                            this.git_discard(discard_path.clone(), cx);
+                            this.pending_discard = Some(PendingDiscard {
+                                path: discard_path.clone(),
+                                staged: false,
+                            });
+                            cx.notify();
+                            let _ = window;
                         }))
                         .child("↺"),
                 );
@@ -8205,7 +8497,12 @@ impl HiveApp {
             .into_any_element()
     }
 
-    fn render_editor_fullscreen(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_editor_fullscreen(
+        &self,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         div()
             .id("editor-fullscreen-panel")
             .absolute()
@@ -8223,7 +8520,7 @@ impl HiveApp {
                     this.focus_editor_pending = false;
                 }),
             )
-            .child(self.render_editor(width, cx))
+            .child(self.render_editor(width, window, cx))
             .into_any_element()
     }
 
@@ -8286,12 +8583,12 @@ impl HiveApp {
                             cx.notify();
                         },
                     ))
-                    .child(self.render_editor(width, cx)),
+                    .child(self.render_editor(width, window, cx)),
             )
             .into_any_element()
     }
 
-    fn render_editor(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_editor(&self, width: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(file) = self.active_file().cloned() else {
             return div()
                 .flex_1()
@@ -8384,16 +8681,34 @@ impl HiveApp {
             .border_color(rgba(theme::border()))
             .children(editor_tabs);
 
-        // Side-by-side Git diffs get their own header and body; they are not
-        // editable text buffers, so none of the plain-editor machinery applies.
+        // Side-by-side Git diffs get their own header and body. The working
+        // tree side is editable; the header and the index side stay read-only.
         if let Some(view) = file.diff.clone() {
-            let body = self.render_diff_body(&view, cx);
+            let body = self.render_diff_body(&view, &file, window, cx);
             return div()
                 .relative()
                 .flex_1()
                 .flex()
                 .flex_col()
                 .overflow_hidden()
+                // Registered behind the rows so it owns text/IME input without
+                // swallowing the mouse clicks that place the diff caret.
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, cx| {
+                            window.handle_input(
+                                &editor_focus,
+                                ElementInputHandler::new(bounds, editor_entity.clone()),
+                                cx,
+                            );
+                        },
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
                 .child(tabs)
                 .child(self.render_diff_header(&file, &view, cx))
                 .child(body)
@@ -8765,7 +9080,7 @@ impl HiveApp {
     /// per-file discard, fullscreen and close.
     fn render_diff_header(
         &self,
-        _file: &OpenFile,
+        file: &OpenFile,
         view: &Rc<RefCell<DiffView>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -8893,25 +9208,6 @@ impl HiveApp {
                     })
                     .child(
                         div()
-                            .id("diff-discard")
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(rgba(theme::danger()))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgba(theme::danger_bg())))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                this.diff_discard(cx);
-                            }))
-                            .child(if staged {
-                                self.tr("Discard staged", "取消暂存并还原")
-                            } else {
-                                self.tr("Discard changes", "取消更改")
-                            }),
-                    )
-                    .child(
-                        div()
                             .id("diff-fullscreen")
                             .px_2()
                             .py_1()
@@ -8956,16 +9252,57 @@ impl HiveApp {
                         .child(error.clone().unwrap_or_default()),
                 )
             })
+            .when(file.error.is_some(), |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(rgba(theme::danger_text()))
+                        .bg(rgba(theme::danger_bg()))
+                        .child(file.error.clone().unwrap_or_default()),
+                )
+            })
+            .when(file.conflict.is_some(), |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(rgba(theme::warn()))
+                        .bg(rgba(theme::warn_bg()))
+                        .child(self.tr(
+                            "file changed on disk; saving is paused",
+                            "文件已在磁盘上变化，保存已暂停",
+                        )),
+                )
+            })
             .into_any_element()
     }
 
     /// Side-by-side body: a column header plus a scroll area whose direct
     /// children are diff rows and one collapsible child per unchanged gap.
-    fn render_diff_body(&self, view: &Rc<RefCell<DiffView>>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_diff_body(
+        &self,
+        view: &Rc<RefCell<DiffView>>,
+        file: &OpenFile,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let borrowed = view.borrow();
         let diff = &borrowed.diff;
         let tab_index = self.active_editor;
         let staged = diff.staged;
+        let editable = !file.read_only && !file.binary && !file.truncated;
+        let working_lines = working_lines(&file.text);
+        // The diff caret is shown for the active tab even while the OS window
+        // focus is on another pane; clicking a right-side row sets it.
+        let cursor = if editable {
+            let (line, column) = file.cursor_line_column();
+            Some((line + 1, column))
+        } else {
+            None
+        };
         let old_label = if diff.old_exists {
             if staged {
                 self.tr("HEAD", "HEAD")
@@ -9066,6 +9403,9 @@ impl HiveApp {
                     row,
                     tab_index,
                     show_revert.then_some(hunk_index),
+                    &working_lines,
+                    cursor,
+                    editable,
                     cx,
                 ));
             }
@@ -9107,6 +9447,9 @@ impl HiveApp {
         row: &DiffRow,
         tab_index: usize,
         revert_hunk: Option<usize>,
+        working_lines: &[&str],
+        cursor: Option<(usize, usize)>,
+        editable: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let removed = matches!(row.kind, DiffRowKind::Removed | DiffRowKind::Modified);
@@ -9123,6 +9466,34 @@ impl HiveApp {
         };
         let left_bg = removed.then(|| theme::diff_removed_bg());
         let right_bg = added.then(|| theme::diff_added_bg());
+        let left_text = row.old_text.as_deref().unwrap_or("");
+        // The right side is the live working-tree file, not a snapshot from the
+        // last diff, so typing appears immediately.
+        let right_text = row
+            .new_line
+            .and_then(|line| working_lines.get(line.saturating_sub(1)).copied())
+            .unwrap_or_else(|| row.new_text.as_deref().unwrap_or(""));
+        // VS Code-style inline diff: the line keeps its light added/removed
+        // tint, and only the changed span (including a single space) gets the
+        // stronger shade.
+        let (left_highlight, right_highlight) = if row.kind == DiffRowKind::Modified {
+            let (old_range, new_range) = changed_char_ranges(left_text, right_text);
+            let left =
+                (!old_range.is_empty()).then(|| (old_range, theme::diff_removed_highlight_bg()));
+            let right =
+                (!new_range.is_empty()).then(|| (new_range, theme::diff_added_highlight_bg()));
+            (left, right)
+        } else {
+            (None, None)
+        };
+        let left_content = diff_span_text(left_text, left_highlight, left_color);
+        let active_cursor = cursor.filter(|(line, _)| row.new_line == Some(*line));
+        let right_content = if let Some((_, column)) = active_cursor {
+            diff_cursor_text(right_text, column, right_color)
+        } else {
+            diff_span_text(right_text, right_highlight, right_color)
+        };
+        let click_line = row.new_line;
 
         let left = div()
             .flex()
@@ -9140,7 +9511,7 @@ impl HiveApp {
                     .whitespace_nowrap()
                     .text_xs()
                     .text_color(rgba(left_color))
-                    .child(row.old_text.clone().unwrap_or_default()),
+                    .child(left_content),
             );
         let right = div()
             .flex()
@@ -9158,8 +9529,47 @@ impl HiveApp {
                     .whitespace_nowrap()
                     .text_xs()
                     .text_color(rgba(right_color))
-                    .child(row.new_text.clone().unwrap_or_default()),
-            );
+                    .child(right_content),
+            )
+            .when(editable, |this| {
+                this.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        let Some(line) = click_line else {
+                            return;
+                        };
+                        let bounds = this.editor_scroll.bounds();
+                        let Some(file) = this.active_file_mut() else {
+                            return;
+                        };
+                        let width = f32::from(bounds.size.width);
+                        let text_left =
+                            f32::from(bounds.origin.x) + (width - 24.0) * 0.5 + 24.0 + 38.0;
+                        // Keep the caret inside the visible half even when the
+                        // font's real advance is a little wider than our
+                        // estimate; otherwise long lines park it past the clip.
+                        let right_width = ((width - 24.0) * 0.5 - 38.0).max(EDITOR_CHAR_WIDTH);
+                        let max_column =
+                            ((right_width - 10.0).max(0.0) / EDITOR_CHAR_WIDTH).floor() as usize;
+                        let column = (((f32::from(event.position.x) - text_left).max(0.0)
+                            / EDITOR_CHAR_WIDTH)
+                            .round() as usize)
+                            .min(max_column);
+                        let line_chars = file
+                            .text
+                            .split('\n')
+                            .nth(line.saturating_sub(1))
+                            .map(|text| text.chars().count())
+                            .unwrap_or(0);
+                        file.cursor =
+                            line_column_offset(&file.text, line - 1, column.min(line_chars));
+                        window.focus(&this.editor_focus);
+                        this.focus_editor_pending = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+            });
 
         let middle = match revert_hunk {
             Some(hunk_index) => div()
@@ -11052,7 +11462,7 @@ impl HiveApp {
                                             .font_family(TERMINAL_FONT_FAMILY)
                                             .text_size(px(font_size))
                                             .text_color(rgba(theme::text_secondary()))
-                                            .child("Aa hive-deck"),
+                                            .child(format!("Aa {}", cob_brand::NAME)),
                                     ),
                             ),
                     )
@@ -11323,7 +11733,7 @@ impl HiveApp {
                 .flex_col()
                 .gap_2()
                 .text_sm()
-                .child(div().child(format!("hive-deck {}", env!("CARGO_PKG_VERSION"))))
+                .child(div().child(format!("{} {}", cob_brand::NAME, cob_brand::VERSION)))
                 .child(
                     div()
                         .text_xs()
@@ -11542,9 +11952,9 @@ impl HiveApp {
         };
         let mut rows = Vec::new();
         for (index, hunk) in view.hunks.iter().enumerate() {
-            let body = hunk
-                .body
-                .lines()
+            let lines: Vec<&str> = hunk.body.lines().collect();
+            let mut body = lines
+                .iter()
                 .take(12)
                 .map(|line| {
                     let color = if line.starts_with('+') {
@@ -11560,6 +11970,15 @@ impl HiveApp {
                         .child(line.to_string())
                 })
                 .collect::<Vec<_>>();
+            if lines.len() > 12 {
+                let more = lines.len() - 12;
+                body.push(div().text_xs().text_color(rgba(theme::muted())).child(
+                    match self.settings.language {
+                        Language::En => format!("… {more} more lines (open the diff for the rest)"),
+                        Language::Zh => format!("…还有 {more} 行（完整内容在 diff 里看）"),
+                    },
+                ));
+            }
             let action = if view.staged {
                 self.tr("Unstage hunk", "取消暂存此 hunk")
             } else {
@@ -11617,8 +12036,8 @@ impl HiveApp {
             .bg(theme::overlay())
             .child(
                 div()
-                    .w(px(720.0))
-                    .max_h(px(620.0))
+                    .w(px(760.0))
+                    .max_h(px(720.0))
                     .overflow_hidden()
                     .rounded_lg()
                     .bg(rgba(theme::panel()))
@@ -11656,11 +12075,25 @@ impl HiveApp {
                     )
                     .child(
                         div()
+                            .id("hunks-scroll")
+                            // A bounded, scrollable list: with many hunks the
+                            // dialog used to clip its own content.
+                            .max_h(px(520.0))
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .overflow_hidden()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.hunk_scroll)
                             .children(rows),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .child(self.tr(
+                                "Stage only some of the file's changes: each block below can be staged or unstaged on its own. Esc closes this.",
+                                "这里把文件的改动拆成一块块，可以只暂存/取消暂存其中某一块（部分暂存）。按 Esc 关闭。",
+                            )),
                     ),
             )
             .into_any_element()
@@ -12599,7 +13032,7 @@ impl HiveApp {
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgba(theme::text()))
-                            .child("HiveDeck"),
+                            .child(cob_brand::NAME),
                     ),
             )
             .child(
@@ -12671,7 +13104,7 @@ fn editor_byte_to_utf16(text: &str, offset: usize) -> usize {
     editor_utf16_len(&text[..editor_floor_char_boundary(text, offset)])
 }
 
-impl EntityInputHandler for HiveApp {
+impl EntityInputHandler for CobDeckApp {
     fn text_for_range(
         &mut self,
         range_utf16: Range<usize>,
@@ -12795,7 +13228,7 @@ impl EntityInputHandler for HiveApp {
     }
 }
 
-impl Render for HiveApp {
+impl Render for CobDeckApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.remember_window_size(window);
         self.sync_palette(cx);
@@ -12843,7 +13276,7 @@ impl Render for HiveApp {
         let editor_panel = (!self.editors.is_empty() && !self.editor_fullscreen)
             .then(|| self.render_editor_panel(window, cx).into_any_element());
         let editor_overlay = (self.editor_fullscreen && !self.editors.is_empty())
-            .then(|| self.render_editor_fullscreen(root_width, cx));
+            .then(|| self.render_editor_fullscreen(root_width, window, cx));
         let dock = self.render_dock(window, cx);
         let ssh_modal = self.show_ssh.then(|| self.ssh_modal(cx).into_any_element());
         let rename_modal = self.rename.is_some().then(|| self.rename_modal(cx));
@@ -12856,6 +13289,10 @@ impl Render for HiveApp {
             .pending_workspace_close
             .is_some()
             .then(|| self.close_workspace_modal(cx));
+        let discard_modal = self
+            .pending_discard
+            .is_some()
+            .then(|| self.discard_modal(cx));
         let palette_modal = self.palette_open.then(|| self.palette_modal(cx));
         let file_dialog_modal = self
             .file_dialog
@@ -12873,7 +13310,7 @@ impl Render for HiveApp {
             .map(|_| self.render_context_menu(window, cx));
 
         div()
-            .id("hive-root")
+            .id("cobdeck-root")
             .relative()
             .flex()
             .flex_col()
@@ -12946,6 +13383,7 @@ impl Render for HiveApp {
             .children(workspace_modal)
             .children(new_tab_modal)
             .children(close_workspace_modal)
+            .children(discard_modal)
             .children(file_dialog_modal)
             .children(hunk_modal)
             .children(settings_modal)
@@ -12975,6 +13413,121 @@ fn diff_hunk_child_index(diff: &FileDiff, hunk: usize) -> usize {
         index += entry.last_row - entry.first_row;
     }
     index
+}
+
+/// Byte ranges of the differing middle of two modified lines. Keeping the
+/// real characters (including spaces and tabs) is what lets the caller paint a
+/// stronger background instead of substituting marker glyphs.
+fn changed_char_ranges(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
+    let old_chars: Vec<(usize, char)> = old.char_indices().collect();
+    let new_chars: Vec<(usize, char)> = new.char_indices().collect();
+    let mut prefix = 0usize;
+    while prefix < old_chars.len()
+        && prefix < new_chars.len()
+        && old_chars[prefix].1 == new_chars[prefix].1
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < old_chars.len().saturating_sub(prefix)
+        && suffix < new_chars.len().saturating_sub(prefix)
+        && old_chars[old_chars.len() - 1 - suffix].1 == new_chars[new_chars.len() - 1 - suffix].1
+    {
+        suffix += 1;
+    }
+    let old_start = old_chars
+        .get(prefix)
+        .map(|(offset, _)| *offset)
+        .unwrap_or(old.len());
+    let old_end = if suffix == 0 {
+        old.len()
+    } else {
+        old_chars[old_chars.len() - suffix].0
+    };
+    let new_start = new_chars
+        .get(prefix)
+        .map(|(offset, _)| *offset)
+        .unwrap_or(new.len());
+    let new_end = if suffix == 0 {
+        new.len()
+    } else {
+        new_chars[new_chars.len() - suffix].0
+    };
+    (old_start..old_end, new_start..new_end)
+}
+
+/// Render a line split around its changed span, with the real characters
+/// intact. A whitespace-only span gets a minimum width so an added or removed
+/// space is still a visible block of stronger colour.
+fn diff_span_text(
+    text: &str,
+    highlight: Option<(Range<usize>, u32)>,
+    text_color: u32,
+) -> AnyElement {
+    let Some((range, color)) = highlight else {
+        return text.to_string().into_any_element();
+    };
+    let start = range.start.min(text.len());
+    let end = range.end.min(text.len()).max(start);
+    if start >= end {
+        return text.to_string().into_any_element();
+    }
+    let before = &text[..start];
+    let changed = &text[start..end];
+    let after = &text[end..];
+    let whitespace = changed.chars().all(char::is_whitespace);
+    div()
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .text_color(rgba(text_color))
+        .when(!before.is_empty(), |this| this.child(before.to_string()))
+        .child(
+            div()
+                .flex_shrink_0()
+                .h(px(16.0))
+                .flex()
+                .items_center()
+                .bg(rgba(color))
+                .when(whitespace, |this| this.min_w(px(8.0)))
+                .child(changed.to_string()),
+        )
+        .when(!after.is_empty(), |this| this.child(after.to_string()))
+        .into_any_element()
+}
+
+fn working_lines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        text.strip_suffix('\n')
+            .unwrap_or(text)
+            .split('\n')
+            .collect()
+    }
+}
+
+fn diff_cursor_text(text: &str, column: usize, color: u32) -> AnyElement {
+    let caret = text
+        .char_indices()
+        .nth(column)
+        .map(|(offset, _)| offset)
+        .unwrap_or(text.len());
+    div()
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .text_color(rgba(color))
+        .child(text[..caret].to_string())
+        .child(
+            div()
+                .w(px(2.0))
+                .h(px(15.0))
+                .flex_shrink_0()
+                .bg(rgba(theme::accent())),
+        )
+        .child(text[caret..].to_string())
+        .into_any_element()
 }
 
 fn diff_gutter(line: Option<usize>, changed: bool) -> AnyElement {
@@ -13066,6 +13619,21 @@ fn status_color(status: SessionStatus) -> u32 {
     }
 }
 
+/// True when the side of a file that a generated Git view represents no
+/// longer has any changes in the current status.
+fn git_side_is_stale(status: &GitStatus, path: &str, staged: bool) -> bool {
+    match status.files.iter().find(|file| file.path == path) {
+        None => true,
+        Some(file) => {
+            if staged {
+                !file.staged
+            } else {
+                !file.unstaged
+            }
+        }
+    }
+}
+
 fn git_label_color(label: &str) -> u32 {
     match label {
         "A" => theme::accent(),
@@ -13146,30 +13714,85 @@ pub(crate) fn default_state_path() -> PathBuf {
     app_state_path()
 }
 
+/// Resolve `state.json`, preferring the per-user config directory and falling
+/// back to a portable directory beside the executable or in the cwd.
+///
+/// Every candidate first gets the pre-rename directory copied into it, so an
+/// upgrade keeps workspaces, saved sessions and settings instead of silently
+/// starting from scratch.
 fn app_state_path() -> PathBuf {
     if let Some(config) = dirs::config_dir() {
-        let path = config.join("hive-deck").join("state.json");
-        if let Some(parent) = path.parent() {
-            if writable_dir(parent) {
-                return path;
-            }
+        if let Some(path) = state_path_under(&config, cob_brand::SLUG, cob_brand::LEGACY_SLUG) {
+            return path;
         }
     }
     if let Some(exe_dir) = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(PathBuf::from))
     {
-        let path = exe_dir.join(".hive-deck").join("state.json");
-        if let Some(parent) = path.parent() {
-            if writable_dir(parent) {
-                return path;
-            }
+        let current = format!(".{}", cob_brand::SLUG);
+        let legacy = format!(".{}", cob_brand::LEGACY_SLUG);
+        if let Some(path) = state_path_under(&exe_dir, &current, &legacy) {
+            return path;
         }
     }
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(".hive-deck")
-        .join("state.json")
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let current = format!(".{}", cob_brand::SLUG);
+    let legacy = format!(".{}", cob_brand::LEGACY_SLUG);
+    state_path_under(&cwd, &current, &legacy)
+        .unwrap_or_else(|| cwd.join(current).join("state.json"))
+}
+
+/// Pick `<base>/<name>/state.json` when that directory is writable, migrating
+/// data from `<base>/<legacy>` first.
+fn state_path_under(base: &Path, name: &str, legacy: &str) -> Option<PathBuf> {
+    let dir = base.join(name);
+    if !writable_dir(&dir) {
+        return None;
+    }
+    migrate_legacy_state(&base.join(legacy), &dir);
+    Some(dir.join("state.json"))
+}
+
+/// Copy a pre-rename state directory once. Existing files in the new
+/// directory always win, so a partially migrated or newer install is kept.
+fn migrate_legacy_state(legacy: &Path, current: &Path) {
+    if current.join("state.json").exists() || !legacy.is_dir() {
+        return;
+    }
+    match copy_missing(legacy, current) {
+        Ok(0) => {}
+        Ok(copied) => log::info!(
+            "{}: migrated {copied} file(s) from {}",
+            cob_brand::NAME,
+            legacy.display()
+        ),
+        Err(error) => log::warn!(
+            "{}: could not migrate state from {}: {error}",
+            cob_brand::NAME,
+            legacy.display()
+        ),
+    }
+}
+
+/// Recursively copy files that do not exist yet, returning how many were
+/// written. Directories are created as needed.
+fn copy_missing(source: &Path, target: &Path) -> std::io::Result<usize> {
+    std::fs::create_dir_all(target)?;
+    let mut copied = 0;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = target.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copied += copy_missing(&from, &to)?;
+        } else if file_type.is_file() && !to.exists() {
+            std::fs::copy(&from, &to)?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
 }
 
 /// Some sandboxed/portable launches cannot write to AppData even though the
@@ -13201,6 +13824,51 @@ fn shq(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// Reconstruct the working-tree text represented by a diff. The editor works
+/// on LF text just like the normal file editor does.
+fn diff_working_text(diff: &FileDiff) -> String {
+    let mut text = diff.new_lines.join("\n");
+    if diff.new_ends_with_newline {
+        text.push('\n');
+    }
+    text
+}
+
+fn local_diff_working(diff: &FileDiff, fs: &LocalFs) -> Option<DiffWorkingFile> {
+    if diff.staged || !diff.new_exists || diff.binary || diff.truncated {
+        return None;
+    }
+    let text = diff_working_text(diff);
+    let content = fs.read_file(&diff.path).ok()?;
+    let size = content.size.max(text.len() as u64);
+    Some(DiffWorkingFile {
+        text,
+        save_path: diff.path.clone(),
+        abs_path: fs.root().join(&diff.path),
+        etag: content.etag,
+        mtime: content.mtime,
+        size,
+        remote: None,
+    })
+}
+
+fn remote_diff_working(diff: &FileDiff, fs: &RemoteFs) -> Option<DiffWorkingFile> {
+    if diff.staged || !diff.new_exists || diff.binary || diff.truncated {
+        return None;
+    }
+    let text = diff_working_text(diff);
+    let size = text.len() as u64;
+    Some(DiffWorkingFile {
+        text,
+        save_path: diff.path.clone(),
+        abs_path: PathBuf::new(),
+        etag: String::new(),
+        mtime: 0,
+        size,
+        remote: Some(fs.clone()),
+    })
+}
+
 /// Whether `git show <rev>:<path>` failed only because the path does not exist
 /// on that side of the diff (a newly added or deleted file).
 fn remote_show_missing(stderr: &str) -> bool {
@@ -13214,7 +13882,7 @@ fn remote_show_missing(stderr: &str) -> bool {
 /// `None` when the command never reached the marker, which means the remote
 /// shell failed before running the searches.
 fn parse_remote_file_search(query: &str, output: &str) -> Option<(Vec<FileSearchHit>, bool)> {
-    let (names_text, content_text) = output.split_once("__HIVE_FILE_SEARCH__")?;
+    let (names_text, content_text) = output.split_once("__COBDECK_FILE_SEARCH__")?;
     let name_lines: Vec<&str> = names_text
         .lines()
         .map(str::trim)
@@ -13302,7 +13970,7 @@ fn is_readline_control_key(key: &str) -> bool {
 
 /// Where a fresh local shell starts: the active workspace, then the directory
 /// the pane was created with, then the process directory. Kept separate from
-/// [`HiveApp::shell_cwd`] so the precedence can be tested without a window.
+/// [`CobDeckApp::shell_cwd`] so the precedence can be tested without a window.
 fn preferred_shell_cwd(
     workspace_root: Option<PathBuf>,
     pane_cwd: Option<PathBuf>,
@@ -13692,7 +14360,7 @@ mod tests {
     #[test]
     fn shells_prefer_the_workspace_root_over_a_stale_pane_directory() {
         let root = Some(PathBuf::from(r"D:\"));
-        let stale = Some(PathBuf::from(r"D:\workspace\hive-deck"));
+        let stale = Some(PathBuf::from(r"D:\workspace\cobdeck"));
         let process = Some(PathBuf::from(r"C:\Users"));
         assert_eq!(
             preferred_shell_cwd(root.clone(), stale.clone(), process.clone()),
@@ -13800,6 +14468,7 @@ mod tests {
             image_zoom: None,
             image_pan: Point::default(),
             diff: None,
+            save_path: None,
         }
     }
 
@@ -13875,7 +14544,7 @@ mod tests {
     #[test]
     fn remote_file_search_splits_names_from_content() {
         let output =
-            "./src/main.rs\n./README.md\n__HIVE_FILE_SEARCH__\n./src/main.rs:3:fn main() {}\n";
+            "./src/main.rs\n./README.md\n__COBDECK_FILE_SEARCH__\n./src/main.rs:3:fn main() {}\n";
         let (hits, truncated) = parse_remote_file_search("main", output).unwrap();
         assert!(!truncated);
         assert_eq!(hits.len(), 2);
@@ -14026,6 +14695,71 @@ mod tests {
     }
 
     #[test]
+    fn changed_character_ranges_isolate_the_edit() {
+        // A blank line that gained a space: only that space is highlighted.
+        let (old, new) = changed_char_ranges("", " ");
+        assert_eq!(old, 0..0);
+        assert_eq!(&" "[new], " ");
+        // Two spaces become three: only the extra space is highlighted.
+        let (old, new) = changed_char_ranges("a b", "a  b");
+        assert_eq!(old, 2..2);
+        assert_eq!(&"a  b"[new], " ");
+        // A normal word replacement.
+        let (old, new) = changed_char_ranges("abc", "abd");
+        assert_eq!(&"abc"[old], "c");
+        assert_eq!(&"abd"[new], "d");
+        // A pure insertion keeps the old range empty.
+        let (old, new) = changed_char_ranges("ab", "xab");
+        assert!(old.is_empty());
+        assert_eq!(&"xab"[new], "x");
+        // Multibyte text must use byte offsets.
+        let (old, new) = changed_char_ranges("中文", "中X文");
+        assert!(old.is_empty());
+        assert_eq!(&"中X文"[new], "X");
+        let (old, new) = changed_char_ranges("same", "same");
+        assert!(old.is_empty() && new.is_empty());
+    }
+
+    #[test]
+    fn stale_git_views_detect_committed_sides() {
+        let git_file = |path: &str, index: char, worktree: char| GitFile {
+            path: path.to_string(),
+            orig_path: None,
+            index,
+            worktree,
+            staged: index != '.' && index != '?',
+            unstaged: worktree != '.' && (worktree != '?' || index == '?'),
+            kind: "modified".to_string(),
+            label: "M".to_string(),
+        };
+        let status = GitStatus {
+            is_repo: true,
+            root: PathBuf::from("repo"),
+            branch: "main".to_string(),
+            ahead: 0,
+            behind: 0,
+            files: vec![
+                git_file("both.txt", 'M', 'M'),
+                git_file("staged-only.txt", 'M', '.'),
+                git_file("worktree-only.txt", '.', 'M'),
+                git_file("new.txt", '?', '?'),
+            ],
+            error: None,
+        };
+
+        assert!(!git_side_is_stale(&status, "both.txt", true));
+        assert!(!git_side_is_stale(&status, "both.txt", false));
+        assert!(!git_side_is_stale(&status, "staged-only.txt", true));
+        assert!(git_side_is_stale(&status, "staged-only.txt", false));
+        assert!(git_side_is_stale(&status, "worktree-only.txt", true));
+        assert!(!git_side_is_stale(&status, "worktree-only.txt", false));
+        assert!(!git_side_is_stale(&status, "new.txt", false));
+        // A file that disappeared from status after a commit has no side left.
+        assert!(git_side_is_stale(&status, "committed.txt", true));
+        assert!(git_side_is_stale(&status, "committed.txt", false));
+    }
+
+    #[test]
     fn image_zoom_keeps_the_point_under_the_cursor() {
         // At scale 1 the point 100px right of centre sits at image x=100.
         // Doubling the scale must keep it there, so the centre moves left.
@@ -14043,5 +14777,59 @@ mod tests {
             image_anchor_zoom((100.0, 100.0), (100.0, 100.0), 2.0, 4.0),
             (100.0, 100.0)
         );
+    }
+
+    #[test]
+    fn legacy_state_directory_is_copied_once() {
+        let root = std::env::temp_dir().join(format!("cobdeck-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let legacy = root.join(cob_brand::LEGACY_SLUG);
+        let current = root.join(cob_brand::SLUG);
+        std::fs::create_dir_all(legacy.join("nested")).unwrap();
+        std::fs::write(legacy.join("state.json"), b"old-state").unwrap();
+        std::fs::write(legacy.join("settings.json"), b"old-settings").unwrap();
+        std::fs::write(legacy.join("nested").join("extra"), b"extra").unwrap();
+
+        migrate_legacy_state(&legacy, &current);
+
+        assert_eq!(
+            std::fs::read(current.join("state.json")).unwrap(),
+            b"old-state"
+        );
+        assert_eq!(
+            std::fs::read(current.join("settings.json")).unwrap(),
+            b"old-settings"
+        );
+        assert_eq!(
+            std::fs::read(current.join("nested").join("extra")).unwrap(),
+            b"extra"
+        );
+
+        // A state file that already exists in the new location is never
+        // replaced by the legacy copy.
+        std::fs::write(current.join("state.json"), b"new-state").unwrap();
+        std::fs::write(legacy.join("state.json"), b"stale-state").unwrap();
+        migrate_legacy_state(&legacy, &current);
+        assert_eq!(
+            std::fs::read(current.join("state.json")).unwrap(),
+            b"new-state"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn state_path_uses_the_product_slug_and_migrates() {
+        let root = std::env::temp_dir().join(format!("cobdeck-state-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let legacy = root.join(cob_brand::LEGACY_SLUG);
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("state.json"), b"state").unwrap();
+
+        let path = state_path_under(&root, cob_brand::SLUG, cob_brand::LEGACY_SLUG).unwrap();
+
+        assert_eq!(path, root.join(cob_brand::SLUG).join("state.json"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"state");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

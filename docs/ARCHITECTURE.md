@@ -13,19 +13,20 @@
 apps/desktop  (GPUI)
    │  只读 Frame，只发输入/滚动/resize
    ▼
-crates/hive-session  (actor, threads)
+crates/cob-session  (actor, threads)
    │  唯一持有 Terminal；本地 PTY / stream 桥
    ├── portable-pty ── 本地 shell
-   └── StreamPeer ◄──── hive-ssh (russh + tokio)
+   └── StreamPeer ◄──── cob-ssh (russh + tokio)
    ▼
-crates/hive-term  (pure)
+crates/cob-term  (pure)
    alacritty_terminal VT + grid + reflow
 ```
 
-- `hive-term` 不依赖 GPUI、不依赖 PTY/SSH，可单测。
-- `hive-session` 不依赖 GPUI，只暴露 `SessionHandle` / `FrameSink` / `StreamPeer`。
-- `hive-ssh` 不依赖窗口，只把 SSH 通道桥成 `StreamPeer`。
+- `cob-term` 不依赖 GPUI、不依赖 PTY/SSH，可单测。
+- `cob-session` 不依赖 GPUI，只暴露 `SessionHandle` / `FrameSink` / `StreamPeer`。
+- `cob-ssh` 不依赖窗口，只把 SSH 通道桥成 `StreamPeer`。
 - `apps/desktop` 不解析 ANSI，只消费 `Frame` 并编码按键。
+- `cob-brand` 只放常量：产品名、slug、状态目录/环境变量/日志名；所有 crate 与 UI 从这一处取名。
 
 ## 一个会话的数据流
 
@@ -129,7 +130,7 @@ UI 不做增量 patch，也不假设两帧之间的差异。这样即使 UI 掉�
 
 ## SSH
 
-`hive-ssh::connect`：
+`cob-ssh::connect`：
 
 1. `russh::client::connect`，`ClientHandler::check_server_key` 读 `~/.ssh/known_hosts`；
    - 已知且匹配 → 接受；
@@ -149,15 +150,15 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 
 ## 测试策略
 
-- **纯核心测试**：`hive-term` 不启动 PTY，直接用编号文本 + 连续 resize 断言每个 token 恰好出现一次。
-- **本地 PTY 测试**：`hive-session` 启动真实 ConPTY 进程，验证输出到达 Frame。
-- **SSH 端到端**：`hive-ssh/tests/ssh_e2e.rs` 在进程内起 `russh` server，真实走 TCP、host key、公钥认证、PTY、shell、数据回显，最终在 Frame 里看到 `ECHO:hello`。
+- **纯核心测试**：`cob-term` 不启动 PTY，直接用编号文本 + 连续 resize 断言每个 token 恰好出现一次。
+- **本地 PTY 测试**：`cob-session` 启动真实 ConPTY 进程，验证输出到达 Frame。
+- **SSH 端到端**：`cob-ssh/tests/ssh_e2e.rs` 在进程内起 `russh` server，真实走 TCP、host key、公钥认证、PTY、shell、数据回显，最终在 Frame 里看到 `ECHO:hello`。
 - **UI 冒烟**：Windows 上实际启动窗口并截图（见 `docs/overview.png` / `docs/ssh.png`）。
 
 ## 后续扩展点
 
 - **split pane**：布局树放在 `apps/desktop`，每个 pane 仍是一个独立 `TerminalView` + `SessionHandle`；终端层不需要改。
-- **选择/搜索**：在 `hive-term` 里基于 `alacritty_terminal` 的 selection API 生成选区，Frame 增加 selection 字段。
+- **选择/搜索**：在 `cob-term` 里基于 `alacritty_terminal` 的 selection API 生成选区，Frame 增加 selection 字段。
 - **Agent 状态**：在 actor 的字节入口旁挂 OSC 扫描器，把状态作为 `SessionEvent` 发布，不影响 VT。
 - **文件树/编辑器/Git**：直接走本地文件系统或 SFTP，不需要 PTY 通道。
-- **替换终端内核**：`hive-term` 的公开 API 是 `feed/resize/frame`，可以在不改 UI 的情况下换成 Ghostty 的 `libghostty-vt`。
+- **替换终端内核**：`cob-term` 的公开 API 是 `feed/resize/frame`，可以在不改 UI 的情况下换成 Ghostty 的 `libghostty-vt`。

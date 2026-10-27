@@ -1,8 +1,10 @@
-# hive-deck
+# CobDeck
 
 > 一个原生、GPU 加速的伪终端工作台。可以开本地 shell，也可以直接 SSH 到远程服务器；每个会话只有**一个**终端状态机，AI 输出再快、窗口随便拖，也不会重复或错乱。
+>
+> 从旧版升级：首次启动会把旧配置目录 `hive-deck` 复制到 `cobdeck`（便携模式 `.hive-deck` → `.cobdeck`），旧目录保留不动；已保存的 SSH 密码仍可解密。
 
-![hive-deck overview](docs/overview.png)
+![CobDeck overview](docs/overview.png)
 
 ## 技术栈
 
@@ -39,7 +41,7 @@
 ## 目录结构
 
 ```text
-hive-deck/
+CobDeck/
 ├── apps/
 │   └── desktop/                 # 原生应用入口、窗口、侧栏、tab、SSH 表单
 │       └── src/
@@ -53,19 +55,20 @@ hive-deck/
 │               ├── terminal_view.rs # 输入、滚动、剪贴板、焦点
 │               └── text_field.rs    # SSH 表单的轻量输入框
 ├── crates/
-│   ├── hive-agent/              # Agent catalog/发现/状态机（OSC 7501/133）
-│   ├── hive-layout/             # tab、递归 split、ratio、序列化
-│   ├── hive-workspace/          # workspace 列表、root 校验、state.json
-│   ├── hive-connections/        # 最近工作区 & 已保存 SSH 会话
-│   ├── hive-secret/             # Windows DPAPI 加密的密码/口令
-│   ├── hive-fs/                 # workspace 相对路径、原子写、etag、文件树数据
-│   ├── hive-git/                # status/diff/stage/unstage/commit/discard
-│   ├── hive-config/             # settings：语言、字号、Agent 禁用、快捷键
-│   ├── hive-search/             # 全文搜索（literal/regex、大小写、忽略规则）
-│   ├── hive-term/               # 纯终端核心：VT、颜色、Frame、按键编码
-│   ├── hive-session/            # 单写者 actor、本地 PTY、stream 传输桥
-│   ├── hive-SSH/                # SSH 连接、共享 control、exec/SFTP、PTY/shell
-│   └── hive-remote/             # SFTP 远程 workspace 文件系统
+│   ├── cob-brand/              # 产品名/可执行名/目录名/环境变量的唯一来源
+│   ├── cob-agent/              # Agent catalog/发现/状态机（OSC 7501/133）
+│   ├── cob-layout/             # tab、递归 split、ratio、序列化
+│   ├── cob-workspace/          # workspace 列表、root 校验、state.json
+│   ├── cob-connections/        # 最近工作区 & 已保存 SSH 会话
+│   ├── cob-secret/             # Windows DPAPI 加密的密码/口令
+│   ├── cob-fs/                 # workspace 相对路径、原子写、etag、文件树数据
+│   ├── cob-git/                # status/diff/stage/unstage/commit/discard
+│   ├── cob-config/             # settings：语言、字号、Agent 禁用、快捷键
+│   ├── cob-search/             # 全文搜索（literal/regex、大小写、忽略规则）
+│   ├── cob-term/               # 纯终端核心：VT、颜色、Frame、按键编码
+│   ├── cob-session/            # 单写者 actor、本地 PTY、stream 传输桥
+│   ├── cob-ssh/                # SSH 连接、共享 control、exec/SFTP、PTY/shell
+│   └── cob-remote/             # SFTP 远程 workspace 文件系统
 ├── docs/                        # 架构、resize 说明、截图
 ├── scripts/                     # Windows GNU 构建脚本
 ├── Cargo.toml                   # workspace
@@ -73,7 +76,7 @@ hive-deck/
 └── .cargo/config.toml           # Windows GNU 链接器
 ```
 
-每个 crate 只负责一件事：`hive-term` 不知道 PTY/SSH，`hive-session` 不知道 GPUI，`hive-SSH` 不知道窗口。这样后续加分屏、文件树、Git 或换终端内核时，不需要再动终端正确性。
+每个 crate 只负责一件事：`cob-term` 不知道 PTY/SSH，`cob-session` 不知道 GPUI，`cob-ssh` 不知道窗口。产品名、可执行文件名、配置目录名和环境变量名只在 `cob-brand` 中定义一次。这样后续加分屏、文件树、Git 或换终端内核时，不需要再动终端正确性。
 
 ## 构建与运行
 
@@ -103,9 +106,9 @@ hive-deck/
    - 把 MinGW 加入 `PATH`，设置 `CC` / `DLLTOOL`；
    - 把 `TEMP` 指到 `target\tmp`（cc-rs 在部分 Windows 账户下会拒绝写用户 Temp）；
    - 把 `libktmw32.a` 复制进 Rust GNU sysroot（GPUI 依赖的 `windows` crate 需要它）；
-   - 调用 `cargo build -p hive-deck`。
+   - 调用 `cargo build -p cobdeck`。
 
-   运行日志默认写到 `%LOCALAPPDATA%\hive-deck\hive.log`。
+   运行日志默认写到 `%LOCALAPPDATA%\cobdeck\cobdeck.log`。
 
    或者手动（PowerShell）：
    ```powershell
@@ -113,7 +116,7 @@ hive-deck/
    $env:CC = "gcc"
    $env:DLLTOOL = "dlltool"
    $env:TEMP = "$PWD\target\tmp"; $env:TMP = $env:TEMP
-   cargo run -p hive-deck
+   cargo run -p cobdeck
    ```
 
 > 为什么不用 WebView：Tauri/Electron 仍然把 HTML 终端塞进窗口，resize 重新排版仍由 xterm.js 负责；而且 Electron 体积与内存都不符合“轻量”。这里从窗口到 VT 都是原生代码。
@@ -126,7 +129,7 @@ hive-deck/
 
 ```powershell
 rustup default stable-x86_64-pc-windows-msvc
-cargo run -p hive-deck
+cargo run -p cobdeck
 ```
 
 MSVC 路径不需要 `dlltool`、`libktmw32` 补丁和 MinGW 环境；`scripts/build.ps1` 检测到 MSVC 时会跳过这些步骤。
@@ -134,7 +137,7 @@ MSVC 路径不需要 `dlltool`、`libktmw32` 补丁和 MinGW 环境；`scripts/b
 ### Linux / macOS
 
 ```bash
-cargo run -p hive-deck
+cargo run -p cobdeck
 ```
 
 - Linux 需要 X11/Wayland 开发库与显卡驱动（GPUI 的 Linux 后端）；
@@ -161,7 +164,7 @@ cargo run -p hive-deck
 - 工作区展开后直接列出会话，不再单独占用 **SESSIONS** 区域：每行显示状态点、会话标题和状态（`工作中` / `等待输入` / `出错`；`空闲` 只显示状态点），SSH 会话额外标记 `SSH`；点击其他 workspace 的会话会先切换 workspace。Agent 的安装/启停/自定义在 **Settings → Agents**，不占用侧栏；
 - 右侧 **FILES** 是当前 workspace 的文件树：本地 workspace 用本地文件系统；选中 SSH 窗格时自动切换为远程 SFTP 文件树，支持浏览、打开文本/图片、保存回远端、新建/重命名/删除、上传、下载到 workspace；从系统拖文件到窗口会复制到本地 workspace（或上传到当前远程目录）；文件树会显示 Git 状态字母（M/A/U…）；头部只保留根路径，新建文件/目录、重命名、删除、插入路径、上传/下载、刷新、显示隐藏文件都在文件区域右键菜单里；GIT 面板在同一 SSH 连接上通过 `git -C` 执行远程状态/暂存/提交/分支/拉取；本地和 SSH 模式均支持这些操作；`Ctrl+Shift+E` 折叠/展开右侧栏；
 - FILES 顶部的 **🔍 搜索框** 同时搜索文件名和文件内容：文件名支持 VS Code 风格模糊匹配（如 `mnrs` 命中 `main.rs`），内容命中显示 `path:line` 和该行预览；输入后列表实时更新，`↑` / `↓` 选择、`Enter` 打开、`Esc` 清空并返回文件树；本地搜索有超时/数量上限，SSH 窗格下通过远端 `find` + `grep` 搜索；
-- 右侧 **GIT** 顶部是 commit message 输入框和 **✓ Commit / Commit & Push** 两个按钮；下方显示分支、ahead/behind、staged/changes；逐文件 `+` stage、`−` unstage、`↺` discard（staged 行也支持一键取消暂存并还原整个文件），`▤` 查看并按 hunk 暂存/取消暂存，支持 stage all/unstage all、提交、提交并推送；点击文件打开 VS Code 风格的**并排 diff**：左侧是原内容（unstaged 为暂存区、staged 为 HEAD），右侧是当前内容（unstaged 为工作区、staged 为暂存区），两侧按行对齐，新增/删除行使用绿/红底色；头部 `↑` / `↓`（或 `F7` / `Shift+F7`、`Alt+↑` / `Alt+↓`）在改动之间快速跳转，每处改动中间的 `→` 可单独撤销这一处（unstaged 改写工作区、staged 还原暂存区），两处改动之间的“N 行未更改”可点击展开上下文；点分支可切换分支，`F/P/↑` 分别 fetch/pull/push；下方 **RECENT** 列出最近 15 个提交，点击查看只读 `git show` diff；编辑器支持自动保存、`Ctrl+Z` / `Ctrl+Y` 撤销/重做；
+- 右侧 **GIT** 顶部是 commit message 输入框和 **✓ Commit / Commit & Push** 两个按钮；下方显示分支、ahead/behind、staged/changes；逐文件 `+` stage、`−` unstage、`↺` discard（staged 行也支持一键取消暂存并还原整个文件；点 `↺` 会先弹出确认框，避免手滑把改动丢掉），`▤` 打开 hunk 弹窗（把文件改动逐块列出，可滚动、`Esc` 关闭）并按 hunk 暂存/取消暂存，支持 stage all/unstage all、提交、提交并推送；点击文件打开 VS Code 风格的**并排 diff**：左侧是原内容（unstaged 为暂存区、staged 为 HEAD），右侧是当前内容（unstaged 为工作区、staged 为暂存区），两侧按行对齐，新增/删除行使用浅绿/浅红底色，改动字符（包括空格、Tab）用深绿/深红底色块标出（保留真实字符，不插入 `·` 之类替代符号）；unstaged diff 的右侧就是工作区文件，可直接点击定位光标并输入，停止输入约 350ms 自动保存并重新对齐 hunk（staged diff 与左侧始终只读）；头部 `↑` / `↓`（或 `F7` / `Shift+F7`、`Alt+↑` / `Alt+↓`）在改动之间快速跳转，每处改动中间的 `→` 可单独撤销这一处（unstaged 改写工作区、staged 还原暂存区），两处改动之间的“N 行未更改”可点击展开上下文；提交（含 Commit & Push）后刷新 Git 状态时，对应的并排 diff、hunk 弹窗会自动关闭，避免对已经进入分支的代码继续做撤销/暂存操作；点分支可切换分支，`F/P/↑` 分别 fetch/pull/push；下方 **RECENT** 列出最近 15 个提交，点击查看只读 `git show` diff；编辑器支持自动保存、`Ctrl+Z` / `Ctrl+Y` 撤销/重做；
 - 每个 workspace 的 tab/分屏比例/窗格标题/本地 cwd/SSH 主机与公钥路径会写入 `layouts.json`，下次启动自动恢复（本地 shell 仍以当前 workspace 根目录为准，旧布局里记录的目录只作回退）；SSH 使用公钥认证时会重新连接；密码/带 passphrase 的私钥可通过添加工作区里的最近 SSH 条目或 SSH 表单顶部的已保存会话一键重连（旧 tab 本身仍不会自动恢复密码连接）；窗口默认 1600×900，可自由缩放；窗口尺寸、侧栏/编辑器/右侧栏宽度写入 `settings.json`；
 - `Ctrl+K` / `Ctrl+P` 打开命令面板：输入文件名快速打开，或输入 `?关键词` 做全文搜索（结果显示 `path:line`，Enter 跳到对应行；SSH 窗格下改为远端 `grep`）；命令面板也提供 new shell / split / git / SSH 等动作；
 - `Ctrl+,` 或侧栏 **⚙ Settings**：切换 English/中文（主窗口、设置、对话框、文件/编辑器/Git/SSH 控件）、调整终端字号、从下拉框选择 Starship 官方提示符预设（Starship 默认 / Pure 极简双行 / Pastel Powerline / Tokyo Night / Gruvbox Rainbow / Catppuccin Powerline / 纯文本符号，原样使用 Starship 仓库的 TOML；内置 Nerd Font，切换后立即刷新当前本地终端；也可关闭回系统默认）、禁用/启用 Agent、注册自定义 Agent、点击快捷键行按新组合键重绑；设置写入 `settings.json`；
@@ -178,18 +181,19 @@ cargo run -p hive-deck
   - SSH Agent 认证暂未接入。
 - 终端支持滚轮回看 scrollback、鼠标拖选后松开自动复制到剪贴板（复制后自动取消高亮）、右键单击直接粘贴（TUI 声明鼠标模式时右键/拖动会转成 xterm 鼠标序列发送给程序）；无选区时 `Ctrl+Shift+C` 复制整个可见区域，`Ctrl+Shift+V` 粘贴（Windows/Linux；macOS 用 `Cmd+C/V`）；`Ctrl+F` 打开可见区域搜索，Enter/Shift+Enter 跳转；`Ctrl+点击` 打开输出中的 http(s) 链接；
 - 终端聚焦时把裸 `Ctrl+字母` 交给 shell，Linux/readline 键位可用：`Ctrl+A` 行首、`Ctrl+E` 行尾、`Ctrl+U` 清空到行首、`Ctrl+K` 清空到行尾、`Ctrl+W` 删除前一个词、`Ctrl+Y` 粘贴（yank）、`Ctrl+P/N` 历史、`Ctrl+R` 反向搜索等；本地 PowerShell 会自动启用 PSReadLine 的 Emacs 模式（默认历史文件不可写时自动改存到应用状态目录/TEMP，避免受限启动下每个命令都报历史文件错误）。命令面板在终端里用 `Ctrl+Shift+P` 打开；
+- shell 输入行支持鼠标定位与连续按键：在光标所在行单击（不拖动）会把 shell 自己的光标移到点击处，字符左半格落在字符前、右半格落在字符后，中文/emoji 等宽字符按一个字计算，点击输入行右侧空白则到行尾；焦点不在该窗格时的第一次点击只负责聚焦，全屏程序、声明了鼠标上报的 TUI、向上翻看 scrollback 时不会发送光标移动。按住 `Backspace`、`Delete`、方向键等会按系统键重复率连续生效（文本编辑器同理）。`Ctrl+←` / `Ctrl+→` 按词移动光标，空格和标点都是分词边界（和 cmd / Emacs 一致），按住可连续跳词：本地 PowerShell 由 PSReadLine 绑定，bash/zsh 使用标准 xterm 序列，SSH 到 Linux 时同样可用；中文/emoji 按单元格网格绘制，宽字符不会再把光标和文字挤开；
 
 ## 验证
 
 ```bash
 # 终端核心：基本输出、reflow、快速输出 + 连续 resize 不重复
-cargo test -p hive-term
+cargo test -p cob-term
 
 # SSH：进程内 ruSSH server，真实走 TCP / host key / 公钥认证 / PTY / shell / 字节回显
-cargo test -p hive-SSH --test SSH_e2e
+cargo test -p cob-ssh --test ssh_e2e
 
 # 最近工作区 + 已保存 SSH 会话：容量/去重、IP 显示、DPAPI 加密落盘
-cargo test -p hive-connections -p hive-secret
+cargo test -p cob-connections -p cob-secret
 
 # 全部
 cargo test --workspace
@@ -204,7 +208,7 @@ cargo test --workspace
 
 ```powershell
 .\scripts\build.ps1 -Release
-# 产物：target\release\hive-deck.exe
+# 产物：target\release\cobdeck.exe
 ```
 
 `profile.release` 目前保留 `debug-assertions = true`，让 GPUI 走运行时 HLSL 编译，这样没有 Windows SDK 的 `fxc.exe` 也能出 release。装了 Windows SDK、想预编译 shader 的话，把 `Cargo.toml` 里该行改成 `false` 即可。

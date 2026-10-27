@@ -6,18 +6,18 @@
 
 | 能力 | 状态 | 原生落点 |
 | --- | --- | --- |
-| 本地 shell / PTY / resize / scrollback | ✅ | `crates/hive-term`, `hive-session` |
-| SSH（密码/私钥、known_hosts、PTY/shell/resize） | ✅ | `crates/hive-ssh` |
-| 多 tab、新建/关闭/切换 | ✅ | `crates/hive-layout`, `apps/desktop` |
-| 递归 split、拖拽 ratio、双击 50%、窗格关闭 | ✅ | `hive-layout`, `app.rs` |
+| 本地 shell / PTY / resize / scrollback | ✅ | `crates/cob-term`, `cob-session` |
+| SSH（密码/私钥、known_hosts、PTY/shell/resize） | ✅ | `crates/cob-ssh` |
+| 多 tab、新建/关闭/切换 | ✅ | `crates/cob-layout`, `apps/desktop` |
+| 递归 split、拖拽 ratio、双击 50%、窗格关闭 | ✅ | `cob-layout`, `app.rs` |
 | 标签/窗格双击或右键菜单重命名 | ✅ | `app.rs` + `TextField` |
 | 前缀快捷键 + 侧栏折叠 | ✅ | `app.rs` |
-| Agent catalog / 本地发现 / Settings 管理 | ✅ | `hive-agent` + Settings → Agents |
+| Agent catalog / 本地发现 / Settings 管理 | ✅ | `cob-agent` + Settings → Agents |
 | 侧栏按 workspace 分组会话 | ✅ | `collect_sidebar_sessions` |
 | 编辑器全屏 / 还原 | ✅ | fullscreen editor overlay |
-| OSC 7501 / 133 / 等待正则 / activity / 状态机 | ✅ | `hive-agent` + session actor |
-| Agent 自动识别（Enter 命令行） | ✅ | `hive-agent` + session actor |
-| 工作区（本地） | ✅ | `hive-workspace` + sidebar |
+| OSC 7501 / 133 / 等待正则 / activity / 状态机 | ✅ | `cob-agent` + session actor |
+| Agent 自动识别（Enter 命令行） | ✅ | `cob-agent` + session actor |
+| 工作区（本地） | ✅ | `cob-workspace` + sidebar |
 | 工作区（SSH） | N/A | 旧 Web 本身运行在 SSH 隧道后的服务端；原生直接用 SSH pane 的远程 root 提供远程文件/Git/Agent |
 | 布局持久化 / 启动恢复（本地 pane） | ✅ | `layouts.json` |
 | 窗口尺寸持久化 / 布局启动恢复 | ✅ | `settings.json` + `layouts.json` |
@@ -28,25 +28,25 @@
 | SSH 入口位于底部状态栏左侧 | ✅ | `status_bar` + SSH form |
 | SSH pane 布局恢复（公钥） | ✅ | `StoredSsh` + reconnect |
 | 密码 SSH / 加密私钥自动恢复 | ⏳ | 需要凭据提示 |
-| 文件树（基础浏览/打开） | ✅ | `hive-fs` + right dock |
+| 文件树（基础浏览/打开） | ✅ | `cob-fs` + right dock |
 | 原生编辑器（多 tab、保存、冲突、图片/二进制、撤销/重做） | ✅ | `app.rs` editor |
-| 文件新建/重命名/删除 / 路径插入 | ✅ | `hive-fs` + FILES toolbar |
+| 文件新建/重命名/删除 / 路径插入 | ✅ | `cob-fs` + FILES toolbar |
 | 文件树 Git 装饰 | ✅ | status badges |
 | 文件拖拽（本地复制 / 远程上传） | ✅ | `on_drop` + `ExternalPaths` |
 | SSH 远程文件上传/下载 | ✅ | native picker + SFTP |
-| 全文搜索 / 命令面板 | ✅ | `hive-search` + palette |
+| 全文搜索 / 命令面板 | ✅ | `cob-search` + palette |
 | 终端鼠标选择 / 复制选中 / TUI 鼠标上报 | ✅ | `terminal_view` |
 | 终端内搜索（可见区域） / 链接 / IME | ✅ / ✅ / ⏳ | `terminal_view` |
-| Git（status/stage/unstage/commit/discard/diff） | ✅ | `hive-git` + right dock |
-| Git 分支切换 / fetch / pull / push | ✅ | `hive-git` |
-| Settings（语言/字号/Agent 禁用/快捷键展示） | ✅ | `hive-config` |
+| Git（status/stage/unstage/commit/discard/diff） | ✅ | `cob-git` + right dock |
+| Git 分支切换 / fetch / pull / push | ✅ | `cob-git` |
+| Settings（语言/字号/Agent 禁用/快捷键展示） | ✅ | `cob-config` |
 | 核心 UI 中英文（主窗口/设置/对话框/文件/编辑器/Git/SSH） | ✅ | `tr` |
 | 工具提示/诊断错误本地化 | ⏳ | 少量英文 |
 | 快捷键录制重绑（单组合键） | ✅ | Settings → Shortcuts |
-| SSH 远程文件（SFTP 引擎 + e2e） | ✅ | `hive-remote` |
-| SSH 远程 FILES 浏览 / 打开 / 保存 | ✅ | `hive-remote` + app |
+| SSH 远程文件（SFTP 引擎 + e2e） | ✅ | `cob-remote` |
+| SSH 远程 FILES 浏览 / 打开 / 保存 | ✅ | `cob-remote` + app |
 | SSH 远程 Git 状态/暂存/提交/放弃/分支/远端 | ✅ | `git -C` over `SshControl::exec` |
-| SSH 远程文件操作（新建/目录/重命名/删除） | ✅ | `hive-remote` + app |
+| SSH 远程文件操作（新建/目录/重命名/删除） | ✅ | `cob-remote` + app |
 | SSH 远程 Agent 发现/启动 | ✅ | `command -v` + SSH shell |
 | Git 提交历史 / 单提交 diff | ✅ | `git show` |
 | Git hunk 级 stage（本地/远程） | ✅ | `diff_hunks` + `git apply --cached -` / `exec_with_stdin` |
@@ -74,7 +74,7 @@
 ### Agent
 
 - 内置 catalog + 用户覆盖：覆盖内置时保留 command，union aliases，标记 overridden；自定义只按显式 aliases 识别。
-- 发现：绝对路径、PATH、项目 `bin`/`node_modules/.bin`、`~/.local/bin`、`~/.npm-global/bin`、`%APPDATA%\npm`、Cursor、`/usr/local/bin`、`/opt/homebrew/bin`、`HIVE_AGENT_PATH` × PATHEXT。
+- 发现：绝对路径、PATH、项目 `bin`/`node_modules/.bin`、`~/.local/bin`、`~/.npm-global/bin`、`%APPDATA%\npm`、Cursor、`/usr/local/bin`、`/opt/homebrew/bin`、`COBDECK_AGENT_PATH` × PATHEXT。
 - 版本探测 `<exe> --version`，1800 ms，64 KB，最小 allowlist env；缓存 5 分钟；`.cmd/.bat` 和 launch 模板跳过。
 - 启动：argv = tokenize(launch) + args，每个 token 按 shell 规则引用；env 只注入子进程，UI 只回显键名。
 - 识别：只在 Enter 时，解析行编辑缓冲；支持 `&& \\|\\| ;`、反向扫描、`sudo/command/exec/env`、`npx|bunx|pnpx`、`pnpm|yarn dlx|exec`，剥 `.exe/.cmd/.bat/.ps1`；`exit/logout` 清除。
@@ -96,7 +96,7 @@
 - HTTP REST + 2 条 WebSocket + 3 s 轮询
 - `@xterm/headless` + ANSI 快照重连（原生单进程直接持有终端）
 - localStorage / 浏览器快捷键 / HTML5 DnD / `window.prompt`
-- 服务端 `state.json` 的 token 字段与 `HIVE_*` 部署配置
+- 服务端 `state.json` 的 token 字段与 `COBDECK_*` 部署配置
 
 ## 原生新增/修正
 
@@ -107,11 +107,11 @@
 ## 下一阶段顺序
 
 1. Agent Enter 识别 + 自动命名；Agent env/自定义覆盖的 Settings 编辑。
-2. `hive-workspace` + config/persistence + 布局恢复。
-3. `hive-fs` 本地后端 + 文件树 + 路径插入。
-4. `hive-editor`（先只读/diff，再可写）+ 冲突保存。
-5. `hive-search` + 命令面板。
-6. `hive-git` + Git 面板 + hunk。
+2. `cob-workspace` + config/persistence + 布局恢复。
+3. `cob-fs` 本地后端 + 文件树 + 路径插入。
+4. `cobdeck-editor`（先只读/diff，再可写）+ 冲突保存。
+5. `cob-search` + 命令面板。
+6. `cob-git` + Git 面板 + hunk。
 7. Settings/快捷键/中英文。
 8. `SshControl`（SFTP + exec）→ 远程文件/Git/搜索/Agent；并发/取消/超时测试。
 
