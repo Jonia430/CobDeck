@@ -13913,6 +13913,8 @@ impl CobDeckApp {
                 div()
                     .id("editor-panel")
                     .w(px(width))
+                    .min_w(px(0.0))
+                    .max_w(px(width))
                     .h_full()
                     .flex_shrink_0()
                     .flex()
@@ -13926,14 +13928,6 @@ impl CobDeckApp {
                             this.focus_editor_pending = false;
                         }),
                     )
-                    .on_drag_move::<EditorResizeDrag>(cx.listener(
-                        |this, event: &gpui::DragMoveEvent<EditorResizeDrag>, window, cx| {
-                            let width = f32::from(event.bounds.right() - event.event.position.x);
-                            let max = this.editor_width_max(logical_window_size(window).0);
-                            this.settings.editor_width = width.clamp(320.0, max);
-                            cx.notify();
-                        },
-                    ))
                     .child(self.render_editor(width, window, cx)),
             )
             .into_any_element()
@@ -14047,6 +14041,8 @@ impl CobDeckApp {
             return div()
                 .relative()
                 .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
                 .flex()
                 .flex_col()
                 .overflow_hidden()
@@ -14573,6 +14569,8 @@ impl CobDeckApp {
         div()
             .flex()
             .flex_col()
+            .min_w(px(0.0))
+            .overflow_hidden()
             .border_b_1()
             .border_color(rgba(theme::border()))
             .child(
@@ -14871,6 +14869,7 @@ impl CobDeckApp {
 
         div()
             .flex_1()
+            .min_w(px(0.0))
             .min_h(px(0.0))
             .flex()
             .flex_col()
@@ -14880,6 +14879,7 @@ impl CobDeckApp {
                 div()
                     .id("diff-scroll")
                     .flex_1()
+                    .min_w(px(0.0))
                     .min_h(px(0.0))
                     .overflow_y_scroll()
                     .track_scroll(&self.editor_scroll)
@@ -19042,6 +19042,26 @@ impl Render for CobDeckApp {
             .text_color(rgba(theme::text()))
             .font_family("Segoe UI")
             .capture_key_down(cx.listener(Self::capture_key))
+            // The editor resizer drag is tracked on the root: the pointer can
+            // move past the 6 px splitter (in either direction), so a handler
+            // on the editor panel alone stops receiving events mid-drag. This
+            // also keeps the divider draggable while a diff tab is active.
+            .on_drag_move::<EditorResizeDrag>(cx.listener(
+                |this, event: &gpui::DragMoveEvent<EditorResizeDrag>, window, cx| {
+                    let viewport_width = logical_window_size(window).0;
+                    let dock = DOCK_RAIL_WIDTH
+                        + if this.show_dock {
+                            this.dock_panel_width(viewport_width) + SPLITTER_WIDTH
+                        } else {
+                            0.0
+                        };
+                    let right = viewport_width - dock;
+                    let width = (right - f32::from(event.event.position.x))
+                        .clamp(320.0, this.editor_width_max(viewport_width));
+                    this.settings.editor_width = width;
+                    cx.notify();
+                },
+            ))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|this, _event, _window, cx| this.navigate_back(cx)),
