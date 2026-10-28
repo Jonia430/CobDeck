@@ -972,9 +972,11 @@ pub struct SearchMatch {
   - 远程复制文件走 SFTP read/write；远程目录复制明确报错；远程剪切用 `rename`。
   - 冲突自动生成 `name copy.ext` / `name copy 2.ext`；复制保留剪贴板，剪切成功后清空。
   - 粘贴后刷新目标/源目录；粘贴目标来自右键行（文件取父目录，目录取自身）。
+- [x] 本地删除走系统回收站（`trash` 5.2.9）；远程删除仍是永久删除，确认框文案区分；`LocalFs::delete_to_trash` 不跟随最终 symlink。
+- [x] GIT 面板修复：`git status` 加 `--untracked-files=all`，`node_modules/.hunk` 这类嵌套未跟踪文件会单独列出；树行名称对尾随 `/` 做防护，不再出现空名称。
 - [ ] FilesService：统一 Local/Remote 的 list/stat/read/write 与文件操作（当前共享模型，I/O 仍分别调用）。
 - [ ] 远程操作后的增量目录刷新（当前远程新建/重命名/删除/上传/粘贴后重置根树并重新加载；没有 watcher，依赖焦点/操作后刷新）。
-- [ ] 内联重命名/新建、回收站/undo、FILES 虚拟化。
+- [ ] 内联重命名/新建、回收站 restore/undo、FILES 虚拟化。
 - [ ] `app.rs` 拆分。
 - [ ] 搜索/编辑器落地。
 

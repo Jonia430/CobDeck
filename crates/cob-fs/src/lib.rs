@@ -462,6 +462,14 @@ impl LocalFs {
         Ok(())
     }
 
+    /// Move a workspace entry to the platform trash. The final component is
+    /// not followed, so a symlink is moved rather than its target.
+    pub fn delete_to_trash(&self, relative: &str) -> Result<(), FsError> {
+        let (_path, target) = self.resolve_parent(relative)?;
+        trash::delete(&target).map_err(|error| FsError::Io(error.to_string()))?;
+        Ok(())
+    }
+
     pub fn delete(&self, relative: &str, recursive: bool) -> Result<(), FsError> {
         let (path, target) = self.resolve_read(relative)?;
         if path.is_empty() {

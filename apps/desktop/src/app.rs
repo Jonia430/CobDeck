@@ -5908,7 +5908,7 @@ impl CobDeckApp {
                 if value != *path {
                     return;
                 }
-                fs.delete(path, false).map_err(|e| e.to_string())
+                fs.delete_to_trash(path).map_err(|e| e.to_string())
             }
         };
         match result {
@@ -12657,8 +12657,19 @@ impl CobDeckApp {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgba(theme::danger()))
-                        .child(self.tr("This cannot be undone.", "此操作不可撤销。")),
+                        .text_color(rgba(if dialog.remote {
+                            theme::danger()
+                        } else {
+                            theme::muted()
+                        }))
+                        .child(if dialog.remote {
+                            self.tr("This cannot be undone.", "此操作不可撤销。")
+                        } else {
+                            self.tr(
+                                "It will be moved to the system trash.",
+                                "文件会移动到系统回收站。",
+                            )
+                        }),
                 );
         } else {
             panel = panel

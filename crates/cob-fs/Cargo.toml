@@ -10,3 +10,4 @@ rust-version.workspace = true
 cob-brand.workspace = true
 serde.workspace = true
 sha1.workspace = true
+trash.workspace = true

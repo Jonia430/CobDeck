@@ -44,6 +44,7 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "tim
 russh = { version = "0.64", default-features = false, features = ["ring", "rsa", "flate2"] }
 dirs = "6.0"
 notify = "8"
+trash = "5"
 
 cob-brand = { path = "crates/cob-brand" }
 cob-term = { path = "crates/cob-term" }
