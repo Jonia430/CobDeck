@@ -19,9 +19,13 @@ pub fn find_matches(
     query: &str,
     case_sensitive: bool,
     whole_word: bool,
+    regex: bool,
 ) -> Vec<Range<usize>> {
     if query.is_empty() || text.is_empty() {
         return Vec::new();
+    }
+    if regex {
+        return scan_regex(text, query, case_sensitive, whole_word);
     }
     if case_sensitive {
         return scan(text, query, whole_word, text);
@@ -33,6 +37,31 @@ pub fn find_matches(
         return scan(&lowered, &query.to_lowercase(), whole_word, text);
     }
     scan_ignore_case(text, query, whole_word)
+}
+
+fn scan_regex(
+    text: &str,
+    query: &str,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Vec<Range<usize>> {
+    let pattern = if whole_word {
+        format!(r"\b(?:{query})\b")
+    } else {
+        query.to_string()
+    };
+    let Ok(regex) = regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .size_limit(2 * 1024 * 1024)
+        .build()
+    else {
+        return Vec::new();
+    };
+    regex
+        .find_iter(text)
+        .take(MAX_FIND_MATCHES)
+        .map(|matched| matched.start()..matched.end())
+        .collect()
 }
 
 fn scan(haystack: &str, needle: &str, whole_word: bool, original: &str) -> Vec<Range<usize>> {
@@ -161,7 +190,7 @@ mod tests {
     use super::*;
 
     fn ranges(text: &str, query: &str) -> Vec<Range<usize>> {
-        find_matches(text, query, true, false)
+        find_matches(text, query, true, false, false)
     }
 
     #[test]
@@ -176,18 +205,21 @@ mod tests {
     fn case_sensitivity_is_opt_out() {
         let text = "Alpha alpha ALPHA";
         assert_eq!(
-            find_matches(text, "alpha", false, false),
+            find_matches(text, "alpha", false, false, false),
             vec![0..5, 6..11, 12..17]
         );
-        assert_eq!(find_matches(text, "alpha", true, false), vec![6..11]);
+        assert_eq!(find_matches(text, "alpha", true, false, false), vec![6..11]);
     }
 
     #[test]
     fn whole_word_skips_embedded_matches() {
         let text = "cat catalog cat_ cat";
-        assert_eq!(find_matches(text, "cat", true, true), vec![0..3, 17..20]);
         assert_eq!(
-            find_matches(text, "cat", true, false),
+            find_matches(text, "cat", true, true, false),
+            vec![0..3, 17..20]
+        );
+        assert_eq!(
+            find_matches(text, "cat", true, false, false),
             vec![0..3, 4..7, 12..15, 17..20]
         );
     }
@@ -195,10 +227,24 @@ mod tests {
     #[test]
     fn multibyte_text_and_boundaries() {
         let text = "中文测试 中文";
-        assert_eq!(find_matches(text, "中文", true, false), vec![0..6, 13..19]);
+        assert_eq!(
+            find_matches(text, "中文", true, false, false),
+            vec![0..6, 13..19]
+        );
         // CJK characters count as word characters, so the first hit (followed
         // by 测) is not whole word while the trailing one is.
-        assert_eq!(find_matches(text, "中文", true, true), vec![13..19]);
+        assert_eq!(find_matches(text, "中文", true, true, false), vec![13..19]);
+    }
+
+    #[test]
+    fn regex_and_whole_word_modes() {
+        let text = "cat catalog 42 7";
+        assert_eq!(
+            find_matches(text, r"\d+", true, false, true),
+            vec![12..14, 15..16]
+        );
+        assert_eq!(find_matches(text, r"cat", true, true, true), vec![0..3]);
+        assert!(find_matches(text, "(", true, false, true).is_empty());
     }
 
     #[test]

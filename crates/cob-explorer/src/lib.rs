@@ -391,6 +391,14 @@ impl ExplorerState {
         self.selection.iter().cloned().collect()
     }
 
+    /// Select every row currently visible, matching Explorer's `Ctrl+A`.
+    /// Collapsed descendants are not selected.
+    pub fn select_all_visible(&mut self) {
+        let rows = self.visible_rows();
+        self.selection = rows.iter().map(|row| row.path.clone()).collect();
+        self.anchor = rows.first().map(|row| row.path.clone());
+    }
+
     // -- rendering ---------------------------------------------------------
 
     /// Flatten the visible tree in display order. When a filter is active,
@@ -424,11 +432,28 @@ impl ExplorerState {
 /// be unavailable on a remote filesystem).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileUndo {
-    Created { path: String },
-    Renamed { from: String, to: String },
-    Copied { path: String },
-    Moved { from: String, to: String },
-    Trashed { path: String },
+    Created {
+        path: String,
+    },
+    Renamed {
+        from: String,
+        to: String,
+    },
+    Copied {
+        path: String,
+    },
+    Moved {
+        from: String,
+        to: String,
+    },
+    Trashed {
+        path: String,
+    },
+    /// One user action that touched several entries (paste, multi-drop). The
+    /// desktop layer applies the inverses in reverse order.
+    Batch {
+        operations: Vec<FileUndo>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -763,6 +788,20 @@ mod tests {
     }
 
     #[test]
+    fn select_all_only_takes_visible_rows() {
+        let mut state = ExplorerState::new();
+        state.set_nodes(vec![dir("src", vec![file("src/main.rs")]), file("lib.rs")]);
+        state.set_expanded("src", false);
+        state.select_all_visible();
+        assert_eq!(state.selected_paths(), vec!["lib.rs", "src"]);
+        assert!(!state.is_selected("src/main.rs"));
+
+        state.set_expanded("src", true);
+        state.select_all_visible();
+        assert!(state.is_selected("src/main.rs"));
+    }
+
+    #[test]
     fn selection_is_pruned_when_a_subtree_is_replaced() {
         let mut state = ExplorerState::new();
         state.set_nodes(vec![dir("src", vec![file("src/main.rs")])]);
@@ -857,6 +896,26 @@ mod tests {
         assert!(matches!(
             stack.pop(),
             Some(FileUndo::Created { path }) if path == "c"
+        ));
+    }
+
+    #[test]
+    fn undo_stack_keeps_a_batch_as_one_step() {
+        let mut stack = UndoStack::new(10);
+        stack.push(FileUndo::Batch {
+            operations: vec![
+                FileUndo::Copied {
+                    path: "a".to_string(),
+                },
+                FileUndo::Copied {
+                    path: "b".to_string(),
+                },
+            ],
+        });
+        assert_eq!(stack.len(), 1);
+        assert!(matches!(
+            stack.pop(),
+            Some(FileUndo::Batch { operations }) if operations.len() == 2
         ));
     }
 }

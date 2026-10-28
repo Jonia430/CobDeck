@@ -5,6 +5,8 @@
 > 参考实现：VS Code 1.143.1，commit `e646868227c3e3a9e3f24277c8c7220be42c0be7`
 >
 > 目标：把 CobDeck 右侧栏从“能用的文件/Git 面板”提升为 VS Code 级工作流，同时保持原生单进程、终端单写者和本地/SSH 同构。
+>
+> 剩余工作：[VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md)。
 
 ---
 
@@ -431,16 +433,16 @@ SCM 视图：`scm.defaultViewMode=tree|list`、`scm.defaultViewSortKey=name|path
 
 | 能力 | CobDeck 现状 | 目标 |
 | --- | --- | --- |
-| 文件事件 | 手动刷新、整树重载、丢展开状态 | watcher + 合并 + 增量更新 |
-| 多选 | 单 `Option<String>` | Ctrl/Shift 多选、批量操作 |
-| 文件操作 | 弹窗新建/重命名；删除需输入完整路径；无回收站/undo | 内联新建/重命名、trash + undo、复制/剪切/粘贴 |
+| 文件事件 | 本地 watcher + 合并 + 增量刷新；远程操作后刷新父目录 | `.gitignore`/exclude、远程轮询 |
+| 多选 | Ctrl/Shift 多选、批量复制/剪切/粘贴、Ctrl+A | 方向键导航、框选 |
+| 文件操作 | 内联新建/重命名、本地 undo、trash + restore、复制/剪切/粘贴；远程无回收站 | redo、批量删除、树内拖放 |
 | 树内拖放 | 无（只有 OS 拖入复制/上传） | 复制/移动、冲突确认、自动展开 |
-| 装饰 | 文件行 Git 字母；目录无聚合 | badge/color/tooltip，目录继承 |
-| Open Editors | 只有编辑器标签条 | FILES 顶部独立列表 |
+| 装饰 | 文件与目录聚合 Git 字母；无 tooltip | badge/color/tooltip |
+| Open Editors | FILES 顶部独立列表，dirty、错误、关闭、折叠 | 保存全部/关闭全部 |
 | 树性能 | 递归渲染展开节点 | 扁平化 + 视口渲染 |
 | 忽略规则 | 硬编码 ignore dirs；不读 `.gitignore` | 可配置 exclude + `.gitignore` |
-| Git 分组 | staged/changes | merge/staged/changes/untracked |
-| Git 多选/菜单 | 固定字符按钮 | 多选 + 右键 + inline |
+| Git 分组 | merge/staged/changes/untracked 已实现 | 提交前校验、Action Button 接入 |
+| Git 多选/菜单 | 多选 + 右键 + section 批量操作已实现 | inline stage 按钮 |
 | 提交校验 | 仅空消息 | 长度/首行/smart commit/amend |
 | 分支/同步 | 本地分支 switch | 创建/删除/远程/upstream/sync |
 | 冲突 | 解析 `u` 行但无 UI | Merge Changes + 解决动作 |
@@ -960,11 +962,11 @@ pub struct SearchMatch {
 - [x] GIT 右键菜单：Open changes / Open file / Stage 或 Unstage（作用于当前选择）/ Discard（单文件）/ Refresh。
 - [x] 按 section 精确 stage/unstage：Merge/Changes/Untracked 只操作本组资源，Staged 只取消本组；未跟踪默认仍 mixed。
 - [x] 保存触发的本地 `git status` 移到后台线程，generation 丢弃旧结果；操作触发的刷新仍保持同步以保证 diff 立即对齐。
-- [x] `crates/cob-explorer` 纯模型：懒加载树、排序（default/mixed/files-first/type/modified）、过滤并强制展开匹配祖先、可见行扁平化、多选/范围选择、装饰、`merge_children`/`merge_roots` 保留展开状态、insert/remove、undo 元数据；10 个单测通过。
+- [x] `crates/cob-explorer` 纯模型：懒加载树、排序（default/mixed/files-first/type/modified）、过滤并强制展开匹配祖先、可见行扁平化、多选/范围选择、装饰、`merge_children`/`merge_roots` 保留展开状态、insert/remove、undo 元数据与批量 undo；11 个单测通过。
 - [x] 本地 FILES 树切到 `cob-explorer`：懒加载、展开/折叠、Ctrl/Cmd 多选、Shift 范围选择、右键菜单沿用原文件操作；`merge_roots` 保留展开状态。
 - [x] 本地文件 watcher：`notify` 8.2.1 递归监听 workspace，200ms 合并事件；按父目录 `merge_children` 增量刷新，忽略 `.git`/`node_modules`/`target` 等目录；工作区切换重建 watcher；外部变化同时触发 debounced Git 刷新。
 - [x] 远程 FILES 树切到同一 `cob-explorer` 模型：`RemoteNode`/`find_remote_node_mut` 已移除；远程展开/折叠、Ctrl/Cmd 多选、Shift 范围选择、右键菜单与本地一致；`RemoteTreeState` 只保留 loading/generation/root。
-- [x] `cargo build -p cobdeck` 通过；`cargo test -p cob-explorer` 10/10、`cargo test -p cob-fs` 9/9、`cargo test -p cobdeck` 59/59 通过。
+- [x] `cargo build -p cobdeck` 通过；`cargo test -p cob-explorer` 12/12、`cargo test -p cob-fs` 12/12、`cargo test -p cob-search` 7/7、`cargo test -p cobdeck` 66/66 通过。
 - [x] `LocalFs::copy`：递归复制文件/目录，拒绝复制到自身子树和目标已存在。
 - [x] FILES 复制/剪切/粘贴：
   - 右键 Copy / Cut / Paste，作用于本地或远程当前选择（支持多选）。
@@ -974,11 +976,28 @@ pub struct SearchMatch {
   - 粘贴后刷新目标/源目录；粘贴目标来自右键行（文件取父目录，目录取自身）。
 - [x] 本地删除走系统回收站（`trash` 5.2.9）；远程删除仍是永久删除，确认框文案区分；`LocalFs::delete_to_trash` 不跟随最终 symlink。
 - [x] GIT 面板修复：`git status` 加 `--untracked-files=all`，`node_modules/.hunk` 这类嵌套未跟踪文件会单独列出；树行名称对尾随 `/` 做防护，不再出现空名称。
+- [x] FILES 内联新建/重命名：
+  - 右键 New file / New folder / Rename 不再打开路径弹窗；名称输入框直接嵌在树行里，缩进反映父目录。
+  - Enter 提交、Esc 取消、点击其他行提交；`TextField::compact()` 让输入框适配 24px 行高。
+  - IME 组合输入期间 Enter/Escape 交给输入法，不会误提交拼音候选。
+  - 名称校验与 `LocalFs` 共用 `validate_name`；成功新建文件后直接打开编辑器。
+  - FILES 树获得焦点后支持 F2 重命名、Delete 打开确认框、Ctrl/Cmd+A 全选可见行、Ctrl/Cmd+C/X/V 复制/剪切/粘贴；删除确认框支持 Enter 确认、Esc 取消。
+- [x] FILES 顶部新增 OPEN EDITORS：按打开顺序列出文件，显示 dirty 圆点、错误标记和 dim 父目录；点击切换编辑器，`×` 关闭（dirty 文件沿用保存确认），整组可折叠。
+- [x] FILES 目录 Git 装饰：目录行聚合其下文件的 Git 状态（冲突 > 删除 > 修改 > 重命名 > 复制 > 新增 > 类型变更），`src` 不会匹配 `src2`；文件行仍显示精确状态。
+- [x] 本地文件操作 undo：新建/重命名/复制/移动/删除写入 `cob-explorer::UndoStack`，FILES 聚焦时 Ctrl/Cmd+Z 撤销；多文件粘贴/拖入作为一个 `FileUndo::Batch` 步骤。重命名目录会同步更新其下已打开编辑器的路径。
+- [x] 回收站恢复：`LocalFs::restore_from_trash` 在 Windows 直接解析 `$Recycle.Bin` 的 `$I` 元数据（原路径、删除时间、对应 `$R` 负载），不依赖交互式 Shell 枚举；freedesktop 使用 `trash::os_limited`。删除操作现在可 Ctrl+Z 撤销。macOS 没有 restore API，返回明确的不支持错误。
+- [x] 远程增量刷新：新建/重命名/删除/上传/粘贴/拖入后只刷新受影响的父目录，不再清空并重载根树；远程仍没有 watcher。
+- [x] FILES 树内拖放：拖动选中行（多选时整组）到目录/文件/根标题；默认移动，Ctrl/Cmd 复制；文件拖到文件时目标是其父目录；拖到文件夹自动展开；复用粘贴管线，因此本地拖放也进入 undo。同名移动报错，复制自动生成 `name copy`。
+- [x] FILES 虚拟化：本地/远程树改为 GPUI `uniform_list`，只渲染可见行，固定 24px 行高；Open Editors、内联新建行和树的滚动位置由 `UniformListScrollHandle` 保持。内联错误改在列表下方状态行显示。
+- [x] `.gitignore` 与 exclude：`LocalFs::list/find` 和 `cob-search` 都使用 `ignore` crate 的 gitignore/`.git/info/exclude` 规则；设置新增 `exclude`（gitignore 语法，逗号分隔），Settings → 通用 → FILES EXCLUDE 可应用，修改后重载树并清空搜索。
+- [x] 内容搜索选项：大小写、整词、正则；本地、远程 grep 命令都会带上对应 flag。改动选项会重新发起搜索。
+- [x] 内容搜索替换：Replace（按选中命中，校验绝对 byte range 防过期）与 Replace All（本地遍历，尊重 gitignore/exclude）；写入后重载非 dirty 编辑器、刷新目录、触发 Git 刷新并重新搜索。远程替换明确降级为提示。
+- [x] 编辑器 find 增加正则模式（`.*` 按钮）；无效正则视为无匹配。
+- [x] 行尾保持：打开文件时统计 CRLF/LF，Enter 按文档主流行尾插入；避免在 CRLF 文件里混入裸 LF（保存仍原样保留文本）。
 - [ ] FilesService：统一 Local/Remote 的 list/stat/read/write 与文件操作（当前共享模型，I/O 仍分别调用）。
-- [ ] 远程操作后的增量目录刷新（当前远程新建/重命名/删除/上传/粘贴后重置根树并重新加载；没有 watcher，依赖焦点/操作后刷新）。
-- [ ] 内联重命名/新建、回收站 restore/undo、FILES 虚拟化。
 - [ ] `app.rs` 拆分。
-- [ ] 搜索/编辑器落地。
+- [ ] Search：search-specific include/exclude、结果按文件分组、替换 undo/远程替换、历史。
+- [ ] Editor：hot exit、编码检测、BOM/EOL 保留、preview tab、外部修改检测、按 workspace 恢复。
 
 ### Phase 0 验收
 
@@ -989,10 +1008,10 @@ pub struct SearchMatch {
 
 ### Phase 1 验收
 
-- 多选 + 右键 + F2/Delete/Ctrl+X/C/V 可用；删除进回收站并可 undo。
-- 树内拖放移动/复制；冲突确认；拖到文件夹自动展开。
-- Open Editors 显示 dirty；目录有 Git 装饰聚合。
-- 100k 文件仓库展开/滚动不卡顿（虚拟化）。
+- 多选 + 右键 + F2/Delete/Ctrl+A/C/X/V 可用；新建/重命名/复制/移动/删除均可 undo；删除进系统回收站并可还原。
+- 树内拖放移动/复制、目标目录自动展开已可用；同名移动暂无确认弹窗。
+- Open Editors 显示 dirty；目录 Git 装饰聚合已可用。
+- 100k 文件仓库只渲染可见行（`uniform_list`）；仍需用大仓库实测滚动帧率。
 
 ### Phase 2 验收
 
@@ -1003,15 +1022,15 @@ pub struct SearchMatch {
 
 ### Phase 3 验收
 
-- 大小写/整词/正则、include/exclude、`.gitignore`、context lines 生效。
-- 结果按文件分组；点击跳转行/列；F4 下一个；取消/限额正确。
-- replace one/file/all 可 undo；远程搜索行为一致或明确降级。
+- 大小写/整词/正则、`.gitignore`、settings exclude 已生效；search-specific include/exclude、context lines 待做。
+- 点击跳转行/列、取消/限额可用；结果按文件分组、F4 下一个待做。
+- Replace / Replace All 本地可用；替换 undo、远程替换待做；远程搜索选项已映射到 grep。
 
 ### Phase 4 验收
 
 - 切换 workspace 后 open editors/active file 恢复。
 - 本地/远程保存冲突检测一致；hot exit 恢复 dirty buffer。
-- CRLF/BOM 不被静默改写；find regex/preserve case 正确。
+- CRLF 行尾在 Enter 时保持（BOM/编码检测待做）；find regex 已可用，preserve case 待做。
 
 ---
 
@@ -1032,7 +1051,7 @@ pub struct SearchMatch {
 1. **GPUI 列表虚拟化**：需要确认 0.2.2 是否有 `uniform_list`/虚拟列表；没有则手动实现视口渲染。
 2. **远程 watcher**：SFTP 没有 inotify；只能轮询/焦点刷新，必须明确“最终一致”而不是实时。
 3. **远程 etag**：需要在 `RemoteFs` 增加 `stat` + write precondition（mtime/size/hash）；SFTP 的 mtime 精度/时区要验证。
-4. **trash**：Windows 回收站需要 `trash` crate；远程没有回收站，只能永久删除 + 确认。
+4. **trash**：Windows 直接解析 `$Recycle.Bin` 的 `$I`/`$R` 还原（已验证可从系统回收站恢复 PowerShell 删除的条目）；freedesktop 使用 `trash` crate 的 `os_limited::list/restore_all`；macOS 没有 restore API；远程没有回收站，只能永久删除 + 确认。
 5. **系统文件剪贴板**：Windows CF_HDROP 复杂；v1 先做内部剪贴板 + Copy Path，OS 粘贴后置。
 6. **编码/EOL**：当前读取会 `\r\n -> \n`，写回 LF；改为保留 EOL/BOM 是行为变化，需要测试。
 7. **自动保存默认**：CobDeck 现在 350ms 自动保存；VS Code 桌面默认关闭。建议保留 350ms 默认，仅提供开关，避免用户感知突变。

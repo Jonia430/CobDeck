@@ -101,3 +101,4 @@ Remote and local should behave the same; when adding a file/editor/Git/search fe
 - `docs/RESIZE.md` — why the single-actor design replaced snapshot replay, with the regression-test evidence.
 - `docs/MIGRATION.md` — Web→native capability map and the invariants inherited from the old implementation (layout, session metadata, agent heuristics, file/Git safety rules).
 - `docs/VSCODE-PARITY.md` — Explorer / editor / search / SCM alignment design, phase plan and REA evidence.
+- `docs/VSCODE-PARITY-TODO.md` — remaining Explorer / SCM / search / editor work, prioritized.

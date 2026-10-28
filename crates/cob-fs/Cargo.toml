@@ -11,3 +11,4 @@ cob-brand.workspace = true
 serde.workspace = true
 sha1.workspace = true
 trash.workspace = true
+ignore.workspace = true

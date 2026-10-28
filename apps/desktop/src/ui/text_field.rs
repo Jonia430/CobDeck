@@ -75,6 +75,7 @@ pub struct TextField {
     value: String,
     placeholder: SharedString,
     masked: bool,
+    height: f32,
     focus: FocusHandle,
     /// Caret position as a byte offset into `value`, always on a char boundary.
     caret: usize,
@@ -100,6 +101,7 @@ impl TextField {
             value,
             placeholder: placeholder.into(),
             masked,
+            height: 31.0,
             focus: cx.focus_handle(),
             caret,
             anchor: None,
@@ -113,6 +115,12 @@ impl TextField {
     pub fn select_all_on_type(mut self) -> Self {
         self.anchor = Some(0);
         self.caret = self.value.len();
+        self
+    }
+
+    /// Shorter body for inline editors embedded in a list row.
+    pub fn compact(mut self) -> Self {
+        self.height = 24.0;
         self
     }
 
@@ -148,6 +156,12 @@ impl TextField {
 
     pub fn is_focused(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
+    }
+
+    /// Whether an IME composition owns the next Enter/Escape. Callers that
+    /// commit on those keys must leave them to the input method first.
+    pub fn is_composing(&self) -> bool {
+        self.marked_range.is_some()
     }
 
     fn snapshot(&self) -> EditSnapshot {
@@ -614,7 +628,7 @@ impl Render for TextField {
 
         div()
             .relative()
-            .h(px(31.0))
+            .h(px(self.height))
             .px_2()
             .flex()
             .items_center()

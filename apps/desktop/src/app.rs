@@ -14,7 +14,7 @@ use cob_agent::{
     discover_local, resolve_registry, tokenize_args, validate_definition,
 };
 use cob_config::{AppSettings, Language, ShellPrompt, Theme};
-use cob_explorer::{ExplorerEntry, ExplorerKind, ExplorerNode, ExplorerState};
+use cob_explorer::{ExplorerEntry, ExplorerKind, ExplorerNode, ExplorerState, FileUndo, UndoStack};
 use cob_fs::{Entry, EntryKind, FileContent, FsError, LocalFs, fuzzy_file_score};
 use cob_git::{
     DiffHunk, DiffRow, DiffRowKind, FileDiff, GitCommit, GitDiff, GitFile, GitHunk, GitRepo,
@@ -28,14 +28,15 @@ use cob_session::{SessionConfig, SessionHandle, SessionKind, spawn_local};
 use cob_ssh::{SshAuth, SshConfig, SshControl, SshSession};
 use cob_workspace::WorkspaceSet;
 use gpui::prelude::*;
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use gpui::{
     AnyElement, Bounds, ClickEvent, Context, Corners, CursorStyle, ElementInputHandler, Entity,
     EntityInputHandler, ExternalPaths, HighlightStyle, ImgResourceLoader, KeyDownEvent,
     MouseButton, MouseClickEvent, MouseDownEvent, NavigationDirection, PathPromptOptions, Pixels,
     Point, Render, Resource, Rgba, ScrollDelta, ScrollHandle, SharedString, Size, StyledText,
-    UTF16Selection, Window, WindowControlArea, canvas, deferred, div, img, px, relative, rgb,
+    UTF16Selection, UniformListScrollHandle, Window, WindowControlArea, canvas, deferred, div, img,
+    px, relative, rgb, uniform_list,
 };
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 mod connections;
 
@@ -182,6 +183,8 @@ enum FileSearchHit {
         path: String,
         line: usize,
         preview: String,
+        start: usize,
+        end: usize,
     },
 }
 
@@ -202,8 +205,15 @@ impl FileSearchHit {
 
 struct FileSearchState {
     input: Entity<TextField>,
-    /// What the input showed the last time a search was started (trimmed).
+    replace: Entity<TextField>,
+    replace_open: bool,
+    case_sensitive: bool,
+    whole_word: bool,
+    regex: bool,
+    /// Last started query.
     query: String,
+    /// Query plus option toggles, used to avoid restarting unchanged searches.
+    signature: String,
     /// Root/transport the current results belong to, so switching workspace or
     /// SSH pane cannot show stale hits from another tree.
     context: String,
@@ -211,6 +221,7 @@ struct FileSearchState {
     index: usize,
     busy: bool,
     error: Option<String>,
+    notice: Option<String>,
     truncated: bool,
     timed_out: bool,
     generation: u64,
@@ -226,6 +237,13 @@ struct PendingDiscard {
 }
 
 /// The state of the editor's find/replace bar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FindOption {
+    Case,
+    Word,
+    Regex,
+}
+
 struct FindState {
     open: bool,
     /// The replace row is visible under the find row.
@@ -234,6 +252,7 @@ struct FindState {
     replacement: Entity<TextField>,
     case_sensitive: bool,
     whole_word: bool,
+    regex: bool,
     /// Byte ranges of the current matches in the active buffer.
     matches: Vec<Range<usize>>,
     /// Which match is highlighted and targeted by replace.
@@ -250,6 +269,7 @@ struct FindSignature {
     query: String,
     case_sensitive: bool,
     whole_word: bool,
+    regex: bool,
 }
 
 #[derive(Default)]
@@ -291,18 +311,32 @@ struct FileClipboard {
     remote: bool,
 }
 
-#[derive(Clone)]
-enum FileAction {
-    NewFile,
-    NewDir,
-    Rename(String),
-    Delete(String),
+struct FileDialog {
+    path: String,
+    remote: bool,
+    busy: bool,
 }
 
-struct FileDialog {
-    action: FileAction,
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InlineFileAction {
+    NewFile,
+    NewDir,
+    Rename { path: String },
+}
+
+/// Inline create/rename box rendered inside the FILES tree, replacing the
+/// modal path input. Delete keeps the confirmation dialog.
+struct InlineFileEdit {
+    /// Distinguishes a reopened editor from an older async operation.
+    generation: u64,
+    action: InlineFileAction,
     input: Entity<TextField>,
     remote: bool,
+    parent: String,
+    /// Row after which a new-file box is inserted. `None` puts it at the top.
+    anchor: Option<String>,
+    error: Option<String>,
+    busy: bool,
 }
 
 struct CustomAgentForm {
@@ -382,6 +416,9 @@ struct OpenFile {
     abs_path: PathBuf,
     text: String,
     original: String,
+    /// Dominant line ending of the file; Enter inserts this instead of always
+    /// writing LF into a CRLF document.
+    eol: &'static str,
     etag: String,
     mtime: u64,
     size: u64,
@@ -418,11 +455,13 @@ struct OpenFile {
 
 impl OpenFile {
     fn from_content(content: FileContent) -> Self {
+        let eol = detect_line_ending(&content.text);
         Self {
             path: content.path,
             abs_path: content.abs_path,
             original: content.text.clone(),
             text: content.text,
+            eol,
             etag: content.etag,
             mtime: content.mtime,
             size: content.size,
@@ -475,11 +514,13 @@ impl OpenFile {
                 image = false;
             }
         }
+        let eol = detect_line_ending(&content.text);
         Self {
             path: content.path,
             abs_path,
             original: content.text.clone(),
             text: content.text,
+            eol,
             etag: String::new(),
             mtime: content.mtime,
             size: content.size,
@@ -513,6 +554,7 @@ impl OpenFile {
             abs_path: PathBuf::new(),
             original: diff.text.clone(),
             text: diff.text,
+            eol: "\n",
             etag: String::new(),
             mtime: 0,
             size: 0,
@@ -580,11 +622,13 @@ impl OpenFile {
                     String::new(),
                 ),
             };
+        let eol = detect_line_ending(&text);
         Self {
             path,
             abs_path,
             original,
             text,
+            eol,
             etag,
             mtime,
             size,
@@ -939,14 +983,20 @@ struct RenameState {
 #[derive(Clone, Debug)]
 enum ContextMenuTarget {
     Tab(String),
-    Pane { tab_id: String, pane_id: String },
+    Pane {
+        tab_id: String,
+        pane_id: String,
+    },
     Files {
         remote: bool,
         /// The row that was right-clicked, if any. Used as the paste target.
         target: Option<String>,
     },
     GitCommit,
-    GitResource { section: ScmSectionKind, path: String },
+    GitResource {
+        section: ScmSectionKind,
+        path: String,
+    },
 }
 
 struct ContextMenuState {
@@ -963,6 +1013,30 @@ struct SidebarSession {
     status: SessionStatus,
     kind: String,
     active: bool,
+}
+
+#[derive(Clone)]
+enum FileListRow {
+    OpenEditorsHeader,
+    OpenEditor {
+        index: usize,
+    },
+    InlineNew {
+        parent: String,
+        directory: bool,
+    },
+    Tree {
+        path: String,
+        name: String,
+        depth: usize,
+        kind: ExplorerKind,
+        expanded: bool,
+        selected: bool,
+        has_error: bool,
+        badge: Option<(String, u32)>,
+        editing: bool,
+        ordered: Rc<Vec<String>>,
+    },
 }
 
 enum GitTreeRow<'a> {
@@ -1057,6 +1131,32 @@ struct DockResizeDrag;
 
 struct DragGhost;
 
+#[derive(Clone, Debug)]
+struct FileDrag {
+    remote: bool,
+    paths: Vec<String>,
+    label: String,
+}
+
+struct FileDragGhost {
+    label: String,
+}
+
+impl Render for FileDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgba(theme::panel()))
+            .border_1()
+            .border_color(rgba(theme::accent_border()))
+            .text_xs()
+            .text_color(rgba(theme::text()))
+            .child(self.label.clone())
+    }
+}
+
 impl Render for DragGhost {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div().w(px(2.0)).h(px(28.0)).bg(rgba(theme::accent()))
@@ -1137,15 +1237,23 @@ pub struct CobDeckApp {
     state_path: PathBuf,
     workspace_input: Option<Entity<TextField>>,
     workspace_error: Option<String>,
+    exclude_input: Entity<TextField>,
     pending_workspace_close: Option<String>,
     /// A discard click waiting for confirmation in the modal.
     pending_discard: Option<PendingDiscard>,
     fs: Option<LocalFs>,
     files_watcher: Option<RecommendedWatcher>,
+    files_focus: gpui::FocusHandle,
+    file_tree_scroll: UniformListScrollHandle,
+    remote_tree_scroll: UniformListScrollHandle,
     file_tree: FileTreeState,
     file_clipboard: Option<FileClipboard>,
+    file_undo: UndoStack,
     file_search: FileSearchState,
     file_dialog: Option<FileDialog>,
+    inline_file_edit: Option<InlineFileEdit>,
+    inline_file_generation: u64,
+    open_editors_collapsed: bool,
     custom_agent_form: Option<CustomAgentForm>,
     file_error: Option<String>,
     remote_tree: RemoteTreeState,
@@ -1231,6 +1339,7 @@ impl CobDeckApp {
             error: None,
             busy: false,
         };
+        let files_focus = cx.focus_handle();
         let editor_focus = cx.focus_handle();
         let editor_scroll = ScrollHandle::new();
         let preview_scroll = ScrollHandle::new();
@@ -1242,8 +1351,11 @@ impl CobDeckApp {
             Language::Zh => "搜索",
         };
         let file_search_input = cx.new(|cx| TextField::new("", file_search_placeholder, false, cx));
+        let file_search_replace = cx.new(|cx| TextField::new("", "replace with", false, cx));
         let find_query = cx.new(|cx| TextField::new("", "find", false, cx));
         let find_replacement = cx.new(|cx| TextField::new("", "replace with", false, cx));
+        let exclude_input =
+            cx.new(|cx| TextField::new(settings.exclude.join(", "), "*.log, dist/", false, cx));
         let mut app = Self {
             layout: Layout::new(),
             panes: HashMap::new(),
@@ -1269,25 +1381,40 @@ impl CobDeckApp {
             state_path,
             workspace_input: None,
             workspace_error: None,
+            exclude_input,
             pending_workspace_close: None,
             pending_discard: None,
             fs: None,
             files_watcher: None,
+            files_focus,
+            file_tree_scroll: UniformListScrollHandle::new(),
+            remote_tree_scroll: UniformListScrollHandle::new(),
             file_tree: FileTreeState::default(),
             file_clipboard: None,
+            file_undo: UndoStack::default(),
             file_search: FileSearchState {
                 input: file_search_input,
+                replace: file_search_replace,
+                replace_open: false,
+                case_sensitive: false,
+                whole_word: false,
+                regex: false,
                 query: String::new(),
+                signature: String::new(),
                 context: String::new(),
                 results: Vec::new(),
                 index: 0,
                 busy: false,
                 error: None,
+                notice: None,
                 truncated: false,
                 timed_out: false,
                 generation: 0,
             },
             file_dialog: None,
+            inline_file_edit: None,
+            inline_file_generation: 0,
+            open_editors_collapsed: false,
             custom_agent_form: None,
             file_error: None,
             remote_tree: RemoteTreeState::default(),
@@ -1308,6 +1435,7 @@ impl CobDeckApp {
                 replacement: find_replacement,
                 case_sensitive: false,
                 whole_word: false,
+                regex: false,
                 matches: Vec::new(),
                 index: None,
                 signature: None,
@@ -1460,6 +1588,7 @@ impl CobDeckApp {
             || self.rename.is_some()
             || self.workspace_input.is_some()
             || self.file_dialog.is_some()
+            || self.inline_file_edit.is_some()
             || self.new_tab_input.is_some()
             || self.custom_agent_form.is_some()
             || self.hunks.is_some()
@@ -1921,6 +2050,133 @@ impl CobDeckApp {
             return;
         }
 
+        // The inline FILES editor owns Enter/Escape; every other key still
+        // reaches its text field. Returning here also keeps global shortcuts
+        // (F2, Delete, Ctrl+W, ...) from firing while a name is being typed.
+        let inline_state = self.inline_file_edit.as_ref().map(|edit| {
+            let input = edit.input.read(cx);
+            (input.is_focused(window), input.is_composing())
+        });
+        if let Some((focused, composing)) = inline_state {
+            if focused {
+                // Enter/Escape belong to the IME while a composition is active.
+                if composing {
+                    return;
+                }
+                if key == "escape" {
+                    self.clear_inline_file_error();
+                    self.inline_file_edit = None;
+                    window.focus(&self.files_focus);
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if key == "enter" {
+                    self.commit_inline_file_edit(window, cx);
+                    if self.inline_file_edit.is_none() {
+                        window.focus(&self.files_focus);
+                    }
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            // Focus moved elsewhere (editor, terminal, tab). Drop the stale
+            // editor instead of swallowing the next shortcut; Escape still
+            // cancels explicitly.
+            self.clear_inline_file_error();
+            self.inline_file_edit = None;
+            cx.notify();
+            if key == "escape" {
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        if self.file_dialog.is_some() {
+            if key == "escape" {
+                self.file_dialog = None;
+                self.file_error = None;
+                cx.stop_propagation();
+                cx.notify();
+            } else if key == "enter" {
+                self.commit_file_dialog(cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        // F2/Delete follow VS Code only while the FILES tree itself has focus,
+        // so a focused terminal still receives those keys.
+        if self.show_dock
+            && self.dock_tab == DockTab::Files
+            && self.files_focus.is_focused(window)
+            && !self.modal_is_open()
+        {
+            let remote = self.active_remote().is_some();
+            if ctrl && !shift && key == "a" {
+                if remote {
+                    self.remote_tree.explorer.select_all_visible();
+                } else {
+                    self.file_tree.explorer.select_all_visible();
+                }
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if ctrl && !shift && (key == "c" || key == "x") {
+                let paths = if remote {
+                    self.remote_tree.explorer.selected_paths()
+                } else {
+                    self.file_tree.explorer.selected_paths()
+                };
+                if !paths.is_empty() {
+                    self.file_clipboard = Some(FileClipboard {
+                        paths,
+                        cut: key == "x",
+                        remote,
+                    });
+                }
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if ctrl && !shift && key == "v" {
+                let can_paste = self.file_clipboard.as_ref().is_some_and(|clipboard| {
+                    clipboard.remote == remote && !clipboard.paths.is_empty()
+                });
+                if can_paste {
+                    let target = self.paste_target_from_selection(remote);
+                    self.paste_files(target, cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if !remote && ctrl && !shift && key == "z" {
+                self.undo_file_operation(cx);
+                cx.stop_propagation();
+                return;
+            }
+            match key.as_str() {
+                "f2" => {
+                    self.start_inline_file_rename(remote, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "delete" => {
+                    let selected = if remote {
+                        self.remote_tree.selected_path().map(str::to_string)
+                    } else {
+                        self.file_tree.selected_path().map(str::to_string)
+                    };
+                    if let Some(path) = selected {
+                        self.open_file_delete_dialog(path, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // A focused terminal owns bare Ctrl+letter chords: readline-style
         // shells bind them to editing commands (Ctrl+A/E/K/U/W, history
         // navigation, ...). App shortcuts keep working with Shift or Alt, and
@@ -2085,6 +2341,29 @@ impl CobDeckApp {
                     if self.file_search.index + 1 < self.file_search.results.len() {
                         self.file_search.index += 1;
                     }
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+
+        if self.file_search.replace.read(cx).is_focused(window) {
+            let handled = match key.as_str() {
+                "escape" => {
+                    self.file_search.replace_open = false;
+                    self.file_search
+                        .replace
+                        .update(cx, |input, cx| input.clear(cx));
+                    self.file_search.input.read(cx).focus(window);
+                    true
+                }
+                "enter" => {
+                    self.replace_all_file_search(cx);
                     true
                 }
                 _ => false,
@@ -2276,9 +2555,7 @@ impl CobDeckApp {
     ) {
         let (viewport_width, viewport_height) = logical_window_size(window);
         let (menu_width, menu_height) = match &target {
-            ContextMenuTarget::Files { remote, .. } => {
-                (210.0, if *remote { 424.0 } else { 360.0 })
-            }
+            ContextMenuTarget::Files { remote, .. } => (210.0, if *remote { 424.0 } else { 360.0 }),
             _ => (198.0, 154.0),
         };
         let max_x = (viewport_width - menu_width).max(8.0);
@@ -2461,6 +2738,8 @@ impl CobDeckApp {
             ContextMenuTarget::Files { remote, target } => {
                 let remote = *remote;
                 let paste_target = target.clone();
+                let new_file_target = target.clone();
+                let new_dir_target = target.clone();
                 let has_selection = if remote {
                     self.remote_tree.selected_path().is_some()
                 } else {
@@ -2479,7 +2758,13 @@ impl CobDeckApp {
                     self.tr("New file", "新建文件"),
                     false,
                     move |this, window, cx| {
-                        this.open_file_dialog(FileAction::NewFile, window, cx);
+                        this.start_inline_file_new(
+                            remote,
+                            false,
+                            new_file_target.clone(),
+                            window,
+                            cx,
+                        );
                     },
                     cx,
                 ));
@@ -2488,7 +2773,13 @@ impl CobDeckApp {
                     self.tr("New folder", "新建目录"),
                     false,
                     move |this, window, cx| {
-                        this.open_file_dialog(FileAction::NewDir, window, cx);
+                        this.start_inline_file_new(
+                            remote,
+                            true,
+                            new_dir_target.clone(),
+                            window,
+                            cx,
+                        );
                     },
                     cx,
                 ));
@@ -2554,14 +2845,7 @@ impl CobDeckApp {
                     false,
                     has_selection,
                     move |this, window, cx| {
-                        let selected = if remote {
-                            this.remote_tree.selected_path().map(str::to_string)
-                        } else {
-                            this.file_tree.selected_path().map(str::to_string)
-                        };
-                        if let Some(path) = selected {
-                            this.open_file_dialog(FileAction::Rename(path), window, cx);
-                        }
+                        this.start_inline_file_rename(remote, window, cx);
                     },
                     cx,
                 ));
@@ -2570,14 +2854,14 @@ impl CobDeckApp {
                     self.tr("Delete", "删除"),
                     true,
                     has_selection,
-                    move |this, window, cx| {
+                    move |this, _window, cx| {
                         let selected = if remote {
                             this.remote_tree.selected_path().map(str::to_string)
                         } else {
                             this.file_tree.selected_path().map(str::to_string)
                         };
                         if let Some(path) = selected {
-                            this.open_file_dialog(FileAction::Delete(path), window, cx);
+                            this.open_file_delete_dialog(path, cx);
                         }
                     },
                     cx,
@@ -3251,6 +3535,28 @@ impl CobDeckApp {
         }
     }
 
+    fn apply_excludes(&mut self, cx: &mut Context<Self>) {
+        self.settings.exclude = self
+            .exclude_input
+            .read(cx)
+            .value()
+            .split(',')
+            .map(str::trim)
+            .filter(|pattern| !pattern.is_empty())
+            .map(str::to_string)
+            .collect();
+        if let Some(fs) = self.fs.as_mut() {
+            fs.set_excludes(self.settings.exclude.clone());
+        }
+        self.save_settings();
+        self.file_tree.explorer.set_nodes(Vec::new());
+        self.reload_tree();
+        self.file_search.results.clear();
+        self.file_search.index = 0;
+        self.file_search.error = None;
+        cx.notify();
+    }
+
     fn editor_width_max(&self, viewport_width: f32) -> f32 {
         let sidebar = if self.sidebar_open {
             self.settings.sidebar_width
@@ -3808,13 +4114,22 @@ impl CobDeckApp {
         self.dock_tab = DockTab::Files;
         self.file_tree.explorer.clear_selection();
         self.file_dialog = None;
+        self.inline_file_edit = None;
+        self.file_undo.clear();
         self.file_error = None;
         self.fs = self
             .workspaces
             .active_root()
             .and_then(|root| LocalFs::new(root).ok());
+        if let Some(fs) = self.fs.as_mut() {
+            fs.set_excludes(self.settings.exclude.clone());
+        }
         // A workspace switch must not merge the previous workspace's tree.
         self.file_tree.explorer.set_nodes(Vec::new());
+        self.file_tree_scroll
+            .scroll_to_item(0, gpui::ScrollStrategy::Top);
+        self.remote_tree_scroll
+            .scroll_to_item(0, gpui::ScrollStrategy::Top);
         self.reload_tree();
         self.sync_git();
         self.start_files_watcher(cx);
@@ -4891,8 +5206,8 @@ impl CobDeckApp {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(()) => {
-                        this.remote_tree.explorer.set_nodes(Vec::new());
-                        this.reload_remote_tree(cx);
+                        this.refresh_remote_dir(&directory, cx);
+                        this.remote_tree.explorer.select_only(&target);
                     }
                     Err(error) => this.remote_tree.error = Some(error),
                 }
@@ -4920,6 +5235,7 @@ impl CobDeckApp {
                     .map(|(parent, _)| parent.to_string())
                     .unwrap_or_default()
             };
+            let directory_for_ui = directory.clone();
             let (tx, rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {
                 for source in paths {
@@ -4947,10 +5263,7 @@ impl CobDeckApp {
                 };
                 let _ = this.update(cx, |this, cx| {
                     match result {
-                        Ok(()) => {
-                            this.remote_tree.explorer.set_nodes(Vec::new());
-                            this.reload_remote_tree(cx);
-                        }
+                        Ok(()) => this.refresh_remote_dir(&directory_for_ui, cx),
                         Err(path) => {
                             this.remote_tree.error = Some(format!("upload failed: {path}"))
                         }
@@ -4966,6 +5279,7 @@ impl CobDeckApp {
         };
         let root = fs.root().to_path_buf();
         let mut copied = 0;
+        let mut undo_operations = Vec::new();
         let mut error = None;
         for source in paths {
             let Some(name) = source.file_name() else {
@@ -4976,12 +5290,29 @@ impl CobDeckApp {
                 error = Some(format!("already exists: {}", target.display()));
                 continue;
             }
+            let relative = target
+                .strip_prefix(&root)
+                .ok()
+                .and_then(|path| path.to_str())
+                .map(|path| path.replace('\\', "/"));
             match std::fs::copy(&source, &target) {
-                Ok(_) => copied += 1,
+                Ok(_) => {
+                    copied += 1;
+                    if let Some(path) = relative {
+                        undo_operations.push(FileUndo::Copied { path });
+                    }
+                }
                 Err(error_value) => error = Some(error_value.to_string()),
             }
         }
         if copied > 0 {
+            if undo_operations.len() == 1 {
+                self.file_undo.push(undo_operations.remove(0));
+            } else if !undo_operations.is_empty() {
+                self.file_undo.push(FileUndo::Batch {
+                    operations: undo_operations,
+                });
+            }
             self.reload_tree();
         }
         if let Some(error) = error {
@@ -5118,10 +5449,12 @@ impl CobDeckApp {
     fn clear_file_search(&mut self, cx: &mut Context<Self>) {
         self.file_search.generation += 1;
         self.file_search.query.clear();
+        self.file_search.signature.clear();
         self.file_search.results.clear();
         self.file_search.index = 0;
         self.file_search.busy = false;
         self.file_search.error = None;
+        self.file_search.notice = None;
         self.file_search.truncated = false;
         self.file_search.timed_out = false;
         self.file_search
@@ -5137,13 +5470,19 @@ impl CobDeckApp {
             return;
         }
         let query = self.file_search.input.read(cx).value().trim().to_string();
-        if query == self.file_search.query {
+        let signature = format!(
+            "{query}\u{0}{}\u{0}{}\u{0}{}",
+            self.file_search.case_sensitive, self.file_search.whole_word, self.file_search.regex
+        );
+        if signature == self.file_search.signature {
             return;
         }
+        self.file_search.signature = signature;
         self.file_search.query = query.clone();
         self.file_search.index = 0;
         self.file_search.results.clear();
         self.file_search.error = None;
+        self.file_search.notice = None;
         self.file_search.truncated = false;
         self.file_search.timed_out = false;
         self.file_search.generation += 1;
@@ -5158,6 +5497,12 @@ impl CobDeckApp {
         }
     }
 
+    fn rerun_file_search(&mut self, cx: &mut Context<Self>) {
+        self.file_search.signature.clear();
+        self.sync_file_search(cx);
+        cx.notify();
+    }
+
     fn start_local_file_search(&mut self, query: &str, cx: &mut Context<Self>) {
         let Some(fs) = self.fs.as_ref() else {
             self.file_search.error = Some("no workspace".to_string());
@@ -5168,12 +5513,17 @@ impl CobDeckApp {
         let query = query.to_string();
         let show_hidden = self.file_tree.explorer.show_hidden;
         let generation = self.file_search.generation;
+        let excludes = self.settings.exclude.clone();
         self.file_search.busy = true;
         let options = SearchOptions {
             hidden: show_hidden,
             limit: 60,
             timeout_ms: 1500,
             max_files: 8000,
+            exclude: excludes.clone(),
+            case_sensitive: self.file_search.case_sensitive,
+            regex: self.file_search.regex,
+            whole_word: self.file_search.whole_word,
             ..SearchOptions::default()
         };
         let (tx, rx) = async_channel::bounded(1);
@@ -5182,9 +5532,10 @@ impl CobDeckApp {
             // shorter budget even inside a drive-sized workspace.
             let names = LocalFs::new(&root)
                 .ok()
-                .and_then(|fs| {
+                .map(|mut fs| {
+                    fs.set_excludes(excludes);
                     fs.find_with_timeout(&query, 40, Duration::from_millis(700))
-                        .ok()
+                        .unwrap_or_default()
                 })
                 .unwrap_or_default();
             let contents = cob_search::search(&root, &query, &options);
@@ -5212,6 +5563,8 @@ impl CobDeckApp {
                             path: hit.path,
                             line: hit.line,
                             preview: hit.preview,
+                            start: hit.start,
+                            end: hit.end,
                         }));
                         (
                             names_truncated || response.truncated,
@@ -5237,12 +5590,26 @@ impl CobDeckApp {
         let generation = self.file_search.generation;
         self.file_search.busy = true;
         let query = query.to_string();
+        let case_flag = if self.file_search.case_sensitive {
+            ""
+        } else {
+            " -i"
+        };
+        let word_flag = if self.file_search.whole_word {
+            " -w"
+        } else {
+            ""
+        };
+        let mode = if self.file_search.regex { "-E" } else { "-F" };
         let command = format!(
-            "cd {} || exit 1; find . -type f 2>/dev/null | grep -vE {} | head -1500; printf '\\n__COBDECK_FILE_SEARCH__\\n'; grep -RInF --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude-dir=.venv --exclude-dir=venv --exclude-dir=__pycache__ --binary-files=without-match -e {} . 2>/dev/null | head -80",
+            "cd {} || exit 1; find . -type f 2>/dev/null | grep -vE {} | head -1500; printf '\\n__COBDECK_FILE_SEARCH__\\n'; grep -RIn{}{} {} --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude-dir=.venv --exclude-dir=venv --exclude-dir=__pycache__ --binary-files=without-match -e {} . 2>/dev/null | head -80",
             shq(&remote.root),
             shq(
                 "(^|/)(\\.git|node_modules|target|dist|build|\\.next|\\.venv|venv|__pycache__)(/|$)"
             ),
+            case_flag,
+            word_flag,
+            mode,
             shq(&query),
         );
         let (tx, rx) = async_channel::bounded(1);
@@ -5326,6 +5693,181 @@ impl CobDeckApp {
         self.file_search.timed_out = timed_out;
         self.file_search.error = error;
         cx.notify();
+    }
+
+    fn replace_selected_file_search_hit(&mut self, cx: &mut Context<Self>) {
+        if self.active_remote().is_some() {
+            self.file_search.notice = Some(self.tr(
+                "Replace is available for local workspaces only.",
+                "替换目前仅支持本地工作区。",
+            ));
+            cx.notify();
+            return;
+        }
+        let Some(FileSearchHit::Content {
+            path, start, end, ..
+        }) = self
+            .file_search
+            .results
+            .get(self.file_search.index)
+            .cloned()
+        else {
+            self.file_search.notice = Some(self.tr(
+                "Select a content result to replace.",
+                "请选择一条内容搜索结果。",
+            ));
+            cx.notify();
+            return;
+        };
+        let query = self.file_search.input.read(cx).value().trim().to_string();
+        if query.is_empty() {
+            self.file_search.error = Some(self.tr("Enter a query first.", "请先输入搜索内容。"));
+            cx.notify();
+            return;
+        }
+        let replacement = self.file_search.replace.read(cx).value().to_string();
+        let Some(fs) = self.fs.as_ref() else {
+            return;
+        };
+        let content = match fs.read_file(&path) {
+            Ok(content) => content,
+            Err(error) => {
+                self.file_search.error = Some(error.to_string());
+                return;
+            }
+        };
+        let options = SearchOptions {
+            case_sensitive: self.file_search.case_sensitive,
+            regex: self.file_search.regex,
+            whole_word: self.file_search.whole_word,
+            ..SearchOptions::default()
+        };
+        let updated =
+            match cob_search::replace_at(&content.text, start, end, &query, &replacement, &options)
+            {
+                Ok(updated) => updated,
+                Err(error) => {
+                    self.file_search.error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            };
+        if let Err(error) = fs.write_file(&path, &updated, Some(&content.etag), false) {
+            self.file_search.error = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        self.file_search.error = None;
+        self.reload_open_files(&[path.clone()]);
+        self.refresh_local_inline_parent(&parent_path(&path));
+        self.schedule_git_refresh(cx);
+        self.rerun_file_search(cx);
+        self.file_search.notice = Some(format!(
+            "1 {} · 1 {}",
+            self.tr("replacement", "处替换"),
+            self.tr("file", "个文件")
+        ));
+        cx.notify();
+    }
+
+    fn replace_all_file_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.file_search.input.read(cx).value().trim().to_string();
+        if query.is_empty() {
+            self.file_search.error = Some(self.tr("Enter a query first.", "请先输入搜索内容。"));
+            cx.notify();
+            return;
+        }
+        if self.active_remote().is_some() {
+            self.file_search.notice = Some(self.tr(
+                "Replace All is available for local workspaces only.",
+                "Replace All 目前仅支持本地工作区。",
+            ));
+            cx.notify();
+            return;
+        }
+        let Some(fs) = self.fs.as_ref() else {
+            return;
+        };
+        let root = fs.root().to_path_buf();
+        let replacement = self.file_search.replace.read(cx).value().to_string();
+        let excludes = self.settings.exclude.clone();
+        let options = SearchOptions {
+            hidden: self.file_tree.explorer.show_hidden,
+            case_sensitive: self.file_search.case_sensitive,
+            regex: self.file_search.regex,
+            whole_word: self.file_search.whole_word,
+            timeout_ms: 30_000,
+            max_files: 20_000,
+            exclude: excludes,
+            ..SearchOptions::default()
+        };
+        let generation = self.file_search.generation;
+        self.file_search.notice = Some(self.tr("replacing…", "替换中…"));
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let result = cob_search::replace_all(&root, &query, &replacement, &options);
+            let _ = tx.send_blocking(result);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if generation != this.file_search.generation {
+                    return;
+                }
+                match result {
+                    Ok(outcome) => {
+                        let mut parents = HashSet::new();
+                        for path in &outcome.changed_paths {
+                            parents.insert(parent_path(path));
+                        }
+                        this.reload_open_files(&outcome.changed_paths);
+                        for parent in parents {
+                            this.refresh_local_inline_parent(&parent);
+                        }
+                        this.schedule_git_refresh(cx);
+                        this.rerun_file_search(cx);
+                        let mut notice = format!(
+                            "{} {} · {} {}",
+                            outcome.replacements,
+                            this.tr("replacements", "处替换"),
+                            outcome.changed_paths.len(),
+                            this.tr("files", "个文件")
+                        );
+                        if !outcome.errors.is_empty() {
+                            notice.push_str(&format!(
+                                " · {} {}",
+                                outcome.errors.len(),
+                                this.tr("errors", "个错误")
+                            ));
+                        }
+                        this.file_search.notice = Some(notice);
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.file_search.error = Some(error.to_string());
+                        this.file_search.notice = None;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn reload_open_files(&mut self, paths: &[String]) {
+        let Some(fs) = self.fs.as_ref() else {
+            return;
+        };
+        for editor in &mut self.editors {
+            if editor.dirty() || !paths.iter().any(|path| path == &editor.path) {
+                continue;
+            }
+            if let Ok(content) = fs.read_file(&editor.path) {
+                *editor = OpenFile::from_content(content);
+            }
+        }
     }
 
     fn open_file_search_hit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -5533,11 +6075,42 @@ impl CobDeckApp {
         if clipboard.paths.is_empty() {
             return;
         }
+        self.paste_clipboard(clipboard, target, true, cx);
+    }
+
+    /// Paste an explicit set of paths. `clear_cut` is false for a drag, which
+    /// must not consume the user's file clipboard.
+    fn paste_clipboard(
+        &mut self,
+        clipboard: FileClipboard,
+        target: Option<String>,
+        clear_cut: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if clipboard.paths.is_empty() {
+            return;
+        }
         let target_dir = self.paste_target_dir(clipboard.remote, target.as_deref());
         if clipboard.remote {
-            self.paste_remote_files(clipboard, target_dir, cx);
+            self.paste_remote_files(clipboard, target_dir, clear_cut, cx);
         } else {
-            self.paste_local_files(clipboard, target_dir, cx);
+            self.paste_local_files(clipboard, target_dir, clear_cut, cx);
+        }
+    }
+
+    /// Paste destination for Ctrl+V: a single selected folder is the target,
+    /// a single selected file pastes beside it, and no/multiple selection
+    /// pastes at the workspace root.
+    fn paste_target_from_selection(&self, remote: bool) -> Option<String> {
+        let explorer = self.explorer_for(remote);
+        if explorer.selection.len() != 1 {
+            return None;
+        }
+        let path = explorer.selection.iter().next()?;
+        if explorer.find(path).is_some_and(ExplorerNode::is_dir) {
+            Some(path.clone())
+        } else {
+            Some(parent_path(path))
         }
     }
 
@@ -5560,19 +6133,76 @@ impl CobDeckApp {
         }
     }
 
+    fn handle_file_drop(
+        &mut self,
+        drag: FileDrag,
+        target: Option<String>,
+        remote: bool,
+        copy: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if drag.remote != remote || drag.paths.is_empty() {
+            return;
+        }
+        let target_dir = self.paste_target_dir(remote, target.as_deref());
+        let explorer = self.explorer_for(remote);
+        let paths: Vec<String> = drag
+            .paths
+            .into_iter()
+            .filter(|path| {
+                if !copy && parent_path(path) == target_dir {
+                    return false;
+                }
+                let is_dir = explorer.find(path).is_some_and(ExplorerNode::is_dir);
+                let prefix = format!("{path}/");
+                !is_dir || (target_dir != *path && !target_dir.starts_with(&prefix))
+            })
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+
+        if !target_dir.is_empty()
+            && !self
+                .explorer_for(remote)
+                .find(&target_dir)
+                .is_some_and(|node| node.expanded)
+        {
+            if remote {
+                self.toggle_remote_dir(&target_dir, cx);
+            } else {
+                self.toggle_dir(&target_dir);
+            }
+        }
+
+        let target = (!target_dir.is_empty()).then_some(target_dir);
+        self.paste_clipboard(
+            FileClipboard {
+                paths,
+                cut: !copy,
+                remote,
+            },
+            target,
+            false,
+            cx,
+        );
+    }
+
     fn paste_local_files(
         &mut self,
         clipboard: FileClipboard,
         target_dir: String,
+        clear_cut: bool,
         cx: &mut Context<Self>,
     ) {
-        let (destinations, error, source_dirs) = {
+        let (destinations, error, source_dirs, mut undo_operations) = {
             let Some(fs) = self.fs.as_ref() else {
                 return;
             };
             let root = fs.root().to_path_buf();
             let mut destinations = Vec::new();
             let mut source_dirs = HashSet::new();
+            let mut undo_operations = Vec::new();
             let mut error = None;
 
             for source in &clipboard.paths {
@@ -5594,16 +6224,35 @@ impl CobDeckApp {
                     fs.copy(source, &destination)
                 };
                 match result {
-                    Ok(()) => destinations.push(destination),
+                    Ok(()) => {
+                        if clipboard.cut {
+                            undo_operations.push(FileUndo::Moved {
+                                from: source.clone(),
+                                to: destination.clone(),
+                            });
+                        } else {
+                            undo_operations.push(FileUndo::Copied {
+                                path: destination.clone(),
+                            });
+                        }
+                        destinations.push(destination);
+                    }
                     Err(error_value) => {
                         error = Some(error_value.to_string());
                         break;
                     }
                 }
             }
-            (destinations, error, source_dirs)
+            (destinations, error, source_dirs, undo_operations)
         };
 
+        if undo_operations.len() == 1 {
+            self.file_undo.push(undo_operations.remove(0));
+        } else if !undo_operations.is_empty() {
+            self.file_undo.push(FileUndo::Batch {
+                operations: undo_operations,
+            });
+        }
         self.reload_tree();
         if !target_dir.is_empty() {
             self.refresh_tree_dir(&target_dir);
@@ -5616,7 +6265,7 @@ impl CobDeckApp {
         if let Some(first) = destinations.first() {
             self.file_tree.explorer.select_only(first);
         }
-        if clipboard.cut && error.is_none() {
+        if clear_cut && clipboard.cut && error.is_none() {
             self.file_clipboard = None;
         }
         self.file_tree.error = error;
@@ -5627,20 +6276,29 @@ impl CobDeckApp {
         &mut self,
         clipboard: FileClipboard,
         target_dir: String,
+        clear_cut: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(fs) = self.active_remote() else {
             return;
         };
         let clipboard_for_ui = clipboard.clone();
+        let target_for_ui = target_dir.clone();
         let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
             let mut destinations = Vec::new();
+            let mut source_dirs = HashSet::new();
             let mut error = None;
             let mut existing: HashSet<String> = match fs.list(&target_dir, true).await {
-                Ok(listing) => listing.entries.into_iter().map(|entry| entry.name).collect(),
+                Ok(listing) => listing
+                    .entries
+                    .into_iter()
+                    .map(|entry| entry.name)
+                    .collect(),
                 Err(error_value) => {
-                    let _ = tx.send((Vec::new(), Some(error_value.to_string()))).await;
+                    let _ = tx
+                        .send((Vec::new(), Some(error_value.to_string()), HashSet::new()))
+                        .await;
                     return;
                 }
             };
@@ -5650,6 +6308,7 @@ impl CobDeckApp {
                     continue;
                 }
                 let source_dir = parent_path(source);
+                source_dirs.insert(source_dir.clone());
                 if clipboard.cut && source_dir == target_dir {
                     destinations.push(source.clone());
                     continue;
@@ -5680,18 +6339,22 @@ impl CobDeckApp {
                     }
                 }
             }
-            let _ = tx.send((destinations, error)).await;
+            let _ = tx.send((destinations, error, source_dirs)).await;
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok((destinations, error)) = rx.recv().await else {
+            let Ok((destinations, error, source_dirs)) = rx.recv().await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                this.remote_tree.explorer.set_nodes(Vec::new());
-                this.reload_remote_tree(cx);
+                this.refresh_remote_dir(&target_for_ui, cx);
+                for dir in source_dirs {
+                    if !dir.is_empty() && dir != target_for_ui {
+                        this.refresh_remote_dir(&dir, cx);
+                    }
+                }
                 this.remote_tree.error = error.clone();
-                if clipboard_for_ui.cut && error.is_none() {
+                if clear_cut && clipboard_for_ui.cut && error.is_none() {
                     this.file_clipboard = None;
                 }
                 if let Some(first) = destinations.first() {
@@ -5740,61 +6403,12 @@ impl CobDeckApp {
         cx.notify();
     }
 
-    fn open_file_dialog(
-        &mut self,
-        action: FileAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_file_delete_dialog(&mut self, path: String, cx: &mut Context<Self>) {
         let remote = self.active_remote().is_some();
-        let selected = if remote {
-            self.remote_tree
-                .selected_path()
-                .map(str::to_string)
-                .unwrap_or_default()
-        } else {
-            self.file_tree
-                .selected_path()
-                .map(str::to_string)
-                .unwrap_or_default()
-        };
-        let value = match &action {
-            FileAction::NewFile | FileAction::NewDir => {
-                if selected.is_empty() {
-                    String::new()
-                } else if remote {
-                    if self.remote_is_dir(&selected) {
-                        format!("{selected}/")
-                    } else {
-                        selected
-                            .rsplit_once('/')
-                            .map(|(parent, _)| format!("{parent}/"))
-                            .unwrap_or_default()
-                    }
-                } else if self
-                    .fs
-                    .as_ref()
-                    .and_then(|fs| fs.list(&selected, true).ok())
-                    .is_some()
-                {
-                    format!("{selected}/")
-                } else {
-                    selected
-                        .rsplit_once('/')
-                        .map(|(parent, _)| format!("{parent}/"))
-                        .unwrap_or_default()
-                }
-            }
-            FileAction::Rename(path) | FileAction::Delete(path) => path.clone(),
-        };
-        let input = cx.new(|cx| TextField::new(value, "path relative to workspace", false, cx));
-        if !matches!(action, FileAction::Delete(_)) {
-            input.read(cx).focus(window);
-        }
         self.file_dialog = Some(FileDialog {
-            action,
-            input,
+            path,
             remote,
+            busy: false,
         });
         self.file_error = None;
         cx.notify();
@@ -5807,54 +6421,229 @@ impl CobDeckApp {
             .is_some_and(ExplorerNode::is_dir)
     }
 
-    fn commit_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = self.file_dialog.as_ref() else {
+    fn start_inline_file_new(
+        &mut self,
+        remote: bool,
+        directory: bool,
+        target: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The context menu passes the row it was opened on. A menu opened on
+        // empty space passes None and creates at the workspace root, even when
+        // some unrelated row is still selected.
+        let selected = target.unwrap_or_default();
+        let selected_is_dir = if selected.is_empty() {
+            false
+        } else if remote {
+            self.remote_is_dir(&selected)
+        } else {
+            self.file_tree
+                .explorer
+                .find(&selected)
+                .is_some_and(ExplorerNode::is_dir)
+        };
+        let parent = inline_new_parent(&selected, selected_is_dir);
+        let anchor = (!selected.is_empty()).then_some(selected.clone());
+
+        // VS Code expands the selected folder and creates inside it. Only open
+        // a collapsed folder: toggling an already expanded one would close it.
+        if selected_is_dir
+            && !self
+                .explorer_for(remote)
+                .find(&selected)
+                .is_some_and(|node| node.expanded)
+        {
+            if remote {
+                self.toggle_remote_dir(&selected, cx);
+            } else {
+                self.toggle_dir(&selected);
+            }
+        }
+
+        let placeholder = if directory {
+            self.tr("folder name", "目录名")
+        } else {
+            self.tr("file name", "文件名")
+        };
+        let input = cx.new(|cx| TextField::new("", placeholder, false, cx).compact());
+        input.read(cx).focus(window);
+        self.inline_file_generation = self.inline_file_generation.wrapping_add(1);
+        self.inline_file_edit = Some(InlineFileEdit {
+            generation: self.inline_file_generation,
+            action: if directory {
+                InlineFileAction::NewDir
+            } else {
+                InlineFileAction::NewFile
+            },
+            input,
+            remote,
+            parent,
+            anchor,
+            error: None,
+            busy: false,
+        });
+        self.file_error = None;
+        if remote {
+            self.remote_tree.error = None;
+        } else {
+            self.file_tree.error = None;
+        }
+        cx.notify();
+    }
+
+    fn start_inline_file_rename(
+        &mut self,
+        remote: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = if remote {
+            self.remote_tree.selected_path()
+        } else {
+            self.file_tree.selected_path()
+        };
+        let Some(path) = selected.map(str::to_string) else {
             return;
         };
-        let action = dialog.action.clone();
-        let value = dialog.input.read(cx).value().trim().to_string();
-        let remote_dialog = dialog.remote;
-        if remote_dialog {
+        let Some(name) = path.rsplit('/').next().filter(|name| !name.is_empty()) else {
+            return;
+        };
+        let input = cx.new(|cx| {
+            TextField::new(name, "", false, cx)
+                .compact()
+                .select_all_on_type()
+        });
+        input.read(cx).focus(window);
+        self.inline_file_generation = self.inline_file_generation.wrapping_add(1);
+        self.inline_file_edit = Some(InlineFileEdit {
+            generation: self.inline_file_generation,
+            action: InlineFileAction::Rename { path: path.clone() },
+            input,
+            remote,
+            parent: parent_path(&path),
+            anchor: Some(path),
+            error: None,
+            busy: false,
+        });
+        self.file_error = None;
+        if remote {
+            self.remote_tree.error = None;
+        } else {
+            self.file_tree.error = None;
+        }
+        cx.notify();
+    }
+
+    fn explorer_for(&self, remote: bool) -> &ExplorerState {
+        if remote {
+            &self.remote_tree.explorer
+        } else {
+            &self.file_tree.explorer
+        }
+    }
+
+    fn explorer_mut(&mut self, remote: bool) -> &mut ExplorerState {
+        if remote {
+            &mut self.remote_tree.explorer
+        } else {
+            &mut self.file_tree.explorer
+        }
+    }
+
+    fn set_inline_file_error(&mut self, message: String, cx: &mut Context<Self>) {
+        let remote = self
+            .inline_file_edit
+            .as_ref()
+            .is_some_and(|edit| edit.remote);
+        if let Some(edit) = self.inline_file_edit.as_mut() {
+            edit.error = Some(message.clone());
+            edit.busy = false;
+        }
+        if remote {
+            self.remote_tree.error = Some(message);
+        } else {
+            self.file_tree.error = Some(message);
+        }
+        cx.notify();
+    }
+
+    fn clear_inline_file_error(&mut self) {
+        if self
+            .inline_file_edit
+            .as_ref()
+            .is_some_and(|edit| edit.remote)
+        {
+            self.remote_tree.error = None;
+        } else {
+            self.file_tree.error = None;
+        }
+    }
+
+    fn commit_inline_file_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.inline_file_edit.as_ref() else {
+            return;
+        };
+        if edit.busy {
+            return;
+        }
+        let remote = edit.remote;
+        let generation = edit.generation;
+        let action = edit.action.clone();
+        let parent = edit.parent.clone();
+        let value = edit.input.read(cx).value().trim().to_string();
+        if value.is_empty() {
+            self.set_inline_file_error(self.tr("Enter a name.", "请输入名称。"), cx);
+            return;
+        }
+        if cob_fs::validate_name(&value).is_err() {
+            self.set_inline_file_error(
+                self.tr(
+                    "The name contains an invalid character.",
+                    "名称包含无效字符。",
+                ),
+                cx,
+            );
+            return;
+        }
+        let path = cob_fs::join_rel(&parent, &value);
+        if matches!(&action, InlineFileAction::Rename { path: from } if *from == path) {
+            self.clear_inline_file_error();
+            self.inline_file_edit = None;
+            cx.notify();
+            return;
+        }
+
+        if let Some(edit) = self.inline_file_edit.as_mut() {
+            edit.error = None;
+            edit.busy = true;
+        }
+
+        if remote {
             let Some(fs) = self.active_remote() else {
+                self.set_inline_file_error(
+                    self.tr("Remote workspace is not connected.", "远程工作区未连接。"),
+                    cx,
+                );
                 return;
             };
-            if value.is_empty() && !matches!(action, FileAction::Delete(_)) {
-                self.file_error = Some("Enter a name.".to_string());
-                cx.notify();
-                return;
-            }
-            if let FileAction::Delete(path) = &action {
-                if value != *path {
-                    return;
-                }
-            }
             let action_for_task = action.clone();
-            let value_for_task = value.clone();
+            let path_for_task = path.clone();
             let (tx, rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {
-                let result: Result<(), String> = match action_for_task {
-                    FileAction::NewFile => fs
-                        .write_file(&value_for_task, b"")
+                let result = match action_for_task {
+                    InlineFileAction::NewFile => fs
+                        .write_file(&path_for_task, b"")
                         .await
                         .map_err(|error| error.to_string()),
-                    FileAction::NewDir => fs
-                        .create_dir(&value_for_task)
+                    InlineFileAction::NewDir => fs
+                        .create_dir(&path_for_task)
                         .await
                         .map_err(|error| error.to_string()),
-                    FileAction::Rename(from) => fs
-                        .rename(&from, &value_for_task)
+                    InlineFileAction::Rename { path: from } => fs
+                        .rename(&from, &path_for_task)
                         .await
                         .map_err(|error| error.to_string()),
-                    FileAction::Delete(path) => {
-                        let file = fs.delete_file(&path).await;
-                        match file {
-                            Ok(()) => Ok(()),
-                            Err(_) => fs
-                                .delete_dir(&path)
-                                .await
-                                .map_err(|error| error.to_string()),
-                        }
-                    }
                 };
                 let _ = tx.send(result).await;
             });
@@ -5862,95 +6651,336 @@ impl CobDeckApp {
                 let Ok(result) = rx.recv().await else {
                     return;
                 };
-                let _ = this.update(cx, |this, cx| match result {
-                    Ok(()) => {
-                        this.file_dialog = None;
-                        this.file_error = None;
-                        this.remote_tree.explorer.set_nodes(Vec::new());
-                        this.reload_remote_tree(cx);
-                        cx.notify();
+                let _ = this.update(cx, |this, cx| {
+                    let matches_edit = this.inline_file_edit.as_ref().is_some_and(|edit| {
+                        edit.generation == generation
+                            && edit.remote
+                            && edit.action == action
+                            && edit.parent == parent
+                    });
+                    if !matches_edit {
+                        return;
                     }
-                    Err(error) => {
-                        this.file_error = Some(error);
-                        cx.notify();
+                    match result {
+                        Ok(()) => {
+                            this.inline_file_edit = None;
+                            this.remote_tree.error = None;
+                            if let InlineFileAction::Rename { path: from } = &action {
+                                this.rename_open_editor(from, &path);
+                            }
+                            this.refresh_remote_dir(&parent, cx);
+                            this.remote_tree.explorer.select_only(&path);
+                            if matches!(action, InlineFileAction::NewFile) {
+                                this.open_remote_at(&path, None, 0, cx);
+                            }
+                            cx.notify();
+                        }
+                        Err(error) => this.set_inline_file_error(error, cx),
                     }
                 });
             })
             .detach();
             return;
         }
-        let Some(fs) = self.fs.as_ref() else {
-            return;
+
+        let result = {
+            let Some(fs) = self.fs.as_ref() else {
+                self.set_inline_file_error(
+                    self.tr("No workspace root available.", "没有可用的工作区根目录。"),
+                    cx,
+                );
+                return;
+            };
+            match &action {
+                InlineFileAction::NewFile => fs.create_file(&path).map(|_| ()),
+                InlineFileAction::NewDir => fs.create_dir(&path).map(|_| ()),
+                InlineFileAction::Rename { path: from } => fs.rename(from, &path),
+            }
+            .map_err(|error| error.to_string())
         };
-        let root = fs.root().to_path_buf();
-        let result: Result<(), String> = match &action {
-            FileAction::NewFile => {
-                if value.is_empty() {
-                    Err("Enter a file name.".to_string())
-                } else {
-                    fs.create_file(&value)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
-                }
-            }
-            FileAction::NewDir => {
-                if value.is_empty() {
-                    Err("Enter a folder name.".to_string())
-                } else {
-                    fs.create_dir(&value).map(|_| ()).map_err(|e| e.to_string())
-                }
-            }
-            FileAction::Rename(from) => fs
-                .rename(from, &value)
-                .map(|_| ())
-                .map_err(|e| e.to_string()),
-            FileAction::Delete(path) => {
-                if value != *path {
-                    return;
-                }
-                fs.delete_to_trash(path).map_err(|e| e.to_string())
-            }
-        };
+
         match result {
             Ok(()) => {
-                match &action {
-                    FileAction::Rename(from) => {
-                        let new_path = value.clone();
-                        for editor in &mut self.editors {
-                            if editor.path == *from {
-                                editor.path = new_path.clone();
-                                editor.abs_path = root.join(&new_path);
-                                editor.language = cob_fs::language_for(
-                                    std::path::Path::new(&new_path)
-                                        .extension()
-                                        .and_then(|ext| ext.to_str())
-                                        .unwrap_or(""),
-                                )
-                                .to_string();
-                            }
+                self.inline_file_edit = None;
+                self.file_tree.error = None;
+                self.file_undo.push(match &action {
+                    InlineFileAction::NewFile | InlineFileAction::NewDir => {
+                        FileUndo::Created { path: path.clone() }
+                    }
+                    InlineFileAction::Rename { path: from } => FileUndo::Renamed {
+                        from: from.clone(),
+                        to: path.clone(),
+                    },
+                });
+                if let InlineFileAction::Rename { path: from } = &action {
+                    self.rename_open_editor(from, &path);
+                }
+                self.refresh_local_inline_parent(&parent);
+                self.file_tree.explorer.select_only(&path);
+                if matches!(action, InlineFileAction::NewFile) {
+                    self.open_path(&path, window, cx);
+                }
+                self.schedule_git_refresh(cx);
+                cx.notify();
+            }
+            Err(error) => self.set_inline_file_error(error, cx),
+        }
+    }
+
+    fn rename_open_editor(&mut self, from: &str, to: &str) {
+        let root = self.fs.as_ref().map(|fs| fs.root().to_path_buf());
+        for editor in &mut self.editors {
+            let Some(path) = renamed_path(&editor.path, from, to) else {
+                continue;
+            };
+            editor.path = path;
+            if editor.remote.is_none()
+                && let Some(root) = root.as_ref()
+            {
+                editor.abs_path = root.join(&editor.path);
+            }
+            editor.language = cob_fs::language_for(
+                std::path::Path::new(&editor.path)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or(""),
+            )
+            .to_string();
+        }
+    }
+
+    fn refresh_local_inline_parent(&mut self, parent: &str) {
+        if parent.is_empty() {
+            self.reload_tree();
+            return;
+        }
+        let loaded = self
+            .file_tree
+            .explorer
+            .find(parent)
+            .is_some_and(|node| node.loaded);
+        if loaded {
+            self.refresh_tree_dir(parent);
+            self.file_tree.explorer.set_expanded(parent, true);
+        } else {
+            self.reload_tree();
+        }
+    }
+
+    fn refresh_remote_dir(&mut self, dir: &str, cx: &mut Context<Self>) {
+        let Some(fs) = self.active_remote() else {
+            return;
+        };
+        let show_hidden = self.remote_tree.explorer.show_hidden;
+        let generation = self.remote_tree.generation;
+        let dir = dir.to_string();
+        let dir_for_task = dir.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result = fs.list(&dir_for_task, show_hidden).await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.remote_tree.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(listing) => {
+                        let children = listing
+                            .entries
+                            .into_iter()
+                            .map(remote_explorer_node)
+                            .collect();
+                        if dir.is_empty() {
+                            this.remote_tree.explorer.merge_roots(children);
+                        } else {
+                            this.remote_tree.explorer.merge_children(&dir, children);
+                            this.remote_tree.explorer.set_expanded(&dir, true);
                         }
-                        self.file_tree.explorer.select_only(&value);
+                        this.remote_tree.error = None;
                     }
-                    FileAction::Delete(path) => {
-                        self.editors.retain(|editor| editor.path != *path);
-                        self.active_editor =
-                            self.active_editor.min(self.editors.len().saturating_sub(1));
-                    }
-                    FileAction::NewFile => {
-                        self.file_tree.explorer.select_only(&value);
-                        self.open_path(&value, window, cx);
-                    }
-                    FileAction::NewDir => {
-                        self.file_tree.explorer.select_only(&value);
+                    Err(error) => {
+                        let message = error.to_string();
+                        if dir.is_empty() {
+                            this.remote_tree.error = Some(message);
+                        } else {
+                            this.remote_tree.explorer.set_error(&dir, message.clone());
+                            this.remote_tree.error = Some(message);
+                        }
                     }
                 }
-                self.file_dialog = None;
-                self.file_error = None;
-                self.reload_tree();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn forget_editors_under(&mut self, path: &str) {
+        self.editors
+            .retain(|editor| !path_is_under(&editor.path, path));
+        self.active_editor = self.active_editor.min(self.editors.len().saturating_sub(1));
+    }
+
+    fn undo_file_operation(&mut self, cx: &mut Context<Self>) {
+        let Some(undo) = self.file_undo.pop() else {
+            return;
+        };
+        match self.apply_file_undo(undo) {
+            Ok(selection) => {
+                if let Some(path) = selection {
+                    self.file_tree.explorer.select_only(&path);
+                }
+                self.file_tree.error = None;
+                self.schedule_git_refresh(cx);
                 cx.notify();
             }
             Err(error) => {
-                self.file_error = Some(error);
+                self.file_tree.error = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn apply_file_undo(&mut self, undo: FileUndo) -> Result<Option<String>, String> {
+        match undo {
+            FileUndo::Batch { operations } => {
+                let mut selection = None;
+                for operation in operations.into_iter().rev() {
+                    selection = self.apply_file_undo(operation)?;
+                }
+                Ok(selection)
+            }
+            FileUndo::Created { path } | FileUndo::Copied { path } => {
+                let missing = self.tr("No workspace root available.", "没有可用的工作区根目录。");
+                let fs = self.fs.as_ref().ok_or(missing)?;
+                fs.delete_to_trash(&path)
+                    .map_err(|error| error.to_string())?;
+                self.forget_editors_under(&path);
+                let parent = parent_path(&path);
+                self.refresh_local_inline_parent(&parent);
+                Ok((!parent.is_empty()).then_some(parent))
+            }
+            FileUndo::Renamed { from, to } | FileUndo::Moved { from, to } => {
+                let missing = self.tr("No workspace root available.", "没有可用的工作区根目录。");
+                let fs = self.fs.as_ref().ok_or(missing)?;
+                fs.rename(&to, &from).map_err(|error| error.to_string())?;
+                self.rename_open_editor(&to, &from);
+                let from_parent = parent_path(&from);
+                let to_parent = parent_path(&to);
+                self.refresh_local_inline_parent(&from_parent);
+                if to_parent != from_parent {
+                    self.refresh_local_inline_parent(&to_parent);
+                }
+                Ok(Some(from))
+            }
+            FileUndo::Trashed { path } => {
+                let missing = self.tr("No workspace root available.", "没有可用的工作区根目录。");
+                let fs = self.fs.as_ref().ok_or(missing)?;
+                fs.restore_from_trash(&path)
+                    .map_err(|error| error.to_string())?;
+                let parent = parent_path(&path);
+                self.refresh_local_inline_parent(&parent);
+                Ok(Some(path))
+            }
+        }
+    }
+
+    fn commit_file_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.file_dialog.as_ref() else {
+            return;
+        };
+        if dialog.busy {
+            return;
+        }
+        let path = dialog.path.clone();
+        let remote = dialog.remote;
+        let parent = parent_path(&path);
+
+        if remote {
+            let Some(fs) = self.active_remote() else {
+                return;
+            };
+            if let Some(dialog) = self.file_dialog.as_mut() {
+                dialog.busy = true;
+            }
+            let path_for_task = path.clone();
+            let path_for_ui = path.clone();
+            let parent_for_ui = parent.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let result = match fs.delete_file(&path_for_task).await {
+                    Ok(()) => Ok(()),
+                    Err(_) => fs
+                        .delete_dir(&path_for_task)
+                        .await
+                        .map_err(|error| error.to_string()),
+                };
+                let _ = tx.send(result).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    let dialog_matches = this
+                        .file_dialog
+                        .as_ref()
+                        .is_some_and(|dialog| dialog.path == path_for_ui);
+                    match result {
+                        Ok(()) => {
+                            this.editors
+                                .retain(|editor| !path_is_under(&editor.path, &path_for_ui));
+                            this.active_editor =
+                                this.active_editor.min(this.editors.len().saturating_sub(1));
+                            if dialog_matches {
+                                this.file_dialog = None;
+                                this.file_error = None;
+                            }
+                            this.refresh_remote_dir(&parent_for_ui, cx);
+                            if !parent_for_ui.is_empty() {
+                                this.remote_tree.explorer.select_only(&parent_for_ui);
+                            }
+                            cx.notify();
+                        }
+                        Err(error) => {
+                            if dialog_matches {
+                                if let Some(dialog) = this.file_dialog.as_mut() {
+                                    dialog.busy = false;
+                                }
+                                this.file_error = Some(error);
+                            }
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let Some(fs) = self.fs.as_ref() else {
+            return;
+        };
+        match fs.delete_to_trash(&path) {
+            Ok(()) => {
+                self.forget_editors_under(&path);
+                self.file_undo
+                    .push(FileUndo::Trashed { path: path.clone() });
+                self.file_dialog = None;
+                self.file_error = None;
+                self.refresh_local_inline_parent(&parent);
+                if !parent.is_empty() {
+                    self.file_tree.explorer.select_only(&parent);
+                }
+                self.schedule_git_refresh(cx);
+                cx.notify();
+            }
+            Err(error) => {
+                self.file_error = Some(error.to_string());
                 cx.notify();
             }
         }
@@ -6670,6 +7700,7 @@ impl CobDeckApp {
             self.palette_busy = true;
             let options = SearchOptions {
                 hidden: self.file_tree.explorer.show_hidden,
+                exclude: self.settings.exclude.clone(),
                 ..SearchOptions::default()
             };
             let (tx, rx) = async_channel::bounded(1);
@@ -7132,6 +8163,7 @@ impl CobDeckApp {
         let query = self.find.query.read(cx).value().to_string();
         let case_sensitive = self.find.case_sensitive;
         let whole_word = self.find.whole_word;
+        let regex = self.find.regex;
         let Some(file) = self.active_file() else {
             self.find.matches.clear();
             self.find.index = None;
@@ -7145,6 +8177,7 @@ impl CobDeckApp {
             query: query.clone(),
             case_sensitive,
             whole_word,
+            regex,
         };
         if self.find.signature.as_ref() == Some(&signature) {
             return;
@@ -7153,11 +8186,12 @@ impl CobDeckApp {
             previous.query != signature.query
                 || previous.case_sensitive != case_sensitive
                 || previous.whole_word != whole_word
+                || previous.regex != regex
                 || previous.path != signature.path
         });
         let text = file.text.clone();
         let cursor = file.cursor;
-        let matches = find::find_matches(&text, &query, case_sensitive, whole_word);
+        let matches = find::find_matches(&text, &query, case_sensitive, whole_word, regex);
         self.find.index = if matches.is_empty() {
             None
         } else if options_changed {
@@ -7282,7 +8316,7 @@ impl CobDeckApp {
         id: &'static str,
         label: &'static str,
         active: bool,
-        case: bool,
+        option: FindOption,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         div()
@@ -7301,10 +8335,10 @@ impl CobDeckApp {
             .cursor_pointer()
             .hover(|style| style.bg(rgba(theme::hover_strong())))
             .on_click(cx.listener(move |this, _event, _window, cx| {
-                if case {
-                    this.find.case_sensitive = !this.find.case_sensitive;
-                } else {
-                    this.find.whole_word = !this.find.whole_word;
+                match option {
+                    FindOption::Case => this.find.case_sensitive = !this.find.case_sensitive,
+                    FindOption::Word => this.find.whole_word = !this.find.whole_word,
+                    FindOption::Regex => this.find.regex = !this.find.regex,
                 }
                 this.refresh_find(cx);
             }))
@@ -7405,14 +8439,21 @@ impl CobDeckApp {
                         "find-case",
                         "Aa",
                         self.find.case_sensitive,
-                        true,
+                        FindOption::Case,
                         cx,
                     ))
                     .child(self.find_option_button(
                         "find-word",
                         "ab",
                         self.find.whole_word,
-                        false,
+                        FindOption::Word,
+                        cx,
+                    ))
+                    .child(self.find_option_button(
+                        "find-regex",
+                        ".*",
+                        self.find.regex,
+                        FindOption::Regex,
                         cx,
                     ))
                     .child(
@@ -7661,8 +8702,9 @@ impl CobDeckApp {
             }
             "enter" => {
                 push_undo(file);
-                file.text.insert(file.cursor, '\n');
-                file.cursor += 1;
+                let eol = file.eol;
+                file.text.insert_str(file.cursor, eol);
+                file.cursor += eol.len();
                 file.version = file.version.wrapping_add(1);
             }
             "tab" => {
@@ -7698,270 +8740,538 @@ impl CobDeckApp {
         Some(replace_editor_text(file, range, text, record_history))
     }
 
-    fn render_file_rows(&self, rows: &mut Vec<AnyElement>, cx: &mut Context<Self>) {
-        let visible = self.file_tree.explorer.visible_rows();
+    fn inline_edit_cell(&self, input: Entity<TextField>) -> AnyElement {
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .child(input)
+            .into_any_element()
+    }
+
+    fn build_file_rows(&self, remote: bool) -> Vec<FileListRow> {
+        let mut rows = Vec::new();
+        if !self.editors.is_empty() {
+            rows.push(FileListRow::OpenEditorsHeader);
+            if !self.open_editors_collapsed {
+                for index in 0..self.editors.len() {
+                    rows.push(FileListRow::OpenEditor { index });
+                }
+            }
+        }
+
+        let visible = self.explorer_for(remote).visible_rows();
         let ordered = Rc::new(
             visible
                 .iter()
                 .map(|row| row.path.clone())
                 .collect::<Vec<_>>(),
         );
+        let inline = self
+            .inline_file_edit
+            .as_ref()
+            .filter(|edit| edit.remote == remote);
+        let rename_path = inline.and_then(|edit| match &edit.action {
+            InlineFileAction::Rename { path } => Some(path.as_str()),
+            _ => None,
+        });
+        let new_edit = inline.filter(|edit| {
+            matches!(
+                edit.action,
+                InlineFileAction::NewFile | InlineFileAction::NewDir
+            )
+        });
+        let anchor = new_edit.and_then(|edit| edit.anchor.as_deref());
+        let inline_row = |edit: &InlineFileEdit| FileListRow::InlineNew {
+            parent: edit.parent.clone(),
+            directory: matches!(edit.action, InlineFileAction::NewDir),
+        };
+        let mut inline_rendered = false;
+        if let Some(edit) = new_edit
+            && anchor.is_none()
+        {
+            rows.push(inline_row(edit));
+            inline_rendered = true;
+        }
 
-        for row in &visible {
-            let path = row.path.clone();
-            let path_for_menu = row.path.clone();
-            let select_path = row.path.clone();
-            let ordered_for_click = ordered.clone();
-            let name = row.name.clone();
-            let is_dir = row.kind.is_dir();
-            let expanded = row.expanded;
-            let selected = row.selected;
-            let icon = if is_dir {
-                if expanded { "▾" } else { "▸" }
+        for row in visible {
+            let editing = rename_path == Some(row.path.as_str());
+            rows.push(FileListRow::Tree {
+                badge: self.git_badge(&row.path, row.kind.is_dir()),
+                path: row.path.clone(),
+                name: row.name,
+                depth: row.depth,
+                kind: row.kind,
+                expanded: row.expanded,
+                selected: row.selected,
+                has_error: row.has_error,
+                editing,
+                ordered: ordered.clone(),
+            });
+            if let Some(edit) = new_edit
+                && anchor == Some(row.path.as_str())
+            {
+                rows.push(inline_row(edit));
+                inline_rendered = true;
+            }
+        }
+        if let Some(edit) = new_edit
+            && !inline_rendered
+        {
+            rows.push(inline_row(edit));
+        }
+        rows
+    }
+
+    fn file_list_view(&self, remote: bool, cx: &mut Context<Self>) -> AnyElement {
+        let rows = Rc::new(self.build_file_rows(remote));
+        let count = rows.len();
+        let scroll = if remote {
+            self.remote_tree_scroll.clone()
+        } else {
+            self.file_tree_scroll.clone()
+        };
+        let processor = cx.processor(move |this, range: Range<usize>, _window, cx| {
+            let mut items = Vec::with_capacity(range.len());
+            for index in range {
+                if let Some(row) = rows.get(index) {
+                    items.push(this.file_list_row_element(row, remote, cx));
+                } else {
+                    items.push(div().h(px(24.0)).into_any_element());
+                }
+            }
+            items
+        });
+        div()
+            .id(if remote {
+                "remote-file-list-wrap"
             } else {
-                "·"
-            };
-            let badge = self.git_badge(&path);
-            rows.push(
-                div()
-                    .id(SharedString::from(format!("file-{}", row.path)))
-                    .h(px(22.0))
-                    .pl(px(6.0 + row.depth as f32 * 12.0))
-                    .pr_2()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .cursor_pointer()
-                    .when(selected, |this| this.bg(rgba(theme::selected())))
-                    .hover(|style| style.bg(rgba(theme::hover())))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            if !this.file_tree.explorer.is_selected(&path_for_menu) {
-                                this.file_tree.explorer.select_only(&path_for_menu);
-                            }
-                            this.open_context_menu(
-                                ContextMenuTarget::Files {
-                                    remote: false,
-                                    target: Some(path_for_menu.clone()),
-                                },
-                                f32::from(event.position.x),
-                                f32::from(event.position.y),
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        let (ctrl, shift) = match event {
-                            ClickEvent::Mouse(event) => (
-                                event.down.modifiers.control || event.down.modifiers.platform,
-                                event.down.modifiers.shift,
-                            ),
-                            ClickEvent::Keyboard(_) => (false, false),
-                        };
-                        if shift {
-                            let anchor = this
-                                .file_tree
-                                .explorer
-                                .anchor_path()
-                                .map(str::to_string)
-                                .unwrap_or_else(|| select_path.clone());
-                            this.file_tree.explorer.select_range(
-                                ordered_for_click.as_slice(),
-                                &anchor,
-                                &select_path,
-                            );
-                        } else if ctrl {
-                            this.file_tree.explorer.toggle_selection(&select_path);
-                        } else {
-                            this.file_tree.explorer.select_only(&select_path);
-                            if is_dir {
-                                this.toggle_dir(&select_path);
-                            } else {
-                                this.open_path(&select_path, window, cx);
-                            }
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .w(px(12.0))
-                            .text_xs()
-                            .text_color(rgba(if is_dir {
-                                theme::muted()
-                            } else {
-                                theme::dim()
-                            }))
-                            .child(icon),
-                    )
-                    .when(badge.is_some(), |this| {
-                        let (label, color) = badge.clone().unwrap_or_default();
-                        this.child(
-                            div()
-                                .w(px(10.0))
-                                .text_xs()
-                                .text_color(rgba(color))
-                                .child(label),
-                        )
-                    })
-                    .when(row.has_error, |this| {
-                        this.child(
-                            div()
-                                .w(px(10.0))
-                                .text_xs()
-                                .text_color(rgba(theme::danger()))
-                                .child("!"),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .text_sm()
-                            .text_color(rgba(theme::text_secondary()))
-                            .child(name),
-                    )
-                    .into_any_element(),
-            );
+                "file-list-wrap"
+            })
+            .relative()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(
+                uniform_list(
+                    if remote {
+                        "remote-file-list"
+                    } else {
+                        "file-list"
+                    },
+                    count,
+                    processor,
+                )
+                .size_full()
+                .track_scroll(scroll),
+            )
+            .into_any_element()
+    }
+
+    fn file_list_row_element(
+        &self,
+        row: &FileListRow,
+        remote: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match row {
+            FileListRow::OpenEditorsHeader => self.open_editors_header_element(cx),
+            FileListRow::OpenEditor { index } => self.open_editor_element(*index, cx),
+            FileListRow::InlineNew { parent, directory } => {
+                self.inline_new_element(parent, *directory, cx)
+            }
+            FileListRow::Tree {
+                path,
+                name,
+                depth,
+                kind,
+                expanded,
+                selected,
+                has_error,
+                badge,
+                editing,
+                ordered,
+            } => self.tree_row_element(
+                path,
+                name,
+                *depth,
+                *kind,
+                *expanded,
+                *selected,
+                *has_error,
+                badge.clone(),
+                *editing,
+                ordered.clone(),
+                remote,
+                cx,
+            ),
         }
     }
 
-    fn git_badge(&self, path: &str) -> Option<(String, u32)> {
+    fn open_editors_header_element(&self, cx: &mut Context<Self>) -> AnyElement {
+        let collapsed = self.open_editors_collapsed;
+        div()
+            .id("open-editors-header")
+            .h(px(24.0))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(theme::hover())))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.open_editors_collapsed = !this.open_editors_collapsed;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(10.0))
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(if collapsed { "▸" } else { "▾" }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(format!(
+                        "{} ({})",
+                        self.tr("OPEN EDITORS", "已打开"),
+                        self.editors.len()
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn open_editor_element(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(editor) = self.editors.get(index) else {
+            return div().h(px(24.0)).into_any_element();
+        };
+        let active = index == self.active_editor;
+        let dirty = editor.dirty();
+        let has_error = editor.error.is_some();
+        let name = editor
+            .path
+            .rsplit('/')
+            .next()
+            .unwrap_or(editor.path.as_str())
+            .to_string();
+        let directory = parent_path(&editor.path);
+        let index_for_click = index;
+        let index_for_close = index;
+        div()
+            .id(SharedString::from(format!("open-editor-{index}")))
+            .h(px(24.0))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .when(active, |this| this.bg(rgba(theme::selected())))
+            .hover(|style| style.bg(rgba(theme::hover())))
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                this.active_editor = index_for_click.min(this.editors.len().saturating_sub(1));
+                this.focus_editor_pending = true;
+                window.activate_window();
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(10.0))
+                    .text_xs()
+                    .text_color(rgba(if active {
+                        theme::accent()
+                    } else {
+                        theme::dim()
+                    }))
+                    .child(if dirty { "●" } else { "·" }),
+            )
+            .when(has_error, |this| {
+                this.child(
+                    div()
+                        .w(px(10.0))
+                        .text_xs()
+                        .text_color(rgba(theme::danger()))
+                        .child("!"),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_sm()
+                    .text_color(rgba(if active {
+                        theme::text()
+                    } else {
+                        theme::text_secondary()
+                    }))
+                    .child(name),
+            )
+            .when(!directory.is_empty(), |this| {
+                this.child(
+                    div()
+                        .max_w(px(80.0))
+                        .flex_shrink_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgba(theme::dim()))
+                        .child(directory),
+                )
+            })
+            .child(
+                div()
+                    .id(SharedString::from(format!("open-editor-close-{index}")))
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgba(theme::dim()))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgba(theme::danger())))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.close_editor_at(index_for_close, cx);
+                    }))
+                    .child("×"),
+            )
+            .into_any_element()
+    }
+
+    fn inline_new_element(
+        &self,
+        parent: &str,
+        directory: bool,
+        _cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(edit) = self.inline_file_edit.as_ref() else {
+            return div().h(px(24.0)).into_any_element();
+        };
+        let depth = inline_parent_depth(parent);
+        let icon = if directory { "▸" } else { "·" };
+        div()
+            .id("inline-new-file")
+            .h(px(24.0))
+            .pl(px(6.0 + depth as f32 * 12.0))
+            .pr_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .w(px(12.0))
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(icon),
+            )
+            .child(self.inline_edit_cell(edit.input.clone()))
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tree_row_element(
+        &self,
+        path: &str,
+        name: &str,
+        depth: usize,
+        kind: ExplorerKind,
+        expanded: bool,
+        selected: bool,
+        has_error: bool,
+        badge: Option<(String, u32)>,
+        editing: bool,
+        ordered: Rc<Vec<String>>,
+        remote: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let path = path.to_string();
+        let path_for_menu = path.clone();
+        let select_path = path.clone();
+        let ordered_for_click = ordered;
+        let name = name.to_string();
+        let is_dir = kind.is_dir();
+        let icon = if is_dir {
+            if expanded { "▾" } else { "▸" }
+        } else {
+            "·"
+        };
+        let editing_input = editing
+            .then(|| {
+                self.inline_file_edit
+                    .as_ref()
+                    .filter(|edit| edit.remote == remote)
+                    .map(|edit| edit.input.clone())
+            })
+            .flatten();
+        let name_cell = match editing_input {
+            Some(input) => self.inline_edit_cell(input),
+            None => div()
+                .flex_1()
+                .overflow_hidden()
+                .text_sm()
+                .text_color(rgba(theme::text_secondary()))
+                .child(name)
+                .into_any_element(),
+        };
+        let drag_paths = if selected {
+            self.explorer_for(remote).selected_paths()
+        } else {
+            vec![path.clone()]
+        };
+        let drag_label = if drag_paths.len() == 1 {
+            path.rsplit('/').next().unwrap_or(&path).to_string()
+        } else {
+            format!("{} {}", drag_paths.len(), self.tr("items", "项"))
+        };
+        let file_drag = FileDrag {
+            remote,
+            paths: drag_paths,
+            label: drag_label,
+        };
+        let drop_view = cx.entity().downgrade();
+        let drop_target = path.clone();
+        let row_id = if remote {
+            format!("remote-file-{}", path)
+        } else {
+            format!("file-{}", path)
+        };
+        div()
+            .id(SharedString::from(row_id))
+            .h(px(24.0))
+            .pl(px(6.0 + depth as f32 * 12.0))
+            .pr_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .when(selected, |this| this.bg(rgba(theme::selected())))
+            .hover(|style| style.bg(rgba(theme::hover())))
+            .when(!editing, |this| {
+                this.on_drag(file_drag, |drag, _, _, cx| {
+                    cx.new(|_| FileDragGhost {
+                        label: drag.label.clone(),
+                    })
+                })
+                .on_drop::<FileDrag>(move |drag, window, cx| {
+                    let copy = window.modifiers().control || window.modifiers().platform;
+                    let _ = drop_view.update(cx, |this, cx| {
+                        this.handle_file_drop(
+                            drag.clone(),
+                            Some(drop_target.clone()),
+                            remote,
+                            copy,
+                            cx,
+                        )
+                    });
+                })
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if this.inline_file_edit.is_some() {
+                        return;
+                    }
+                    window.focus(&this.files_focus);
+                    if !this.explorer_for(remote).is_selected(&path_for_menu) {
+                        this.explorer_mut(remote).select_only(&path_for_menu);
+                    }
+                    this.open_context_menu(
+                        ContextMenuTarget::Files {
+                            remote,
+                            target: Some(path_for_menu.clone()),
+                        },
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if this.inline_file_edit.is_some() {
+                    if editing {
+                        return;
+                    }
+                    this.commit_inline_file_edit(window, cx);
+                    if this.inline_file_edit.is_some() {
+                        return;
+                    }
+                }
+                window.focus(&this.files_focus);
+                let (ctrl, shift) = match event {
+                    ClickEvent::Mouse(event) => (
+                        event.down.modifiers.control || event.down.modifiers.platform,
+                        event.down.modifiers.shift,
+                    ),
+                    ClickEvent::Keyboard(_) => (false, false),
+                };
+                if shift {
+                    let anchor = this
+                        .explorer_for(remote)
+                        .anchor_path()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| select_path.clone());
+                    this.explorer_mut(remote).select_range(
+                        ordered_for_click.as_slice(),
+                        &anchor,
+                        &select_path,
+                    );
+                } else if ctrl {
+                    this.explorer_mut(remote).toggle_selection(&select_path);
+                } else {
+                    this.explorer_mut(remote).select_only(&select_path);
+                    if is_dir {
+                        if remote {
+                            this.toggle_remote_dir(&select_path, cx);
+                        } else {
+                            this.toggle_dir(&select_path);
+                        }
+                    } else if remote {
+                        this.open_remote_path(&select_path, window, cx);
+                    } else {
+                        this.open_path(&select_path, window, cx);
+                    }
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(12.0))
+                    .text_xs()
+                    .text_color(rgba(if is_dir { theme::muted() } else { theme::dim() }))
+                    .child(icon),
+            )
+            .when(badge.is_some(), |this| {
+                let (label, color) = badge.clone().unwrap_or_default();
+                this.child(
+                    div()
+                        .w(px(10.0))
+                        .text_xs()
+                        .text_color(rgba(color))
+                        .child(label),
+                )
+            })
+            .when(has_error, |this| {
+                this.child(
+                    div()
+                        .w(px(10.0))
+                        .text_xs()
+                        .text_color(rgba(theme::danger()))
+                        .child("!"),
+                )
+            })
+            .child(name_cell)
+            .into_any_element()
+    }
+
+    fn git_badge(&self, path: &str, is_dir: bool) -> Option<(String, u32)> {
         let status = self.git_status.as_ref()?;
-        let file = status.files.iter().find(|file| file.path == path)?;
-        Some((file.label.clone(), git_label_color(&file.label)))
-    }
-
-    fn render_remote_rows(&self, rows: &mut Vec<AnyElement>, cx: &mut Context<Self>) {
-        let visible = self.remote_tree.explorer.visible_rows();
-        let ordered = Rc::new(
-            visible
-                .iter()
-                .map(|row| row.path.clone())
-                .collect::<Vec<_>>(),
-        );
-
-        for row in &visible {
-            let path = row.path.clone();
-            let path_for_menu = row.path.clone();
-            let select_path = row.path.clone();
-            let ordered_for_click = ordered.clone();
-            let name = row.name.clone();
-            let is_dir = row.kind.is_dir();
-            let expanded = row.expanded;
-            let selected = row.selected;
-            let icon = if is_dir {
-                if expanded { "▾" } else { "▸" }
-            } else {
-                "·"
-            };
-            let badge = self.git_badge(&path);
-            rows.push(
-                div()
-                    .id(SharedString::from(format!("remote-file-{}", row.path)))
-                    .h(px(22.0))
-                    .pl(px(6.0 + row.depth as f32 * 12.0))
-                    .pr_2()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .cursor_pointer()
-                    .when(selected, |this| this.bg(rgba(theme::selected())))
-                    .hover(|style| style.bg(rgba(theme::hover())))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            if !this.remote_tree.explorer.is_selected(&path_for_menu) {
-                                this.remote_tree.explorer.select_only(&path_for_menu);
-                            }
-                            this.open_context_menu(
-                                ContextMenuTarget::Files {
-                                    remote: true,
-                                    target: Some(path_for_menu.clone()),
-                                },
-                                f32::from(event.position.x),
-                                f32::from(event.position.y),
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        let (ctrl, shift) = match event {
-                            ClickEvent::Mouse(event) => (
-                                event.down.modifiers.control || event.down.modifiers.platform,
-                                event.down.modifiers.shift,
-                            ),
-                            ClickEvent::Keyboard(_) => (false, false),
-                        };
-                        if shift {
-                            let anchor = this
-                                .remote_tree
-                                .explorer
-                                .anchor_path()
-                                .map(str::to_string)
-                                .unwrap_or_else(|| select_path.clone());
-                            this.remote_tree.explorer.select_range(
-                                ordered_for_click.as_slice(),
-                                &anchor,
-                                &select_path,
-                            );
-                        } else if ctrl {
-                            this.remote_tree.explorer.toggle_selection(&select_path);
-                        } else {
-                            this.remote_tree.explorer.select_only(&select_path);
-                            if is_dir {
-                                this.toggle_remote_dir(&select_path, cx);
-                            } else {
-                                this.open_remote_path(&select_path, window, cx);
-                            }
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .w(px(12.0))
-                            .text_xs()
-                            .text_color(rgba(if is_dir {
-                                theme::muted()
-                            } else {
-                                theme::dim()
-                            }))
-                            .child(icon),
-                    )
-                    .when(badge.is_some(), |this| {
-                        let (label, color) = badge.clone().unwrap_or_default();
-                        this.child(
-                            div()
-                                .w(px(10.0))
-                                .text_xs()
-                                .text_color(rgba(color))
-                                .child(label),
-                        )
-                    })
-                    .when(row.has_error, |this| {
-                        this.child(
-                            div()
-                                .w(px(10.0))
-                                .text_xs()
-                                .text_color(rgba(theme::danger()))
-                                .child("!"),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .text_sm()
-                            .text_color(rgba(theme::text_secondary()))
-                            .child(name),
-                    )
-                    .into_any_element(),
-            );
+        if let Some(file) = status.files.iter().find(|file| file.path == path) {
+            return Some((file.label.clone(), git_label_color(&file.label)));
         }
+        if !is_dir {
+            return None;
+        }
+        let file = git_directory_badge(&status.files, path)?;
+        Some((file.label.clone(), git_label_color(&file.label)))
     }
 
     fn render_remote_files(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -7975,8 +9285,6 @@ impl CobDeckApp {
                 .into_any_element();
         };
         let root = fs.root().to_string();
-        let mut rows = Vec::new();
-        self.render_remote_rows(&mut rows, cx);
         div()
             .flex_1()
             .overflow_hidden()
@@ -7997,9 +9305,9 @@ impl CobDeckApp {
                             cx.stop_propagation();
                             this.open_context_menu(
                                 ContextMenuTarget::Files {
-                                remote: true,
-                                target: None,
-                            },
+                                    remote: true,
+                                    target: None,
+                                },
                                 f32::from(event.position.x),
                                 f32::from(event.position.y),
                                 window,
@@ -8007,6 +9315,15 @@ impl CobDeckApp {
                             );
                         }),
                     )
+                    .on_drop::<FileDrag>({
+                        let view = cx.entity().downgrade();
+                        move |drag, window, cx| {
+                            let copy = window.modifiers().control || window.modifiers().platform;
+                            let _ = view.update(cx, |this, cx| {
+                                this.handle_file_drop(drag.clone(), None, true, copy, cx)
+                            });
+                        }
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -8022,15 +9339,16 @@ impl CobDeckApp {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
+                    .track_focus(&self.files_focus)
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             this.open_context_menu(
                                 ContextMenuTarget::Files {
-                                remote: true,
-                                target: None,
-                            },
+                                    remote: true,
+                                    target: None,
+                                },
                                 f32::from(event.position.x),
                                 f32::from(event.position.y),
                                 window,
@@ -8038,7 +9356,7 @@ impl CobDeckApp {
                             );
                         }),
                     )
-                    .children(rows)
+                    .child(self.file_list_view(true, cx))
                     .when(self.remote_tree.loading, |this| {
                         this.child(
                             div()
@@ -8061,7 +9379,34 @@ impl CobDeckApp {
             .into_any_element()
     }
 
-    fn file_search_control(&self) -> impl IntoElement {
+    fn file_search_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let toggle = |id: &'static str,
+                      label: &'static str,
+                      active: bool,
+                      action: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            div()
+                .id(id)
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded_sm()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .cursor_pointer()
+                .when(active, |this| {
+                    this.bg(rgba(theme::accent_bg()))
+                        .text_color(rgba(theme::accent()))
+                        .border_1()
+                        .border_color(rgba(theme::accent_border()))
+                })
+                .when(!active, |this| {
+                    this.text_color(rgba(theme::muted()))
+                        .hover(|style| style.bg(rgba(theme::hover())))
+                })
+                .on_click(cx.listener(move |this, _event, window, cx| action(this, window, cx)))
+                .child(label)
+        };
         div()
             .flex_1()
             .min_w(px(0.0))
@@ -8074,6 +9419,45 @@ impl CobDeckApp {
                     .min_w(px(0.0))
                     .child(self.file_search.input.clone()),
             )
+            .child(toggle(
+                "search-case",
+                "Aa",
+                self.file_search.case_sensitive,
+                |this, _window, cx| {
+                    this.file_search.case_sensitive = !this.file_search.case_sensitive;
+                    this.rerun_file_search(cx);
+                },
+            ))
+            .child(toggle(
+                "search-word",
+                "W",
+                self.file_search.whole_word,
+                |this, _window, cx| {
+                    this.file_search.whole_word = !this.file_search.whole_word;
+                    this.rerun_file_search(cx);
+                },
+            ))
+            .child(toggle(
+                "search-regex",
+                ".*",
+                self.file_search.regex,
+                |this, _window, cx| {
+                    this.file_search.regex = !this.file_search.regex;
+                    this.rerun_file_search(cx);
+                },
+            ))
+            .child(toggle(
+                "search-replace",
+                "⇄",
+                self.file_search.replace_open,
+                |this, window, cx| {
+                    this.file_search.replace_open = !this.file_search.replace_open;
+                    if this.file_search.replace_open {
+                        this.file_search.replace.read(cx).focus(window);
+                    }
+                    cx.notify();
+                },
+            ))
     }
 
     fn render_file_search(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -8092,6 +9476,7 @@ impl CobDeckApp {
                     path,
                     line,
                     preview,
+                    ..
                 } => (format!("{path}:{line}"), preview.clone()),
             };
             rows.push(
@@ -8179,6 +9564,66 @@ impl CobDeckApp {
                     .text_color(rgba(theme::dim()))
                     .child(summary),
             )
+            .when(self.file_search.replace_open, |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .pb_1()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(self.file_search.replace.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("search-replace-one")
+                                .px_2()
+                                .py_2()
+                                .rounded_md()
+                                .bg(rgba(theme::input_bg()))
+                                .border_1()
+                                .border_color(rgba(theme::border_strong()))
+                                .text_xs()
+                                .text_color(rgba(theme::text_secondary()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.replace_selected_file_search_hit(cx);
+                                }))
+                                .child(self.tr("Replace", "替换")),
+                        )
+                        .child(
+                            div()
+                                .id("search-replace-all")
+                                .px_2()
+                                .py_2()
+                                .rounded_md()
+                                .bg(rgba(theme::accent_bg()))
+                                .border_1()
+                                .border_color(rgba(theme::accent_border()))
+                                .text_xs()
+                                .text_color(rgba(theme::accent()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.replace_all_file_search(cx);
+                                }))
+                                .child(self.tr("Replace All", "全部替换")),
+                        ),
+                )
+            })
+            .when_some(self.file_search.notice.clone(), |this, notice| {
+                this.child(
+                    div()
+                        .px_2()
+                        .pb_1()
+                        .text_xs()
+                        .text_color(rgba(theme::info()))
+                        .child(notice),
+                )
+            })
             .when(self.file_search.error.is_some(), |this| {
                 this.child(
                     div()
@@ -8232,8 +9677,6 @@ impl CobDeckApp {
         } else if self.active_remote().is_some() {
             self.render_remote_files(cx)
         } else {
-            let mut rows = Vec::new();
-            self.render_file_rows(&mut rows, cx);
             let root = self
                 .workspaces
                 .active_root()
@@ -8259,9 +9702,9 @@ impl CobDeckApp {
                                 cx.stop_propagation();
                                 this.open_context_menu(
                                     ContextMenuTarget::Files {
-                                remote: false,
-                                target: None,
-                            },
+                                        remote: false,
+                                        target: None,
+                                    },
                                     f32::from(event.position.x),
                                     f32::from(event.position.y),
                                     window,
@@ -8269,6 +9712,16 @@ impl CobDeckApp {
                                 );
                             }),
                         )
+                        .on_drop::<FileDrag>({
+                            let view = cx.entity().downgrade();
+                            move |drag, window, cx| {
+                                let copy =
+                                    window.modifiers().control || window.modifiers().platform;
+                                let _ = view.update(cx, |this, cx| {
+                                    this.handle_file_drop(drag.clone(), None, false, copy, cx)
+                                });
+                            }
+                        })
                         .child(
                             div()
                                 .flex_1()
@@ -8283,18 +9736,18 @@ impl CobDeckApp {
                         .id("file-tree-scroll")
                         .flex_1()
                         .min_h(px(0.0))
-                        .overflow_y_scroll()
                         .flex()
                         .flex_col()
+                        .track_focus(&self.files_focus)
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
                                 this.open_context_menu(
                                     ContextMenuTarget::Files {
-                                remote: false,
-                                target: None,
-                            },
+                                        remote: false,
+                                        target: None,
+                                    },
                                     f32::from(event.position.x),
                                     f32::from(event.position.y),
                                     window,
@@ -8302,7 +9755,7 @@ impl CobDeckApp {
                                 );
                             }),
                         )
-                        .children(rows)
+                        .child(self.file_list_view(false, cx))
                         .when(self.file_tree.explorer.nodes.is_empty(), |this| {
                             this.child(
                                 div()
@@ -8364,7 +9817,7 @@ impl CobDeckApp {
                                     self.tr("FILES", "文件")
                                 }),
                         )
-                        .when(!git_active, |this| this.child(self.file_search_control()))
+                        .when(!git_active, |this| this.child(self.file_search_control(cx)))
                         .when(git_active, |this| this.child(div().flex_1()))
                         .child(
                             div()
@@ -8439,6 +9892,9 @@ impl CobDeckApp {
                         if tab == DockTab::Git {
                             this.refresh_git(cx);
                         }
+                    }
+                    if tab == DockTab::Git || !this.show_dock {
+                        this.inline_file_edit = None;
                     }
                     cx.notify();
                 }))
@@ -8548,11 +10004,11 @@ impl CobDeckApp {
                 cx.notify();
             }))
             .child(div().w(px(12.0)).child(if open { "▾" } else { "▸" }))
-            .child(div().flex_1().child(format!(
-                "{} · {}",
-                self.tr(label_en, label_zh),
-                count
-            )))
+            .child(
+                div()
+                    .flex_1()
+                    .child(format!("{} · {}", self.tr(label_en, label_zh), count)),
+            )
             .when(!empty, |this| {
                 this.child(
                     div()
@@ -9040,7 +10496,13 @@ impl CobDeckApp {
                 .collect();
             let ordered: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
 
-            changes.push(self.git_section_header(kind, section.count(), files.is_empty(), open, cx));
+            changes.push(self.git_section_header(
+                kind,
+                section.count(),
+                files.is_empty(),
+                open,
+                cx,
+            ));
             if !open {
                 continue;
             }
@@ -9068,14 +10530,7 @@ impl CobDeckApp {
                         } => changes
                             .push(self.git_folder_row(depth, &name, &key, count, collapsed, cx)),
                         GitTreeRow::File { depth, name, file } => {
-                            changes.push(self.git_file_row(
-                                file,
-                                kind,
-                                depth,
-                                &name,
-                                &ordered,
-                                cx,
-                            ));
+                            changes.push(self.git_file_row(file, kind, depth, &name, &ordered, cx));
                         }
                     }
                 }
@@ -12269,6 +13724,52 @@ impl CobDeckApp {
                             .flex()
                             .flex_col()
                             .gap_1()
+                            .child(field_label_string(self.tr(
+                                "FILES EXCLUDE",
+                                "文件排除",
+                            )))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().flex_1().child(self.exclude_input.clone()))
+                                    .child(
+                                        div()
+                                            .id("apply-excludes")
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_md()
+                                            .bg(rgba(theme::accent_bg()))
+                                            .border_1()
+                                            .border_color(rgba(theme::accent_border()))
+                                            .text_sm()
+                                            .text_color(rgba(theme::accent()))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(
+                                                |this, _event, _window, cx| {
+                                                    this.apply_excludes(cx);
+                                                },
+                                            ))
+                                            .child(self.tr("Apply", "应用")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(theme::faint()))
+                                    .child(self.tr(
+                                        "Comma-separated gitignore patterns; hides matches from FILES and filename search.",
+                                        "逗号分隔的 gitignore 模式；FILES 与文件名搜索会隐藏匹配项。",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(320.0))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
                             .child(field_label_string(self.tr("SHELL THEME", "Shell 主题")))
                             .child(
                                 div()
@@ -12624,18 +14125,9 @@ impl CobDeckApp {
         let Some(dialog) = self.file_dialog.as_ref() else {
             return div().into_any_element();
         };
-        let (title, confirm) = match &dialog.action {
-            FileAction::NewFile => (self.tr("New file", "新建文件"), self.tr("Create", "创建")),
-            FileAction::NewDir => (self.tr("New folder", "新建目录"), self.tr("Create", "创建")),
-            FileAction::Rename(_) => (self.tr("Rename", "重命名"), self.tr("Rename", "重命名")),
-            FileAction::Delete(_) => (self.tr("Delete", "删除"), self.tr("Delete", "删除")),
-        };
-        let delete_path = match &dialog.action {
-            FileAction::Delete(path) => Some(path.clone()),
-            _ => None,
-        };
+        let path = dialog.path.clone();
         let error = self.file_error.clone();
-        let mut panel = div()
+        let panel = div()
             .w(px(500.0))
             .rounded_lg()
             .bg(rgba(theme::panel()))
@@ -12649,34 +14141,31 @@ impl CobDeckApp {
                 div()
                     .text_lg()
                     .font_weight(gpui::FontWeight::BOLD)
-                    .child(title),
-            );
-        if let Some(path) = delete_path.clone() {
-            panel = panel
-                .child(div().text_sm().text_color(rgba(theme::text())).child(path))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgba(if dialog.remote {
-                            theme::danger()
-                        } else {
-                            theme::muted()
-                        }))
-                        .child(if dialog.remote {
-                            self.tr("This cannot be undone.", "此操作不可撤销。")
-                        } else {
-                            self.tr(
-                                "It will be moved to the system trash.",
-                                "文件会移动到系统回收站。",
-                            )
-                        }),
-                );
-        } else {
-            panel = panel
-                .child(field_label_string(self.tr("PATH", "路径")))
-                .child(dialog.input.clone());
-        }
-        panel = panel
+                    .child(self.tr("Delete", "删除")),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgba(theme::text()))
+                    .child(path.clone()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(if dialog.remote {
+                        theme::danger()
+                    } else {
+                        theme::muted()
+                    }))
+                    .child(if dialog.remote {
+                        self.tr("This cannot be undone.", "此操作不可撤销。")
+                    } else {
+                        self.tr(
+                            "It will be moved to the system trash.",
+                            "文件会移动到系统回收站。",
+                        )
+                    }),
+            )
             .when(error.is_some(), |this| {
                 this.child(
                     div()
@@ -12717,28 +14206,16 @@ impl CobDeckApp {
                             .px_3()
                             .py_2()
                             .rounded_md()
-                            .bg(rgba(if delete_path.is_some() {
-                                theme::danger_bg()
-                            } else {
-                                theme::accent_bg()
-                            }))
+                            .bg(rgba(theme::danger_bg()))
                             .border_1()
-                            .border_color(rgba(if delete_path.is_some() {
-                                theme::danger_border()
-                            } else {
-                                theme::accent_border()
-                            }))
+                            .border_color(rgba(theme::danger_border()))
                             .text_sm()
-                            .text_color(rgba(if delete_path.is_some() {
-                                theme::danger()
-                            } else {
-                                theme::accent()
-                            }))
+                            .text_color(rgba(theme::danger()))
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                this.commit_file_dialog(window, cx);
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.commit_file_dialog(cx);
                             }))
-                            .child(confirm),
+                            .child(self.tr("Delete", "删除")),
                     ),
             );
         div()
@@ -14442,6 +15919,30 @@ fn git_side_is_stale(status: &GitStatus, path: &str, staged: bool) -> bool {
     }
 }
 
+/// Pick the most important status among files below a directory. VS Code
+/// colors a folder by its contents without printing a per-file letter; a
+/// single aggregate letter is the closest compact equivalent here.
+fn git_directory_badge<'a>(files: &'a [GitFile], path: &str) -> Option<&'a GitFile> {
+    let prefix = format!("{path}/");
+    files
+        .iter()
+        .filter(|file| file.path.starts_with(&prefix))
+        .min_by_key(|file| git_label_rank(&file.label))
+}
+
+fn git_label_rank(label: &str) -> u8 {
+    match label {
+        "U" => 0,
+        "D" => 1,
+        "M" => 2,
+        "R" => 3,
+        "C" => 4,
+        "A" => 5,
+        "T" => 6,
+        _ => 7,
+    }
+}
+
 fn git_label_color(label: &str) -> u32 {
     match label {
         "A" => theme::accent(),
@@ -14741,6 +16242,8 @@ fn parse_remote_file_search(query: &str, output: &str) -> Option<(Vec<FileSearch
             path: path.to_string(),
             line: line_number,
             preview: parts.next().unwrap_or("").trim_end().to_string(),
+            start: 0,
+            end: 0,
         });
     }
     Some((hits, name_lines.len() >= 1500 || content_lines.len() >= 60))
@@ -14823,17 +16326,58 @@ fn hunk_patch(path: &str, hunk: &GitHunk) -> String {
     )
 }
 
+fn detect_line_ending(text: &str) -> &'static str {
+    let crlf = text.matches("\r\n").count();
+    let lf_only = text.matches('\n').count().saturating_sub(crlf);
+    if crlf > lf_only { "\r\n" } else { "\n" }
+}
+
 fn parent_path(path: &str) -> String {
     path.rsplit_once('/')
         .map(|(parent, _)| parent.to_string())
         .unwrap_or_default()
 }
 
+/// New path for an open editor after renaming `from` to `to`. Renaming a
+/// directory also moves the paths of every file open below it.
+fn renamed_path(path: &str, from: &str, to: &str) -> Option<String> {
+    if path == from {
+        return Some(to.to_string());
+    }
+    path.strip_prefix(from)
+        .filter(|rest| rest.starts_with('/'))
+        .map(|rest| format!("{to}{rest}"))
+}
+
+/// Whether `path` is `parent` itself or one of its descendants.
+fn path_is_under(path: &str, parent: &str) -> bool {
+    path == parent
+        || path
+            .strip_prefix(parent)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Folder a new inline entry belongs to: inside the selected folder, or beside
+/// the selected file. An empty selection creates at the workspace root.
+fn inline_new_parent(selected: &str, selected_is_dir: bool) -> String {
+    if selected.is_empty() {
+        String::new()
+    } else if selected_is_dir {
+        selected.to_string()
+    } else {
+        parent_path(selected)
+    }
+}
+
+/// Indent a new inline row as a child of `parent`. Component count equals the
+/// row depth because explorer paths are workspace-relative and normalized.
+fn inline_parent_depth(parent: &str) -> usize {
+    parent.split('/').filter(|part| !part.is_empty()).count()
+}
+
 fn split_name_extension(name: &str) -> (String, String) {
     match name.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() => {
-            (stem.to_string(), extension.to_string())
-        }
+        Some((stem, extension)) if !stem.is_empty() => (stem.to_string(), extension.to_string()),
         _ => (name.to_string(), String::new()),
     }
 }
@@ -15330,6 +16874,7 @@ mod tests {
         OpenFile {
             path: "test.txt".to_string(),
             abs_path: PathBuf::from("test.txt"),
+            eol: detect_line_ending(text),
             text: text.to_string(),
             original: text.to_string(),
             etag: String::new(),
@@ -15443,6 +16988,7 @@ mod tests {
                 path,
                 line,
                 preview,
+                ..
             } => {
                 assert_eq!(path, "src/main.rs");
                 assert_eq!(*line, 3);
@@ -15717,6 +17263,46 @@ mod tests {
     }
 
     #[test]
+    fn renames_move_open_editors_below_the_renamed_directory() {
+        assert_eq!(
+            renamed_path("src/main.rs", "src", "lib").as_deref(),
+            Some("lib/main.rs")
+        );
+        assert_eq!(
+            renamed_path("src/main.rs", "src/main.rs", "src/app.rs").as_deref(),
+            Some("src/app.rs")
+        );
+        assert_eq!(renamed_path("src-old/main.rs", "src", "lib"), None);
+        assert!(path_is_under("src/main.rs", "src"));
+        assert!(path_is_under("src", "src"));
+        assert!(!path_is_under("src-old/main.rs", "src"));
+    }
+
+    #[test]
+    fn line_endings_follow_the_document() {
+        assert_eq!(detect_line_ending(""), "\n");
+        assert_eq!(detect_line_ending("a\nb\n"), "\n");
+        assert_eq!(detect_line_ending("a\r\nb\r\n"), "\r\n");
+        assert_eq!(detect_line_ending("a\r\nb\r\nc\n"), "\r\n");
+    }
+
+    #[test]
+    fn inline_new_entries_use_the_selected_folder_or_file_parent() {
+        assert_eq!(inline_new_parent("", false), "");
+        assert_eq!(inline_new_parent("src", true), "src");
+        assert_eq!(inline_new_parent("src/main.rs", false), "src");
+        assert_eq!(inline_new_parent("a/b/c.txt", false), "a/b");
+    }
+
+    #[test]
+    fn inline_parent_depth_counts_path_components() {
+        assert_eq!(inline_parent_depth(""), 0);
+        assert_eq!(inline_parent_depth("src"), 1);
+        assert_eq!(inline_parent_depth("a/b"), 2);
+        assert_eq!(inline_parent_depth("/a/b/"), 2);
+    }
+
+    #[test]
     fn copy_names_are_incremental_and_portable() {
         assert_eq!(copy_name("main", "rs", 1), "main copy.rs");
         assert_eq!(copy_name("main", "rs", 2), "main copy 2.rs");
@@ -15731,7 +17317,38 @@ mod tests {
         let mut existing = HashSet::new();
         existing.insert("a.txt".to_string());
         existing.insert("a copy.txt".to_string());
-        assert_eq!(unique_remote_destination("a.txt", &existing), "a copy 2.txt");
+        assert_eq!(
+            unique_remote_destination("a.txt", &existing),
+            "a copy 2.txt"
+        );
+    }
+
+    #[test]
+    fn directory_git_badge_aggregates_only_real_descendants() {
+        let git = |path: &str, label: &str| GitFile {
+            path: path.to_string(),
+            orig_path: None,
+            index: 'M',
+            worktree: 'M',
+            staged: false,
+            unstaged: true,
+            kind: "modified".to_string(),
+            label: label.to_string(),
+        };
+        let files = vec![
+            git("src/a.rs", "M"),
+            git("src/conflict.rs", "U"),
+            git("src/deep/b.rs", "D"),
+            git("src2/other.rs", "U"),
+            git("src/new.rs", "A"),
+        ];
+        assert_eq!(
+            git_directory_badge(&files, "src").map(|file| file.label.as_str()),
+            Some("U")
+        );
+        assert!(git_directory_badge(&files, "src/deep").is_some());
+        assert!(git_directory_badge(&files, "missing").is_none());
+        assert!(git_directory_badge(&files, "src2").is_some());
     }
 
     #[test]
@@ -15747,9 +17364,10 @@ mod tests {
             label: "U".to_string(),
         };
         let rows = git_tree_rows(&[&hidden], "changed", &HashSet::new());
-        assert!(rows
-            .iter()
-            .any(|row| matches!(row, GitTreeRow::File { name, .. } if name == ".hunk")));
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row, GitTreeRow::File { name, .. } if name == ".hunk"))
+        );
 
         let directory = GitFile {
             path: "node_modules/".to_string(),
@@ -15762,8 +17380,9 @@ mod tests {
             label: "U".to_string(),
         };
         let rows = git_tree_rows(&[&directory], "changed", &HashSet::new());
-        assert!(rows.iter().any(
-            |row| matches!(row, GitTreeRow::File { name, .. } if name == "node_modules")
-        ));
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row, GitTreeRow::File { name, .. } if name == "node_modules"))
+        );
     }
 }

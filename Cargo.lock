@@ -967,6 +967,7 @@ name = "cob-fs"
 version = "0.1.0"
 dependencies = [
  "cob-brand",
+ "ignore",
  "serde",
  "sha1",
  "trash",
@@ -1011,6 +1012,7 @@ name = "cob-search"
 version = "0.1.0"
 dependencies = [
  "cob-brand",
+ "ignore",
  "regex",
 ]
 
@@ -3045,6 +3047,22 @@ checksum = "3acae9609540aa318d1bc588455225fb2085b9ed0c4f6bd0d9d5bcd86f1a0344"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
+]
+
+[[package]]
+name = "ignore"
+version = "0.4.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "484be5657551d7868d67587df967fb4fcbe9d266a761cc855aaa148fda0b3cc7"
+dependencies = [
+ "crossbeam-deque",
+ "globset",
+ "log",
+ "memchr",
+ "regex-automata",
+ "same-file",
+ "walkdir",
+ "winapi-util",
 ]
 
 [[package]]

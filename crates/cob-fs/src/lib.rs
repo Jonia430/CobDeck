@@ -5,6 +5,7 @@
 //! symlink cannot escape the workspace. The final component is never followed
 //! for mutations.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -106,6 +107,7 @@ pub enum FsError {
         mtime: u64,
         size: u64,
     },
+    Unsupported(String),
     Io(String),
 }
 
@@ -121,6 +123,7 @@ impl std::fmt::Display for FsError {
             Self::Conflict { current_etag, .. } => {
                 write!(f, "file changed on disk (etag {current_etag})")
             }
+            Self::Unsupported(operation) => write!(f, "not supported: {operation}"),
             Self::Io(error) => write!(f, "{error}"),
         }
     }
@@ -141,6 +144,8 @@ impl From<std::io::Error> for FsError {
 
 pub struct LocalFs {
     root: PathBuf,
+    /// Extra gitignore-style exclusions from settings.
+    excludes: Vec<String>,
 }
 
 impl LocalFs {
@@ -151,11 +156,95 @@ impl LocalFs {
         if !root.is_dir() {
             return Err(FsError::BadPath(root.display().to_string()));
         }
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            excludes: Vec::new(),
+        })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Replace the settings-driven exclusion globs. Patterns use gitignore
+    /// syntax and are relative to the workspace root.
+    pub fn set_excludes(&mut self, excludes: Vec<String>) {
+        self.excludes = excludes
+            .into_iter()
+            .map(|pattern| pattern.trim().to_string())
+            .filter(|pattern| !pattern.is_empty())
+            .collect();
+    }
+
+    /// Direct children of `abs` that survive `.gitignore` and settings
+    /// exclusions. `None` means no ignore source exists, so callers keep the
+    /// full listing without paying for a walk.
+    fn allowed_entries(&self, abs: &Path) -> Option<HashSet<PathBuf>> {
+        let mut has_rules = !self.excludes.is_empty()
+            || self
+                .root
+                .join(".git")
+                .join("info")
+                .join("exclude")
+                .is_file();
+        if !has_rules {
+            let mut current = Some(abs);
+            while let Some(dir) = current {
+                if dir.join(".gitignore").is_file() {
+                    has_rules = true;
+                    break;
+                }
+                if dir == self.root {
+                    break;
+                }
+                current = dir.parent().filter(|parent| parent.starts_with(&self.root));
+            }
+        }
+        if !has_rules {
+            return None;
+        }
+
+        let relative = abs.strip_prefix(&self.root).ok()?;
+        let depth = relative.components().count();
+        let target = abs.to_path_buf();
+        let mut builder = self.walk_builder(false);
+        builder.max_depth(Some(depth + 1));
+        builder.filter_entry(move |entry| {
+            let path = entry.path();
+            path == target || target.starts_with(path) || path.parent() == Some(target.as_path())
+        });
+
+        let mut allowed = HashSet::new();
+        for entry in builder.build().flatten() {
+            if entry.depth() == depth + 1 {
+                allowed.insert(entry.into_path());
+            }
+        }
+        Some(allowed)
+    }
+
+    fn walk_builder(&self, hidden: bool) -> ignore::WalkBuilder {
+        let mut builder = ignore::WalkBuilder::new(&self.root);
+        builder
+            .hidden(hidden)
+            .ignore(false)
+            .git_ignore(true)
+            .git_global(false)
+            .git_exclude(true)
+            .parents(false)
+            .require_git(false)
+            .ignore_case_insensitive(cfg!(windows))
+            .follow_links(false);
+        if !self.excludes.is_empty() {
+            let mut overrides = ignore::overrides::OverrideBuilder::new(&self.root);
+            for pattern in &self.excludes {
+                let _ = overrides.add(&format!("!{pattern}"));
+            }
+            if let Ok(overrides) = overrides.build() {
+                builder.overrides(overrides);
+            }
+        }
+        builder
     }
 
     pub fn list(&self, relative: &str, show_hidden: bool) -> Result<Listing, FsError> {
@@ -163,10 +252,17 @@ impl LocalFs {
         if !abs.is_dir() {
             return Err(FsError::BadPath(path));
         }
+        let allowed = self.allowed_entries(&abs);
         let mut entries = Vec::new();
         let mut truncated = false;
         let read = fs::read_dir(&abs)?;
         for item in read.flatten() {
+            if allowed
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&item.path()))
+            {
+                continue;
+            }
             let Ok(file_type) = item.file_type() else {
                 continue;
             };
@@ -470,6 +566,55 @@ impl LocalFs {
         Ok(())
     }
 
+    /// Restore the most recently deleted copy of `relative` from the system
+    /// trash. Windows reads the recycle-bin `$I` metadata directly so restore
+    /// does not depend on a shell UI session; freedesktop uses the `trash`
+    /// crate's `os_limited` API. macOS has no restore API and reports
+    /// `Unsupported`.
+    #[cfg(windows)]
+    pub fn restore_from_trash(&self, relative: &str) -> Result<(), FsError> {
+        let (_path, target) = self.resolve_parent(relative)?;
+        restore_windows_trash(&target, relative)
+    }
+
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
+    pub fn restore_from_trash(&self, relative: &str) -> Result<(), FsError> {
+        let (path, target) = self.resolve_parent(relative)?;
+        let items = trash::os_limited::list().map_err(|error| FsError::Io(error.to_string()))?;
+        let item = items
+            .into_iter()
+            .filter(|item| item.original_path() == target)
+            .max_by_key(|item| item.time_deleted)
+            .ok_or_else(|| FsError::NotFound(path.clone()))?;
+        trash::os_limited::restore_all([item]).map_err(|error| match error {
+            trash::Error::RestoreCollision { path, .. } => {
+                FsError::Exists(path.display().to_string())
+            }
+            other => FsError::Io(other.to_string()),
+        })?;
+        Ok(())
+    }
+
+    #[cfg(not(any(
+        windows,
+        all(
+            unix,
+            not(target_os = "macos"),
+            not(target_os = "ios"),
+            not(target_os = "android")
+        )
+    )))]
+    pub fn restore_from_trash(&self, _relative: &str) -> Result<(), FsError> {
+        Err(FsError::Unsupported(
+            "restoring from the system trash".to_string(),
+        ))
+    }
+
     pub fn delete(&self, relative: &str, recursive: bool) -> Result<(), FsError> {
         let (path, target) = self.resolve_read(relative)?;
         if path.is_empty() {
@@ -520,46 +665,40 @@ impl LocalFs {
         let limit = limit.clamp(1, 200);
         let started = Instant::now();
         let mut hits = Vec::new();
-        let mut stack = vec![(self.root.clone(), String::new())];
-        'walk: while let Some((dir, rel)) = stack.pop() {
+        let mut builder = self.walk_builder(true);
+        builder.filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            !(entry.file_type().is_some_and(|kind| kind.is_dir())
+                && IGNORE_DIRS.iter().any(|ignored| ignored == &name))
+        });
+        for entry in builder.build().flatten() {
             if timeout.is_some_and(|timeout| started.elapsed() >= timeout) {
                 break;
             }
-            let Ok(read) = fs::read_dir(&dir) else {
+            let Some(kind) = entry.file_type() else {
                 continue;
             };
-            for item in read.flatten() {
-                if timeout.is_some_and(|timeout| started.elapsed() >= timeout) {
-                    break 'walk;
-                }
-                let Ok(file_type) = item.file_type() else {
-                    continue;
-                };
-                let name = item.file_name().to_string_lossy().to_string();
-                if name == ".git" || name == ".hg" || name == ".svn" {
-                    continue;
-                }
-                let child_rel = join_rel(&rel, &name);
-                if file_type.is_dir() {
-                    if IGNORE_DIRS.iter().any(|ignored| ignored == &name) || name.starts_with('.') {
-                        continue;
-                    }
-                    stack.push((item.path(), child_rel));
-                    continue;
-                }
-                if !file_type.is_file() || name.starts_with('.') {
-                    continue;
-                }
-                let Some(score) = fuzzy_file_score(&query, &name, &child_rel) else {
-                    continue;
-                };
-                hits.push(FindHit {
-                    path: child_rel,
-                    name,
-                    kind: EntryKind::File,
-                    score,
-                });
+            if !kind.is_file() {
+                continue;
             }
+            let path = entry.path();
+            let Ok(relative) = path.strip_prefix(&self.root) else {
+                continue;
+            };
+            let child_rel = relative.to_string_lossy().replace('\\', "/");
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Some(score) = fuzzy_file_score(&query, &name, &child_rel) else {
+                continue;
+            };
+            hits.push(FindHit {
+                path: child_rel,
+                name,
+                kind: EntryKind::File,
+                score,
+            });
         }
         hits.sort_by_key(|hit| hit.score);
         hits.truncate(limit);
@@ -671,6 +810,122 @@ pub fn join_rel(base: &str, name: &str) -> String {
 
 fn is_inside(root: &Path, candidate: &Path) -> bool {
     candidate == root || candidate.strip_prefix(root).is_ok()
+}
+
+/// Normalize a Windows path for comparison against `$I` metadata: strip the
+/// verbatim prefix that `canonicalize` adds, unify separators, and fold case.
+#[cfg(windows)]
+fn normalize_recycle_path(path: &str) -> String {
+    let path = path.replace('/', "\\");
+    let path = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path
+    };
+    path.to_lowercase()
+}
+
+/// Parse the fixed 28-byte header plus UTF-16 path of a `$I` recycle-bin
+/// metadata file. Only Vista+ (version 2) records are supported.
+#[cfg(windows)]
+fn parse_recycle_metadata(bytes: &[u8]) -> Option<(String, u64)> {
+    if bytes.len() < 28 {
+        return None;
+    }
+    let version = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    if version < 2 {
+        return None;
+    }
+    let deleted = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+    let characters = u32::from_le_bytes(bytes[24..28].try_into().ok()?) as usize;
+    let end = 28usize.checked_add(characters.checked_mul(2)?)?;
+    if end > bytes.len() {
+        return None;
+    }
+    let mut units = Vec::with_capacity(characters);
+    for chunk in bytes[28..end].chunks_exact(2) {
+        units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    while units.last() == Some(&0) {
+        units.pop();
+    }
+    Some((String::from_utf16_lossy(&units), deleted))
+}
+
+/// Restore a Windows recycle-bin item by reading its `$I` metadata and moving
+/// the paired `$R` payload back to the original path. This avoids depending on
+/// an interactive shell session, which is not available in every host process.
+#[cfg(windows)]
+fn restore_windows_trash(target: &Path, relative: &str) -> Result<(), FsError> {
+    let volume = target
+        .ancestors()
+        .last()
+        .ok_or_else(|| FsError::NotFound(relative.to_string()))?;
+    let recycle_bin = volume.join("$Recycle.Bin");
+    let target_key = normalize_recycle_path(&target.to_string_lossy());
+    let mut best: Option<(u64, PathBuf, PathBuf)> = None;
+
+    let Ok(sid_dirs) = fs::read_dir(&recycle_bin) else {
+        return Err(FsError::NotFound(relative.to_string()));
+    };
+    for sid_dir in sid_dirs.flatten() {
+        let Ok(file_type) = sid_dir.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let sid_path = sid_dir.path();
+        let Ok(entries) = fs::read_dir(&sid_path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !name
+                .get(..2)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("$I"))
+            {
+                continue;
+            }
+            let Ok(bytes) = fs::read(entry.path()) else {
+                continue;
+            };
+            let Some((original, deleted)) = parse_recycle_metadata(&bytes) else {
+                continue;
+            };
+            if normalize_recycle_path(&original) != target_key {
+                continue;
+            }
+            let payload = sid_path.join(format!("$R{}", &name[2..]));
+            if fs::symlink_metadata(&payload).is_err() {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(newest, _, _)| deleted > *newest) {
+                best = Some((deleted, entry.path(), payload));
+            }
+        }
+    }
+
+    let Some((_, metadata, payload)) = best else {
+        return Err(FsError::NotFound(relative.to_string()));
+    };
+    if fs::symlink_metadata(target).is_ok() {
+        return Err(FsError::Exists(relative.to_string()));
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&payload, target)?;
+    let _ = fs::remove_file(metadata);
+    Ok(())
 }
 
 /// Score a filename against a case-insensitive fuzzy query. Exact names win
@@ -947,6 +1202,69 @@ mod tests {
     }
 
     #[test]
+    fn gitignore_hides_root_and_nested_entries() {
+        let root = temp_dir("gitignore");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("ignored_dir")).unwrap();
+        fs::write(root.join(".gitignore"), "*.log\nignored_dir/\n").unwrap();
+        fs::write(root.join("debug.log"), "log").unwrap();
+        fs::write(root.join("keep.txt"), "keep").unwrap();
+        fs::write(root.join("ignored_dir/inside.txt"), "inside").unwrap();
+        fs::write(root.join("src/keep.rs"), "fn main() {}").unwrap();
+        fs::write(root.join("src/debug.log"), "log").unwrap();
+        fs::write(root.join("src/secret.txt"), "secret").unwrap();
+        fs::write(root.join("src/.gitignore"), "secret.txt\n").unwrap();
+
+        let fs = LocalFs::new(&root).unwrap();
+        let root_names: Vec<_> = fs
+            .list("", true)
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert!(root_names.iter().any(|name| name == "keep.txt"));
+        assert!(!root_names.iter().any(|name| name == "debug.log"));
+        assert!(!root_names.iter().any(|name| name == "ignored_dir"));
+
+        let src_names: Vec<_> = fs
+            .list("src", true)
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert!(src_names.iter().any(|name| name == "keep.rs"));
+        assert!(!src_names.iter().any(|name| name == "debug.log"));
+        assert!(!src_names.iter().any(|name| name == "secret.txt"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn settings_excludes_filter_list_and_find() {
+        let root = temp_dir("exclude");
+        fs::create_dir_all(root.join("cache")).unwrap();
+        fs::write(root.join("a.tmp"), "tmp").unwrap();
+        fs::write(root.join("keep.txt"), "keep").unwrap();
+        fs::write(root.join("cache/inside.txt"), "inside").unwrap();
+        let mut fs = LocalFs::new(&root).unwrap();
+        fs.set_excludes(vec!["*.tmp".to_string(), "cache/".to_string()]);
+
+        let names: Vec<_> = fs
+            .list("", true)
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect();
+        assert!(names.iter().any(|name| name == "keep.txt"));
+        assert!(!names.iter().any(|name| name == "a.tmp"));
+        assert!(!names.iter().any(|name| name == "cache"));
+        assert!(fs.find("inside", 10).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn copy_file_and_directory_tree() {
         let root = temp_dir("copy");
         fs::create_dir_all(root.join("src/nested")).unwrap();
@@ -970,6 +1288,34 @@ mod tests {
         ));
         assert!(fs.copy("src", "src/inside").is_err());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parses_recycle_bin_metadata_and_normalizes_paths() {
+        let path = r"D:\workspace\cob-deck\target\tmp\deleted.txt";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&2u64.to_le_bytes());
+        bytes.extend_from_slice(&17u64.to_le_bytes());
+        bytes.extend_from_slice(&1_700_000_000u64.to_le_bytes());
+        let units: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        bytes.extend_from_slice(&(units.len() as u32).to_le_bytes());
+        for unit in units {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(
+            parse_recycle_metadata(&bytes),
+            Some((path.to_string(), 1_700_000_000))
+        );
+
+        assert_eq!(
+            normalize_recycle_path(r"\\?\D:\WORK\Cob-Deck\note.txt"),
+            normalize_recycle_path(r"d:/work/cob-deck/note.txt")
+        );
+        assert_ne!(
+            normalize_recycle_path(r"D:\work\note.txt"),
+            normalize_recycle_path(r"D:\work\other.txt")
+        );
     }
 
     #[test]
