@@ -931,7 +931,16 @@ impl GitRepo {
     }
 
     pub fn status(&self) -> Result<GitStatus, GitError> {
-        let output = self.run(&["status", "--porcelain=v2", "--branch"])?;
+        // `untracked-files=all` is required to see files inside untracked
+        // directories (for example node_modules/.hunk). Without it Git
+        // collapses the directory to a trailing-slash path, which the view
+        // cannot name.
+        let output = self.run(&[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--untracked-files=all",
+        ])?;
         Ok(parse_status(&output, self.root.clone()))
     }
 
@@ -1634,6 +1643,25 @@ mod tests {
         repo.commit("test commit").unwrap();
         let clean = repo.status().unwrap();
         assert!(clean.files.iter().all(|file| file.path != "b.txt"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn status_lists_untracked_files_inside_directories() {
+        let Some((dir, repo)) = temp_repo("nested-untracked") else {
+            return;
+        };
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(dir.join("node_modules/.hunk"), "x").unwrap();
+
+        let status = repo.status().unwrap();
+        assert!(
+            status
+                .files
+                .iter()
+                .any(|file| file.path == "node_modules/.hunk")
+        );
+        assert!(!status.files.iter().any(|file| file.path.ends_with('/')));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -1001,7 +1001,10 @@ fn collect_git_tree_rows<'a>(
     let mut dirs: BTreeMap<&str, Vec<&'a GitFile>> = BTreeMap::new();
     let mut direct: Vec<&'a GitFile> = Vec::new();
     for file in files {
-        let rest = file.path.strip_prefix(prefix).unwrap_or(file.path.as_str());
+        // A collapsed untracked directory arrives as `node_modules/`. Treat
+        // the trailing slash as noise so the row still has a visible name.
+        let display_path = file.path.trim_end_matches('/');
+        let rest = display_path.strip_prefix(prefix).unwrap_or(display_path);
         if let Some((head, tail)) = rest.split_once('/') {
             if !head.is_empty() && !tail.is_empty() {
                 dirs.entry(head).or_default().push(*file);
@@ -1027,11 +1030,11 @@ fn collect_git_tree_rows<'a>(
     }
     direct.sort_by(|a, b| a.path.cmp(&b.path));
     for file in direct {
-        let name = file
-            .path
+        let display_path = file.path.trim_end_matches('/');
+        let name = display_path
             .rsplit('/')
             .next()
-            .unwrap_or(file.path.as_str())
+            .unwrap_or(display_path)
             .to_string();
         rows.push(GitTreeRow::File { depth, name, file });
     }
@@ -3972,7 +3975,7 @@ impl CobDeckApp {
         let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
             let status_command = format!(
-                "git -C {} status --porcelain=v2 --branch",
+                "git -C {} status --porcelain=v2 --branch --untracked-files=all",
                 shq(&root_for_task)
             );
             let branch_command = format!(
@@ -15718,5 +15721,38 @@ mod tests {
         existing.insert("a.txt".to_string());
         existing.insert("a copy.txt".to_string());
         assert_eq!(unique_remote_destination("a.txt", &existing), "a copy 2.txt");
+    }
+
+    #[test]
+    fn git_tree_rows_names_hidden_files_and_trailing_slash_paths() {
+        let hidden = GitFile {
+            path: "node_modules/.hunk".to_string(),
+            orig_path: None,
+            index: '?',
+            worktree: '?',
+            staged: false,
+            unstaged: true,
+            kind: "untracked".to_string(),
+            label: "U".to_string(),
+        };
+        let rows = git_tree_rows(&[&hidden], "changed", &HashSet::new());
+        assert!(rows
+            .iter()
+            .any(|row| matches!(row, GitTreeRow::File { name, .. } if name == ".hunk")));
+
+        let directory = GitFile {
+            path: "node_modules/".to_string(),
+            orig_path: None,
+            index: '?',
+            worktree: '?',
+            staged: false,
+            unstaged: true,
+            kind: "untracked".to_string(),
+            label: "U".to_string(),
+        };
+        let rows = git_tree_rows(&[&directory], "changed", &HashSet::new());
+        assert!(rows.iter().any(
+            |row| matches!(row, GitTreeRow::File { name, .. } if name == "node_modules")
+        ));
     }
 }
