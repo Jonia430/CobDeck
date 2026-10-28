@@ -97,8 +97,11 @@ Remote and local should behave the same; when adding a file/editor/Git/search fe
 ## Where to read more
 
 - `README.md` — user-facing feature list, build prerequisites, known limitations (Chinese, very detailed).
+- `docs/PRD.md` — the original product requirements (copied verbatim).
+- `docs/PRODUCT.md` — confirmed product intent, the native+SSH architecture decision, PRD mapping and the guardrails future refactors must preserve.
 - `docs/ARCHITECTURE.md` — crate boundaries, session data flow, resize ordering, SSH, thread model.
 - `docs/RESIZE.md` — why the single-actor design replaced snapshot replay, with the regression-test evidence.
 - `docs/MIGRATION.md` — Web→native capability map and the invariants inherited from the old implementation (layout, session metadata, agent heuristics, file/Git safety rules).
 - `docs/VSCODE-PARITY.md` — Explorer / editor / search / SCM alignment design, phase plan and REA evidence.
 - `docs/VSCODE-PARITY-TODO.md` — remaining Explorer / SCM / search / editor work, prioritized.
+- VS Code parity is a means, not the product goal: when a parity refactor would change the agent-centric remote workflow in `docs/PRODUCT.md`, stop and preserve the product intent.

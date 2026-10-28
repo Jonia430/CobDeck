@@ -1,6 +1,6 @@
 # VS Code 对齐待办事项
 
-更新于 2026-10-29。产品需求见 [PRD.md](PRD.md)；本文只记录 VS Code 对齐的实现待办，不改变 PRD 的产品目标。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
+更新于 2026-10-29。产品需求见 [PRD.md](PRD.md)，已确认的产品意图与架构取舍见 [PRODUCT.md](PRODUCT.md)；本文只记录实现待办，不改变 PRD 的产品目标。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
 
 ## 2026-10-29 已修复
 
@@ -87,3 +87,13 @@
 - [ ] 帧预算与回归基线：在 debug 构建中记录 render/layout/paint 耗时；为 2k+ Git 变更、10k diff 行、100k 文件树、20k 搜索结果建立手工或脚本基准，目标是拖动/滚动 60fps。
 - [ ] 大文件/长行视口：普通编辑器超过 5000 行、超长行、图片查看器的渲染边界、降级提示与内存上限。
 - [ ] 真实窗口自动化冒烟：把本次诊断用的 PowerShell 截图/点击/输入/拖动流程产品化为 `scripts/` 下的 smoke 脚本，覆盖 modal 输入、分界线拖动、GIT/SEARCH 和 diff。
+
+## P7：PRD 产品缺口（原生 + SSH）
+
+架构决策见 [PRODUCT.md](PRODUCT.md) 第 3 节：Linux Server / 浏览器 / WebSocket / REST / 服务端 Agent 管理已确认放弃，不作为待办。
+
+- [ ] **文件路径拖拽到终端/Agent 输入区**（PRD P2，参考产品缺失、需自研）：当前只有右键“插入路径”写入终端；FILES 拖拽用于移动/复制文件，不是把路径交给 Agent。
+- [ ] **Agent 状态粒度**：确认是否需要工具调用历史、token 消耗、等待确认明细；当前只有 OSC 7501/133 + 启发式状态。
+- [ ] **独立 Agent 对话/输入 pane**：确认终端 tab/pane 是否已满足 PRD 的“对话交互区”，还是需要专用输入区。
+- [ ] 文件内容全屏：已支持（PRD P2 已完成），保留验收。
+- [ ] 本地布局/会话恢复：已支持 `layouts.json` / `workspace-state.json`；跨设备同步按已确认架构不做。

@@ -2,7 +2,7 @@
 
 > 状态：设计稿（2026-10-28）
 >
-> 产品需求：[PRD.md](PRD.md)。本文只覆盖 Explorer / 编辑器 / 搜索 / SCM 的实现对齐，是达成 PRD 的手段，不是产品目标本身。
+> 产品需求：[PRD.md](PRD.md)；已确认的产品意图与架构取舍：[PRODUCT.md](PRODUCT.md)。本文只覆盖 Explorer / 编辑器 / 搜索 / SCM 的实现对齐，是达成 PRD 的手段，不是产品目标本身。
 >
 > 参考实现：VS Code 1.143.1，commit `e646868227c3e3a9e3f24277c8c7220be42c0be7`
 >
