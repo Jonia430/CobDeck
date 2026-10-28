@@ -83,7 +83,9 @@ Write-Host "cargo $($cargoArgs -join ' ')"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 if ($Run) {
-    $runArgs = @('run', '-p', 'cobdeck')
+    # The package also builds `cobdeck-demo`; name the binary explicitly so
+    # `cargo run` never has to guess.
+    $runArgs = @('run', '-p', 'cobdeck', '--bin', 'cobdeck')
     if ($Release) { $runArgs += '--release' }
     & cargo @runArgs
 }

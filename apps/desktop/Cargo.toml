@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+# `cobdeck-demo` is a second binary in this package; without a default,
+# `cargo run -p cobdeck` refuses to pick one.
+default-run = "cobdeck"
 
 [[bin]]
 name = "cobdeck"
