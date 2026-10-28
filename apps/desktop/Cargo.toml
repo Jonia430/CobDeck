@@ -27,6 +27,8 @@ cob-connections.workspace = true
 cob-secret.workspace = true
 cob-fs.workspace = true
 cob-git.workspace = true
+cob-scm.workspace = true
+cob-explorer.workspace = true
 cob-remote.workspace = true
 cob-search.workspace = true
 serde.workspace = true
@@ -37,6 +39,7 @@ env_logger.workspace = true
 async-channel.workspace = true
 tokio.workspace = true
 dirs.workspace = true
+notify.workspace = true
 gpui = { version = "0.2.2", default-features = false, features = ["windows-manifest"] }
 
 [build-dependencies]

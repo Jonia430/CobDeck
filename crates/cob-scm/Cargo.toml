@@ -1,0 +1,11 @@
+[package]
+name = "cob-scm"
+description = "Provider-neutral source-control view model: sections, resources, counts and selection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cob-git.workspace = true
+serde.workspace = true

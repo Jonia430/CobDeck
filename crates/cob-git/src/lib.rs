@@ -908,6 +908,7 @@ pub struct GitCommit {
     pub subject: String,
 }
 
+#[derive(Clone)]
 pub struct GitRepo {
     root: PathBuf,
 }

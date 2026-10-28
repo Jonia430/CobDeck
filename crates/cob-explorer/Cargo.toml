@@ -1,0 +1,7 @@
+[package]
+name = "cob-explorer"
+description = "Pure file-explorer model: lazy tree, sorting, filtering, selection and decorations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true

@@ -444,6 +444,24 @@ impl LocalFs {
         Ok(())
     }
 
+    /// Copy a file or directory tree to a new workspace-relative path. The
+    /// destination must not exist; callers handle conflict naming.
+    pub fn copy(&self, from: &str, to: &str) -> Result<(), FsError> {
+        let (from_path, source) = self.resolve_read(from)?;
+        let (to_path, target) = self.resolve_parent(to)?;
+        if from_path == to_path {
+            return Ok(());
+        }
+        if source.is_dir() && target.starts_with(&source) {
+            return Err(FsError::BadPath(to_path));
+        }
+        if target.exists() {
+            return Err(FsError::Exists(to_path));
+        }
+        copy_tree(&source, &target).map_err(FsError::from)?;
+        Ok(())
+    }
+
     pub fn delete(&self, relative: &str, recursive: bool) -> Result<(), FsError> {
         let (path, target) = self.resolve_read(relative)?;
         if path.is_empty() {
@@ -695,6 +713,26 @@ fn subsequence_penalty(haystack: &str, needle: &str) -> Option<usize> {
     Some(penalty)
 }
 
+fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
+    let metadata = fs::symlink_metadata(source)?;
+    if metadata.file_type().is_symlink() {
+        // Do not follow links. A link inside a copied directory can point
+        // outside the workspace, and copying its target would import data the
+        // user did not select.
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        fs::create_dir(target)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy_tree(&entry.path(), &target.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    fs::copy(source, target)?;
+    Ok(())
+}
+
 fn directory_has_children(path: &Path) -> bool {
     fs::read_dir(path)
         .map(|mut read| read.next().is_some())
@@ -897,6 +935,32 @@ mod tests {
         assert_eq!(hits[0].name, "main.rs");
         let hits = fs.find("rs", 10).unwrap();
         assert!(!hits.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn copy_file_and_directory_tree() {
+        let root = temp_dir("copy");
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        fs::write(root.join("src/a.txt"), "a").unwrap();
+        fs::write(root.join("src/nested/b.txt"), "b").unwrap();
+        let fs = LocalFs::new(&root).unwrap();
+
+        fs.copy("src", "src copy").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("src copy/a.txt")).unwrap(),
+            "a"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("src copy/nested/b.txt")).unwrap(),
+            "b"
+        );
+
+        assert!(matches!(
+            fs.copy("src", "src copy"),
+            Err(FsError::Exists(_))
+        ));
+        assert!(fs.copy("src", "src/inside").is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 
