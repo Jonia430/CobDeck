@@ -3360,6 +3360,7 @@ impl CobDeckApp {
 
         div()
             .absolute()
+            .occlude()
             .top_0()
             .left_0()
             .size_full()
@@ -5557,6 +5558,7 @@ impl CobDeckApp {
         let staged = pending.staged;
         div()
             .absolute()
+            .occlude()
             .top_0()
             .left_0()
             .size_full()
@@ -5661,6 +5663,7 @@ impl CobDeckApp {
         let target = pending.target_dir.clone();
         div()
             .absolute()
+            .occlude()
             .top_0()
             .left_0()
             .size_full()
@@ -13857,6 +13860,7 @@ impl CobDeckApp {
         div()
             .id("editor-fullscreen-panel")
             .absolute()
+            .occlude()
             .top_0()
             .left_0()
             .size_full()
@@ -17456,6 +17460,7 @@ impl CobDeckApp {
 
         div()
             .absolute()
+            .occlude()
             .top_0()
             .left_0()
             .size_full()
@@ -17622,6 +17627,7 @@ impl CobDeckApp {
             );
         div()
             .absolute()
+            .occlude()
             .top_0()
             .left_0()
             .size_full()
@@ -17714,6 +17720,7 @@ impl CobDeckApp {
         }
         div()
             .absolute()
+            .occlude()
             .top_0()
             .left_0()
             .size_full()
@@ -17805,6 +17812,7 @@ impl CobDeckApp {
         };
         div()
             .absolute()
+            .occlude()
             .top_0()
             .left_0()
             .size_full()
@@ -18005,6 +18013,7 @@ impl CobDeckApp {
 
         div()
             .absolute()
+            .occlude()
             .top_0()
             .left_0()
             .size_full()
@@ -18229,6 +18238,7 @@ impl CobDeckApp {
 
         div()
             .absolute()
+            .occlude()
             .top_0()
             .left_0()
             .size_full()
@@ -18246,6 +18256,7 @@ impl CobDeckApp {
         let input = state.input.clone();
         div()
             .absolute()
+            .occlude()
             .top_0()
             .left_0()
             .size_full()
@@ -18322,6 +18333,7 @@ impl CobDeckApp {
         };
         div()
             .absolute()
+            .occlude()
             .top_0()
             .left_0()
             .size_full()
@@ -18411,6 +18423,7 @@ impl CobDeckApp {
         let recent_section = self.workspace_recent_section(cx);
         div()
             .absolute()
+            .occlude()
             .top_0()
             .left_0()
             .size_full()
@@ -18511,6 +18524,7 @@ impl CobDeckApp {
             .unwrap_or_else(|| self.tr("this workspace", "此工作区").to_string());
         div()
             .absolute()
+            .occlude()
             .top_0()
             .left_0()
             .size_full()
