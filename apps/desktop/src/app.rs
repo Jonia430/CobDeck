@@ -1230,6 +1230,33 @@ enum GitTreeRow<'a> {
     },
 }
 
+/// One row of the virtualized SCM list. Keeping the rows owned (paths instead
+/// of `&GitFile`) lets the list render only the visible slice; the old code
+/// built an element for every changed path on every frame, which made resizing
+/// the editor janky in a repository with thousands of changes.
+enum GitPanelRow {
+    Section {
+        kind: ScmSectionKind,
+        count: usize,
+        empty: bool,
+        open: bool,
+    },
+    Empty,
+    Folder {
+        depth: usize,
+        name: String,
+        key: String,
+        count: usize,
+        collapsed: bool,
+    },
+    File {
+        section: ScmSectionKind,
+        depth: usize,
+        name: String,
+        path: String,
+    },
+}
+
 fn git_tree_rows<'a>(
     files: &[&'a GitFile],
     section: &str,
@@ -1455,6 +1482,13 @@ pub struct CobDeckApp {
     autosave_generation: u64,
     git: Option<GitRepo>,
     git_status: Option<GitStatus>,
+    /// Virtualized SCM list scroll position.
+    git_scroll: UniformListScrollHandle,
+    /// Cached flattened SCM rows. Dragging the editor splitter re-renders the
+    /// dock every frame; rebuilding a tree for thousands of paths on each
+    /// frame is what made resizing feel sluggish.
+    git_rows_revision: u64,
+    git_rows_cache: RefCell<(u64, Rc<Vec<GitPanelRow>>)>,
     quick_diff_marks: HashMap<String, Vec<QuickDiffMark>>,
     git_error: Option<String>,
     git_message: Entity<TextField>,
@@ -1670,6 +1704,9 @@ impl CobDeckApp {
             autosave_generation: 0,
             git: None,
             git_status: None,
+            git_scroll: UniformListScrollHandle::new(),
+            git_rows_revision: 1,
+            git_rows_cache: RefCell::new((0, Rc::new(Vec::new()))),
             quick_diff_marks: HashMap::new(),
             git_error: None,
             git_message,
@@ -4930,6 +4967,7 @@ impl CobDeckApp {
             }
             None => self.scm = ScmViewState::default(),
         }
+        self.git_rows_revision = self.git_rows_revision.wrapping_add(1);
     }
 
     /// Debounced refresh after an editor save. Several files can be saved in
@@ -12687,6 +12725,68 @@ impl CobDeckApp {
             .into_any_element()
     }
 
+    /// Render one row of the virtualized SCM list. Only the visible slice is
+    /// built each frame, which keeps dragging/resizing smooth even when the
+    /// repository has thousands of changed paths.
+    /// Render one row of the virtualized SCM list. Only the visible slice is
+    /// built each frame, which keeps dragging/resizing smooth even when the
+    /// repository has thousands of changed paths.
+    fn render_git_panel_row(&self, row: &GitPanelRow, cx: &mut Context<Self>) -> AnyElement {
+        match row {
+            GitPanelRow::Section {
+                kind,
+                count,
+                empty,
+                open,
+            } => self.git_section_header(*kind, *count, *empty, *open, cx),
+            GitPanelRow::Empty => div()
+                .h(px(24.0))
+                .px_3()
+                .flex()
+                .items_center()
+                .text_xs()
+                .text_color(rgba(theme::faint()))
+                .child(self.tr("No changes", "没有更改"))
+                .into_any_element(),
+            GitPanelRow::Folder {
+                depth,
+                name,
+                key,
+                count,
+                collapsed,
+            } => self.git_folder_row(*depth, name, key, *count, *collapsed, cx),
+            GitPanelRow::File {
+                section,
+                depth,
+                name,
+                path,
+            } => {
+                let file = self
+                    .git_status
+                    .as_ref()
+                    .and_then(|status| status.files.iter().find(|file| &file.path == path))
+                    .cloned();
+                let Some(file) = file else {
+                    return div().h(px(24.0)).into_any_element();
+                };
+                let ordered: Vec<String> = self
+                    .scm
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.section(*section))
+                    .map(|section| {
+                        section
+                            .resources
+                            .iter()
+                            .map(|resource| resource.path.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.git_file_row(&file, *section, *depth, name, &ordered, cx)
+            }
+        }
+    }
+
     fn git_section_header(
         &self,
         kind: ScmSectionKind,
@@ -12709,8 +12809,8 @@ impl CobDeckApp {
         let id = kind.id();
         div()
             .id(SharedString::from(format!("git-section-{id}")))
+            .h(px(24.0))
             .px_2()
-            .py_1()
             .flex()
             .items_center()
             .gap_1()
@@ -12720,6 +12820,7 @@ impl CobDeckApp {
             .hover(|style| style.bg(rgba(theme::hover())))
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 this.scm.toggle_section(kind);
+                this.git_rows_revision = this.git_rows_revision.wrapping_add(1);
                 cx.notify();
             }))
             .child(div().w(px(12.0)).child(if open { "▾" } else { "▸" }))
@@ -12773,7 +12874,7 @@ impl CobDeckApp {
             .id(SharedString::from(format!("git-{section}-{}", file.path)))
             .pl(px(8.0 + depth as f32 * 14.0))
             .pr_2()
-            .h(px(22.0))
+            .h(px(24.0))
             .flex()
             .items_center()
             .gap_1()
@@ -13008,7 +13109,7 @@ impl CobDeckApp {
             .id(SharedString::from(format!("git-tree-{key}")))
             .pl(px(6.0 + depth as f32 * 14.0))
             .pr_2()
-            .h(px(22.0))
+            .h(px(24.0))
             .flex()
             .items_center()
             .gap_1()
@@ -13018,6 +13119,7 @@ impl CobDeckApp {
                 if !this.git_tree_collapsed.remove(&key_for_click) {
                     this.git_tree_collapsed.insert(key_for_click.clone());
                 }
+                this.git_rows_revision = this.git_rows_revision.wrapping_add(1);
                 cx.notify();
             }))
             .child(
@@ -13173,6 +13275,7 @@ impl CobDeckApp {
                     .hover(|style| style.text_color(rgba(theme::text())))
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.git_tree_view = !this.git_tree_view;
+                        this.git_rows_revision = this.git_rows_revision.wrapping_add(1);
                         cx.notify();
                     }))
                     .child(if tree_view {
@@ -13411,63 +13514,94 @@ impl CobDeckApp {
             }
         }
 
-        let mut changes: Vec<AnyElement> = Vec::new();
-        changes.extend(branches);
-
-        for section in &sections {
-            let kind = section.kind;
-            let open = !self.scm.is_collapsed(kind);
-            let files: Vec<&GitFile> = section
-                .resources
-                .iter()
-                .filter_map(|resource| file_by_path.get(resource.path.as_str()).copied())
-                .collect();
-            let ordered: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
-
-            changes.push(self.git_section_header(
-                kind,
-                section.count(),
-                files.is_empty(),
-                open,
-                cx,
-            ));
-            if !open {
-                continue;
-            }
-            if files.is_empty() {
-                changes.push(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .text_xs()
-                        .text_color(rgba(theme::faint()))
-                        .child(self.tr("No changes", "没有更改"))
-                        .into_any_element(),
-                );
-                continue;
-            }
-            if tree_view {
-                for row in git_tree_rows(&files, kind.id(), &self.git_tree_collapsed) {
-                    match row {
-                        GitTreeRow::Dir {
-                            depth,
-                            name,
-                            key,
-                            count,
-                            collapsed,
-                        } => changes
-                            .push(self.git_folder_row(depth, &name, &key, count, collapsed, cx)),
-                        GitTreeRow::File { depth, name, file } => {
-                            changes.push(self.git_file_row(file, kind, depth, &name, &ordered, cx));
+        // Flatten the sections into owned rows. `uniform_list` below only
+        // renders the visible slice, and the flattened model is cached until
+        // the status/tree/collapse state changes, so resizing the editor does
+        // not rebuild a tree for thousands of paths on every frame.
+        let revision = self.git_rows_revision;
+        let cached = {
+            let cache = self.git_rows_cache.borrow();
+            (cache.0 == revision).then(|| cache.1.clone())
+        };
+        let rows = match cached {
+            Some(rows) => rows,
+            None => {
+                let mut rows: Vec<GitPanelRow> = Vec::new();
+                for section in &sections {
+                    let kind = section.kind;
+                    let open = !self.scm.is_collapsed(kind);
+                    let files: Vec<&GitFile> = section
+                        .resources
+                        .iter()
+                        .filter_map(|resource| file_by_path.get(resource.path.as_str()).copied())
+                        .collect();
+                    rows.push(GitPanelRow::Section {
+                        kind,
+                        count: section.count(),
+                        empty: files.is_empty(),
+                        open,
+                    });
+                    if !open {
+                        continue;
+                    }
+                    if files.is_empty() {
+                        rows.push(GitPanelRow::Empty);
+                        continue;
+                    }
+                    if tree_view {
+                        for row in git_tree_rows(&files, kind.id(), &self.git_tree_collapsed) {
+                            match row {
+                                GitTreeRow::Dir {
+                                    depth,
+                                    name,
+                                    key,
+                                    count,
+                                    collapsed,
+                                } => rows.push(GitPanelRow::Folder {
+                                    depth,
+                                    name,
+                                    key,
+                                    count,
+                                    collapsed,
+                                }),
+                                GitTreeRow::File { depth, name, file } => {
+                                    rows.push(GitPanelRow::File {
+                                        section: kind,
+                                        depth,
+                                        name,
+                                        path: file.path.clone(),
+                                    })
+                                }
+                            }
+                        }
+                    } else {
+                        for file in files {
+                            rows.push(GitPanelRow::File {
+                                section: kind,
+                                depth: 0,
+                                name: file.path.clone(),
+                                path: file.path.clone(),
+                            });
                         }
                     }
                 }
-            } else {
-                for &file in &files {
-                    changes.push(self.git_file_row(file, kind, 0, &file.path, &ordered, cx));
+                let rows = Rc::new(rows);
+                *self.git_rows_cache.borrow_mut() = (revision, rows.clone());
+                rows
+            }
+        };
+        let row_count = rows.len();
+        let processor = cx.processor(move |this, range: Range<usize>, _window, cx| {
+            let mut items = Vec::with_capacity(range.len());
+            for index in range {
+                if let Some(row) = rows.get(index) {
+                    items.push(this.render_git_panel_row(row, cx));
+                } else {
+                    items.push(div().h(px(24.0)).into_any_element());
                 }
             }
-        }
+            items
+        });
 
         let mut graph_rows: Vec<AnyElement> = Vec::new();
         if self.git_log.is_empty() {
@@ -13772,15 +13906,24 @@ impl CobDeckApp {
                             ),
                     ),
             )
+            .when(self.show_branches && !branches.is_empty(), |this| {
+                this.child(
+                    div()
+                        .id("git-branches")
+                        .flex_shrink_0()
+                        .max_h(px(220.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .children(branches),
+                )
+            })
             .child(
-                div()
-                    .id("git-scroll")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .children(changes),
+                div().id("git-scroll").flex_1().min_h(px(0.0)).child(
+                    uniform_list("git-rows", row_count, processor)
+                        .size_full()
+                        .track_scroll(self.git_scroll.clone()),
+                ),
             )
             .child(graph_header)
             .when(graph_open, |this| {

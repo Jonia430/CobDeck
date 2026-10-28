@@ -2,6 +2,13 @@
 
 更新于 2026-10-29。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
 
+## 2026-10-29 已修复
+
+- 编辑器与 shell 之间的分界线在 Git diff 视图下可以拖动：拖动监听移到根视图，编辑器 panel 固定宽度并补 `min_w(0)`。
+- 弹窗点击穿透：所有全屏 modal、右键菜单和全屏编辑器加 `occlude()`；添加工作区输入框不再被底层终端抢焦点。
+- `run.ps1`：`apps/desktop` 增加 `default-run`，并在 `build.ps1 -Run` 显式 `--bin cobdeck`。
+- GIT 变更列表改用 `uniform_list`，只渲染可见行；扁平化行模型按 revision 缓存，拖动/缩放时不再每帧重建数千行。
+
 ## P0：跨层基础
 
 - [ ] `FilesService`：统一 Local/Remote 的 list/stat/read/write 与 create/rename/delete/copy。
@@ -23,7 +30,7 @@
 - [x] 树内排序/过滤 UI（排序循环按钮、隐藏文件开关、文件名过滤框）。
 - [x] Reveal in Explorer：`ExplorerState::reveal` + 自动展开祖先；`explorer.autoReveal` 可开关。
 - [ ] 文件嵌套（file nesting）与自定义 badge 规则。
-- [ ] 大仓库实测：100k 文件滚动帧率、展开耗时、选择批量操作的响应。
+- [ ] 大仓库实测：100k 文件滚动帧率、展开耗时、选择批量操作的响应（性能基线与虚拟化见 P6）。
 - [ ] 系统剪贴板（Windows CF_HDROP）：支持从 CobDeck 复制文件到 Explorer/其他应用。
 - [ ] 回收站删除链路真实窗口验收：自动化进程里 `trash` crate 未生成回收站条目；需在 CobDeck GUI 中删除→检查回收站→Ctrl+Z 还原。
 
@@ -59,7 +66,7 @@
 - [x] 外部修改检测：干净文件自动 reload，dirty 文件显示 Reload / Keep / Overwrite，删除后 orphan。
 - [x] 按 workspace 恢复 open editors / active file / 光标位置（`workspace-state.json`）。
 - [x] find/replace 的 preserve case（`AB`）与 regex capture 替换。
-- [ ] 大文件/长行/图片的视口渲染与性能边界。
+- [ ] 大文件/长行/图片的视口渲染与性能边界（统一行模型与虚拟化见 P6）。
 - [ ] diff 编辑器的 staged 侧 undo、错误恢复与冲突提示。
 
 ## P5：验证与文档
@@ -68,3 +75,15 @@
 - [x] 远程 e2e：SFTP 测试覆盖递归复制、递归删除、编码/EOL 往返与 etag 冲突。
 - [x] `cargo clippy --workspace --all-targets`：已补装 clippy 组件并运行；无 error，剩余为既有风格 warning。
 - [x] 更新 README 的已知限制；macOS 回收站 restore 在 `LocalFs::restore_from_trash` 返回明确的 Unsupported，README 已写明。
+
+## P6：渲染性能与渲染架构
+
+- [ ] 统一编辑器内容行模型并虚拟化：
+  - 普通编辑器目前按行构建（`take(5000)`），拖动/滚动时仍会重建大量行元素；改为扁平行模型 + `uniform_list`/视口渲染，保留光标、行号、find 高亮和 IME。
+  - Git diff 目前一次性构建所有 hunk 行与 gap（`render_diff_body`）；把 diff 行、展开的 gap 行扁平化为统一行模型并虚拟化，同时把 `diff_focus_hunk` 和滚动定位迁移到扁平索引。
+  - SEARCH 结果目前非虚拟化（最多 `maxResults` 行）；分组树扁平化后使用 `uniform_list`。
+  - GIT 主列表已虚拟化并缓存行模型；如 branch/graph/stash 数量继续增长，也纳入同一行模型。
+- [ ] 渲染隔离：把编辑器内容、GIT/SEARCH 面板等重内容放进独立 Entity view，宽度变化只触发布局而不是整棵根视图重建；避免拖动分界线时重跑所有面板的构建逻辑。
+- [ ] 帧预算与回归基线：在 debug 构建中记录 render/layout/paint 耗时；为 2k+ Git 变更、10k diff 行、100k 文件树、20k 搜索结果建立手工或脚本基准，目标是拖动/滚动 60fps。
+- [ ] 大文件/长行视口：普通编辑器超过 5000 行、超长行、图片查看器的渲染边界、降级提示与内存上限。
+- [ ] 真实窗口自动化冒烟：把本次诊断用的 PowerShell 截图/点击/输入/拖动流程产品化为 `scripts/` 下的 smoke 脚本，覆盖 modal 输入、分界线拖动、GIT/SEARCH 和 diff。

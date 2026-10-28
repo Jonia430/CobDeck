@@ -1004,6 +1004,8 @@ pub struct SearchMatch {
 - [x] 远程搜索替换：SFTP 逐文件读改写，带 etag 校验；远程 context lines 明确降级。
 - [x] Editor：hot exit、编码/BOM/EOL 保留、preview tab、外部修改检测与 orphan、按 workspace 恢复、find preserve case/regex capture。
 - [x] FILES：排序/过滤/隐藏文件 UI、Reveal、移动同名冲突（覆盖/取消/保留两者）、远程目录复制/递归删除、窗口焦点刷新。
+- [x] 2026-10-29：GIT 变更列表 `uniform_list` 虚拟化 + 行模型按 revision 缓存；编辑器分界线拖动提升到根视图并固定 panel 宽度；所有 modal/右键菜单/全屏编辑器加 `occlude()`，修复点击穿透和输入框失焦；`cargo run -p cobdeck` 增加 `default-run`。
+- [ ] 渲染性能重构（P6）：普通编辑器行、diff 行、SEARCH 结果统一为可虚拟化的行模型；编辑器/GIT/SEARCH 内容拆成独立 Entity view；建立 2k Git 变更 / 10k diff / 100k 文件树基准。
 - [ ] 仍未完成：FilesService 统一门面、`app.rs` 拆分、file nesting、系统剪贴板 CF_HDROP、大仓库性能实测、多仓库/worktree/timeline、diff staged 侧 undo、GUI 冒烟。
 
 ### Phase 0 验收
