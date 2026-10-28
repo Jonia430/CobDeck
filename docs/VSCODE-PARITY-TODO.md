@@ -1,6 +1,6 @@
 # VS Code 对齐待办事项
 
-更新于 2026-10-29。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
+更新于 2026-10-29。产品需求见 [PRD.md](PRD.md)；本文只记录 VS Code 对齐的实现待办，不改变 PRD 的产品目标。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
 
 ## 2026-10-29 已修复
 

@@ -3,6 +3,8 @@
 > 一个原生、GPU 加速的伪终端工作台。可以开本地 shell，也可以直接 SSH 到远程服务器；每个会话只有**一个**终端状态机，AI 输出再快、窗口随便拖，也不会重复或错乱。
 >
 > 从旧版升级：首次启动会把旧配置目录 `hive-deck` 复制到 `cobdeck`（便携模式 `.hive-deck` → `.cobdeck`），旧目录保留不动；已保存的 SSH 密码仍可解密。
+>
+> 产品目标见 [docs/PRD.md](docs/PRD.md)：让 Windows 用户在一个原生工作台里使用远程 Linux 上的 AI Agent 编程。本文描述的是当前实现形态，架构取舍以 PRD 和 [docs/MIGRATION.md](docs/MIGRATION.md) 为准。
 
 ![CobDeck overview](docs/overview.png)
 
