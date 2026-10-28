@@ -27,12 +27,25 @@ pub struct SearchOptions {
     pub case_sensitive: bool,
     pub regex: bool,
     pub whole_word: bool,
+    /// Fold case only when the query contains no uppercase character.
+    pub smart_case: bool,
     pub hidden: bool,
+    /// Maximum number of matches returned; `0` means unlimited.
     pub limit: usize,
     pub timeout_ms: u64,
     pub max_files: usize,
     /// Extra gitignore-style exclude globs supplied by settings.
     pub exclude: Vec<String>,
+    /// Search-specific include globs. Empty means every file.
+    pub include: Vec<String>,
+    /// Keep the case pattern of the matched text when replacing.
+    pub preserve_case: bool,
+    /// Context lines included before and after each match.
+    pub context_lines: usize,
+    /// Let a regex span line breaks.
+    pub multiline: bool,
+    /// Apply `.gitignore`/`.ignore` rules.
+    pub use_gitignore: bool,
 }
 
 impl Default for SearchOptions {
@@ -41,12 +54,25 @@ impl Default for SearchOptions {
             case_sensitive: false,
             regex: false,
             whole_word: false,
+            smart_case: false,
             hidden: false,
             limit: 100,
             timeout_ms: 2000,
             max_files: 5000,
             exclude: Vec::new(),
+            include: Vec::new(),
+            preserve_case: false,
+            context_lines: 0,
+            multiline: false,
+            use_gitignore: true,
         }
+    }
+}
+
+impl SearchOptions {
+    /// Case sensitivity after applying smart case.
+    pub fn effective_case_sensitive(&self, query: &str) -> bool {
+        self.case_sensitive || (self.smart_case && query.chars().any(char::is_uppercase))
     }
 }
 
@@ -61,6 +87,32 @@ pub struct SearchHit {
     /// Absolute byte range of the match in the file.
     pub start: usize,
     pub end: usize,
+    pub context_before: Vec<String>,
+    pub context_after: Vec<String>,
+}
+
+/// Matches grouped by file, in the order files were first seen. The UI renders
+/// one collapsible node per entry and shows `matches.len()`.
+#[derive(Clone, Debug)]
+pub struct SearchFileResult {
+    pub path: String,
+    pub matches: Vec<SearchHit>,
+    pub truncated: bool,
+}
+
+pub fn group_hits(hits: &[SearchHit]) -> Vec<SearchFileResult> {
+    let mut grouped: Vec<SearchFileResult> = Vec::new();
+    for hit in hits {
+        match grouped.iter_mut().find(|group| group.path == hit.path) {
+            Some(group) => group.matches.push(hit.clone()),
+            None => grouped.push(SearchFileResult {
+                path: hit.path.clone(),
+                matches: vec![hit.clone()],
+                truncated: false,
+            }),
+        }
+    }
+    grouped
 }
 
 #[derive(Clone, Debug)]
@@ -113,8 +165,12 @@ pub fn search(
     let root =
         fs::canonicalize(root.as_ref()).map_err(|error| SearchError::BadRoot(error.to_string()))?;
     let matcher = build_matcher(query, options)?;
-    let limit = options.limit.clamp(1, 200);
-    let timeout = std::time::Duration::from_millis(options.timeout_ms.clamp(100, 10_000));
+    let limit = if options.limit == 0 {
+        usize::MAX
+    } else {
+        options.limit.min(20_000)
+    };
+    let timeout = std::time::Duration::from_millis(options.timeout_ms.clamp(100, 60_000));
     let builder = build_walker(&root, options);
     for entry in builder.build().flatten() {
         if started.elapsed() >= timeout {
@@ -144,45 +200,92 @@ pub fn search(
             response.files_skipped += 1;
             continue;
         };
-        if looks_binary(&bytes) {
+        if is_binary(&bytes) {
             response.files_skipped += 1;
             continue;
         }
         response.files_scanned += 1;
-        let text = String::from_utf8_lossy(&bytes);
+        // Decode and normalize exactly like `cob_fs::read_file`, so the byte
+        // offsets returned here are valid for the editor buffer that Replace
+        // reads back.
+        let text = cob_fs::decode_text(&bytes, cob_fs::detect_encoding(&bytes));
         let relative = path
             .strip_prefix(&root)
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        let mut line_offset = 0usize;
-        for (line_index, raw_line) in text.split('\n').enumerate() {
-            if started.elapsed() >= timeout {
-                response.timed_out = true;
-                break;
-            }
-            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-            for matched in matcher.find_iter(line) {
+        let lines: Vec<&str> = text.split('\n').collect();
+        let context = options.context_lines.min(20);
+
+        if options.multiline {
+            // Multiline regexes are matched against the whole file. The byte
+            // offsets map back to 1-based lines and columns for the UI.
+            for matched in matcher.find_iter(&text) {
                 if response.hits.len() >= limit {
                     response.truncated = true;
                     break;
                 }
+                let (line_index, column) = line_column_at(&text, matched.start());
+                let (end_line_index, _) =
+                    line_column_at(&text, matched.end().saturating_sub(1).max(matched.start()));
+                let line = lines
+                    .get(line_index)
+                    .map(|line| line.strip_suffix('\r').unwrap_or(line))
+                    .unwrap_or("");
+                let line_start = text[..matched.start()]
+                    .rfind('\n')
+                    .map(|index| index + 1)
+                    .unwrap_or(0);
+                let local_start = matched.start().saturating_sub(line_start);
+                let local_len =
+                    (matched.end() - matched.start()).min(line.len().saturating_sub(local_start));
                 let (preview, match_start, match_len) =
-                    preview_window(line, matched.start(), matched.end() - matched.start());
+                    preview_window(line, local_start.min(line.len()), local_len);
                 response.hits.push(SearchHit {
                     path: relative.clone(),
                     line: line_index + 1,
-                    column: line[..matched.start()].chars().count() + 1,
+                    column,
                     preview,
                     match_start,
                     match_len,
-                    start: line_offset + matched.start(),
-                    end: line_offset + matched.end(),
+                    start: matched.start(),
+                    end: matched.end(),
+                    context_before: context_lines(&lines, line_index, context, true),
+                    context_after: context_lines(&lines, end_line_index, context, false),
                 });
             }
-            line_offset += raw_line.len() + 1;
-            if response.truncated {
-                break;
+        } else {
+            let mut line_offset = 0usize;
+            for (line_index, raw_line) in text.split('\n').enumerate() {
+                if started.elapsed() >= timeout {
+                    response.timed_out = true;
+                    break;
+                }
+                let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                for matched in matcher.find_iter(line) {
+                    if response.hits.len() >= limit {
+                        response.truncated = true;
+                        break;
+                    }
+                    let (preview, match_start, match_len) =
+                        preview_window(line, matched.start(), matched.end() - matched.start());
+                    response.hits.push(SearchHit {
+                        path: relative.clone(),
+                        line: line_index + 1,
+                        column: line[..matched.start()].chars().count() + 1,
+                        preview,
+                        match_start,
+                        match_len,
+                        start: line_offset + matched.start(),
+                        end: line_offset + matched.end(),
+                        context_before: context_lines(&lines, line_index, context, true),
+                        context_after: context_lines(&lines, line_index, context, false),
+                    });
+                }
+                line_offset += raw_line.len() + 1;
+                if response.truncated {
+                    break;
+                }
             }
         }
         if response.truncated || response.timed_out {
@@ -197,10 +300,10 @@ fn build_walker(root: &Path, options: &SearchOptions) -> ignore::WalkBuilder {
     let mut builder = ignore::WalkBuilder::new(root);
     builder
         .hidden(!options.hidden)
-        .ignore(false)
-        .git_ignore(true)
+        .ignore(options.use_gitignore)
+        .git_ignore(options.use_gitignore)
         .git_global(false)
-        .git_exclude(true)
+        .git_exclude(options.use_gitignore)
         .parents(false)
         .require_git(false)
         .ignore_case_insensitive(cfg!(windows))
@@ -220,16 +323,77 @@ fn build_walker(root: &Path, options: &SearchOptions) -> ignore::WalkBuilder {
         }
         true
     });
-    if !options.exclude.is_empty() {
+    if !options.include.is_empty() || !options.exclude.is_empty() {
         let mut overrides = ignore::overrides::OverrideBuilder::new(root);
+        // `ignore` treats a plain pattern as a whitelist and a leading `!` as
+        // an exclusion. Includes must be added first so a later exclude wins.
+        for pattern in &options.include {
+            for expanded in expand_search_glob(pattern) {
+                let _ = overrides.add(&expanded);
+            }
+        }
         for pattern in &options.exclude {
-            let _ = overrides.add(&format!("!{pattern}"));
+            for expanded in expand_search_glob(pattern) {
+                let _ = overrides.add(&format!("!{expanded}"));
+            }
         }
         if let Ok(overrides) = overrides.build() {
             builder.overrides(overrides);
         }
     }
     builder
+}
+
+/// Expand a VS Code search glob the way `QueryBuilder` does: `foo` becomes
+/// `**/foo/**` and `**/foo`, `.js` becomes `*.js`, and an existing glob with a
+/// slash or leading `**` is kept. Paths in includes are workspace-relative.
+fn expand_search_glob(pattern: &str) -> Vec<String> {
+    let pattern = pattern.trim().replace('\\', "/");
+    if pattern.is_empty() {
+        return Vec::new();
+    }
+    let pattern = pattern.strip_prefix("./").unwrap_or(&pattern).to_string();
+    if pattern.contains('/') || pattern.starts_with("**") {
+        return vec![pattern];
+    }
+    if pattern.starts_with("*.") {
+        return vec![format!("**/{pattern}")];
+    }
+    if pattern.starts_with('.') {
+        return vec![format!("**/*{pattern}")];
+    }
+    vec![format!("**/{pattern}/**"), format!("**/{pattern}")]
+}
+
+fn line_column_at(text: &str, offset: usize) -> (usize, usize) {
+    let before = &text[..offset.min(text.len())];
+    let line = before.matches('\n').count();
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map(|line| line.chars().count() + 1)
+        .unwrap_or(1);
+    (line, column)
+}
+
+fn context_lines(lines: &[&str], line_index: usize, count: usize, before: bool) -> Vec<String> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let strip = |line: &str| line.strip_suffix('\r').unwrap_or(line).to_string();
+    if before {
+        let start = line_index.saturating_sub(count);
+        lines[start..line_index]
+            .iter()
+            .map(|line| strip(line))
+            .collect()
+    } else {
+        let end = (line_index + 1 + count).min(lines.len());
+        lines[(line_index + 1).min(lines.len())..end]
+            .iter()
+            .map(|line| strip(line))
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -240,6 +404,18 @@ pub struct ReplaceOutcome {
     pub truncated: bool,
     pub timed_out: bool,
     pub errors: Vec<String>,
+    /// Original content of each changed file, for a one-step undo. Encoding
+    /// and line endings are kept so undo does not rewrite a UTF-16/CRLF file
+    /// as UTF-8/LF.
+    pub previous: Vec<ReplacePrevious>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReplacePrevious {
+    pub path: String,
+    pub text: String,
+    pub encoding: cob_fs::TextEncoding,
+    pub eol: cob_fs::LineEnding,
 }
 
 /// Replace every match below `root`, honoring the same ignore rules as
@@ -291,23 +467,19 @@ pub fn replace_all(
             outcome.files_skipped += 1;
             continue;
         };
-        if looks_binary(&bytes) {
+        if is_binary(&bytes) {
             outcome.files_skipped += 1;
             continue;
         }
-        let text = String::from_utf8_lossy(&bytes);
+        let encoding = cob_fs::detect_encoding(&bytes);
+        let eol = cob_fs::detect_eol(&bytes, encoding);
+        let text = cob_fs::decode_text(&bytes, encoding);
         if !matcher.is_match(&text) {
             continue;
         }
-        let replaced = if options.regex {
-            matcher.replace_all(&text, replacement).into_owned()
-        } else {
-            matcher
-                .replace_all(&text, regex::NoExpand(replacement))
-                .into_owned()
-        };
-        let count = matcher.find_iter(&text).count();
-        if let Err(error) = fs::write(path, replaced.as_bytes()) {
+        let (replaced, count) = replace_with_options(&text, &matcher, replacement, options);
+        let encoded = cob_fs::encode_text(&replaced, encoding, eol);
+        if let Err(error) = fs::write(path, encoded) {
             outcome.errors.push(format!("{}: {error}", path.display()));
             continue;
         }
@@ -317,6 +489,12 @@ pub fn replace_all(
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
+        outcome.previous.push(ReplacePrevious {
+            path: relative.clone(),
+            text,
+            encoding,
+            eol,
+        });
         outcome.changed_paths.push(relative);
     }
     Ok(outcome)
@@ -337,7 +515,8 @@ pub fn replace_at(
         .find_at(text, start)
         .filter(|matched| matched.start() == start && matched.end() == end)
         .ok_or_else(|| SearchError::Stale("the match moved; run the search again".to_string()))?;
-    let replacement = if options.regex {
+    let original = &text[start..end];
+    let expanded = if options.regex {
         let captures = matcher
             .captures_at(text, matched.start())
             .filter(|captures| {
@@ -354,9 +533,157 @@ pub fn replace_at(
     } else {
         replacement.to_string()
     };
+    let replacement = apply_replacement_case(original, &expanded, options.preserve_case);
     let mut output = text.to_string();
     output.replace_range(start..end, &replacement);
     Ok(output)
+}
+
+/// First match range in `text`, for callers that have a line preview but not a
+/// byte offset (remote grep results).
+pub fn find_first_match(
+    text: &str,
+    query: &str,
+    options: &SearchOptions,
+) -> Result<Option<(usize, usize)>, SearchError> {
+    if query.trim().is_empty() {
+        return Ok(None);
+    }
+    let matcher = build_matcher(query, options)?;
+    Ok(matcher
+        .find(text)
+        .map(|matched| (matched.start(), matched.end())))
+}
+
+/// Replace every match in an in-memory buffer. Used by the editor's
+/// find/replace bar so regex captures and preserve case behave exactly like
+/// workspace-wide Replace All.
+pub fn replace_all_in_text(
+    text: &str,
+    query: &str,
+    replacement: &str,
+    options: &SearchOptions,
+) -> Result<(String, usize), SearchError> {
+    if query.trim().is_empty() {
+        return Ok((text.to_string(), 0));
+    }
+    let matcher = build_matcher(query, options)?;
+    Ok(replace_with_options(text, &matcher, replacement, options))
+}
+
+fn replace_with_options(
+    text: &str,
+    matcher: &Regex,
+    replacement: &str,
+    options: &SearchOptions,
+) -> (String, usize) {
+    let mut output = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut count = 0;
+    for captures in matcher.captures_iter(text) {
+        let Some(whole) = captures.get(0) else {
+            continue;
+        };
+        output.push_str(&text[last..whole.start()]);
+        let expanded = if options.regex {
+            let mut expanded = String::new();
+            captures.expand(replacement, &mut expanded);
+            expanded
+        } else {
+            replacement.to_string()
+        };
+        output.push_str(&apply_replacement_case(
+            whole.as_str(),
+            &expanded,
+            options.preserve_case,
+        ));
+        last = whole.end();
+        count += 1;
+    }
+    output.push_str(&text[last..]);
+    (output, count)
+}
+
+/// Apply `\n`, `\t`, `\u`, `\l`, `\U`, `\L`, `\E` and `\\` the way VS Code's
+/// `ReplacePattern` does.
+fn expand_case_escapes(replacement: &str) -> (String, bool) {
+    let mut output = String::with_capacity(replacement.len());
+    let mut chars = replacement.chars().peekable();
+    let mut mode: Option<bool> = None;
+    let mut explicit = false;
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            match mode {
+                Some(true) => output.extend(ch.to_uppercase()),
+                Some(false) => output.extend(ch.to_lowercase()),
+                None => output.push(ch),
+            }
+            continue;
+        }
+        let Some(escaped) = chars.next() else {
+            output.push('\\');
+            break;
+        };
+        match escaped {
+            'n' => output.push('\n'),
+            't' => output.push('\t'),
+            '\\' => output.push('\\'),
+            'u' => {
+                explicit = true;
+                if let Some(next) = chars.next() {
+                    output.extend(next.to_uppercase());
+                }
+            }
+            'l' => {
+                explicit = true;
+                if let Some(next) = chars.next() {
+                    output.extend(next.to_lowercase());
+                }
+            }
+            'U' => {
+                explicit = true;
+                mode = Some(true);
+            }
+            'L' => {
+                explicit = true;
+                mode = Some(false);
+            }
+            'E' => {
+                explicit = true;
+                mode = None;
+            }
+            other => output.push(other),
+        }
+    }
+    (output, explicit)
+}
+
+fn apply_replacement_case(original: &str, replacement: &str, preserve: bool) -> String {
+    let (expanded, explicit) = expand_case_escapes(replacement);
+    if !preserve || explicit || original.is_empty() {
+        return expanded;
+    }
+    if original.chars().all(|ch| !ch.is_lowercase()) {
+        if original.chars().any(char::is_uppercase) {
+            return expanded.to_uppercase();
+        }
+        return expanded;
+    }
+    if original.chars().all(|ch| !ch.is_uppercase()) {
+        return expanded.to_lowercase();
+    }
+    let mut chars = original.chars();
+    let first = chars.next().unwrap_or_default();
+    if first.is_uppercase() && chars.all(|ch| !ch.is_uppercase()) {
+        let mut output = String::with_capacity(expanded.len());
+        let mut inner = expanded.chars();
+        if let Some(first) = inner.next() {
+            output.extend(first.to_uppercase());
+            output.extend(inner);
+        }
+        return output;
+    }
+    expanded
 }
 
 fn build_matcher(query: &str, options: &SearchOptions) -> Result<Regex, SearchError> {
@@ -371,7 +698,8 @@ fn build_matcher(query: &str, options: &SearchOptions) -> Result<Regex, SearchEr
         pattern
     };
     RegexBuilder::new(&pattern)
-        .case_insensitive(!options.case_sensitive)
+        .case_insensitive(!options.effective_case_sensitive(query))
+        .dot_matches_new_line(options.multiline)
         .size_limit(2 * 1024 * 1024)
         .build()
         .map_err(|error| SearchError::BadRegex(error.to_string()))
@@ -386,6 +714,16 @@ fn preview_window(line: &str, start: usize, len: usize) -> (String, usize, usize
     let to = (end_char + context).min(chars.len());
     let preview: String = chars[from..to].iter().collect();
     (preview, start_char - from, end_char - start_char)
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    let encoding = cob_fs::detect_encoding(bytes);
+    match encoding {
+        cob_fs::TextEncoding::Utf8 | cob_fs::TextEncoding::Utf8Bom => looks_binary(bytes),
+        cob_fs::TextEncoding::Utf16Le | cob_fs::TextEncoding::Utf16Be => {
+            looks_binary(cob_fs::decode_text(bytes, encoding).as_bytes())
+        }
+    }
 }
 
 fn looks_binary(bytes: &[u8]) -> bool {
@@ -518,6 +856,178 @@ mod tests {
             replace_at("cat\ncat dog\n", 0, 1, "cat", "dog", &options),
             Err(SearchError::Stale(_))
         ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn include_globs_restrict_matches() {
+        let root = temp_dir("include");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/a.rs"), "needle\n").unwrap();
+        fs::write(root.join("src/b.txt"), "needle\n").unwrap();
+        let mut options = SearchOptions::default();
+        options.include = vec!["*.rs".to_string()];
+        let response = search(&root, "needle", &options).unwrap();
+        assert_eq!(response.hits.len(), 1);
+        assert_eq!(response.hits[0].path, "src/a.rs");
+
+        options.include = vec!["src".to_string()];
+        let response = search(&root, "needle", &options).unwrap();
+        assert_eq!(response.hits.len(), 2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn smart_case_only_folds_lowercase_queries() {
+        let root = temp_dir("smart-case");
+        fs::write(root.join("a.txt"), "Hello\nhello\n").unwrap();
+        let mut options = SearchOptions {
+            smart_case: true,
+            ..SearchOptions::default()
+        };
+        assert_eq!(search(&root, "hello", &options).unwrap().hits.len(), 2);
+        assert_eq!(search(&root, "Hello", &options).unwrap().hits.len(), 1);
+        options.case_sensitive = true;
+        assert_eq!(search(&root, "hello", &options).unwrap().hits.len(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multiline_regex_and_context_lines() {
+        let root = temp_dir("multiline");
+        fs::write(root.join("a.txt"), "before\nstart\nmiddle\nend\nafter\n").unwrap();
+        let mut options = SearchOptions {
+            regex: true,
+            multiline: true,
+            context_lines: 1,
+            ..SearchOptions::default()
+        };
+        let response = search(&root, r"start\nmiddle", &options).unwrap();
+        assert_eq!(response.hits.len(), 1);
+        let hit = &response.hits[0];
+        assert_eq!(hit.line, 2);
+        assert_eq!(hit.context_before, vec!["before".to_string()]);
+        assert_eq!(hit.context_after, vec!["end".to_string()]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn preserve_case_applies_blum_style_patterns() {
+        let root = temp_dir("preserve");
+        fs::write(root.join("a.txt"), "FOO foo Foo\n").unwrap();
+        let mut options = SearchOptions {
+            preserve_case: true,
+            ..SearchOptions::default()
+        };
+        let outcome = replace_all(&root, "foo", "bar", &options).unwrap();
+        assert_eq!(outcome.replacements, 3);
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).unwrap(),
+            "BAR bar Bar\n"
+        );
+
+        let updated = replace_at("FOO", 0, 3, "foo", "bar", &options).unwrap();
+        assert_eq!(updated, "BAR");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn regex_capture_and_case_escapes_expand() {
+        let root = temp_dir("captures");
+        fs::write(root.join("a.txt"), "first second\n").unwrap();
+        let mut options = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        replace_all(&root, r"(\w+) (\w+)", "$2 $1", &options).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).unwrap(),
+            "second first\n"
+        );
+
+        options.regex = false;
+        let outcome = replace_all(&root, "second", r"\uword", &options).unwrap();
+        assert_eq!(outcome.replacements, 1);
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).unwrap(),
+            "Word first\n"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn offsets_match_the_normalized_editor_buffer() {
+        let root = temp_dir("normalized-offsets");
+        fs::write(root.join("a.txt"), "one\r\ncat\r\n").unwrap();
+        let response = search(&root, "cat", &SearchOptions::default()).unwrap();
+        assert_eq!(response.hits.len(), 1);
+        // The editor buffer is "one\ncat\n"; the match starts at byte 4.
+        assert_eq!((response.hits[0].start, response.hits[0].end), (4, 7));
+        let updated = replace_at(
+            "one\ncat\n",
+            response.hits[0].start,
+            response.hits[0].end,
+            "cat",
+            "dog",
+            &SearchOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(updated, "one\ndog\n");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn searches_utf16_text_files() {
+        let root = temp_dir("utf16-search");
+        let mut raw = vec![0xFF, 0xFE];
+        for unit in "hello needle".encode_utf16() {
+            raw.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(root.join("wide.txt"), raw).unwrap();
+        let response = search(&root, "needle", &SearchOptions::default()).unwrap();
+        assert_eq!(response.hits.len(), 1);
+        assert_eq!(response.hits[0].path, "wide.txt");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn replace_all_preserves_encoding_and_line_endings() {
+        let root = temp_dir("replace-encoding");
+        let raw = b"\xEF\xBB\xBFcat\r\ncat\r\n";
+        fs::write(root.join("a.txt"), raw).unwrap();
+        let options = SearchOptions::default();
+        let outcome = replace_all(&root, "cat", "dog", &options).unwrap();
+        assert_eq!(outcome.replacements, 2);
+        assert_eq!(
+            fs::read(root.join("a.txt")).unwrap(),
+            b"\xEF\xBB\xBFdog\r\ndog\r\n"
+        );
+        let previous = &outcome.previous[0];
+        assert_eq!(previous.encoding, cob_fs::TextEncoding::Utf8Bom);
+        assert_eq!(previous.eol, cob_fs::LineEnding::Crlf);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn groups_hits_by_file_in_first_seen_order() {
+        let root = temp_dir("group");
+        fs::write(root.join("b.txt"), "x\nx\n").unwrap();
+        fs::write(root.join("a.txt"), "x\n").unwrap();
+        let response = search(&root, "x", &SearchOptions::default()).unwrap();
+        let groups = group_hits(&response.hits);
+        assert_eq!(groups.len(), 2);
+        let b = groups.iter().find(|group| group.path == "b.txt").unwrap();
+        assert_eq!(b.matches.len(), 2);
+        let a = groups.iter().find(|group| group.path == "a.txt").unwrap();
+        assert_eq!(a.matches.len(), 1);
+        // Matches keep their within-file order and every hit appears once.
+        assert_eq!(
+            groups
+                .iter()
+                .map(|group| group.matches.len())
+                .sum::<usize>(),
+            response.hits.len()
+        );
         let _ = fs::remove_dir_all(root);
     }
 

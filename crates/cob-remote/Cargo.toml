@@ -8,7 +8,9 @@ rust-version.workspace = true
 
 [dependencies]
 cob-brand.workspace = true
+cob-fs.workspace = true
 cob-ssh.workspace = true
+ignore.workspace = true
 russh-sftp = "2.4"
 anyhow.workspace = true
 tokio.workspace = true

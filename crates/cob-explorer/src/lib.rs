@@ -375,6 +375,39 @@ impl ExplorerState {
         self.anchor = None;
     }
 
+    /// Expand every ancestor of `path`, select it and return whether it exists
+    /// in the loaded tree. Used by `explorer.autoReveal` after opening a file.
+    pub fn reveal(&mut self, path: &str) -> bool {
+        if self.find(path).is_none() {
+            return false;
+        }
+        let mut ancestor = String::new();
+        for part in path.split('/') {
+            if !ancestor.is_empty() {
+                let _ = self.set_expanded(&ancestor, true);
+            }
+            if !ancestor.is_empty() {
+                ancestor.push('/');
+            }
+            ancestor.push_str(part);
+        }
+        self.select_only(path);
+        true
+    }
+
+    /// Expand or collapse every directory in the loaded tree.
+    pub fn set_all_expanded(&mut self, expanded: bool) {
+        fn walk(nodes: &mut [ExplorerNode], expanded: bool) {
+            for node in nodes {
+                if node.is_dir() && node.loaded {
+                    node.expanded = expanded;
+                }
+                walk(&mut node.children, expanded);
+            }
+        }
+        walk(&mut self.nodes, expanded);
+    }
+
     pub fn is_selected(&self, path: &str) -> bool {
         self.selection.contains(path)
     }
@@ -878,6 +911,25 @@ mod tests {
         assert!(state.remove("src/main.rs"));
         assert!(state.find("src/main.rs").is_none());
         assert!(!state.remove("src/missing.rs"));
+    }
+
+    #[test]
+    fn reveal_expands_ancestors_and_selects() {
+        let mut state = ExplorerState::new();
+        let mut root = dir("src", vec![]);
+        root.expanded = false;
+        state.set_nodes(vec![root]);
+        // Children are only reachable once the directory has been loaded; the
+        // reveal path is exercised on a loaded tree.
+        state.set_children("src", vec![dir("src/a", vec![file("src/a/x.rs")])]);
+        state.set_expanded("src", false);
+        state.set_expanded("src/a", false);
+
+        assert!(state.reveal("src/a/x.rs"));
+        assert!(state.is_selected("src/a/x.rs"));
+        assert!(state.find("src").unwrap().expanded);
+        assert!(state.find("src/a").unwrap().expanded);
+        assert!(!state.reveal("src/missing.rs"));
     }
 
     #[test]

@@ -418,6 +418,48 @@ async fn sftp_list_read_write_rename_delete() {
     fs.delete_dir("docs").await.expect("delete dir");
     assert!(fs.list("docs", false).await.is_err());
 
+    // Directory copy recurses on the remote side; recursive delete removes
+    // the whole tree, including a non-empty directory.
+    fs.copy("src", "src copy").await.expect("copy dir");
+    assert_eq!(
+        fs.read_file("src copy/main.rs")
+            .await
+            .expect("read copied")
+            .text,
+        "fn main() {}\n"
+    );
+    fs.delete("src copy", true).await.expect("recursive delete");
+    assert!(fs.list("src copy", false).await.is_err());
+
+    // Encoding and line endings survive a remote round trip.
+    fs.write_file_encoded(
+        "bom.txt",
+        "a\nb\n",
+        cob_fs::TextEncoding::Utf8Bom,
+        cob_fs::LineEnding::Crlf,
+        None,
+    )
+    .await
+    .expect("write encoded");
+    let bom = fs.read_file("bom.txt").await.expect("read encoded");
+    assert_eq!(bom.encoding, cob_fs::TextEncoding::Utf8Bom);
+    assert_eq!(bom.eol, cob_fs::LineEnding::Crlf);
+
+    // A stale etag cannot overwrite the remote file.
+    let stale = fs
+        .write_file_encoded(
+            "bom.txt",
+            "stale\n",
+            cob_fs::TextEncoding::Utf8Bom,
+            cob_fs::LineEnding::Lf,
+            Some("wrong-etag"),
+        )
+        .await;
+    assert!(matches!(
+        stale,
+        Err(cob_remote::RemoteFsError::Conflict { .. })
+    ));
+
     let _ = Path::new("");
     let _ = session.terminal;
 }

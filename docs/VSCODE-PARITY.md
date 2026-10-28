@@ -996,8 +996,15 @@ pub struct SearchMatch {
 - [x] 行尾保持：打开文件时统计 CRLF/LF，Enter 按文档主流行尾插入；避免在 CRLF 文件里混入裸 LF（保存仍原样保留文本）。
 - [ ] FilesService：统一 Local/Remote 的 list/stat/read/write 与文件操作（当前共享模型，I/O 仍分别调用）。
 - [ ] `app.rs` 拆分。
-- [ ] Search：search-specific include/exclude、结果按文件分组、替换 undo/远程替换、历史。
-- [ ] Editor：hot exit、编码检测、BOM/EOL 保留、preview tab、外部修改检测、按 workspace 恢复。
+- [x] Settings 分组：`explorer.*`、`editor.*`、`search.*`、`scm.*`，全部带 serde 默认与 clamp，旧 `settings.json` 可直接加载；Settings → General 暴露常用开关。
+- [x] `cob-fs`：`stat`、`TextEncoding`（UTF-8/BOM/UTF-16LE/BE）、`LineEnding`（LF/CRLF/CR）、`write_file_encoded`；`cob-remote` 同步补齐编码/EOL、etag 写前置校验、递归 `copy`、递归 `delete`、`stat` 与 settings exclude。
+- [x] SCM：Action Button（Commit/Publish/Sync/Continue）、smart commit、amend/signoff、消息校验、分支创建/删除/publish、ours/theirs 冲突解决、stash 列表/apply/pop/drop、未跟踪文件丢弃到回收站；`GitStatus` 增加 upstream 与 merge/rebase/cherry-pick 状态。
+- [x] Quick Diff：编辑器 gutter 标记 added/modified/deleted，点击标记打开 diff。
+- [x] SEARCH 独立视图：Aa/ab/.*/AB、include/exclude、multiline、context lines、maxResults、分组/折叠、F4 导航、历史、Replace/Replace All 与一步撤销。
+- [x] 远程搜索替换：SFTP 逐文件读改写，带 etag 校验；远程 context lines 明确降级。
+- [x] Editor：hot exit、编码/BOM/EOL 保留、preview tab、外部修改检测与 orphan、按 workspace 恢复、find preserve case/regex capture。
+- [x] FILES：排序/过滤/隐藏文件 UI、Reveal、移动同名冲突（覆盖/取消/保留两者）、远程目录复制/递归删除、窗口焦点刷新。
+- [ ] 仍未完成：FilesService 统一门面、`app.rs` 拆分、file nesting、系统剪贴板 CF_HDROP、大仓库性能实测、多仓库/worktree/timeline、diff staged 侧 undo、GUI 冒烟。
 
 ### Phase 0 验收
 
@@ -1018,19 +1025,21 @@ pub struct SearchMatch {
 - Merge/Staged/Changes/Untracked 分组与计数正确；空组隐藏符合设置。
 - 文件/文件夹/整组/全部 stage/unstage/discard 正确；多选一致。
 - 提交输入校验、Ctrl+Enter、Action Button、Commit & Push/Sync 可用。
-- Quick Diff 在编辑器 gutter 显示并可打开 diff。
+- Quick Diff 在编辑器 gutter 显示，点击标记可打开 diff。
+- 分支创建/删除、publish、sync 可用；Merge 组支持 ours/theirs 与标记解决。
 
 ### Phase 3 验收
 
-- 大小写/整词/正则、`.gitignore`、settings exclude 已生效；search-specific include/exclude、context lines 待做。
-- 点击跳转行/列、取消/限额可用；结果按文件分组、F4 下一个待做。
-- Replace / Replace All 本地可用；替换 undo、远程替换待做；远程搜索选项已映射到 grep。
+- 大小写/整词/正则、`.gitignore`、settings exclude、search-specific include/exclude、context lines/multiline/maxResults 已生效。
+- 点击跳转行/列、取消/限额、结果按文件分组/折叠、F4/Shift+F4 可用。
+- Replace / Replace All 本地与远程可用；Replace All 可一步撤销；远程 context lines 明确降级。
 
 ### Phase 4 验收
 
-- 切换 workspace 后 open editors/active file 恢复。
+- 切换 workspace 后 open editors/active file/光标恢复。
 - 本地/远程保存冲突检测一致；hot exit 恢复 dirty buffer。
-- CRLF 行尾在 Enter 时保持（BOM/编码检测待做）；find regex 已可用，preserve case 待做。
+- CRLF/BOM/UTF-16 在保存时保持；find regex、preserve case 与 regex capture 替换可用。
+- 外部修改：干净文件自动 reload，dirty 文件显示冲突操作，删除后 orphan。
 
 ---
 

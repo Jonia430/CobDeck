@@ -11,7 +11,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 
-use cob_git::{GitFile, GitStatus};
+use cob_git::{GitFile, GitOperation, GitStatus};
 
 /// The four resource groups shown by the Source Control view, in display order.
 #[derive(
@@ -174,13 +174,112 @@ impl Default for ScmOptions {
     }
 }
 
+/// Severity of the commit-message hint shown under the input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValidationSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitValidation {
+    pub severity: ValidationSeverity,
+    pub message: String,
+}
+
+/// Validate a commit message against the configured total and subject limits.
+/// An empty message is always an error; length violations are warnings so the
+/// user can still commit a long subject (VS Code never blocks a commit on
+/// message length, and neither should CobDeck).
+pub fn validate_commit_message(
+    message: &str,
+    max_total: usize,
+    max_subject: usize,
+) -> Option<CommitValidation> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return Some(CommitValidation {
+            severity: ValidationSeverity::Error,
+            message: "Commit message is required.".to_string(),
+        });
+    }
+    let subject = trimmed.lines().next().unwrap_or("");
+    if subject.chars().count() > max_subject {
+        return Some(CommitValidation {
+            severity: ValidationSeverity::Warning,
+            message: format!(
+                "The subject is {} characters; the recommended limit is {max_subject}.",
+                subject.chars().count()
+            ),
+        });
+    }
+    if trimmed.chars().count() > max_total {
+        return Some(CommitValidation {
+            severity: ValidationSeverity::Warning,
+            message: format!(
+                "The message is {} characters; the recommended limit is {max_total}.",
+                trimmed.chars().count()
+            ),
+        });
+    }
+    None
+}
+
+/// Which changes a commit should include when the index is empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmartCommitPlan {
+    /// The index already has staged resources.
+    CommitIndex,
+    /// Stage everything (`git commit --all`).
+    StageAll,
+    /// Stage tracked changes only (`git commit --all` then untracked stay out,
+    /// which the caller implements by staging tracked paths).
+    StageTracked,
+    /// There is nothing to commit.
+    Nothing,
+    /// There are changes but smart commit is disabled and nothing is staged.
+    NoStagedChanges,
+}
+
+/// Decide what smart commit should do. Mirrors the conditions in VS Code's
+/// `smartCommit` before it calls `git commit`.
+pub fn smart_commit_plan(
+    staged: usize,
+    changes: usize,
+    untracked: usize,
+    enabled: bool,
+    tracked_only: bool,
+) -> SmartCommitPlan {
+    if staged > 0 {
+        return SmartCommitPlan::CommitIndex;
+    }
+    if changes == 0 && untracked == 0 {
+        return SmartCommitPlan::Nothing;
+    }
+    if !enabled {
+        return SmartCommitPlan::NoStagedChanges;
+    }
+    if tracked_only {
+        if changes > 0 {
+            SmartCommitPlan::StageTracked
+        } else {
+            SmartCommitPlan::Nothing
+        }
+    } else {
+        SmartCommitPlan::StageAll
+    }
+}
+
 /// An immutable view of one repository at one point in time.
 #[derive(Clone, Debug)]
 pub struct ScmSnapshot {
     pub root: PathBuf,
     pub branch: String,
+    pub upstream: Option<String>,
     pub ahead: u32,
     pub behind: u32,
+    pub operation: GitOperation,
     /// Always contains all four sections, in display order.
     pub sections: Vec<ScmSection>,
     pub action_button: ScmActionButton,
@@ -245,14 +344,23 @@ impl ScmSnapshot {
 
         let total: usize = sections.iter().map(ScmSection::count).sum();
         let has_conflicts = sections[0].count() > 0;
-        let action_button = if has_conflicts {
+        let detached = status.branch.is_empty() || status.branch == "detached";
+        // Action Button priority, matching `actionButton.ts`: a merge/rebase in
+        // progress wins, then commit, then publish, then sync, then a disabled
+        // commit button for a clean branch with an upstream.
+        let action_button = if has_conflicts || status.operation.is_active() {
             ScmActionButton {
                 action: ScmAction::Continue,
-                enabled: true,
+                enabled: !has_conflicts,
             }
         } else if total > 0 {
             ScmActionButton {
                 action: ScmAction::Commit,
+                enabled: true,
+            }
+        } else if !detached && status.upstream.is_none() {
+            ScmActionButton {
+                action: ScmAction::Publish,
                 enabled: true,
             }
         } else if status.ahead > 0 || status.behind > 0 {
@@ -260,14 +368,7 @@ impl ScmSnapshot {
                 action: ScmAction::Sync,
                 enabled: true,
             }
-        } else if status.branch.is_empty() || status.branch == "detached" {
-            ScmActionButton {
-                action: ScmAction::Commit,
-                enabled: false,
-            }
         } else {
-            // Publish requires upstream detection, which cob-git does not expose
-            // yet. Until then a clean branch has a disabled commit button.
             ScmActionButton {
                 action: ScmAction::Commit,
                 enabled: false,
@@ -277,8 +378,10 @@ impl ScmSnapshot {
         Self {
             root: status.root.clone(),
             branch: status.branch.clone(),
+            upstream: status.upstream.clone(),
             ahead: status.ahead,
             behind: status.behind,
+            operation: status.operation,
             sections,
             action_button,
             error: status.error.clone(),
@@ -511,8 +614,10 @@ mod tests {
             is_repo: true,
             root: PathBuf::from("/repo"),
             branch: "main".to_string(),
+            upstream: Some("origin/main".to_string()),
             ahead: 0,
             behind: 0,
+            operation: GitOperation::None,
             files,
             error: None,
         }
@@ -570,7 +675,8 @@ mod tests {
         assert_eq!(merge.count(), 1);
         assert_eq!(merge.resources[0].code, '!');
         assert_eq!(snapshot.action_button.action, ScmAction::Continue);
-        assert!(snapshot.action_button.enabled);
+        // Continue is disabled until every conflict is marked resolved.
+        assert!(!snapshot.action_button.enabled);
     }
 
     #[test]
@@ -672,6 +778,77 @@ mod tests {
         assert_eq!(
             state.anchor_path(ScmSectionKind::Changes).as_deref(),
             Some("a")
+        );
+    }
+
+    #[test]
+    fn clean_branch_without_upstream_offers_publish() {
+        let mut status = make_status(Vec::new());
+        status.upstream = None;
+        let snapshot = ScmSnapshot::from_status(&status, &ScmOptions::default());
+        assert_eq!(snapshot.action_button.action, ScmAction::Publish);
+        assert!(snapshot.action_button.enabled);
+    }
+
+    #[test]
+    fn merge_in_progress_offers_continue_but_disabled_while_conflicted() {
+        let mut status = make_status(Vec::new());
+        status.operation = GitOperation::Merge;
+        let snapshot = ScmSnapshot::from_status(&status, &ScmOptions::default());
+        assert_eq!(snapshot.action_button.action, ScmAction::Continue);
+        assert!(snapshot.action_button.enabled);
+
+        let mut conflicted = make_status(vec![file('U', 'U', true, true, "conflict", "U")]);
+        conflicted.operation = GitOperation::Merge;
+        let snapshot = ScmSnapshot::from_status(&conflicted, &ScmOptions::default());
+        assert_eq!(snapshot.action_button.action, ScmAction::Continue);
+        assert!(!snapshot.action_button.enabled);
+    }
+
+    #[test]
+    fn commit_message_validation_reports_empty_and_length() {
+        assert_eq!(
+            validate_commit_message("   ", 72, 50).unwrap().severity,
+            ValidationSeverity::Error
+        );
+        assert!(validate_commit_message("fix: short", 72, 50).is_none());
+        let long_subject = "x".repeat(60);
+        assert_eq!(
+            validate_commit_message(&long_subject, 72, 50)
+                .unwrap()
+                .severity,
+            ValidationSeverity::Warning
+        );
+        let long_body = format!("subject\n{}", "y".repeat(80));
+        assert_eq!(
+            validate_commit_message(&long_body, 72, 50)
+                .unwrap()
+                .severity,
+            ValidationSeverity::Warning
+        );
+    }
+
+    #[test]
+    fn smart_commit_plan_matches_index_and_untracked_rules() {
+        assert_eq!(
+            smart_commit_plan(1, 2, 0, false, false),
+            SmartCommitPlan::CommitIndex
+        );
+        assert_eq!(
+            smart_commit_plan(0, 2, 0, true, false),
+            SmartCommitPlan::StageAll
+        );
+        assert_eq!(
+            smart_commit_plan(0, 2, 0, true, true),
+            SmartCommitPlan::StageTracked
+        );
+        assert_eq!(
+            smart_commit_plan(0, 0, 2, true, true),
+            SmartCommitPlan::Nothing
+        );
+        assert_eq!(
+            smart_commit_plan(0, 2, 0, false, false),
+            SmartCommitPlan::NoStagedChanges
         );
     }
 

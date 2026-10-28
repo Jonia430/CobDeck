@@ -66,6 +66,18 @@ pub struct RemoteFile {
     pub binary: bool,
     pub image: bool,
     pub truncated: bool,
+    pub encoding: cob_fs::TextEncoding,
+    pub eol: cob_fs::LineEnding,
+    /// `mtime-size` fingerprint used as a write precondition.
+    pub etag: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteStat {
+    pub path: String,
+    pub kind: RemoteKind,
+    pub size: Option<u64>,
+    pub mtime: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -74,6 +86,8 @@ pub enum RemoteFsError {
     NotFound(String),
     IsDirectory(String),
     TooLarge(String),
+    Exists(String),
+    Conflict { current_etag: String },
     Sftp(String),
 }
 
@@ -84,6 +98,10 @@ impl std::fmt::Display for RemoteFsError {
             Self::NotFound(path) => write!(f, "remote path not found: {path}"),
             Self::IsDirectory(path) => write!(f, "remote path is a directory: {path}"),
             Self::TooLarge(path) => write!(f, "remote file is too large: {path}"),
+            Self::Exists(path) => write!(f, "remote target already exists: {path}"),
+            Self::Conflict { current_etag } => {
+                write!(f, "remote file changed on disk (etag {current_etag})")
+            }
             Self::Sftp(error) => write!(f, "SFTP error: {error}"),
         }
     }
@@ -107,6 +125,10 @@ impl From<std::io::Error> for RemoteFsError {
 pub struct RemoteFs {
     control: SshControl,
     root: String,
+    /// Extra gitignore-style exclusions from settings. `.gitignore` files are
+    /// not fetched over SFTP; the remote listing applies these patterns and
+    /// the hard-coded dependency directories only.
+    excludes: Vec<String>,
 }
 
 impl RemoteFs {
@@ -129,11 +151,23 @@ impl RemoteFs {
         if !metadata.file_type().is_dir() {
             anyhow::bail!("remote workspace root is not a directory: {root}");
         }
-        Ok(Self { control, root })
+        Ok(Self {
+            control,
+            root,
+            excludes: Vec::new(),
+        })
     }
 
     pub fn root(&self) -> &str {
         &self.root
+    }
+
+    pub fn set_excludes(&mut self, excludes: Vec<String>) {
+        self.excludes = excludes
+            .into_iter()
+            .map(|pattern| pattern.trim().to_string())
+            .filter(|pattern| !pattern.is_empty())
+            .collect();
     }
 
     pub async fn list(
@@ -149,6 +183,15 @@ impl RemoteFs {
         }
         let mut entries = Vec::new();
         let mut truncated = false;
+        let matcher = if self.excludes.is_empty() {
+            None
+        } else {
+            let mut builder = ignore::gitignore::GitignoreBuilder::new("");
+            for pattern in &self.excludes {
+                let _ = builder.add_line(None, pattern);
+            }
+            builder.build().ok()
+        };
         for entry in sftp.read_dir(&abs).await? {
             let name = entry.file_name();
             if name == ".git" || name == ".hg" || name == ".svn" {
@@ -157,6 +200,14 @@ impl RemoteFs {
             let file_type = entry.file_type();
             let is_dir = file_type.is_dir();
             if is_dir && IGNORE_DIRS.iter().any(|ignored| ignored == &name) {
+                continue;
+            }
+            let relative = join_rel(&path, &name);
+            if matcher.as_ref().is_some_and(|matcher| {
+                matcher
+                    .matched_path_or_any_parents(&relative, is_dir)
+                    .is_ignore()
+            }) {
                 continue;
             }
             if !show_hidden && name.starts_with('.') {
@@ -177,7 +228,7 @@ impl RemoteFs {
                 name: name.clone(),
                 path: join_rel(&path, &name),
                 kind,
-                size: (kind == RemoteKind::File).then(|| metadata.len()),
+                size: (kind == RemoteKind::File).then_some(metadata.len()),
                 mtime: metadata.modified().ok().and_then(to_secs),
                 has_children: is_dir,
             });
@@ -216,13 +267,23 @@ impl RemoteFs {
             .map(|(_, extension)| extension.to_ascii_lowercase())
             .unwrap_or_default();
         let image = is_image_extension(&extension);
-        let binary = image || looks_binary(&bytes);
+        let encoding = cob_fs::detect_encoding(&bytes);
+        let binary = image
+            || match encoding {
+                cob_fs::TextEncoding::Utf8 | cob_fs::TextEncoding::Utf8Bom => looks_binary(&bytes),
+                cob_fs::TextEncoding::Utf16Le | cob_fs::TextEncoding::Utf16Be => {
+                    looks_binary(cob_fs::decode_text(&bytes, encoding).as_bytes())
+                }
+            };
         let truncated = bytes.len() > TEXT_LIMIT;
+        let slice = &bytes[..bytes.len().min(TEXT_LIMIT)];
+        let eol = cob_fs::detect_eol(slice, encoding);
         let text = if binary {
             String::new()
         } else {
-            String::from_utf8_lossy(&bytes[..bytes.len().min(TEXT_LIMIT)]).replace("\r\n", "\n")
+            cob_fs::decode_text(slice, encoding)
         };
+        let etag = format!("{mtime}-{size}");
         Ok(RemoteFile {
             path,
             abs_path: abs,
@@ -233,6 +294,29 @@ impl RemoteFs {
             binary,
             image,
             truncated,
+            encoding,
+            eol,
+            etag,
+        })
+    }
+
+    /// Metadata for one remote entry.
+    pub async fn stat(&self, relative: &str) -> Result<RemoteStat, RemoteFsError> {
+        let (path, abs) = self.resolve_read(relative).await?;
+        let sftp = self.sftp().await?;
+        let metadata = sftp.symlink_metadata(&abs).await?;
+        let file_type = metadata.file_type();
+        let kind = match file_type {
+            FileType::Dir => RemoteKind::Dir,
+            FileType::File => RemoteKind::File,
+            FileType::Symlink => RemoteKind::Symlink,
+            FileType::Other => RemoteKind::Other,
+        };
+        Ok(RemoteStat {
+            path,
+            kind,
+            size: (kind == RemoteKind::File).then_some(metadata.len()),
+            mtime: metadata.modified().ok().and_then(to_secs),
         })
     }
 
@@ -240,6 +324,30 @@ impl RemoteFs {
     /// target. SFTP rename semantics differ between servers, so remove the
     /// target first if it exists.
     pub async fn write_file(&self, relative: &str, bytes: &[u8]) -> Result<(), RemoteFsError> {
+        self.write_bytes(relative, bytes, None).await.map(|_| ())
+    }
+
+    /// Encode text with the file's original encoding and line ending, then
+    /// write it. `expected_etag` enables the same conflict detection the local
+    /// backend offers: a stale editor cannot overwrite a remote change.
+    pub async fn write_file_encoded(
+        &self,
+        relative: &str,
+        text: &str,
+        encoding: cob_fs::TextEncoding,
+        eol: cob_fs::LineEnding,
+        expected_etag: Option<&str>,
+    ) -> Result<String, RemoteFsError> {
+        let bytes = cob_fs::encode_text(text, encoding, eol);
+        self.write_bytes(relative, &bytes, expected_etag).await
+    }
+
+    async fn write_bytes(
+        &self,
+        relative: &str,
+        bytes: &[u8],
+        expected_etag: Option<&str>,
+    ) -> Result<String, RemoteFsError> {
         let (rel, target) = self.resolve_parent(relative).await?;
         let parent = target
             .rsplit_once('/')
@@ -252,6 +360,19 @@ impl RemoteFs {
             TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         );
         let sftp = self.sftp().await?;
+        let exists = sftp.try_exists(&target).await.unwrap_or(false);
+        if let Some(expected) = expected_etag {
+            if !exists {
+                return Err(RemoteFsError::NotFound(rel));
+            }
+            let metadata = sftp.metadata(&target).await?;
+            let current = remote_etag(&metadata);
+            if current != expected {
+                return Err(RemoteFsError::Conflict {
+                    current_etag: current,
+                });
+            }
+        }
         let result = async {
             let mut file = sftp.create(&temp).await?;
             file.write_all(bytes).await?;
@@ -267,13 +388,68 @@ impl RemoteFs {
         if result.is_err() {
             let _ = sftp.remove_file(&temp).await;
         }
-        result
+        result?;
+        let metadata = sftp.metadata(&target).await?;
+        Ok(remote_etag(&metadata))
     }
 
     pub async fn create_dir(&self, relative: &str) -> Result<(), RemoteFsError> {
         let (_rel, target) = self.resolve_parent(relative).await?;
         let sftp = self.sftp().await?;
         sftp.create_dir(target).await?;
+        Ok(())
+    }
+
+    /// Copy a file or an entire directory tree. Symlinks are skipped, matching
+    /// the local backend: following a link inside the source could import data
+    /// outside the workspace.
+    pub async fn copy(&self, from: &str, to: &str) -> Result<(), RemoteFsError> {
+        let (_from_rel, source) = self.resolve_read(from).await?;
+        let (to_rel, target) = self.resolve_parent(to).await?;
+        if source == target {
+            return Ok(());
+        }
+        if target.starts_with(&format!("{source}/")) {
+            return Err(RemoteFsError::BadPath(to_rel));
+        }
+        let sftp = self.sftp().await?;
+        if sftp.try_exists(&target).await.unwrap_or(false) {
+            return Err(RemoteFsError::Exists(to_rel));
+        }
+        let metadata = sftp.symlink_metadata(&source).await?;
+        self.copy_inner(&sftp, &source, &target, &metadata).await
+    }
+
+    async fn copy_inner(
+        &self,
+        sftp: &std::sync::Arc<SftpSession>,
+        source: &str,
+        target: &str,
+        metadata: &russh_sftp::protocol::FileAttributes,
+    ) -> Result<(), RemoteFsError> {
+        if metadata.file_type().is_symlink() {
+            return Ok(());
+        }
+        if metadata.file_type().is_dir() {
+            sftp.create_dir(target).await?;
+            for entry in sftp.read_dir(source).await? {
+                let name = entry.file_name();
+                let child_target = format!("{target}/{name}");
+                let child_metadata = entry.metadata();
+                Box::pin(self.copy_inner(
+                    sftp,
+                    &format!("{source}/{name}"),
+                    &child_target,
+                    &child_metadata,
+                ))
+                .await?;
+            }
+            return Ok(());
+        }
+        let bytes = sftp.read(source).await?;
+        let mut file = sftp.create(target).await?;
+        file.write_all(&bytes).await?;
+        file.flush().await?;
         Ok(())
     }
 
@@ -305,11 +481,44 @@ impl RemoteFs {
     }
 
     pub async fn delete_dir(&self, relative: &str) -> Result<(), RemoteFsError> {
+        self.delete(relative, true).await
+    }
+
+    /// Delete a file, or a directory when `recursive` is set. Without
+    /// `recursive` a non-empty directory fails with the server's error, which
+    /// is the same rule the local backend applies.
+    pub async fn delete(&self, relative: &str, recursive: bool) -> Result<(), RemoteFsError> {
         let (rel, target) = self.resolve_read(relative).await?;
         if rel.is_empty() {
             return Err(RemoteFsError::BadPath(rel));
         }
         let sftp = self.sftp().await?;
+        let metadata = sftp.symlink_metadata(&target).await?;
+        if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
+            sftp.remove_file(target).await?;
+            return Ok(());
+        }
+        if recursive {
+            self.delete_tree(&sftp, &target).await?;
+        } else {
+            sftp.remove_dir(target).await?;
+        }
+        Ok(())
+    }
+
+    async fn delete_tree(
+        &self,
+        sftp: &std::sync::Arc<SftpSession>,
+        target: &str,
+    ) -> Result<(), RemoteFsError> {
+        for entry in sftp.read_dir(target).await? {
+            let child = format!("{target}/{}", entry.file_name());
+            if entry.file_type().is_dir() && !entry.file_type().is_symlink() {
+                Box::pin(self.delete_tree(sftp, &child)).await?;
+            } else {
+                sftp.remove_file(&child).await?;
+            }
+        }
         sftp.remove_dir(target).await?;
         Ok(())
     }
@@ -407,6 +616,13 @@ fn is_inside(root: &str, candidate: &str) -> bool {
         || candidate
             .strip_prefix(root)
             .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Remote files do not have a content hash without a full read, so the write
+/// precondition uses the same `mtime-size` pair that `RemoteFile` exposes.
+fn remote_etag(metadata: &russh_sftp::protocol::FileAttributes) -> String {
+    let mtime = metadata.modified().ok().and_then(to_secs).unwrap_or(0);
+    format!("{mtime}-{}", metadata.len())
 }
 
 fn to_secs(time: std::time::SystemTime) -> Option<u64> {

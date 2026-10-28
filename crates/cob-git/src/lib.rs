@@ -53,13 +53,43 @@ pub struct GitFile {
     pub label: String,
 }
 
+/// A multi-step Git operation that owns the next commit. Mirrors the
+/// `isMergeInProgress` / `isRebaseInProgress` flags in VS Code's Git
+/// extension and drives the SCM "Continue" action.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GitOperation {
+    #[default]
+    None,
+    Merge,
+    Rebase,
+    CherryPick,
+}
+
+impl GitOperation {
+    pub fn is_active(self) -> bool {
+        self != Self::None
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Merge => "merge",
+            Self::Rebase => "rebase",
+            Self::CherryPick => "cherry-pick",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GitStatus {
     pub is_repo: bool,
     pub root: PathBuf,
     pub branch: String,
+    /// Tracking branch such as `origin/main`, when one is configured.
+    pub upstream: Option<String>,
     pub ahead: u32,
     pub behind: u32,
+    pub operation: GitOperation,
     pub files: Vec<GitFile>,
     pub error: Option<String>,
 }
@@ -908,6 +938,55 @@ pub struct GitCommit {
     pub subject: String,
 }
 
+/// Extra arguments for a commit, mirroring the `CommitOptions` the VS Code Git
+/// extension passes to `git commit`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommitOptions {
+    /// Rewrite the previous commit.
+    pub amend: bool,
+    /// Add a `Signed-off-by` trailer.
+    pub sign_off: bool,
+    /// Stage tracked changes before committing (`--all`).
+    pub all: bool,
+    /// Skip the pre-commit and commit-msg hooks.
+    pub no_verify: bool,
+    /// Create a commit even when the index is unchanged.
+    pub allow_empty: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitBranch {
+    pub name: String,
+    pub current: bool,
+    pub upstream: Option<String>,
+    /// Local branch has an upstream and a divergence count.
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+/// Which side of a conflicted file to check out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictSide {
+    Ours,
+    Theirs,
+}
+
+impl ConflictSide {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Ours => "--ours",
+            Self::Theirs => "--theirs",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitStash {
+    pub index: usize,
+    pub name: String,
+    pub date: String,
+}
+
 #[derive(Clone)]
 pub struct GitRepo {
     root: PathBuf,
@@ -941,7 +1020,27 @@ impl GitRepo {
             "--branch",
             "--untracked-files=all",
         ])?;
-        Ok(parse_status(&output, self.root.clone()))
+        let mut status = parse_status(&output, self.root.clone());
+        status.operation = self.operation();
+        Ok(status)
+    }
+
+    /// Detect an in-progress merge, rebase or cherry-pick from the repository
+    /// metadata. Worktrees keep these files in their own git directory.
+    pub fn operation(&self) -> GitOperation {
+        let git_dir = self
+            .run(&["rev-parse", "--absolute-git-dir"])
+            .map(|output| PathBuf::from(output.trim()))
+            .unwrap_or_else(|_| self.root.join(".git"));
+        if git_dir.join("MERGE_HEAD").is_file() {
+            GitOperation::Merge
+        } else if git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir() {
+            GitOperation::Rebase
+        } else if git_dir.join("CHERRY_PICK_HEAD").is_file() {
+            GitOperation::CherryPick
+        } else {
+            GitOperation::None
+        }
     }
 
     pub fn diff(&self, path: &str, staged: bool) -> Result<GitDiff, GitError> {
@@ -1151,11 +1250,45 @@ impl GitRepo {
     }
 
     pub fn commit(&self, message: &str) -> Result<String, GitError> {
+        self.commit_with(message, CommitOptions::default())
+    }
+
+    /// Commit with the same option set VS Code's Git extension supports.
+    /// `amend` without a message reuses the previous commit message.
+    pub fn commit_with(&self, message: &str, options: CommitOptions) -> Result<String, GitError> {
         let message = message.trim();
-        if message.is_empty() || message.chars().count() > 10_000 {
-            return Err(GitError("commit message is empty or too long".to_string()));
+        if message.is_empty() && !options.amend {
+            return Err(GitError("commit message is empty".to_string()));
         }
-        self.run_stdin(&["commit", "-F", "-"], message)
+        if message.chars().count() > 10_000 {
+            return Err(GitError("commit message is too long".to_string()));
+        }
+
+        let mut args = vec!["commit", "--quiet"];
+        if options.amend {
+            args.push("--amend");
+        }
+        if options.all {
+            args.push("--all");
+        }
+        if options.sign_off {
+            args.push("--signoff");
+        }
+        if options.no_verify {
+            args.push("--no-verify");
+        }
+        if options.allow_empty {
+            args.push("--allow-empty");
+        }
+        if message.is_empty() {
+            // `--amend` with no message is the "Continue" path: keep the
+            // existing message instead of opening an editor.
+            args.push("--no-edit");
+            self.run(&args)
+        } else {
+            args.extend_from_slice(&["--file", "-"]);
+            self.run_stdin(&args, message)
+        }
     }
 
     pub fn discard(&self, paths: &[String]) -> Result<(), GitError> {
@@ -1212,17 +1345,112 @@ impl GitRepo {
     }
 
     pub fn switch_branch(&self, branch: &str) -> Result<(), GitError> {
-        if branch.is_empty()
-            || branch.starts_with('-')
-            || branch.contains("..")
-            || branch.contains("@{")
-            || branch
-                .chars()
-                .any(|ch| ch.is_control() || " ~^:?*[\\".contains(ch))
-        {
-            return Err(GitError("invalid branch name".to_string()));
-        }
+        check_branch_name(branch)?;
         self.run(&["switch", "--", branch]).map(|_| ())
+    }
+
+    /// Local, remote and tracking branches with their divergence from the
+    /// configured upstream. `%(upstream:track)` produces `[ahead 1, behind 2]`.
+    pub fn branches_detailed(&self) -> Result<Vec<GitBranch>, GitError> {
+        let output = self.run(&[
+            "for-each-ref",
+            "--format=%(refname:short)%09%(upstream:short)%09%(upstream:track)%09%(HEAD)",
+            "refs/heads",
+            "refs/remotes",
+        ])?;
+        Ok(parse_branches_detailed(&output))
+    }
+
+    pub fn create_branch(&self, name: &str) -> Result<(), GitError> {
+        check_branch_name(name)?;
+        self.run(&["switch", "-c", name]).map(|_| ())
+    }
+
+    pub fn delete_branch(&self, name: &str, force: bool) -> Result<(), GitError> {
+        check_branch_name(name)?;
+        let flag = if force { "-D" } else { "-d" };
+        self.run(&["branch", flag, "--", name]).map(|_| ())
+    }
+
+    /// Set the upstream of the current branch and publish it.
+    pub fn publish_branch(&self, branch: &str) -> Result<String, GitError> {
+        check_branch_name(branch)?;
+        self.run(&["push", "-u", "origin", branch])
+    }
+
+    pub fn set_upstream(&self, branch: &str, upstream: &str) -> Result<(), GitError> {
+        check_branch_name(branch)?;
+        if upstream.is_empty() || upstream.starts_with('-') {
+            return Err(GitError("invalid upstream".to_string()));
+        }
+        self.run(&["branch", "--set-upstream-to", upstream, branch])
+            .map(|_| ())
+    }
+
+    /// Resolve a conflicted file by taking one side, then stage it.
+    pub fn resolve_conflict(&self, path: &str, side: ConflictSide) -> Result<(), GitError> {
+        check_rel(path)?;
+        self.run(&["checkout", side.flag(), "--", path])?;
+        self.run(&["add", "--", path]).map(|_| ())
+    }
+
+    /// Mark a conflict as resolved without changing its content.
+    pub fn mark_resolved(&self, path: &str) -> Result<(), GitError> {
+        check_rel(path)?;
+        self.run(&["add", "--", path]).map(|_| ())
+    }
+
+    pub fn merge_continue(&self) -> Result<String, GitError> {
+        // A merge commit already has a prepared message; `--no-edit` keeps it
+        // without opening an editor.
+        self.run(&["commit", "--no-edit"])
+    }
+
+    pub fn merge_abort(&self) -> Result<(), GitError> {
+        self.run(&["merge", "--abort"]).map(|_| ())
+    }
+
+    pub fn rebase_continue(&self) -> Result<String, GitError> {
+        self.run(&["rebase", "--continue"])
+    }
+
+    pub fn rebase_abort(&self) -> Result<(), GitError> {
+        self.run(&["rebase", "--abort"]).map(|_| ())
+    }
+
+    pub fn cherry_pick_continue(&self) -> Result<String, GitError> {
+        self.run(&["cherry-pick", "--continue"])
+    }
+
+    pub fn stash_list(&self) -> Result<Vec<GitStash>, GitError> {
+        let output = self.run(&["stash", "list", "--format=%gd%x09%ci%x09%gs"])?;
+        Ok(parse_stash_list(&output))
+    }
+
+    pub fn stash(&self, message: &str, include_untracked: bool) -> Result<String, GitError> {
+        let mut args = vec!["stash", "push"];
+        if include_untracked {
+            args.push("--include-untracked");
+        }
+        if !message.trim().is_empty() {
+            args.push("-m");
+            args.push(message.trim());
+        }
+        self.run(&args)
+    }
+
+    pub fn stash_apply(&self, index: usize, pop: bool) -> Result<String, GitError> {
+        let reference = format!("stash@{{{index}}}");
+        self.run(&[
+            "stash",
+            if pop { "pop" } else { "apply" },
+            reference.as_str(),
+        ])
+    }
+
+    pub fn stash_drop(&self, index: usize) -> Result<(), GitError> {
+        let reference = format!("stash@{{{index}}}");
+        self.run(&["stash", "drop", &reference]).map(|_| ())
     }
 
     pub fn fetch(&self) -> Result<String, GitError> {
@@ -1435,14 +1663,23 @@ pub fn parse_status(output: &str, root: PathBuf) -> GitStatus {
         is_repo: true,
         root,
         branch: "detached".to_string(),
+        upstream: None,
         ahead: 0,
         behind: 0,
+        operation: GitOperation::None,
         files: Vec::new(),
         error: None,
     };
     for line in output.lines() {
         if let Some(rest) = line.strip_prefix("# branch.head ") {
             status.branch = rest.trim().to_string();
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("# branch.upstream ") {
+            let upstream = rest.trim();
+            if !upstream.is_empty() {
+                status.upstream = Some(upstream.to_string());
+            }
             continue;
         }
         if let Some(rest) = line.strip_prefix("# branch.ab ") {
@@ -1504,6 +1741,79 @@ pub fn parse_branches(output: &str) -> Vec<String> {
         .filter(|line| !line.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// Parse `for-each-ref --format=%(refname:short)%09%(upstream:short)%09%(upstream:track)%09%(HEAD)`.
+pub fn parse_branches_detailed(output: &str) -> Vec<GitBranch> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\t');
+            let name = parts.next()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let upstream = parts.next().unwrap_or("").trim();
+            let track = parts.next().unwrap_or("").trim();
+            let head = parts.next().unwrap_or("").trim();
+            let (ahead, behind) = parse_track(track);
+            Some(GitBranch {
+                name: name.to_string(),
+                current: head == "*",
+                upstream: (!upstream.is_empty()).then(|| upstream.to_string()),
+                ahead,
+                behind,
+            })
+        })
+        .collect()
+}
+
+fn parse_track(track: &str) -> (u32, u32) {
+    let mut ahead = 0;
+    let mut behind = 0;
+    for token in track.trim_matches(|ch| ch == '[' || ch == ']').split(',') {
+        let token = token.trim();
+        if let Some(value) = token.strip_prefix("ahead ") {
+            ahead = value.parse().unwrap_or(0);
+        } else if let Some(value) = token.strip_prefix("behind ") {
+            behind = value.parse().unwrap_or(0);
+        } else if token == "gone" {
+            // Upstream was deleted; the branch is neither ahead nor behind.
+        }
+    }
+    (ahead, behind)
+}
+
+/// Parse `stash list --format=%gd%x09%ci%x09%gs`.
+pub fn parse_stash_list(output: &str) -> Vec<GitStash> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let reference = parts.next()?.trim();
+            let date = parts.next().unwrap_or("").trim().to_string();
+            let name = parts.next().unwrap_or("").trim().to_string();
+            let index = reference
+                .strip_prefix("stash@{")?
+                .strip_suffix('}')
+                .and_then(|index| index.parse().ok())?;
+            Some(GitStash { index, name, date })
+        })
+        .collect()
+}
+
+fn check_branch_name(branch: &str) -> Result<(), GitError> {
+    if branch.is_empty()
+        || branch.starts_with('-')
+        || branch.contains("..")
+        || branch.contains("@{")
+        || branch
+            .chars()
+            .any(|ch| ch.is_control() || " ~^:?*[\\".contains(ch))
+    {
+        return Err(GitError("invalid branch name".to_string()));
+    }
+    Ok(())
 }
 
 pub fn parse_log(output: &str) -> Vec<GitCommit> {
@@ -1643,6 +1953,59 @@ mod tests {
         repo.commit("test commit").unwrap();
         let clean = repo.status().unwrap();
         assert!(clean.files.iter().all(|file| file.path != "b.txt"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn commit_options_and_branch_management() {
+        let Some((dir, repo)) = temp_repo("commit-options") else {
+            return;
+        };
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.commit_with(
+            "signed commit",
+            CommitOptions {
+                sign_off: true,
+                ..CommitOptions::default()
+            },
+        )
+        .unwrap();
+        let shown = repo.show("HEAD").unwrap();
+        assert!(shown.contains("Signed-off-by: Test"));
+
+        // Amend replaces the previous commit rather than adding a new one.
+        std::fs::write(dir.join("a.txt"), "three\n").unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.commit_with(
+            "amended",
+            CommitOptions {
+                amend: true,
+                ..CommitOptions::default()
+            },
+        )
+        .unwrap();
+        let log = repo.log(5).unwrap();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].subject, "amended");
+
+        let initial_branch = repo.status().unwrap().branch;
+        repo.create_branch("feature").unwrap();
+        assert_eq!(repo.status().unwrap().branch, "feature");
+        let branches = repo.branches_detailed().unwrap();
+        assert!(
+            branches
+                .iter()
+                .any(|branch| branch.name == "feature" && branch.current)
+        );
+        repo.switch_branch(&initial_branch).unwrap();
+        repo.delete_branch("feature", false).unwrap();
+        assert!(
+            repo.branches()
+                .unwrap()
+                .iter()
+                .all(|name| name != "feature")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

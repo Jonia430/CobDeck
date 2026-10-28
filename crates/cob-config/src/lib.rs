@@ -1,5 +1,6 @@
 //! User settings: language, theme, editor/terminal font size, disabled agents,
-//! custom agent definitions and shortcut overrides.
+//! custom agent definitions, shortcut overrides and the Explorer/Editor/Search/
+//! SCM option groups that mirror VS Code's defaults.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -195,6 +196,279 @@ impl Language {
     }
 }
 
+// -- option groups ---------------------------------------------------------
+//
+// These mirror the small set of VS Code settings CobDeck actually implements.
+// Every group is `#[serde(default)]`, so a `settings.json` written by an older
+// build keeps loading after a new field is added.
+
+/// Explorer sort order. The desktop layer maps this onto
+/// `cob_explorer::SortOrder`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExplorerSortOrder {
+    /// Folders first, then files, both by name.
+    #[default]
+    Default,
+    /// Files and folders interleaved by name.
+    Mixed,
+    /// Files before folders, both by name.
+    FilesFirst,
+    /// Folders first, then files by extension.
+    Type,
+    /// Folders first, then files by modification time.
+    Modified,
+}
+
+impl ExplorerSortOrder {
+    pub const ALL: [Self; 5] = [
+        Self::Default,
+        Self::Mixed,
+        Self::FilesFirst,
+        Self::Type,
+        Self::Modified,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Mixed => "mixed",
+            Self::FilesFirst => "files-first",
+            Self::Type => "type",
+            Self::Modified => "modified",
+        }
+    }
+}
+
+/// How a paste that would collide with an existing name is disambiguated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IncrementalNaming {
+    /// `name copy.ext`, then `name copy 2.ext`.
+    #[default]
+    Simple,
+    /// `name copy.ext`, then `name copy 2.ext`, never reusing a suffix.
+    Smart,
+    /// Ask the user instead of renaming.
+    Disabled,
+}
+
+/// When dirty editor buffers are written back to disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutoSaveMode {
+    /// Never save automatically; the user runs Save.
+    Off,
+    /// Save after `auto_save_delay_ms` without typing. CobDeck's historical
+    /// default; VS Code's desktop default is `off`.
+    #[default]
+    AfterDelay,
+    /// Save when the editor loses focus.
+    OnFocusChange,
+    /// Save when the window loses focus.
+    OnWindowChange,
+}
+
+/// Where Git places untracked files in the SCM view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UntrackedChanges {
+    /// Untracked files appear in Changes (VS Code's default).
+    #[default]
+    Mixed,
+    /// A dedicated Untracked Changes group.
+    Separate,
+    /// Do not show untracked files.
+    Hidden,
+}
+
+/// Which changes smart commit includes when the index is empty.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SmartCommitChanges {
+    /// Stage every change, including untracked files.
+    #[default]
+    All,
+    /// Stage tracked changes only.
+    Tracked,
+}
+
+/// What to run after a successful commit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PostCommitCommand {
+    #[default]
+    None,
+    Push,
+    Sync,
+}
+
+/// Explorer/FILES behavior.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExplorerSettings {
+    /// Ask before deleting an entry.
+    pub confirm_delete: bool,
+    /// Allow dragging rows inside the tree.
+    pub enable_drag_and_drop: bool,
+    /// Collapse single-child directory chains into one row.
+    pub compact_folders: bool,
+    pub sort_order: ExplorerSortOrder,
+    /// Reveal the active editor in the tree.
+    pub auto_reveal: bool,
+    /// Show aggregated Git decorations in the tree.
+    pub decorations: bool,
+    pub incremental_naming: IncrementalNaming,
+    pub file_nesting: bool,
+    pub show_hidden: bool,
+}
+
+impl Default for ExplorerSettings {
+    fn default() -> Self {
+        Self {
+            confirm_delete: true,
+            enable_drag_and_drop: true,
+            compact_folders: false,
+            sort_order: ExplorerSortOrder::Default,
+            auto_reveal: true,
+            decorations: true,
+            incremental_naming: IncrementalNaming::Simple,
+            file_nesting: false,
+            show_hidden: false,
+        }
+    }
+}
+
+/// Editor/tab behavior.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EditorSettings {
+    pub auto_save: AutoSaveMode,
+    /// Delay for [`AutoSaveMode::AfterDelay`]. Kept at CobDeck's historical
+    /// 350 ms so existing users see no change.
+    pub auto_save_delay_ms: u64,
+    /// Open a file with a single click as a preview tab (italic, replaced by
+    /// the next preview). Double-click pins it.
+    pub preview_tabs: bool,
+    /// Restore open editors and the active file when a workspace is selected.
+    pub restore_open_editors: bool,
+    pub find_regex: bool,
+    pub find_preserve_case: bool,
+    /// Write dirty buffers to `backups/` on exit and restore them next launch.
+    pub hot_exit: bool,
+    /// Detect UTF-8 BOM / UTF-16 and keep the original encoding on save.
+    pub detect_encoding: bool,
+    /// Close a clean editor when its file is deleted outside the app.
+    pub close_on_file_delete: bool,
+}
+
+impl Default for EditorSettings {
+    fn default() -> Self {
+        Self {
+            auto_save: AutoSaveMode::AfterDelay,
+            auto_save_delay_ms: 350,
+            preview_tabs: false,
+            restore_open_editors: true,
+            find_regex: false,
+            find_preserve_case: false,
+            hot_exit: true,
+            detect_encoding: true,
+            close_on_file_delete: false,
+        }
+    }
+}
+
+/// Content-search behavior. `include`/`exclude` are separate from the
+/// Explorer's `exclude`, matching VS Code's `search.exclude`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchSettings {
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+    pub preserve_case: bool,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    pub use_gitignore: bool,
+    pub context_lines: usize,
+    /// Maximum number of matches returned. `0` means unlimited.
+    pub max_results: usize,
+    pub multiline: bool,
+    /// Fold case only when the pattern has no uppercase character.
+    pub smart_case: bool,
+    /// Search UI mode. `files` shows the grouped result tree.
+    pub history_limit: usize,
+    pub show_line_numbers: bool,
+}
+
+impl Default for SearchSettings {
+    fn default() -> Self {
+        Self {
+            case_sensitive: false,
+            whole_word: false,
+            regex: false,
+            preserve_case: false,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            use_gitignore: true,
+            context_lines: 0,
+            max_results: 2000,
+            multiline: false,
+            smart_case: false,
+            history_limit: 20,
+            show_line_numbers: false,
+        }
+    }
+}
+
+/// SCM/Git behavior and commit-message validation limits.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScmSettings {
+    pub untracked_changes: UntrackedChanges,
+    pub always_show_staged: bool,
+    pub open_diff_on_click: bool,
+    pub enable_smart_commit: bool,
+    pub smart_commit_changes: SmartCommitChanges,
+    pub input_validation: bool,
+    /// Maximum total commit message length.
+    pub input_validation_length: usize,
+    /// Maximum first-line (subject) length.
+    pub input_validation_subject_length: usize,
+    pub show_action_button: bool,
+    pub auto_refresh: bool,
+    pub auto_fetch: bool,
+    pub post_commit_command: PostCommitCommand,
+    /// Discard of an untracked file moves it to the system trash when the
+    /// backend supports it.
+    pub discard_untracked_to_trash: bool,
+    pub always_sign_off: bool,
+    /// Keep the most recent commit messages for the input history dropdown.
+    pub commit_history_limit: usize,
+}
+
+impl Default for ScmSettings {
+    fn default() -> Self {
+        Self {
+            untracked_changes: UntrackedChanges::Mixed,
+            always_show_staged: false,
+            open_diff_on_click: true,
+            enable_smart_commit: false,
+            smart_commit_changes: SmartCommitChanges::All,
+            input_validation: true,
+            input_validation_length: 72,
+            input_validation_subject_length: 50,
+            show_action_button: true,
+            auto_refresh: true,
+            auto_fetch: false,
+            post_commit_command: PostCommitCommand::None,
+            discard_untracked_to_trash: true,
+            always_sign_off: false,
+            commit_history_limit: 100,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -228,6 +502,14 @@ pub struct AppSettings {
     /// passphrases are encrypted by the platform before they reach disk.
     #[serde(default = "default_remember_ssh")]
     pub remember_ssh_sessions: bool,
+    #[serde(default)]
+    pub explorer: ExplorerSettings,
+    #[serde(default)]
+    pub editor: EditorSettings,
+    #[serde(default)]
+    pub search: SearchSettings,
+    #[serde(default)]
+    pub scm: ScmSettings,
 }
 
 fn default_font_size() -> f32 {
@@ -267,6 +549,10 @@ impl Default for AppSettings {
             editor_width: default_editor_width(),
             dock_width: default_dock_width(),
             remember_ssh_sessions: default_remember_ssh(),
+            explorer: ExplorerSettings::default(),
+            editor: EditorSettings::default(),
+            search: SearchSettings::default(),
+            scm: ScmSettings::default(),
         }
     }
 }
@@ -299,6 +585,18 @@ impl AppSettings {
                 self.shortcuts.entry(action).or_insert(chord);
             }
         }
+        self.editor.auto_save_delay_ms = self.editor.auto_save_delay_ms.clamp(50, 60_000);
+        self.search.context_lines = self.search.context_lines.min(20);
+        self.search.max_results = self.search.max_results.min(200_000);
+        self.search.history_limit = self.search.history_limit.clamp(1, 100);
+        self.search.include = normalize_patterns(std::mem::take(&mut self.search.include));
+        self.search.exclude = normalize_patterns(std::mem::take(&mut self.search.exclude));
+        self.scm.input_validation_length = self.scm.input_validation_length.clamp(10, 500);
+        self.scm.input_validation_subject_length = self
+            .scm
+            .input_validation_subject_length
+            .clamp(10, self.scm.input_validation_length);
+        self.scm.commit_history_limit = self.scm.commit_history_limit.clamp(1, 500);
         self
     }
 
@@ -348,6 +646,16 @@ impl AppSettings {
         }
         fs::rename(&temp, path).map_err(|error| error.to_string())
     }
+}
+
+/// Trim, drop empty and deduplicate a glob list while preserving order.
+pub fn normalize_patterns(patterns: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    patterns
+        .into_iter()
+        .map(|pattern| pattern.trim().to_string())
+        .filter(|pattern| !pattern.is_empty() && seen.insert(pattern.clone()))
+        .collect()
 }
 
 pub fn settings_path(state_path: &Path) -> PathBuf {
@@ -558,6 +866,92 @@ mod tests {
         assert_eq!(loaded.agents.len(), 1);
         assert!(loaded.disabled("codex"));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn option_group_defaults_match_vs_code() {
+        let settings = AppSettings::default().normalize();
+        assert_eq!(settings.explorer.sort_order, ExplorerSortOrder::Default);
+        assert!(settings.explorer.confirm_delete);
+        assert!(settings.explorer.auto_reveal);
+        assert_eq!(settings.editor.auto_save, AutoSaveMode::AfterDelay);
+        assert_eq!(settings.editor.auto_save_delay_ms, 350);
+        assert!(settings.editor.hot_exit);
+        assert!(settings.search.use_gitignore);
+        assert_eq!(settings.search.max_results, 2000);
+        assert_eq!(settings.search.context_lines, 0);
+        assert_eq!(settings.scm.untracked_changes, UntrackedChanges::Mixed);
+        assert!(settings.scm.open_diff_on_click);
+        assert!(!settings.scm.enable_smart_commit);
+        assert_eq!(settings.scm.input_validation_length, 72);
+        assert_eq!(settings.scm.input_validation_subject_length, 50);
+        assert!(settings.scm.discard_untracked_to_trash);
+    }
+
+    #[test]
+    fn old_settings_gain_option_groups() {
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"language":"zh","font_size":15.0}"#).unwrap();
+        assert_eq!(settings.editor.auto_save_delay_ms, 350);
+        assert_eq!(settings.scm.untracked_changes, UntrackedChanges::Mixed);
+        assert!(settings.search.include.is_empty());
+        assert!(settings.explorer.confirm_delete);
+    }
+
+    #[test]
+    fn option_groups_roundtrip_and_normalize() {
+        let mut settings = AppSettings::default();
+        settings.explorer.sort_order = ExplorerSortOrder::Modified;
+        settings.editor.auto_save = AutoSaveMode::Off;
+        settings.search.include = vec![" src/** ".to_string(), String::new(), "src/**".to_string()];
+        settings.search.exclude = vec!["*.lock".to_string()];
+        settings.scm.untracked_changes = UntrackedChanges::Separate;
+        settings.scm.enable_smart_commit = true;
+        settings.scm.smart_commit_changes = SmartCommitChanges::Tracked;
+        settings.scm.post_commit_command = PostCommitCommand::Push;
+
+        let json = serde_json::to_string(&settings).unwrap();
+        let loaded = serde_json::from_str::<AppSettings>(&json)
+            .unwrap()
+            .normalize();
+        assert_eq!(loaded.explorer.sort_order, ExplorerSortOrder::Modified);
+        assert_eq!(loaded.editor.auto_save, AutoSaveMode::Off);
+        assert_eq!(loaded.search.include, vec!["src/**".to_string()]);
+        assert_eq!(loaded.search.exclude, vec!["*.lock".to_string()]);
+        assert_eq!(loaded.scm.untracked_changes, UntrackedChanges::Separate);
+        assert_eq!(loaded.scm.smart_commit_changes, SmartCommitChanges::Tracked);
+        assert_eq!(loaded.scm.post_commit_command, PostCommitCommand::Push);
+    }
+
+    #[test]
+    fn invalid_option_values_are_clamped() {
+        let settings = AppSettings {
+            editor: EditorSettings {
+                auto_save_delay_ms: 0,
+                ..EditorSettings::default()
+            },
+            search: SearchSettings {
+                context_lines: 999,
+                max_results: 9_999_999,
+                history_limit: 0,
+                ..SearchSettings::default()
+            },
+            scm: ScmSettings {
+                input_validation_length: 1,
+                input_validation_subject_length: 900,
+                commit_history_limit: 0,
+                ..ScmSettings::default()
+            },
+            ..AppSettings::default()
+        }
+        .normalize();
+        assert_eq!(settings.editor.auto_save_delay_ms, 50);
+        assert_eq!(settings.search.context_lines, 20);
+        assert_eq!(settings.search.max_results, 200_000);
+        assert_eq!(settings.search.history_limit, 1);
+        assert_eq!(settings.scm.input_validation_length, 10);
+        assert_eq!(settings.scm.input_validation_subject_length, 10);
+        assert_eq!(settings.scm.commit_history_limit, 1);
     }
 
     #[test]

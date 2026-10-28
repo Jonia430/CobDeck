@@ -991,8 +991,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cob-brand",
+ "cob-fs",
  "cob-ssh",
  "getrandom 0.4.3",
+ "ignore",
  "russh",
  "russh-sftp",
  "tempfile",
@@ -1012,6 +1014,7 @@ name = "cob-search"
 version = "0.1.0"
 dependencies = [
  "cob-brand",
+ "cob-fs",
  "ignore",
  "regex",
 ]

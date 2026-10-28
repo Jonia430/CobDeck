@@ -13,16 +13,27 @@ use cob_agent::{
     AgentDefinition, AgentHealth, AgentView, DiscoveryOptions, SessionStatus, ShellKind,
     discover_local, resolve_registry, tokenize_args, validate_definition,
 };
-use cob_config::{AppSettings, Language, ShellPrompt, Theme};
-use cob_explorer::{ExplorerEntry, ExplorerKind, ExplorerNode, ExplorerState, FileUndo, UndoStack};
-use cob_fs::{Entry, EntryKind, FileContent, FsError, LocalFs, fuzzy_file_score};
+use cob_config::{
+    AppSettings, AutoSaveMode, ExplorerSortOrder, Language, PostCommitCommand, ShellPrompt,
+    SmartCommitChanges, Theme, UntrackedChanges,
+};
+use cob_explorer::{
+    ExplorerEntry, ExplorerKind, ExplorerNode, ExplorerState, FileUndo, SortOrder, UndoStack,
+};
+use cob_fs::{
+    Entry, EntryKind, FileContent, FsError, LineEnding, LocalFs, TextEncoding, fuzzy_file_score,
+};
 use cob_git::{
-    DiffHunk, DiffRow, DiffRowKind, FileDiff, GitCommit, GitDiff, GitFile, GitHunk, GitRepo,
-    GitStatus, parse_branches, parse_hunks, parse_log, parse_status,
+    CommitOptions, ConflictSide, DiffHunk, DiffRow, DiffRowKind, FileDiff, GitBranch, GitCommit,
+    GitDiff, GitFile, GitHunk, GitOperation, GitRepo, GitStash, GitStatus, parse_branches,
+    parse_hunks, parse_log, parse_status,
 };
 use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use cob_remote::{RemoteEntry, RemoteFile, RemoteFs, RemoteFsError, RemoteKind};
-use cob_scm::{ScmOptions, ScmSectionKind, ScmSnapshot, ScmViewState, UntrackedMode};
+use cob_scm::{
+    ScmAction, ScmOptions, ScmSectionKind, ScmSnapshot, ScmViewState, SmartCommitPlan,
+    UntrackedMode, ValidationSeverity, validate_commit_message,
+};
 use cob_search::SearchOptions;
 use cob_session::{SessionConfig, SessionHandle, SessionKind, spawn_local};
 use cob_ssh::{SshAuth, SshConfig, SshControl, SshSession};
@@ -95,6 +106,65 @@ struct PaneRuntime {
 struct SpaceRuntime {
     layout: Layout,
     panes: HashMap<String, PaneRuntime>,
+    /// Open editor tabs are per workspace. They are kept in memory while the
+    /// user switches between spaces and mirrored to `workspace-state.json`.
+    editors: Vec<OpenFile>,
+    active_editor: usize,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct WorkspaceEditorState {
+    #[serde(default)]
+    open: Vec<StoredEditor>,
+    #[serde(default)]
+    active: usize,
+    #[serde(default)]
+    search_history: Vec<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct StoredEditor {
+    path: String,
+    #[serde(default)]
+    remote: bool,
+    #[serde(default)]
+    cursor: usize,
+    #[serde(default)]
+    preview: bool,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct WorkspaceStateStore {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    workspaces: HashMap<String, WorkspaceEditorState>,
+}
+
+/// A dirty buffer written to `backups/` on exit.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct BackupEntry {
+    path: String,
+    text: String,
+    original: String,
+    #[serde(default)]
+    etag: String,
+    #[serde(default)]
+    mtime: u64,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    cursor: usize,
+    #[serde(default)]
+    encoding: TextEncoding,
+    #[serde(default)]
+    eol: LineEnding,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct BackupFile {
+    #[serde(default)]
+    entries: Vec<BackupEntry>,
 }
 
 #[derive(Clone)]
@@ -185,6 +255,8 @@ enum FileSearchHit {
         preview: String,
         start: usize,
         end: usize,
+        context_before: Vec<String>,
+        context_after: Vec<String>,
     },
 }
 
@@ -206,10 +278,18 @@ impl FileSearchHit {
 struct FileSearchState {
     input: Entity<TextField>,
     replace: Entity<TextField>,
+    include: Entity<TextField>,
+    exclude: Entity<TextField>,
     replace_open: bool,
+    options_open: bool,
     case_sensitive: bool,
     whole_word: bool,
     regex: bool,
+    preserve_case: bool,
+    smart_case: bool,
+    multiline: bool,
+    context_lines: usize,
+    max_results: usize,
     /// Last started query.
     query: String,
     /// Query plus option toggles, used to avoid restarting unchanged searches.
@@ -225,6 +305,28 @@ struct FileSearchState {
     truncated: bool,
     timed_out: bool,
     generation: u64,
+    /// Files whose match list is folded in the grouped SEARCH view.
+    collapsed_files: HashSet<String>,
+    /// Recent queries, newest first.
+    history: Vec<String>,
+    history_open: bool,
+    /// A Replace All batch that can be rolled back from the notice row.
+    replace_undo: Option<ReplaceUndoBatch>,
+}
+
+#[derive(Clone, Debug)]
+struct ReplaceUndoBatch {
+    remote: bool,
+    /// Previous on-disk content for every file the batch touched.
+    entries: Vec<ReplaceUndoEntry>,
+}
+
+#[derive(Clone, Debug)]
+struct ReplaceUndoEntry {
+    path: String,
+    text: String,
+    encoding: TextEncoding,
+    eol: LineEnding,
 }
 
 /// A discard waiting for the confirmation dialog: discarding work-tree changes
@@ -242,6 +344,7 @@ enum FindOption {
     Case,
     Word,
     Regex,
+    PreserveCase,
 }
 
 struct FindState {
@@ -253,6 +356,7 @@ struct FindState {
     case_sensitive: bool,
     whole_word: bool,
     regex: bool,
+    preserve_case: bool,
     /// Byte ranges of the current matches in the active buffer.
     matches: Vec<Range<usize>>,
     /// Which match is highlighted and targeted by replace.
@@ -270,6 +374,7 @@ struct FindSignature {
     case_sensitive: bool,
     whole_word: bool,
     regex: bool,
+    preserve_case: bool,
 }
 
 #[derive(Default)]
@@ -350,6 +455,7 @@ struct CustomAgentForm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DockTab {
     Files,
+    Search,
     Git,
 }
 
@@ -359,6 +465,24 @@ enum SettingsTab {
     Agents,
     Shortcuts,
     About,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsToggle {
+    ConfirmDelete,
+    AutoReveal,
+    PreviewTabs,
+    DetectEncoding,
+    HotExit,
+    RestoreEditors,
+    AlwaysShowStaged,
+    OpenDiffOnClick,
+    SmartCommit,
+    InputValidation,
+    AlwaysSignOff,
+    DiscardTrash,
+    ShowActionButton,
+    UseGitignore,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -373,6 +497,28 @@ struct ConflictState {
     current_etag: String,
     mtime: u64,
     size: u64,
+}
+
+/// An on-disk change that arrived while the buffer was dirty. The user decides
+/// whether to reload, keep the buffer, or compare.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuickDiffKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QuickDiffMark {
+    line: usize,
+    kind: QuickDiffKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExternalChange {
+    mtime: u64,
+    size: u64,
+    deleted: bool,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -416,9 +562,10 @@ struct OpenFile {
     abs_path: PathBuf,
     text: String,
     original: String,
-    /// Dominant line ending of the file; Enter inserts this instead of always
-    /// writing LF into a CRLF document.
-    eol: &'static str,
+    /// Dominant line ending of the file. The in-memory buffer always uses
+    /// `\n`; this is applied when saving.
+    eol: LineEnding,
+    encoding: TextEncoding,
     etag: String,
     mtime: u64,
     size: u64,
@@ -438,6 +585,13 @@ struct OpenFile {
     version: u64,
     /// Markdown tabs can be shown as rendered prose instead of plain text.
     preview: bool,
+    /// A preview tab is replaced by the next single-click open and pinned on
+    /// double-click or when it becomes dirty.
+    tab_preview: bool,
+    /// A clean file changed outside the editor. `None` means no conflict.
+    external_change: Option<ExternalChange>,
+    /// The file no longer exists on disk.
+    orphan: bool,
     /// Image files only. `None` means "fit the image to the viewer", `Some`
     /// keeps an absolute scale (1.0 = one image pixel per logical pixel) while
     /// the window is resized. Kept per tab so switching files does not reset
@@ -455,13 +609,13 @@ struct OpenFile {
 
 impl OpenFile {
     fn from_content(content: FileContent) -> Self {
-        let eol = detect_line_ending(&content.text);
         Self {
             path: content.path,
             abs_path: content.abs_path,
             original: content.text.clone(),
             text: content.text,
-            eol,
+            eol: content.eol,
+            encoding: content.encoding,
             etag: content.etag,
             mtime: content.mtime,
             size: content.size,
@@ -478,6 +632,9 @@ impl OpenFile {
             redo: Vec::new(),
             version: 0,
             preview: false,
+            tab_preview: false,
+            external_change: None,
+            orphan: false,
             image_zoom: None,
             image_pan: Point::default(),
             diff: None,
@@ -514,14 +671,14 @@ impl OpenFile {
                 image = false;
             }
         }
-        let eol = detect_line_ending(&content.text);
         Self {
             path: content.path,
             abs_path,
             original: content.text.clone(),
             text: content.text,
-            eol,
-            etag: String::new(),
+            eol: content.eol,
+            encoding: content.encoding,
+            etag: content.etag.clone(),
             mtime: content.mtime,
             size: content.size,
             language,
@@ -537,6 +694,9 @@ impl OpenFile {
             redo: Vec::new(),
             version: 0,
             preview: false,
+            tab_preview: false,
+            external_change: None,
+            orphan: false,
             image_zoom: None,
             image_pan: Point::default(),
             diff: None,
@@ -554,7 +714,8 @@ impl OpenFile {
             abs_path: PathBuf::new(),
             original: diff.text.clone(),
             text: diff.text,
-            eol: "\n",
+            eol: LineEnding::Lf,
+            encoding: TextEncoding::Utf8,
             etag: String::new(),
             mtime: 0,
             size: 0,
@@ -571,6 +732,9 @@ impl OpenFile {
             redo: Vec::new(),
             version: 0,
             preview: false,
+            tab_preview: false,
+            external_change: None,
+            orphan: false,
             image_zoom: None,
             image_pan: Point::default(),
             diff: None,
@@ -622,13 +786,13 @@ impl OpenFile {
                     String::new(),
                 ),
             };
-        let eol = detect_line_ending(&text);
         Self {
             path,
             abs_path,
             original,
             text,
-            eol,
+            eol: LineEnding::Lf,
+            encoding: TextEncoding::Utf8,
             etag,
             mtime,
             size,
@@ -645,6 +809,9 @@ impl OpenFile {
             redo: Vec::new(),
             version: 0,
             preview: false,
+            tab_preview: false,
+            external_change: None,
+            orphan: false,
             image_zoom: None,
             image_pan: Point::default(),
             diff: Some(Rc::new(RefCell::new(DiffView {
@@ -1005,6 +1172,15 @@ struct ContextMenuState {
     target: ContextMenuTarget,
 }
 
+/// A move that would overwrite existing entries. Copy conflicts auto-rename;
+/// moves ask first, matching VS Code's drag-and-drop behavior.
+#[derive(Clone, Debug)]
+struct PendingMoveConflict {
+    clipboard: FileClipboard,
+    target_dir: String,
+    clear_cut: bool,
+}
+
 struct SidebarSession {
     workspace_id: String,
     tab_id: String,
@@ -1241,12 +1417,14 @@ pub struct CobDeckApp {
     pending_workspace_close: Option<String>,
     /// A discard click waiting for confirmation in the modal.
     pending_discard: Option<PendingDiscard>,
+    pending_move_conflict: Option<PendingMoveConflict>,
     fs: Option<LocalFs>,
     files_watcher: Option<RecommendedWatcher>,
     files_focus: gpui::FocusHandle,
     file_tree_scroll: UniformListScrollHandle,
     remote_tree_scroll: UniformListScrollHandle,
     file_tree: FileTreeState,
+    tree_filter: Entity<TextField>,
     file_clipboard: Option<FileClipboard>,
     file_undo: UndoStack,
     file_search: FileSearchState,
@@ -1277,11 +1455,18 @@ pub struct CobDeckApp {
     autosave_generation: u64,
     git: Option<GitRepo>,
     git_status: Option<GitStatus>,
+    quick_diff_marks: HashMap<String, Vec<QuickDiffMark>>,
     git_error: Option<String>,
     git_message: Entity<TextField>,
     git_branches: Vec<String>,
+    git_branch_details: Vec<GitBranch>,
     git_log: Vec<GitCommit>,
+    git_stashes: Vec<GitStash>,
+    git_stashes_open: bool,
     show_branches: bool,
+    git_amend: bool,
+    branch_input: Option<Entity<TextField>>,
+    branch_error: Option<String>,
     scm: ScmViewState,
     git_refresh_generation: u64,
     git_async_generation: u64,
@@ -1300,6 +1485,8 @@ pub struct CobDeckApp {
     palette_generation: u64,
     palette_busy: bool,
     stored_layouts: LayoutStore,
+    workspace_states: WorkspaceStateStore,
+    workspace_state_path: PathBuf,
     settings: AppSettings,
     settings_path: PathBuf,
     starship: Option<starship::Tools>,
@@ -1311,6 +1498,8 @@ pub struct CobDeckApp {
     recording_shortcut: Option<String>,
     last_window_size: Option<(f32, f32)>,
     last_window_save: Instant,
+    /// Last observed activation state, for `on_window_change` auto save.
+    last_window_active: bool,
 }
 
 impl CobDeckApp {
@@ -1320,6 +1509,8 @@ impl CobDeckApp {
         let workspaces = WorkspaceSet::load_or_default(&state_path, fallback_root);
         let connections = Connections::load(&state_path);
         let stored_layouts = load_layout_store(&state_path);
+        let workspace_state_path = state_path.with_file_name("workspace-state.json");
+        let workspace_states = load_workspace_states(&workspace_state_path);
         let settings_path = cob_config::settings_path(&state_path);
         let settings = AppSettings::load_or_default(&settings_path);
         theme::set_theme(settings.theme);
@@ -1351,7 +1542,24 @@ impl CobDeckApp {
             Language::Zh => "搜索",
         };
         let file_search_input = cx.new(|cx| TextField::new("", file_search_placeholder, false, cx));
+        let tree_filter = cx.new(|cx| TextField::new("", "filter files", false, cx).compact());
         let file_search_replace = cx.new(|cx| TextField::new("", "replace with", false, cx));
+        let search_include = cx.new(|cx| {
+            TextField::new(
+                settings.search.include.join(", "),
+                "files to include",
+                false,
+                cx,
+            )
+        });
+        let search_exclude = cx.new(|cx| {
+            TextField::new(
+                settings.search.exclude.join(", "),
+                "files to exclude",
+                false,
+                cx,
+            )
+        });
         let find_query = cx.new(|cx| TextField::new("", "find", false, cx));
         let find_replacement = cx.new(|cx| TextField::new("", "replace with", false, cx));
         let exclude_input =
@@ -1384,21 +1592,31 @@ impl CobDeckApp {
             exclude_input,
             pending_workspace_close: None,
             pending_discard: None,
+            pending_move_conflict: None,
             fs: None,
             files_watcher: None,
             files_focus,
             file_tree_scroll: UniformListScrollHandle::new(),
             remote_tree_scroll: UniformListScrollHandle::new(),
             file_tree: FileTreeState::default(),
+            tree_filter,
             file_clipboard: None,
             file_undo: UndoStack::default(),
             file_search: FileSearchState {
                 input: file_search_input,
                 replace: file_search_replace,
+                include: search_include,
+                exclude: search_exclude,
                 replace_open: false,
-                case_sensitive: false,
-                whole_word: false,
-                regex: false,
+                options_open: false,
+                case_sensitive: settings.search.case_sensitive,
+                whole_word: settings.search.whole_word,
+                regex: settings.search.regex,
+                preserve_case: settings.search.preserve_case,
+                smart_case: settings.search.smart_case,
+                multiline: settings.search.multiline,
+                context_lines: settings.search.context_lines,
+                max_results: settings.search.max_results,
                 query: String::new(),
                 signature: String::new(),
                 context: String::new(),
@@ -1410,6 +1628,10 @@ impl CobDeckApp {
                 truncated: false,
                 timed_out: false,
                 generation: 0,
+                collapsed_files: HashSet::new(),
+                history: Vec::new(),
+                history_open: false,
+                replace_undo: None,
             },
             file_dialog: None,
             inline_file_edit: None,
@@ -1435,7 +1657,8 @@ impl CobDeckApp {
                 replacement: find_replacement,
                 case_sensitive: false,
                 whole_word: false,
-                regex: false,
+                regex: settings.editor.find_regex,
+                preserve_case: settings.editor.find_preserve_case,
                 matches: Vec::new(),
                 index: None,
                 signature: None,
@@ -1447,11 +1670,18 @@ impl CobDeckApp {
             autosave_generation: 0,
             git: None,
             git_status: None,
+            quick_diff_marks: HashMap::new(),
             git_error: None,
             git_message,
             git_branches: Vec::new(),
+            git_branch_details: Vec::new(),
             git_log: Vec::new(),
+            git_stashes: Vec::new(),
+            git_stashes_open: false,
             show_branches: false,
+            git_amend: false,
+            branch_input: None,
+            branch_error: None,
             scm: ScmViewState::default(),
             git_refresh_generation: 0,
             git_async_generation: 0,
@@ -1470,6 +1700,8 @@ impl CobDeckApp {
             palette_generation: 0,
             palette_busy: false,
             stored_layouts,
+            workspace_states,
+            workspace_state_path,
             settings,
             settings_path,
             starship,
@@ -1481,12 +1713,16 @@ impl CobDeckApp {
             recording_shortcut: None,
             last_window_size: None,
             last_window_save: Instant::now() - Duration::from_secs(1),
+            last_window_active: true,
         };
         if !app.restore_active_layout(window, cx) {
             app.spawn_local_tab(window, cx);
         }
         app.apply_font_size(cx);
         app.sync_workspace_fs(cx);
+        if let Some(id) = app.workspaces.active_id().map(str::to_string) {
+            app.restore_workspace_editors(&id);
+        }
         app.seed_connections();
         app.persist_state();
         app.persist_layouts();
@@ -1507,12 +1743,32 @@ impl CobDeckApp {
         self.editors.get_mut(self.active_editor)
     }
 
-    fn set_active_file(&mut self, file: OpenFile) {
+    fn set_active_file(&mut self, mut file: OpenFile, preview: bool, cx: &mut Context<Self>) {
+        if matches!(self.settings.editor.auto_save, AutoSaveMode::OnFocusChange) {
+            let previous = self.active_editor;
+            if self
+                .editors
+                .get(previous)
+                .is_some_and(|existing| existing.dirty())
+            {
+                let _ = self.save_file_at(previous, false, cx);
+            }
+        }
+        file.tab_preview = preview;
         if let Some(index) = self
             .editors
             .iter()
             .position(|existing| existing.path == file.path)
         {
+            self.editors[index] = file;
+            self.active_editor = index;
+        } else if preview
+            && let Some(index) = self
+                .editors
+                .iter()
+                .position(|existing| existing.tab_preview && !existing.dirty())
+        {
+            // A preview tab is a single reusable slot, like VS Code's.
             self.editors[index] = file;
             self.active_editor = index;
         } else {
@@ -1521,6 +1777,7 @@ impl CobDeckApp {
         }
         self.focus_editor_pending = true;
         self.editor_scroll.scroll_to_item(0);
+        self.refresh_quick_diff();
     }
 
     fn close_editor_at(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -2004,6 +2261,15 @@ impl CobDeckApp {
             return;
         }
 
+        if self.pending_move_conflict.is_some() {
+            if key == "escape" {
+                self.pending_move_conflict = None;
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+
         if self.pending_workspace_close.is_some() {
             if key == "escape" {
                 self.pending_workspace_close = None;
@@ -2100,6 +2366,14 @@ impl CobDeckApp {
                 self.commit_file_dialog(cx);
                 cx.stop_propagation();
             }
+            return;
+        }
+
+        // Ctrl+Enter commits from the SCM input, matching VS Code.
+        if ctrl && key == "enter" && self.git_message.read(cx).is_focused(window) {
+            self.git_commit(cx);
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
 
@@ -2247,6 +2521,14 @@ impl CobDeckApp {
                 }
                 _ => {}
             }
+        }
+
+        // F4 walks the SEARCH result list even after the editor took focus,
+        // which is how VS Code's search navigation behaves.
+        if key == "f4" && !self.modal_is_open() && !self.file_search.results.is_empty() {
+            self.search_next_hit(!shift, window, cx);
+            cx.stop_propagation();
+            return;
         }
 
         if self.context_menu.is_some() && key == "escape" {
@@ -3299,9 +3581,13 @@ impl CobDeckApp {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                let excludes = this.settings.exclude.clone();
                 if let Some(pane) = this.panes.get_mut(&pane_id) {
                     pane.remote_root = Some(root.clone());
                     pane.remote_fs = fs.ok();
+                    if let Some(fs) = pane.remote_fs.as_mut() {
+                        fs.set_excludes(excludes);
+                    }
                 }
                 this.record_connected_ssh(&pane_id, &root);
                 this.sync_git();
@@ -3450,6 +3736,30 @@ impl CobDeckApp {
         }
     }
 
+    /// `editor.autoSave = onWindowChange`: save dirty buffers when the window
+    /// loses activation.
+    fn handle_window_autosave(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let active = window.is_window_active();
+        if self.last_window_active
+            && !active
+            && matches!(self.settings.editor.auto_save, AutoSaveMode::OnWindowChange)
+        {
+            self.autosave_dirty_files(cx);
+        }
+        // Returning to the window is the fallback refresh for sources without
+        // a watcher (SFTP) and for dropped local notifications.
+        if !self.last_window_active && active {
+            self.reload_tree();
+            if self.active_remote().is_some() {
+                self.reload_remote_tree(cx);
+                self.refresh_remote_git(cx);
+            } else if self.settings.scm.auto_refresh {
+                self.refresh_git_async(cx);
+            }
+        }
+        self.last_window_active = active;
+    }
+
     fn remember_window_size(&mut self, window: &Window) {
         if window.is_maximized() {
             return;
@@ -3548,9 +3858,17 @@ impl CobDeckApp {
         if let Some(fs) = self.fs.as_mut() {
             fs.set_excludes(self.settings.exclude.clone());
         }
+        for pane in self.panes.values_mut() {
+            if let Some(fs) = pane.remote_fs.as_mut() {
+                fs.set_excludes(self.settings.exclude.clone());
+            }
+        }
         self.save_settings();
         self.file_tree.explorer.set_nodes(Vec::new());
         self.reload_tree();
+        if self.active_remote().is_some() {
+            self.reload_remote_tree(cx);
+        }
         self.file_search.results.clear();
         self.file_search.index = 0;
         self.file_search.error = None;
@@ -3605,6 +3923,121 @@ impl CobDeckApp {
         self.settings
             .dock_width
             .clamp(240.0, self.dock_width_max(viewport_width))
+    }
+
+    fn settings_toggle_row(
+        &self,
+        id: &'static str,
+        label: String,
+        active: bool,
+        option: SettingsToggle,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .py_0p5()
+            .flex()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(theme::hover())))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.toggle_settings_option(option, cx);
+            }))
+            .child(
+                div()
+                    .w(px(24.0))
+                    .text_xs()
+                    .text_color(rgba(if active {
+                        theme::accent()
+                    } else {
+                        theme::muted()
+                    }))
+                    .child(if active { "[x]" } else { "[ ]" }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(theme::text_secondary()))
+                    .child(label),
+            )
+            .into_any_element()
+    }
+
+    fn toggle_settings_option(&mut self, option: SettingsToggle, cx: &mut Context<Self>) {
+        match option {
+            SettingsToggle::ConfirmDelete => {
+                self.settings.explorer.confirm_delete = !self.settings.explorer.confirm_delete;
+            }
+            SettingsToggle::AutoReveal => {
+                self.settings.explorer.auto_reveal = !self.settings.explorer.auto_reveal;
+            }
+            SettingsToggle::PreviewTabs => {
+                self.settings.editor.preview_tabs = !self.settings.editor.preview_tabs;
+            }
+            SettingsToggle::DetectEncoding => {
+                self.settings.editor.detect_encoding = !self.settings.editor.detect_encoding;
+            }
+            SettingsToggle::HotExit => {
+                self.settings.editor.hot_exit = !self.settings.editor.hot_exit;
+            }
+            SettingsToggle::RestoreEditors => {
+                self.settings.editor.restore_open_editors =
+                    !self.settings.editor.restore_open_editors;
+            }
+            SettingsToggle::AlwaysShowStaged => {
+                self.settings.scm.always_show_staged = !self.settings.scm.always_show_staged;
+                self.sync_scm_snapshot();
+            }
+            SettingsToggle::OpenDiffOnClick => {
+                self.settings.scm.open_diff_on_click = !self.settings.scm.open_diff_on_click;
+                self.sync_scm_snapshot();
+            }
+            SettingsToggle::SmartCommit => {
+                self.settings.scm.enable_smart_commit = !self.settings.scm.enable_smart_commit;
+            }
+            SettingsToggle::InputValidation => {
+                self.settings.scm.input_validation = !self.settings.scm.input_validation;
+            }
+            SettingsToggle::AlwaysSignOff => {
+                self.settings.scm.always_sign_off = !self.settings.scm.always_sign_off;
+            }
+            SettingsToggle::DiscardTrash => {
+                self.settings.scm.discard_untracked_to_trash =
+                    !self.settings.scm.discard_untracked_to_trash;
+            }
+            SettingsToggle::ShowActionButton => {
+                self.settings.scm.show_action_button = !self.settings.scm.show_action_button;
+            }
+            SettingsToggle::UseGitignore => {
+                self.settings.search.use_gitignore = !self.settings.search.use_gitignore;
+                self.rerun_file_search(cx);
+            }
+        }
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn cycle_auto_save(&mut self, cx: &mut Context<Self>) {
+        self.settings.editor.auto_save = match self.settings.editor.auto_save {
+            AutoSaveMode::AfterDelay => AutoSaveMode::Off,
+            AutoSaveMode::Off => AutoSaveMode::OnFocusChange,
+            AutoSaveMode::OnFocusChange => AutoSaveMode::OnWindowChange,
+            AutoSaveMode::OnWindowChange => AutoSaveMode::AfterDelay,
+        };
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn cycle_untracked_changes(&mut self, cx: &mut Context<Self>) {
+        self.settings.scm.untracked_changes = match self.settings.scm.untracked_changes {
+            UntrackedChanges::Mixed => UntrackedChanges::Separate,
+            UntrackedChanges::Separate => UntrackedChanges::Hidden,
+            UntrackedChanges::Hidden => UntrackedChanges::Mixed,
+        };
+        self.save_settings();
+        self.sync_scm_snapshot();
+        cx.notify();
     }
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
@@ -3759,6 +4192,221 @@ impl CobDeckApp {
         if let Err(error) = save_layout_store(&self.layouts_path(), &self.stored_layouts) {
             self.error = Some(format!("cannot save layout: {error}"));
         }
+    }
+
+    fn persist_workspace_state(&mut self) {
+        if let Some(id) = self.workspaces.active_id().map(str::to_string) {
+            let state = WorkspaceEditorState {
+                open: self
+                    .editors
+                    .iter()
+                    .map(|file| StoredEditor {
+                        path: file.path.clone(),
+                        remote: file.remote.is_some(),
+                        cursor: file.cursor,
+                        preview: file.tab_preview,
+                    })
+                    .collect(),
+                active: self.active_editor,
+                search_history: self.file_search.history.clone(),
+            };
+            self.workspace_states.workspaces.insert(id, state);
+        }
+        if let Err(error) =
+            save_workspace_states(&self.workspace_state_path, &self.workspace_states)
+        {
+            self.error = Some(format!("cannot save workspace state: {error}"));
+        }
+    }
+
+    /// Reopen the editors recorded for `id` when a workspace has no in-memory
+    /// runtime (first launch, or a workspace that was closed). Remote tabs are
+    /// skipped because their connection is established by the pane; they come
+    /// back through the in-memory `SpaceRuntime` path instead.
+    fn restore_workspace_editors(&mut self, id: &str) {
+        if !self.settings.editor.restore_open_editors || !self.editors.is_empty() {
+            return;
+        }
+        let Some(state) = self.workspace_states.workspaces.get(id).cloned() else {
+            return;
+        };
+        if !state.search_history.is_empty() {
+            self.file_search.history = state.search_history.clone();
+        }
+        let Some(fs) = self.fs.as_ref() else {
+            return;
+        };
+        for entry in state.open.iter().take(24) {
+            if entry.remote {
+                continue;
+            }
+            let Ok(content) = fs.read_file(&entry.path) else {
+                continue;
+            };
+            let mut file = OpenFile::from_content(content);
+            file.cursor = entry.cursor.min(file.text.len());
+            file.tab_preview = entry.preview && self.settings.editor.preview_tabs;
+            self.editors.push(file);
+        }
+        if !self.editors.is_empty() {
+            self.active_editor = self
+                .active_editor
+                .min(state.active)
+                .min(self.editors.len() - 1);
+        }
+        self.load_hot_exit_backups(id);
+    }
+
+    fn hot_exit_dir(&self) -> PathBuf {
+        self.state_path.with_file_name("backups")
+    }
+
+    fn hot_exit_path(&self, workspace: &str) -> PathBuf {
+        let safe: String = workspace
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.hot_exit_dir().join(format!("{safe}.json"))
+    }
+
+    /// Restore dirty buffers saved by `Drop`. A buffer whose file was deleted
+    /// becomes orphaned; a changed file keeps the backup as a dirty buffer so
+    /// the user can decide.
+    fn load_hot_exit_backups(&mut self, id: &str) {
+        if !self.settings.editor.hot_exit {
+            return;
+        }
+        let path = self.hot_exit_path(id);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(backup) = serde_json::from_str::<BackupFile>(&text) else {
+            return;
+        };
+        let root = self.fs.as_ref().map(|fs| fs.root().to_path_buf());
+        for entry in backup.entries {
+            if entry.text == entry.original {
+                continue;
+            }
+            let mut file = if let Some(index) = self
+                .editors
+                .iter()
+                .position(|file| file.path == entry.path && file.remote.is_none())
+            {
+                self.editors.remove(index)
+            } else {
+                let Ok(content) = self
+                    .fs
+                    .as_ref()
+                    .ok_or(())
+                    .and_then(|fs| fs.read_file(&entry.path).map_err(|_| ()))
+                else {
+                    // The file is gone: keep the dirty text as an orphan.
+                    let mut orphan = OpenFile {
+                        path: entry.path.clone(),
+                        abs_path: root
+                            .as_ref()
+                            .map(|root| root.join(&entry.path))
+                            .unwrap_or_default(),
+                        text: entry.text.clone(),
+                        original: entry.original.clone(),
+                        eol: entry.eol,
+                        encoding: entry.encoding,
+                        etag: entry.etag.clone(),
+                        mtime: entry.mtime,
+                        size: entry.size,
+                        language: cob_fs::language_for(
+                            Path::new(&entry.path)
+                                .extension()
+                                .and_then(|ext| ext.to_str())
+                                .unwrap_or(""),
+                        )
+                        .to_string(),
+                        binary: false,
+                        image: false,
+                        truncated: false,
+                        read_only: false,
+                        cursor: entry.cursor.min(entry.text.len()),
+                        error: None,
+                        conflict: None,
+                        remote: None,
+                        undo: Vec::new(),
+                        redo: Vec::new(),
+                        version: 0,
+                        preview: false,
+                        tab_preview: false,
+                        external_change: None,
+                        orphan: true,
+                        image_zoom: None,
+                        image_pan: Point::default(),
+                        diff: None,
+                        save_path: None,
+                    };
+                    orphan.tab_preview = false;
+                    self.editors.push(orphan);
+                    continue;
+                };
+                OpenFile::from_content(content)
+            };
+            file.text = entry.text;
+            file.original = entry.original;
+            file.cursor = entry.cursor.min(file.text.len());
+            file.etag = entry.etag;
+            file.mtime = entry.mtime;
+            file.size = entry.size;
+            file.encoding = entry.encoding;
+            file.eol = entry.eol;
+            file.orphan = !self
+                .fs
+                .as_ref()
+                .is_some_and(|fs| fs.stat(&file.path).is_ok());
+            file.tab_preview = false;
+            self.editors.push(file);
+        }
+        if !self.editors.is_empty() {
+            self.active_editor = self.active_editor.min(self.editors.len() - 1);
+        }
+    }
+
+    fn write_hot_exit_backups(&self) {
+        let Some(id) = self.workspaces.active_id() else {
+            return;
+        };
+        let path = self.hot_exit_path(id);
+        let entries: Vec<BackupEntry> = self
+            .editors
+            .iter()
+            .filter(|file| file.dirty() && !file.binary && !file.read_only && file.remote.is_none())
+            .map(|file| BackupEntry {
+                path: file.path.clone(),
+                text: file.text.clone(),
+                original: file.original.clone(),
+                etag: file.etag.clone(),
+                mtime: file.mtime,
+                size: file.size,
+                cursor: file.cursor,
+                encoding: file.encoding,
+                eol: file.eol,
+            })
+            .collect();
+        if entries.is_empty() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        let backup = BackupFile { entries };
+        let Ok(text) = serde_json::to_string_pretty(&backup) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, text);
     }
 
     fn restore_active_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -3937,6 +4585,10 @@ impl CobDeckApp {
         if let Some(space) = self.spaces.remove(id) {
             self.layout = space.layout;
             self.panes = space.panes;
+            self.editors = space.editors;
+            self.active_editor = space
+                .active_editor
+                .min(self.editors.len().saturating_sub(1));
             return true;
         }
         if let Some(stored) = self.stored_layouts.spaces.get(id).cloned() {
@@ -3976,19 +4628,33 @@ impl CobDeckApp {
         };
 
         self.persist_layouts();
+        self.persist_workspace_state();
         let layout = std::mem::take(&mut self.layout);
         let panes = std::mem::take(&mut self.panes);
-        self.spaces
-            .insert(current.clone(), SpaceRuntime { layout, panes });
+        let editors = std::mem::take(&mut self.editors);
+        let active_editor = std::mem::take(&mut self.active_editor);
+        self.spaces.insert(
+            current.clone(),
+            SpaceRuntime {
+                layout,
+                panes,
+                editors,
+                active_editor,
+            },
+        );
         if !self.workspaces.activate(&id) {
             if let Some(space) = self.spaces.remove(&current) {
                 self.layout = space.layout;
                 self.panes = space.panes;
+                self.editors = space.editors;
+                self.active_editor = space.active_editor;
             }
             self.workspaces.activate(&current);
             return;
         }
 
+        self.editors.clear();
+        self.active_editor = 0;
         if !self.load_workspace_runtime(&id, window, cx) {
             self.layout = Layout::new();
             self.panes = HashMap::new();
@@ -4001,6 +4667,7 @@ impl CobDeckApp {
         }
         self.error = None;
         self.sync_workspace_fs(cx);
+        self.restore_workspace_editors(&id);
         self.record_local_workspace();
         self.apply_font_size(cx);
         self.persist_state();
@@ -4010,6 +4677,8 @@ impl CobDeckApp {
     }
 
     fn load_space(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.editors.clear();
+        self.active_editor = 0;
         if !self.load_workspace_runtime(id, window, cx) {
             self.layout = Layout::new();
             self.panes.clear();
@@ -4022,6 +4691,7 @@ impl CobDeckApp {
         }
         self.apply_font_size(cx);
         self.sync_workspace_fs(cx);
+        self.restore_workspace_editors(id);
     }
 
     fn request_remove_workspace(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -4040,6 +4710,7 @@ impl CobDeckApp {
         let was_active = self.workspaces.active_id() == Some(id);
         self.collapsed_workspaces.remove(id);
         self.stored_layouts.spaces.remove(id);
+        self.workspace_states.workspaces.remove(id);
         if was_active {
             for pane in self.panes.values() {
                 pane.session.kill();
@@ -4061,6 +4732,8 @@ impl CobDeckApp {
             } else {
                 self.layout = Layout::new();
                 self.panes.clear();
+                self.editors.clear();
+                self.active_editor = 0;
             }
         }
         self.sync_workspace_fs(cx);
@@ -4107,11 +4780,64 @@ impl CobDeckApp {
         }
     }
 
+    fn explorer_sort(&self) -> SortOrder {
+        match self.settings.explorer.sort_order {
+            ExplorerSortOrder::Default => SortOrder::Default,
+            ExplorerSortOrder::Mixed => SortOrder::Mixed,
+            ExplorerSortOrder::FilesFirst => SortOrder::FilesFirst,
+            ExplorerSortOrder::Type => SortOrder::Type,
+            ExplorerSortOrder::Modified => SortOrder::Modified,
+        }
+    }
+
+    fn apply_explorer_settings(&mut self) {
+        let sort = self.explorer_sort();
+        let show_hidden = self.settings.explorer.show_hidden;
+        for explorer in [&mut self.file_tree.explorer, &mut self.remote_tree.explorer] {
+            explorer.set_sort(sort);
+            explorer.show_hidden = show_hidden;
+        }
+    }
+
+    /// Mirror the FILES filter input into both trees. Rendering only reads the
+    /// value, so this never schedules a second frame.
+    fn sync_tree_filter(&mut self, cx: &Context<Self>) {
+        let value = self.tree_filter.read(cx).value().trim().to_string();
+        if self.file_tree.explorer.filter != value {
+            self.file_tree.explorer.filter = value.clone();
+        }
+        if self.remote_tree.explorer.filter != value {
+            self.remote_tree.explorer.filter = value;
+        }
+    }
+
+    fn cycle_explorer_sort(&mut self, cx: &mut Context<Self>) {
+        let all = ExplorerSortOrder::ALL;
+        let index = all
+            .iter()
+            .position(|order| *order == self.settings.explorer.sort_order)
+            .unwrap_or(0);
+        self.settings.explorer.sort_order = all[(index + 1) % all.len()];
+        self.apply_explorer_settings();
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn toggle_show_hidden(&mut self, cx: &mut Context<Self>) {
+        self.settings.explorer.show_hidden = !self.settings.explorer.show_hidden;
+        self.apply_explorer_settings();
+        self.save_settings();
+        self.reload_tree();
+        if self.active_remote().is_some() {
+            self.reload_remote_tree(cx);
+        }
+        cx.notify();
+    }
+
     fn sync_workspace_fs(&mut self, cx: &mut Context<Self>) {
-        self.editors.clear();
-        self.active_editor = 0;
         self.editor_fullscreen = false;
         self.dock_tab = DockTab::Files;
+        self.apply_explorer_settings();
         self.file_tree.explorer.clear_selection();
         self.file_dialog = None;
         self.inline_file_edit = None;
@@ -4158,7 +4884,9 @@ impl CobDeckApp {
             Ok(repo) => {
                 self.git_status = repo.status().ok();
                 self.git_branches = repo.branches().unwrap_or_default();
+                self.git_branch_details = repo.branches_detailed().unwrap_or_default();
                 self.git_log = repo.log(15).unwrap_or_default();
+                self.git_stashes = repo.stash_list().unwrap_or_default();
                 self.git_error = match self.git_status {
                     Some(_) => None,
                     None => Some("could not read git status".to_string()),
@@ -4176,12 +4904,17 @@ impl CobDeckApp {
     }
 
     /// Settings that affect SCM grouping. Kept in one place so the UI and the
-    /// snapshot always agree; a later phase reads these from `settings.json`.
+    /// snapshot always agree.
     fn scm_options(&self) -> ScmOptions {
+        let untracked = match self.settings.scm.untracked_changes {
+            UntrackedChanges::Mixed => UntrackedMode::Mixed,
+            UntrackedChanges::Separate => UntrackedMode::Separate,
+            UntrackedChanges::Hidden => UntrackedMode::Hidden,
+        };
         ScmOptions {
-            untracked: UntrackedMode::Mixed,
-            open_diff_on_click: true,
-            always_show_staged: false,
+            untracked,
+            open_diff_on_click: self.settings.scm.open_diff_on_click,
+            always_show_staged: self.settings.scm.always_show_staged,
         }
     }
 
@@ -4246,6 +4979,7 @@ impl CobDeckApp {
                         this.sync_scm_snapshot();
                         this.git_error = None;
                         this.close_stale_git_views(cx);
+                        this.refresh_quick_diff();
                     }
                     Err(error) => this.git_error = Some(error.to_string()),
                 }
@@ -4267,10 +5001,13 @@ impl CobDeckApp {
                 Ok(status) => {
                     self.git_status = Some(status);
                     self.git_branches = repo.branches().unwrap_or_default();
+                    self.git_branch_details = repo.branches_detailed().unwrap_or_default();
                     self.git_log = repo.log(15).unwrap_or_default();
+                    self.git_stashes = repo.stash_list().unwrap_or_default();
                     self.git_error = None;
                     self.sync_scm_snapshot();
                     self.close_stale_git_views(cx);
+                    self.refresh_quick_diff();
                 }
                 Err(error) => self.git_error = Some(error.to_string()),
             }
@@ -4366,6 +5103,55 @@ impl CobDeckApp {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Recompute gutter marks for the active editor from `git diff`. Quick Diff
+    /// is local-only; remote panes fall back to the diff tab.
+    fn refresh_quick_diff(&mut self) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        if file.remote.is_some() || file.diff.is_some() || file.binary {
+            return;
+        }
+        let path = file.path.clone();
+        let Some(repo) = self.git.as_ref() else {
+            self.quick_diff_marks.remove(&path);
+            return;
+        };
+        let Ok(hunks) = repo.diff_hunks(&path, false) else {
+            self.quick_diff_marks.remove(&path);
+            return;
+        };
+        let mut marks = Vec::new();
+        for hunk in hunks {
+            let Some((old_start, old_count, new_start, new_count)) =
+                parse_hunk_header(&hunk.header)
+            else {
+                continue;
+            };
+            if new_count == 0 {
+                marks.push(QuickDiffMark {
+                    line: new_start.max(1),
+                    kind: QuickDiffKind::Deleted,
+                });
+                continue;
+            }
+            for line in new_start..new_start + new_count {
+                marks.push(QuickDiffMark {
+                    line,
+                    kind: if old_count == 0 {
+                        QuickDiffKind::Added
+                    } else {
+                        QuickDiffKind::Modified
+                    },
+                });
+            }
+            let _ = old_start;
+        }
+        marks.sort_by_key(|mark| mark.line);
+        marks.dedup_by_key(|mark| mark.line);
+        self.quick_diff_marks.insert(path, marks);
     }
 
     /// Close Git views whose changes no longer exist, for example after the
@@ -4681,13 +5467,41 @@ impl CobDeckApp {
     }
 
     fn git_discard(&mut self, path: String, cx: &mut Context<Self>) {
+        let untracked = self
+            .git_status
+            .as_ref()
+            .and_then(|status| status.files.iter().find(|file| file.path == path))
+            .is_some_and(|file| file.index == '?' || file.kind == "untracked");
         if let Some(remote) = self.remote_git.clone() {
-            let command = format!(
-                "git -C {} restore --worktree -- {}",
-                shq(&remote.root),
-                shq(&path)
-            );
+            let command = if untracked {
+                format!("git -C {} clean -f -- {}", shq(&remote.root), shq(&path))
+            } else {
+                format!(
+                    "git -C {} restore --worktree -- {}",
+                    shq(&remote.root),
+                    shq(&path)
+                )
+            };
             self.remote_git_run(command, cx);
+            return;
+        }
+        if untracked && self.settings.scm.discard_untracked_to_trash {
+            if let Some(fs) = self.fs.as_ref() {
+                match fs.delete_to_trash(&path) {
+                    Ok(()) => self
+                        .file_undo
+                        .push(FileUndo::Trashed { path: path.clone() }),
+                    Err(error) => {
+                        self.git_error = Some(error.to_string());
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            self.reload_tree();
+            self.refresh_local_inline_parent(&parent_path(&path));
+            self.refresh_git(cx);
+            cx.notify();
             return;
         }
         if let Some(repo) = self.git.as_ref() {
@@ -4839,6 +5653,123 @@ impl CobDeckApp {
             .into_any_element()
     }
 
+    fn move_conflict_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(pending) = self.pending_move_conflict.as_ref() else {
+            return div().into_any_element();
+        };
+        let count = pending.clipboard.paths.len();
+        let target = pending.target_dir.clone();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::overlay())
+            .child(
+                div()
+                    .w(px(440.0))
+                    .rounded_lg()
+                    .bg(rgba(theme::panel()))
+                    .border_1()
+                    .border_color(rgba(theme::border_strong()))
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(self.tr("Name already exists", "名称已存在")),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgba(theme::text_secondary()))
+                            .child(format!(
+                                "{} {count} {} {}",
+                                self.tr("Moving", "移动"),
+                                self.tr("item(s) into", "个项目到"),
+                                if target.is_empty() {
+                                    self.tr("the workspace root", "工作区根目录")
+                                } else {
+                                    target.clone()
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .child(self.tr(
+                                "Overwrite replaces the existing entry (moved to the trash). Keep both adds a copy suffix.",
+                                "覆盖会把现有项目移入回收站；保留两者会自动添加 copy 后缀。",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("move-conflict-cancel")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgba(theme::input_bg()))
+                                    .border_1()
+                                    .border_color(rgba(theme::border_soft()))
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.pending_move_conflict = None;
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("Cancel", "取消")),
+                            )
+                            .child(
+                                div()
+                                    .id("move-conflict-keep")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgba(theme::accent_bg()))
+                                    .border_1()
+                                    .border_color(rgba(theme::accent_border()))
+                                    .text_sm()
+                                    .text_color(rgba(theme::accent()))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.resolve_move_conflict(false, cx);
+                                    }))
+                                    .child(self.tr("Keep both", "保留两者")),
+                            )
+                            .child(
+                                div()
+                                    .id("move-conflict-overwrite")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgba(theme::danger_bg()))
+                                    .border_1()
+                                    .border_color(rgba(theme::danger_border()))
+                                    .text_sm()
+                                    .text_color(rgba(theme::danger_text()))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.resolve_move_conflict(true, cx);
+                                    }))
+                                    .child(self.tr("Overwrite", "覆盖")),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// Refresh an already-open side-by-side tab for `path` after a Git action
     /// changes its underlying content.
     fn reload_open_diff(&mut self, path: &str, cx: &mut Context<Self>) {
@@ -4859,28 +5790,196 @@ impl CobDeckApp {
         }
     }
 
-    fn git_commit(&mut self, cx: &mut Context<Self>) {
+    fn commit_options(&self) -> CommitOptions {
+        CommitOptions {
+            amend: self.git_amend,
+            sign_off: self.settings.scm.always_sign_off,
+            all: false,
+            no_verify: false,
+            allow_empty: false,
+        }
+    }
+
+    /// Validate the input before committing. Empty messages are errors; length
+    /// hints are warnings shown under the input but do not block the commit.
+    fn commit_message_for_commit(&mut self, cx: &Context<Self>) -> Option<String> {
         let message = self.git_message.read(cx).value().trim().to_string();
-        if message.is_empty() {
+        if self.settings.scm.input_validation
+            && let Some(validation) = validate_commit_message(
+                &message,
+                self.settings.scm.input_validation_length,
+                self.settings.scm.input_validation_subject_length,
+            )
+            && validation.severity == ValidationSeverity::Error
+        {
+            self.git_error = Some(validation.message);
+            return None;
+        }
+        if message.is_empty() && !self.git_amend {
             self.git_error = Some("commit message is empty".to_string());
+            return None;
+        }
+        Some(message)
+    }
+
+    /// Apply smart commit and return the paths that must be staged, if any.
+    fn smart_commit_decision(&self) -> (SmartCommitPlan, Vec<String>) {
+        let Some(snapshot) = self.scm.snapshot.as_ref() else {
+            return (SmartCommitPlan::Nothing, Vec::new());
+        };
+        let staged = snapshot
+            .section(ScmSectionKind::Staged)
+            .map(|section| section.count())
+            .unwrap_or(0);
+        let changes = snapshot
+            .section(ScmSectionKind::Changes)
+            .map(|section| section.count())
+            .unwrap_or(0);
+        let untracked = snapshot
+            .section(ScmSectionKind::Untracked)
+            .map(|section| section.count())
+            .unwrap_or(0);
+        // `mixed` puts untracked files in Changes, so derive them separately.
+        let untracked_only = self
+            .git_status
+            .as_ref()
+            .map(|status| {
+                status
+                    .files
+                    .iter()
+                    .filter(|file| file.index == '?' || file.kind == "untracked")
+                    .count()
+            })
+            .unwrap_or(untracked);
+        let changes_tracked = changes.saturating_sub(untracked_only);
+        let plan = cob_scm::smart_commit_plan(
+            staged,
+            changes_tracked,
+            untracked_only,
+            self.settings.scm.enable_smart_commit,
+            matches!(
+                self.settings.scm.smart_commit_changes,
+                SmartCommitChanges::Tracked
+            ),
+        );
+        let paths = match plan {
+            SmartCommitPlan::StageTracked => snapshot
+                .section(ScmSectionKind::Changes)
+                .map(|section| {
+                    section
+                        .resources
+                        .iter()
+                        .filter(|resource| resource.code != 'U')
+                        .map(|resource| resource.path.clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        (plan, paths)
+    }
+
+    fn git_commit(&mut self, cx: &mut Context<Self>) {
+        let Some(message) = self.commit_message_for_commit(cx) else {
             cx.notify();
             return;
-        }
+        };
+        let options = self.commit_options();
         if let Some(remote) = self.remote_git.clone() {
-            let command = format!("git -C {} commit -m {}", shq(&remote.root), shq(&message));
+            let stage = match self.smart_commit_decision().0 {
+                SmartCommitPlan::StageAll => "git add -A && ",
+                SmartCommitPlan::StageTracked => "git add -u && ",
+                SmartCommitPlan::NoStagedChanges => {
+                    self.git_error = Some(
+                        "no staged changes; enable smart commit or stage files first".to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                SmartCommitPlan::Nothing => {
+                    self.git_error = Some("there are no changes to commit".to_string());
+                    cx.notify();
+                    return;
+                }
+                _ => "",
+            };
+            let mut flags = String::new();
+            if options.amend {
+                flags.push_str(" --amend");
+            }
+            if options.sign_off {
+                flags.push_str(" --signoff");
+            }
+            if message.is_empty() {
+                flags.push_str(" --no-edit");
+            }
+            let command = if message.is_empty() {
+                format!("{stage}git -C {} commit{flags}", shq(&remote.root))
+            } else {
+                format!(
+                    "{stage}git -C {} commit{flags} -m {}",
+                    shq(&remote.root),
+                    shq(&message)
+                )
+            };
             self.git_message.update(cx, |field, cx| field.clear(cx));
+            self.git_amend = false;
             self.remote_git_run(command, cx);
             return;
+        }
+        let (plan, paths) = self.smart_commit_decision();
+        match plan {
+            SmartCommitPlan::NoStagedChanges => {
+                self.git_error =
+                    Some("no staged changes; enable smart commit or stage files first".to_string());
+                cx.notify();
+                return;
+            }
+            SmartCommitPlan::Nothing => {
+                self.git_error = Some("there are no changes to commit".to_string());
+                cx.notify();
+                return;
+            }
+            SmartCommitPlan::StageAll => {
+                if let Some(repo) = self.git.as_ref()
+                    && let Err(error) = repo.stage_all()
+                {
+                    self.git_error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+            SmartCommitPlan::StageTracked => {
+                if !paths.is_empty()
+                    && let Some(repo) = self.git.as_ref()
+                    && let Err(error) = repo.stage(&paths)
+                {
+                    self.git_error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+            SmartCommitPlan::CommitIndex => {}
         }
         let result = self
             .git
             .as_ref()
             .ok_or_else(|| "not a git repository".to_string())
-            .and_then(|repo| repo.commit(&message).map_err(|error| error.to_string()));
+            .and_then(|repo| {
+                repo.commit_with(&message, options)
+                    .map_err(|error| error.to_string())
+            });
         match result {
             Ok(_) => {
                 self.git_message.update(cx, |field, cx| field.clear(cx));
                 self.git_error = None;
+                self.git_amend = false;
+                match self.settings.scm.post_commit_command {
+                    PostCommitCommand::Push | PostCommitCommand::Sync => {
+                        self.git_remote(GitRemote::Push, cx);
+                    }
+                    PostCommitCommand::None => {}
+                }
             }
             Err(error) => self.git_error = Some(error),
         }
@@ -4888,42 +5987,11 @@ impl CobDeckApp {
     }
 
     fn git_commit_and_push(&mut self, cx: &mut Context<Self>) {
-        let message = self.git_message.read(cx).value().trim().to_string();
-        if message.is_empty() {
-            self.git_error = Some("commit message is empty".to_string());
-            cx.notify();
-            return;
-        }
-        if let Some(remote) = self.remote_git.clone() {
-            let command = format!(
-                "git -C {} commit -m {} && git -C {} push",
-                shq(&remote.root),
-                shq(&message),
-                shq(&remote.root)
-            );
-            self.git_message.update(cx, |field, cx| field.clear(cx));
-            self.remote_git_run(command, cx);
-            return;
-        }
-        let Some(repo) = self.git.as_ref() else {
-            self.git_error = Some("not a git repository".to_string());
-            cx.notify();
-            return;
-        };
-        match repo.commit(&message) {
-            Ok(_) => {
-                self.git_message.update(cx, |field, cx| field.clear(cx));
-                match repo.push() {
-                    Ok(output) => {
-                        let first = output.lines().next().unwrap_or("").trim();
-                        self.git_error = (!first.is_empty()).then(|| first.to_string());
-                    }
-                    Err(error) => self.git_error = Some(error.to_string()),
-                }
-            }
-            Err(error) => self.git_error = Some(error.to_string()),
-        }
-        self.refresh_git(cx);
+        let previous = self.settings.scm.post_commit_command;
+        self.settings.scm.post_commit_command = PostCommitCommand::Push;
+        self.git_commit(cx);
+        // The post-commit setting is a preference, not a one-shot; keep it.
+        self.settings.scm.post_commit_command = previous;
     }
 
     fn switch_git_branch(&mut self, branch: String, cx: &mut Context<Self>) {
@@ -4939,6 +6007,223 @@ impl CobDeckApp {
                     self.git_error = None;
                     self.show_branches = false;
                 }
+                Err(error) => self.git_error = Some(error.to_string()),
+            }
+        }
+        self.refresh_git(cx);
+    }
+
+    /// Run the SCM Action Button: Commit, Publish, Sync or Continue.
+    fn git_action_button(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.scm.snapshot.clone() else {
+            return;
+        };
+        if !snapshot.action_button.enabled {
+            return;
+        }
+        match snapshot.action_button.action {
+            ScmAction::Commit => self.git_commit(cx),
+            ScmAction::Publish => {
+                let branch = snapshot.branch.clone();
+                if let Some(remote) = self.remote_git.clone() {
+                    let command = format!(
+                        "git -C {} push -u origin {}",
+                        shq(&remote.root),
+                        shq(&branch)
+                    );
+                    self.remote_git_run(command, cx);
+                } else if let Some(repo) = self.git.as_ref() {
+                    match repo.publish_branch(&branch) {
+                        Ok(output) => {
+                            let first = output.lines().next().unwrap_or("").trim();
+                            self.git_error = (!first.is_empty()).then(|| first.to_string());
+                        }
+                        Err(error) => self.git_error = Some(error.to_string()),
+                    }
+                    self.refresh_git(cx);
+                }
+            }
+            ScmAction::Sync => self.git_sync(cx),
+            ScmAction::Continue => self.git_continue(cx),
+            ScmAction::None => {}
+        }
+    }
+
+    fn git_sync(&mut self, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_git.clone() {
+            let command = format!(
+                "git -C {} pull --ff-only --no-rebase --no-edit && git -C {} push",
+                shq(&remote.root),
+                shq(&remote.root)
+            );
+            self.remote_git_run(command, cx);
+            return;
+        }
+        let Some(repo) = self.git.as_ref() else {
+            return;
+        };
+        let result = repo.pull().and_then(|_| repo.push());
+        match result {
+            Ok(output) => {
+                let first = output.lines().next().unwrap_or("").trim();
+                self.git_error = (!first.is_empty()).then(|| first.to_string());
+            }
+            Err(error) => self.git_error = Some(error.to_string()),
+        }
+        self.refresh_git(cx);
+    }
+
+    fn git_continue(&mut self, cx: &mut Context<Self>) {
+        if self.remote_git.is_some() {
+            let operation = self
+                .git_status
+                .as_ref()
+                .map(|status| status.operation)
+                .unwrap_or(GitOperation::None);
+            let verb = match operation {
+                GitOperation::Merge | GitOperation::None => "commit --no-edit",
+                GitOperation::Rebase => "rebase --continue",
+                GitOperation::CherryPick => "cherry-pick --continue",
+            };
+            if let Some(remote) = self.remote_git.clone() {
+                let command = format!("git -C {} {verb}", shq(&remote.root));
+                self.remote_git_run(command, cx);
+            }
+            return;
+        }
+        let Some(repo) = self.git.as_ref() else {
+            return;
+        };
+        let result = match repo.operation() {
+            GitOperation::Merge => repo.merge_continue(),
+            GitOperation::Rebase => repo.rebase_continue(),
+            GitOperation::CherryPick => repo.cherry_pick_continue(),
+            GitOperation::None => repo.merge_continue(),
+        };
+        match result {
+            Ok(_) => self.git_error = None,
+            Err(error) => self.git_error = Some(error.to_string()),
+        }
+        self.refresh_git(cx);
+    }
+
+    fn resolve_git_conflict(
+        &mut self,
+        path: String,
+        side: Option<ConflictSide>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(remote) = self.remote_git.clone() {
+            let flag = match side {
+                Some(ConflictSide::Ours) => "checkout --ours -- ",
+                Some(ConflictSide::Theirs) => "checkout --theirs -- ",
+                None => "",
+            };
+            let command = if flag.is_empty() {
+                format!("git -C {} add -- {}", shq(&remote.root), shq(&path))
+            } else {
+                format!(
+                    "git -C {} {flag}{} && git -C {} add -- {}",
+                    shq(&remote.root),
+                    shq(&path),
+                    shq(&remote.root),
+                    shq(&path)
+                )
+            };
+            self.remote_git_run(command, cx);
+            return;
+        }
+        if let Some(repo) = self.git.as_ref() {
+            let result = match side {
+                Some(side) => repo.resolve_conflict(&path, side),
+                None => repo.mark_resolved(&path),
+            };
+            if let Err(error) = result {
+                self.git_error = Some(error.to_string());
+            }
+        }
+        self.reload_open_diff(&path, cx);
+        self.refresh_git(cx);
+    }
+
+    fn start_new_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| TextField::new("", "new branch name", false, cx));
+        input.read(cx).focus(window);
+        self.branch_input = Some(input);
+        self.branch_error = None;
+        cx.notify();
+    }
+
+    fn commit_new_branch(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = self.branch_input.clone() else {
+            return;
+        };
+        let name = input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.branch_error = Some(self.tr("Enter a branch name.", "请输入分支名。"));
+            cx.notify();
+            return;
+        }
+        if let Some(remote) = self.remote_git.clone() {
+            let command = format!("git -C {} switch -c {}", shq(&remote.root), shq(&name));
+            self.branch_input = None;
+            self.remote_git_run(command, cx);
+            return;
+        }
+        if let Some(repo) = self.git.as_ref() {
+            match repo.create_branch(&name) {
+                Ok(()) => {
+                    self.branch_input = None;
+                    self.branch_error = None;
+                    self.git_error = None;
+                }
+                Err(error) => self.branch_error = Some(error.to_string()),
+            }
+        }
+        self.refresh_git(cx);
+        cx.notify();
+    }
+
+    fn delete_git_branch(&mut self, name: String, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_git.clone() {
+            let command = format!("git -C {} branch -d -- {}", shq(&remote.root), shq(&name));
+            self.remote_git_run(command, cx);
+            return;
+        }
+        if let Some(repo) = self.git.as_ref() {
+            match repo.delete_branch(&name, false) {
+                Ok(()) => self.git_error = None,
+                Err(error) => self.git_error = Some(error.to_string()),
+            }
+        }
+        self.refresh_git(cx);
+    }
+
+    fn stash_changes(&mut self, cx: &mut Context<Self>) {
+        if let Some(repo) = self.git.as_ref() {
+            match repo.stash("CobDeck stash", true) {
+                Ok(_) => self.git_error = None,
+                Err(error) => self.git_error = Some(error.to_string()),
+            }
+        }
+        self.git_stashes_open = true;
+        self.refresh_git(cx);
+    }
+
+    fn apply_stash(&mut self, index: usize, pop: bool, cx: &mut Context<Self>) {
+        if let Some(repo) = self.git.as_ref() {
+            match repo.stash_apply(index, pop) {
+                Ok(_) => self.git_error = None,
+                Err(error) => self.git_error = Some(error.to_string()),
+            }
+        }
+        self.refresh_git(cx);
+    }
+
+    fn drop_stash(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(repo) = self.git.as_ref() {
+            match repo.stash_drop(index) {
+                Ok(()) => self.git_error = None,
                 Err(error) => self.git_error = Some(error.to_string()),
             }
         }
@@ -5030,6 +6315,7 @@ impl CobDeckApp {
                 root: Some(root),
                 ..RemoteTreeState::default()
             };
+            self.apply_explorer_settings();
             self.reload_remote_tree(cx);
         } else if self.remote_tree.explorer.nodes.is_empty()
             && !self.remote_tree.loading
@@ -5424,7 +6710,13 @@ impl CobDeckApp {
                             file.cursor =
                                 line_column_offset(&file.text, line.saturating_sub(1), column);
                         }
-                        this.set_active_file(file);
+                        let reveal = this.settings.explorer.auto_reveal;
+                        let preview = this.settings.editor.preview_tabs;
+                        let path = file.path.clone();
+                        this.set_active_file(file, preview, cx);
+                        if reveal {
+                            this.remote_tree.explorer.reveal(&path);
+                        }
                         this.reveal_editor_cursor();
                         this.focus_editor_pending = true;
                     }
@@ -5434,6 +6726,62 @@ impl CobDeckApp {
             });
         })
         .detach();
+    }
+
+    /// Build query options from the SEARCH panel. Search-specific includes and
+    /// excludes are separate from the Explorer's `exclude`; the Explorer one is
+    /// still applied because VS Code inherits `files.exclude` into search.
+    fn search_options(&self, cx: &Context<Self>) -> SearchOptions {
+        let split = |value: String| -> Vec<String> {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        let mut exclude = self.settings.search.exclude.clone();
+        exclude.extend(split(self.file_search.exclude.read(cx).value().to_string()));
+        exclude.extend(self.settings.exclude.clone());
+        let mut include = self.settings.search.include.clone();
+        include.extend(split(self.file_search.include.read(cx).value().to_string()));
+        SearchOptions {
+            hidden: self.file_tree.explorer.show_hidden,
+            limit: self.file_search.max_results,
+            timeout_ms: 4000,
+            max_files: 20_000,
+            exclude,
+            include,
+            case_sensitive: self.file_search.case_sensitive,
+            regex: self.file_search.regex,
+            whole_word: self.file_search.whole_word,
+            smart_case: self.file_search.smart_case,
+            preserve_case: self.file_search.preserve_case,
+            context_lines: self.file_search.context_lines,
+            multiline: self.file_search.multiline,
+            use_gitignore: self.settings.search.use_gitignore,
+            ..SearchOptions::default()
+        }
+    }
+
+    fn adjust_search_context(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.file_search.context_lines =
+            (self.file_search.context_lines as i32 + delta).clamp(0, 20) as usize;
+        self.settings.search.context_lines = self.file_search.context_lines;
+        self.save_settings();
+        self.rerun_file_search(cx);
+    }
+
+    fn cycle_search_max(&mut self, cx: &mut Context<Self>) {
+        self.file_search.max_results = match self.file_search.max_results {
+            500 => 2_000,
+            2_000 => 10_000,
+            10_000 => 0,
+            _ => 500,
+        };
+        self.settings.search.max_results = self.file_search.max_results;
+        self.save_settings();
+        self.rerun_file_search(cx);
     }
 
     fn file_search_context(&self) -> String {
@@ -5470,9 +6818,18 @@ impl CobDeckApp {
             return;
         }
         let query = self.file_search.input.read(cx).value().trim().to_string();
+        let include = self.file_search.include.read(cx).value().trim().to_string();
+        let exclude = self.file_search.exclude.read(cx).value().trim().to_string();
         let signature = format!(
-            "{query}\u{0}{}\u{0}{}\u{0}{}",
-            self.file_search.case_sensitive, self.file_search.whole_word, self.file_search.regex
+            "{query}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{include}\u{0}{exclude}",
+            self.file_search.case_sensitive,
+            self.file_search.whole_word,
+            self.file_search.regex,
+            self.file_search.preserve_case,
+            self.file_search.smart_case,
+            self.file_search.multiline,
+            self.file_search.context_lines,
+            self.file_search.max_results,
         );
         if signature == self.file_search.signature {
             return;
@@ -5511,21 +6868,14 @@ impl CobDeckApp {
         };
         let root = fs.root().to_path_buf();
         let query = query.to_string();
-        let show_hidden = self.file_tree.explorer.show_hidden;
         let generation = self.file_search.generation;
         let excludes = self.settings.exclude.clone();
         self.file_search.busy = true;
-        let options = SearchOptions {
-            hidden: show_hidden,
-            limit: 60,
-            timeout_ms: 1500,
-            max_files: 8000,
-            exclude: excludes.clone(),
-            case_sensitive: self.file_search.case_sensitive,
-            regex: self.file_search.regex,
-            whole_word: self.file_search.whole_word,
-            ..SearchOptions::default()
-        };
+        let mut options = self.search_options(cx);
+        if !(self.show_dock && self.dock_tab == DockTab::Search) {
+            // The FILES quick search renders a flat list; keep it bounded.
+            options.limit = options.limit.min(100);
+        }
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
             // Names are cheap compared with reading file bodies; give them a
@@ -5565,6 +6915,8 @@ impl CobDeckApp {
                             preview: hit.preview,
                             start: hit.start,
                             end: hit.end,
+                            context_before: hit.context_before,
+                            context_after: hit.context_after,
                         }));
                         (
                             names_truncated || response.truncated,
@@ -5601,8 +6953,25 @@ impl CobDeckApp {
             ""
         };
         let mode = if self.file_search.regex { "-E" } else { "-F" };
+        // Context lines are not requested from remote grep: its `-C` output
+        // mixes context and match lines with the same separator, which the
+        // parser would report as matches. Local search keeps them.
+        let options = self.search_options(cx);
+        // grep's --include/--exclude match basenames; strip the leading `**/`
+        // that the local glob expansion adds.
+        let glob_flags = |patterns: &[String], flag: &str| -> String {
+            patterns
+                .iter()
+                .map(|pattern| pattern.trim_start_matches("**/"))
+                .filter(|pattern| !pattern.is_empty() && !pattern.contains('/'))
+                .map(|pattern| format!("{flag}={}", shq(pattern)))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let include_flags = glob_flags(&options.include, "--include");
+        let exclude_flags = glob_flags(&options.exclude, "--exclude");
         let command = format!(
-            "cd {} || exit 1; find . -type f 2>/dev/null | grep -vE {} | head -1500; printf '\\n__COBDECK_FILE_SEARCH__\\n'; grep -RIn{}{} {} --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude-dir=.venv --exclude-dir=venv --exclude-dir=__pycache__ --binary-files=without-match -e {} . 2>/dev/null | head -80",
+            "cd {} || exit 1; find . -type f 2>/dev/null | grep -vE {} | head -1500; printf '\\n__COBDECK_FILE_SEARCH__\\n'; grep -RIn{}{}{} {include_flags} {exclude_flags} --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude-dir=.venv --exclude-dir=venv --exclude-dir=__pycache__ --binary-files=without-match -e {} . 2>/dev/null | head -{}",
             shq(&remote.root),
             shq(
                 "(^|/)(\\.git|node_modules|target|dist|build|\\.next|\\.venv|venv|__pycache__)(/|$)"
@@ -5611,6 +6980,18 @@ impl CobDeckApp {
             word_flag,
             mode,
             shq(&query),
+            {
+                let configured = if self.file_search.max_results == 0 {
+                    20_000
+                } else {
+                    self.file_search.max_results.min(20_000)
+                };
+                if self.show_dock && self.dock_tab == DockTab::Search {
+                    configured
+                } else {
+                    configured.min(80)
+                }
+            },
         );
         let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
@@ -5692,20 +7073,24 @@ impl CobDeckApp {
         self.file_search.truncated = truncated;
         self.file_search.timed_out = timed_out;
         self.file_search.error = error;
+        self.file_search.collapsed_files.clear();
+        let query = self.file_search.query.clone();
+        if !query.is_empty() {
+            self.file_search.history.retain(|entry| entry != &query);
+            self.file_search.history.insert(0, query);
+            let limit = self.settings.search.history_limit;
+            self.file_search.history.truncate(limit);
+        }
         cx.notify();
     }
 
     fn replace_selected_file_search_hit(&mut self, cx: &mut Context<Self>) {
-        if self.active_remote().is_some() {
-            self.file_search.notice = Some(self.tr(
-                "Replace is available for local workspaces only.",
-                "替换目前仅支持本地工作区。",
-            ));
-            cx.notify();
-            return;
-        }
         let Some(FileSearchHit::Content {
-            path, start, end, ..
+            path,
+            line,
+            start,
+            end,
+            ..
         }) = self
             .file_search
             .results
@@ -5726,6 +7111,86 @@ impl CobDeckApp {
             return;
         }
         let replacement = self.file_search.replace.read(cx).value().to_string();
+        let options = self.search_options(cx);
+        if let Some(remote) = self.active_remote() {
+            let generation = self.file_search.generation;
+            let path_for_task = path.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let result = async {
+                    let content = remote.read_file(&path_for_task).await?;
+                    // grep reports a line, not a byte offset. Locate the first
+                    // match on that line and replace that occurrence.
+                    let line_index = line.saturating_sub(1);
+                    let line_start = content
+                        .text
+                        .split_inclusive('\n')
+                        .take(line_index)
+                        .map(str::len)
+                        .sum::<usize>();
+                    let line_end = content.text[line_start..]
+                        .find('\n')
+                        .map(|offset| line_start + offset)
+                        .unwrap_or(content.text.len());
+                    let line_text = &content.text[line_start..line_end];
+                    let (local_start, local_end) =
+                        cob_search::find_first_match(line_text, &query, &options)
+                            .map_err(|error| RemoteFsError::Sftp(error.to_string()))?
+                            .ok_or_else(|| {
+                                RemoteFsError::Sftp(
+                                    "the match moved; run the search again".to_string(),
+                                )
+                            })?;
+                    let updated = cob_search::replace_at(
+                        &content.text,
+                        line_start + local_start,
+                        line_start + local_end,
+                        &query,
+                        &replacement,
+                        &options,
+                    )
+                    .map_err(|error| RemoteFsError::Sftp(error.to_string()))?;
+                    remote
+                        .write_file_encoded(
+                            &path_for_task,
+                            &updated,
+                            content.encoding,
+                            content.eol,
+                            Some(content.etag.as_str()),
+                        )
+                        .await?;
+                    Ok::<(), RemoteFsError>(())
+                }
+                .await;
+                let _ = tx.send(result.map_err(|error| error.to_string())).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if this.file_search.generation != generation {
+                        return;
+                    }
+                    match result {
+                        Ok(()) => {
+                            this.file_search.error = None;
+                            this.file_search.notice = Some(format!(
+                                "1 {} · 1 {}",
+                                this.tr("replacement", "处替换"),
+                                this.tr("file", "个文件")
+                            ));
+                            this.rerun_file_search(cx);
+                            this.refresh_remote_git(cx);
+                        }
+                        Err(error) => this.file_search.error = Some(error),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
         let Some(fs) = self.fs.as_ref() else {
             return;
         };
@@ -5735,12 +7200,6 @@ impl CobDeckApp {
                 self.file_search.error = Some(error.to_string());
                 return;
             }
-        };
-        let options = SearchOptions {
-            case_sensitive: self.file_search.case_sensitive,
-            regex: self.file_search.regex,
-            whole_word: self.file_search.whole_word,
-            ..SearchOptions::default()
         };
         let updated =
             match cob_search::replace_at(&content.text, start, end, &query, &replacement, &options)
@@ -5752,7 +7211,14 @@ impl CobDeckApp {
                     return;
                 }
             };
-        if let Err(error) = fs.write_file(&path, &updated, Some(&content.etag), false) {
+        if let Err(error) = fs.write_file_encoded(
+            &path,
+            &updated,
+            content.encoding,
+            content.eol,
+            Some(content.etag.as_str()),
+            false,
+        ) {
             self.file_search.error = Some(error.to_string());
             cx.notify();
             return;
@@ -5777,30 +7243,117 @@ impl CobDeckApp {
             cx.notify();
             return;
         }
-        if self.active_remote().is_some() {
-            self.file_search.notice = Some(self.tr(
-                "Replace All is available for local workspaces only.",
-                "Replace All 目前仅支持本地工作区。",
-            ));
-            cx.notify();
+        let replacement = self.file_search.replace.read(cx).value().to_string();
+        if let Some(remote) = self.active_remote() {
+            // Remote replace is SFTP read-modify-write per file. The result
+            // set limits the scope, and each write keeps the etag check.
+            let mut paths = Vec::new();
+            for hit in &self.file_search.results {
+                if matches!(hit, FileSearchHit::Content { .. })
+                    && !paths.contains(&hit.path().to_string())
+                {
+                    paths.push(hit.path().to_string());
+                }
+            }
+            if paths.is_empty() {
+                self.file_search.notice = Some(self.tr("no content results", "没有内容结果"));
+                cx.notify();
+                return;
+            }
+            let options = self.search_options(cx);
+            let generation = self.file_search.generation;
+            self.file_search.notice = Some(self.tr("replacing…", "替换中…"));
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let mut previous = Vec::new();
+                let mut replacements = 0usize;
+                let mut errors = Vec::new();
+                for path in &paths {
+                    let content = match remote.read_file(path).await {
+                        Ok(content) => content,
+                        Err(error) => {
+                            errors.push(format!("{path}: {error}"));
+                            continue;
+                        }
+                    };
+                    let (updated, count) = match cob_search::replace_all_in_text(
+                        &content.text,
+                        &query,
+                        &replacement,
+                        &options,
+                    ) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            errors.push(format!("{path}: {error}"));
+                            continue;
+                        }
+                    };
+                    if count == 0 {
+                        continue;
+                    }
+                    match remote
+                        .write_file_encoded(
+                            path,
+                            &updated,
+                            content.encoding,
+                            content.eol,
+                            Some(content.etag.as_str()),
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            replacements += count;
+                            previous.push(ReplaceUndoEntry {
+                                path: path.clone(),
+                                text: content.text,
+                                encoding: content.encoding,
+                                eol: content.eol,
+                            });
+                        }
+                        Err(error) => errors.push(format!("{path}: {error}")),
+                    }
+                }
+                let _ = tx.send((previous, replacements, errors)).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok((previous, replacements, errors)) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if this.file_search.generation != generation {
+                        return;
+                    }
+                    let files = previous.len();
+                    this.file_search.replace_undo =
+                        (!previous.is_empty()).then_some(ReplaceUndoBatch {
+                            remote: true,
+                            entries: previous,
+                        });
+                    this.file_search.notice = Some(format!(
+                        "{} {} · {} {}",
+                        replacements,
+                        this.tr("replacements", "处替换"),
+                        files,
+                        this.tr("files", "个文件")
+                    ));
+                    if !errors.is_empty() {
+                        this.file_search.error = Some(errors.join("\n"));
+                    }
+                    this.rerun_file_search(cx);
+                    this.refresh_remote_git(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
             return;
         }
         let Some(fs) = self.fs.as_ref() else {
             return;
         };
         let root = fs.root().to_path_buf();
-        let replacement = self.file_search.replace.read(cx).value().to_string();
-        let excludes = self.settings.exclude.clone();
-        let options = SearchOptions {
-            hidden: self.file_tree.explorer.show_hidden,
-            case_sensitive: self.file_search.case_sensitive,
-            regex: self.file_search.regex,
-            whole_word: self.file_search.whole_word,
-            timeout_ms: 30_000,
-            max_files: 20_000,
-            exclude: excludes,
-            ..SearchOptions::default()
-        };
+        let mut options = self.search_options(cx);
+        options.timeout_ms = 30_000;
+        options.max_files = 20_000;
         let generation = self.file_search.generation;
         self.file_search.notice = Some(self.tr("replacing…", "替换中…"));
         let (tx, rx) = async_channel::bounded(1);
@@ -5826,6 +7379,20 @@ impl CobDeckApp {
                         for parent in parents {
                             this.refresh_local_inline_parent(&parent);
                         }
+                        this.file_search.replace_undo =
+                            (!outcome.previous.is_empty()).then_some(ReplaceUndoBatch {
+                                remote: false,
+                                entries: outcome
+                                    .previous
+                                    .iter()
+                                    .map(|entry| ReplaceUndoEntry {
+                                        path: entry.path.clone(),
+                                        text: entry.text.clone(),
+                                        encoding: entry.encoding,
+                                        eol: entry.eol,
+                                    })
+                                    .collect(),
+                            });
                         this.schedule_git_refresh(cx);
                         this.rerun_file_search(cx);
                         let mut notice = format!(
@@ -5856,6 +7423,84 @@ impl CobDeckApp {
         .detach();
     }
 
+    /// Restore the files touched by the last Replace All. This is a plain
+    /// file-operation undo, separate from the editor's text undo stack.
+    fn undo_search_replace(&mut self, cx: &mut Context<Self>) {
+        let Some(batch) = self.file_search.replace_undo.take() else {
+            return;
+        };
+        if batch.remote {
+            let Some(remote) = self.active_remote() else {
+                return;
+            };
+            let generation = self.file_search.generation;
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let mut errors = Vec::new();
+                for entry in &batch.entries {
+                    if let Err(error) = remote
+                        .write_file_encoded(
+                            &entry.path,
+                            &entry.text,
+                            entry.encoding,
+                            entry.eol,
+                            None,
+                        )
+                        .await
+                    {
+                        errors.push(format!("{}: {error}", entry.path));
+                    }
+                }
+                let _ = tx.send(errors).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(errors) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if this.file_search.generation != generation {
+                        return;
+                    }
+                    this.file_search.error = (!errors.is_empty()).then(|| errors.join("\n"));
+                    this.file_search.notice = Some(this.tr("replacements undone", "已撤销替换"));
+                    this.rerun_file_search(cx);
+                    this.refresh_remote_git(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        let Some(fs) = self.fs.as_ref() else {
+            return;
+        };
+        let mut errors = Vec::new();
+        for entry in &batch.entries {
+            if let Err(error) = fs.write_file_encoded(
+                &entry.path,
+                &entry.text,
+                entry.encoding,
+                entry.eol,
+                None,
+                true,
+            ) {
+                errors.push(format!("{}: {error}", entry.path));
+            }
+        }
+        self.file_search.error = (!errors.is_empty()).then(|| errors.join("\n"));
+        self.file_search.notice = Some(self.tr("replacements undone", "已撤销替换"));
+        self.reload_open_files(
+            &batch
+                .entries
+                .iter()
+                .map(|entry| entry.path.clone())
+                .collect::<Vec<_>>(),
+        );
+        self.schedule_git_refresh(cx);
+        self.rerun_file_search(cx);
+        cx.notify();
+    }
+
     fn reload_open_files(&mut self, paths: &[String]) {
         let Some(fs) = self.fs.as_ref() else {
             return;
@@ -5870,13 +7515,41 @@ impl CobDeckApp {
         }
     }
 
+    /// F4 / Shift+F4: jump to the next or previous content hit and open it.
+    fn search_next_hit(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let content_indices: Vec<usize> = self
+            .file_search
+            .results
+            .iter()
+            .enumerate()
+            .filter(|(_, hit)| matches!(hit, FileSearchHit::Content { .. }))
+            .map(|(index, _)| index)
+            .collect();
+        if content_indices.is_empty() {
+            return;
+        }
+        let current_position = content_indices
+            .iter()
+            .position(|index| *index == self.file_search.index);
+        let next_position = match (current_position, forward) {
+            (Some(position), true) => (position + 1) % content_indices.len(),
+            (Some(position), false) => {
+                (position + content_indices.len() - 1) % content_indices.len()
+            }
+            (None, true) => 0,
+            (None, false) => content_indices.len() - 1,
+        };
+        let index = content_indices[next_position];
+        self.file_search.index = index;
+        self.open_file_search_hit(index, window, cx);
+    }
+
     fn open_file_search_hit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(hit) = self.file_search.results.get(index).cloned() else {
             return;
         };
         let path = hit.path().to_string();
         let line = hit.line();
-        self.clear_file_search(cx);
         if let Some(line) = line {
             self.open_at(&path, Some(line), window, cx);
         } else {
@@ -5902,6 +7575,37 @@ impl CobDeckApp {
                 self.file_tree.explorer.set_nodes(Vec::new());
                 self.file_tree.error = Some(error.to_string());
             }
+        }
+    }
+
+    /// Load and expand every ancestor of `path`, then select it. Missing
+    /// directories are loaded on demand so "Reveal in Explorer" works for a
+    /// file opened from search or the editor.
+    fn reveal_local_path(&mut self, path: &str) {
+        let Some(fs) = self.fs.as_ref() else {
+            return;
+        };
+        let show_hidden = self.file_tree.explorer.show_hidden;
+        let parts: Vec<&str> = path.split('/').collect();
+        let mut parent = String::new();
+        for part in parts.iter().take(parts.len().saturating_sub(1)) {
+            if !parent.is_empty() {
+                parent.push('/');
+            }
+            parent.push_str(part);
+            let loaded = self
+                .file_tree
+                .explorer
+                .find(&parent)
+                .is_some_and(|node| node.loaded);
+            if !loaded && let Ok(listing) = fs.list(&parent, show_hidden) {
+                let children = listing.entries.into_iter().map(explorer_node).collect();
+                self.file_tree.explorer.set_children(&parent, children);
+            }
+            self.file_tree.explorer.set_expanded(&parent, true);
+        }
+        if self.file_tree.explorer.reveal(path) {
+            self.file_tree.error = None;
         }
     }
 
@@ -6004,6 +7708,7 @@ impl CobDeckApp {
         let mut refresh_root = false;
         let mut dirs = HashSet::new();
         let mut git_relevant = false;
+        let mut relatives = Vec::new();
 
         for path in paths {
             let Ok(relative) = path.strip_prefix(&root) else {
@@ -6015,6 +7720,7 @@ impl CobDeckApp {
                 git_relevant = true;
                 continue;
             }
+            relatives.push(relative.clone());
             if watch_path_ignored(&relative) {
                 if relative == ".git" || relative.starts_with(".git/") {
                     git_relevant = true;
@@ -6036,8 +7742,77 @@ impl CobDeckApp {
         for dir in dirs {
             self.refresh_tree_dir(&dir);
         }
+        self.handle_external_file_changes(&relatives, cx);
         if git_relevant {
             self.schedule_git_refresh(cx);
+        }
+        cx.notify();
+    }
+
+    /// Keep open editors in sync with the watcher. Clean buffers reload; dirty
+    /// buffers only get a conflict marker; deleted files become orphans.
+    fn handle_external_file_changes(&mut self, paths: &[String], cx: &mut Context<Self>) {
+        if paths.is_empty() || self.editors.is_empty() {
+            return;
+        }
+        let close_on_delete = self.settings.editor.close_on_file_delete;
+        let mut remove = Vec::new();
+        {
+            let Some(fs) = self.fs.as_ref() else {
+                return;
+            };
+            for (index, editor) in self.editors.iter_mut().enumerate() {
+                if editor.remote.is_some()
+                    || editor.diff.is_some()
+                    || !paths.iter().any(|path| path == &editor.path)
+                {
+                    continue;
+                }
+                match fs.stat(&editor.path) {
+                    Err(_) => {
+                        editor.orphan = true;
+                        editor.external_change = Some(ExternalChange {
+                            mtime: 0,
+                            size: 0,
+                            deleted: true,
+                        });
+                        if close_on_delete && !editor.dirty() {
+                            remove.push(index);
+                        }
+                    }
+                    Ok(_) => {
+                        editor.orphan = false;
+                        let Ok(content) = fs.read_file(&editor.path) else {
+                            continue;
+                        };
+                        if !editor.dirty() {
+                            if content.etag != editor.etag {
+                                let cursor = editor.cursor;
+                                let preview = editor.tab_preview;
+                                *editor = OpenFile::from_content(content);
+                                editor.cursor = cursor.min(editor.text.len());
+                                editor.tab_preview = preview;
+                            }
+                            editor.external_change = None;
+                        } else if content.etag != editor.etag {
+                            editor.external_change = Some(ExternalChange {
+                                mtime: content.mtime,
+                                size: content.size,
+                                deleted: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if remove.is_empty() {
+            return;
+        }
+        for index in remove.into_iter().rev() {
+            self.editors.remove(index);
+            if self.active_editor >= self.editors.len() {
+                self.active_editor = self.editors.len().saturating_sub(1);
+            }
         }
         cx.notify();
     }
@@ -6188,6 +7963,87 @@ impl CobDeckApp {
         );
     }
 
+    /// Resolve a move that collided with an existing name. `overwrite` replaces
+    /// the target (via the trash); otherwise the moved entry keeps a `copy`
+    /// suffix.
+    fn resolve_move_conflict(&mut self, overwrite: bool, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_move_conflict.take() else {
+            return;
+        };
+        let (destinations, error, source_dirs, mut undo_operations) = {
+            let Some(fs) = self.fs.as_ref() else {
+                return;
+            };
+            let root = fs.root().to_path_buf();
+            let mut destinations = Vec::new();
+            let mut source_dirs = HashSet::new();
+            let mut undo_operations = Vec::new();
+            let mut error = None;
+            for source in &pending.clipboard.paths {
+                if source.is_empty() {
+                    continue;
+                }
+                let source_dir = parent_path(source);
+                source_dirs.insert(source_dir.clone());
+                if source_dir == pending.target_dir {
+                    destinations.push(source.clone());
+                    continue;
+                }
+                let name = source.rsplit('/').next().unwrap_or(source);
+                let destination = if overwrite {
+                    cob_fs::join_rel(&pending.target_dir, name)
+                } else {
+                    unique_local_destination(&root, &pending.target_dir, name)
+                };
+                if overwrite && fs.stat(&destination).is_ok() {
+                    if let Err(error_value) = fs.delete_to_trash(&destination) {
+                        error = Some(error_value.to_string());
+                        break;
+                    }
+                }
+                match fs.rename(source, &destination) {
+                    Ok(()) => {
+                        undo_operations.push(FileUndo::Moved {
+                            from: source.clone(),
+                            to: destination.clone(),
+                        });
+                        destinations.push(destination);
+                    }
+                    Err(error_value) => {
+                        error = Some(error_value.to_string());
+                        break;
+                    }
+                }
+            }
+            (destinations, error, source_dirs, undo_operations)
+        };
+        if undo_operations.len() == 1 {
+            self.file_undo.push(undo_operations.remove(0));
+        } else if !undo_operations.is_empty() {
+            self.file_undo.push(FileUndo::Batch {
+                operations: undo_operations,
+            });
+        }
+        self.reload_tree();
+        if !pending.target_dir.is_empty() {
+            self.refresh_tree_dir(&pending.target_dir);
+        }
+        for dir in source_dirs {
+            if !dir.is_empty() {
+                self.refresh_tree_dir(&dir);
+            }
+        }
+        if let Some(first) = destinations.first() {
+            self.file_tree.explorer.select_only(first);
+        }
+        if pending.clear_cut && pending.clipboard.cut && error.is_none() {
+            self.file_clipboard = None;
+        }
+        self.file_tree.error = error;
+        self.schedule_git_refresh(cx);
+        cx.notify();
+    }
+
     fn paste_local_files(
         &mut self,
         clipboard: FileClipboard,
@@ -6195,6 +8051,33 @@ impl CobDeckApp {
         clear_cut: bool,
         cx: &mut Context<Self>,
     ) {
+        // A move that would overwrite an existing name asks first; copies keep
+        // the incremental `copy` naming instead.
+        if clipboard.cut {
+            let mut conflict = false;
+            if let Some(fs) = self.fs.as_ref() {
+                for source in &clipboard.paths {
+                    if source.is_empty() || parent_path(source) == target_dir {
+                        continue;
+                    }
+                    let name = source.rsplit('/').next().unwrap_or(source);
+                    let destination = cob_fs::join_rel(&target_dir, name);
+                    if fs.stat(&destination).is_ok() {
+                        conflict = true;
+                        break;
+                    }
+                }
+            }
+            if conflict {
+                self.pending_move_conflict = Some(PendingMoveConflict {
+                    clipboard,
+                    target_dir,
+                    clear_cut,
+                });
+                cx.notify();
+                return;
+            }
+        }
         let (destinations, error, source_dirs, mut undo_operations) = {
             let Some(fs) = self.fs.as_ref() else {
                 return;
@@ -6326,10 +8209,8 @@ impl CobDeckApp {
                 let result = if clipboard.cut {
                     fs.rename(source, &destination).await
                 } else {
-                    match fs.read_file(source).await {
-                        Ok(file) => fs.write_file(&destination, &file.bytes).await,
-                        Err(error_value) => Err(error_value),
-                    }
+                    // Copies of directories recurse on the remote side.
+                    fs.copy(source, &destination).await
                 };
                 match result {
                     Ok(()) => destinations.push(destination),
@@ -6381,6 +8262,9 @@ impl CobDeckApp {
             }
             self.active_editor = index;
             self.focus_editor_pending = true;
+            if self.settings.explorer.auto_reveal {
+                self.reveal_local_path(path);
+            }
             window.activate_window();
             cx.notify();
             return;
@@ -6397,7 +8281,11 @@ impl CobDeckApp {
             }
         };
         self.remember_position(&target);
-        self.set_active_file(OpenFile::from_content(content));
+        let preview = self.settings.editor.preview_tabs;
+        self.set_active_file(OpenFile::from_content(content), preview, cx);
+        if self.settings.explorer.auto_reveal {
+            self.reveal_local_path(path);
+        }
         window.activate_window();
         self.focus_editor_pending = true;
         cx.notify();
@@ -6411,6 +8299,11 @@ impl CobDeckApp {
             busy: false,
         });
         self.file_error = None;
+        if !self.settings.explorer.confirm_delete {
+            // `explorer.confirmDelete = false`: delete without a modal.
+            self.commit_file_dialog(cx);
+            return;
+        }
         cx.notify();
     }
 
@@ -7197,13 +9090,17 @@ impl CobDeckApp {
                             let working = remote_fs_for_update
                                 .as_ref()
                                 .and_then(|fs| remote_diff_working(&diff, fs));
-                            this.set_active_file(OpenFile::from_file_diff(
-                                diff,
-                                orig,
-                                Some(remote),
-                                repo_root,
-                                working,
-                            ));
+                            this.set_active_file(
+                                OpenFile::from_file_diff(
+                                    diff,
+                                    orig,
+                                    Some(remote),
+                                    repo_root,
+                                    working,
+                                ),
+                                false,
+                                cx,
+                            );
                             this.focus_editor_pending = true;
                             if let Some(index) = focus_hunk {
                                 this.diff_focus_hunk(index, cx);
@@ -7234,13 +9131,17 @@ impl CobDeckApp {
                     .fs
                     .as_ref()
                     .and_then(|fs| local_diff_working(&diff, fs));
-                self.set_active_file(OpenFile::from_file_diff(
-                    diff,
-                    orig_path.map(str::to_string),
-                    None,
-                    repo_root,
-                    working,
-                ));
+                self.set_active_file(
+                    OpenFile::from_file_diff(
+                        diff,
+                        orig_path.map(str::to_string),
+                        None,
+                        repo_root,
+                        working,
+                    ),
+                    false,
+                    cx,
+                );
                 self.focus_editor_pending = true;
                 if let Some(index) = focus_hunk {
                     self.diff_focus_hunk(index, cx);
@@ -7544,16 +9445,20 @@ impl CobDeckApp {
                         Ok(output) => {
                             let binary = output.stdout.iter().any(|byte| *byte == 0);
                             let text = output.stdout_text();
-                            this.set_active_file(OpenFile::from_diff(
-                                &label,
-                                GitDiff {
-                                    path: label.clone(),
-                                    staged: false,
-                                    text,
-                                    binary,
-                                    truncated: output.truncated,
-                                },
-                            ));
+                            this.set_active_file(
+                                OpenFile::from_diff(
+                                    &label,
+                                    GitDiff {
+                                        path: label.clone(),
+                                        staged: false,
+                                        text,
+                                        binary,
+                                        truncated: output.truncated,
+                                    },
+                                ),
+                                false,
+                                cx,
+                            );
                             this.focus_editor_pending = true;
                         }
                         Err(error) => this.git_error = Some(format!("{error:#}")),
@@ -7570,16 +9475,20 @@ impl CobDeckApp {
         match repo.show(&hash) {
             Ok(text) => {
                 let label = format!("commit {hash}");
-                self.set_active_file(OpenFile::from_diff(
-                    &label,
-                    GitDiff {
-                        path: label.clone(),
-                        staged: false,
-                        text,
-                        binary: false,
-                        truncated: false,
-                    },
-                ));
+                self.set_active_file(
+                    OpenFile::from_diff(
+                        &label,
+                        GitDiff {
+                            path: label.clone(),
+                            staged: false,
+                            text,
+                            binary: false,
+                            truncated: false,
+                        },
+                    ),
+                    false,
+                    cx,
+                );
                 self.focus_editor_pending = true;
             }
             Err(error) => self.git_error = Some(error.to_string()),
@@ -7897,7 +9806,7 @@ impl CobDeckApp {
             Ok(content) => {
                 let mut file = OpenFile::from_content(content);
                 file.cursor = line_column_offset(&file.text, target.line, target.column);
-                self.set_active_file(file);
+                self.set_active_file(file, false, cx);
                 self.focus_editor_pending = true;
                 self.reveal_editor_cursor();
             }
@@ -7932,20 +9841,23 @@ impl CobDeckApp {
         if file.binary || file.read_only {
             return true;
         }
-        let (key, path, text, etag, remote) = (
+        let (key, path, text, etag, remote, encoding, eol) = (
             file.path.clone(),
             file.save_path.clone().unwrap_or_else(|| file.path.clone()),
             file.text.clone(),
             file.etag.clone(),
             file.remote.clone(),
+            file.encoding,
+            file.eol,
         );
         if let Some(remote) = remote {
             let saved_text = text.clone();
             let path_for_update = key;
             let (tx, rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {
+                let expected = (!etag.is_empty()).then_some(etag.as_str());
                 let result = remote
-                    .write_file(&path, text.as_bytes())
+                    .write_file_encoded(&path, &text, encoding, eol, expected)
                     .await
                     .map_err(|error| error.to_string());
                 let _ = tx.send(result).await;
@@ -7961,11 +9873,13 @@ impl CobDeckApp {
                         .find(|file| file.path == path_for_update)
                     {
                         match result {
-                            Ok(()) => {
+                            Ok(etag) => {
                                 file.original = saved_text.clone();
                                 file.size = saved_text.len() as u64;
+                                file.etag = etag;
                                 file.error = None;
                                 file.conflict = None;
+                                file.external_change = None;
                                 true
                             }
                             Err(error) => {
@@ -7986,7 +9900,14 @@ impl CobDeckApp {
             return true;
         }
         let result = match self.fs.as_ref() {
-            Some(fs) => fs.write_file(&path, &text, Some(&etag), force),
+            Some(fs) => fs.write_file_encoded(
+                &path,
+                &text,
+                encoding,
+                eol,
+                (!etag.is_empty()).then_some(etag.as_str()),
+                force,
+            ),
             None => return false,
         };
         let Some(file) = self.editors.iter_mut().find(|file| file.path == key) else {
@@ -8000,6 +9921,7 @@ impl CobDeckApp {
                 file.original = file.text.clone();
                 file.error = None;
                 file.conflict = None;
+                file.external_change = None;
                 true
             }
             Err(FsError::Conflict {
@@ -8021,6 +9943,7 @@ impl CobDeckApp {
         };
         if saved {
             self.schedule_git_refresh(cx);
+            self.refresh_quick_diff();
         }
         cx.notify();
         saved
@@ -8076,11 +9999,18 @@ impl CobDeckApp {
     }
 
     fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
+        // Off and focus-change modes do not run a timer. Focus-change saves are
+        // performed when the active editor or workspace changes; window-change
+        // saves are performed from `render` when activation drops.
+        if !matches!(self.settings.editor.auto_save, AutoSaveMode::AfterDelay) {
+            return;
+        }
+        let delay = self.settings.editor.auto_save_delay_ms.max(50);
         self.autosave_generation = self.autosave_generation.wrapping_add(1);
         let generation = self.autosave_generation;
         cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(350))
+                .timer(Duration::from_millis(delay))
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.autosave_generation == generation {
@@ -8089,6 +10019,54 @@ impl CobDeckApp {
             });
         })
         .detach();
+    }
+
+    /// Reload the active editor from disk after an external change. Keeps the
+    /// cursor and the preview flag but discards the buffer's edits.
+    fn reload_active_from_disk(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        let path = file.path.clone();
+        let cursor = file.cursor;
+        let preview = file.tab_preview;
+        if let Some(remote) = file.remote.clone() {
+            let remote_for_task = remote.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let result = remote_for_task.read_file(&path).await;
+                let _ = tx.send(result).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(content) => {
+                            let mut file = OpenFile::from_remote(content, remote);
+                            file.cursor = cursor.min(file.text.len());
+                            file.tab_preview = preview;
+                            this.set_active_file(file, preview, cx);
+                        }
+                        Err(error) => this.file_tree.error = Some(error.to_string()),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        let Some(fs) = self.fs.as_ref() else {
+            return;
+        };
+        if let Ok(content) = fs.read_file(&path) {
+            let mut file = OpenFile::from_content(content);
+            file.cursor = cursor.min(file.text.len());
+            file.tab_preview = preview;
+            self.set_active_file(file, preview, cx);
+            cx.notify();
+        }
     }
 
     fn close_open_file(&mut self, cx: &mut Context<Self>) {
@@ -8164,6 +10142,7 @@ impl CobDeckApp {
         let case_sensitive = self.find.case_sensitive;
         let whole_word = self.find.whole_word;
         let regex = self.find.regex;
+        let preserve_case = self.find.preserve_case;
         let Some(file) = self.active_file() else {
             self.find.matches.clear();
             self.find.index = None;
@@ -8178,6 +10157,7 @@ impl CobDeckApp {
             case_sensitive,
             whole_word,
             regex,
+            preserve_case,
         };
         if self.find.signature.as_ref() == Some(&signature) {
             return;
@@ -8187,6 +10167,7 @@ impl CobDeckApp {
                 || previous.case_sensitive != case_sensitive
                 || previous.whole_word != whole_word
                 || previous.regex != regex
+                || previous.preserve_case != preserve_case
                 || previous.path != signature.path
         });
         let text = file.text.clone();
@@ -8256,6 +10237,7 @@ impl CobDeckApp {
     fn replace_current(&mut self, cx: &mut Context<Self>) {
         self.sync_find(cx);
         let replacement = self.find.replacement.read(cx).value().to_string();
+        let query = self.find.query.read(cx).value().to_string();
         let Some(range) = self
             .find
             .index
@@ -8263,16 +10245,39 @@ impl CobDeckApp {
         else {
             return;
         };
+        let options = SearchOptions {
+            case_sensitive: self.find.case_sensitive,
+            regex: self.find.regex,
+            whole_word: self.find.whole_word,
+            preserve_case: self.find.preserve_case,
+            ..SearchOptions::default()
+        };
         let Some(file) = self.active_file_mut() else {
             return;
         };
         if file.read_only {
             return;
         }
+        let updated = match cob_search::replace_at(
+            &file.text,
+            range.start,
+            range.end,
+            &query,
+            &replacement,
+            &options,
+        ) {
+            Ok(updated) => updated,
+            Err(error) => {
+                file.error = Some(error.to_string());
+                return;
+            }
+        };
         push_undo(file);
-        file.text.replace_range(range.clone(), &replacement);
-        file.cursor = range.start + replacement.len();
+        let replacement_len = updated.len() - (file.text.len() - range.len());
+        file.text = updated;
+        file.cursor = range.start + replacement_len;
         file.version = file.version.wrapping_add(1);
+        file.tab_preview = false;
         self.refresh_find(cx);
         self.reveal_find_match();
         self.schedule_autosave(cx);
@@ -8285,25 +10290,36 @@ impl CobDeckApp {
             return;
         }
         let replacement = self.find.replacement.read(cx).value().to_string();
-        let matches = self.find.matches.clone();
+        let query = self.find.query.read(cx).value().to_string();
+        let options = SearchOptions {
+            case_sensitive: self.find.case_sensitive,
+            regex: self.find.regex,
+            whole_word: self.find.whole_word,
+            preserve_case: self.find.preserve_case,
+            ..SearchOptions::default()
+        };
         let Some(file) = self.active_file_mut() else {
             return;
         };
         if file.read_only {
             return;
         }
-        push_undo(file);
-        let mut text = String::with_capacity(file.text.len());
-        let mut last = 0;
-        for range in &matches {
-            text.push_str(&file.text[last..range.start]);
-            text.push_str(&replacement);
-            last = range.end;
+        let (text, count) =
+            match cob_search::replace_all_in_text(&file.text, &query, &replacement, &options) {
+                Ok(result) => result,
+                Err(error) => {
+                    file.error = Some(error.to_string());
+                    return;
+                }
+            };
+        if count == 0 {
+            return;
         }
-        text.push_str(&file.text[last..]);
+        push_undo(file);
         file.cursor = file.cursor.min(text.len());
         file.text = text;
         file.version = file.version.wrapping_add(1);
+        file.tab_preview = false;
         self.refresh_find(cx);
         self.find.index = None;
         self.schedule_autosave(cx);
@@ -8339,6 +10355,7 @@ impl CobDeckApp {
                     FindOption::Case => this.find.case_sensitive = !this.find.case_sensitive,
                     FindOption::Word => this.find.whole_word = !this.find.whole_word,
                     FindOption::Regex => this.find.regex = !this.find.regex,
+                    FindOption::PreserveCase => this.find.preserve_case = !this.find.preserve_case,
                 }
                 this.refresh_find(cx);
             }))
@@ -8456,6 +10473,13 @@ impl CobDeckApp {
                         FindOption::Regex,
                         cx,
                     ))
+                    .child(self.find_option_button(
+                        "find-preserve",
+                        "AB",
+                        self.find.preserve_case,
+                        FindOption::PreserveCase,
+                        cx,
+                    ))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -8569,11 +10593,18 @@ impl CobDeckApp {
         if file.binary || file.read_only {
             return;
         }
-        let target = NavPosition {
-            path: file.path.clone(),
-            line,
-            column,
-        };
+        // Clicking a Quick Diff marker in the gutter opens the file's diff.
+        let path = file.path.clone();
+        let in_gutter = local_x < EDITOR_PADDING + EDITOR_GUTTER;
+        let marked = self
+            .quick_diff_marks
+            .get(&path)
+            .is_some_and(|marks| marks.iter().any(|mark| mark.line == line + 1));
+        if in_gutter && marked && file.diff.is_none() {
+            self.open_diff(&path, None, false, cx);
+            return;
+        }
+        let target = NavPosition { path, line, column };
         self.remember_position(&target);
         if let Some(file) = self.active_file_mut() {
             file.cursor = line_column_offset(&file.text, line, column);
@@ -8698,20 +10729,24 @@ impl CobDeckApp {
                     file.text.remove(index);
                     file.cursor = index;
                     file.version = file.version.wrapping_add(1);
+                    file.tab_preview = false;
                 }
             }
             "enter" => {
                 push_undo(file);
-                let eol = file.eol;
-                file.text.insert_str(file.cursor, eol);
-                file.cursor += eol.len();
+                // The buffer is always LF; `write_file_encoded` restores the
+                // file's CRLF/CR when saving.
+                file.text.insert(file.cursor, '\n');
+                file.cursor += 1;
                 file.version = file.version.wrapping_add(1);
+                file.tab_preview = false;
             }
             "tab" => {
                 push_undo(file);
                 file.text.insert_str(file.cursor, "  ");
                 file.cursor += 2;
                 file.version = file.version.wrapping_add(1);
+                file.tab_preview = false;
             }
             _ => {
                 // Don't consume printable keys: the platform translates them
@@ -8939,7 +10974,53 @@ impl CobDeckApp {
                         self.editors.len()
                     )),
             )
+            .child(
+                div()
+                    .id("open-editors-save-all")
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgba(theme::text())))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.save_all_open_files(cx);
+                    }))
+                    .child(self.tr("save all", "全部保存")),
+            )
+            .child(
+                div()
+                    .id("open-editors-close-all")
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgba(theme::text())))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.close_all_open_files(cx);
+                    }))
+                    .child(self.tr("close all", "全部关闭")),
+            )
             .into_any_element()
+    }
+
+    fn save_all_open_files(&mut self, cx: &mut Context<Self>) {
+        for index in 0..self.editors.len() {
+            let _ = self.save_file_at(index, false, cx);
+        }
+        self.refresh_diff_models(cx);
+    }
+
+    fn close_all_open_files(&mut self, cx: &mut Context<Self>) {
+        while !self.editors.is_empty() {
+            self.close_editor_at(self.editors.len() - 1, cx);
+            // A failed save keeps the dirty tab; stop rather than looping.
+            if !self.editors.is_empty() && self.editors[self.editors.len() - 1].dirty() {
+                break;
+            }
+        }
+        cx.notify();
     }
 
     fn open_editor_element(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -9356,6 +11437,7 @@ impl CobDeckApp {
                             );
                         }),
                     )
+                    .child(self.tree_filter_bar(cx))
                     .child(self.file_list_view(true, cx))
                     .when(self.remote_tree.loading, |this| {
                         this.child(
@@ -9375,6 +11457,61 @@ impl CobDeckApp {
                                 .child(self.remote_tree.error.clone().unwrap_or_default()),
                         )
                     }),
+            )
+            .into_any_element()
+    }
+
+    fn tree_filter_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let sort_label = match self.settings.explorer.sort_order {
+            ExplorerSortOrder::Default => "A-Z",
+            ExplorerSortOrder::Mixed => "Mix",
+            ExplorerSortOrder::FilesFirst => "File",
+            ExplorerSortOrder::Type => "Ext",
+            ExplorerSortOrder::Modified => "Time",
+        };
+        div()
+            .px_2()
+            .pb_1()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(self.tree_filter.clone()),
+            )
+            .child(
+                div()
+                    .id("tree-sort")
+                    .px_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgba(theme::text())))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.cycle_explorer_sort(cx);
+                    }))
+                    .child(sort_label),
+            )
+            .child(
+                div()
+                    .id("tree-hidden")
+                    .px_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgba(if self.settings.explorer.show_hidden {
+                        theme::accent()
+                    } else {
+                        theme::muted()
+                    }))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgba(theme::text())))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.toggle_show_hidden(cx);
+                    }))
+                    .child(".·"),
             )
             .into_any_element()
     }
@@ -9664,14 +11801,577 @@ impl CobDeckApp {
             .into_any_element()
     }
 
+    /// The dedicated SEARCH view: options, include/exclude, grouped results
+    /// and Replace with a one-step undo.
+    fn render_search(&self, cx: &mut Context<Self>) -> AnyElement {
+        let toggle = |id: &'static str,
+                      label: &'static str,
+                      active: bool,
+                      action: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            div()
+                .id(id)
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded_sm()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .when(active, |this| {
+                    this.bg(rgba(theme::accent_bg()))
+                        .text_color(rgba(theme::accent()))
+                        .border_1()
+                        .border_color(rgba(theme::accent_border()))
+                })
+                .when(!active, |this| {
+                    this.text_color(rgba(theme::muted()))
+                        .hover(|style| style.bg(rgba(theme::hover())))
+                })
+                .on_click(cx.listener(move |this, _event, window, cx| action(this, window, cx)))
+                .child(label)
+        };
+
+        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut content_hits = 0usize;
+        for (index, hit) in self.file_search.results.iter().enumerate() {
+            if matches!(hit, FileSearchHit::Content { .. }) {
+                content_hits += 1;
+            }
+            let path = hit.path().to_string();
+            match groups.iter_mut().find(|(group, _)| *group == path) {
+                Some((_, indices)) => indices.push(index),
+                None => groups.push((path, vec![index])),
+            }
+        }
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (path, indices) in &groups {
+            let collapsed = self.file_search.collapsed_files.contains(path);
+            let path_for_click = path.clone();
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("search-group-{path}")))
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        if !this.file_search.collapsed_files.remove(&path_for_click) {
+                            this.file_search
+                                .collapsed_files
+                                .insert(path_for_click.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(12.0))
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .child(if collapsed { "▸" } else { "▾" }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgba(theme::text()))
+                            .child(path.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(theme::faint()))
+                            .child(indices.len().to_string()),
+                    )
+                    .into_any_element(),
+            );
+            if collapsed {
+                continue;
+            }
+            for &index in indices {
+                let Some(hit) = self.file_search.results.get(index) else {
+                    continue;
+                };
+                let selected = index == self.file_search.index;
+                let row = match hit {
+                    FileSearchHit::File { name, .. } => div()
+                        .id(SharedString::from(format!("search-hit-{index}")))
+                        .pl(px(24.0))
+                        .pr_2()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .cursor_pointer()
+                        .when(selected, |this| this.bg(rgba(theme::selected())))
+                        .hover(|style| style.bg(rgba(theme::hover())))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.file_search.index = index;
+                            this.open_file_search_hit(index, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgba(theme::text_secondary()))
+                                .child(format!("▤ {name}")),
+                        )
+                        .into_any_element(),
+                    FileSearchHit::Content {
+                        line,
+                        preview,
+                        context_before,
+                        context_after,
+                        ..
+                    } => {
+                        let mut block = div()
+                            .id(SharedString::from(format!("search-hit-{index}")))
+                            .pl(px(24.0))
+                            .pr_2()
+                            .py_0p5()
+                            .flex()
+                            .flex_col()
+                            .cursor_pointer()
+                            .when(selected, |this| this.bg(rgba(theme::selected())))
+                            .hover(|style| style.bg(rgba(theme::hover())))
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                this.file_search.index = index;
+                                this.open_file_search_hit(index, window, cx);
+                            }));
+                        for context in context_before {
+                            block = block.child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgba(theme::faint()))
+                                    .child(context.clone()),
+                            );
+                        }
+                        block = block.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .w(px(36.0))
+                                        .flex_shrink_0()
+                                        .text_right()
+                                        .text_xs()
+                                        .text_color(rgba(theme::faint()))
+                                        .child(line.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(rgba(if selected {
+                                            theme::text()
+                                        } else {
+                                            theme::text_secondary()
+                                        }))
+                                        .child(preview.clone()),
+                                ),
+                        );
+                        for context in context_after {
+                            block = block.child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgba(theme::faint()))
+                                    .child(context.clone()),
+                            );
+                        }
+                        block.into_any_element()
+                    }
+                };
+                rows.push(row);
+            }
+        }
+
+        let mut summary = if self.file_search.busy {
+            self.tr("searching…", "搜索中…")
+        } else {
+            format!(
+                "{} {} · {} {}",
+                content_hits,
+                self.tr("results", "个结果"),
+                groups.len(),
+                self.tr("files", "个文件")
+            )
+        };
+        if self.file_search.timed_out {
+            summary.push_str(" · ");
+            summary.push_str(&self.tr("timed out", "已超时"));
+        }
+        if self.file_search.truncated {
+            summary.push_str(" · ");
+            summary.push_str(&self.tr("partial results", "结果已截断"));
+        }
+
+        let mut history_rows = Vec::new();
+        for query in &self.file_search.history {
+            let value = query.clone();
+            history_rows.push(
+                div()
+                    .id(SharedString::from(format!("search-history-{query}")))
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgba(theme::text_secondary()))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.file_search
+                            .input
+                            .update(cx, |input, cx| input.set_value(value.clone(), cx));
+                        this.file_search.history_open = false;
+                        this.rerun_file_search(cx);
+                    }))
+                    .child(query.clone())
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .flex_1()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px_2()
+                    .pt_1()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("search-history-toggle")
+                            .w(px(16.0))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.file_search.history_open = !this.file_search.history_open;
+                                cx.notify();
+                            }))
+                            .child(if self.file_search.history_open {
+                                "▾"
+                            } else {
+                                "▸"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(self.file_search.input.clone()),
+                    )
+                    .child(toggle(
+                        "search-view-case",
+                        "Aa",
+                        self.file_search.case_sensitive,
+                        |this, _window, cx| {
+                            this.file_search.case_sensitive = !this.file_search.case_sensitive;
+                            this.rerun_file_search(cx);
+                        },
+                    ))
+                    .child(toggle(
+                        "search-view-word",
+                        "ab",
+                        self.file_search.whole_word,
+                        |this, _window, cx| {
+                            this.file_search.whole_word = !this.file_search.whole_word;
+                            this.rerun_file_search(cx);
+                        },
+                    ))
+                    .child(toggle(
+                        "search-view-regex",
+                        ".*",
+                        self.file_search.regex,
+                        |this, _window, cx| {
+                            this.file_search.regex = !this.file_search.regex;
+                            this.rerun_file_search(cx);
+                        },
+                    ))
+                    .child(toggle(
+                        "search-view-preserve",
+                        "AB",
+                        self.file_search.preserve_case,
+                        |this, _window, cx| {
+                            this.file_search.preserve_case = !this.file_search.preserve_case;
+                            cx.notify();
+                        },
+                    ))
+                    .child(toggle(
+                        "search-view-replace",
+                        "⇄",
+                        self.file_search.replace_open,
+                        |this, window, cx| {
+                            this.file_search.replace_open = !this.file_search.replace_open;
+                            if this.file_search.replace_open {
+                                this.file_search.replace.read(cx).focus(window);
+                            }
+                            cx.notify();
+                        },
+                    ))
+                    .child(toggle(
+                        "search-view-options",
+                        "⋯",
+                        self.file_search.options_open,
+                        |this, _window, cx| {
+                            this.file_search.options_open = !this.file_search.options_open;
+                            cx.notify();
+                        },
+                    )),
+            )
+            .when(self.file_search.history_open, |this| {
+                this.child(
+                    div()
+                        .id("search-history")
+                        .mx_2()
+                        .max_h(px(160.0))
+                        .overflow_y_scroll()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgba(theme::border()))
+                        .bg(rgba(theme::panel_alt()))
+                        .children(history_rows),
+                )
+            })
+            .when(self.file_search.options_open, |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .pt_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(self.file_search.include.clone())
+                        .child(self.file_search.exclude.clone())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("search-multiline")
+                                        .text_xs()
+                                        .text_color(rgba(if self.file_search.multiline {
+                                            theme::accent()
+                                        } else {
+                                            theme::muted()
+                                        }))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.file_search.multiline =
+                                                !this.file_search.multiline;
+                                            this.rerun_file_search(cx);
+                                        }))
+                                        .child(self.tr("multiline", "多行")),
+                                )
+                                .child(
+                                    div()
+                                        .id("search-context-less")
+                                        .px_1()
+                                        .text_xs()
+                                        .text_color(rgba(theme::muted()))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.adjust_search_context(-1, cx);
+                                        }))
+                                        .child("−"),
+                                )
+                                .child(div().text_xs().text_color(rgba(theme::faint())).child(
+                                    format!(
+                                        "{} {}",
+                                        self.tr("context", "上下文"),
+                                        self.file_search.context_lines
+                                    ),
+                                ))
+                                .child(
+                                    div()
+                                        .id("search-context-more")
+                                        .px_1()
+                                        .text_xs()
+                                        .text_color(rgba(theme::muted()))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.adjust_search_context(1, cx);
+                                        }))
+                                        .child("+"),
+                                )
+                                .child(
+                                    div()
+                                        .id("search-max")
+                                        .px_1()
+                                        .text_xs()
+                                        .text_color(rgba(theme::muted()))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.cycle_search_max(cx);
+                                        }))
+                                        .child(if self.file_search.max_results == 0 {
+                                            "max ∞".to_string()
+                                        } else {
+                                            format!("max {}", self.file_search.max_results)
+                                        }),
+                                ),
+                        ),
+                )
+            })
+            .when(self.file_search.replace_open, |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .pt_1()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(self.file_search.replace.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("search-view-replace-one")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgba(theme::input_bg()))
+                                .border_1()
+                                .border_color(rgba(theme::border_strong()))
+                                .text_xs()
+                                .text_color(rgba(theme::text_secondary()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.replace_selected_file_search_hit(cx);
+                                }))
+                                .child(self.tr("Replace", "替换")),
+                        )
+                        .child(
+                            div()
+                                .id("search-view-replace-all")
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgba(theme::accent_bg()))
+                                .border_1()
+                                .border_color(rgba(theme::accent_border()))
+                                .text_xs()
+                                .text_color(rgba(theme::accent()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.replace_all_file_search(cx);
+                                }))
+                                .child(self.tr("All", "全部")),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(rgba(theme::dim()))
+                            .child(summary),
+                    )
+                    .when(self.file_search.replace_undo.is_some(), |this| {
+                        this.child(
+                            div()
+                                .id("search-undo-replace")
+                                .text_xs()
+                                .text_color(rgba(theme::accent()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.undo_search_replace(cx);
+                                }))
+                                .child(self.tr("Undo", "撤销")),
+                        )
+                    }),
+            )
+            .when_some(self.file_search.error.clone(), |this, error| {
+                this.child(
+                    div()
+                        .px_2()
+                        .pb_1()
+                        .text_xs()
+                        .text_color(rgba(theme::danger()))
+                        .child(error),
+                )
+            })
+            .when_some(self.file_search.notice.clone(), |this, notice| {
+                this.child(
+                    div()
+                        .px_2()
+                        .pb_1()
+                        .text_xs()
+                        .text_color(rgba(theme::info()))
+                        .child(notice),
+                )
+            })
+            .child(
+                div()
+                    .id("search-results-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .children(rows)
+                    .when(
+                        !self.file_search.busy
+                            && self.file_search.results.is_empty()
+                            && self.file_search.error.is_none(),
+                        |this| {
+                            this.child(
+                                div()
+                                    .p_3()
+                                    .text_xs()
+                                    .text_color(rgba(theme::faint()))
+                                    .child(self.tr(
+                                        "no results · F4 jumps between matches",
+                                        "没有结果 · F4 在命中之间跳转",
+                                    )),
+                            )
+                        },
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_dock(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let git_tab_active = self.show_dock && self.dock_tab == DockTab::Git;
+        let search_tab_active = self.show_dock && self.dock_tab == DockTab::Search;
         let viewport_width = logical_window_size(window).0;
         let width = self.dock_panel_width(viewport_width);
         let searching = !self.file_search.query.is_empty();
 
         let body = if git_tab_active {
             self.render_git(cx)
+        } else if search_tab_active {
+            self.render_search(cx)
         } else if searching {
             self.render_file_search(cx)
         } else if self.active_remote().is_some() {
@@ -9731,6 +12431,7 @@ impl CobDeckApp {
                                 .child(root),
                         ),
                 )
+                .child(self.tree_filter_bar(cx))
                 .child(
                     div()
                         .id("file-tree-scroll")
@@ -9813,12 +12514,18 @@ impl CobDeckApp {
                                 .text_color(rgba(theme::text()))
                                 .child(if git_active {
                                     self.tr("GIT", "GIT")
+                                } else if self.dock_tab == DockTab::Search {
+                                    self.tr("SEARCH", "搜索")
                                 } else {
                                     self.tr("FILES", "文件")
                                 }),
                         )
-                        .when(!git_active, |this| this.child(self.file_search_control(cx)))
-                        .when(git_active, |this| this.child(div().flex_1()))
+                        .when(!git_active && self.dock_tab != DockTab::Search, |this| {
+                            this.child(self.file_search_control(cx))
+                        })
+                        .when(git_active || self.dock_tab == DockTab::Search, |this| {
+                            this.child(div().flex_1())
+                        })
                         .child(
                             div()
                                 .id("dock-close")
@@ -9928,6 +12635,14 @@ impl CobDeckApp {
             DockTab::Files,
             cx,
         );
+        let search_button = rail_button(
+            "rail-search",
+            "⌕",
+            self.tr("Search", "搜索"),
+            search_tab_active,
+            DockTab::Search,
+            cx,
+        );
         let git_button = rail_button(
             "rail-git",
             "⑂",
@@ -9962,6 +12677,7 @@ impl CobDeckApp {
                     .border_l_1()
                     .border_color(rgba(theme::border()))
                     .child(files_button)
+                    .child(search_button)
                     .child(git_button)
                     .child(div().flex_1()),
             )
@@ -10172,6 +12888,45 @@ impl CobDeckApp {
                 );
         } else {
             let resolving = kind == ScmSectionKind::Merge;
+            if resolving {
+                let ours_path = file.path.clone();
+                let theirs_path = file.path.clone();
+                row = row
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("git-ours-{}", file.path)))
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(theme::accent()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.resolve_git_conflict(
+                                    ours_path.clone(),
+                                    Some(ConflictSide::Ours),
+                                    cx,
+                                );
+                            }))
+                            .child("O"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("git-theirs-{}", file.path)))
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(theme::info()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.resolve_git_conflict(
+                                    theirs_path.clone(),
+                                    Some(ConflictSide::Theirs),
+                                    cx,
+                                );
+                            }))
+                            .child("T"),
+                    );
+            }
             row = row.child(
                 div()
                     .id(SharedString::from(format!(
@@ -10370,6 +13125,37 @@ impl CobDeckApp {
                         .child(format!("↓{behind}")),
                 )
             })
+            .when(self.settings.scm.show_action_button, |this| {
+                let action = snapshot.action_button;
+                let (glyph, label_en, label_zh) = match action.action {
+                    ScmAction::Commit => ("✓", "Commit", "提交"),
+                    ScmAction::Publish => ("↑", "Publish", "发布"),
+                    ScmAction::Sync => ("↻", "Sync", "同步"),
+                    ScmAction::Continue => ("✓", "Continue", "继续"),
+                    ScmAction::None => ("", "", ""),
+                };
+                this.child(
+                    div()
+                        .id("git-action-button")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .text_xs()
+                        .cursor_pointer()
+                        .when(action.enabled, |this| {
+                            this.bg(rgba(theme::accent_bg()))
+                                .text_color(rgba(theme::accent()))
+                                .hover(|style| style.bg(rgba(theme::accent_hover())))
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.git_action_button(cx);
+                                }))
+                        })
+                        .when(!action.enabled, |this| {
+                            this.text_color(rgba(theme::disabled()))
+                        })
+                        .child(format!("{glyph} {}", self.tr(label_en, label_zh))),
+                )
+            })
             .child(
                 div()
                     .id("git-view-toggle")
@@ -10433,6 +13219,18 @@ impl CobDeckApp {
             )
             .child(
                 div()
+                    .id("git-stash")
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.stash_changes(cx);
+                    }))
+                    .child("St"),
+            )
+            .child(
+                div()
                     .id("git-refresh")
                     .px_1()
                     .text_xs()
@@ -10446,12 +13244,30 @@ impl CobDeckApp {
 
         let mut branches: Vec<AnyElement> = Vec::new();
         if self.show_branches {
-            for candidate in &self.git_branches {
-                let is_current = candidate == &branch;
-                let candidate_name = candidate.clone();
+            let details: Vec<GitBranch> = if self.git_branch_details.is_empty() {
+                self.git_branches
+                    .iter()
+                    .map(|name| GitBranch {
+                        name: name.clone(),
+                        current: name == &branch,
+                        upstream: None,
+                        ahead: 0,
+                        behind: 0,
+                    })
+                    .collect()
+            } else {
+                self.git_branch_details.clone()
+            };
+            for candidate in &details {
+                let is_current = candidate.current || candidate.name == branch;
+                let candidate_name = candidate.name.clone();
+                let delete_name = candidate.name.clone();
+                let upstream = candidate.upstream.clone();
+                let ahead = candidate.ahead;
+                let behind = candidate.behind;
                 branches.push(
                     div()
-                        .id(SharedString::from(format!("git-branch-{candidate}")))
+                        .id(SharedString::from(format!("git-branch-{}", candidate.name)))
                         .px_3()
                         .py_1()
                         .flex()
@@ -10475,9 +13291,118 @@ impl CobDeckApp {
                         )
                         .child(
                             div()
+                                .flex_1()
                                 .text_color(rgba(theme::text()))
-                                .child(candidate.clone()),
+                                .child(candidate.name.clone()),
                         )
+                        .when_some(upstream, |this, upstream| {
+                            this.child(
+                                div()
+                                    .text_color(rgba(theme::faint()))
+                                    .child(format!("→ {upstream}")),
+                            )
+                        })
+                        .when(ahead > 0, |this| {
+                            this.child(
+                                div()
+                                    .text_color(rgba(theme::accent()))
+                                    .child(format!("↑{ahead}")),
+                            )
+                        })
+                        .when(behind > 0, |this| {
+                            this.child(
+                                div()
+                                    .text_color(rgba(theme::danger()))
+                                    .child(format!("↓{behind}")),
+                            )
+                        })
+                        .when(!is_current, |this| {
+                            this.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "git-branch-delete-{}",
+                                        candidate.name
+                                    )))
+                                    .px_1()
+                                    .text_color(rgba(theme::muted()))
+                                    .hover(|style| style.text_color(rgba(theme::danger())))
+                                    .on_click(cx.listener(
+                                        move |this, event: &ClickEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                            let _ = event;
+                                            this.delete_git_branch(delete_name.clone(), cx);
+                                        },
+                                    ))
+                                    .child("×"),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+            branches.push(
+                div()
+                    .id("git-new-branch")
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(rgba(theme::accent()))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.start_new_branch(window, cx);
+                    }))
+                    .child("+")
+                    .child(self.tr("New branch", "新建分支"))
+                    .into_any_element(),
+            );
+            if let Some(input) = self.branch_input.clone() {
+                branches.push(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(input)
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id("git-branch-create")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgba(theme::accent_bg()))
+                                        .text_color(rgba(theme::accent()))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.commit_new_branch(cx);
+                                        }))
+                                        .child(self.tr("Create", "创建")),
+                                )
+                                .child(
+                                    div()
+                                        .id("git-branch-cancel")
+                                        .px_2()
+                                        .py_0p5()
+                                        .text_color(rgba(theme::muted()))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.branch_input = None;
+                                            this.branch_error = None;
+                                            cx.notify();
+                                        }))
+                                        .child(self.tr("Cancel", "取消")),
+                                ),
+                        )
+                        .when_some(self.branch_error.clone(), |this, error| {
+                            this.child(div().text_color(rgba(theme::danger())).child(error))
+                        })
                         .into_any_element(),
                 );
             }
@@ -10633,6 +13558,68 @@ impl CobDeckApp {
                     }),
             );
 
+        let mut stash_rows: Vec<AnyElement> = Vec::new();
+        for stash in &self.git_stashes {
+            let index = stash.index;
+            let name = stash.name.clone();
+            let date = stash.date.clone();
+            stash_rows.push(
+                div()
+                    .id(SharedString::from(format!("git-stash-{index}")))
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_color(rgba(theme::text()))
+                            .child(name),
+                    )
+                    .child(div().text_color(rgba(theme::faint())).child(date))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("git-stash-apply-{index}")))
+                            .px_1()
+                            .text_color(rgba(theme::accent()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.apply_stash(index, false, cx);
+                            }))
+                            .child("apply"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("git-stash-pop-{index}")))
+                            .px_1()
+                            .text_color(rgba(theme::accent()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.apply_stash(index, true, cx);
+                            }))
+                            .child("pop"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("git-stash-drop-{index}")))
+                            .px_1()
+                            .text_color(rgba(theme::danger()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.drop_stash(index, cx);
+                            }))
+                            .child("drop"),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let stash_count = self.git_stashes.len();
+        let stashes_open = self.git_stashes_open;
+
         let error = self.git_error.clone();
         div()
             .flex_1()
@@ -10648,7 +13635,76 @@ impl CobDeckApp {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(rgba(theme::faint()))
+                                    .child(format!(
+                                        "{} ({})",
+                                        self.tr(
+                                            "Message · Ctrl+Enter to commit",
+                                            "提交信息 · Ctrl+Enter 提交"
+                                        ),
+                                        branch
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("git-amend")
+                                    .px_1()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .text_color(rgba(if self.git_amend {
+                                        theme::accent()
+                                    } else {
+                                        theme::muted()
+                                    }))
+                                    .when(self.git_amend, |this| this.bg(rgba(theme::accent_bg())))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.git_amend = !this.git_amend;
+                                        cx.notify();
+                                    }))
+                                    .child("amend"),
+                            )
+                            .when(self.settings.scm.always_sign_off, |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgba(theme::muted()))
+                                        .child("sign-off"),
+                                )
+                            }),
+                    )
                     .child(self.git_message.clone())
+                    .when(self.settings.scm.input_validation, |this| {
+                        let message = self.git_message.read(cx).value().trim().to_string();
+                        this.when_some(
+                            validate_commit_message(
+                                &message,
+                                self.settings.scm.input_validation_length,
+                                self.settings.scm.input_validation_subject_length,
+                            ),
+                            |this, validation| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgba(match validation.severity {
+                                            ValidationSeverity::Error => theme::danger(),
+                                            ValidationSeverity::Warning => theme::warn(),
+                                            ValidationSeverity::Info => theme::muted(),
+                                        }))
+                                        .child(validation.message),
+                                )
+                            },
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -10735,6 +13791,49 @@ impl CobDeckApp {
                         .flex_col()
                         .children(graph_rows),
                 )
+            })
+            .when(stash_count > 0 || stashes_open, |this| {
+                this.child(
+                    div()
+                        .id("git-stash-header")
+                        .px_2()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(rgba(theme::border()))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(rgba(theme::muted()))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgba(theme::hover())))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.git_stashes_open = !this.git_stashes_open;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .w(px(12.0))
+                                .child(if stashes_open { "▾" } else { "▸" }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(format!("{} · {stash_count}", self.tr("STASHES", "储藏"))),
+                        ),
+                )
+                .when(stashes_open, |this| {
+                    this.child(
+                        div()
+                            .id("git-stash-scroll")
+                            .flex_shrink_0()
+                            .max_h(px(160.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .children(stash_rows),
+                    )
+                })
             })
             .when(error.is_some(), |this| {
                 this.child(
@@ -10887,11 +13986,17 @@ impl CobDeckApp {
                     .cursor_pointer()
                     .when(active, |this| this.bg(rgba(theme::selected())))
                     .hover(|style| style.bg(rgba(theme::hover())))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
                         if let Some(target) = this.position_of(index) {
                             this.remember_position(&target);
                         }
                         this.active_editor = index;
+                        if let ClickEvent::Mouse(event) = event
+                            && event.down.click_count >= 2
+                            && let Some(file) = this.editors.get_mut(index)
+                        {
+                            file.tab_preview = false;
+                        }
                         this.focus_editor_pending = true;
                         cx.notify();
                     }))
@@ -10900,6 +14005,8 @@ impl CobDeckApp {
                             .text_xs()
                             .text_color(rgba(if active {
                                 theme::text()
+                            } else if tab.tab_preview {
+                                theme::dim()
                             } else {
                                 theme::muted()
                             }))
@@ -11112,6 +14219,11 @@ impl CobDeckApp {
                         }
                     }
                 }
+                let quick_diff = self
+                    .quick_diff_marks
+                    .get(&file.path)
+                    .and_then(|marks| marks.iter().find(|mark| mark.line == index + 1))
+                    .map(|mark| mark.kind);
                 let gutter = div()
                     .w(px(44.0))
                     .flex_shrink_0()
@@ -11119,7 +14231,25 @@ impl CobDeckApp {
                     .text_right()
                     .text_xs()
                     .text_color(rgba(theme::dim()))
-                    .child(line_no);
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_1()
+                            .child({
+                                let mut marker = div().w(px(3.0)).h(px(14.0)).flex_shrink_0();
+                                if let Some(kind) = quick_diff {
+                                    marker = marker.bg(rgba(match kind {
+                                        QuickDiffKind::Added => theme::info(),
+                                        QuickDiffKind::Modified => theme::warn(),
+                                        QuickDiffKind::Deleted => theme::danger(),
+                                    }));
+                                }
+                                marker
+                            })
+                            .child(line_no),
+                    );
                 if active {
                     let cursor_byte = line
                         .char_indices()
@@ -11284,9 +14414,11 @@ impl CobDeckApp {
                                     {
                                         if let Some(fs) = this.fs.as_ref() {
                                             if let Ok(content) = fs.read_file(&path) {
-                                                this.set_active_file(OpenFile::from_content(
-                                                    content,
-                                                ));
+                                                this.set_active_file(
+                                                    OpenFile::from_content(content),
+                                                    false,
+                                                    cx,
+                                                );
                                             }
                                         }
                                     }
@@ -11306,6 +14438,80 @@ impl CobDeckApp {
                                     this.save_open_file(true, cx);
                                 }))
                                 .child(self.tr("Force", "强制")),
+                        ),
+                )
+            })
+            .when(file.external_change.is_some() || file.orphan, |this| {
+                let deleted = file.orphan;
+                let message = if deleted {
+                    self.tr(
+                        "This file was deleted on disk. The buffer is kept.",
+                        "文件已在磁盘上删除，缓冲区仍保留。",
+                    )
+                } else {
+                    self.tr(
+                        "This file changed on disk. Reload or keep your edits.",
+                        "文件已在磁盘上修改；可重新加载或保留当前编辑。",
+                    )
+                };
+                this.child(
+                    div()
+                        .p_2()
+                        .border_t_1()
+                        .border_color(rgba(theme::border()))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .bg(rgba(theme::warn_bg()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(rgba(theme::warn()))
+                                .child(message),
+                        )
+                        .when(!deleted, |this| {
+                            this.child(
+                                div()
+                                    .id("external-reload")
+                                    .px_2()
+                                    .py_1()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.reload_active_from_disk(cx);
+                                    }))
+                                    .child(self.tr("Reload", "重新加载")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("external-keep")
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(rgba(theme::accent()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    if let Some(file) = this.active_file_mut() {
+                                        file.external_change = None;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(self.tr("Keep", "保留")),
+                        )
+                        .child(
+                            div()
+                                .id("external-save")
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(rgba(theme::danger()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.save_open_file(true, cx);
+                                }))
+                                .child(self.tr("Overwrite", "覆盖保存")),
                         ),
                 )
             })
@@ -13342,6 +16548,20 @@ impl CobDeckApp {
             .and_then(|pane_id| self.panes.get(pane_id))
             .and_then(|pane| pane.ssh_control.as_ref())
             .map(|control| control.config().label());
+        let encoding_label = self
+            .active_file()
+            .filter(|file| !file.binary && file.diff.is_none())
+            .map(|file| {
+                format!(
+                    "{} · {}",
+                    file.encoding.label(),
+                    match file.eol {
+                        LineEnding::Lf => "LF",
+                        LineEnding::Crlf => "CRLF",
+                        LineEnding::Cr => "CR",
+                    }
+                )
+            });
 
         div()
             .h(px(26.0))
@@ -13396,6 +16616,7 @@ impl CobDeckApp {
             .child(div().child(self.tr_status(status)))
             .child(div().flex_1().overflow_hidden().child(title))
             .child(div().child(kind))
+            .when_some(encoding_label, |this, label| this.child(div().child(label)))
             .when(self.prefix_active, |this| {
                 this.child(
                     div()
@@ -13762,6 +16983,187 @@ impl CobDeckApp {
                                         "Comma-separated gitignore patterns; hides matches from FILES and filename search.",
                                         "逗号分隔的 gitignore 模式；FILES 与文件名搜索会隐藏匹配项。",
                                     )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(320.0))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(field_label_string(self.tr(
+                                "EDITOR & SOURCE CONTROL",
+                                "编辑器与源代码管理",
+                            )))
+                            .child(
+                                div()
+                                    .id("setting-auto-save")
+                                    .py_0p5()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgba(theme::hover())))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.cycle_auto_save(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(24.0))
+                                            .text_xs()
+                                            .text_color(rgba(theme::accent()))
+                                            .child("↻"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgba(theme::text_secondary()))
+                                            .child(format!(
+                                                "{}: {}",
+                                                self.tr("auto save", "自动保存"),
+                                                match self.settings.editor.auto_save {
+                                                    AutoSaveMode::Off => self.tr("off", "关闭"),
+                                                    AutoSaveMode::AfterDelay =>
+                                                        self.tr("after delay", "延迟后"),
+                                                    AutoSaveMode::OnFocusChange =>
+                                                        self.tr("on focus change", "焦点变化时"),
+                                                    AutoSaveMode::OnWindowChange =>
+                                                        self.tr("on window change", "窗口失焦时"),
+                                                }
+                                            )),
+                                    ),
+                            )
+                            .child(self.settings_toggle_row(
+                                "setting-confirm-delete",
+                                self.tr("confirm before delete", "删除前确认"),
+                                self.settings.explorer.confirm_delete,
+                                SettingsToggle::ConfirmDelete,
+                                cx,
+                            ))
+                            .child(self.settings_toggle_row(
+                                "setting-auto-reveal",
+                                self.tr("auto reveal the active file", "自动定位当前文件"),
+                                self.settings.explorer.auto_reveal,
+                                SettingsToggle::AutoReveal,
+                                cx,
+                            ))
+                            .child(self.settings_toggle_row(
+                                "setting-preview-tabs",
+                                self.tr("preview tabs on single click", "单击打开预览标签"),
+                                self.settings.editor.preview_tabs,
+                                SettingsToggle::PreviewTabs,
+                                cx,
+                            ))
+                            .child(self.settings_toggle_row(
+                                "setting-detect-encoding",
+                                self.tr("detect BOM / UTF-16 on open", "打开时检测 BOM / UTF-16"),
+                                self.settings.editor.detect_encoding,
+                                SettingsToggle::DetectEncoding,
+                                cx,
+                            ))
+                            .child(self.settings_toggle_row(
+                                "setting-hot-exit",
+                                self.tr("hot exit (restore dirty buffers)", "热退出（恢复未保存内容）"),
+                                self.settings.editor.hot_exit,
+                                SettingsToggle::HotExit,
+                                cx,
+                            ))
+                            .child(self.settings_toggle_row(
+                                "setting-restore-editors",
+                                self.tr("restore open editors per workspace", "按工作区恢复打开的文件"),
+                                self.settings.editor.restore_open_editors,
+                                SettingsToggle::RestoreEditors,
+                                cx,
+                            ))
+                            .child(self.settings_toggle_row(
+                                "setting-open-diff",
+                                self.tr("open diff on resource click", "单击资源打开差异"),
+                                self.settings.scm.open_diff_on_click,
+                                SettingsToggle::OpenDiffOnClick,
+                                cx,
+                            ))
+                            .child(self.settings_toggle_row(
+                                "setting-always-staged",
+                                self.tr("always show staged changes", "始终显示已暂存的更改"),
+                                self.settings.scm.always_show_staged,
+                                SettingsToggle::AlwaysShowStaged,
+                                cx,
+                            ))
+                            .child(self.settings_toggle_row(
+                                "setting-smart-commit",
+                                self.tr("smart commit", "智能提交"),
+                                self.settings.scm.enable_smart_commit,
+                                SettingsToggle::SmartCommit,
+                                cx,
+                            ))
+                            .child(self.settings_toggle_row(
+                                "setting-input-validation",
+                                self.tr("commit message hints", "提交信息提示"),
+                                self.settings.scm.input_validation,
+                                SettingsToggle::InputValidation,
+                                cx,
+                            ))
+                            .child(self.settings_toggle_row(
+                                "setting-sign-off",
+                                self.tr("always sign off", "始终添加 sign-off"),
+                                self.settings.scm.always_sign_off,
+                                SettingsToggle::AlwaysSignOff,
+                                cx,
+                            ))
+                            .child(self.settings_toggle_row(
+                                "setting-discard-trash",
+                                self.tr("discard untracked to trash", "未跟踪文件丢弃到回收站"),
+                                self.settings.scm.discard_untracked_to_trash,
+                                SettingsToggle::DiscardTrash,
+                                cx,
+                            ))
+                            .child(self.settings_toggle_row(
+                                "setting-action-button",
+                                self.tr("show action button", "显示操作按钮"),
+                                self.settings.scm.show_action_button,
+                                SettingsToggle::ShowActionButton,
+                                cx,
+                            ))
+                            .child(self.settings_toggle_row(
+                                "setting-use-gitignore",
+                                self.tr("search uses .gitignore", "搜索使用 .gitignore"),
+                                self.settings.search.use_gitignore,
+                                SettingsToggle::UseGitignore,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .id("setting-untracked")
+                                    .py_0p5()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgba(theme::hover())))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.cycle_untracked_changes(cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(24.0))
+                                            .text_xs()
+                                            .text_color(rgba(theme::accent()))
+                                            .child("↻"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgba(theme::text_secondary()))
+                                            .child(format!(
+                                                "{}: {}",
+                                                self.tr("untracked files", "未跟踪文件"),
+                                                match self.settings.scm.untracked_changes {
+                                                    UntrackedChanges::Mixed => "mixed",
+                                                    UntrackedChanges::Separate => "separate",
+                                                    UntrackedChanges::Hidden => "hidden",
+                                                }
+                                            )),
+                                    ),
                             ),
                     )
                     .child(
@@ -15389,6 +18791,35 @@ fn editor_byte_to_utf16(text: &str, offset: usize) -> usize {
     editor_utf16_len(&text[..editor_floor_char_boundary(text, offset)])
 }
 
+impl Drop for CobDeckApp {
+    fn drop(&mut self) {
+        // Hot exit: keep dirty buffers in `backups/` for the next launch.
+        if self.settings.editor.hot_exit {
+            self.write_hot_exit_backups();
+        }
+        if let Some(id) = self.workspaces.active_id().map(str::to_string) {
+            self.workspace_states.workspaces.insert(
+                id,
+                WorkspaceEditorState {
+                    open: self
+                        .editors
+                        .iter()
+                        .map(|file| StoredEditor {
+                            path: file.path.clone(),
+                            remote: file.remote.is_some(),
+                            cursor: file.cursor,
+                            preview: file.tab_preview,
+                        })
+                        .collect(),
+                    active: self.active_editor,
+                    search_history: self.file_search.history.clone(),
+                },
+            );
+            let _ = save_workspace_states(&self.workspace_state_path, &self.workspace_states);
+        }
+    }
+}
+
 impl EntityInputHandler for CobDeckApp {
     fn text_for_range(
         &mut self,
@@ -15516,6 +18947,8 @@ impl EntityInputHandler for CobDeckApp {
 impl Render for CobDeckApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.remember_window_size(window);
+        self.handle_window_autosave(window, cx);
+        self.sync_tree_filter(cx);
         self.sync_palette(cx);
         self.sync_file_search(cx);
         self.sync_find(cx);
@@ -15578,6 +19011,10 @@ impl Render for CobDeckApp {
             .pending_discard
             .is_some()
             .then(|| self.discard_modal(cx));
+        let move_conflict_modal = self
+            .pending_move_conflict
+            .is_some()
+            .then(|| self.move_conflict_modal(cx));
         let palette_modal = self.palette_open.then(|| self.palette_modal(cx));
         let file_dialog_modal = self
             .file_dialog
@@ -15669,6 +19106,7 @@ impl Render for CobDeckApp {
             .children(new_tab_modal)
             .children(close_workspace_modal)
             .children(discard_modal)
+            .children(move_conflict_modal)
             .children(file_dialog_modal)
             .children(hunk_modal)
             .children(settings_modal)
@@ -15686,6 +19124,20 @@ fn logical_window_size(window: &Window) -> (f32, f32) {
 /// Child index of a hunk's first row in the diff scroll container. Every gap
 /// between hunks is a single child, no matter how many context lines it shows,
 /// and every hunk row is a direct child.
+/// Parse `@@ -old_start,old_count +new_start,new_count @@`.
+fn parse_hunk_header(header: &str) -> Option<(usize, usize, usize, usize)> {
+    let rest = header.strip_prefix("@@ -")?;
+    let rest = rest.split(" @@").next()?;
+    let (old, new) = rest.split_once(" +")?;
+    let parse = |value: &str| -> Option<(usize, usize)> {
+        let (start, count) = value.split_once(',').unwrap_or((value, "1"));
+        Some((start.parse().ok()?, count.parse().ok()?))
+    };
+    let (old_start, old_count) = parse(old)?;
+    let (new_start, new_count) = parse(new)?;
+    Some((old_start, old_count, new_start, new_count))
+}
+
 fn diff_hunk_child_index(diff: &FileDiff, hunk: usize) -> usize {
     let mut index = 0usize;
     for (position, entry) in diff.hunks.iter().enumerate() {
@@ -16019,6 +19471,28 @@ fn save_layout_store(path: &Path, store: &LayoutStore) -> Result<(), String> {
     std::fs::rename(&temp, path).map_err(|error| error.to_string())
 }
 
+fn load_workspace_states(path: &Path) -> WorkspaceStateStore {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return WorkspaceStateStore::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn save_workspace_states(path: &Path, store: &WorkspaceStateStore) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let mut store = store.clone();
+    store.version = 1;
+    let text = serde_json::to_string_pretty(&store).map_err(|error| error.to_string())?;
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, text).map_err(|error| error.to_string())?;
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    std::fs::rename(&temp, path).map_err(|error| error.to_string())
+}
+
 pub(crate) fn default_state_path() -> PathBuf {
     app_state_path()
 }
@@ -16244,6 +19718,10 @@ fn parse_remote_file_search(query: &str, output: &str) -> Option<(Vec<FileSearch
             preview: parts.next().unwrap_or("").trim_end().to_string(),
             start: 0,
             end: 0,
+            // Remote grep does not return context; the option is applied to
+            // the command but hits keep an empty context block.
+            context_before: Vec::new(),
+            context_after: Vec::new(),
         });
     }
     Some((hits, name_lines.len() >= 1500 || content_lines.len() >= 60))
@@ -16324,12 +19802,6 @@ fn hunk_patch(path: &str, hunk: &GitHunk) -> String {
         "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{}\n{}",
         hunk.header, hunk.body
     )
-}
-
-fn detect_line_ending(text: &str) -> &'static str {
-    let crlf = text.matches("\r\n").count();
-    let lf_only = text.matches('\n').count().saturating_sub(crlf);
-    if crlf > lf_only { "\r\n" } else { "\n" }
 }
 
 fn parent_path(path: &str) -> String {
@@ -16489,6 +19961,7 @@ fn replace_editor_text(
     file.cursor = start + text.len();
     file.error = None;
     file.version = file.version.wrapping_add(1);
+    file.tab_preview = false;
     // A composition that commits nothing (cancelled candidate, empty result)
     // must not leave its start snapshot behind: Ctrl+Z would appear to do
     // nothing until the stale entry was consumed.
@@ -16874,7 +20347,8 @@ mod tests {
         OpenFile {
             path: "test.txt".to_string(),
             abs_path: PathBuf::from("test.txt"),
-            eol: detect_line_ending(text),
+            eol: LineEnding::detect(text.as_bytes()),
+            encoding: TextEncoding::Utf8,
             text: text.to_string(),
             original: text.to_string(),
             etag: String::new(),
@@ -16893,6 +20367,9 @@ mod tests {
             redo: Vec::new(),
             version: 0,
             preview: false,
+            tab_preview: false,
+            external_change: None,
+            orphan: false,
             image_zoom: None,
             image_pan: Point::default(),
             diff: None,
@@ -17165,8 +20642,10 @@ mod tests {
             is_repo: true,
             root: PathBuf::from("repo"),
             branch: "main".to_string(),
+            upstream: Some("origin/main".to_string()),
             ahead: 0,
             behind: 0,
+            operation: GitOperation::None,
             files: vec![
                 git_file("both.txt", 'M', 'M'),
                 git_file("staged-only.txt", 'M', '.'),
@@ -17279,11 +20758,21 @@ mod tests {
     }
 
     #[test]
+    fn hunk_headers_parse_for_quick_diff() {
+        assert_eq!(
+            parse_hunk_header("@@ -1,3 +1,5 @@ fn main()"),
+            Some((1, 3, 1, 5))
+        );
+        assert_eq!(parse_hunk_header("@@ -12 +14,2 @@"), Some((12, 1, 14, 2)));
+        assert_eq!(parse_hunk_header("not a hunk"), None);
+    }
+
+    #[test]
     fn line_endings_follow_the_document() {
-        assert_eq!(detect_line_ending(""), "\n");
-        assert_eq!(detect_line_ending("a\nb\n"), "\n");
-        assert_eq!(detect_line_ending("a\r\nb\r\n"), "\r\n");
-        assert_eq!(detect_line_ending("a\r\nb\r\nc\n"), "\r\n");
+        assert_eq!(LineEnding::detect(b""), LineEnding::Lf);
+        assert_eq!(LineEnding::detect(b"a\nb\n"), LineEnding::Lf);
+        assert_eq!(LineEnding::detect(b"a\r\nb\r\n"), LineEnding::Crlf);
+        assert_eq!(LineEnding::detect(b"a\r\nb\r\nc\n"), LineEnding::Crlf);
     }
 
     #[test]

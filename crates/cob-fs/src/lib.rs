@@ -63,6 +63,79 @@ pub struct Listing {
     pub truncated: bool,
 }
 
+/// Byte encoding of a text file. `Utf8Bom` keeps a leading BOM on save;
+/// UTF-16 variants keep their endianness and BOM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TextEncoding {
+    #[default]
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl TextEncoding {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Utf8 => "UTF-8",
+            Self::Utf8Bom => "UTF-8 BOM",
+            Self::Utf16Le => "UTF-16 LE",
+            Self::Utf16Be => "UTF-16 BE",
+        }
+    }
+}
+
+/// The dominant line ending of a file. Text in memory is always normalized to
+/// `\n`; this records what to write back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LineEnding {
+    #[default]
+    Lf,
+    Crlf,
+    Cr,
+}
+
+impl LineEnding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lf => "\n",
+            Self::Crlf => "\r\n",
+            Self::Cr => "\r",
+        }
+    }
+
+    /// Pick the most frequent terminator in raw bytes. A file with no line
+    /// break is LF.
+    pub fn detect(bytes: &[u8]) -> Self {
+        let mut crlf = 0usize;
+        let mut cr = 0usize;
+        let mut lf = 0usize;
+        let mut index = 0usize;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\r' if bytes.get(index + 1) == Some(&b'\n') => {
+                    crlf += 1;
+                    index += 2;
+                    continue;
+                }
+                b'\r' => cr += 1,
+                b'\n' => lf += 1,
+                _ => {}
+            }
+            index += 1;
+        }
+        if crlf >= lf && crlf >= cr && crlf > 0 {
+            Self::Crlf
+        } else if cr > lf && cr > 0 {
+            Self::Cr
+        } else {
+            Self::Lf
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FileContent {
     pub path: String,
@@ -76,6 +149,8 @@ pub struct FileContent {
     pub image: bool,
     pub truncated: bool,
     pub line_count: usize,
+    pub encoding: TextEncoding,
+    pub eol: LineEnding,
 }
 
 #[derive(Clone, Debug)]
@@ -346,7 +421,16 @@ impl LocalFs {
             .unwrap_or("")
             .to_ascii_lowercase();
         let image = is_image_extension(&extension);
-        let binary = image || looks_binary(&bytes);
+        let encoding = detect_encoding(&bytes);
+        // A UTF-16 file is full of NUL bytes in its raw form; decide binary by
+        // the decoded text instead of the raw bytes.
+        let binary = image
+            || match encoding {
+                TextEncoding::Utf8 | TextEncoding::Utf8Bom => looks_binary(&bytes),
+                TextEncoding::Utf16Le | TextEncoding::Utf16Be => {
+                    looks_binary(decode_text(&bytes, encoding).as_bytes())
+                }
+            };
         if binary {
             return Ok(FileContent {
                 path,
@@ -364,12 +448,15 @@ impl LocalFs {
                 image,
                 truncated: false,
                 line_count: 0,
+                encoding,
+                eol: LineEnding::Lf,
             });
         }
 
         let truncated = bytes.len() > TEXT_LIMIT;
         let slice = &bytes[..bytes.len().min(TEXT_LIMIT)];
-        let text = String::from_utf8_lossy(slice).replace("\r\n", "\n");
+        let eol = detect_eol(slice, encoding);
+        let text = decode_text(slice, encoding);
         let line_count = text.lines().count().max(1);
         Ok(FileContent {
             path,
@@ -383,6 +470,8 @@ impl LocalFs {
             image: false,
             truncated,
             line_count,
+            encoding,
+            eol,
         })
     }
 
@@ -390,6 +479,28 @@ impl LocalFs {
         &self,
         relative: &str,
         text: &str,
+        expected_etag: Option<&str>,
+        force: bool,
+    ) -> Result<WriteResult, FsError> {
+        self.write_file_encoded(
+            relative,
+            text,
+            TextEncoding::Utf8,
+            LineEnding::Lf,
+            expected_etag,
+            force,
+        )
+    }
+
+    /// Write `text` using the file's original encoding and line ending. The
+    /// in-memory text always uses `\n`; `eol` is applied here so a CRLF file
+    /// does not silently become LF.
+    pub fn write_file_encoded(
+        &self,
+        relative: &str,
+        text: &str,
+        encoding: TextEncoding,
+        eol: LineEnding,
         expected_etag: Option<&str>,
         force: bool,
     ) -> Result<WriteResult, FsError> {
@@ -423,12 +534,13 @@ impl LocalFs {
             std::process::id(),
             TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
+        let bytes = encode_text(text, encoding, eol);
         let result = (|| -> Result<(), FsError> {
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&temp)?;
-            file.write_all(text.as_bytes())?;
+            file.write_all(&bytes)?;
             file.flush()?;
             if let Some(metadata) = existing.as_ref() {
                 let _ = fs::set_permissions(&temp, metadata.permissions());
@@ -447,12 +559,40 @@ impl LocalFs {
         }
 
         let metadata = fs::metadata(&target)?;
-        let bytes = text.as_bytes();
         Ok(WriteResult {
-            etag: make_etag(&metadata, bytes),
+            etag: make_etag(&metadata, &bytes),
             mtime: metadata.modified().ok().and_then(to_secs).unwrap_or(0),
             size: metadata.len(),
             line_count: text.lines().count().max(1),
+        })
+    }
+
+    /// Metadata for a single workspace entry.
+    pub fn stat(&self, relative: &str) -> Result<Entry, FsError> {
+        let (path, abs) = self.resolve_read(relative)?;
+        let metadata = fs::symlink_metadata(&abs)?;
+        let name = abs
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_string();
+        let kind = if metadata.file_type().is_symlink() {
+            EntryKind::Symlink
+        } else if metadata.is_dir() {
+            EntryKind::Dir
+        } else if metadata.is_file() {
+            EntryKind::File
+        } else {
+            EntryKind::Other
+        };
+        Ok(Entry {
+            name,
+            path,
+            abs_path: abs.clone(),
+            kind,
+            size: (kind == EntryKind::File).then_some(metadata.len()),
+            mtime: metadata.modified().ok().and_then(to_secs),
+            has_children: kind == EntryKind::Dir && directory_has_children(&abs),
         })
     }
 
@@ -1017,6 +1157,98 @@ fn make_etag(metadata: &fs::Metadata, bytes: &[u8]) -> String {
     format!("{mtime}-{}-{}", metadata.len(), &hash[..12])
 }
 
+/// Detect the text encoding from a byte-order mark. Files without a BOM are
+/// treated as UTF-8, which is also what `files.encoding` defaults to.
+pub fn detect_encoding(bytes: &[u8]) -> TextEncoding {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        TextEncoding::Utf8Bom
+    } else if bytes.starts_with(&[0xFF, 0xFE]) {
+        TextEncoding::Utf16Le
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        TextEncoding::Utf16Be
+    } else {
+        TextEncoding::Utf8
+    }
+}
+
+/// Decode bytes into in-memory text (`\n` line endings, BOM removed).
+pub fn decode_text(bytes: &[u8], encoding: TextEncoding) -> String {
+    normalize_newlines(&decode_raw(bytes, encoding))
+}
+
+/// Detect the original line ending without normalizing the text first.
+pub fn detect_eol(bytes: &[u8], encoding: TextEncoding) -> LineEnding {
+    LineEnding::detect(decode_raw(bytes, encoding).as_bytes())
+}
+
+/// Decode without normalizing line endings, for detecting the original EOL
+/// before it is lost.
+fn decode_raw(bytes: &[u8], encoding: TextEncoding) -> String {
+    match encoding {
+        TextEncoding::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
+        TextEncoding::Utf8Bom => {
+            String::from_utf8_lossy(bytes.get(3..).unwrap_or(&[])).into_owned()
+        }
+        TextEncoding::Utf16Le => decode_utf16(bytes.get(2..).unwrap_or(&[]), true),
+        TextEncoding::Utf16Be => decode_utf16(bytes.get(2..).unwrap_or(&[]), false),
+    }
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|chunk| {
+            if little_endian {
+                u16::from_le_bytes([chunk[0], chunk[1]])
+            } else {
+                u16::from_be_bytes([chunk[0], chunk[1]])
+            }
+        })
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// Encode in-memory text back to disk bytes, restoring the original line
+/// ending and byte-order mark.
+pub fn encode_text(text: &str, encoding: TextEncoding, eol: LineEnding) -> Vec<u8> {
+    let text = apply_line_ending(text, eol);
+    match encoding {
+        TextEncoding::Utf8 => text.into_bytes(),
+        TextEncoding::Utf8Bom => {
+            let mut bytes = vec![0xEF, 0xBB, 0xBF];
+            bytes.extend_from_slice(text.as_bytes());
+            bytes
+        }
+        TextEncoding::Utf16Le => {
+            let mut bytes = vec![0xFF, 0xFE];
+            for unit in text.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            bytes
+        }
+        TextEncoding::Utf16Be => {
+            let mut bytes = vec![0xFE, 0xFF];
+            for unit in text.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_be_bytes());
+            }
+            bytes
+        }
+    }
+}
+
+fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn apply_line_ending(text: &str, eol: LineEnding) -> String {
+    let normalized = normalize_newlines(text);
+    match eol {
+        LineEnding::Lf => normalized,
+        LineEnding::Crlf => normalized.replace('\n', "\r\n"),
+        LineEnding::Cr => normalized.replace('\n', "\r"),
+    }
+}
+
 fn looks_binary(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return false;
@@ -1262,6 +1494,76 @@ mod tests {
         assert!(!names.iter().any(|name| name == "cache"));
         assert!(fs.find("inside", 10).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn detects_and_preserves_utf8_bom_and_crlf() {
+        let root = temp_dir("bom");
+        let raw = b"\xEF\xBB\xBFfirst\r\nsecond\r\n";
+        fs::write(root.join("bom.txt"), raw).unwrap();
+        let fs = LocalFs::new(&root).unwrap();
+        let content = fs.read_file("bom.txt").unwrap();
+        assert_eq!(content.text, "first\nsecond\n");
+        assert_eq!(content.encoding, TextEncoding::Utf8Bom);
+        assert_eq!(content.eol, LineEnding::Crlf);
+
+        fs.write_file_encoded(
+            "bom.txt",
+            "first\nchanged\n",
+            content.encoding,
+            content.eol,
+            Some(&content.etag),
+            false,
+        )
+        .unwrap();
+        let written = fs::read(root.join("bom.txt")).unwrap();
+        assert_eq!(written, b"\xEF\xBB\xBFfirst\r\nchanged\r\n");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn decodes_and_reencodes_utf16() {
+        let root = temp_dir("utf16");
+        let mut raw = vec![0xFF, 0xFE];
+        for unit in "héllo\r\nworld".encode_utf16() {
+            raw.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(root.join("wide.txt"), &raw).unwrap();
+        let fs = LocalFs::new(&root).unwrap();
+        let content = fs.read_file("wide.txt").unwrap();
+        assert_eq!(content.text, "héllo\nworld");
+        assert_eq!(content.encoding, TextEncoding::Utf16Le);
+        assert_eq!(content.eol, LineEnding::Crlf);
+
+        fs.write_file_encoded(
+            "wide.txt",
+            "héllo\nwide",
+            content.encoding,
+            content.eol,
+            Some(&content.etag),
+            false,
+        )
+        .unwrap();
+        let written = fs::read(root.join("wide.txt")).unwrap();
+        assert_eq!(detect_encoding(&written), TextEncoding::Utf16Le);
+        assert_eq!(decode_text(&written, TextEncoding::Utf16Le), "héllo\nwide");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stat_reports_kind_size_and_children() {
+        let root = temp_dir("stat");
+        fs::create_dir(root.join("dir")).unwrap();
+        fs::write(root.join("dir/a.txt"), "abc").unwrap();
+        let fs = LocalFs::new(&root).unwrap();
+        let file = fs.stat("dir/a.txt").unwrap();
+        assert_eq!(file.kind, EntryKind::File);
+        assert_eq!(file.size, Some(3));
+        let dir = fs.stat("dir").unwrap();
+        assert_eq!(dir.kind, EntryKind::Dir);
+        assert!(dir.has_children);
+        assert!(matches!(fs.stat("missing"), Err(FsError::NotFound(_))));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
