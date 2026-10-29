@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 cob-session.workspace = true
+cob-agent.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 russh.workspace = true

@@ -131,7 +131,20 @@ impl SessionHandle {
     }
 
     pub fn set_agent(&self, agent: Option<AgentRef>) {
-        let _ = self.cmd.send(Command::SetAgent(agent));
+        let _ = self.cmd.send(Command::SetAgent {
+            agent,
+            source: None,
+        });
+    }
+
+    /// Apply an agent attributed outside the actor (the SSH process probe).
+    /// Only process-confirmed agents are cleared this way; see
+    /// [`Actor::handle_process_agent`] for the local equivalent.
+    pub fn set_agent_from_process(&self, agent: Option<AgentRef>) {
+        let _ = self.cmd.send(Command::SetAgent {
+            agent,
+            source: Some(AgentSource::Process),
+        });
     }
 }
 
@@ -144,11 +157,17 @@ impl Drop for SessionHandle {
 enum Command {
     Write(Vec<u8>),
     Paste(String),
-    Resize { cols: u16, rows: u16 },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
     Scroll(i32),
     ScrollToBottom,
     Focus(bool),
-    SetAgent(Option<AgentRef>),
+    SetAgent {
+        agent: Option<AgentRef>,
+        source: Option<AgentSource>,
+    },
     Kill,
 }
 
@@ -625,8 +644,18 @@ impl Actor {
                 }
                 true
             }
-            Command::SetAgent(agent) => {
-                let change = self.tracker.set_agent(agent, None);
+            Command::SetAgent { agent, source } => {
+                // A periodic remote probe repeats the same agent; re-setting
+                // it would reset the screen detector and pending-idle state.
+                let same = match (&agent, self.tracker.agent()) {
+                    (Some(new), Some(current)) => new.id == current.id,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if same {
+                    return true;
+                }
+                let change = self.tracker.set_agent(agent, source);
                 self.sync_meta(change, true);
                 // Apply the agent's screen manifest immediately instead of
                 // waiting for the next poll.
@@ -1114,6 +1143,38 @@ mod tests {
             handle.meta.lock().agent_source,
             Some(AgentSource::Process),
             "the agent must come from the process tree, not the typed line"
+        );
+
+        // A command recognized from typed input must not win over the process
+        // that is actually running; the next scan reasserts it. The watcher may
+        // overwrite the typed agent within the same poll window, so retry until
+        // the intermediate state is observed.
+        let codex = AgentRef::new("codex", "Codex", "codex", "#9ae6b4");
+        let mut observed_codex = false;
+        for _ in 0..10 {
+            handle.set_agent(Some(codex.clone()));
+            let deadline = Instant::now() + Duration::from_millis(150);
+            while Instant::now() < deadline {
+                if handle
+                    .meta
+                    .lock()
+                    .agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.id == "codex")
+                {
+                    observed_codex = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            if observed_codex {
+                break;
+            }
+        }
+        assert!(observed_codex, "the typed agent was never applied");
+        assert!(
+            wait_for_agent(&handle, Some("claude"), Duration::from_secs(4)),
+            "the process tree did not reassert the running agent"
         );
 
         assert!(

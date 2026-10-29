@@ -202,5 +202,17 @@ async fn control_exec_shares_the_connection() {
     assert!(output.stdout_text().contains("exec-ok"));
     assert!(output.stderr_text().contains("exec-err"));
     assert!(!output.timed_out);
+
+    // The stub server has no process tree, so the probe must stay
+    // Unavailable rather than claiming the pane has no agent.
+    let probe = session
+        .control
+        .probe_agent(
+            &cob_agent::resolve_registry(&[], &[]),
+            Duration::from_secs(5),
+            4096,
+        )
+        .await;
+    assert_eq!(probe, cob_agent::ProcessProbe::Unavailable);
     let _ = session.terminal;
 }

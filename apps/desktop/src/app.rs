@@ -10,8 +10,8 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use cob_agent::{
-    AgentDefinition, AgentHealth, AgentView, DiscoveryOptions, SessionStatus, ShellKind,
-    discover_local, resolve_registry, tokenize_args, validate_definition,
+    AgentDefinition, AgentHealth, AgentView, DiscoveryOptions, ProcessProbe, RegistryAgent,
+    SessionStatus, ShellKind, discover_local, resolve_registry, tokenize_args, validate_definition,
 };
 use cob_config::{
     AppSettings, AutoSaveMode, ExplorerSortOrder, Language, PostCommitCommand, ShellPrompt,
@@ -3566,6 +3566,8 @@ impl CobDeckApp {
         let view = cx.new(|cx| TerminalView::new(handle.clone(), cx));
         let pane_id = self.next_id("p");
         let remote_control = control.clone();
+        let registry = resolve_registry(&self.settings.agents, &self.settings.disabled_agents);
+        Self::spawn_remote_agent_watch(handle.clone(), remote_control.clone(), registry);
         self.panes.insert(
             pane_id.clone(),
             PaneRuntime {
@@ -3588,6 +3590,72 @@ impl CobDeckApp {
         self.focus_pending = Some(pane_id.clone());
         self.error = None;
         self.start_remote_workspace(pane_id, remote_control, cx);
+    }
+
+    /// Probe the remote process tree so an agent started through a wrapper, a
+    /// restored layout or a renamed binary still gets attributed. Windows
+    /// ConPTY and SSH share the same matching rules; only the enumeration
+    /// differs (`ps` here, Toolhelp/`/proc` locally).
+    ///
+    /// The task holds a weak session so closing the pane stops the probe as
+    /// soon as the runtime handle is released.
+    fn spawn_remote_agent_watch(
+        session: Arc<SessionHandle>,
+        control: SshControl,
+        registry: Vec<RegistryAgent>,
+    ) {
+        let weak = Arc::downgrade(&session);
+        drop(session);
+        runtime::runtime().spawn(async move {
+            // Only clear a badge this probe published; a typed command or the
+            // screen manifest may own the current agent.
+            let mut announced: Option<String> = None;
+            loop {
+                // Check ownership before probing: an `Unavailable` result does
+                // not upgrade the weak handle, and without this check the task
+                // (and its SSH connection clone) would outlive the pane.
+                if weak.strong_count() == 0 {
+                    break;
+                }
+                if !control.is_connected().await {
+                    break;
+                }
+                match control
+                    .probe_agent(&registry, Duration::from_secs(4), 512 * 1024)
+                    .await
+                {
+                    ProcessProbe::Snapshot(Some(found)) => {
+                        let Some(handle) = weak.upgrade() else {
+                            break;
+                        };
+                        if announced.as_deref() != Some(found.agent.id.as_str()) {
+                            log::debug!(
+                                "ssh pane: agent {} attributed from remote process {} (pid {})",
+                                found.agent.id,
+                                found.name,
+                                found.pid
+                            );
+                        }
+                        // Re-assert every probe; the actor ignores a same-id
+                        // update, and this corrects a line editor that saw an
+                        // agent name typed into the running agent's prompt.
+                        announced = Some(found.agent.id.clone());
+                        handle.set_agent_from_process(Some(found.agent));
+                    }
+                    ProcessProbe::Snapshot(None) => {
+                        if announced.take().is_some() {
+                            let Some(handle) = weak.upgrade() else {
+                                break;
+                            };
+                            handle.set_agent_from_process(None);
+                        }
+                    }
+                    // A failed or truncated probe says nothing about the agent.
+                    ProcessProbe::Unavailable => {}
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
     }
 
     fn start_remote_workspace(

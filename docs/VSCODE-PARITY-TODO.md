@@ -2,7 +2,7 @@
 
 更新于 2026-10-29。产品需求见 [PRD.md](PRD.md)，已确认的产品意图与架构取舍见 [PRODUCT.md](PRODUCT.md)；本文只记录实现待办，不改变 PRD 的产品目标。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
 
-> **下一优先级（2026-10-29）**：Agent 的 SSH 远端归属 + 真实 UI 验证 + 状态诊断，见 [AGENT-STATUS.md](AGENT-STATUS.md) 的 P2–P3。本地进程树归属已完成（Windows Toolhelp + 命令行、Linux `/proc`，进程优先、命令兜底）；屏幕清单已完成 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp。
+> **下一优先级（2026-10-29）**：Agent 的真实 UI/远端验证 + 状态诊断，见 [AGENT-STATUS.md](AGENT-STATUS.md) 的 P3。本地进程树归属（Windows Toolhelp + 命令行、Linux `/proc`）和 SSH 远端 `ps` 探测均已完成，进程优先、命令兜底；屏幕清单已完成 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp。
 
 ## 2026-10-29 已修复
 
@@ -15,6 +15,7 @@
 - P8 回归：soft-wrap 连续列宽、同步状态栏 + CUP、DECSTBM 滚动区、SSH/ConPTY resize 均有测试。
 - Agent 状态：按 Herdr 的屏幕清单模型实现 `cob-agent::detect`（Claude Code / Codex），actor 每 100ms 读取可见屏幕；确认不做 token/工具历史，终端即交互区。
 - 本地 pane 的 Agent 归属：`cob-agent::process` 进程树匹配 + `cob-session` 监听线程（Windows Toolhelp/命令行，Linux `/proc`），进程优先、输入命令兜底，agent 退出后清除徽标；详见 [AGENT-STATUS.md](AGENT-STATUS.md)。
+- SSH pane 的 Agent 归属：`SshControl::probe_agent` 用 exec 通道的 `echo $$` + `ps` 定位连接 sshd 的整棵进程树，复用同一套匹配规则；探测失败保持现有徽标，pane 关闭后监听自动停止。
 
 ## P0：跨层基础
 
@@ -103,8 +104,8 @@
 - [x] **Agent 状态粒度**（已确认 2026-10-29）：**不做 token/工具调用历史**。状态来源参考 Herdr 的三层结构：启动命令识别 agent、`cob-agent::detect` 屏幕清单（Claude Code / Codex / Gemini / OpenCode / Cursor / Amp，规则含 working/blocked/idle 与 `visible_*` 证据）、OSC 7501 集成上报；可见审批 UI 覆盖非 blocked 的集成状态，Working→普通 idle 有 3 次观察的防抖。测试覆盖规则匹配、优先级、可见阻塞覆盖集成上报。
 - [x] **独立 Agent 对话/输入 pane**（已确认 2026-10-29）：**不需要**。终端 tab/分屏 + 每 pane 独立 PTY 即 PRD 的“对话交互区”；P7 的路径拖拽落点就是终端 pane。
 - [x] **本地 pane 的进程归属**（P1，2026-10-29）：Windows ConPTY 没有 Unix 前台进程组（Herdr 的 Windows beta 也明确不支持），改为扫描 pane shell 的后代进程：直接可执行名、`node`/`bun`/python 脚本宿主（包路径/脚本名）、`sh -c`/`cmd /c`/`powershell -Command` 包装；最深的匹配胜出。独立监听线程每 750ms 扫描，进程识别优先、输入命令兜底；agent 进程退出后徽标清除。Windows 用 Toolhelp + `ProcessCommandLineInformation`，Linux 用 `/proc`，macOS 暂退化为命令识别。纯规则在 `cob-agent::process`，平台枚举在 `cob-session::process`；测试覆盖包装链、误报、监听线程与 actor 端到端。
-- [ ] **SSH 远端归属**（P2，下一优先级）：远端 agent 的进程查询需要走 `SshControl::exec`（`ps -o pid,tpgid,args` 按 TTY/进程组匹配），或退化到屏幕标题特征；需处理 BusyBox `ps` 与权限限制。详见 [AGENT-STATUS.md](AGENT-STATUS.md) P2。
-- [ ] **状态诊断与真实 UI 验证**（P3）：`SessionMeta` 只读诊断字段（命中的屏幕规则、`visible_*`、回退原因）或命令面板入口；然后用真实 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 逐条核对误报，并固化为合成屏幕测试。
+- [x] **SSH 远端进程归属**（P2，2026-10-29）：`SshControl::probe_agent` 在 exec 通道执行 `echo $$; ps -axo/-eo/-A -o …`，用 exec shell 的父进程（连接 sshd）作为根，交互 shell 是它的另一个子进程；`cob-agent::identify_agent_from_ps` 复用本地匹配规则，`Unavailable` 不清除徽标。桌面每 2 秒探测一次，pane 关闭后由 `Weak` 自动停止。详见 [AGENT-STATUS.md](AGENT-STATUS.md) P2。
+- [ ] **状态诊断与真实 UI/远端验证**（P3，下一优先级）：`SessionMeta` 只读诊断字段（命中的屏幕规则、`visible_*`、回退原因）或命令面板入口；然后用真实 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 和真实 SSH 主机逐条核对误报，并固化为合成屏幕测试。
 - [ ] **更多 agent 的屏幕清单**：当前内置 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp；`aider`/`crush`/`goose` 等仍用通用启发式。继续移植 Herdr 的对应 TOML 前需按真实 UI 验证，避免误报 blocked。`osc_progress` 区域和 `prompt_box_body`/prompt marker 区域尚未实现。
 - [ ] 文件内容全屏：已支持（PRD P2 已完成），保留验收。
 - [ ] 本地布局/会话恢复：已支持 `layouts.json` / `workspace-state.json`；跨设备同步按已确认架构不做。

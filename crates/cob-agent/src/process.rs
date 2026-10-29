@@ -43,6 +43,21 @@ const SCRIPT_EXTENSIONS: &[&str] = &[
     ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".py", ".pyw", ".exe", ".cmd", ".bat", ".ps1",
 ];
 
+/// Shell probe for a remote pane. `$$` names the exec shell; its parent is the
+/// connection's sshd, which also parents the interactive shell, so the
+/// descendants of that root are exactly this pane's processes. `ps` is tried in
+/// procps, BSD and BusyBox forms.
+pub const PS_COMMAND: &str = "echo $$; ps -axo pid,ppid,args 2>/dev/null || \
+ps -eo pid,ppid,args 2>/dev/null || ps -A -o pid,ppid,args 2>/dev/null";
+
+/// Result of reading a remote process snapshot. `Unavailable` must not clear an
+/// existing badge: a missing or unparsable `ps` says nothing about the agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProcessProbe {
+    Snapshot(Option<ProcessMatch>),
+    Unavailable,
+}
+
 /// One process from a platform snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessEntry {
@@ -141,6 +156,77 @@ pub fn identify_agent(
         }
     }
     best.map(|(_, _, found)| found)
+}
+
+/// Attribute an agent from the output of [`PS_COMMAND`].
+///
+/// The snapshot is anchored at the exec shell's parent (the connection's
+/// sshd), so a stale agent under a different login session cannot leak in.
+/// Anything unexpected (no `ps` output, a missing shell or parent, no sibling
+/// session) is `Unavailable` rather than "no agent", which keeps a remote
+/// probe failure from clearing a badge.
+pub fn identify_agent_from_ps(output: &str, registry: &[RegistryAgent]) -> ProcessProbe {
+    let mut shell_pid = None;
+    let mut processes = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if shell_pid.is_none() {
+            // The `echo $$` line comes first; ignore any shell profile noise.
+            if let Ok(pid) = line.parse::<u32>() {
+                shell_pid = Some(pid);
+            }
+            continue;
+        }
+        let Some(entry) = parse_ps_line(line) else {
+            continue;
+        };
+        processes.push(entry);
+    }
+
+    let Some(shell_pid) = shell_pid else {
+        return ProcessProbe::Unavailable;
+    };
+    if processes.is_empty() {
+        return ProcessProbe::Unavailable;
+    }
+    let Some(shell) = processes.iter().find(|entry| entry.pid == shell_pid) else {
+        return ProcessProbe::Unavailable;
+    };
+    let root = shell.parent;
+    if root == 0 || !processes.iter().any(|entry| entry.pid == root) {
+        return ProcessProbe::Unavailable;
+    }
+    // The interactive shell is a sibling of the exec shell. Without one the
+    // tree layout is not the one this probe assumes (another server or a
+    // container namespace), so do not report "no agent".
+    if !processes
+        .iter()
+        .any(|entry| entry.parent == root && entry.pid != shell_pid)
+    {
+        return ProcessProbe::Unavailable;
+    }
+    ProcessProbe::Snapshot(identify_agent(root, &processes, registry))
+}
+
+fn parse_ps_line(line: &str) -> Option<ProcessEntry> {
+    let mut fields = line.split_whitespace();
+    let pid = fields.next()?.parse::<u32>().ok()?;
+    let parent = fields.next()?.parse::<u32>().ok()?;
+    let args: Vec<&str> = fields.collect();
+    let name = args
+        .first()
+        .map(|arg| last_segment(arg).to_string())
+        .unwrap_or_default();
+    let command = (!args.is_empty()).then(|| args.join(" "));
+    Some(ProcessEntry {
+        pid,
+        parent,
+        name,
+        command,
+    })
 }
 
 fn depths(root: u32, processes: &[ProcessEntry]) -> HashMap<u32, usize> {
@@ -509,6 +595,114 @@ mod tests {
         let mut found = descendant_pids(100, &processes);
         found.sort_unstable();
         assert_eq!(found, vec![200, 300]);
+    }
+
+    const REMOTE_HEADER: &str = "    PID    PPID COMMAND";
+
+    #[test]
+    fn remote_ps_snapshot_finds_the_agent_under_the_interactive_shell() {
+        let output = format!(
+            "910\n{REMOTE_HEADER}\n\
+             1 0 /sbin/init\n\
+             900 700 sshd: me@pts/0\n\
+             901 900 -bash\n\
+             910 900 bash -c echo $$; ps -eo pid,ppid,args\n\
+             920 910 ps -eo pid,ppid,args\n\
+             930 901 node /home/me/lib/node_modules/@anthropic-ai/claude-code/cli.js\n"
+        );
+        let probe = identify_agent_from_ps(&output, &registry());
+        let ProcessProbe::Snapshot(Some(found)) = probe else {
+            panic!("expected a snapshot with an agent, got {probe:?}");
+        };
+        assert_eq!(found.agent.id, "claude");
+        assert_eq!(found.pid, 930);
+        assert_eq!(found.kind, ProcessMatchKind::Wrapper);
+    }
+
+    #[test]
+    fn remote_ps_snapshot_finds_a_direct_agent_binary() {
+        let output = format!(
+            "910\n{REMOTE_HEADER}\n\
+             900 700 sshd: me@pts/1\n\
+             901 900 -zsh\n\
+             910 900 sh -c echo $$; ps\n\
+             930 901 /usr/local/bin/claude\n"
+        );
+        let process_entries = parse_remote(&output);
+        assert_eq!(process_entries.len(), 4);
+        let probe = identify_agent_from_ps(&output, &registry());
+        let ProcessProbe::Snapshot(Some(found)) = probe else {
+            panic!("expected an agent, got {probe:?}");
+        };
+        assert_eq!(found.agent.id, "claude");
+        assert_eq!(found.kind, ProcessMatchKind::Direct);
+    }
+
+    fn parse_remote(output: &str) -> Vec<ProcessEntry> {
+        output
+            .lines()
+            .filter_map(|line| parse_ps_line(line.trim()))
+            .collect()
+    }
+
+    #[test]
+    fn remote_ps_snapshot_without_a_match_reports_none() {
+        let output = format!(
+            "910\n{REMOTE_HEADER}\n\
+             900 700 sshd: me@pts/1\n\
+             901 900 -zsh\n\
+             910 900 sh -c echo $$; ps\n\
+             920 910 ps -eo pid,ppid,args\n"
+        );
+        assert_eq!(
+            identify_agent_from_ps(&output, &registry()),
+            ProcessProbe::Snapshot(None)
+        );
+    }
+
+    #[test]
+    fn remote_probe_is_unavailable_when_ps_is_missing() {
+        assert_eq!(
+            identify_agent_from_ps("910\n", &registry()),
+            ProcessProbe::Unavailable
+        );
+        assert_eq!(
+            identify_agent_from_ps("", &registry()),
+            ProcessProbe::Unavailable
+        );
+    }
+
+    #[test]
+    fn remote_probe_is_unavailable_without_a_sibling_session() {
+        // The exec shell's parent has no other child, so the interactive shell
+        // is not under this root; reporting "no agent" would be unsafe.
+        let output = format!(
+            "910\n{REMOTE_HEADER}\n\
+             900 700 sshd: me@notty\n\
+             910 900 sh -c echo $$; ps\n\
+             920 910 ps -eo pid,ppid,args\n"
+        );
+        assert_eq!(
+            identify_agent_from_ps(&output, &registry()),
+            ProcessProbe::Unavailable
+        );
+    }
+
+    #[test]
+    fn remote_probe_ignores_agents_from_another_login_session() {
+        let output = format!(
+            "910\n{REMOTE_HEADER}\n\
+             800 700 sshd: me@pts/0\n\
+             801 800 -bash\n\
+             805 801 claude\n\
+             900 700 sshd: me@trailing\n\
+             901 900 -bash\n\
+             910 900 sh -c echo $$; ps\n"
+        );
+        assert_eq!(
+            identify_agent_from_ps(&output, &registry()),
+            ProcessProbe::Snapshot(None)
+        );
     }
 
     #[test]

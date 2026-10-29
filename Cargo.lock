@@ -1048,6 +1048,7 @@ name = "cob-ssh"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cob-agent",
  "cob-session",
  "dirs 6.0.0",
  "getrandom 0.4.3",

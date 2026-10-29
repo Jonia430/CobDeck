@@ -49,29 +49,27 @@ pub(crate) fn spawn_watcher(
 }
 
 fn watch(shell_pid: u32, registry: Vec<RegistryAgent>, feed: CbSender<Feed>) {
-    let mut last: Option<Option<(u32, String)>> = None;
+    let mut last: Option<(u32, String)> = None;
     let mut missing = 0u32;
     loop {
         match scan(shell_pid, &registry) {
             Ok(Some(found)) => {
                 missing = 0;
-                let key = Some((found.pid, found.agent.id.clone()));
-                if last.as_ref() != Some(&key) {
-                    if feed.send(Feed::Agent(Some(found))).is_err() {
-                        return;
-                    }
-                    last = Some(key);
+                // Re-publish every poll, not only on change: typing another
+                // agent's name inside a running agent reaches the line editor
+                // and can misattribute the pane, so the process tree must
+                // reassert itself. The actor ignores a same-id update.
+                last = Some((found.pid, found.agent.id.clone()));
+                if feed.send(Feed::Agent(Some(found))).is_err() {
+                    return;
                 }
             }
             Ok(None) => {
                 // The shell may not be visible in the very first snapshot (or
-                // it is exiting). Publish the empty result so a stale badge
-                // clears, but keep polling briefly before giving up.
-                if last.as_ref() != Some(&None) {
-                    if feed.send(Feed::Agent(None)).is_err() {
-                        return;
-                    }
-                    last = Some(None);
+                // it is exiting). Publish the empty result once so a stale
+                // badge clears, but keep polling briefly before giving up.
+                if last.take().is_some() && feed.send(Feed::Agent(None)).is_err() {
+                    return;
                 }
                 missing += 1;
                 if missing >= MISSING_SHELL_LIMIT {
@@ -403,6 +401,14 @@ mod tests {
             found.name.eq_ignore_ascii_case("claude.exe"),
             "unexpected process {:?}",
             found.name
+        );
+
+        // The watcher re-publishes on every poll so the process tree can
+        // correct a typed command; the same agent must arrive again.
+        let repeat = updates.recv_timeout(Duration::from_secs(3));
+        assert!(
+            matches!(&repeat, Ok(Feed::Agent(Some(match_))) if match_.agent.id == "claude"),
+            "watcher did not re-publish the agent: {repeat:?}"
         );
 
         // The root shell exits when the fake agent finishes; the watcher must

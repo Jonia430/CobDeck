@@ -21,8 +21,8 @@ pub use discover::{
     find_executable, registry_from_definitions, source_label,
 };
 pub use process::{
-    ProcessEntry, ProcessMatch, ProcessMatchKind, descendant_pids, identify_agent,
-    needs_command_line,
+    PS_COMMAND, ProcessEntry, ProcessMatch, ProcessMatchKind, ProcessProbe, descendant_pids,
+    identify_agent, identify_agent_from_ps, needs_command_line,
 };
 pub use recognition::{LineEditor, is_agent_exit, recognize_command};
 pub use status::{

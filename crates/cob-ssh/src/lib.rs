@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
+use cob_agent::{PS_COMMAND, ProcessProbe, RegistryAgent, identify_agent_from_ps};
 use cob_session::{SessionHandle, spawn_stream};
 use russh::client::{self, Handle};
 use russh::keys::known_hosts;
@@ -315,6 +316,28 @@ impl SshControl {
         }
         let _ = channel.close().await;
         Ok(output)
+    }
+
+    /// Attribute an agent to the pane from the remote process tree.
+    ///
+    /// The probe runs `echo $$; ps …` on an exec channel. That shell is a child
+    /// of the connection's sshd, which also parents the interactive shell, so
+    /// the root's descendants are this pane's processes and no other login
+    /// session can leak in. `Unavailable` (missing `ps`, timeout, truncated or
+    /// unexpected tree) must leave the current badge alone.
+    pub async fn probe_agent(
+        &self,
+        registry: &[RegistryAgent],
+        timeout: Duration,
+        max_output: usize,
+    ) -> ProcessProbe {
+        let Ok(output) = self.exec(PS_COMMAND, timeout, max_output).await else {
+            return ProcessProbe::Unavailable;
+        };
+        if output.timed_out || output.rejected || output.truncated || output.stdout.is_empty() {
+            return ProcessProbe::Unavailable;
+        }
+        identify_agent_from_ps(&output.stdout_text(), registry)
     }
 
     /// Lazily open an SFTP subsystem over the shared connection.
