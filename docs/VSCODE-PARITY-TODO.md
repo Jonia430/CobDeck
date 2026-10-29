@@ -1,8 +1,8 @@
 # VS Code 对齐待办事项
 
-更新于 2026-10-29。产品需求见 [PRD.md](PRD.md)，已确认的产品意图与架构取舍见 [PRODUCT.md](PRODUCT.md)；本文只记录实现待办，不改变 PRD 的产品目标。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
+更新于 2026-10-30。产品需求见 [PRD.md](PRD.md)，已确认的产品意图与架构取舍见 [PRODUCT.md](PRODUCT.md)；本文只记录实现待办，不改变 PRD 的产品目标。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
 
-> **下一优先级（2026-10-29）**：真实 Agent UI 验证，见 [AGENT-STATUS.md](AGENT-STATUS.md) 的 P3。本地进程树归属（Windows Toolhelp + 命令行、Linux `/proc`）、SSH 远端 `ps` 探测（已在真实 Linux 主机验证）、**Explain agent state** 诊断弹窗均已完成；屏幕清单已完成 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp，但真实界面误报尚未逐条核对。
+> **优先级（2026-10-30 调整）**：**阶段一 = VS Code 对齐（功能 + 渲染性能）**，按下方 A1–A5 顺序推进；**阶段二 = shell / 终端 / Agent 打磨**（P3 真实 UI 验证、P7 剩余、P8）。Agent 归属、SSH 远端探测和诊断入口已完成并冻结，不在阶段一继续扩展。
 
 ## 2026-10-29 已修复
 
@@ -17,6 +17,48 @@
 - 本地 pane 的 Agent 归属：`cob-agent::process` 进程树匹配 + `cob-session` 监听线程（Windows Toolhelp/命令行，Linux `/proc`），进程优先、输入命令兜底，agent 退出后清除徽标；详见 [AGENT-STATUS.md](AGENT-STATUS.md)。
 - SSH pane 的 Agent 归属：`SshControl::probe_agent` 用 exec 通道的 `echo $$` + `ps` 定位连接 sshd 的整棵进程树，复用同一套匹配规则；探测失败保持现有徽标，pane 关闭后监听自动停止。
 - 状态诊断：`SessionMeta.diagnostics`（命中规则、`visible_*`、集成上报年龄、判定层）+ 命令面板 **Explain agent state** 只读弹窗，对应 Herdr 的 `agent explain`。
+
+## 2026-10-30 已完成
+
+- FILES 系统剪贴板：本地复制写入 Windows `CF_HDROP`（`DROPFILES` 头部 + UTF-16 双 NUL 列表），可直接粘贴到资源管理器/其他应用；剪切与 SSH 远程路径仍走应用内剪贴板。`apps/desktop/src/clipboard.rs` 带 DROPFILES 布局单测和一个手动剪贴板回环测试。
+- 优先级调整：阶段一先做 VS Code 对齐（A1–A5），shell/终端/Agent 打磨移到阶段二。
+
+## 执行顺序（2026-10-30）
+
+阶段一的目标是让文件 / Git / 编辑器 / 搜索达到 VS Code 对齐的功能与性能下限；shell、终端质量和 Agent 状态打磨统一放到阶段二。
+
+### 阶段一：VS Code 对齐
+
+1. **A1 FILES 功能收口**
+   - [x] Windows `CF_HDROP` 系统剪贴板：FILES 复制本地文件后可粘贴到资源管理器/其他应用；
+   - [ ] file nesting 与自定义 badge 规则；
+   - [ ] 回收站删除的真实窗口验收；100k 文件滚动/展开实测。
+2. **A2 SCM / Git 功能收口**
+   - [ ] Git 装饰 tooltip、目录聚合颜色、更细的状态优先级；
+   - [ ] worktree / timeline；
+   - [ ] 多仓库 / 多根 workspace。
+3. **A3 Editor / diff 功能边界**
+   - [ ] diff 编辑器 staged 侧 undo、错误恢复与冲突提示；
+   - [ ] 大文件 / 超长行 / 图片查看器的视口渲染、降级与内存上限；
+   - [ ] Search Editor（可选，最后做）。
+4. **A4 渲染性能（P6）**
+   - 前置：`app.rs` 机械拆分（P0 第二项），避免在 2.1 万行文件上继续堆改动；
+   - 编辑器行模型统一 + 虚拟化 → diff 行模型扁平化 + 虚拟化 → SEARCH 结果虚拟化 → 渲染隔离 → 帧预算基线。
+5. **A5 验证收口**
+   - GUI 冒烟：FILES 虚拟化拖放、内联输入 IME、搜索替换、Open Editors、目录 Git 装饰；
+   - 回收站验收、`cargo test --workspace` 全绿。
+
+### 阶段二：shell / 终端 / Agent 打磨（阶段一完成后再排）
+
+- P3 真实 Agent UI 验证（审批框、transcript viewer、窄窗口换行、`/btw`）；
+- P7 更多 agent 清单（aider/crush/goose）与缺失区域（`osc_progress`、`prompt_box_body`、prompt marker）；
+- 远端边缘环境（BusyBox `ps`、容器内 sshd、fish 登录 shell）；
+- P8 ConPTY no-pull 取舍（patch/vendor `alacritty_terminal` 或接受已知偏差）。
+
+### 支撑性工作（穿插）
+
+- `FilesService` 统一 Local/Remote：与 A1/A3 并行，避免继续扩散 `LocalFs`/`RemoteFs` 分支；
+- `app.rs` 拆分：A4 前置必做。
 
 ## P0：跨层基础
 
@@ -40,7 +82,7 @@
 - [x] Reveal in Explorer：`ExplorerState::reveal` + 自动展开祖先；`explorer.autoReveal` 可开关。
 - [ ] 文件嵌套（file nesting）与自定义 badge 规则。
 - [ ] 大仓库实测：100k 文件滚动帧率、展开耗时、选择批量操作的响应（性能基线与虚拟化见 P6）。
-- [ ] 系统剪贴板（Windows CF_HDROP）：支持从 CobDeck 复制文件到 Explorer/其他应用。
+- [x] 系统剪贴板（Windows CF_HDROP）：本地 FILES 复制（`Ctrl+C` / 右键 Copy）写入 `CF_HDROP`，可从 CobDeck 粘贴到 Explorer/其他应用；剪切与远程文件保持应用内剪贴板。DROPFILES 布局有单测，真实剪贴板回环用 `cargo test -p cobdeck system_clipboard -- --ignored` 手动验证（会替换剪贴板）。
 - [ ] 回收站删除链路真实窗口验收：自动化进程里 `trash` crate 未生成回收站条目；需在 CobDeck GUI 中删除→检查回收站→Ctrl+Z 还原。
 
 ## P2：SCM / Git
@@ -101,6 +143,8 @@
 
 架构决策见 [PRODUCT.md](PRODUCT.md) 第 3 节：放弃的是带 VT/快照/WebSocket 的自研 Linux Server，以及浏览器、REST、服务端 Agent 托管、跨设备同步。远端 Linux 仍通过 SSH 作为运行环境。终端质量（DEC 2026 / reflow）见 P8，不并入 Explorer/SCM 对齐。
 
+> 阶段二再排：本条目的剩余项不阻塞阶段一；已完成项保持不动。
+
 - [x] **文件路径拖拽到终端/Agent 输入区**（PRD P2，参考产品缺失、需自研）：FILES/GIT 拖拽到任意终端 pane 即把绝对路径插入该 shell 的输入行，多选按空格分隔并带尾部空格；SSH pane 用 POSIX 引号、远程路径拼远程根，本地 pane 用绝对路径和平台引号；拖拽只传路径，不移动/复制文件。`insert_dropped_paths` + `dropped_path_line` 有单测。
 - [x] **Agent 状态粒度**（已确认 2026-10-29）：**不做 token/工具调用历史**。状态来源参考 Herdr 的三层结构：启动命令识别 agent、`cob-agent::detect` 屏幕清单（Claude Code / Codex / Gemini / OpenCode / Cursor / Amp，规则含 working/blocked/idle 与 `visible_*` 证据）、OSC 7501 集成上报；可见审批 UI 覆盖非 blocked 的集成状态，Working→普通 idle 有 3 次观察的防抖。测试覆盖规则匹配、优先级、可见阻塞覆盖集成上报。
 - [x] **独立 Agent 对话/输入 pane**（已确认 2026-10-29）：**不需要**。终端 tab/分屏 + 每 pane 独立 PTY 即 PRD 的“对话交互区”；P7 的路径拖拽落点就是终端 pane。
@@ -116,6 +160,8 @@
 ## P8：终端质量（Ghostty 对照，非 VS Code 对齐）
 
 产品结论见 [PRODUCT.md](PRODUCT.md) 第 3.1 节：单 VT 留在原生进程；不恢复 Linux headless 终端。实现对照 Ghostty（IO 独占写网格、渲染只快照、列宽 reflow、DEC 2026），细节见 [RESIZE.md](RESIZE.md)。
+
+> 阶段二再排：终端质量不阻塞阶段一的 VS Code 对齐。
 
 - [x] **DEC 2026 synchronized output**：`vte 0.15` 本身会在 `CSI ? 2026 h/l` 之间缓冲字节，网格不会出现半帧；本次补齐宿主侧超时（`Terminal::flush_sync_if_expired` 由 actor tick 调用，等价于 alacritty event loop 的 `stop_sync`），并在会话结束时冲刷残余同步块，避免程序不发 `l` 时输出永久滞留。测试覆盖完整块、跨 `feed` 拆分与超时冲刷。
 - [x] **soft-wrap reflow**：`alacritty_terminal` 的列宽 reflow 足够保留内容；新增 `soft_wrapped_content_survives_continuous_column_changes`，用 16 条 70 字符长行穿过 9 组宽度（8–90 列），每步断言拼接后的内容与原始内容完全一致。注意：缩窄列时若光标停在满行行尾，alacritty 会把该逻辑行的前半段推进 scrollback（`display_offset = 0` 时不在视口），内容不丢，属于 alacritty 的光标锚定行为，不另做补偿。

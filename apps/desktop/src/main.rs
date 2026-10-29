@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod clipboard;
 mod find;
 mod fonts;
 mod markdown;

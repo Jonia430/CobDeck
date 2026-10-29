@@ -2456,6 +2456,11 @@ impl CobDeckApp {
                     self.file_tree.explorer.selected_paths()
                 };
                 if !paths.is_empty() {
+                    // Ctrl+X stays in-app: a CF_HDROP cut needs the private
+                    // preferred-drop-effect format to move instead of copy.
+                    if !remote && key == "c" {
+                        self.copy_local_files_to_system_clipboard(&paths, remote);
+                    }
                     self.file_clipboard = Some(FileClipboard {
                         paths,
                         cut: key == "x",
@@ -3138,6 +3143,7 @@ impl CobDeckApp {
                     false,
                     can_copy,
                     move |this, _window, cx| {
+                        this.copy_local_files_to_system_clipboard(&copy_paths, remote);
                         this.file_clipboard = Some(FileClipboard {
                             paths: copy_paths.clone(),
                             cut: false,
@@ -7970,6 +7976,25 @@ impl CobDeckApp {
             Err(error) => {
                 self.file_tree.explorer.set_error(dir, error.to_string());
             }
+        }
+    }
+
+    /// Mirror a local FILES copy into the OS clipboard as `CF_HDROP` so the
+    /// files can be pasted into Explorer or another application. Remote paths
+    /// only exist on the server, so they stay in the in-app clipboard.
+    fn copy_local_files_to_system_clipboard(&self, paths: &[String], remote: bool) {
+        if remote || paths.is_empty() {
+            return;
+        }
+        let Some(fs) = self.fs.as_ref() else {
+            return;
+        };
+        let absolute: Vec<PathBuf> = paths.iter().map(|path| fs.root().join(path)).collect();
+        if !crate::clipboard::copy_files(&absolute) {
+            log::debug!(
+                "system clipboard did not accept {} file path(s)",
+                absolute.len()
+            );
         }
     }
 
