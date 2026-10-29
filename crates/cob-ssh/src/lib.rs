@@ -88,6 +88,9 @@ struct ClientHandler {
     known_hosts_path: PathBuf,
     accept_unknown: bool,
     error: Arc<Mutex<Option<String>>>,
+    /// Non-fatal problem that the UI should show once connected, e.g. a host
+    /// key that was trusted for the session but could not be persisted.
+    warning: Arc<Mutex<Option<String>>>,
 }
 
 impl client::Handler for ClientHandler {
@@ -114,13 +117,26 @@ impl client::Handler for ClientHandler {
         ) {
             Ok(true) => Ok(true),
             Ok(false) if self.accept_unknown => {
-                known_hosts::learn_known_hosts_path(
+                // The user already accepted this key. Persisting it can fail
+                // (read-only profile, sandboxed launch, a locked file); that
+                // must not turn an explicit trust decision into a connection
+                // failure. The session proceeds and the next connection asks
+                // again.
+                if let Err(error) = known_hosts::learn_known_hosts_path(
                     &self.host,
                     self.port,
                     public_key,
                     &self.known_hosts_path,
-                )
-                .with_context(|| format!("failed to write {}", self.known_hosts_path.display()))?;
+                ) {
+                    let message = format!(
+                        "Trusted {}:{} for this session, but could not save the key to {}: {error}",
+                        self.host,
+                        self.port,
+                        self.known_hosts_path.display()
+                    );
+                    log::warn!("{message}");
+                    *self.warning.lock().await = Some(message);
+                }
                 Ok(true)
             }
             Ok(false) => {
@@ -147,6 +163,9 @@ pub struct SshSession {
     /// Peer address resolved for this connection. Used only for display, so
     /// reconnecting to the same account later keeps the `(ip)` suffix stable.
     pub remote_ip: Option<String>,
+    /// Non-fatal connection issue worth showing in the UI, such as a trusted
+    /// host key that could not be written to known_hosts.
+    pub warning: Option<String>,
 }
 
 #[derive(Clone)]
@@ -433,6 +452,7 @@ pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
         .clone()
         .unwrap_or_else(|| home.join(".ssh").join("known_hosts"));
     let error = Arc::new(Mutex::new(None));
+    let warning = Arc::new(Mutex::new(None));
 
     let handler = ClientHandler {
         host: config.host.clone(),
@@ -440,6 +460,7 @@ pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
         known_hosts_path,
         accept_unknown: config.accept_unknown_host_key,
         error: error.clone(),
+        warning: warning.clone(),
     };
     let ssh_config = Arc::new(client::Config {
         inactivity_timeout: Some(Duration::from_secs(60 * 60)),
@@ -493,6 +514,7 @@ pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
         terminal: handle,
         control,
         remote_ip,
+        warning: warning.lock().await.clone(),
     })
 }
 
@@ -637,5 +659,54 @@ mod tests {
         assert!(!output.push_stdout(b"hello", 3));
         assert_eq!(output.stdout.len(), 3);
         assert!(!output.push_stdout(b"more", 3));
+    }
+
+    /// Trusting an unknown host must not fail just because the key cannot be
+    /// persisted (read-only profile, sandboxed launch, locked file).
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn trusted_key_survives_an_unwritable_known_hosts() {
+        use russh::client::Handler as _;
+        use russh::keys::ssh_key;
+        use russh::keys::ssh_key::rand_core::UnwrapErr;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("known_hosts");
+        std::fs::write(&path, b"").expect("empty known_hosts");
+        let mut permissions = std::fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).expect("read-only");
+
+        let mut rng = UnwrapErr(getrandom::SysRng);
+        let private =
+            ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).expect("test key");
+        let key = russh::keys::PublicKeyOrCertificate::PublicKey {
+            key: private.public_key().clone(),
+            hash_alg: None,
+        };
+
+        let error = Arc::new(Mutex::new(None));
+        let warning = Arc::new(Mutex::new(None));
+        let mut handler = ClientHandler {
+            host: "example.test".into(),
+            port: 22,
+            known_hosts_path: path.clone(),
+            accept_unknown: true,
+            error: error.clone(),
+            warning: warning.clone(),
+        };
+
+        let accepted = handler.check_server_key(&key).await.expect("trusted");
+        assert!(accepted, "the connection must proceed for this session");
+        let warning = warning.lock().await.clone().expect("warning");
+        assert!(
+            warning.contains("could not save the key"),
+            "unexpected warning: {warning}"
+        );
+        assert!(error.lock().await.is_none());
+
+        let mut permissions = std::fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_readonly(false);
+        let _ = std::fs::set_permissions(&path, permissions);
     }
 }

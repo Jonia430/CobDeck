@@ -3573,6 +3573,7 @@ impl CobDeckApp {
             terminal,
             control,
             remote_ip,
+            warning,
         } = session;
         let handle = Arc::new(terminal);
         let title = self.unique_title(&handle.label);
@@ -3602,7 +3603,9 @@ impl CobDeckApp {
         self.layout
             .add_tab(TabLayout::new(tab_id, title, pane_id.clone()));
         self.focus_pending = Some(pane_id.clone());
-        self.error = None;
+        // A trusted host key that could not be persisted is reported here but
+        // does not stop the session.
+        self.error = warning;
         self.start_remote_workspace(pane_id, remote_control, cx);
     }
 

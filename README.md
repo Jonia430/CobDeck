@@ -178,7 +178,7 @@ cargo run -p cobdeck
 - 点击底部状态栏左侧 **⇄ SSH** 打开连接表单：
   - Password 或 Private key（支持 `~/.SSH/id_ed25519` 等路径，可带 passphrase）；
   - `known_hosts` 里的 host key 会正常校验；
-  - 第一次连接未知主机时，需要勾选 **Trust a new host key**，才会追加到 `~/.SSH/known_hosts`；key 变化永远拒绝；
+  - 第一次连接未知主机时，需要勾选 **Trust a new host key**，才会追加到 `~/.SSH/known_hosts`；key 变化永远拒绝；如果 `known_hosts` 不可写（只读配置、受限启动/沙箱、文件被占用），本次会话仍按已信任的 key 连接，并在界面上提示"未能保存"，下次连接会再次询问；
   - 表单顶部列出 **已保存会话**（`ssh-sessions.json`），点击即填入主机、端口、用户、认证方式和密钥路径；会话行末尾的 `(ip)` 是最近一次连接解析到的对端地址；
   - 勾选 **保存此会话（密码加密）** 后，连接成功才会写入；密码 / 私钥 passphrase 用 Windows DPAPI 按当前用户和机器加密，文件里只有密文，界面也不会回显已保存的密码；密码输入框留空时自动使用已保存的密码；取消勾选后新连接不再保存密码，但已有会话仍可从列表删除；
   - SSH Agent 认证暂未接入。

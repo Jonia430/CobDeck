@@ -25,6 +25,11 @@ fn config(temp: &std::path::Path) -> Option<SshConfig> {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(22);
+    // `COBDECK_TEST_SSH_KNOWN_HOSTS` verifies the exact file the app uses;
+    // otherwise the key is trusted into a scratch file.
+    let known_hosts_path = std::env::var_os("COBDECK_TEST_SSH_KNOWN_HOSTS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| temp.join("known_hosts"));
     Some(SshConfig {
         host,
         port,
@@ -34,7 +39,7 @@ fn config(temp: &std::path::Path) -> Option<SshConfig> {
         rows: 30,
         scrollback: 2_000,
         accept_unknown_host_key: true,
-        known_hosts_path: Some(temp.join("known_hosts")),
+        known_hosts_path: Some(known_hosts_path),
     })
 }
 
@@ -65,6 +70,9 @@ async fn probe_reads_the_real_remote_process_tree() {
     };
 
     let session = connect_session(config).await.expect("ssh connect");
+    if let Some(warning) = &session.warning {
+        eprintln!("connection warning: {warning}");
+    }
     let registry = resolve_registry(&[], &[]);
     let timeout = Duration::from_secs(8);
 

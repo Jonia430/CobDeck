@@ -1052,6 +1052,7 @@ dependencies = [
  "cob-session",
  "dirs 6.0.0",
  "getrandom 0.4.3",
+ "log",
  "russh",
  "russh-sftp",
  "tempfile",

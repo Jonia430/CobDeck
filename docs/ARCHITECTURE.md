@@ -135,7 +135,7 @@ UI 不做增量 patch，也不假设两帧之间的差异。这样即使 UI 掉�
 1. `russh::client::connect`，`ClientHandler::check_server_key` 读 `~/.ssh/known_hosts`；
    - 已知且匹配 → 接受；
    - 已知但变化 → 拒绝（`KeyChanged`）；
-   - 未知 + `accept_unknown_host_key` → 追加后接受；
+   - 未知 + `accept_unknown_host_key` → 追加后接受；追加失败（只读 profile、沙箱、文件被占用）不阻断本次连接，而是记录 warning 并通过 `SshSession::warning` 显示，下次连接重新询问；
    - 未知且未授权 → 拒绝，并给出 SHA256 指纹。
 2. 认证：password 或 private key（支持 passphrase；RSA 自动协商 hash）。
 3. `channel_open_session` → `request_pty("xterm-256color", cols, rows)` → `request_shell`。
