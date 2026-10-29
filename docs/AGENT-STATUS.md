@@ -97,15 +97,30 @@ echo $$; ps -axo pid,ppid,args 2>/dev/null || ps -eo pid,ppid,args || ps -A -o p
 | Amp | ✅ | ✅ | ✅ | ✅ | 标题规则 + approval footer |
 | aider / crush / goose 等 | ❌ | 启发式 | 启发式 | 启发式 | 后续补清单 |
 
+## 状态诊断（P3，诊断入口已完成）
+
+`SessionMeta.diagnostics: AgentDiagnostics` 是只读、不持久化的证据快照，随每次 `evaluate` 更新：
+
+| 字段 | 含义 |
+| --- | --- |
+| `has_manifest` | 当前 agent 是否有屏幕清单 |
+| `screen_rule` | 最近一次屏幕检测命中的规则 id（如 `permission_prompt`） |
+| `visible_idle/blocker/working` | 命中的规则是否代表实时可见的 UI |
+| `integration` / `integration_age_ms` | 8 秒 TTL 内的 OSC 7501 状态与年龄 |
+| `reason` | 当前状态的判定层：`starting` / `integration` / `visible_blocker` / `screen_manifest` / `idle_fallback` / `pending_idle` / `heuristic` / `exited` |
+
+命令面板（`Ctrl+K` / `Ctrl+Shift+P`）新增 **Explain agent state**：只读弹窗展示 agent（含来源 `builtin`/`user`/`process`）、状态、判定层、屏幕清单与否、命中规则、可见证据和集成上报。Esc 或 Close 关闭，不改变终端或编辑器状态。这对应 Herdr 的 `agent explain`，但只暴露证据，不暴露规则表。
+
+测试：`diagnostics_explain_a_screen_rule`、`diagnostics_explain_the_visible_blocker_override`、`diagnostics_explain_the_generic_heuristic`。
+
 ## 已知缺口（按优先级）
 
-1. **真实 UI/远端验证**：规则从 Herdr 清单重写，本地进程归属和远端 `ps` 探测都只做过合成测试，尚未在真实 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 上逐个核对误报。需要采集真实屏幕（含审批框、transcript viewer、窄窗口换行）和真实 SSH 主机上的进程树后调整。
-2. **诊断入口**：没有 Herdr `agent explain` 等价物；匹配到哪条规则、visible 标志、是否回退都不可见。建议在 `SessionMeta` 增加只读诊断字段或命令面板入口。
-3. **缺失区域**：`osc_progress`（OSC 9;4）、`prompt_box_body`、`after_last_prompt_marker` / `before_current_prompt_marker`、`last_non_empty_above_prompt_box` 未实现；相关规则目前用 `whole_recent` / `bottom_non_empty_lines` 近似。
-4. **清单加载**：规则内置在 Rust 中，没有 Herdr 的本地覆盖 / 远程清单更新 / `min_engine_version` 校验。需要时再实现 TOML 加载。
-5. **非 Windows 本地归属**：Linux 已按 `/proc` 实现；macOS 暂不枚举进程，退化为命令识别。
-6. **进程树归属的固有限制**：没有前台进程组时，后代扫描无法区分“当前前台”和“同 shell 下仍在运行的旧 agent 进程”。Herdr 的 Windows 版有同样限制。
-7. **远端 shell 覆盖**：SSH 探测要求登录 shell 支持 `$$`（fish 不支持）且 sshd 采用每通道 fork 的常见布局；不满足时安全退化为命令识别。
+1. **真实 UI/远端验证**：规则从 Herdr 清单重写，本地进程归属和远端 `ps` 探测都只做过合成测试，尚未在真实 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 上逐个核对误报。需要采集真实屏幕（含审批框、transcript viewer、窄窗口换行）和真实 SSH 主机上的进程树后调整；诊断弹窗就是为这一步准备的观察工具。
+2. **缺失区域**：`osc_progress`（OSC 9;4）、`prompt_box_body`、`after_last_prompt_marker` / `before_current_prompt_marker`、`last_non_empty_above_prompt_box` 未实现；相关规则目前用 `whole_recent` / `bottom_non_empty_lines` 近似。
+3. **清单加载**：规则内置在 Rust 中，没有 Herdr 的本地覆盖 / 远程清单更新 / `min_engine_version` 校验。需要时再实现 TOML 加载。
+4. **非 Windows 本地归属**：Linux 已按 `/proc` 实现；macOS 暂不枚举进程，退化为命令识别。
+5. **进程树归属的固有限制**：没有前台进程组时，后代扫描无法区分“当前前台”和“同 shell 下仍在运行的旧 agent 进程”。Herdr 的 Windows 版有同样限制。
+6. **远端 shell 覆盖**：SSH 探测要求登录 shell 支持 `$$`（fish 不支持）且 sshd 采用每通道 fork 的常见布局；不满足时安全退化为命令识别。
 
 ## 下一步计划
 
@@ -122,11 +137,12 @@ echo $$; ps -axo pid,ppid,args 2>/dev/null || ps -eo pid,ppid,args || ps -A -o p
 - 桌面端每个 SSH pane 每 2 秒探测一次，只清除自己发布过的 agent；pane 关闭后任务因 `Weak` 失效自动退出。
 - 证据：`cob-agent` 的远端快照单测（典型布局、无匹配、缺 `ps`、缺兄弟会话、其他登录会话隔离）；`cob-ssh` e2e 验证 `probe_agent` 在无进程信息的服务器上返回 `Unavailable`。真实远端主机验证并入 P3。
 
-### P3 诊断与真实 UI 验证
+### P3 诊断与真实 UI 验证（诊断入口已完成，验证待做）
 
-- 在 `SessionMeta` 增加 `screen_rule: Option<String>`、`visible_*`、`fallback_reason`（只读、不持久化），或在命令面板加 “Explain agent state”。
-- 用真实 agent 逐条核对规则；优先验证审批框、transcript viewer、窄窗口换行、`/btw` 等边界。
-- 把误报/漏报固化为合成屏幕测试（`detect.rs` 已有测试模式）。
+- [x] `SessionMeta.diagnostics`（`AgentDiagnostics` / `StatusReason`）+ 命令面板 **Explain agent state** 只读弹窗，见上文“状态诊断”。
+- [ ] 用真实 agent 逐条核对规则；优先验证审批框、transcript viewer、窄窗口换行、`/btw` 等边界。打开诊断弹窗即可看到命中规则、可见证据与判定层。
+- [ ] 在真实 SSH 主机上核对 P2 的 `ps` 探测（不同发行版 `ps`、容器、fish 登录 shell）。
+- [ ] 把误报/漏报固化为合成屏幕测试（`detect.rs` 已有测试模式）。
 
 ### P4 清单扩展
 

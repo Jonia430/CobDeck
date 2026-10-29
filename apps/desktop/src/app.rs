@@ -1082,6 +1082,7 @@ enum PaletteCommand {
     Git,
     ConnectSsh,
     RefreshAgents,
+    ExplainAgent,
     Settings,
 }
 
@@ -1521,6 +1522,8 @@ pub struct CobDeckApp {
     palette_error: Option<String>,
     palette_generation: u64,
     palette_busy: bool,
+    /// Read-only "Explain agent state" overlay for the active pane.
+    agent_explain_open: bool,
     stored_layouts: LayoutStore,
     workspace_states: WorkspaceStateStore,
     workspace_state_path: PathBuf,
@@ -1739,6 +1742,7 @@ impl CobDeckApp {
             palette_error: None,
             palette_generation: 0,
             palette_busy: false,
+            agent_explain_open: false,
             stored_layouts,
             workspace_states,
             workspace_state_path,
@@ -1880,6 +1884,7 @@ impl CobDeckApp {
     /// case editor navigation shortcuts should leave the keys alone.
     fn modal_is_open(&self) -> bool {
         self.palette_open
+            || self.agent_explain_open
             || self.show_settings
             || self.show_ssh
             || self.rename.is_some()
@@ -2289,6 +2294,15 @@ impl CobDeckApp {
             }
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+
+        if self.agent_explain_open {
+            if key == "escape" {
+                self.agent_explain_open = false;
+                cx.notify();
+            }
+            cx.stop_propagation();
             return;
         }
 
@@ -4260,6 +4274,7 @@ impl CobDeckApp {
             PaletteCommand::Git => ("Git", "Git 面板"),
             PaletteCommand::ConnectSsh => ("Connect SSH", "连接 SSH"),
             PaletteCommand::RefreshAgents => ("Refresh agents", "刷新 Agent"),
+            PaletteCommand::ExplainAgent => ("Explain agent state", "解释 Agent 状态"),
             PaletteCommand::Settings => ("Settings", "设置"),
         };
         self.tr(en, zh)
@@ -9848,6 +9863,9 @@ impl CobDeckApp {
                 }
                 PaletteCommand::RefreshAgents => {
                     self.scan_agents(cx);
+                }
+                PaletteCommand::ExplainAgent => {
+                    self.agent_explain_open = true;
                 }
                 PaletteCommand::Settings => {
                     self.open_settings(cx);
@@ -18192,6 +18210,147 @@ impl CobDeckApp {
             .into_any_element()
     }
 
+    /// Read-only evidence for the active pane's status, mirroring Herdr's
+    /// `agent explain`. Kept in a modal so no terminal or editor state changes.
+    fn explain_agent_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let meta = self
+            .active_ids()
+            .and_then(|(_, pane)| self.panes.get(&pane))
+            .map(|pane| pane.view.read(cx).meta.clone());
+
+        let mut rows: Vec<(String, String)> = Vec::new();
+        if let Some(meta) = &meta {
+            let agent = meta
+                .agent
+                .as_ref()
+                .map(|agent| agent.name.clone())
+                .unwrap_or_else(|| self.tr("none", "无"));
+            let source = meta
+                .agent_source
+                .map(cob_agent::source_label)
+                .unwrap_or("—");
+            rows.push((self.tr("Agent", "Agent"), format!("{agent} · {source}")));
+            rows.push((self.tr("Status", "状态"), self.tr_status(meta.status)));
+            rows.push((
+                self.tr("Decided by", "判定来源"),
+                meta.diagnostics.reason.label().to_string(),
+            ));
+            rows.push((
+                self.tr("Screen manifest", "屏幕清单"),
+                if meta.diagnostics.has_manifest {
+                    self.tr("yes", "是")
+                } else {
+                    self.tr("no", "否")
+                },
+            ));
+            rows.push((
+                self.tr("Matched rule", "命中规则"),
+                meta.diagnostics.screen_rule.unwrap_or("—").to_string(),
+            ));
+            let mut visible = Vec::new();
+            if meta.diagnostics.visible_idle {
+                visible.push("idle");
+            }
+            if meta.diagnostics.visible_blocker {
+                visible.push("blocked");
+            }
+            if meta.diagnostics.visible_working {
+                visible.push("working");
+            }
+            rows.push((
+                self.tr("Visible evidence", "可见证据"),
+                if visible.is_empty() {
+                    "—".to_string()
+                } else {
+                    visible.join(", ")
+                },
+            ));
+            rows.push((
+                self.tr("Integration", "集成上报"),
+                meta.diagnostics
+                    .integration
+                    .map(|state| state.label().to_string())
+                    .unwrap_or_else(|| "—".to_string()),
+            ));
+        } else {
+            rows.push((
+                self.tr("Session", "会话"),
+                self.tr("no active pane", "没有活动窗格"),
+            ));
+        }
+
+        let title = self.tr("Agent state", "Agent 状态");
+        let hint = self.tr(
+            "Evidence only; nothing here is persisted.",
+            "仅用于诊断，不会持久化。",
+        );
+        let close = self.tr("Close", "关闭");
+
+        div()
+            .absolute()
+            .occlude()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::overlay())
+            .child(
+                div()
+                    .w(px(480.0))
+                    .rounded_lg()
+                    .bg(rgba(theme::panel()))
+                    .border_1()
+                    .border_color(rgba(theme::border_strong()))
+                    .p_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(title),
+                    )
+                    .child(div().text_xs().text_color(rgba(theme::muted())).child(hint))
+                    .children(rows.into_iter().map(|(label, value)| {
+                        div()
+                            .flex()
+                            .gap_3()
+                            .text_sm()
+                            .child(
+                                div()
+                                    .w(px(150.0))
+                                    .flex_shrink_0()
+                                    .text_color(rgba(theme::muted()))
+                                    .child(label),
+                            )
+                            .child(div().flex_1().child(value))
+                    }))
+                    .child(
+                        div().flex().justify_end().child(
+                            div()
+                                .id("close-explain-agent")
+                                .px_3()
+                                .py_1()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(rgba(theme::border_strong()))
+                                .text_sm()
+                                .text_color(rgba(theme::muted()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.agent_explain_open = false;
+                                    cx.notify();
+                                }))
+                                .child(close),
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn palette_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut rows = Vec::new();
         for (index, item) in self.palette_results.iter().take(12).enumerate() {
@@ -19338,6 +19497,9 @@ impl Render for CobDeckApp {
             .then(|| self.custom_agent_modal(cx));
         let hunk_modal = self.hunks.is_some().then(|| self.hunk_modal(cx));
         let settings_modal = self.show_settings.then(|| self.settings_modal(cx));
+        let explain_modal = self
+            .agent_explain_open
+            .then(|| self.explain_agent_modal(cx));
         let context_menu = self
             .context_menu
             .as_ref()
@@ -19442,6 +19604,7 @@ impl Render for CobDeckApp {
             .children(file_dialog_modal)
             .children(hunk_modal)
             .children(settings_modal)
+            .children(explain_modal)
             .children(custom_agent_modal)
             .children(palette_modal)
             .children(context_menu)
@@ -20422,6 +20585,11 @@ fn palette_commands(query: &str) -> Vec<PaletteItem> {
             PaletteCommand::RefreshAgents,
             "Refresh agents",
             "rescan PATH",
+        ),
+        (
+            PaletteCommand::ExplainAgent,
+            "Explain agent state",
+            "why the active pane has its status",
         ),
         (
             PaletteCommand::Settings,

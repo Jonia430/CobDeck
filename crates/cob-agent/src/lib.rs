@@ -26,6 +26,6 @@ pub use process::{
 };
 pub use recognition::{LineEditor, is_agent_exit, recognize_command};
 pub use status::{
-    ACTIVITY_BUCKETS, BLOCKED_AFTER_MS, MetaChange, OSC_STATE_TTL_MS, SessionMeta, SessionStatus,
-    StatusTracker, WAIT_WINDOW_MS, strip_ansi,
+    ACTIVITY_BUCKETS, AgentDiagnostics, BLOCKED_AFTER_MS, MetaChange, OSC_STATE_TTL_MS,
+    SessionMeta, SessionStatus, StatusReason, StatusTracker, WAIT_WINDOW_MS, strip_ansi,
 };

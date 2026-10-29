@@ -62,11 +62,14 @@ pub struct MetaChange {
     pub task: bool,
     pub agent: bool,
     pub exited: bool,
+    /// The evidence behind the status changed even if the status did not. The
+    /// UI needs this for the "Explain agent state" view.
+    pub diagnostics: bool,
 }
 
 impl MetaChange {
     pub fn changed(self) -> bool {
-        self.status || self.title || self.task || self.agent || self.exited
+        self.status || self.title || self.task || self.agent || self.exited || self.diagnostics
     }
 }
 
@@ -86,6 +89,76 @@ pub struct SessionMeta {
     pub ended_ms: Option<u64>,
     pub agent: Option<AgentRef>,
     pub agent_source: Option<AgentSource>,
+    /// Read-only evidence for the current status. Never persisted; surfaced by
+    /// the "Explain agent state" command.
+    pub diagnostics: AgentDiagnostics,
+}
+
+/// Which layer produced the current status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StatusReason {
+    #[default]
+    Starting,
+    /// An OSC 7501 integration report is within its TTL.
+    Integration,
+    /// A live approval UI overrode a non-blocked integration report.
+    VisibleBlocker,
+    /// A screen-manifest rule matched.
+    ScreenManifest,
+    /// The agent has a manifest but no rule matched; idle fallback.
+    IdleFallback,
+    /// Working is being held before a plain idle is published.
+    PendingIdle,
+    /// Output timing, wait patterns or activity (no manifest).
+    Heuristic,
+    Exited,
+}
+
+impl StatusReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Integration => "integration",
+            Self::VisibleBlocker => "visible_blocker",
+            Self::ScreenManifest => "screen_manifest",
+            Self::IdleFallback => "idle_fallback",
+            Self::PendingIdle => "pending_idle",
+            Self::Heuristic => "heuristic",
+            Self::Exited => "exited",
+        }
+    }
+}
+
+/// Evidence behind the current status, for support and for the "Explain agent
+/// state" command. Mirrors Herdr's `agent explain` without exposing internal
+/// rule tables.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentDiagnostics {
+    /// The agent has a screen manifest, so manifest rules decide its state.
+    pub has_manifest: bool,
+    /// Stable id of the rule that produced the latest screen detection.
+    pub screen_rule: Option<&'static str>,
+    pub visible_idle: bool,
+    pub visible_blocker: bool,
+    pub visible_working: bool,
+    /// Live OSC 7501 state (only while within [`OSC_STATE_TTL_MS`]).
+    pub integration: Option<SessionStatus>,
+    pub integration_age_ms: Option<u64>,
+    pub reason: StatusReason,
+}
+
+impl AgentDiagnostics {
+    /// Compare everything except the integration age, which advances on every
+    /// evaluation and must not turn into a metadata event.
+    fn same_evidence(&self, other: &Self) -> bool {
+        self.has_manifest == other.has_manifest
+            && self.screen_rule == other.screen_rule
+            && self.visible_idle == other.visible_idle
+            && self.visible_blocker == other.visible_blocker
+            && self.visible_working == other.visible_working
+            && self.integration == other.integration
+            && self.reason == other.reason
+    }
 }
 
 impl SessionMeta {
@@ -128,6 +201,7 @@ pub struct StatusTracker {
     /// flash "idle" before the final output settles.
     pending_idle_since: Option<u64>,
     pending_idle_confirmations: u8,
+    diagnostics: AgentDiagnostics,
 }
 
 impl StatusTracker {
@@ -157,6 +231,7 @@ impl StatusTracker {
             screen_detection: None,
             pending_idle_since: None,
             pending_idle_confirmations: 0,
+            diagnostics: AgentDiagnostics::default(),
         }
     }
 
@@ -207,6 +282,7 @@ impl StatusTracker {
             }
         }
 
+        let before_diagnostics = self.diagnostics.clone();
         self.evaluate(now_ms);
         MetaChange {
             status: before != self.status,
@@ -214,6 +290,7 @@ impl StatusTracker {
             task: before_task != self.task,
             agent: false,
             exited: false,
+            diagnostics: !before_diagnostics.same_evidence(&self.diagnostics),
         }
     }
 
@@ -223,9 +300,11 @@ impl StatusTracker {
             return MetaChange::default();
         }
         self.shift_activity(now_ms);
+        let before_diagnostics = self.diagnostics.clone();
         self.evaluate(now_ms);
         MetaChange {
             status: before != self.status,
+            diagnostics: !before_diagnostics.same_evidence(&self.diagnostics),
             ..MetaChange::default()
         }
     }
@@ -250,11 +329,32 @@ impl StatusTracker {
         if self.hold_plain_idle(&detection, now_ms) {
             return MetaChange::default();
         }
+        let before_diagnostics = self.diagnostics.clone();
+        self.record_detection(&detection);
         self.screen_detection = detection;
         self.evaluate(now_ms);
         MetaChange {
             status: before != self.status,
+            diagnostics: !before_diagnostics.same_evidence(&self.diagnostics),
             ..MetaChange::default()
+        }
+    }
+
+    fn record_detection(&mut self, detection: &Option<ScreenDetection>) {
+        self.diagnostics.has_manifest = self.screen_profile;
+        match detection {
+            Some(detection) => {
+                self.diagnostics.screen_rule = Some(detection.rule);
+                self.diagnostics.visible_idle = detection.visible_idle;
+                self.diagnostics.visible_blocker = detection.visible_blocker;
+                self.diagnostics.visible_working = detection.visible_working;
+            }
+            None => {
+                self.diagnostics.screen_rule = None;
+                self.diagnostics.visible_idle = false;
+                self.diagnostics.visible_blocker = false;
+                self.diagnostics.visible_working = false;
+            }
         }
     }
 
@@ -326,6 +426,9 @@ impl StatusTracker {
         };
         self.status_since_ms = now_ms;
         self.waiting = false;
+        self.diagnostics.reason = StatusReason::Exited;
+        self.diagnostics.integration = None;
+        self.diagnostics.integration_age_ms = None;
     }
 
     pub fn rename(&mut self, name: impl Into<String>) -> MetaChange {
@@ -347,6 +450,7 @@ impl StatusTracker {
         self.screen_profile = agent
             .as_ref()
             .is_some_and(|agent| detect::has_profile(&agent.id));
+        self.record_detection(&None);
         self.screen_detection = None;
         self.pending_idle_since = None;
         self.pending_idle_confirmations = 0;
@@ -393,6 +497,7 @@ impl StatusTracker {
             ended_ms: self.ended_ms,
             agent: self.agent.clone(),
             agent_source: self.agent_source,
+            diagnostics: self.diagnostics.clone(),
         }
     }
 
@@ -403,18 +508,36 @@ impl StatusTracker {
         }
     }
 
+    fn live_integration(&self, now_ms: u64) -> Option<(SessionStatus, u64)> {
+        self.osc_state
+            .filter(|(_, at)| now_ms.saturating_sub(*at) < OSC_STATE_TTL_MS)
+    }
+
+    fn refresh_integration(&mut self, now_ms: u64) {
+        match self.live_integration(now_ms) {
+            Some((state, at)) => {
+                self.diagnostics.integration = Some(state);
+                self.diagnostics.integration_age_ms = Some(now_ms.saturating_sub(at));
+            }
+            None => {
+                self.diagnostics.integration = None;
+                self.diagnostics.integration_age_ms = None;
+            }
+        }
+    }
+
     fn evaluate(&mut self, now_ms: u64) {
         if self.ended_ms.is_some() {
             return;
         }
+        self.refresh_integration(now_ms);
         let since_start = now_ms.saturating_sub(self.started_ms);
         if self.bytes_out == 0 && since_start < 2500 {
+            self.diagnostics.reason = StatusReason::Starting;
             self.set_status(SessionStatus::Starting, now_ms);
             return;
         }
-        if let Some((state, at)) = self.osc_state
-            && now_ms.saturating_sub(at) < OSC_STATE_TTL_MS
-        {
+        if let Some((state, _)) = self.live_integration(now_ms) {
             // Herdr lets a live approval UI override a non-blocked
             // integration report; an integration that already reports
             // blocked stays blocked.
@@ -423,8 +546,10 @@ impl StatusTracker {
                 .as_ref()
                 .is_some_and(|detection| detection.visible_blocker);
             if visible_blocker && state != SessionStatus::Blocked {
+                self.diagnostics.reason = StatusReason::VisibleBlocker;
                 self.set_status(SessionStatus::Blocked, now_ms);
             } else {
+                self.diagnostics.reason = StatusReason::Integration;
                 self.set_status(state, now_ms);
             }
             return;
@@ -437,6 +562,7 @@ impl StatusTracker {
             // A pending Working -> plain-idle confirmation holds across the
             // actor's 8ms ticks; only `observe_screen` can release it.
             if self.pending_idle_since.is_some() {
+                self.diagnostics.reason = StatusReason::PendingIdle;
                 self.set_status(SessionStatus::Working, now_ms);
                 return;
             }
@@ -451,6 +577,7 @@ impl StatusTracker {
                         ScreenState::Skip => None,
                     };
                     if let Some(status) = status {
+                        self.diagnostics.reason = StatusReason::ScreenManifest;
                         self.set_status(status, now_ms);
                     }
                     return;
@@ -461,11 +588,13 @@ impl StatusTracker {
                     if self.status == SessionStatus::Starting && since_start < 3000 {
                         return;
                     }
+                    self.diagnostics.reason = StatusReason::IdleFallback;
                     self.set_status(SessionStatus::Idle, now_ms);
                     return;
                 }
             }
         }
+        self.diagnostics.reason = StatusReason::Heuristic;
         if since_output < 2200 {
             self.set_status(SessionStatus::Working, now_ms);
             return;
@@ -752,6 +881,83 @@ mod tests {
 
         tracker.observe_screen(&screen(&["──────────", "❯ ", "──────────"]), 1200);
         assert_eq!(tracker.snapshot().status, SessionStatus::Idle);
+    }
+
+    #[test]
+    fn diagnostics_explain_a_screen_rule() {
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.set_agent(Some(claude_agent()), None);
+        tracker.feed(b"booting", 1000);
+        tracker.observe_screen(
+            &screen(&["Do you want to proceed?", "❯ 1. Yes", "  2. No"]),
+            1100,
+        );
+        let meta = tracker.snapshot();
+        assert_eq!(meta.status, SessionStatus::Blocked);
+        assert!(meta.diagnostics.has_manifest);
+        assert_eq!(meta.diagnostics.reason, StatusReason::ScreenManifest);
+        assert_eq!(meta.diagnostics.screen_rule, Some("permission_prompt"));
+        assert!(meta.diagnostics.visible_blocker);
+        assert!(meta.diagnostics.integration.is_none());
+    }
+
+    #[test]
+    fn diagnostics_explain_the_visible_blocker_override() {
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.set_agent(Some(claude_agent()), None);
+        tracker.feed(b"booting", 1000);
+        tracker.observe_screen(
+            &screen(&["Do you want to proceed?", "❯ 1. Yes", "  2. No"]),
+            1100,
+        );
+        tracker.feed(b"\x1b]7501;{\"state\":\"working\"}\x07", 1200);
+        let meta = tracker.snapshot();
+        assert_eq!(meta.status, SessionStatus::Blocked);
+        assert_eq!(meta.diagnostics.reason, StatusReason::VisibleBlocker);
+        assert_eq!(
+            meta.diagnostics.integration,
+            Some(SessionStatus::Working),
+            "the live integration report stays visible as evidence"
+        );
+        assert_eq!(meta.diagnostics.integration_age_ms, Some(0));
+    }
+
+    #[test]
+    fn diagnostics_changes_are_observable_without_a_status_change() {
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.set_agent(Some(claude_agent()), None);
+        tracker.feed(b"booting", 1000);
+        tracker.observe_screen(
+            &screen(&["Do you want to proceed?", "❯ 1. Yes", "  2. No"]),
+            1100,
+        );
+        // A different blocked rule keeps the status but changes the evidence.
+        let change = tracker.observe_screen(
+            &screen(&[
+                "Pick an option",
+                "❯ A. First",
+                "  B. Second",
+                "enter to select · esc to cancel",
+            ]),
+            1200,
+        );
+        assert!(!change.status, "the status must stay blocked");
+        assert!(change.diagnostics, "the rule change must be observable");
+        assert_eq!(
+            tracker.snapshot().diagnostics.screen_rule,
+            Some("blocked_form")
+        );
+    }
+
+    #[test]
+    fn diagnostics_explain_the_generic_heuristic() {
+        let mut tracker = StatusTracker::new("shell", 0);
+        tracker.feed(b"hello", 1000);
+        let meta = tracker.snapshot();
+        assert_eq!(meta.status, SessionStatus::Working);
+        assert_eq!(meta.diagnostics.reason, StatusReason::Heuristic);
+        assert!(!meta.diagnostics.has_manifest);
+        assert!(meta.diagnostics.screen_rule.is_none());
     }
 
     #[test]
