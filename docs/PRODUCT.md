@@ -86,7 +86,7 @@ Ghostty 本身也没有会话服务端。远程用法是本机模拟器里跑 `s
 ## 5. 仍待确认 / 待办
 
 - **文件路径拖拽到终端/Agent 输入区**：已实现（FILES/GIT → 任意终端 pane，本地/远程分别解析为绝对路径并按目标 shell 引用；拖拽只传路径，不移动/复制文件）。终端 pane 就是 PRD 所说的“输入区”，不另做拖拽目标。
-- **Agent 状态粒度**（已确认 2026-10-29）：**不做 token 消耗、工具调用历史**。状态来源参考 Herdr：前台进程识别（CobDeck 目前用启动命令识别，见待办）、屏幕清单（`cob-agent::detect`，内置 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 规则）、集成上报（OSC 7501）三层；屏幕上的可见审批 UI 可覆盖非 blocked 的集成状态。
+- **Agent 状态粒度**（已确认 2026-10-29）：**不做 token 消耗、工具调用历史**。状态来源参考 Herdr：前台进程识别（CobDeck 目前用启动命令识别，见待办）、屏幕清单（`cob-agent::detect`，内置 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 规则）、集成上报（OSC 7501）三层；屏幕上的可见审批 UI 可覆盖非 blocked 的集成状态。实现与缺口见 [AGENT-STATUS.md](AGENT-STATUS.md)。
 - **独立 Agent 对话/输入 pane**（已确认 2026-10-29）：**不需要**。产品目的是执行系统命令或运行 Agent CLI，终端 tab/分屏 + 每 pane 独立 PTY 就是对话交互区；不再做专用 composer/chat pane。
 - **文件全屏**：已支持；其余 PRD P2/P3 项按本地持久化处理，跨设备同步不做。
 - **Ghostty 级终端质量**（已确认方向，不是 Explorer 对齐）：DEC 2026 同步输出、soft-wrap reflow / ConPTY 语义、高速输出 + 连续 resize 回归。架构不回到 Linux VT Server。详见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) P8 与 [RESIZE.md](RESIZE.md)。
