@@ -234,6 +234,8 @@ cargo test --workspace
 
 ## 路线图
 
+> 近期执行清单以 [docs/VSCODE-PARITY-TODO.md](docs/VSCODE-PARITY-TODO.md) 的 P0–P8 为准（含终端质量 P8）；下面是更长期的产品路线图。
+
 1. **P1 终端体验**：IME、字体缩放、可配置快捷键、编辑器选择与自动滚动。
 2. **P2 工作台细节**：可视化 known_hosts、SSH Agent、更多 Agent 元数据。
 3. **P3 远程增强**：ProxyJump、多跳、端口转发。

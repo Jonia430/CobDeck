@@ -419,9 +419,11 @@ SCM 视图：`scm.defaultViewMode=tree|list`、`scm.defaultViewSortKey=name|path
 
 ## 4. CobDeck 现状
 
+> 本节是 2026-10-28 的设计基线，用来解释后续重构的动机；其中的“现状/差距”描述的是当时状态。已完成项与当前剩余差距以 §7.1 和 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) 为准。
+
 ### 4.1 现有结构
 
-- `apps/desktop/src/app.rs`（约 15k 行）承载工作区、布局、FILES、GIT、编辑器、搜索、SSH、设置等几乎所有 UI 状态。
+- `apps/desktop/src/app.rs`（设计时约 15k 行，2026-10-29 已约 21k 行）承载工作区、布局、FILES、GIT、编辑器、搜索、SSH、设置等几乎所有 UI 状态。
 - `FileTreeState` / `FileNode` 与 `RemoteTreeState` / `RemoteNode` 是两套平行实现；`render_file_nodes` 与 `render_remote_nodes` 也是两套渲染。
 - `FileTreeState` 只有 `nodes / show_hidden / error / selected: Option<String>`；无多选、排序模式、折叠集合、watcher、Open Editors。
 - `cob-fs` 有路径校验、etag、原子写、create/rename/delete；没有 `stat`、原始字节 API、copy/move、trash、watcher。
@@ -431,9 +433,9 @@ SCM 视图：`scm.defaultViewMode=tree|list`、`scm.defaultViewSortKey=name|path
 - 编辑器 `OpenFile` 有 `text/original/etag/version`；本地保存有 etag 冲突，远程保存没有；自动保存固定 350ms；find 支持大小写/整词，不支持 regex/preserve case；没有 hot exit、外部修改检测、编码/EOL 保留。
 - 编辑器 tabs 是全局 `Vec<OpenFile>`，切换 workspace 会清空；不是按 workspace 恢复。
 
-### 4.2 主要差距
+### 4.2 设计时主要差距（2026-10-28）
 
-| 能力 | CobDeck 现状 | 目标 |
+| 能力 | 设计时状态 | 目标 |
 | --- | --- | --- |
 | 文件事件 | 本地 watcher + 合并 + 增量刷新；远程操作后刷新父目录 | `.gitignore`/exclude、远程轮询 |
 | 多选 | Ctrl/Shift 多选、批量复制/剪切/粘贴、Ctrl+A | 方向键导航、框选 |
