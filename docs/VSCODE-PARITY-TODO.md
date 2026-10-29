@@ -2,7 +2,7 @@
 
 更新于 2026-10-29。产品需求见 [PRD.md](PRD.md)，已确认的产品意图与架构取舍见 [PRODUCT.md](PRODUCT.md)；本文只记录实现待办，不改变 PRD 的产品目标。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
 
-> **下一优先级（2026-10-29）**：Agent 的真实 UI/远端验证，见 [AGENT-STATUS.md](AGENT-STATUS.md) 的 P3。本地进程树归属（Windows Toolhelp + 命令行、Linux `/proc`）、SSH 远端 `ps` 探测和 **Explain agent state** 诊断弹窗均已完成；屏幕清单已完成 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp。
+> **下一优先级（2026-10-29）**：真实 Agent UI 验证，见 [AGENT-STATUS.md](AGENT-STATUS.md) 的 P3。本地进程树归属（Windows Toolhelp + 命令行、Linux `/proc`）、SSH 远端 `ps` 探测（已在真实 Linux 主机验证）、**Explain agent state** 诊断弹窗均已完成；屏幕清单已完成 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp，但真实界面误报尚未逐条核对。
 
 ## 2026-10-29 已修复
 
@@ -107,7 +107,8 @@
 - [x] **本地 pane 的进程归属**（P1，2026-10-29）：Windows ConPTY 没有 Unix 前台进程组（Herdr 的 Windows beta 也明确不支持），改为扫描 pane shell 的后代进程：直接可执行名、`node`/`bun`/python 脚本宿主（包路径/脚本名）、`sh -c`/`cmd /c`/`powershell -Command` 包装；最深的匹配胜出。独立监听线程每 750ms 扫描，进程识别优先、输入命令兜底；agent 进程退出后徽标清除。Windows 用 Toolhelp + `ProcessCommandLineInformation`，Linux 用 `/proc`，macOS 暂退化为命令识别。纯规则在 `cob-agent::process`，平台枚举在 `cob-session::process`；测试覆盖包装链、误报、监听线程与 actor 端到端。
 - [x] **SSH 远端进程归属**（P2，2026-10-29）：`SshControl::probe_agent` 在 exec 通道执行 `echo $$; ps -axo/-eo/-A -o …`，用 exec shell 的父进程（连接 sshd）作为根，交互 shell 是它的另一个子进程；`cob-agent::identify_agent_from_ps` 复用本地匹配规则，`Unavailable` 不清除徽标。桌面每 2 秒探测一次，pane 关闭后由 `Weak` 自动停止。详见 [AGENT-STATUS.md](AGENT-STATUS.md) P2。
 - [x] **状态诊断入口**（P3，2026-10-29）：`SessionMeta.diagnostics` 暴露屏幕清单与否、命中规则、`visible_*`、集成上报状态/年龄和判定层；命令面板新增 **Explain agent state** 只读弹窗，展示 agent 来源（builtin/user/process）与上述证据。
-- [ ] **真实 UI/远端验证**（P3，下一优先级）：用真实 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 逐条核对规则（审批框、transcript viewer、窄窗口换行、`/btw`），并在真实 SSH 主机上核对 `ps` 探测；把误报/漏报固化为合成屏幕测试。
+- [x] **真实 SSH 主机验证**（P3，2026-10-29）：Alibaba Cloud Linux 8 + OpenSSH + procps-ng 3.3.15 上验证了 `Snapshot(None)` 基线、改名 `claude` 进程的 `Direct` 归属和退出后清除；固化为 `crates/cob-ssh/tests/remote_probe_e2e.rs`（opt-in，凭据只从环境变量读取）。BusyBox/容器/fish 仍待测。
+- [ ] **真实 Agent UI 验证**（P3，下一优先级）：用真实 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 逐条核对规则（审批框、transcript viewer、窄窗口换行、`/btw`）；把误报/漏报固化为合成屏幕测试。
 - [ ] **更多 agent 的屏幕清单**：当前内置 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp；`aider`/`crush`/`goose` 等仍用通用启发式。继续移植 Herdr 的对应 TOML 前需按真实 UI 验证，避免误报 blocked。`osc_progress` 区域和 `prompt_box_body`/prompt marker 区域尚未实现。
 - [ ] 文件内容全屏：已支持（PRD P2 已完成），保留验收。
 - [ ] 本地布局/会话恢复：已支持 `layouts.json` / `workspace-state.json`；跨设备同步按已确认架构不做。

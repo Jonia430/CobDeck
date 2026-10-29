@@ -68,11 +68,18 @@ echo $$; ps -axo pid,ppid,args 2>/dev/null || ps -eo pid,ppid,args || ps -A -o p
 - `apps/desktop/src/app.rs` 每 2 秒探测一次，每次都重新上报匹配结果（actor 对相同 id 无操作），以纠正输入命令造成的误判；只清除本探测器发布过的 agent。任务持有 `Weak<SessionHandle>` 并在每轮检查，pane 关闭后自动停止，不会拖住 SSH 连接。
 - `SshControl::probe_agent` 复用现有 exec 通道；每次探测是一次独立 channel，受连接上 6 个通道的信号量约束。
 
+真实主机验证（2026-10-29）：
+
+- 主机：Alibaba Cloud Linux 8（kernel 5.10），OpenSSH，`procps-ng 3.3.15`。
+- 无 agent 时返回 `Snapshot(None)`，证实“exec shell 的父进程即连接 sshd、交互 shell 是其兄弟”的布局在真实 sshd 上成立。
+- 把一个改名的 `sleep` 放到 `/tmp/cobdeck-probe/claude` 并后台启动后，探测返回 `Direct` 归属（pid 正确）；`pkill` 后回到 `Snapshot(None)`。
+- 该流程固化为 opt-in 测试 `crates/cob-ssh/tests/remote_probe_e2e.rs`，缺少 `COBDECK_TEST_SSH_*` 环境变量时自动忽略；凭据只从环境变量读取，不写入仓库或日志，测试结束会清理临时文件。
+
 已知限制：
 
 - 远端登录 shell 必须是支持 `$$` 的 POSIX 家族（sh/bash/dash/zsh/ksh/csh）；**fish** 会探测失败并退化为命令识别。
 - 依赖 OpenSSH/Dropbear 的“每通道 fork 子进程、父进程是连接 sshd”布局；容器或异常的 sshd 包装会让兄弟检查失败，从而返回 `Unavailable`（安全退化，但不归属）。
-- 尚未用真实远端主机逐项验证（列入 P3）；合成 `ps` 快照的单测覆盖了典型布局、无匹配、缺 `ps`、缺兄弟会话和其他登录会话隔离。
+- 真实主机只验证了 procps-ng 分支；BusyBox `ps`、容器内 sshd、fish 登录 shell 仍未实测。合成 `ps` 快照的单测覆盖了典型布局、无匹配、缺 `ps`、缺兄弟会话和其他登录会话隔离。
 
 ## 判定顺序
 
@@ -115,7 +122,7 @@ echo $$; ps -axo pid,ppid,args 2>/dev/null || ps -eo pid,ppid,args || ps -A -o p
 
 ## 已知缺口（按优先级）
 
-1. **真实 UI/远端验证**：规则从 Herdr 清单重写，本地进程归属和远端 `ps` 探测都只做过合成测试，尚未在真实 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 上逐个核对误报。需要采集真实屏幕（含审批框、transcript viewer、窄窗口换行）和真实 SSH 主机上的进程树后调整；诊断弹窗就是为这一步准备的观察工具。
+1. **真实 Agent UI 验证**：远端 `ps` 探测已在真实主机上验证（见 P2），但屏幕规则从 Herdr 清单重写，尚未在真实 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 上逐个核对误报。需要采集真实屏幕（含审批框、transcript viewer、窄窗口换行）后调整；诊断弹窗就是为这一步准备的观察工具。BusyBox `ps`、容器内 sshd、fish 登录 shell 仍未实测。
 2. **缺失区域**：`osc_progress`（OSC 9;4）、`prompt_box_body`、`after_last_prompt_marker` / `before_current_prompt_marker`、`last_non_empty_above_prompt_box` 未实现；相关规则目前用 `whole_recent` / `bottom_non_empty_lines` 近似。
 3. **清单加载**：规则内置在 Rust 中，没有 Herdr 的本地覆盖 / 远程清单更新 / `min_engine_version` 校验。需要时再实现 TOML 加载。
 4. **非 Windows 本地归属**：Linux 已按 `/proc` 实现；macOS 暂不枚举进程，退化为命令识别。
@@ -141,7 +148,7 @@ echo $$; ps -axo pid,ppid,args 2>/dev/null || ps -eo pid,ppid,args || ps -A -o p
 
 - [x] `SessionMeta.diagnostics`（`AgentDiagnostics` / `StatusReason`）+ 命令面板 **Explain agent state** 只读弹窗，见上文“状态诊断”。
 - [ ] 用真实 agent 逐条核对规则；优先验证审批框、transcript viewer、窄窗口换行、`/btw` 等边界。打开诊断弹窗即可看到命中规则、可见证据与判定层。
-- [ ] 在真实 SSH 主机上核对 P2 的 `ps` 探测（不同发行版 `ps`、容器、fish 登录 shell）。
+- [x] 在真实 SSH 主机上核对 P2 的 `ps` 探测（Alibaba Cloud Linux 8 + procps-ng，见 P2 的“真实主机验证”）；BusyBox `ps`、容器、fish 登录 shell 仍待测。
 - [ ] 把误报/漏报固化为合成屏幕测试（`detect.rs` 已有测试模式）。
 
 ### P4 清单扩展
