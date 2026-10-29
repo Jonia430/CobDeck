@@ -29,7 +29,7 @@
 
 已确认放弃：
 
-- Linux Server 进程；
+- **带 VT / ANSI 快照 / WebSocket 的自研 Linux Server**（见下方 2026-10-29 复评）；
 - 浏览器 / 桌面壳前端；
 - WebSocket + REST 服务端通信；
 - 服务端 Agent 进程管理、状态聚合与崩溃恢复；
@@ -51,6 +51,20 @@
 - 用户的远程环境已经提供 SSH，无需再部署服务端；
 - 减少运行时（无 Node/浏览器/WebView）和部署面。
 
+### 3.1 复评：Linux Server 与 Ghostty 级终端（2026-10-29）
+
+对照目标是 Ghostty：窗口尺寸连续变化、AI CLI 仍在高速输出时，画面不重复、不错位、不因快照重放变乱。对照实现是 Ghostty 源码（单份 `Terminal`、IO 线程独占写网格、渲染线程短拷贝后 GPU 绘制、列宽变化做 soft-wrap reflow、支持 DEC 2026），不是 PRD 第 3 节的 Web+Server。
+
+**放弃的是双 VT 服务端，不是「远程不能有 Linux」。** 远程 Linux 仍是核心场景：PTY、文件系统、`git -C`、Agent CLI 都跑在那台机器上。本机通过 SSH 直连即可；远端真正需要的 PTY 服务已经是 OpenSSH，不必再部署一层自研 Server。
+
+Ghostty 本身也没有会话服务端。远程用法是本机模拟器里跑 `ssh`：字节和 window-change 过网络，**网格、reflow、绘制全在本地**。PRD 的 Linux Server（Agent 托管、headless VT、WebSocket 转发、跨设备布局）解决的是另一类产品形态；旧版把第二份 VT 放在 Server 上，才导致拖动窗口时 AI 输出交错重放。
+
+因此：
+
+- 不恢复「服务端再解析 ANSI / 序列化快照 / 前端 `reset()` 重放」；
+- 即使将来为浏览器或崩溃恢复加进程托管，Server 也只能是 dumb PTY 管道，VT 仍只在原生进程里——那只是自运维的 SSH，对「拖动不乱」没有加分；
+- 向 Ghostty 看齐走本机终端质量，见第 5 节与 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) 的 P8，不走架构回退。
+
 ## 4. PRD 映射
 
 | PRD 需求 | 当前状态 |
@@ -64,10 +78,10 @@
 | 文件列表 / Git 变更 / 点击查看 | ✅ FILES / GIT / 编辑器 |
 | 文件内容全屏 | ✅ 编辑器全屏 |
 | 文件路径拖拽到输入区 | ❌ 当前只有右键“插入路径”；FILES 拖拽是移动/复制文件 |
-| 远程 Linux 访问 | ✅ 直接 SSH |
-| 鉴权与网络安全 | ✅ SSH known_hosts + 加密凭据；无 HTTP token（服务端已放弃） |
+| 远程 Linux 访问 | ✅ 直接 SSH（远端 Linux 是运行环境，不是自研 VT 服务端） |
+| 鉴权与网络安全 | ✅ SSH known_hosts + 加密凭据；无 HTTP token（自研服务端已放弃） |
 | 跨设备布局恢复 | ⛔ 服务端同步已放弃；保留本地 `layouts.json` / `workspace-state.json` |
-| Server 端 Agent 进程管理 | ⛔ 架构变更后不适用；Agent 是终端里的 CLI 进程 |
+| Server 端 Agent 进程管理 | ⛔ 不适用；Agent 是 SSH/本地 PTY 里的 CLI 进程。放弃的是双 VT Server，不是远端机器 |
 
 ## 5. 仍待确认 / 待办
 
@@ -75,10 +89,11 @@
 - **Agent 状态粒度**：是否需要工具调用历史、token 消耗、等待确认的明细，还是当前 OSC 状态足够。
 - **独立 Agent 对话/输入 pane**：终端 tab/pane 是否已经满足 PRD 的“对话交互区”，还是需要专用输入区。
 - **文件全屏**：已支持；其余 PRD P2/P3 项按本地持久化处理，跨设备同步不做。
+- **Ghostty 级终端质量**（已确认方向，不是 Explorer 对齐）：DEC 2026 同步输出、soft-wrap reflow / ConPTY 语义、高速输出 + 连续 resize 回归。架构不回到 Linux VT Server。详见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) P8 与 [RESIZE.md](RESIZE.md)。
 
 ## 6. 重构守则（不可丢）
 
-1. **终端契约**：一个会话一个 `Terminal`，只有 actor 线程持有 VT；UI 不解析 ANSI、不重放字节、不保留第二份网格。
+1. **终端契约**：一个会话一个 `Terminal`，只有 actor 线程持有 VT；UI 不解析 ANSI、不重放字节、不保留第二份网格。远程 Linux 上不得再维护第二份 headless VT 或 ANSI 快照。
 2. **本地/远程同构**：文件、Git、搜索、编辑器、Agent 发现/启动在 SSH 下与本地行为一致；远程降级必须显式可见。
 3. **Agent 工作流优先**：多工作区、多 Agent、状态可见、远程可用，比“长得像 VS Code”更重要。VS Code 对齐是手段，不是产品目标。
 4. **路径传递低摩擦**：拖拽/插入路径到 Agent 输入区是产品差异点，不能因重构丢失。

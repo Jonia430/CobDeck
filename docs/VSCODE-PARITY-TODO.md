@@ -90,10 +90,19 @@
 
 ## P7：PRD 产品缺口（原生 + SSH）
 
-架构决策见 [PRODUCT.md](PRODUCT.md) 第 3 节：Linux Server / 浏览器 / WebSocket / REST / 服务端 Agent 管理已确认放弃，不作为待办。
+架构决策见 [PRODUCT.md](PRODUCT.md) 第 3 节：放弃的是带 VT/快照/WebSocket 的自研 Linux Server，以及浏览器、REST、服务端 Agent 托管、跨设备同步。远端 Linux 仍通过 SSH 作为运行环境。终端质量（DEC 2026 / reflow）见 P8，不并入 Explorer/SCM 对齐。
 
 - [ ] **文件路径拖拽到终端/Agent 输入区**（PRD P2，参考产品缺失、需自研）：当前只有右键“插入路径”写入终端；FILES 拖拽用于移动/复制文件，不是把路径交给 Agent。
 - [ ] **Agent 状态粒度**：确认是否需要工具调用历史、token 消耗、等待确认明细；当前只有 OSC 7501/133 + 启发式状态。
 - [ ] **独立 Agent 对话/输入 pane**：确认终端 tab/pane 是否已满足 PRD 的“对话交互区”，还是需要专用输入区。
 - [ ] 文件内容全屏：已支持（PRD P2 已完成），保留验收。
 - [ ] 本地布局/会话恢复：已支持 `layouts.json` / `workspace-state.json`；跨设备同步按已确认架构不做。
+
+## P8：终端质量（Ghostty 对照，非 VS Code 对齐）
+
+产品结论见 [PRODUCT.md](PRODUCT.md) 第 3.1 节：单 VT 留在原生进程；不恢复 Linux headless 终端。实现对照 Ghostty（IO 独占写网格、渲染只快照、列宽 reflow、DEC 2026），细节见 [RESIZE.md](RESIZE.md)。
+
+- [ ] **DEC 2026 synchronized output**：解析 `CSI ? 2026 h/l`；同步期间不发布半帧，结束后发完整 `Frame`。Claude Code 等会用它避免高速重绘撕裂。
+- [ ] **soft-wrap reflow**：对照 Ghostty 的列宽 reflow；保证连续拖动时 soft-wrap 行重折且内容不重复。评估 `alacritty_terminal` 是否足够，或需要补 wrap 元数据。
+- [ ] **ConPTY vs SSH 语义**：Windows 本地 ConPTY 自带屏缓冲，resize 不应从 scrollback 回拉行（Ghostty `resize_pull_scrollback = false`）；SSH 到 Linux 的真 PTY 可以 reflow scrollback。两边行为要分开测。
+- [ ] **回归**：在现有「编号 token 恰好一次」之外，增加 TUI/Agent 类序列（CUP + DECSTBM 状态栏 + 高速输出）与连续列宽变化；不断言与 Ghostty 像素级一致，断言不丢、不重复、同步块不拆帧。

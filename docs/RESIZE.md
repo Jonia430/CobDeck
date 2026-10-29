@@ -104,5 +104,5 @@ fn interleaved_resize_during_flood_never_duplicates() {
 ## 仍然存在的物理限制
 
 - resize 与程序收到 `SIGWINCH`/ConPTY resize 之间总有毫秒级窗口；程序在这段时间内输出的字节按旧宽度解析，属于终端语义的正常行为，不是重复。
-- `alacritty_terminal` 目前忽略 DEC 2026 synchronized output；帧节流降低了闪烁，但不等于严格同步。需要时可以加 2026 状态机并延迟发布帧。
-- 极端情况下（单行超长、宽字符跨边界），reflow 的折行位置由 VT 内核决定；测试保证的是“内容不重复/不丢失”，不是“每一行视觉上完全不变”。
+- `alacritty_terminal` 目前忽略 DEC 2026 synchronized output；帧节流降低了闪烁，但不等于严格同步。补齐计划见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) P8，产品结论见 [PRODUCT.md](PRODUCT.md) 第 3.1 节：不靠 Linux Server 解决，只在本机 VT 做 2026 状态机并延迟发布帧。
+- 极端情况下（单行超长、宽字符跨边界），reflow 的折行位置由 VT 内核决定；测试保证的是“内容不重复/不丢失”，不是“每一行视觉上完全不变”。向 Ghostty 看齐时，soft-wrap reflow 与 ConPTY「不从 scrollback 回拉」也走 P8，而不是第二份远端 VT。
