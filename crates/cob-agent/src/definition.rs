@@ -394,6 +394,9 @@ pub fn build_launch_command(definition: &AgentDefinition, kind: ShellKind) -> St
 pub enum AgentSource {
     Builtin,
     User,
+    /// The agent was attributed from the pane's live process tree rather than
+    /// from a typed command.
+    Process,
 }
 
 #[derive(Clone, Debug)]

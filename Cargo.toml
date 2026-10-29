@@ -46,6 +46,12 @@ dirs = "6.0"
 notify = "8"
 trash = "5"
 ignore = "0.4"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Wdk_System_Threading",
+] }
 
 cob-brand = { path = "crates/cob-brand" }
 cob-term = { path = "crates/cob-term" }

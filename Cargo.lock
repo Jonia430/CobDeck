@@ -1040,6 +1040,7 @@ dependencies = [
  "parking_lot",
  "portable-pty",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

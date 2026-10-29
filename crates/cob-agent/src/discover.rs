@@ -399,6 +399,7 @@ pub fn source_label(source: AgentSource) -> &'static str {
     match source {
         AgentSource::Builtin => "builtin",
         AgentSource::User => "user",
+        AgentSource::Process => "process",
     }
 }
 

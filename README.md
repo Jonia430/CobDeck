@@ -163,7 +163,7 @@ cargo run -p cobdeck
 - 底部状态栏最左侧 **⇄ SSH** 是连接入口：未连接时显示 `SSH`，当前窗格是 SSH 时显示 `user@host`；不再在侧栏放单独的连接按钮；
 - 左侧是单一 **工作区树**：一个 workspace 就是一个本地目录；`+` 添加目录，点击工作区行切换并展开，`▸` / `▾` 折叠/展开该 workspace 下的会话，`×` 移除（只结束该 workspace 的标签页和终端会话，不删除目录）。每个 workspace 有独立的 tab/窗格/会话；新建 tab、分屏和恢复的本地 shell 都从当前 workspace 根目录启动；
 - 点 `+` 打开添加工作区对话框时，会列出最近打开的 **10 个工作区路径**（`recents.json`）：本地目录直接点击即可切换；SSH 会话显示为 `user@host:/远程目录 (ip)`，用括号里的 IP 区分同名主机，有已保存凭据时点击会直接重连。同一个路径重复打开只保留一条并移到最前；
-- 工作区展开后直接列出会话，不再单独占用 **SESSIONS** 区域：每行显示状态点、会话标题和状态（`工作中` / `等待输入` / `出错`；`空闲` 只显示状态点），SSH 会话额外标记 `SSH`；点击其他 workspace 的会话会先切换 workspace。Agent 状态来自三层信号：启动命令识别、屏幕清单（Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 的 working / blocked / idle 界面）和 OSC 7501/133 集成上报；屏幕上的审批/确认界面会优先标为等待确认。不采集 token 或工具调用历史。Agent 的安装/启停/自定义在 **Settings → Agents**，不占用侧栏；
+- 工作区展开后直接列出会话，不再单独占用 **SESSIONS** 区域：每行显示状态点、会话标题和状态（`工作中` / `等待输入` / `出错`；`空闲` 只显示状态点），SSH 会话额外标记 `SSH`；点击其他 workspace 的会话会先切换 workspace。Agent 状态来自多层信号：本地 pane 的后代进程识别（含 `node`/`bun`/python 脚本宿主和 shell 包装链）、启动命令识别、屏幕清单（Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 的 working / blocked / idle 界面）和 OSC 7501/133 集成上报；进程识别优先、命令兜底，屏幕上的审批/确认界面会优先标为等待确认。不采集 token 或工具调用历史。Agent 的安装/启停/自定义在 **Settings → Agents**，不占用侧栏；
 - 右侧 **FILES** 是当前 workspace 的文件树：顶部 **OPEN EDITORS** 列出已打开文件（dirty 圆点、点击切换、`×` 关闭）；本地 workspace 用本地文件系统；选中 SSH 窗格时自动切换为远程 SFTP 文件树，支持浏览、打开文本/图片、保存回远端、新建/重命名/删除、上传、下载到 workspace；新建和重命名直接嵌入树行输入（Enter 提交、Esc 取消），文件树获得焦点后支持 `F2` 重命名、`Delete` 删除、`Ctrl+A` 全选可见行、`Ctrl+C/X/V` 复制/剪切/粘贴，以及 `Ctrl+Z` 撤销本地新建/重命名/复制/移动，Windows/Linux 上删除也能通过 `Ctrl+Z` 从系统回收站还原（macOS 没有可用的回收站还原 API），远程删除永久生效；树内可把选中行拖到目录/文件/根标题移动，按住 Ctrl/Cmd 拖为复制，目标文件夹自动展开；本地移动遇到同名文件会弹出覆盖/取消/保留两者，复制自动生成 `copy` 名称（远程移动仍按 `copy` 自动改名）；远程目录复制递归执行，非空目录删除也支持递归；FILES 只渲染可见行（虚拟化），并读取 `.gitignore`、`.git/info/exclude` 以及 Settings 里的 FILES EXCLUDE（远程应用 settings exclude，不读取远程 `.gitignore`）；从系统拖文件到窗口会复制到本地 workspace（或上传到当前远程目录）；文件树会显示 Git 状态字母（M/A/U…）；头部提供文件名过滤框、排序循环按钮和隐藏文件开关；文件树显示当前编辑器文件（`explorer.autoReveal`）；新建文件/目录、重命名、删除、插入路径、上传/下载、刷新、显示隐藏文件都在文件区域右键菜单里；GIT 面板在同一 SSH 连接上通过 `git -C` 执行远程状态/暂存/提交/分支/拉取；本地和 SSH 模式均支持这些操作；`Ctrl+Shift+E` 折叠/展开右侧栏；
 - 把 **FILES 或 GIT** 里的文件行拖到任意终端窗格，会把绝对路径插入该 shell/Agent 的输入行（多选按空格分隔；本地按平台 shell 加引号，SSH 用 POSIX 引号；远程路径拼远程根，Git 路径拼仓库根），并自动聚焦该窗格；拖拽只传路径，不移动或复制文件；
 - 右侧 **SEARCH** 是独立的内容搜索视图：输入框 + `Aa` / `ab` / `.*` / `AB` 选项、include/exclude 详情、multiline、context lines 和 maxResults；结果按文件分组并显示每文件命中数，可折叠；`F4` / `Shift+F4` 在命中之间跳转，`Enter` 打开；Replace / Replace All 在本地和远程都可用，替换后结果栏提供一步 **撤销**；搜索历史保存在当前工作区；远程 context lines 降级（grep 输出无法区分上下文行）。FILES 顶部的 **🔍 搜索框** 仍可同时搜索文件名和内容：文件名支持 VS Code 风格模糊匹配（如 `mnrs` 命中 `main.rs`），内容命中显示 `path:line` 和该行预览；`↑` / `↓` 选择、`Enter` 打开、`Esc` 清空并返回文件树；
@@ -225,7 +225,7 @@ cargo test --workspace
 - 密码加密目前只在 Windows 上使用 DPAPI；其他平台会保存会话但不会保存密码/passphrase，需要重新输入；
 - SSH Agent 认证、ProxyJump、known_hosts 可视化管理还没有；
 - Agent 状态屏幕清单目前覆盖 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp，其他 agent 使用通用启发式；不做 token 消耗/工具调用历史（已确认的产品取舍）；
-- Agent 归属依赖用户输入的启动命令，尚未做 Herdr 式的前台进程组识别，恢复会话或经脚本包装启动的 agent 可能识别不到；
+- Agent 归属：本地 pane 已按 shell 的后代进程识别（Windows ConPTY 没有 Unix 前台进程组，采用与 Herdr Windows 版相同的后代扫描，无法区分同 shell 下的旧 agent 进程）；**SSH pane 仍只依赖用户输入的启动命令**，经远端脚本包装或改名的启动方式可能识别不到；macOS 本地也暂未做进程枚举；
 - 终端搜索只覆盖可见屏幕，不跨 scrollback；
 - 终端高度增大时会从 scrollback 回拉行；本地 ConPTY 与 SSH 行为一致，尚未实现 Ghostty 的 ConPTY no-pull（`alacritty_terminal` 未暴露该策略，见 `docs/RESIZE.md`）；
 - 远程 FILES 只应用 settings exclude 与内置依赖目录，不读取远程 `.gitignore`；远程搜索的 context lines 明确降级，因为 grep 输出无法区分上下文行与命中行；

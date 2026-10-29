@@ -17,3 +17,6 @@ parking_lot.workspace = true
 log.workspace = true
 portable-pty.workspace = true
 tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

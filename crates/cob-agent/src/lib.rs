@@ -5,6 +5,7 @@
 mod definition;
 mod detect;
 mod discover;
+mod process;
 mod recognition;
 mod status;
 
@@ -18,6 +19,10 @@ pub use detect::{Screen, ScreenDetection, ScreenState, detect, has_profile};
 pub use discover::{
     AgentHealth, AgentView, DiscoveryOptions, PROBE_LIMIT, PROBE_TIMEOUT, discover_local,
     find_executable, registry_from_definitions, source_label,
+};
+pub use process::{
+    ProcessEntry, ProcessMatch, ProcessMatchKind, descendant_pids, identify_agent,
+    needs_command_line,
 };
 pub use recognition::{LineEditor, is_agent_exit, recognize_command};
 pub use status::{

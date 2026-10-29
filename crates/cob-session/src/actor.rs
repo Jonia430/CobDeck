@@ -14,8 +14,8 @@ use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_s
 use cob_term::{Frame, Terminal, TerminalOutput, encode_paste};
 
 use cob_agent::{
-    AgentRef, AgentSource, LineEditor, MetaChange, RegistryAgent, Screen, SessionMeta,
-    StatusTracker, is_agent_exit, recognize_command, resolve_registry,
+    AgentRef, AgentSource, LineEditor, MetaChange, ProcessMatch, RegistryAgent, Screen,
+    SessionMeta, StatusTracker, is_agent_exit, recognize_command, resolve_registry,
 };
 
 use crate::SessionConfig;
@@ -152,13 +152,16 @@ enum Command {
     Kill,
 }
 
-/// Bytes and lifecycle events from a transport (local PTY reader or SSH).
+/// Bytes and lifecycle events from a transport (local PTY reader or SSH), plus
+/// agent attribution from the local process watcher.
 #[derive(Debug)]
 pub enum Feed {
     Bytes(Vec<u8>),
     Eof,
     Exit(Option<i32>),
     Error(String),
+    /// `None` means the shell's process tree no longer contains an agent.
+    Agent(Option<ProcessMatch>),
 }
 
 /// Commands the session actor sends to an SSH transport task.
@@ -287,6 +290,7 @@ pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
         .slave
         .spawn_command(command)
         .map_err(|error| anyhow::anyhow!("failed to start {:?}: {error}", spec.program))?;
+    let shell_pid = child.process_id();
     drop(pair.slave);
 
     let reader = pair
@@ -303,7 +307,12 @@ pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
     let (feed_tx, feed_rx) = crossbeam_channel::unbounded();
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     spawn_reader(id, reader, feed_tx.clone());
-    spawn_waiter(id, child, feed_tx);
+    spawn_waiter(id, child, feed_tx.clone());
+
+    let registry = resolve_registry(&[], &[]);
+    if let Some(shell_pid) = shell_pid {
+        crate::process::spawn_watcher(id, shell_pid, registry.clone(), feed_tx);
+    }
 
     let backend: Box<dyn Backend> = Box::new(LocalBackend {
         writer,
@@ -311,11 +320,14 @@ pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
         killer,
     });
     spawn_actor(
-        cols,
-        rows,
-        config.scrollback,
-        spec.label,
-        SessionKind::Local,
+        ActorConfig {
+            cols,
+            rows,
+            scrollback: config.scrollback,
+            label: spec.label,
+            kind: SessionKind::Local,
+            agent_registry: registry,
+        },
         backend,
         feed_rx,
     )
@@ -338,11 +350,14 @@ pub fn spawn_stream(
         commands: command_tx,
     });
     let handle = spawn_actor(
-        cols.max(2),
-        rows.max(1),
-        scrollback,
-        label,
-        SessionKind::Ssh,
+        ActorConfig {
+            cols: cols.max(2),
+            rows: rows.max(1),
+            scrollback,
+            label,
+            kind: SessionKind::Ssh,
+            agent_registry: resolve_registry(&[], &[]),
+        },
         backend,
         feed_rx,
     )?;
@@ -355,12 +370,17 @@ pub fn spawn_stream(
     ))
 }
 
-fn spawn_actor(
+struct ActorConfig {
     cols: u16,
     rows: u16,
     scrollback: usize,
     label: String,
     kind: SessionKind,
+    agent_registry: Vec<RegistryAgent>,
+}
+
+fn spawn_actor(
+    config: ActorConfig,
     backend: Box<dyn Backend>,
     feed_rx: CbReceiver<Feed>,
 ) -> anyhow::Result<SessionHandle> {
@@ -369,11 +389,10 @@ fn spawn_actor(
     let (frames, wake) = FrameSink::new();
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
 
-    let terminal = Terminal::new(cols, rows, scrollback);
-    let tracker = StatusTracker::new(label.clone(), 0);
+    let terminal = Terminal::new(config.cols, config.rows, config.scrollback);
+    let tracker = StatusTracker::new(config.label.clone(), 0);
     let started = tracker.started_at();
     let meta = Arc::new(Mutex::new(tracker.snapshot()));
-    let agent_registry = resolve_registry(&[], &[]);
     let mut actor = Actor {
         id,
         terminal,
@@ -389,7 +408,8 @@ fn spawn_actor(
         last_meta: Instant::now() - Duration::from_secs(1),
         last_screen: Instant::now() - Duration::from_secs(1),
         line_editor: LineEditor::new(),
-        agent_registry,
+        agent_registry: config.agent_registry,
+        process_agent: None,
         auto_name: true,
     };
     actor.publish_now();
@@ -401,8 +421,8 @@ fn spawn_actor(
 
     Ok(SessionHandle {
         id,
-        label,
-        kind,
+        label: config.label,
+        kind: config.kind,
         frames,
         wake,
         events: events_rx,
@@ -466,6 +486,10 @@ struct Actor {
     last_screen: Instant,
     line_editor: LineEditor,
     agent_registry: Vec<RegistryAgent>,
+    /// Agent last attributed by the process watcher: `(pid, agent id)`. Used to
+    /// clear the badge only when the process that produced it has exited, not
+    /// when a typed command has merely not spawned yet.
+    process_agent: Option<(u32, String)>,
     auto_name: bool,
 }
 
@@ -563,6 +587,7 @@ impl Actor {
                             break;
                         }
                         Ok(Feed::Eof) => {}
+                        Ok(Feed::Agent(found)) => self.handle_process_agent(found),
                         Ok(Feed::Error(message)) => {
                             self.emit_error(message);
                             pending_exit = Some(None);
@@ -626,6 +651,53 @@ impl Actor {
             Feed::Error(message) => {
                 self.emit_error(message);
                 self.finish(None, false)
+            }
+            Feed::Agent(found) => {
+                self.handle_process_agent(found);
+                true
+            }
+        }
+    }
+
+    /// Apply the process watcher's view of the pane.
+    ///
+    /// The live process tree is the more reliable signal (it survives restored
+    /// sessions, wrappers and renamed launchers); a typed command is the
+    /// fallback and stays in place until a process confirms or replaces it.
+    fn handle_process_agent(&mut self, found: Option<ProcessMatch>) {
+        match found {
+            Some(found) => {
+                let same = self
+                    .tracker
+                    .agent()
+                    .is_some_and(|agent| agent.id == found.agent.id);
+                self.process_agent = Some((found.pid, found.agent.id.clone()));
+                if same {
+                    return;
+                }
+                log::debug!(
+                    "session {}: agent {} attributed from process {} (pid {})",
+                    self.id,
+                    found.agent.id,
+                    found.name,
+                    found.pid
+                );
+                let change = self
+                    .tracker
+                    .set_agent(Some(found.agent), Some(AgentSource::Process));
+                self.sync_meta(change, true);
+                // Turn on screen sampling for this agent immediately instead
+                // of waiting for the next poll.
+                self.observe_screen();
+            }
+            None => {
+                let Some((_, id)) = self.process_agent.take() else {
+                    return;
+                };
+                if self.tracker.agent().is_some_and(|agent| agent.id == id) {
+                    let change = self.tracker.set_agent(None, None);
+                    self.sync_meta(change, true);
+                }
             }
         }
     }
@@ -976,6 +1048,80 @@ mod tests {
             }
             assert!(expected.exists(), "PSReadLine did not write {:?}", expected);
         }
+    }
+
+    #[cfg(windows)]
+    fn wait_for_agent(handle: &SessionHandle, id: Option<&str>, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let current = handle
+                .meta
+                .lock()
+                .agent
+                .as_ref()
+                .map(|agent| agent.id.clone());
+            if current.as_deref() == id {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        false
+    }
+
+    /// An agent launched by path is invisible to command recognition; only the
+    /// live process tree can attribute it.
+    #[cfg(windows)]
+    #[test]
+    fn local_session_attributes_an_agent_from_the_process_tree() {
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("tmp")
+            .join(format!("proc-test-session-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let system = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let fake_agent = dir.join("claude.exe");
+        std::fs::copy(
+            std::path::Path::new(&system)
+                .join("System32")
+                .join("cmd.exe"),
+            &fake_agent,
+        )
+        .expect("copy cmd.exe");
+
+        let handle = spawn_local(SessionConfig {
+            program: Some("powershell.exe".to_string()),
+            args: vec!["-NoLogo".to_string(), "-NoProfile".to_string()],
+            cols: 100,
+            rows: 30,
+            ..SessionConfig::default()
+        })
+        .expect("spawn");
+        assert!(
+            wait_for_text(&handle, "PS ", Duration::from_secs(15)),
+            "PowerShell prompt did not appear"
+        );
+
+        handle.write(format!(
+            "& '{}' /c ping -n 8 127.0.0.1\r",
+            fake_agent.display()
+        ));
+        assert!(
+            wait_for_agent(&handle, Some("claude"), Duration::from_secs(6)),
+            "the process tree did not attribute the agent"
+        );
+        assert_eq!(
+            handle.meta.lock().agent_source,
+            Some(AgentSource::Process),
+            "the agent must come from the process tree, not the typed line"
+        );
+
+        assert!(
+            wait_for_agent(&handle, None, Duration::from_secs(15)),
+            "the agent badge survived the process exit"
+        );
+        handle.kill();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]

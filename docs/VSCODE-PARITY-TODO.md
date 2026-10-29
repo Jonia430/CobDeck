@@ -2,7 +2,7 @@
 
 更新于 2026-10-29。产品需求见 [PRD.md](PRD.md)，已确认的产品意图与架构取舍见 [PRODUCT.md](PRODUCT.md)；本文只记录实现待办，不改变 PRD 的产品目标。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
 
-> **下一优先级（2026-10-29）**：Agent 归属的前台进程识别 + 真实 UI 验证 + 状态诊断，见 [AGENT-STATUS.md](AGENT-STATUS.md) 的 P1–P3。屏幕清单已完成 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp；进程识别仍只靠启动命令。
+> **下一优先级（2026-10-29）**：Agent 的 SSH 远端归属 + 真实 UI 验证 + 状态诊断，见 [AGENT-STATUS.md](AGENT-STATUS.md) 的 P2–P3。本地进程树归属已完成（Windows Toolhelp + 命令行、Linux `/proc`，进程优先、命令兜底）；屏幕清单已完成 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp。
 
 ## 2026-10-29 已修复
 
@@ -14,6 +14,7 @@
 - 文件路径拖拽到终端：FILES/GIT 行可拖到任意终端 pane，插入按目标 shell 引用的绝对路径；拖拽不移动/复制文件。
 - P8 回归：soft-wrap 连续列宽、同步状态栏 + CUP、DECSTBM 滚动区、SSH/ConPTY resize 均有测试。
 - Agent 状态：按 Herdr 的屏幕清单模型实现 `cob-agent::detect`（Claude Code / Codex），actor 每 100ms 读取可见屏幕；确认不做 token/工具历史，终端即交互区。
+- 本地 pane 的 Agent 归属：`cob-agent::process` 进程树匹配 + `cob-session` 监听线程（Windows Toolhelp/命令行，Linux `/proc`），进程优先、输入命令兜底，agent 退出后清除徽标；详见 [AGENT-STATUS.md](AGENT-STATUS.md)。
 
 ## P0：跨层基础
 
@@ -101,7 +102,9 @@
 - [x] **文件路径拖拽到终端/Agent 输入区**（PRD P2，参考产品缺失、需自研）：FILES/GIT 拖拽到任意终端 pane 即把绝对路径插入该 shell 的输入行，多选按空格分隔并带尾部空格；SSH pane 用 POSIX 引号、远程路径拼远程根，本地 pane 用绝对路径和平台引号；拖拽只传路径，不移动/复制文件。`insert_dropped_paths` + `dropped_path_line` 有单测。
 - [x] **Agent 状态粒度**（已确认 2026-10-29）：**不做 token/工具调用历史**。状态来源参考 Herdr 的三层结构：启动命令识别 agent、`cob-agent::detect` 屏幕清单（Claude Code / Codex / Gemini / OpenCode / Cursor / Amp，规则含 working/blocked/idle 与 `visible_*` 证据）、OSC 7501 集成上报；可见审批 UI 覆盖非 blocked 的集成状态，Working→普通 idle 有 3 次观察的防抖。测试覆盖规则匹配、优先级、可见阻塞覆盖集成上报。
 - [x] **独立 Agent 对话/输入 pane**（已确认 2026-10-29）：**不需要**。终端 tab/分屏 + 每 pane 独立 PTY 即 PRD 的“对话交互区”；P7 的路径拖拽落点就是终端 pane。
-- [ ] **Agent 前台进程识别**（下一优先级）：Herdr 用前台进程组识别 agent（`identify_agent_in_job`，含 `node`/`bun`/python 包装器和 `argv0` 处理）。CobDeck 目前只在用户输入启动命令时识别；恢复会话、脚本包装或重命名启动的 agent 会缺少归属。计划：P1 本地 ConPTY → P2 SSH 远端 → P3 诊断与真实 UI 验证，详见 [AGENT-STATUS.md](AGENT-STATUS.md)。
+- [x] **本地 pane 的进程归属**（P1，2026-10-29）：Windows ConPTY 没有 Unix 前台进程组（Herdr 的 Windows beta 也明确不支持），改为扫描 pane shell 的后代进程：直接可执行名、`node`/`bun`/python 脚本宿主（包路径/脚本名）、`sh -c`/`cmd /c`/`powershell -Command` 包装；最深的匹配胜出。独立监听线程每 750ms 扫描，进程识别优先、输入命令兜底；agent 进程退出后徽标清除。Windows 用 Toolhelp + `ProcessCommandLineInformation`，Linux 用 `/proc`，macOS 暂退化为命令识别。纯规则在 `cob-agent::process`，平台枚举在 `cob-session::process`；测试覆盖包装链、误报、监听线程与 actor 端到端。
+- [ ] **SSH 远端归属**（P2，下一优先级）：远端 agent 的进程查询需要走 `SshControl::exec`（`ps -o pid,tpgid,args` 按 TTY/进程组匹配），或退化到屏幕标题特征；需处理 BusyBox `ps` 与权限限制。详见 [AGENT-STATUS.md](AGENT-STATUS.md) P2。
+- [ ] **状态诊断与真实 UI 验证**（P3）：`SessionMeta` 只读诊断字段（命中的屏幕规则、`visible_*`、回退原因）或命令面板入口；然后用真实 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 逐条核对误报，并固化为合成屏幕测试。
 - [ ] **更多 agent 的屏幕清单**：当前内置 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp；`aider`/`crush`/`goose` 等仍用通用启发式。继续移植 Herdr 的对应 TOML 前需按真实 UI 验证，避免误报 blocked。`osc_progress` 区域和 `prompt_box_body`/prompt marker 区域尚未实现。
 - [ ] 文件内容全屏：已支持（PRD P2 已完成），保留验收。
 - [ ] 本地布局/会话恢复：已支持 `layouts.json` / `workspace-state.json`；跨设备同步按已确认架构不做。

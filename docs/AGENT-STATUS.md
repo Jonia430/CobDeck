@@ -1,6 +1,6 @@
 # Agent 状态检测（Herdr 对齐）
 
-更新于 2026-10-29。实现位置：`crates/cob-agent/src/detect.rs`、`crates/cob-agent/src/status.rs`、`crates/cob-session/src/actor.rs`。待办汇总见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) P7。
+更新于 2026-10-29。实现位置：`crates/cob-agent/src/detect.rs`、`crates/cob-agent/src/process.rs`（进程树归属）、`crates/cob-agent/src/status.rs`、`crates/cob-session/src/process.rs`（平台枚举与监听线程）、`crates/cob-session/src/actor.rs`。待办汇总见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) P7。
 
 参考实现：Herdr v0.9.5（Apache-2.0）的 `src/detect/manifest.rs`、`src/detect/mod.rs`、`src/pane/agent_detection.rs`、`src/detect/manifests/*.toml`。本项目的规则是按这些清单重写的子集，不是原样复制；语义（大小写、门结构、优先级、回退）已按源码对齐。
 
@@ -20,6 +20,9 @@ Terminal (actor 线程，唯一 VT)
   └── 标题 ────────────────┤
                            ▼
                  StatusTracker（cob-agent，纯逻辑）
+                           ▲
+进程监听线程 750ms ─────────┘
+  └── 枚举 shell 后代 → cob-agent::identify_agent → Feed::Agent
                            ▼
               SessionMeta → SessionEvent → UI
 ```
@@ -27,6 +30,26 @@ Terminal (actor 线程，唯一 VT)
 - 屏幕采样：actor 每 `SCREEN_POLL = 100ms` 读取一次可见屏幕；`tracks_screen()` 为 false 的会话（普通 shell、无清单 agent）不读屏。
 - 不复制网格、不解析 ANSI 重放；`visible_lines` 只读**当前可见**的行，忽略 scrollback 视口偏移。
 - 屏幕清单是 UI 语义检测，不改变终端字节流，也不影响 resize/DEC 2026 契约。
+
+## Agent 归属（进程树，P1 已完成）
+
+Windows ConPTY 没有 Unix 的“前台进程组”（Herdr 的 Windows beta 也把它列为不支持），所以本地 pane 采用与 Herdr 相同的替代方案：**扫描 pane shell 的后代进程**，而不是查询前台进程组。归属优先级是“进程优先、命令兜底”：
+
+1. **进程树**（`cob-session` 的监听线程，每 `PROCESS_POLL = 750ms`）：枚举 shell 的后代，交给 `cob-agent::identify_agent`。匹配顺序是：可执行文件本身是已注册 agent → 脚本宿主（`node`/`bun`/`python`）的命令行指向 agent 包或脚本 → shell（`sh -c`/`cmd /c`/`powershell -Command`）的命令行是 agent 命令。最深的匹配胜出（最接近当前实际运行的进程），同深度取创建顺序更晚者。shell 根进程本身也参与匹配，覆盖 `exec` 替换 shell 或以 agent 作为 pane 程序的场景。
+2. **用户输入的启动命令**（Enter 时 `recognize_command`）：立即生效，作为进程树尚未可见时的兜底。
+3. 进程树确认 agent 后若该进程消失，状态栏的 agent 徽标会被清除；由命令识别得到、但进程树从未确认的 agent 不会被误清（避免刚输入 `claude` 时进程还没起来就被抹掉）。
+
+平台实现：
+
+- Windows：`CreateToolhelp32Snapshot` 枚举 PID/PPID/可执行名，对脚本宿主和 shell 用 `NtQueryInformationProcess(ProcessCommandLineInformation)` 读取完整命令行（只对需要分类的进程调用）。
+- Linux：读取 `/proc/<pid>/stat` 与 `/proc/<pid>/cmdline`。
+- macOS：暂不枚举，退化为命令识别（`platform::SUPPORTED = false`）。
+- 监听线程独立于 actor，扫描失败不会阻塞终端输出或 resize；首个快照可能看不到刚创建的 shell，因此连续 3 次（约 2.25s）缺失才停止监听。
+
+验证：
+
+- `cob-agent::process` 纯逻辑单测覆盖直接匹配、npm/Node 包路径、`cmd /c`、`sh -lc`、`echo claude` 误报、最深匹配、树外进程、根进程即 agent。
+- `cob-session` 集成测试用改名为 `claude.exe` 的 `cmd.exe` 验证 Toolhelp/命令行枚举、监听线程的启动与退出上报；actor 测试验证本地 PowerShell 会话中按路径启动的 agent 能被归属、进程退出后徽标清除。
 
 ## 判定顺序
 
@@ -53,27 +76,27 @@ Terminal (actor 线程，唯一 VT)
 
 ## 已知缺口（按优先级）
 
-1. **前台进程识别**：Herdr 用前台进程组识别 agent（`identify_agent_in_job`，处理 `node`/`bun`/python 包装器、`argv0`）。CobDeck 目前只在用户输入启动命令时识别；恢复会话、脚本包装、改名的启动方式会缺少归属。**这是下一步的主任务。**
+1. **SSH 远端归属**：本地 pane 已能按进程树归属（P1）；SSH pane 仍然是“用户输入启动命令才识别”，因为 agent 跑在远端 Linux 上，需要额外查询远端进程。
 2. **真实 UI 验证**：规则从 Herdr 清单重写，尚未在 CobDeck 里逐个跑真实 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 并核对误报。需要采集真实屏幕（含审批框、transcript viewer、窄窗口换行）后调整。
 3. **诊断入口**：没有 Herdr `agent explain` 等价物；匹配到哪条规则、visible 标志、是否回退都不可见。建议在 `SessionMeta` 增加只读诊断字段或命令面板入口。
 4. **缺失区域**：`osc_progress`（OSC 9;4）、`prompt_box_body`、`after_last_prompt_marker` / `before_current_prompt_marker`、`last_non_empty_above_prompt_box` 未实现；相关规则目前用 `whole_recent` / `bottom_non_empty_lines` 近似。
 5. **清单加载**：规则内置在 Rust 中，没有 Herdr 的本地覆盖 / 远程清单更新 / `min_engine_version` 校验。需要时再实现 TOML 加载。
-6. **SSH 远端进程识别**：Herdr 是本地多路复用器；CobDeck 的 Agent 在远端 Linux 上，进程探测需要通过 SSH 控制通道查询远端 TTY/进程组，成本更高。
+6. **非 Windows 本地归属**：Linux 已按 `/proc` 实现；macOS 暂不枚举进程，退化为命令识别。
+7. **进程树归属的固有限制**：没有前台进程组时，后代扫描无法区分“当前前台”和“同 shell 下仍在运行的旧 agent 进程”。Herdr 的 Windows 版有同样限制。
 
 ## 下一步计划
 
-### P1 本地 ConPTY 前台进程识别
+### P1 本地 ConPTY 进程归属（已完成，2026-10-29）
 
-- 从 `portable-pty` 取得 shell 子进程 PID；参考 Herdr `src/platform/windows.rs` 的 foreground job/process 实现，枚举前台进程组。
-- 把进程名 + argv 归一化成 `AgentRef`：直接匹配、`node`/`bun`/python 包装脚本、`argv0`；与现有 `recognize_command` 形成“进程优先、命令兜底”。
-- 验收：`claude`、`codex`、`npm exec claude`、`node .../agent.js` 在 `AgentRef` 上得到同一 id；普通 shell 不误判。
-- 纯逻辑（进程名归一化）放 `cob-agent`，平台枚举放 `cob-session`/平台层，保持现有分层。
+- 已从 `portable-pty` 取得 shell 子进程 PID，由独立监听线程每 750ms 扫描后代；Windows 用 Toolhelp + `ProcessCommandLineInformation`，Linux 用 `/proc`。
+- 匹配规则在 `cob-agent::process`：直接可执行名、`node`/`bun`/`python` 脚本宿主（包路径/脚本名）、`sh -c`/`cmd /c`/`powershell -Command` 包装；与 `recognize_command` 形成“进程优先、命令兜底”。
+- 验收证据见上文“验证”：改名 `claude.exe` 集成测试、本地 PowerShell 按路径启动 agent 的 actor 测试。
 
 ### P2 SSH 远端归属
 
 - 方案 A：通过 `SshControl::exec` 查询远端 `ps -o pid,tpgid,args`，按 TTY/进程组匹配；需要考虑 `ps` 不可用（BusyBox）和权限。
 - 方案 B：远端没有可靠进程信息时，用屏幕标题/特征做归属回退（例如 Claude 的 `✳` / 旋转标题）。
-- 先做本地 P1，再决定 A/B；README 明确远端限制。
+- 仍需在 README 明确远端限制。
 
 ### P3 诊断与真实 UI 验证
 

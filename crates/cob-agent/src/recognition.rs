@@ -112,7 +112,13 @@ pub fn recognize_command(line: &str, registry: &[RegistryAgent]) -> Option<Agent
 fn recognize_segment(segment: &str, registry: &[RegistryAgent]) -> Option<AgentRef> {
     let tokens = tokenize_args(segment);
     let candidate = executable_token(&tokens)?;
-    let raw = candidate.to_ascii_lowercase();
+    match_executable(registry, &candidate)
+}
+
+/// Match a bare executable name or path against the registry. Shared with
+/// process-tree detection, which sees the same names but from the OS.
+pub(crate) fn match_executable(registry: &[RegistryAgent], token: &str) -> Option<AgentRef> {
+    let raw = token.to_ascii_lowercase();
     let base = basename(&raw);
     registry
         .iter()
