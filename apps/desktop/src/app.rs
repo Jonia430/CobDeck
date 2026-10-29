@@ -1337,6 +1337,9 @@ struct DragGhost;
 #[derive(Clone, Debug)]
 struct FileDrag {
     remote: bool,
+    /// Absolute root the paths are relative to (workspace root or Git repo
+    /// root), so a drop can build a path even outside the pane's workspace.
+    root: String,
     paths: Vec<String>,
     label: String,
 }
@@ -8950,11 +8953,7 @@ impl CobDeckApp {
         let Some(text) = abs.to_str() else {
             return;
         };
-        let shell = if cfg!(windows) {
-            ShellKind::PowerShell
-        } else {
-            ShellKind::Posix
-        };
+        let shell = local_shell_kind();
         let quoted = cob_agent::quote_shell_token(text, shell);
         if let Some((_, pane_id)) = self.active_ids() {
             if let Some(pane) = self.panes.get(&pane_id) {
@@ -8963,6 +8962,46 @@ impl CobDeckApp {
                 }
             }
         }
+        cx.notify();
+    }
+
+    /// Drop file paths into a pane's shell input.
+    ///
+    /// Dropping from FILES/GIT onto a terminal is a path hand-off to the
+    /// shell/agent, so it never moves or copies the files themselves. The drag
+    /// carries the absolute root it came from (workspace or Git repo), so the
+    /// inserted path stays correct even when the pane belongs to another
+    /// checkout; quoting follows the target pane (POSIX for SSH).
+    fn insert_dropped_paths(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        drag: FileDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if drag.paths.is_empty() {
+            return;
+        }
+        let Some(pane) = self.panes.get(pane_id) else {
+            return;
+        };
+        if drag.root.is_empty() {
+            return;
+        }
+        let ssh = pane.kind == SessionKind::Ssh;
+        let session = pane.session.clone();
+
+        let line = dropped_path_line(&drag.paths, &drag.root, drag.remote, shell_kind_for(ssh));
+        if line.is_empty() {
+            return;
+        }
+
+        self.activate_pane(tab_id, pane_id, window, cx);
+        if let Some(pane) = self.panes.get(pane_id) {
+            pane.view.read(cx).focus(window);
+        }
+        session.write(line);
         cx.notify();
     }
 
@@ -11242,8 +11281,17 @@ impl CobDeckApp {
         } else {
             format!("{} {}", drag_paths.len(), self.tr("items", "项"))
         };
+        let drag_root = if remote {
+            self.remote_tree.root.clone().unwrap_or_default()
+        } else {
+            self.fs
+                .as_ref()
+                .map(|fs| fs.root().to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
         let file_drag = FileDrag {
             remote,
+            root: drag_root,
             paths: drag_paths,
             label: drag_label,
         };
@@ -12870,6 +12918,30 @@ impl CobDeckApp {
         let display = name.to_string();
         let staged = kind == ScmSectionKind::Staged;
         let section = kind.id();
+        let drag_paths = if self.scm.is_selected(kind, &file.path) {
+            self.scm.paths_in(kind)
+        } else {
+            vec![file.path.clone()]
+        };
+        let drag_root = if let Some(remote) = self.remote_git.as_ref() {
+            remote.root.clone()
+        } else {
+            self.git
+                .as_ref()
+                .map(|repo| repo.root().to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let drag_label = if drag_paths.len() == 1 {
+            display.clone()
+        } else {
+            format!("{} {}", drag_paths.len(), self.tr("items", "项"))
+        };
+        let file_drag = FileDrag {
+            remote: self.remote_git.is_some(),
+            root: drag_root,
+            paths: drag_paths,
+            label: drag_label,
+        };
         let mut row = div()
             .id(SharedString::from(format!("git-{section}-{}", file.path)))
             .pl(px(8.0 + depth as f32 * 14.0))
@@ -12879,6 +12951,11 @@ impl CobDeckApp {
             .items_center()
             .gap_1()
             .cursor_pointer()
+            .on_drag(file_drag, |drag, _, _, cx| {
+                cx.new(|_| FileDragGhost {
+                    label: drag.label.clone(),
+                })
+            })
             .when(self.scm.is_selected(kind, &file.path), |this| {
                 this.bg(rgba(theme::selected()))
             })
@@ -16622,11 +16699,21 @@ impl CobDeckApp {
                     .child("×"),
             );
 
+        // Dropping a file from FILES/GIT hands its path to this shell/agent.
+        let drop_view = cx.entity().downgrade();
+        let drop_tab_id = tab_id.to_string();
+        let drop_pane_id = pane_id.to_string();
+
         div()
             .size_full()
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_drop::<FileDrag>(move |drag, window, cx| {
+                let _ = drop_view.update(cx, |this, cx| {
+                    this.insert_dropped_paths(&drop_tab_id, &drop_pane_id, drag.clone(), window, cx)
+                });
+            })
             .when(active, |this| {
                 this.border_1()
                     .border_color(rgba(theme::accent_border_strong()))
@@ -20379,9 +20466,103 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+fn local_shell_kind() -> ShellKind {
+    if cfg!(windows) {
+        ShellKind::PowerShell
+    } else {
+        ShellKind::Posix
+    }
+}
+
+fn shell_kind_for(ssh: bool) -> ShellKind {
+    if ssh {
+        ShellKind::Posix
+    } else {
+        local_shell_kind()
+    }
+}
+
+/// Shell-ready text for paths dropped on a terminal: absolute, quoted, and
+/// separated so the user can keep typing after the last one.
+fn dropped_path_line(paths: &[String], root: &str, remote: bool, shell: ShellKind) -> String {
+    let mut line = String::new();
+    for path in paths {
+        let absolute = if remote {
+            if root.is_empty() {
+                path.clone()
+            } else {
+                format!(
+                    "{}/{}",
+                    root.trim_end_matches('/'),
+                    path.trim_start_matches('/')
+                )
+            }
+        } else {
+            Path::new(root).join(path).to_string_lossy().into_owned()
+        };
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(&cob_agent::quote_shell_token(&absolute, shell));
+    }
+    if !line.is_empty() {
+        line.push(' ');
+    }
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropped_remote_paths_are_absolute_and_quoted() {
+        let paths = vec!["src/main.rs".to_string()];
+        assert_eq!(
+            dropped_path_line(&paths, "/home/u/proj/", true, ShellKind::Posix),
+            "/home/u/proj/src/main.rs "
+        );
+
+        let paths = vec!["src/a b.rs".to_string(), "it's".to_string()];
+        assert_eq!(
+            dropped_path_line(&paths, "/home/u/proj", true, ShellKind::Posix),
+            "'/home/u/proj/src/a b.rs' '/home/u/proj/it'\\''s' "
+        );
+
+        assert_eq!(
+            dropped_path_line(&[], "/home/u/proj", true, ShellKind::Posix),
+            ""
+        );
+
+        // A drag without a resolved root still inserts its relative paths.
+        assert_eq!(
+            dropped_path_line(&paths, "", true, ShellKind::Posix),
+            "'src/a b.rs' 'it'\\''s' "
+        );
+    }
+
+    #[test]
+    fn dropped_local_paths_are_absolute_for_the_target_shell() {
+        let expected = {
+            let absolute = Path::new("root").join("a b.rs");
+            format!("'{}' ", absolute.display())
+        };
+        assert_eq!(
+            dropped_path_line(
+                &["a b.rs".to_string()],
+                "root",
+                false,
+                ShellKind::PowerShell
+            ),
+            expected
+        );
+    }
+
+    #[test]
+    fn ssh_panes_use_posix_quoting() {
+        assert_eq!(shell_kind_for(true), ShellKind::Posix);
+        assert_eq!(shell_kind_for(false), local_shell_kind());
+    }
 
     #[test]
     fn line_column_offset_round_trips_multibyte_text() {
