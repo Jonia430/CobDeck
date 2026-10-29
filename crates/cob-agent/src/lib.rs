@@ -3,6 +3,7 @@
 //! This crate is UI-free: the desktop app and the session actor share it.
 
 mod definition;
+mod detect;
 mod discover;
 mod recognition;
 mod status;
@@ -13,6 +14,7 @@ pub use definition::{
     normalize_list, quote_shell_token, resolve_argv, resolve_registry, tokenize_args,
     validate_definition,
 };
+pub use detect::{Screen, ScreenDetection, ScreenState, detect, has_profile};
 pub use discover::{
     AgentHealth, AgentView, DiscoveryOptions, PROBE_LIMIT, PROBE_TIMEOUT, discover_local,
     find_executable, registry_from_definitions, source_label,

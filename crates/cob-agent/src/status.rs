@@ -11,11 +11,16 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::definition::{AgentRef, AgentSource};
+use crate::detect::{self, Screen, ScreenDetection, ScreenState};
 
 pub const ACTIVITY_BUCKETS: usize = 48;
 pub const WAIT_WINDOW_MS: u64 = 5 * 60 * 1000;
 pub const BLOCKED_AFTER_MS: u64 = 45_000;
 pub const OSC_STATE_TTL_MS: u64 = 8_000;
+/// Consecutive screen observations required before Working -> plain idle.
+const PENDING_IDLE_CONFIRMATIONS: u8 = 3;
+/// Upper bound on the pending-idle hold, even if observations are slow.
+const PENDING_IDLE_CAP_MS: u64 = 700;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -114,6 +119,15 @@ pub struct StatusTracker {
     last_waiting_ms: Option<u64>,
     osc_state: Option<(SessionStatus, u64)>,
     scanner: OscScanner,
+    /// The agent has a screen manifest, so manifest rules (not generic output
+    /// timing) decide its state.
+    screen_profile: bool,
+    /// Latest manifest result; `None` means no rule matched.
+    screen_detection: Option<ScreenDetection>,
+    /// Working -> plain idle is held briefly so a turn's last redraw does not
+    /// flash "idle" before the final output settles.
+    pending_idle_since: Option<u64>,
+    pending_idle_confirmations: u8,
 }
 
 impl StatusTracker {
@@ -139,6 +153,10 @@ impl StatusTracker {
             last_waiting_ms: None,
             osc_state: None,
             scanner: OscScanner::default(),
+            screen_profile: false,
+            screen_detection: None,
+            pending_idle_since: None,
+            pending_idle_confirmations: 0,
         }
     }
 
@@ -212,6 +230,73 @@ impl StatusTracker {
         }
     }
 
+    /// Evaluate the live screen against the agent's manifest.
+    ///
+    /// The actor calls this on a short cadence rather than per output chunk;
+    /// integration reports (OSC 7501) still take precedence in `evaluate`.
+    pub fn observe_screen(&mut self, screen: &Screen, now_ms: u64) -> MetaChange {
+        let before = self.status;
+        if self.ended_ms.is_some() {
+            return MetaChange::default();
+        }
+        self.screen_profile = self
+            .agent
+            .as_ref()
+            .is_some_and(|agent| detect::has_profile(&agent.id));
+        let detection = self
+            .agent
+            .as_ref()
+            .and_then(|agent| detect::detect(&agent.id, screen));
+        if self.hold_plain_idle(&detection, now_ms) {
+            return MetaChange::default();
+        }
+        self.screen_detection = detection;
+        self.evaluate(now_ms);
+        MetaChange {
+            status: before != self.status,
+            ..MetaChange::default()
+        }
+    }
+
+    /// Herdr holds a Working -> plain-idle transition for a few observations:
+    /// the screen can look idle for one frame while the final output lands.
+    /// An explicit prompt or blocker publishes immediately.
+    fn hold_plain_idle(&mut self, next: &Option<ScreenDetection>, now_ms: u64) -> bool {
+        if !self.screen_profile {
+            return false;
+        }
+        let plain_idle = match next {
+            Some(detection) => {
+                detection.state == ScreenState::Idle
+                    && !detection.visible_idle
+                    && !detection.visible_blocker
+            }
+            None => true,
+        };
+        if self.status != SessionStatus::Working || !plain_idle {
+            self.pending_idle_since = None;
+            self.pending_idle_confirmations = 0;
+            return false;
+        }
+        let Some(since) = self.pending_idle_since else {
+            self.pending_idle_since = Some(now_ms);
+            self.pending_idle_confirmations = 1;
+            return true;
+        };
+        if now_ms.saturating_sub(since) >= PENDING_IDLE_CAP_MS {
+            self.pending_idle_since = None;
+            self.pending_idle_confirmations = 0;
+            return false;
+        }
+        self.pending_idle_confirmations = self.pending_idle_confirmations.saturating_add(1);
+        if self.pending_idle_confirmations < PENDING_IDLE_CONFIRMATIONS {
+            return true;
+        }
+        self.pending_idle_since = None;
+        self.pending_idle_confirmations = 0;
+        false
+    }
+
     pub fn input(&mut self, now_ms: u64) -> MetaChange {
         let before = self.status;
         if self.ended_ms.is_some() {
@@ -219,6 +304,8 @@ impl StatusTracker {
         }
         self.last_input_ms = Some(now_ms);
         self.waiting = false;
+        self.pending_idle_since = None;
+        self.pending_idle_confirmations = 0;
         self.set_status(SessionStatus::Working, now_ms);
         MetaChange {
             status: before != self.status,
@@ -257,6 +344,12 @@ impl StatusTracker {
         source: Option<AgentSource>,
     ) -> MetaChange {
         let changed = self.agent != agent;
+        self.screen_profile = agent
+            .as_ref()
+            .is_some_and(|agent| detect::has_profile(&agent.id));
+        self.screen_detection = None;
+        self.pending_idle_since = None;
+        self.pending_idle_confirmations = 0;
         self.agent = agent;
         self.agent_source = source;
         MetaChange {
@@ -267,6 +360,13 @@ impl StatusTracker {
 
     pub fn status(&self) -> SessionStatus {
         self.status
+    }
+
+    /// True when this agent has a screen manifest, so the actor should keep
+    /// sampling the live screen. Plain shells and agents without a profile
+    /// never pay for viewport reads.
+    pub fn tracks_screen(&self) -> bool {
+        self.screen_profile
     }
 
     pub fn started_at(&self) -> Instant {
@@ -308,16 +408,60 @@ impl StatusTracker {
             self.set_status(SessionStatus::Starting, now_ms);
             return;
         }
-        if let Some((state, at)) = self.osc_state {
-            if now_ms.saturating_sub(at) < OSC_STATE_TTL_MS {
+        if let Some((state, at)) = self.osc_state
+            && now_ms.saturating_sub(at) < OSC_STATE_TTL_MS
+        {
+            // Herdr lets a live approval UI override a non-blocked
+            // integration report; an integration that already reports
+            // blocked stays blocked.
+            let visible_blocker = self
+                .screen_detection
+                .as_ref()
+                .is_some_and(|detection| detection.visible_blocker);
+            if visible_blocker && state != SessionStatus::Blocked {
+                self.set_status(SessionStatus::Blocked, now_ms);
+            } else {
                 self.set_status(state, now_ms);
-                return;
             }
+            return;
         }
         let since_output = self
             .last_output_ms
             .map(|at| now_ms.saturating_sub(at))
             .unwrap_or(since_start);
+        if self.screen_profile {
+            // A pending Working -> plain-idle confirmation holds across the
+            // actor's 8ms ticks; only `observe_screen` can release it.
+            if self.pending_idle_since.is_some() {
+                self.set_status(SessionStatus::Working, now_ms);
+                return;
+            }
+            match &self.screen_detection {
+                Some(detection) => {
+                    let status = match detection.state {
+                        ScreenState::Working => Some(SessionStatus::Working),
+                        ScreenState::Blocked => Some(SessionStatus::Blocked),
+                        ScreenState::Idle => Some(SessionStatus::Idle),
+                        // A known overlay (transcript viewer/model picker):
+                        // keep whatever state was already established.
+                        ScreenState::Skip => None,
+                    };
+                    if let Some(status) = status {
+                        self.set_status(status, now_ms);
+                    }
+                    return;
+                }
+                None => {
+                    // Herdr's known-agent fallback is idle. The 3s guard
+                    // covers the gap between launching an agent and its UI.
+                    if self.status == SessionStatus::Starting && since_start < 3000 {
+                        return;
+                    }
+                    self.set_status(SessionStatus::Idle, now_ms);
+                    return;
+                }
+            }
+        }
         if since_output < 2200 {
             self.set_status(SessionStatus::Working, now_ms);
             return;
@@ -578,6 +722,88 @@ fn find_subsequence_from(data: &[u8], needle: &[u8], from: usize) -> Option<usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn claude_agent() -> AgentRef {
+        AgentRef::new("claude", "Claude Code", "claude", "#d97757")
+    }
+
+    fn screen(lines: &[&str]) -> Screen {
+        Screen {
+            title: String::new(),
+            lines: lines.iter().map(|line| line.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn screen_manifest_drives_agent_status() {
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.set_agent(Some(claude_agent()), None);
+        tracker.feed(b"booting", 1000);
+
+        tracker.observe_screen(
+            &screen(&["Do you want to proceed?", "❯ 1. Yes", "  2. No"]),
+            1100,
+        );
+        assert_eq!(tracker.snapshot().status, SessionStatus::Blocked);
+
+        tracker.observe_screen(&screen(&["──────────", "❯ ", "──────────"]), 1200);
+        assert_eq!(tracker.snapshot().status, SessionStatus::Idle);
+    }
+
+    #[test]
+    fn visible_blocker_overrides_a_non_blocked_integration_report() {
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.set_agent(Some(claude_agent()), None);
+        tracker.feed(b"booting", 1000);
+        tracker.observe_screen(
+            &screen(&["Do you want to proceed?", "❯ 1. Yes", "  2. No"]),
+            1100,
+        );
+        assert_eq!(tracker.snapshot().status, SessionStatus::Blocked);
+
+        // The screen still shows the approval dialog, so a stale "working"
+        // report cannot hide it.
+        tracker.feed(b"\x1b]7501;{\"state\":\"working\"}\x07", 1200);
+        assert_eq!(tracker.snapshot().status, SessionStatus::Blocked);
+
+        // Once the dialog is gone, the integration report wins again.
+        tracker.observe_screen(&screen(&["no known ui"]), 1300);
+        tracker.feed(b"\x1b]7501;{\"state\":\"working\"}\x07", 1400);
+        assert_eq!(tracker.snapshot().status, SessionStatus::Working);
+    }
+
+    #[test]
+    fn working_to_plain_idle_is_held_briefly() {
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.set_agent(Some(claude_agent()), None);
+        tracker.feed(b"booting", 1000);
+        tracker.observe_screen(&screen(&["⏵⏵ esc to interrupt"]), 1100);
+        assert_eq!(tracker.snapshot().status, SessionStatus::Working);
+
+        // No prompt box and no blocker: hold the transition for confirmation.
+        tracker.observe_screen(&screen(&["settling"]), 1200);
+        assert_eq!(tracker.snapshot().status, SessionStatus::Working);
+        // The actor tick must not release the hold between observations.
+        tracker.tick(1210);
+        assert_eq!(tracker.snapshot().status, SessionStatus::Working);
+        tracker.observe_screen(&screen(&["settling"]), 1300);
+        assert_eq!(tracker.snapshot().status, SessionStatus::Working);
+        tracker.observe_screen(&screen(&["settling"]), 1400);
+        assert_eq!(tracker.snapshot().status, SessionStatus::Idle);
+    }
+
+    #[test]
+    fn agent_without_a_manifest_keeps_the_generic_heuristic() {
+        let mut tracker = StatusTracker::new("aider", 0);
+        tracker.set_agent(
+            Some(AgentRef::new("aider", "Aider", "aider", "#8bd49c")),
+            None,
+        );
+        tracker.feed(b"Continue? [y/N]\n", 1000);
+        tracker.observe_screen(&screen(&["Continue? [y/N]"]), 1100);
+        tracker.tick(4000);
+        assert_eq!(tracker.snapshot().status, SessionStatus::Waiting);
+    }
 
     #[test]
     fn osc7501_sets_state_and_task() {

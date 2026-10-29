@@ -8,6 +8,10 @@
 - 弹窗点击穿透：所有全屏 modal、右键菜单和全屏编辑器加 `occlude()`；添加工作区输入框不再被底层终端抢焦点。
 - `run.ps1`：`apps/desktop` 增加 `default-run`，并在 `build.ps1 -Run` 显式 `--bin cobdeck`。
 - GIT 变更列表改用 `uniform_list`，只渲染可见行；扁平化行模型按 revision 缓存，拖动/缩放时不再每帧重建数千行。
+- DEC 2026 同步输出：`vte 0.15` 负责缓冲同步块；session actor 的 tick 补上 150ms 超时刷新，程序卡在同步块中不会冻结输出。
+- 文件路径拖拽到终端：FILES/GIT 行可拖到任意终端 pane，插入按目标 shell 引用的绝对路径；拖拽不移动/复制文件。
+- P8 回归：soft-wrap 连续列宽、同步状态栏 + CUP、DECSTBM 滚动区、SSH/ConPTY resize 均有测试。
+- Agent 状态：按 Herdr 的屏幕清单模型实现 `cob-agent::detect`（Claude Code / Codex），actor 每 100ms 读取可见屏幕；确认不做 token/工具历史，终端即交互区。
 
 ## P0：跨层基础
 
@@ -92,9 +96,11 @@
 
 架构决策见 [PRODUCT.md](PRODUCT.md) 第 3 节：放弃的是带 VT/快照/WebSocket 的自研 Linux Server，以及浏览器、REST、服务端 Agent 托管、跨设备同步。远端 Linux 仍通过 SSH 作为运行环境。终端质量（DEC 2026 / reflow）见 P8，不并入 Explorer/SCM 对齐。
 
-- [ ] **文件路径拖拽到终端/Agent 输入区**（PRD P2，参考产品缺失、需自研）：当前只有右键“插入路径”写入终端；FILES 拖拽用于移动/复制文件，不是把路径交给 Agent。
-- [ ] **Agent 状态粒度**：确认是否需要工具调用历史、token 消耗、等待确认明细；当前只有 OSC 7501/133 + 启发式状态。
-- [ ] **独立 Agent 对话/输入 pane**：确认终端 tab/pane 是否已满足 PRD 的“对话交互区”，还是需要专用输入区。
+- [x] **文件路径拖拽到终端/Agent 输入区**（PRD P2，参考产品缺失、需自研）：FILES/GIT 拖拽到任意终端 pane 即把绝对路径插入该 shell 的输入行，多选按空格分隔并带尾部空格；SSH pane 用 POSIX 引号、远程路径拼远程根，本地 pane 用绝对路径和平台引号；拖拽只传路径，不移动/复制文件。`insert_dropped_paths` + `dropped_path_line` 有单测。
+- [x] **Agent 状态粒度**（已确认 2026-10-29）：**不做 token/工具调用历史**。状态来源参考 Herdr 的三层结构：启动命令识别 agent、`cob-agent::detect` 屏幕清单（Claude Code / Codex / Gemini / OpenCode / Cursor / Amp，规则含 working/blocked/idle 与 `visible_*` 证据）、OSC 7501 集成上报；可见审批 UI 覆盖非 blocked 的集成状态，Working→普通 idle 有 3 次观察的防抖。测试覆盖规则匹配、优先级、可见阻塞覆盖集成上报。
+- [x] **独立 Agent 对话/输入 pane**（已确认 2026-10-29）：**不需要**。终端 tab/分屏 + 每 pane 独立 PTY 即 PRD 的“对话交互区”；P7 的路径拖拽落点就是终端 pane。
+- [ ] **Agent 前台进程识别**：Herdr 用前台进程组识别 agent（`identify_agent_in_job`，含 `node`/`bun`/python 包装器和 `argv0` 处理）。CobDeck 目前只在用户输入启动命令时识别；恢复会话、脚本包装或重命名启动的 agent 会缺少归属。补齐后再关闭此条。
+- [ ] **更多 agent 的屏幕清单**：当前内置 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp；`aider`/`crush`/`goose` 等仍用通用启发式。继续移植 Herdr 的对应 TOML 前需按真实 UI 验证，避免误报 blocked。`osc_progress` 区域和 `prompt_box_body`/prompt marker 区域尚未实现。
 - [ ] 文件内容全屏：已支持（PRD P2 已完成），保留验收。
 - [ ] 本地布局/会话恢复：已支持 `layouts.json` / `workspace-state.json`；跨设备同步按已确认架构不做。
 
@@ -102,7 +108,7 @@
 
 产品结论见 [PRODUCT.md](PRODUCT.md) 第 3.1 节：单 VT 留在原生进程；不恢复 Linux headless 终端。实现对照 Ghostty（IO 独占写网格、渲染只快照、列宽 reflow、DEC 2026），细节见 [RESIZE.md](RESIZE.md)。
 
-- [ ] **DEC 2026 synchronized output**：解析 `CSI ? 2026 h/l`；同步期间不发布半帧，结束后发完整 `Frame`。Claude Code 等会用它避免高速重绘撕裂。
-- [ ] **soft-wrap reflow**：对照 Ghostty 的列宽 reflow；保证连续拖动时 soft-wrap 行重折且内容不重复。评估 `alacritty_terminal` 是否足够，或需要补 wrap 元数据。
-- [ ] **ConPTY vs SSH 语义**：Windows 本地 ConPTY 自带屏缓冲，resize 不应从 scrollback 回拉行（Ghostty `resize_pull_scrollback = false`）；SSH 到 Linux 的真 PTY 可以 reflow scrollback。两边行为要分开测。
-- [ ] **回归**：在现有「编号 token 恰好一次」之外，增加 TUI/Agent 类序列（CUP + DECSTBM 状态栏 + 高速输出）与连续列宽变化；不断言与 Ghostty 像素级一致，断言不丢、不重复、同步块不拆帧。
+- [x] **DEC 2026 synchronized output**：`vte 0.15` 本身会在 `CSI ? 2026 h/l` 之间缓冲字节，网格不会出现半帧；本次补齐宿主侧超时（`Terminal::flush_sync_if_expired` 由 actor tick 调用，等价于 alacritty event loop 的 `stop_sync`），并在会话结束时冲刷残余同步块，避免程序不发 `l` 时输出永久滞留。测试覆盖完整块、跨 `feed` 拆分与超时冲刷。
+- [x] **soft-wrap reflow**：`alacritty_terminal` 的列宽 reflow 足够保留内容；新增 `soft_wrapped_content_survives_continuous_column_changes`，用 16 条 70 字符长行穿过 9 组宽度（8–90 列），每步断言拼接后的内容与原始内容完全一致。注意：缩窄列时若光标停在满行行尾，alacritty 会把该逻辑行的前半段推进 scrollback（`display_offset = 0` 时不在视口），内容不丢，属于 alacritty 的光标锚定行为，不另做补偿。
+- [ ] **ConPTY vs SSH 语义**：调查结论（2026-10-29）：`alacritty_terminal 0.26` 的 `Grid::grow_lines` 在增行时总是从 history 回拉（`from_history = min(history_size, lines_added)`），`Config` 没有 `resize_pull_scrollback` 开关，`Term::resize` 也不暴露该策略。因此在“不 fork/不 patch 依赖”的约束下无法实现 ConPTY 的 no-pull 语义；当前本地与 SSH 共用同一 VT 行为；actor 侧已用 `stream_resize_keeps_output_ordered_and_updates_dimensions`（SSH）和 `conpty_resize_updates_dimensions_and_keeps_the_prompt`（Windows 本地 ConPTY，缩/放后 prompt 不丢）验证 resize 与输出同队列、尺寸正确。需要真正区分时，只能 patch/vendor `alacritty_terminal` 给 `Config` 加开关，或接受与 Ghostty 的已知偏差。
+- [x] **回归**：在现有「编号 token 恰好一次」之外，新增 `synchronized_status_repaint_and_flood_survive_resizes`（同步块/CUP 状态栏 + 8 组宽度 + 每轮 60 行输出，token 恰好一次、同步块不提前上屏）与 `tui_scroll_region_output_never_duplicates`（DECSTBM 滚动区 + 状态栏 + 连续列宽，断言不重复）；不断言与 Ghostty 像素级一致。

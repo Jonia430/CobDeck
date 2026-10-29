@@ -71,13 +71,13 @@ Ghostty 本身也没有会话服务端。远程用法是本机模拟器里跑 `s
 | --- | --- |
 | 多工作区 | ✅ 本地/SSH 工作区 |
 | 每个工作区多个 Agent 会话 | ✅ 终端 tab/递归 split |
-| Agent 状态跟踪 | ⚠️ OSC 7501/133 + 输出启发式；无 token/工具调用历史 |
-| Agent 对话交互区 tab/pane | ⚠️ 终端即交互区；没有独立对话输入 pane |
+| Agent 状态跟踪 | ✅ 屏幕清单（Claude Code / Codex / Gemini / OpenCode / Cursor / Amp）+ OSC 7501/133 + 启发式；已确认不做 token/工具调用历史 |
+| Agent 对话交互区 tab/pane | ✅ 已确认终端即交互区：每个 pane 独立 PTY + tab/分屏；不做专用输入 pane |
 | 区域大小可调整 | ✅ 终端 split、侧栏/编辑器/右侧栏宽度 |
 | 终端命令 / 独立 PTY | ✅ 本地与 SSH |
 | 文件列表 / Git 变更 / 点击查看 | ✅ FILES / GIT / 编辑器 |
 | 文件内容全屏 | ✅ 编辑器全屏 |
-| 文件路径拖拽到输入区 | ❌ 当前只有右键“插入路径”；FILES 拖拽是移动/复制文件 |
+| 文件路径拖拽到输入区 | ✅ FILES/GIT 拖到终端 pane 插入绝对路径（多选空格分隔、按目标 shell 引号）；拖拽不移动文件 |
 | 远程 Linux 访问 | ✅ 直接 SSH（远端 Linux 是运行环境，不是自研 VT 服务端） |
 | 鉴权与网络安全 | ✅ SSH known_hosts + 加密凭据；无 HTTP token（自研服务端已放弃） |
 | 跨设备布局恢复 | ⛔ 服务端同步已放弃；保留本地 `layouts.json` / `workspace-state.json` |
@@ -85,9 +85,9 @@ Ghostty 本身也没有会话服务端。远程用法是本机模拟器里跑 `s
 
 ## 5. 仍待确认 / 待办
 
-- **文件路径拖拽到终端/Agent 输入区**：PRD 明确列为 P2，且是参考产品缺失、需要自研的差异点。当前只有右键插入路径，拖拽仍缺。
-- **Agent 状态粒度**：是否需要工具调用历史、token 消耗、等待确认的明细，还是当前 OSC 状态足够。
-- **独立 Agent 对话/输入 pane**：终端 tab/pane 是否已经满足 PRD 的“对话交互区”，还是需要专用输入区。
+- **文件路径拖拽到终端/Agent 输入区**：已实现（FILES/GIT → 任意终端 pane，本地/远程分别解析为绝对路径并按目标 shell 引用；拖拽只传路径，不移动/复制文件）。终端 pane 就是 PRD 所说的“输入区”，不另做拖拽目标。
+- **Agent 状态粒度**（已确认 2026-10-29）：**不做 token 消耗、工具调用历史**。状态来源参考 Herdr：前台进程识别（CobDeck 目前用启动命令识别，见待办）、屏幕清单（`cob-agent::detect`，内置 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 规则）、集成上报（OSC 7501）三层；屏幕上的可见审批 UI 可覆盖非 blocked 的集成状态。
+- **独立 Agent 对话/输入 pane**（已确认 2026-10-29）：**不需要**。产品目的是执行系统命令或运行 Agent CLI，终端 tab/分屏 + 每 pane 独立 PTY 就是对话交互区；不再做专用 composer/chat pane。
 - **文件全屏**：已支持；其余 PRD P2/P3 项按本地持久化处理，跨设备同步不做。
 - **Ghostty 级终端质量**（已确认方向，不是 Explorer 对齐）：DEC 2026 同步输出、soft-wrap reflow / ConPTY 语义、高速输出 + 连续 resize 回归。架构不回到 Linux VT Server。详见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) P8 与 [RESIZE.md](RESIZE.md)。
 

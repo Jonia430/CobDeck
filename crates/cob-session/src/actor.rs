@@ -11,11 +11,11 @@ use crossbeam_channel::{Receiver as CbReceiver, Sender as CbSender, select};
 use parking_lot::Mutex;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use cob_term::{Frame, Terminal, encode_paste};
+use cob_term::{Frame, Terminal, TerminalOutput, encode_paste};
 
 use cob_agent::{
-    AgentRef, AgentSource, LineEditor, MetaChange, RegistryAgent, SessionMeta, StatusTracker,
-    is_agent_exit, recognize_command, resolve_registry,
+    AgentRef, AgentSource, LineEditor, MetaChange, RegistryAgent, Screen, SessionMeta,
+    StatusTracker, is_agent_exit, recognize_command, resolve_registry,
 };
 
 use crate::SessionConfig;
@@ -387,6 +387,7 @@ fn spawn_actor(
         meta: meta.clone(),
         started,
         last_meta: Instant::now() - Duration::from_secs(1),
+        last_screen: Instant::now() - Duration::from_secs(1),
         line_editor: LineEditor::new(),
         agent_registry,
         auto_name: true,
@@ -443,6 +444,11 @@ fn spawn_waiter(
         });
 }
 
+/// How often the live screen is handed to the agent-state detector. Blocked /
+/// idle prompts only need to be noticed within a frame or two; reading the
+/// whole viewport on every output chunk would be wasteful.
+const SCREEN_POLL: Duration = Duration::from_millis(100);
+
 struct Actor {
     id: SessionId,
     terminal: Terminal,
@@ -456,6 +462,8 @@ struct Actor {
     meta: Arc<Mutex<SessionMeta>>,
     started: Instant,
     last_meta: Instant,
+    /// Last time the live screen was handed to the agent detector.
+    last_screen: Instant,
     line_editor: LineEditor,
     agent_registry: Vec<RegistryAgent>,
     auto_name: bool,
@@ -483,8 +491,18 @@ impl Actor {
                     Err(_) => break,
                 },
                 recv(tick) -> _ => {
+                    // vte buffers DEC 2026 updates but leaves the deadline
+                    // to the host; poll it so a stalled program cannot trap
+                    // output in the sync buffer forever.
+                    if let Some(output) = self.terminal.flush_sync_if_expired() {
+                        self.apply_output(output);
+                        self.dirty = true;
+                    }
                     if self.dirty {
                         self.publish(false);
+                    }
+                    if self.last_screen.elapsed() >= SCREEN_POLL && self.tracker.tracks_screen() {
+                        self.observe_screen();
                     }
                     let change = self.tracker.tick(self.now_ms());
                     if change.changed() {
@@ -585,6 +603,9 @@ impl Actor {
             Command::SetAgent(agent) => {
                 let change = self.tracker.set_agent(agent, None);
                 self.sync_meta(change, true);
+                // Apply the agent's screen manifest immediately instead of
+                // waiting for the next poll.
+                self.observe_screen();
                 true
             }
             Command::Kill => {
@@ -634,6 +655,30 @@ impl Actor {
         let output = self.terminal.feed(bytes);
         let change = self.tracker.feed(bytes, self.now_ms());
         self.sync_meta(change, false);
+        self.apply_output(output);
+        self.dirty = true;
+        if self.last_publish.elapsed() >= Duration::from_millis(12) {
+            self.publish(false);
+        }
+    }
+
+    /// Hand the live viewport to the agent detector. Runs on the actor thread
+    /// and reads the same grid the next frame will show.
+    fn observe_screen(&mut self) {
+        let screen = Screen {
+            title: self.terminal.title().to_string(),
+            lines: self.terminal.visible_lines(),
+        };
+        self.last_screen = Instant::now();
+        let change = self.tracker.observe_screen(&screen, self.now_ms());
+        if change.changed() {
+            self.sync_meta(change, false);
+        }
+    }
+
+    /// Forward side effects produced by the terminal to the UI, pty and
+    /// clipboard. Used for normal feeds and for a flushed sync block.
+    fn apply_output(&mut self, output: TerminalOutput) {
         if !output.pty_write.is_empty() {
             self.write_pty(&output.pty_write);
         }
@@ -645,10 +690,6 @@ impl Actor {
         }
         if output.bell {
             let _ = self.events.try_send(SessionEvent::Bell);
-        }
-        self.dirty = true;
-        if self.last_publish.elapsed() >= Duration::from_millis(12) {
-            self.publish(false);
         }
     }
 
@@ -662,6 +703,12 @@ impl Actor {
     }
 
     fn finish(&mut self, code: Option<i32>, killed: bool) -> bool {
+        // A process that exits mid-update will never send the release. Parse
+        // the buffered tail so the final frame is complete; its pty responses
+        // are dropped because the child is already gone.
+        if self.terminal.flush_sync().is_some() {
+            self.dirty = true;
+        }
         let now = self.now_ms();
         self.tracker.exit(code, now, killed);
         self.sync_meta(
@@ -704,6 +751,7 @@ impl Actor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cob_agent::SessionStatus;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
@@ -718,6 +766,114 @@ mod tests {
             thread::sleep(Duration::from_millis(15));
         }
         false
+    }
+
+    fn wait_for_size(handle: &SessionHandle, cols: u16, rows: u16) -> Arc<Frame> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(frame) = handle.frames.peek() {
+                if frame.cols == cols && frame.rows == rows {
+                    return frame;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "frame did not reach {cols}x{rows}"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    fn wait_for_status(handle: &SessionHandle, status: SessionStatus, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if handle.meta.lock().status == status {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        false
+    }
+
+    #[test]
+    fn screen_manifest_updates_agent_status() {
+        let (handle, peer) =
+            spawn_stream(60, 10, 500, "screen-test".to_string()).expect("spawn stream");
+        handle.set_agent(Some(AgentRef::new(
+            "claude",
+            "Claude Code",
+            "claude",
+            "#d97757",
+        )));
+
+        peer.output(b"\x1b[2J\x1b[HDo you want to proceed?\r\n\xe2\x9d\xaf 1. Yes\r\n  2. No");
+        assert!(
+            wait_for_status(&handle, SessionStatus::Blocked, Duration::from_secs(2)),
+            "permission prompt was not detected"
+        );
+
+        peer.output("\x1b[2J\x1b[H──────────\r\n❯ \r\n──────────".as_bytes());
+        assert!(
+            wait_for_status(&handle, SessionStatus::Idle, Duration::from_secs(2)),
+            "idle prompt was not detected"
+        );
+    }
+
+    #[test]
+    fn stream_resize_keeps_output_ordered_and_updates_dimensions() {
+        let (handle, peer) =
+            spawn_stream(20, 6, 1000, "resize-test".to_string()).expect("spawn stream");
+        peer.output(b"FIRST");
+        assert!(wait_for_text(&handle, "FIRST", Duration::from_secs(1)));
+
+        // A real PTY resize goes through the same ordered queue as output.
+        handle.resize(10, 6);
+        wait_for_size(&handle, 10, 6);
+        peer.output(b"\r\nSECOND");
+        assert!(wait_for_text(&handle, "SECOND", Duration::from_secs(1)));
+
+        let frame = wait_for_size(&handle, 10, 6);
+        assert_eq!(frame.visible_text().matches("FIRST").count(), 1);
+        assert_eq!(frame.visible_text().matches("SECOND").count(), 1);
+    }
+
+    #[test]
+    fn synchronized_output_publishes_only_complete_updates() {
+        let (handle, peer) =
+            spawn_stream(30, 4, 200, "sync-test".to_string()).expect("spawn stream");
+        peer.output(b"\x1b[?2026hHELLO");
+
+        // The block is in vte's sync buffer, so no frame may show it yet.
+        thread::sleep(Duration::from_millis(80));
+        let text = handle.frames.peek().expect("initial frame").visible_text();
+        assert!(
+            !text.contains("HELLO"),
+            "partial synchronized update reached a frame:\n{text}"
+        );
+
+        peer.output(b" WORLD\x1b[?2026l");
+        assert!(
+            wait_for_text(&handle, "HELLO WORLD", Duration::from_secs(2)),
+            "frame was not published when the update completed"
+        );
+        let text = handle.frames.peek().unwrap().visible_text();
+        assert!(
+            !text.contains("2026"),
+            "mode bytes reached the grid:\n{text}"
+        );
+    }
+
+    #[test]
+    fn stalled_synchronized_update_is_flushed() {
+        let (handle, peer) =
+            spawn_stream(30, 4, 200, "sync-timeout".to_string()).expect("spawn stream");
+        // The program enables the mode and never disables it again. vte's
+        // deadline is 150 ms; the actor tick must enforce it.
+        peer.output(b"\x1b[?2026hSTUCK");
+        assert!(
+            wait_for_text(&handle, "STUCK", Duration::from_secs(2)),
+            "a stalled synchronized update kept the pane frozen"
+        );
     }
 
     /// Mirrors the probe in the PowerShell init script: a normal desktop can
@@ -820,6 +976,35 @@ mod tests {
             }
             assert!(expected.exists(), "PSReadLine did not write {:?}", expected);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_resize_updates_dimensions_and_keeps_the_prompt() {
+        let handle = spawn_local(SessionConfig {
+            cols: 60,
+            rows: 12,
+            ..SessionConfig::default()
+        })
+        .expect("spawn");
+        assert!(
+            wait_for_text(&handle, "PS ", Duration::from_secs(15)),
+            "PowerShell prompt did not appear"
+        );
+
+        handle.resize(40, 8);
+        wait_for_size(&handle, 40, 8);
+        assert!(
+            wait_for_text(&handle, "PS ", Duration::from_secs(5)),
+            "prompt disappeared after shrinking the ConPTY"
+        );
+
+        handle.resize(70, 14);
+        wait_for_size(&handle, 70, 14);
+        assert!(
+            wait_for_text(&handle, "PS ", Duration::from_secs(5)),
+            "prompt disappeared after growing the ConPTY"
+        );
     }
 
     #[cfg(windows)]

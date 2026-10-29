@@ -6,6 +6,7 @@
 //! output, race a resize, or duplicate a line.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use parking_lot::Mutex;
 
@@ -193,6 +194,45 @@ impl Terminal {
         Modes::from_term_mode(*self.term.mode())
     }
 
+    /// True while the application is inside a DEC 2026 synchronized update.
+    ///
+    /// `vte` buffers every byte after `CSI ? 2026 h` and only applies the
+    /// whole block at `CSI ? 2026 l`, so the grid never shows a half-redraw.
+    pub fn synchronized(&self) -> bool {
+        self.parser.sync_timeout().sync_timeout().is_some()
+    }
+
+    /// Abort a synchronized update whose deadline has passed.
+    ///
+    /// `vte` tracks the 150 ms deadline but leaves enforcing it to the host
+    /// (alacritty's event loop calls `stop_sync`). Without this poll, a
+    /// program that enables the mode and stalls would have all later output
+    /// trapped in the sync buffer forever. Returns any side effects produced
+    /// by the flushed bytes.
+    pub fn flush_sync_if_expired(&mut self) -> Option<TerminalOutput> {
+        self.flush_sync_if_expired_at(Instant::now())
+    }
+
+    fn flush_sync_if_expired_at(&mut self, now: Instant) -> Option<TerminalOutput> {
+        let deadline = self.parser.sync_timeout().sync_timeout()?;
+        if now < deadline {
+            return None;
+        }
+        Some(self.stop_sync())
+    }
+
+    /// Flush a synchronized update immediately, e.g. when the session ends.
+    /// Returns `None` when no update is in flight.
+    pub fn flush_sync(&mut self) -> Option<TerminalOutput> {
+        self.synchronized().then(|| self.stop_sync())
+    }
+
+    fn stop_sync(&mut self) -> TerminalOutput {
+        self.parser.stop_sync(&mut self.term);
+        self.generation += 1;
+        self.drain_effects()
+    }
+
     pub fn title(&self) -> &str {
         &self.title
     }
@@ -297,6 +337,38 @@ impl Terminal {
         frame
     }
 
+    /// The live screen as text, top row first.
+    ///
+    /// Unlike [`dump`](Self::dump), this ignores scrollback and the scrollback
+    /// viewing offset: agent-status detection must read what is visible at the
+    /// bottom of the pane, not what the user scrolled back to.
+    pub fn visible_lines(&self) -> Vec<String> {
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let rows = grid.screen_lines();
+        let mut lines = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let mut text = String::with_capacity(cols);
+            for col in 0..cols {
+                let cell = &grid[Line(row as i32)][Column(col)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                text.push(cell.c);
+                if let Some(zero_width) = cell.zerowidth() {
+                    for ch in zero_width {
+                        text.push(*ch);
+                    }
+                }
+            }
+            lines.push(text.trim_end().to_string());
+        }
+        lines
+    }
+
     /// Full scrollback as plain text. Used by tests, search and diagnostics.
     pub fn dump(&self) -> String {
         let grid = self.term.grid();
@@ -371,6 +443,7 @@ impl Dimensions for GridSize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn basic_output() {
@@ -389,6 +462,53 @@ mod tests {
         let output = term.feed(b"\x1b[6n");
         assert!(!output.pty_write.is_empty(), "DSR must be answered");
         assert!(output.pty_write.starts_with(b"\x1b["));
+    }
+
+    #[test]
+    fn synchronized_output_is_applied_only_when_the_block_completes() {
+        let mut term = Terminal::new(20, 3, 100);
+        assert!(!term.synchronized());
+
+        // vte buffers the update; the grid must keep the previous screen
+        // until the application sends the matching release.
+        term.feed(b"\x1b[?2026hhello");
+        assert!(term.synchronized());
+        assert_eq!(term.frame().row_text(0).trim_end(), "");
+
+        // Split delivery must not lose the state.
+        term.feed(b"\x1b[?202");
+        assert!(term.synchronized());
+        term.feed(b"6l");
+        assert!(!term.synchronized());
+        assert_eq!(term.frame().row_text(0).trim_end(), "hello");
+
+        let dump = term.dump();
+        assert!(
+            !dump.contains("2026"),
+            "mode bytes reached the grid: {dump:?}"
+        );
+    }
+
+    #[test]
+    fn expired_synchronized_update_is_flushed() {
+        let mut term = Terminal::new(20, 3, 100);
+        term.feed(b"\x1b[?2026hstalled");
+
+        // vte records the deadline; the host must enforce it.
+        let deadline = term
+            .parser
+            .sync_timeout()
+            .sync_timeout()
+            .expect("a synchronized update sets a deadline");
+        assert!(
+            term.flush_sync_if_expired_at(deadline - Duration::from_millis(1))
+                .is_none()
+        );
+        assert_eq!(term.frame().row_text(0).trim_end(), "");
+
+        assert!(term.flush_sync_if_expired_at(deadline).is_some());
+        assert!(!term.synchronized());
+        assert_eq!(term.frame().row_text(0).trim_end(), "stalled");
     }
 
     #[test]
@@ -432,6 +552,103 @@ mod tests {
                 dump.matches(&needle).count(),
                 1,
                 "{needle} duplicated or missing"
+            );
+        }
+    }
+
+    #[test]
+    fn visible_lines_reads_the_live_screen_without_scrollback() {
+        let mut term = Terminal::new(10, 4, 100);
+        for i in 0..8 {
+            term.feed(format!("L{i}\r\n").as_bytes());
+        }
+        assert_eq!(term.visible_lines(), ["L5", "L6", "L7", ""]);
+
+        // Scrolling the view back must not change what the detector reads.
+        term.scroll(100);
+        assert_eq!(term.visible_lines(), ["L5", "L6", "L7", ""]);
+    }
+
+    #[test]
+    fn soft_wrapped_content_survives_continuous_column_changes() {
+        let mut term = Terminal::new(40, 8, 4000);
+        let mut expected = String::new();
+        for line in 0..16u8 {
+            let ch = (b'A' + line) as char;
+            let text: String = std::iter::repeat(ch).take(70).collect();
+            expected.push_str(&text);
+            term.feed(text.as_bytes());
+            term.feed(b"\r\n");
+        }
+
+        // Drag-style width changes; every logical line is longer than any
+        // tested width, so each resize re-wraps (and may re-join) it.
+        for cols in [31u16, 12, 57, 8, 40, 23, 90, 17, 80] {
+            assert!(term.resize(cols, 8), "resize to {cols}");
+            let flattened: String = term.dump().chars().filter(|ch| *ch != '\n').collect();
+            assert_eq!(
+                flattened, expected,
+                "soft-wrapped content changed at width {cols}"
+            );
+        }
+    }
+
+    #[test]
+    fn synchronized_status_repaint_and_flood_survive_resizes() {
+        let mut term = Terminal::new(80, 24, 8000);
+        let widths = [47u16, 120, 33, 100, 61, 140, 72, 80];
+        for (i, width) in widths.iter().enumerate() {
+            let marker = format!("ZSTATUS{i}");
+            term.feed(b"\x1b[?2026h\x1b[24;1H\x1b[2K");
+            term.feed(marker.as_bytes());
+            assert!(term.synchronized(), "sync block did not start");
+            assert!(
+                !term.dump().contains(&marker),
+                "partial synchronized status repaint reached the grid"
+            );
+            term.feed(b"\x1b[?2026l");
+            assert!(!term.synchronized());
+            assert!(term.dump().contains(&marker));
+
+            for line in 0..60 {
+                let id = i * 60 + line;
+                term.feed(format!("#{id:04}#\r\n").as_bytes());
+            }
+            assert!(term.resize(*width, 24));
+        }
+
+        let dump = term.dump();
+        for i in 0..(widths.len() * 60) {
+            let needle = format!("#{i:04}#");
+            assert_eq!(
+                dump.matches(&needle).count(),
+                1,
+                "{needle} duplicated or missing"
+            );
+        }
+        assert!(!dump.contains("2026"), "escape bytes reached the grid");
+    }
+
+    #[test]
+    fn tui_scroll_region_output_never_duplicates() {
+        let mut term = Terminal::new(40, 10, 2000);
+        // A status bar outside the scrolling region, as agent TUIs draw it.
+        term.feed(b"\x1b[1;9r\x1b[9;1H");
+        for id in 0..120 {
+            term.feed(format!("#{id:04}#\r\n").as_bytes());
+            if id % 10 == 9 {
+                term.feed(b"\x1b[10;1H\x1b[2Kstatus\x1b[9;1H");
+                let cols = 20 + (id % 50) as u16;
+                assert!(term.resize(cols, 10));
+            }
+        }
+
+        let dump = term.dump();
+        for id in 0..120 {
+            let needle = format!("#{id:04}#");
+            assert!(
+                dump.matches(&needle).count() <= 1,
+                "{needle} duplicated by scroll-region output"
             );
         }
     }

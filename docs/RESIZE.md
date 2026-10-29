@@ -104,5 +104,11 @@ fn interleaved_resize_during_flood_never_duplicates() {
 ## 仍然存在的物理限制
 
 - resize 与程序收到 `SIGWINCH`/ConPTY resize 之间总有毫秒级窗口；程序在这段时间内输出的字节按旧宽度解析，属于终端语义的正常行为，不是重复。
-- `alacritty_terminal` 目前忽略 DEC 2026 synchronized output；帧节流降低了闪烁，但不等于严格同步。补齐计划见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) P8，产品结论见 [PRODUCT.md](PRODUCT.md) 第 3.1 节：不靠 Linux Server 解决，只在本机 VT 做 2026 状态机并延迟发布帧。
+- DEC 2026 synchronized output 由依赖的 `vte 0.15` 实现：`CSI ? 2026 h` 之后的字节进入同步缓冲，`CSI ? 2026 l` 时一次性写入网格，所以 UI 不会看到半帧。`vte` 只记录 150ms 超时，不负责触发；alacritty 的 event loop 会调用 `stop_sync`，CobDeck 没有 event loop，因此由 session actor 的 8ms tick 调用 `Terminal::flush_sync_if_expired` 执行同一策略，程序卡在同步块里也不会永远冻结输出。见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) P8 与 [PRODUCT.md](PRODUCT.md) 第 3.1 节。
 - 极端情况下（单行超长、宽字符跨边界），reflow 的折行位置由 VT 内核决定；测试保证的是“内容不重复/不丢失”，不是“每一行视觉上完全不变”。向 Ghostty 看齐时，soft-wrap reflow 与 ConPTY「不从 scrollback 回拉」也走 P8，而不是第二份远端 VT。
+
+### soft-wrap reflow 与 ConPTY
+
+- 列宽 reflow 由 `alacritty_terminal` 完成。`soft_wrapped_content_survives_continuous_column_changes` 用 16 条 70 字符长行穿过 9 组宽度（8–90 列），每步断言把网格按行拼接后与原始内容完全一致：内容不丢、不重复。
+- 缩窄列时，如果光标停在满行行尾，alacritty 会保持该逻辑行末尾所在的屏幕行不变，把前半段推进 scrollback（`display_offset = 0` 时不在视口）。内容仍在 scrollback 中，但视口看到的不是该行的开头；这是 alacritty 的光标锚定行为，当前不做补偿。
+- 高度增加时 `alacritty_terminal 0.26` 的 `Grid::grow_lines` 总是 `from_history = min(history_size, lines_added)`，即从 scrollback 回拉；`Config` 没有 `resize_pull_scrollback` 开关。因此本地 ConPTY 与 SSH 共用同一行为，无法在不 patch/vendor 依赖的前提下实现 Ghostty 的 ConPTY no-pull 语义。`stream_resize_keeps_output_ordered_and_updates_dimensions` 固定了 actor 侧 resize 与输出同队列、尺寸和内容正确的契约。
