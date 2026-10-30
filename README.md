@@ -230,6 +230,7 @@ cargo test --workspace
 - 终端高度增大时会从 scrollback 回拉行；本地 ConPTY 与 SSH 行为一致，尚未实现 Ghostty 的 ConPTY no-pull（`alacritty_terminal` 未暴露该策略，见 `docs/RESIZE.md`）；
 - 远程 FILES 只应用 settings exclude 与内置依赖目录，不读取远程 `.gitignore`；远程搜索的 context lines 明确降级，因为 grep 输出无法区分上下文行与命中行；
 - 系统文件剪贴板：本地 FILES 的**复制**（`Ctrl+C` 或右键 Copy）会同时写入 Windows `CF_HDROP`，可直接粘贴到资源管理器/其他应用；**剪切**（`Ctrl+X`）与 SSH 远程文件只在本应用内部生效（远程路径在本机不存在，剪切到资源管理器还需要 `CFSTR_PREFERREDDROPEFFECT`）；
+- SSH 文件拖拽：本地文件拖入窗口只会按当前选中的远程目录上传，不能精确落到悬停目录；远程文件也还不能拖出窗口直接下载到资源管理器。目标见 [docs/PRODUCT.md](docs/PRODUCT.md) 3.2（已记录，未实现）；
 - file nesting、多仓库/多根 workspace、worktree、timeline、diff 已暂存侧的 undo 尚未实现；
 - hot exit 备份只覆盖当前工作区的本地 dirty buffer；macOS 没有回收站 restore API，删除撤销会给出明确的不支持提示；
 - 少量诊断错误/提示仍为英文；

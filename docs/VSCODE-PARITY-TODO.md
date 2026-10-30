@@ -167,3 +167,13 @@
 - [x] **soft-wrap reflow**：`alacritty_terminal` 的列宽 reflow 足够保留内容；新增 `soft_wrapped_content_survives_continuous_column_changes`，用 16 条 70 字符长行穿过 9 组宽度（8–90 列），每步断言拼接后的内容与原始内容完全一致。注意：缩窄列时若光标停在满行行尾，alacritty 会把该逻辑行的前半段推进 scrollback（`display_offset = 0` 时不在视口），内容不丢，属于 alacritty 的光标锚定行为，不另做补偿。
 - [ ] **ConPTY vs SSH 语义**：调查结论（2026-10-29）：`alacritty_terminal 0.26` 的 `Grid::grow_lines` 在增行时总是从 history 回拉（`from_history = min(history_size, lines_added)`），`Config` 没有 `resize_pull_scrollback` 开关，`Term::resize` 也不暴露该策略。因此在“不 fork/不 patch 依赖”的约束下无法实现 ConPTY 的 no-pull 语义；当前本地与 SSH 共用同一 VT 行为；actor 侧已用 `stream_resize_keeps_output_ordered_and_updates_dimensions`（SSH）和 `conpty_resize_updates_dimensions_and_keeps_the_prompt`（Windows 本地 ConPTY，缩/放后 prompt 不丢）验证 resize 与输出同队列、尺寸正确。需要真正区分时，只能 patch/vendor `alacritty_terminal` 给 `Config` 加开关，或接受与 Ghostty 的已知偏差。
 - [x] **回归**：在现有「编号 token 恰好一次」之外，新增 `synchronized_status_repaint_and_flood_survive_resizes`（同步块/CUP 状态栏 + 8 组宽度 + 每轮 60 行输出，token 恰好一次、同步块不提前上屏）与 `tui_scroll_region_output_never_duplicates`（DECSTBM 滚动区 + 状态栏 + 连续列宽，断言不重复）；不断言与 Ghostty 像素级一致。
+
+## 待排期：SFTP 拖拽上传/下载（2026-10-30 记录，未实现）
+
+目标与边界见 [PRODUCT.md](PRODUCT.md) 3.2；先记录，不排入阶段一/阶段二。
+
+- [ ] 本地文件拖到远程 FILES 的**指定目录**（悬停目录，而不是当前选中的远程目录）上传；
+- [ ] 远程文件拖出应用窗口，到资源管理器/桌面/任意文件夹，下载到用户实际放下的位置；
+- [ ] 重名/覆盖确认、进度、取消、单文件失败不阻断、断线/权限错误可见、临时文件清理；
+- [ ] 复用现有 SSH/SFTP 与 Windows OLE 拖放 / `CF_HDROP`，不新增组件或服务端；
+- [ ] Windows 优先；macOS/Linux 的拖出方案后续评估。
