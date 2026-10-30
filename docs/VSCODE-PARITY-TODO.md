@@ -21,6 +21,7 @@
 ## 2026-10-30 已完成
 
 - FILES 系统剪贴板：本地复制写入 Windows `CF_HDROP`（`DROPFILES` 头部 + UTF-16 双 NUL 列表），可直接粘贴到资源管理器/其他应用；剪切与 SSH 远程路径仍走应用内剪贴板。`apps/desktop/src/clipboard.rs` 带 DROPFILES 布局单测和一个手动剪贴板回环测试。
+- FILES 文件嵌套与自定义 badge：`explorer.file_nesting` + `explorer.file_nesting_patterns`（`${capture}`、逗号分隔子模式、多级嵌套、默认 VS Code 规则）把相关文件收进父文件；`explorer.badges` 用 glob 定义角标文字/颜色。模型在 `cob-explorer`（`glob.rs` / `nesting.rs`），嵌套是可见行的纯投影，树本身仍保存真实路径，因此选择、拖放、Reveal、过滤都复用原有逻辑；Settings 新增两个开关。
 - 优先级调整：阶段一先做 VS Code 对齐（A1–A5），shell/终端/Agent 打磨移到阶段二。
 
 ## 执行顺序（2026-10-30）
@@ -31,7 +32,7 @@
 
 1. **A1 FILES 功能收口**
    - [x] Windows `CF_HDROP` 系统剪贴板：FILES 复制本地文件后可粘贴到资源管理器/其他应用；
-   - [ ] file nesting 与自定义 badge 规则；
+   - [x] file nesting 与自定义 badge 规则；
    - [ ] 回收站删除的真实窗口验收；100k 文件滚动/展开实测。
 2. **A2 SCM / Git 功能收口**
    - [ ] Git 装饰 tooltip、目录聚合颜色、更细的状态优先级；
@@ -80,7 +81,7 @@
 - [x] 远程文件变化刷新：窗口重新获得焦点时刷新远程树与 Git；操作后定向刷新。
 - [x] 树内排序/过滤 UI（排序循环按钮、隐藏文件开关、文件名过滤框）。
 - [x] Reveal in Explorer：`ExplorerState::reveal` + 自动展开祖先；`explorer.autoReveal` 可开关。
-- [ ] 文件嵌套（file nesting）与自定义 badge 规则。
+- [x] 文件嵌套（file nesting）与自定义 badge 规则：见 2026-10-30 已完成条目；设置项为 `explorer.file_nesting` / `file_nesting_expand` / `file_nesting_patterns` / `badges`。
 - [ ] 大仓库实测：100k 文件滚动帧率、展开耗时、选择批量操作的响应（性能基线与虚拟化见 P6）。
 - [x] 系统剪贴板（Windows CF_HDROP）：本地 FILES 复制（`Ctrl+C` / 右键 Copy）写入 `CF_HDROP`，可从 CobDeck 粘贴到 Explorer/其他应用；剪切与远程文件保持应用内剪贴板。DROPFILES 布局有单测，真实剪贴板回环用 `cargo test -p cobdeck system_clipboard -- --ignored` 手动验证（会替换剪贴板）。
 - [ ] 回收站删除链路真实窗口验收：自动化进程里 `trash` crate 未生成回收站条目；需在 CobDeck GUI 中删除→检查回收站→Ctrl+Z 还原。
@@ -154,8 +155,8 @@
 - [x] **真实 SSH 主机验证**（P3，2026-10-29）：Alibaba Cloud Linux 8 + OpenSSH + procps-ng 3.3.15 上验证了 `Snapshot(None)` 基线、改名 `claude` 进程的 `Direct` 归属和退出后清除；固化为 `crates/cob-ssh/tests/remote_probe_e2e.rs`（opt-in，凭据只从环境变量读取）。BusyBox/容器/fish 仍待测。
 - [ ] **真实 Agent UI 验证**（P3，下一优先级）：用真实 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 逐条核对规则（审批框、transcript viewer、窄窗口换行、`/btw`）；把误报/漏报固化为合成屏幕测试。
 - [ ] **更多 agent 的屏幕清单**：当前内置 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp；`aider`/`crush`/`goose` 等仍用通用启发式。继续移植 Herdr 的对应 TOML 前需按真实 UI 验证，避免误报 blocked。`osc_progress` 区域和 `prompt_box_body`/prompt marker 区域尚未实现。
-- [ ] 文件内容全屏：已支持（PRD P2 已完成），保留验收。
-- [ ] 本地布局/会话恢复：已支持 `layouts.json` / `workspace-state.json`；跨设备同步按已确认架构不做。
+- [x] 文件内容全屏：已支持（PRD P2 已完成），保留验收。
+- [x] 本地布局/会话恢复：已支持 `layouts.json` / `workspace-state.json`，保留验收；跨设备同步按已确认架构不做。
 
 ## P8：终端质量（Ghostty 对照，非 VS Code 对齐）
 

@@ -18,7 +18,8 @@ use cob_config::{
     SmartCommitChanges, Theme, UntrackedChanges,
 };
 use cob_explorer::{
-    ExplorerEntry, ExplorerKind, ExplorerNode, ExplorerState, FileUndo, SortOrder, UndoStack,
+    BadgeRule, ExplorerEntry, ExplorerKind, ExplorerNode, ExplorerState, FileUndo, NestingConfig,
+    SortOrder, UndoStack,
 };
 use cob_fs::{
     Entry, EntryKind, FileContent, FsError, LineEnding, LocalFs, TextEncoding, fuzzy_file_score,
@@ -471,6 +472,8 @@ enum SettingsTab {
 enum SettingsToggle {
     ConfirmDelete,
     AutoReveal,
+    FileNesting,
+    FileNestingExpand,
     PreviewTabs,
     DetectEncoding,
     HotExit,
@@ -1210,6 +1213,7 @@ enum FileListRow {
         expanded: bool,
         selected: bool,
         has_error: bool,
+        has_nested: bool,
         badge: Option<(String, u32)>,
         editing: bool,
         ordered: Rc<Vec<String>>,
@@ -4107,6 +4111,15 @@ impl CobDeckApp {
             SettingsToggle::AutoReveal => {
                 self.settings.explorer.auto_reveal = !self.settings.explorer.auto_reveal;
             }
+            SettingsToggle::FileNesting => {
+                self.settings.explorer.file_nesting = !self.settings.explorer.file_nesting;
+                self.apply_explorer_settings();
+            }
+            SettingsToggle::FileNestingExpand => {
+                self.settings.explorer.file_nesting_expand =
+                    !self.settings.explorer.file_nesting_expand;
+                self.apply_explorer_settings();
+            }
             SettingsToggle::PreviewTabs => {
                 self.settings.editor.preview_tabs = !self.settings.editor.preview_tabs;
             }
@@ -4929,9 +4942,27 @@ impl CobDeckApp {
     fn apply_explorer_settings(&mut self) {
         let sort = self.explorer_sort();
         let show_hidden = self.settings.explorer.show_hidden;
+        let nesting = NestingConfig::compile(
+            self.settings.explorer.file_nesting,
+            self.settings.explorer.file_nesting_expand,
+            self.settings
+                .explorer
+                .file_nesting_patterns
+                .iter()
+                .map(|pattern| (pattern.parent.as_str(), pattern.children.as_str())),
+        );
+        let badges: Vec<BadgeRule> = self
+            .settings
+            .explorer
+            .badges
+            .iter()
+            .filter_map(|rule| BadgeRule::new(&rule.pattern, &rule.label, rule.color.as_deref()))
+            .collect();
         for explorer in [&mut self.file_tree.explorer, &mut self.remote_tree.explorer] {
             explorer.set_sort(sort);
             explorer.show_hidden = show_hidden;
+            explorer.nesting = nesting.clone();
+            explorer.badges = badges.clone();
         }
     }
 
@@ -7784,6 +7815,16 @@ impl CobDeckApp {
             }
         } else {
             self.file_tree.explorer.set_expanded(path, true);
+        }
+    }
+
+    /// Expand or collapse the nested group of a file row. Nesting-disabled
+    /// trees have no groups, so the model silently ignores the request.
+    fn toggle_nested_row(&mut self, path: &str, remote: bool) {
+        if remote {
+            self.remote_tree.explorer.toggle_nested(path);
+        } else {
+            self.file_tree.explorer.toggle_nested(path);
         }
     }
 
@@ -11033,8 +11074,12 @@ impl CobDeckApp {
 
         for row in visible {
             let editing = rename_path == Some(row.path.as_str());
+            let explorer = self.explorer_for(remote);
+            let custom_badge = explorer
+                .badge(&row.path, &row.name)
+                .map(|(label, color)| (label.to_string(), color.unwrap_or(theme::accent())));
             rows.push(FileListRow::Tree {
-                badge: self.git_badge(&row.path, row.kind.is_dir()),
+                badge: custom_badge.or_else(|| self.git_badge(&row.path, row.kind.is_dir())),
                 path: row.path.clone(),
                 name: row.name,
                 depth: row.depth,
@@ -11042,6 +11087,7 @@ impl CobDeckApp {
                 expanded: row.expanded,
                 selected: row.selected,
                 has_error: row.has_error,
+                has_nested: row.has_nested,
                 editing,
                 ordered: ordered.clone(),
             });
@@ -11124,6 +11170,7 @@ impl CobDeckApp {
                 expanded,
                 selected,
                 has_error,
+                has_nested,
                 badge,
                 editing,
                 ordered,
@@ -11135,6 +11182,7 @@ impl CobDeckApp {
                 *expanded,
                 *selected,
                 *has_error,
+                *has_nested,
                 badge.clone(),
                 *editing,
                 ordered.clone(),
@@ -11359,6 +11407,7 @@ impl CobDeckApp {
         expanded: bool,
         selected: bool,
         has_error: bool,
+        has_nested: bool,
         badge: Option<(String, u32)>,
         editing: bool,
         ordered: Rc<Vec<String>>,
@@ -11367,11 +11416,12 @@ impl CobDeckApp {
     ) -> AnyElement {
         let path = path.to_string();
         let path_for_menu = path.clone();
+        let nested_path = path.clone();
         let select_path = path.clone();
         let ordered_for_click = ordered;
         let name = name.to_string();
         let is_dir = kind.is_dir();
-        let icon = if is_dir {
+        let icon = if is_dir || has_nested {
             if expanded { "▾" } else { "▸" }
         } else {
             "·"
@@ -11425,6 +11475,7 @@ impl CobDeckApp {
         } else {
             format!("file-{}", path)
         };
+        let nested_row_id = format!("{row_id}-nested");
         div()
             .id(SharedString::from(row_id))
             .h(px(24.0))
@@ -11525,13 +11576,30 @@ impl CobDeckApp {
                 }
                 cx.notify();
             }))
-            .child(
-                div()
+            .child({
+                let icon_element = div()
                     .w(px(12.0))
                     .text_xs()
-                    .text_color(rgba(if is_dir { theme::muted() } else { theme::dim() }))
-                    .child(icon),
-            )
+                    .text_color(rgba(if is_dir || has_nested {
+                        theme::muted()
+                    } else {
+                        theme::dim()
+                    }))
+                    .child(icon);
+                if has_nested && !is_dir {
+                    icon_element
+                        .id(SharedString::from(nested_row_id))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.toggle_nested_row(&nested_path, remote);
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                } else {
+                    icon_element.into_any_element()
+                }
+            })
             .when(badge.is_some(), |this| {
                 let (label, color) = badge.clone().unwrap_or_default();
                 this.child(
@@ -17405,6 +17473,20 @@ impl CobDeckApp {
                                 self.tr("auto reveal the active file", "自动定位当前文件"),
                                 self.settings.explorer.auto_reveal,
                                 SettingsToggle::AutoReveal,
+                                cx,
+                            ))
+                            .child(self.settings_toggle_row(
+                                "setting-file-nesting",
+                                self.tr("group related files (file nesting)", "文件嵌套分组"),
+                                self.settings.explorer.file_nesting,
+                                SettingsToggle::FileNesting,
+                                cx,
+                            ))
+                            .child(self.settings_toggle_row(
+                                "setting-file-nesting-expand",
+                                self.tr("expand nested files", "展开嵌套文件"),
+                                self.settings.explorer.file_nesting_expand,
+                                SettingsToggle::FileNestingExpand,
                                 cx,
                             ))
                             .child(self.settings_toggle_row(

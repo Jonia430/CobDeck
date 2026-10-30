@@ -2,10 +2,17 @@
 //!
 //! The UI owns one [`ExplorerState`] per workspace. It holds a lazy tree of
 //! [`ExplorerNode`]s, the current multi-selection and the presentation settings
-//! (sort, filter, hidden files). It performs no I/O: the desktop layer lists a
-//! directory and hands the children back through [`ExplorerState::set_children`].
+//! (sort, filter, hidden files, file nesting, custom badges). It performs no
+//! I/O: the desktop layer lists a directory and hands the children back through
+//! [`ExplorerState::set_children`].
 
 use std::collections::{BTreeSet, HashMap};
+
+mod glob;
+mod nesting;
+
+pub use glob::{Glob, GlobMatch, parse_hex_color};
+pub use nesting::{NestingConfig, NestingIndex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExplorerKind {
@@ -76,6 +83,38 @@ pub struct Decoration {
     pub tooltip: Option<String>,
 }
 
+/// A user-configured badge (`explorer.badges`), for example `*.lock` → `L`.
+///
+/// Patterns without a `/` are matched against the file name; patterns with one
+/// are matched against the workspace-relative path, so `**/test_*.py` works.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BadgeRule {
+    pattern: Glob,
+    pub label: String,
+    pub color: Option<u32>,
+}
+
+impl BadgeRule {
+    /// Build a rule from settings. Invalid globs, empty labels and unparsable
+    /// colors are rejected (the color falls back to the theme accent).
+    pub fn new(pattern: &str, label: &str, color: Option<&str>) -> Option<Self> {
+        let pattern = Glob::new(pattern)?;
+        let label = label.trim();
+        if label.is_empty() {
+            return None;
+        }
+        Some(Self {
+            pattern,
+            label: label.to_string(),
+            color: color.and_then(parse_hex_color),
+        })
+    }
+
+    fn matches(&self, path: &str, name: &str) -> bool {
+        self.pattern.is_match(name) || self.pattern.is_match(path)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ExplorerNode {
     pub entry: ExplorerEntry,
@@ -112,10 +151,13 @@ pub struct VisibleRow {
     pub name: String,
     pub depth: usize,
     pub kind: ExplorerKind,
+    /// A directory is expanded, or a file's nested group is expanded.
     pub expanded: bool,
     pub loaded: bool,
     pub selected: bool,
     pub has_error: bool,
+    /// A file that groups other files through the nesting rules.
+    pub has_nested: bool,
     pub decoration: Option<Decoration>,
 }
 
@@ -128,6 +170,13 @@ pub struct ExplorerState {
     pub sort: SortOrder,
     pub filter: String,
     pub show_hidden: bool,
+    /// `explorer.fileNesting.*`, compiled once when settings change.
+    pub nesting: NestingConfig,
+    /// Nested groups the user collapsed. Kept as an override so toggling
+    /// `fileNesting.expand` re-opens the groups that were never touched.
+    pub nested_collapsed: BTreeSet<String>,
+    /// `explorer.badges`, compiled once when settings change.
+    pub badges: Vec<BadgeRule>,
 }
 
 impl Default for ExplorerState {
@@ -139,6 +188,9 @@ impl Default for ExplorerState {
             sort: SortOrder::Default,
             filter: String::new(),
             show_hidden: false,
+            nesting: NestingConfig::default(),
+            nested_collapsed: BTreeSet::new(),
+            badges: Vec::new(),
         }
     }
 }
@@ -316,6 +368,45 @@ impl ExplorerState {
         true
     }
 
+    // -- file nesting ------------------------------------------------------
+
+    /// Whether a nested group is currently open. Groups start open when
+    /// `fileNesting.expand` is set, unless the user collapsed them.
+    pub fn nesting_expanded(&self, path: &str) -> bool {
+        self.nesting.expand != self.nested_collapsed.contains(path)
+    }
+
+    /// Whether `path` groups at least one sibling through the nesting rules.
+    pub fn has_nested(&self, path: &str) -> bool {
+        if !self.nesting.enabled || !self.nesting.has_rules() {
+            return false;
+        }
+        let Some(siblings) = sibling_slice(&self.nodes, path) else {
+            return false;
+        };
+        nesting::index(&self.nesting, siblings, self.show_hidden).has_children(path)
+    }
+
+    /// Toggle a file's nested group. Returns the new expanded state, or `None`
+    /// when `path` has no nested children.
+    pub fn toggle_nested(&mut self, path: &str) -> Option<bool> {
+        if !self.has_nested(path) {
+            return None;
+        }
+        if !self.nested_collapsed.remove(path) {
+            self.nested_collapsed.insert(path.to_string());
+        }
+        Some(self.nesting_expanded(path))
+    }
+
+    /// The first custom badge rule matching a row, as `(label, color)`.
+    pub fn badge(&self, path: &str, name: &str) -> Option<(&str, Option<u32>)> {
+        self.badges
+            .iter()
+            .find(|rule| rule.matches(path, name))
+            .map(|rule| (rule.label.as_str(), rule.color))
+    }
+
     pub fn set_decoration(&mut self, path: &str, decoration: Option<Decoration>) -> bool {
         let Some(node) = find_node_mut(&mut self.nodes, path) else {
             return false;
@@ -377,6 +468,7 @@ impl ExplorerState {
 
     /// Expand every ancestor of `path`, select it and return whether it exists
     /// in the loaded tree. Used by `explorer.autoReveal` after opening a file.
+    /// Nested groups along the way are opened as well.
     pub fn reveal(&mut self, path: &str) -> bool {
         if self.find(path).is_none() {
             return false;
@@ -385,12 +477,46 @@ impl ExplorerState {
         for part in path.split('/') {
             if !ancestor.is_empty() {
                 let _ = self.set_expanded(&ancestor, true);
+                self.nested_collapsed.remove(&ancestor);
             }
             if !ancestor.is_empty() {
                 ancestor.push('/');
             }
             ancestor.push_str(part);
         }
+
+        // A nested file may be hidden by a *sibling* file rather than by one of
+        // its path ancestors, so walk the claim chain upwards.
+        let mut target = path.to_string();
+        for _ in 0..16 {
+            let parent = {
+                let Some(siblings) = sibling_slice(&self.nodes, &target) else {
+                    break;
+                };
+                if !self.nesting.enabled {
+                    break;
+                }
+                let index = nesting::index(&self.nesting, siblings, self.show_hidden);
+                let mut found = None;
+                for (parent, children) in &index.children {
+                    if children.iter().any(|position| {
+                        siblings
+                            .get(*position)
+                            .is_some_and(|node| node.entry.path == target)
+                    }) {
+                        found = Some((*parent).to_string());
+                        break;
+                    }
+                }
+                found
+            };
+            let Some(parent) = parent else {
+                break;
+            };
+            self.nested_collapsed.remove(&parent);
+            target = parent;
+        }
+
         self.select_only(path);
         true
     }
@@ -436,13 +562,25 @@ impl ExplorerState {
 
     /// Flatten the visible tree in display order. When a filter is active,
     /// matching nodes and their ancestors are shown and ancestors are expanded
-    /// so the match is visible.
+    /// so the match is visible. Nested files are emitted under their parent
+    /// instead of at their sorted position.
     pub fn visible_rows(&self) -> Vec<VisibleRow> {
         let filter = self.filter.trim().to_lowercase();
         let mut rows = Vec::new();
-        for node in &self.nodes {
-            collect_rows(self, node, 0, &filter, &mut rows);
-        }
+        let index = self
+            .nesting
+            .enabled
+            .then(|| nesting::index(&self.nesting, &self.nodes, self.show_hidden));
+        collect_level(
+            self,
+            &self.nodes,
+            Level::All,
+            0,
+            &filter,
+            &mut rows,
+            index.as_ref(),
+            true,
+        );
         rows
     }
 
@@ -628,6 +766,21 @@ fn find_node_mut<'a>(nodes: &'a mut [ExplorerNode], path: &str) -> Option<&'a mu
     None
 }
 
+/// The sibling list that contains `path` (the root list for a root path).
+fn sibling_slice<'a>(nodes: &'a [ExplorerNode], path: &str) -> Option<&'a [ExplorerNode]> {
+    for node in nodes {
+        if node.entry.path == path {
+            return Some(nodes);
+        }
+        if path.starts_with(&node.entry.path)
+            && let Some(found) = sibling_slice(&node.children, path)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn remove_node(nodes: &mut Vec<ExplorerNode>, path: &str) -> bool {
     if let Some(index) = nodes.iter().position(|node| node.entry.path == path) {
         nodes.remove(index);
@@ -655,6 +808,14 @@ fn clear_decorations(nodes: &mut [ExplorerNode]) {
     }
 }
 
+/// Which siblings of one listing to emit: the whole listing, or the indices of
+/// one nested group.
+#[derive(Clone, Copy)]
+enum Level<'a> {
+    All,
+    Indices(&'a [usize]),
+}
+
 fn collect_rows(
     state: &ExplorerState,
     node: &ExplorerNode,
@@ -666,9 +827,7 @@ fn collect_rows(
         return;
     }
 
-    let self_matches = filter.is_empty()
-        || node.entry.name.to_lowercase().contains(filter)
-        || node.entry.path.to_lowercase().contains(filter);
+    let self_matches = matches_filter(node, filter);
     let child_matches = !filter.is_empty()
         && node
             .children
@@ -690,14 +849,149 @@ fn collect_rows(
         loaded: node.loaded,
         selected: state.selection.contains(&node.entry.path),
         has_error: node.error.is_some(),
+        has_nested: false,
         decoration: node.decoration.clone(),
     });
 
     if expanded {
-        for child in &node.children {
-            collect_rows(state, child, depth + 1, filter, rows);
+        let index = state
+            .nesting
+            .enabled
+            .then(|| nesting::index(&state.nesting, &node.children, state.show_hidden));
+        collect_level(
+            state,
+            &node.children,
+            Level::All,
+            depth + 1,
+            filter,
+            rows,
+            index.as_ref(),
+            true,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_level(
+    state: &ExplorerState,
+    siblings: &[ExplorerNode],
+    level: Level<'_>,
+    depth: usize,
+    filter: &str,
+    rows: &mut Vec<VisibleRow>,
+    index: Option<&NestingIndex<'_>>,
+    top_level: bool,
+) {
+    match level {
+        Level::All => {
+            for position in 0..siblings.len() {
+                collect_sibling(
+                    state, siblings, position, depth, filter, rows, index, top_level,
+                );
+            }
+        }
+        Level::Indices(indices) => {
+            for &position in indices {
+                collect_sibling(
+                    state, siblings, position, depth, filter, rows, index, top_level,
+                );
+            }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_sibling(
+    state: &ExplorerState,
+    siblings: &[ExplorerNode],
+    position: usize,
+    depth: usize,
+    filter: &str,
+    rows: &mut Vec<VisibleRow>,
+    index: Option<&NestingIndex<'_>>,
+    top_level: bool,
+) {
+    let Some(node) = siblings.get(position) else {
+        return;
+    };
+    if top_level && index.is_some_and(|index| index.is_claimed(&node.entry.path)) {
+        return;
+    }
+    if node.is_dir() {
+        collect_rows(state, node, depth, filter, rows);
+        return;
+    }
+    if !state.show_hidden && node.entry.name.starts_with('.') {
+        return;
+    }
+
+    let nested = index.and_then(|index| index.children_of(&node.entry.path));
+    let self_matches = matches_filter(node, filter);
+    let nested_matches = nested.is_some_and(|nested| {
+        let Some(index) = index else {
+            return false;
+        };
+        nested.iter().any(|child| {
+            siblings
+                .get(*child)
+                .is_some_and(|child| nested_subtree_matches(child, siblings, filter, index))
+        })
+    });
+    if !filter.is_empty() && !self_matches && !nested_matches {
+        return;
+    }
+
+    let expanded = nested.is_some()
+        && (state.nesting_expanded(&node.entry.path) || (!filter.is_empty() && nested_matches));
+    rows.push(VisibleRow {
+        path: node.entry.path.clone(),
+        name: node.entry.name.clone(),
+        depth,
+        kind: node.entry.kind,
+        expanded,
+        loaded: true,
+        selected: state.selection.contains(&node.entry.path),
+        has_error: node.error.is_some(),
+        has_nested: nested.is_some(),
+        decoration: node.decoration.clone(),
+    });
+
+    if expanded && let Some(nested) = nested {
+        collect_level(
+            state,
+            siblings,
+            Level::Indices(nested),
+            depth + 1,
+            filter,
+            rows,
+            index,
+            false,
+        );
+    }
+}
+
+fn matches_filter(node: &ExplorerNode, filter: &str) -> bool {
+    filter.is_empty()
+        || node.entry.name.to_lowercase().contains(filter)
+        || node.entry.path.to_lowercase().contains(filter)
+}
+
+fn nested_subtree_matches(
+    node: &ExplorerNode,
+    siblings: &[ExplorerNode],
+    filter: &str,
+    index: &NestingIndex<'_>,
+) -> bool {
+    if matches_filter(node, filter) {
+        return true;
+    }
+    index.children_of(&node.entry.path).is_some_and(|children| {
+        children.iter().any(|child| {
+            siblings
+                .get(*child)
+                .is_some_and(|child| nested_subtree_matches(child, siblings, filter, index))
+        })
+    })
 }
 
 fn subtree_matches(node: &ExplorerNode, filter: &str) -> bool {
@@ -969,5 +1263,133 @@ mod tests {
             stack.pop(),
             Some(FileUndo::Batch { operations }) if operations.len() == 2
         ));
+    }
+
+    // -- file nesting ------------------------------------------------------
+
+    fn nesting_state(patterns: &[(&str, &str)]) -> ExplorerState {
+        let mut state = ExplorerState::new();
+        state.nesting = NestingConfig::compile(true, true, patterns.iter().copied());
+        state.set_nodes(vec![dir(
+            "src",
+            vec![
+                file("src/index.js"),
+                file("src/index.js.map"),
+                file("src/index.ts"),
+                file("src/readme.md"),
+            ],
+        )]);
+        state
+    }
+
+    fn row_paths(state: &ExplorerState) -> Vec<(String, usize, bool)> {
+        state
+            .visible_rows()
+            .into_iter()
+            .map(|row| (row.path, row.depth, row.has_nested))
+            .collect()
+    }
+
+    #[test]
+    fn nesting_groups_files_under_their_parent() {
+        let state = nesting_state(&[("*.ts", "${capture}.js"), ("*.js", "${capture}.js.map")]);
+        let rows = row_paths(&state);
+        assert_eq!(
+            rows,
+            vec![
+                ("src".to_string(), 0, false),
+                ("src/index.ts".to_string(), 1, true),
+                ("src/index.js".to_string(), 2, true),
+                ("src/index.js.map".to_string(), 3, false),
+                ("src/readme.md".to_string(), 1, false),
+            ]
+        );
+
+        // The nested files keep their real paths, so opening them still works.
+        assert!(state.find("src/index.js.map").is_some());
+    }
+
+    #[test]
+    fn collapsed_nested_group_hides_its_children() {
+        let mut state = nesting_state(&[("*.ts", "${capture}.js")]);
+        assert_eq!(state.toggle_nested("src/index.ts"), Some(false));
+        let rows = row_paths(&state);
+        assert!(!rows.iter().any(|(path, _, _)| path == "src/index.js"));
+
+        assert_eq!(state.toggle_nested("src/index.ts"), Some(true));
+        let rows = row_paths(&state);
+        assert!(rows.iter().any(|(path, _, _)| path == "src/index.js"));
+        assert_eq!(state.toggle_nested("src/readme.md"), None);
+    }
+
+    #[test]
+    fn filter_reveals_nested_matches() {
+        let mut state = nesting_state(&[("*.ts", "${capture}.js"), ("*.js", "${capture}.js.map")]);
+        state.toggle_nested("src/index.ts");
+        assert!(
+            !state
+                .visible_rows()
+                .iter()
+                .any(|row| row.path == "src/index.js")
+        );
+
+        state.filter = "map".to_string();
+        let rows = row_paths(&state);
+        let paths: Vec<&str> = rows.iter().map(|(path, _, _)| path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["src", "src/index.ts", "src/index.js", "src/index.js.map"]
+        );
+    }
+
+    #[test]
+    fn reveal_opens_collapsed_nested_groups() {
+        let mut state = nesting_state(&[("*.ts", "${capture}.js")]);
+        state.toggle_nested("src/index.ts");
+        assert!(
+            !state
+                .visible_rows()
+                .iter()
+                .any(|row| row.path == "src/index.js")
+        );
+
+        assert!(state.reveal("src/index.js"));
+        assert!(state.is_selected("src/index.js"));
+        assert!(
+            state
+                .visible_rows()
+                .iter()
+                .any(|row| row.path == "src/index.js")
+        );
+    }
+
+    #[test]
+    fn disabled_nesting_keeps_every_file_at_its_sorted_position() {
+        let mut state = nesting_state(&[("*.ts", "${capture}.js")]);
+        state.nesting.enabled = false;
+        let rows = row_paths(&state);
+        assert_eq!(rows.len(), 5);
+        assert!(!rows.iter().any(|(_, _, has_nested)| *has_nested));
+        assert_eq!(state.toggle_nested("src/index.ts"), None);
+    }
+
+    #[test]
+    fn badge_rules_match_names_and_paths() {
+        let mut state = ExplorerState::new();
+        state.badges = vec![
+            BadgeRule::new("*.lock", "L", Some("#ff8800")).unwrap(),
+            BadgeRule::new("**/test_*.rs", "T", None).unwrap(),
+        ];
+        assert_eq!(
+            state.badge("Cargo.lock", "Cargo.lock"),
+            Some(("L", Some(0xff8800)))
+        );
+        assert_eq!(
+            state.badge("src/test_glob.rs", "test_glob.rs"),
+            Some(("T", None))
+        );
+        assert_eq!(state.badge("src/glob.rs", "glob.rs"), None);
+        assert!(BadgeRule::new("", "x", None).is_none());
+        assert!(BadgeRule::new("*.rs", " ", None).is_none());
     }
 }

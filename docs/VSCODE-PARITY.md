@@ -1009,8 +1009,10 @@ pub struct SearchMatch {
 - [x] Editor：hot exit、编码/BOM/EOL 保留、preview tab、外部修改检测与 orphan、按 workspace 恢复、find preserve case/regex capture。
 - [x] FILES：排序/过滤/隐藏文件 UI、Reveal、移动同名冲突（覆盖/取消/保留两者）、远程目录复制/递归删除、窗口焦点刷新。
 - [x] 2026-10-29：GIT 变更列表 `uniform_list` 虚拟化 + 行模型按 revision 缓存；编辑器分界线拖动提升到根视图并固定 panel 宽度；所有 modal/右键菜单/全屏编辑器加 `occlude()`，修复点击穿透和输入框失焦；`cargo run -p cobdeck` 增加 `default-run`。
+- [x] 2026-10-30：FILES 系统剪贴板（Windows `CF_HDROP`），本地复制可直接粘贴到资源管理器/其他应用。
+- [x] 2026-10-30：FILES 文件嵌套与自定义 badge。`explorer.file_nesting` 按 `explorer.file_nesting_patterns`（`${capture}`、逗号分隔子模式、多级嵌套、默认 VS Code 规则）把相关文件收进父文件；`explorer.badges` 用 glob 定义角标文字/颜色（名称或相对路径匹配）。嵌套组可折叠，过滤、Reveal 与 `Ctrl+A` 都走同一份可见行投影，树本身仍是真实文件路径。
 - [ ] 渲染性能重构（P6）：普通编辑器行、diff 行、SEARCH 结果统一为可虚拟化的行模型；编辑器/GIT/SEARCH 内容拆成独立 Entity view；建立 2k Git 变更 / 10k diff / 100k 文件树基准。
-- [ ] 仍未完成：FilesService 统一门面、`app.rs` 拆分、file nesting、系统剪贴板 CF_HDROP、大仓库性能实测、多仓库/worktree/timeline、diff staged 侧 undo、GUI 冒烟。
+- [ ] 仍未完成：FilesService 统一门面、`app.rs` 拆分、大仓库性能实测、多仓库/worktree/timeline、diff staged 侧 undo、GUI 冒烟。
 
 ### Phase 0 验收
 

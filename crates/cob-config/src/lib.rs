@@ -303,6 +303,55 @@ pub enum PostCommitCommand {
     Sync,
 }
 
+/// One `explorer.fileNesting.patterns` entry.
+///
+/// `parent` is a file-name glob; its first `*` becomes `${capture}` inside
+/// `children`. `children` is a comma separated list, matching VS Code's syntax
+/// (for example `"${capture}.js, ${capture}.d.ts"`). Rules are applied in
+/// array order: the first parent pattern that matches a file wins.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct FileNestingPattern {
+    pub parent: String,
+    pub children: String,
+}
+
+/// One `explorer.badges` entry: a glob and the label painted next to a file.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ExplorerBadgeRule {
+    /// File-name glob, or a workspace-relative path glob when it contains `/`.
+    pub pattern: String,
+    pub label: String,
+    /// `#rgb` or `#rrggbb`; `None` uses the theme accent.
+    pub color: Option<String>,
+}
+
+/// The default nesting rules, mirroring VS Code's built-in set. They only take
+/// effect when `explorer.file_nesting` is enabled.
+pub fn default_file_nesting_patterns() -> Vec<FileNestingPattern> {
+    [
+        ("*.ts", "${capture}.js"),
+        (
+            "*.js",
+            "${capture}.js.map, ${capture}.min.js, ${capture}.d.ts",
+        ),
+        ("*.jsx", "${capture}.js"),
+        ("*.tsx", "${capture}.ts"),
+        ("tsconfig.json", "tsconfig.*.json"),
+        (
+            "package.json",
+            "package-lock.json, yarn.lock, pnpm-lock.yaml, bun.lockb, bun.lock",
+        ),
+    ]
+    .into_iter()
+    .map(|(parent, children)| FileNestingPattern {
+        parent: parent.to_string(),
+        children: children.to_string(),
+    })
+    .collect()
+}
+
 /// Explorer/FILES behavior.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -319,7 +368,13 @@ pub struct ExplorerSettings {
     /// Show aggregated Git decorations in the tree.
     pub decorations: bool,
     pub incremental_naming: IncrementalNaming,
+    /// Group related files under a parent file (VS Code `fileNesting`).
     pub file_nesting: bool,
+    /// Start nested groups expanded (`fileNesting.expand`).
+    pub file_nesting_expand: bool,
+    pub file_nesting_patterns: Vec<FileNestingPattern>,
+    /// User-defined file badges, painted before the Git status letter.
+    pub badges: Vec<ExplorerBadgeRule>,
     pub show_hidden: bool,
 }
 
@@ -334,6 +389,9 @@ impl Default for ExplorerSettings {
             decorations: true,
             incremental_naming: IncrementalNaming::Simple,
             file_nesting: false,
+            file_nesting_expand: true,
+            file_nesting_patterns: default_file_nesting_patterns(),
+            badges: Vec::new(),
             show_hidden: false,
         }
     }
@@ -597,6 +655,42 @@ impl AppSettings {
             .input_validation_subject_length
             .clamp(10, self.scm.input_validation_length);
         self.scm.commit_history_limit = self.scm.commit_history_limit.clamp(1, 500);
+
+        // Nesting rules keep their order (first match wins), so dedupe with a
+        // set while preserving the array order.
+        let mut seen_patterns = std::collections::BTreeSet::new();
+        self.explorer.file_nesting_patterns =
+            std::mem::take(&mut self.explorer.file_nesting_patterns)
+                .into_iter()
+                .map(|pattern| FileNestingPattern {
+                    parent: pattern.parent.trim().to_string(),
+                    children: pattern.children.trim().to_string(),
+                })
+                .filter(|pattern| !pattern.parent.is_empty() && !pattern.children.is_empty())
+                .filter(|pattern| {
+                    seen_patterns.insert((pattern.parent.clone(), pattern.children.clone()))
+                })
+                .collect();
+        let mut seen_badges = std::collections::BTreeSet::new();
+        self.explorer.badges = std::mem::take(&mut self.explorer.badges)
+            .into_iter()
+            .map(|badge| ExplorerBadgeRule {
+                pattern: badge.pattern.trim().to_string(),
+                label: badge.label.trim().to_string(),
+                color: badge
+                    .color
+                    .map(|color| color.trim().to_string())
+                    .filter(|color| !color.is_empty()),
+            })
+            .filter(|badge| !badge.pattern.is_empty() && !badge.label.is_empty())
+            .filter(|badge| {
+                seen_badges.insert((
+                    badge.pattern.clone(),
+                    badge.label.clone(),
+                    badge.color.clone(),
+                ))
+            })
+            .collect();
         self
     }
 
@@ -896,6 +990,119 @@ mod tests {
         assert_eq!(settings.scm.untracked_changes, UntrackedChanges::Mixed);
         assert!(settings.search.include.is_empty());
         assert!(settings.explorer.confirm_delete);
+    }
+
+    #[test]
+    fn file_nesting_defaults_are_off_but_configured() {
+        let settings = AppSettings::default();
+        assert!(!settings.explorer.file_nesting);
+        assert!(settings.explorer.file_nesting_expand);
+        assert!(settings.explorer.badges.is_empty());
+        let parents: Vec<&str> = settings
+            .explorer
+            .file_nesting_patterns
+            .iter()
+            .map(|pattern| pattern.parent.as_str())
+            .collect();
+        assert!(parents.contains(&"*.ts"));
+        assert!(parents.contains(&"package.json"));
+
+        // An `explorer` object written before nesting existed still gains the
+        // built-in rules instead of silently ending up empty.
+        let old: AppSettings =
+            serde_json::from_str(r#"{"explorer":{"confirm_delete":false}}"#).unwrap();
+        assert!(!old.explorer.confirm_delete);
+        assert!(
+            old.explorer
+                .file_nesting_patterns
+                .iter()
+                .any(|pattern| pattern.parent == "*.ts")
+        );
+    }
+
+    #[test]
+    fn file_nesting_and_badges_roundtrip_and_normalize() {
+        let mut settings = AppSettings::default();
+        settings.explorer.file_nesting = true;
+        settings.explorer.file_nesting_patterns = vec![FileNestingPattern {
+            parent: " *.ts ".to_string(),
+            children: " ${capture}.js ".to_string(),
+        }];
+        settings.explorer.badges = vec![ExplorerBadgeRule {
+            pattern: " *.lock ".to_string(),
+            label: " L ".to_string(),
+            color: Some(" #ff8800 ".to_string()),
+        }];
+
+        let json = serde_json::to_string(&settings).unwrap();
+        let loaded = serde_json::from_str::<AppSettings>(&json)
+            .unwrap()
+            .normalize();
+        assert!(loaded.explorer.file_nesting);
+        assert_eq!(
+            loaded.explorer.file_nesting_patterns,
+            vec![FileNestingPattern {
+                parent: "*.ts".to_string(),
+                children: "${capture}.js".to_string(),
+            }]
+        );
+        assert_eq!(
+            loaded.explorer.badges,
+            vec![ExplorerBadgeRule {
+                pattern: "*.lock".to_string(),
+                label: "L".to_string(),
+                color: Some("#ff8800".to_string()),
+            }]
+        );
+    }
+
+    #[test]
+    fn empty_nesting_and_badge_entries_are_dropped() {
+        let settings = AppSettings {
+            explorer: ExplorerSettings {
+                file_nesting_patterns: vec![
+                    FileNestingPattern {
+                        parent: " ".to_string(),
+                        children: "*.js".to_string(),
+                    },
+                    FileNestingPattern {
+                        parent: "*.ts".to_string(),
+                        children: " ".to_string(),
+                    },
+                    FileNestingPattern {
+                        parent: "*.ts".to_string(),
+                        children: "${capture}.js".to_string(),
+                    },
+                    FileNestingPattern {
+                        parent: " *.ts ".to_string(),
+                        children: "${capture}.js".to_string(),
+                    },
+                ],
+                badges: vec![
+                    ExplorerBadgeRule {
+                        pattern: " ".to_string(),
+                        label: "X".to_string(),
+                        color: None,
+                    },
+                    ExplorerBadgeRule {
+                        pattern: "*.lock".to_string(),
+                        label: " ".to_string(),
+                        color: None,
+                    },
+                    ExplorerBadgeRule {
+                        pattern: "*.lock".to_string(),
+                        label: "L".to_string(),
+                        color: Some(" ".to_string()),
+                    },
+                ],
+                ..ExplorerSettings::default()
+            },
+            ..AppSettings::default()
+        }
+        .normalize();
+        assert_eq!(settings.explorer.file_nesting_patterns.len(), 1);
+        assert_eq!(settings.explorer.badges.len(), 1);
+        assert_eq!(settings.explorer.badges[0].color, None);
     }
 
     #[test]
