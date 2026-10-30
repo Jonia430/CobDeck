@@ -493,7 +493,6 @@ pub struct ScmSettings {
     pub input_validation_length: usize,
     /// Maximum first-line (subject) length.
     pub input_validation_subject_length: usize,
-    pub show_action_button: bool,
     pub auto_refresh: bool,
     pub auto_fetch: bool,
     pub post_commit_command: PostCommitCommand,
@@ -516,7 +515,6 @@ impl Default for ScmSettings {
             input_validation: true,
             input_validation_length: 72,
             input_validation_subject_length: 50,
-            show_action_button: true,
             auto_refresh: true,
             auto_fetch: false,
             post_commit_command: PostCommitCommand::None,

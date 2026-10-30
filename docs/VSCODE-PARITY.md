@@ -423,7 +423,7 @@ SCM 视图：`scm.defaultViewMode=tree|list`、`scm.defaultViewSortKey=name|path
 
 ### 4.1 现有结构
 
-- `apps/desktop/src/app.rs`（设计时约 15k 行，2026-10-29 已约 21k 行）承载工作区、布局、FILES、GIT、编辑器、搜索、SSH、设置等几乎所有 UI 状态。
+- `apps/desktop/src/app.rs` 是应用外壳（设计时约 15k 行，2026-10-29 约 21k 行，2026-10-30 拆分后约 4.2k 行）：保留状态类型定义、`new()`、i18n、`Drop`/`EntityInputHandler`/`Render` 和测试；工作区、FILES、GIT、编辑器、搜索、SSH、设置等分别在 `apps/desktop/src/app/` 的子模块中，通过 `use super::*` 共享父模块的字段和类型。
 - `FileTreeState` / `FileNode` 与 `RemoteTreeState` / `RemoteNode` 是两套平行实现；`render_file_nodes` 与 `render_remote_nodes` 也是两套渲染。
 - `FileTreeState` 只有 `nodes / show_hidden / error / selected: Option<String>`；无多选、排序模式、折叠集合、watcher、Open Editors。
 - `cob-fs` 有路径校验、etag、原子写、create/rename/delete；没有 `stat`、原始字节 API、copy/move、trash、watcher。
@@ -950,7 +950,7 @@ pub struct SearchMatch {
 | Phase 2 | SCM/Git：四组、多选、菜单、提交输入/Action Button、branch/sync、quick diff | Phase 0/1 | M-L / 中 |
 | Phase 3 | Search：独立 SEARCH 视图、选项、include/exclude、分组、替换、历史、远程 | Phase 0 | M / 中 |
 | Phase 4 | Editor 深度：按 workspace 恢复、hot exit、外部修改、编码/EOL、regex/preserve case、preview tab | Phase 1 | M-L / 中 |
-| Phase 5 | 高级：selection stage、amend/signoff、merge editor、stash/worktree/timeline、多仓库、文件嵌套 | Phase 2-4 | L / 高 |
+| Phase 5 | 高级：selection stage、amend/signoff、merge editor、stash、多仓库、文件嵌套 | Phase 2-4 | L / 高 |
 
 > 顺序说明：Explorer/Editor 是 SCM 装饰和 Open Editors 的基础；Search 相对独立，可与 SCM 并行。每阶段结束都可独立发版/验收。
 
@@ -1002,7 +1002,7 @@ pub struct SearchMatch {
 - [ ] `app.rs` 拆分。
 - [x] Settings 分组：`explorer.*`、`editor.*`、`search.*`、`scm.*`，全部带 serde 默认与 clamp，旧 `settings.json` 可直接加载；Settings → General 暴露常用开关。
 - [x] `cob-fs`：`stat`、`TextEncoding`（UTF-8/BOM/UTF-16LE/BE）、`LineEnding`（LF/CRLF/CR）、`write_file_encoded`；`cob-remote` 同步补齐编码/EOL、etag 写前置校验、递归 `copy`、递归 `delete`、`stat` 与 settings exclude。
-- [x] SCM：Action Button（Commit/Publish/Sync/Continue）、smart commit、amend/signoff、消息校验、分支创建/删除/publish、ours/theirs 冲突解决、stash 列表/apply/pop/drop、未跟踪文件丢弃到回收站；`GitStatus` 增加 upstream 与 merge/rebase/cherry-pick 状态。
+- [x] SCM：smart commit、amend/signoff、消息校验、分支创建/删除/publish、ours/theirs 冲突解决、stash 列表/apply/pop/drop、未跟踪文件丢弃到回收站；`GitStatus` 增加 upstream 与 merge/rebase/cherry-pick 状态。Action Button 曾按 VS Code 实现，2026-10-30 按产品决定移除（与提交按钮重复），Sync / Publish / Continue 并入提交下拉菜单。
 - [x] Quick Diff：编辑器 gutter 标记 added/modified/deleted，点击标记打开 diff。
 - [x] SEARCH 独立视图：Aa/ab/.*/AB、include/exclude、multiline、context lines、maxResults、分组/折叠、F4 导航、历史、Replace/Replace All 与一步撤销。
 - [x] 远程搜索替换：SFTP 逐文件读改写，带 etag 校验；远程 context lines 明确降级。
@@ -1012,9 +1012,9 @@ pub struct SearchMatch {
 - [x] 2026-10-30：FILES 系统剪贴板（Windows `CF_HDROP`），本地复制可直接粘贴到资源管理器/其他应用。
 - [x] 2026-10-30：FILES 文件嵌套与自定义 badge。`explorer.file_nesting` 按 `explorer.file_nesting_patterns`（`${capture}`、逗号分隔子模式、多级嵌套、默认 VS Code 规则）把相关文件收进父文件；`explorer.badges` 用 glob 定义角标文字/颜色（名称或相对路径匹配）。嵌套组可折叠，过滤、Reveal 与 `Ctrl+A` 都走同一份可见行投影，树本身仍是真实文件路径。
 - [x] 2026-10-30：Git 装饰收口。冲突改为 `!`（未跟踪仍是 `U`），`GitFile.kind` 区分 untracked / conflict / ignored；FILES badge 悬停显示状态、已暂存/未暂存、重命名来源和路径；目录聚合按 `! > D > M > T > R > C > A > U > I` 取最严重状态，颜色向面板混合表示继承状态，tooltip 列出各状态计数。
-- [x] 2026-10-30：Worktree 与 Timeline。`cob-git` 新增 `GitWorktree`、`worktrees`、`add_worktree`、`remove_worktree`、`file_log`；GIT 面板新增 WORKTREES（列表/新建/移除/打开为 workspace，仅本地）与 TIMELINE（活动文件 `git log --follow`，本地 + 远程，点击复用 commit diff）两个区。
-- [ ] 渲染性能重构（P6）：普通编辑器行、diff 行、SEARCH 结果统一为可虚拟化的行模型；编辑器/GIT/SEARCH 内容拆成独立 Entity view；建立 2k Git 变更 / 10k diff / 100k 文件树基准。
-- [ ] 仍未完成：FilesService 统一门面、`app.rs` 拆分、大仓库性能实测、多仓库/多根 workspace、diff staged 侧 undo、GUI 冒烟。
+- [x] 2026-10-30：Worktree 与 Timeline 曾按 VS Code 对齐实现，同日按产品决定移除（PRD 只要求 Git 变更与暂存/提交）；GIT 面板现在只保留变更/暂存、提交、分支和提交历史。
+- [x] 2026-10-30 渲染性能（P6）：普通编辑器、diff、SEARCH 结果都改为扁平行模型 + `uniform_list`，只构建可见行；编辑器行索引按 `(path, version)` 缓存；`app.rs` 机械拆分为 `src/app/` 下的功能模块。
+- [ ] 仍未完成：Entity 级渲染隔离、真实窗口 60fps 基准、FilesService 统一门面、多仓库/多根 workspace、diff staged 侧 undo、GUI 冒烟。
 
 ### Phase 0 验收
 
@@ -1034,7 +1034,7 @@ pub struct SearchMatch {
 
 - Merge/Staged/Changes/Untracked 分组与计数正确；空组隐藏符合设置。
 - 文件/文件夹/整组/全部 stage/unstage/discard 正确；多选一致。
-- 提交输入校验、Ctrl+Enter、Action Button、Commit & Push/Sync 可用。
+- 提交输入校验、Ctrl+Enter、提交下拉（Commit & Push / Sync / Publish / Continue）可用。
 - Quick Diff 在编辑器 gutter 显示，点击标记可打开 diff。
 - 分支创建/删除、publish、sync 可用；Merge 组支持 ours/theirs 与标记解决。
 

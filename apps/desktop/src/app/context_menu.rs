@@ -1,0 +1,631 @@
+//! Context menu and rename state.
+//!
+//! Child module of `app`. Methods were moved out of `app.rs` mechanically and
+//! still take `CobDeckApp`; they share the state defined in the parent module.
+
+use super::*;
+
+impl CobDeckApp {
+    pub(super) fn begin_rename(
+        &mut self,
+        target: RenameTarget,
+        current: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| TextField::new(current, "name", false, cx));
+        input.read(cx).focus(window);
+        self.rename = Some(RenameState { target, input });
+        cx.notify();
+    }
+
+    pub(super) fn open_context_menu(
+        &mut self,
+        target: ContextMenuTarget,
+        x: f32,
+        y: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (viewport_width, viewport_height) = logical_window_size(window);
+        let (menu_width, menu_height) = match &target {
+            ContextMenuTarget::Files { remote, .. } => (210.0, if *remote { 424.0 } else { 360.0 }),
+            _ => (198.0, 154.0),
+        };
+        let max_x = (viewport_width - menu_width).max(8.0);
+        let max_y = (viewport_height - menu_height).max(8.0);
+        // The commit split button sits on the right edge of the dock. Anchor its
+        // dropdown under the arrow (right-aligned) instead of letting the clamp
+        // shove it far to the left.
+        let x = if matches!(&target, ContextMenuTarget::GitCommit) {
+            (x - menu_width).max(8.0)
+        } else {
+            x
+        };
+        self.context_menu = Some(ContextMenuState {
+            x: x.clamp(8.0, max_x),
+            y: y.clamp(8.0, max_y),
+            target,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn context_item(
+        &self,
+        id: &'static str,
+        label: String,
+        danger: bool,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.context_item_enabled(id, label, danger, true, action, cx)
+    }
+
+    pub(super) fn context_item_enabled(
+        &self,
+        id: &'static str,
+        label: String,
+        danger: bool,
+        enabled: bool,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let color = if !enabled {
+            theme::disabled()
+        } else if danger {
+            theme::danger()
+        } else {
+            theme::text()
+        };
+        div()
+            .id(id)
+            .px_3()
+            .h(px(28.0))
+            .flex()
+            .items_center()
+            .text_xs()
+            .text_color(rgba(color))
+            .when(enabled, |this| {
+                this.cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::selected())))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _event, window, cx| {
+                    cx.stop_propagation();
+                    if !enabled {
+                        return;
+                    }
+                    this.context_menu = None;
+                    action(this, window, cx);
+                    cx.notify();
+                }),
+            )
+            .child(label)
+            .into_any_element()
+    }
+
+    pub(super) fn render_context_menu(
+        &self,
+        _window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(menu) = self.context_menu.as_ref() else {
+            return div().into_any_element();
+        };
+        let mut items = Vec::new();
+        match &menu.target {
+            ContextMenuTarget::Tab(tab_id) => {
+                let tab_id_for_rename = tab_id.clone();
+                let tab_id_for_close = tab_id.clone();
+                let title = self
+                    .layout
+                    .tab(tab_id)
+                    .map(|tab| tab.title.clone())
+                    .unwrap_or_default();
+                items.push(self.context_item(
+                    "ctx-rename-tab",
+                    self.tr("Rename tab", "重命名标签"),
+                    false,
+                    move |this, window, cx| {
+                        this.begin_rename(
+                            RenameTarget::Tab(tab_id_for_rename.clone()),
+                            &title,
+                            window,
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+                items.push(self.context_item(
+                    "ctx-close-tab",
+                    self.tr("Close tab", "关闭标签"),
+                    true,
+                    move |this, _window, cx| {
+                        this.close_tab(&tab_id_for_close, cx);
+                    },
+                    cx,
+                ));
+            }
+            ContextMenuTarget::Pane { tab_id, pane_id } => {
+                let tab_id_for_split = tab_id.clone();
+                let pane_for_split = pane_id.clone();
+                let pane_for_close = pane_id.clone();
+                let pane_for_rename = pane_id.clone();
+                let title = self
+                    .panes
+                    .get(pane_id)
+                    .map(|pane| pane.title.clone())
+                    .unwrap_or_default();
+                items.push(self.context_item(
+                    "ctx-rename-pane",
+                    self.tr("Rename pane", "重命名窗格"),
+                    false,
+                    move |this, window, cx| {
+                        this.begin_rename(
+                            RenameTarget::Pane(pane_for_rename.clone()),
+                            &title,
+                            window,
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+                items.push(self.context_item(
+                    "ctx-split-right",
+                    self.tr("Split right", "向右分屏"),
+                    false,
+                    move |this, window, cx| {
+                        this.split_pane(
+                            tab_id_for_split.clone(),
+                            pane_for_split.clone(),
+                            SplitDirection::Row,
+                            window,
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+                let tab_id_for_down = tab_id.clone();
+                let pane_for_down = pane_id.clone();
+                items.push(self.context_item(
+                    "ctx-split-down",
+                    self.tr("Split down", "向下分屏"),
+                    false,
+                    move |this, window, cx| {
+                        this.split_pane(
+                            tab_id_for_down.clone(),
+                            pane_for_down.clone(),
+                            SplitDirection::Column,
+                            window,
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+                items.push(self.context_item(
+                    "ctx-close-pane",
+                    self.tr("Close pane", "关闭窗格"),
+                    true,
+                    move |this, _window, cx| {
+                        this.close_pane(&pane_for_close, cx);
+                    },
+                    cx,
+                ));
+            }
+            ContextMenuTarget::Files { remote, target } => {
+                let remote = *remote;
+                let paste_target = target.clone();
+                let new_file_target = target.clone();
+                let new_dir_target = target.clone();
+                let has_selection = if remote {
+                    self.remote_tree.selected_path().is_some()
+                } else {
+                    self.file_tree.selected_path().is_some()
+                };
+                let separator = || {
+                    div()
+                        .mx_2()
+                        .my_1()
+                        .h(px(1.0))
+                        .bg(rgba(theme::separator()))
+                        .into_any_element()
+                };
+                items.push(self.context_item(
+                    "ctx-files-new-file",
+                    self.tr("New file", "新建文件"),
+                    false,
+                    move |this, window, cx| {
+                        this.start_inline_file_new(
+                            remote,
+                            false,
+                            new_file_target.clone(),
+                            window,
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+                items.push(self.context_item(
+                    "ctx-files-new-dir",
+                    self.tr("New folder", "新建目录"),
+                    false,
+                    move |this, window, cx| {
+                        this.start_inline_file_new(
+                            remote,
+                            true,
+                            new_dir_target.clone(),
+                            window,
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+                let selected_paths = if remote {
+                    self.remote_tree.explorer.selected_paths()
+                } else {
+                    self.file_tree.explorer.selected_paths()
+                };
+                let can_copy = !selected_paths.is_empty();
+                let can_paste = self
+                    .file_clipboard
+                    .as_ref()
+                    .is_some_and(|clipboard| clipboard.remote == remote);
+
+                items.push(separator());
+                let copy_paths = selected_paths.clone();
+                items.push(self.context_item_enabled(
+                    "ctx-files-copy",
+                    self.tr("Copy", "复制"),
+                    false,
+                    can_copy,
+                    move |this, _window, cx| {
+                        this.copy_local_files_to_system_clipboard(&copy_paths, remote);
+                        this.file_clipboard = Some(FileClipboard {
+                            paths: copy_paths.clone(),
+                            cut: false,
+                            remote,
+                        });
+                        cx.notify();
+                    },
+                    cx,
+                ));
+                let cut_paths = selected_paths.clone();
+                items.push(self.context_item_enabled(
+                    "ctx-files-cut",
+                    self.tr("Cut", "剪切"),
+                    false,
+                    can_copy,
+                    move |this, _window, cx| {
+                        this.file_clipboard = Some(FileClipboard {
+                            paths: cut_paths.clone(),
+                            cut: true,
+                            remote,
+                        });
+                        cx.notify();
+                    },
+                    cx,
+                ));
+                let paste_destination = paste_target.clone();
+                items.push(self.context_item_enabled(
+                    "ctx-files-paste",
+                    self.tr("Paste", "粘贴"),
+                    false,
+                    can_paste,
+                    move |this, _window, cx| {
+                        this.paste_files(paste_destination.clone(), cx);
+                    },
+                    cx,
+                ));
+                items.push(separator());
+                items.push(self.context_item_enabled(
+                    "ctx-files-rename",
+                    self.tr("Rename", "重命名"),
+                    false,
+                    has_selection,
+                    move |this, window, cx| {
+                        this.start_inline_file_rename(remote, window, cx);
+                    },
+                    cx,
+                ));
+                items.push(self.context_item_enabled(
+                    "ctx-files-delete",
+                    self.tr("Delete", "删除"),
+                    true,
+                    has_selection,
+                    move |this, _window, cx| {
+                        let selected = if remote {
+                            this.remote_tree.selected_path().map(str::to_string)
+                        } else {
+                            this.file_tree.selected_path().map(str::to_string)
+                        };
+                        if let Some(path) = selected {
+                            this.open_file_delete_dialog(path, cx);
+                        }
+                    },
+                    cx,
+                ));
+                items.push(separator());
+                items.push(self.context_item_enabled(
+                    "ctx-files-insert-path",
+                    self.tr("Insert path in terminal", "插入路径到终端"),
+                    false,
+                    has_selection,
+                    move |this, _window, cx| {
+                        this.insert_selected_path(cx);
+                    },
+                    cx,
+                ));
+                if remote {
+                    items.push(self.context_item(
+                        "ctx-files-upload",
+                        self.tr("Upload file…", "上传文件…"),
+                        false,
+                        move |this, _window, cx| {
+                            this.upload_remote_file(cx);
+                        },
+                        cx,
+                    ));
+                    let can_download = self
+                        .remote_tree
+                        .selected_path()
+                        .is_some_and(|path| !self.remote_is_dir(path));
+                    items.push(self.context_item_enabled(
+                        "ctx-files-download",
+                        self.tr("Download file…", "下载文件…"),
+                        false,
+                        can_download,
+                        move |this, _window, cx| {
+                            this.download_remote_file(cx);
+                        },
+                        cx,
+                    ));
+                }
+                items.push(separator());
+                items.push(self.context_item(
+                    "ctx-files-refresh",
+                    self.tr("Refresh", "刷新"),
+                    false,
+                    move |this, _window, cx| {
+                        if remote {
+                            this.remote_tree.explorer.set_nodes(Vec::new());
+                            this.reload_remote_tree(cx);
+                        } else {
+                            this.reload_tree();
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ));
+                let show_hidden = if remote {
+                    self.remote_tree.explorer.show_hidden
+                } else {
+                    self.file_tree.explorer.show_hidden
+                };
+                items.push(self.context_item(
+                    "ctx-files-hidden",
+                    format!(
+                        "{}{}",
+                        if show_hidden { "✓ " } else { "   " },
+                        self.tr("Show hidden files", "显示隐藏文件")
+                    ),
+                    false,
+                    move |this, _window, cx| {
+                        if remote {
+                            this.remote_tree.explorer.show_hidden =
+                                !this.remote_tree.explorer.show_hidden;
+                            this.remote_tree.explorer.set_nodes(Vec::new());
+                            this.reload_remote_tree(cx);
+                        } else {
+                            this.file_tree.explorer.show_hidden =
+                                !this.file_tree.explorer.show_hidden;
+                            this.reload_tree();
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ));
+            }
+            ContextMenuTarget::GitCommit => {
+                items.push(self.context_item(
+                    "ctx-git-commit",
+                    self.tr("Commit", "提交"),
+                    false,
+                    |this, _window, cx| this.git_commit(cx),
+                    cx,
+                ));
+                items.push(self.context_item(
+                    "ctx-git-commit-push",
+                    self.tr("Commit & Push", "提交并推送"),
+                    false,
+                    |this, _window, cx| this.git_commit_and_push(cx),
+                    cx,
+                ));
+                items.push(self.context_item(
+                    "ctx-git-sync",
+                    self.tr("Sync branch", "同步分支"),
+                    false,
+                    |this, _window, cx| this.git_sync(cx),
+                    cx,
+                ));
+                items.push(self.context_item(
+                    "ctx-git-publish",
+                    self.tr("Publish branch", "发布分支"),
+                    false,
+                    |this, _window, cx| this.git_publish(cx),
+                    cx,
+                ));
+                if self
+                    .scm
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.operation.is_active())
+                {
+                    items.push(self.context_item(
+                        "ctx-git-continue",
+                        self.tr("Continue operation", "继续操作"),
+                        false,
+                        |this, _window, cx| this.git_continue(cx),
+                        cx,
+                    ));
+                }
+            }
+            ContextMenuTarget::GitResource { section, path } => {
+                let kind = *section;
+                let target_path = path.clone();
+                let file = self.git_status.as_ref().and_then(|status| {
+                    status
+                        .files
+                        .iter()
+                        .find(|file| file.path.as_str() == path.as_str())
+                });
+                let orig = file.and_then(|file| file.orig_path.clone());
+                let selected = self.scm.paths_in(kind);
+                let paths = if selected.iter().any(|selected| selected == path) {
+                    selected
+                } else {
+                    vec![target_path.clone()]
+                };
+                let count = paths.len();
+
+                let open_change_path = target_path.clone();
+                items.push(self.context_item(
+                    "ctx-git-open-change",
+                    self.tr("Open changes", "打开更改"),
+                    false,
+                    move |this, _window, cx| {
+                        this.open_diff(
+                            &open_change_path,
+                            orig.as_deref(),
+                            kind == ScmSectionKind::Staged,
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+                let open_file_path = target_path.clone();
+                items.push(self.context_item(
+                    "ctx-git-open-file",
+                    self.tr("Open file", "打开文件"),
+                    false,
+                    move |this, window, cx| {
+                        this.open_git_file(&open_file_path, window, cx);
+                    },
+                    cx,
+                ));
+                if kind == ScmSectionKind::Staged {
+                    let paths = paths.clone();
+                    items.push(self.context_item(
+                        "ctx-git-unstage-selected",
+                        format!("{} ({})", self.tr("Unstage", "取消暂存"), count),
+                        false,
+                        move |this, _window, cx| this.git_unstage_many(paths.clone(), cx),
+                        cx,
+                    ));
+                } else {
+                    let paths = paths.clone();
+                    let label = if kind == ScmSectionKind::Merge {
+                        self.tr("Resolve", "标记为已解决")
+                    } else {
+                        self.tr("Stage", "暂存")
+                    };
+                    items.push(self.context_item(
+                        "ctx-git-stage-selected",
+                        format!("{} ({})", label, count),
+                        false,
+                        move |this, _window, cx| this.git_stage_many(paths.clone(), cx),
+                        cx,
+                    ));
+                }
+                if kind != ScmSectionKind::Merge {
+                    let path = target_path.clone();
+                    items.push(self.context_item_enabled(
+                        "ctx-git-discard-selected",
+                        if kind == ScmSectionKind::Staged {
+                            self.tr("Discard staged changes", "丢弃暂存更改")
+                        } else {
+                            self.tr("Discard changes", "丢弃更改")
+                        },
+                        true,
+                        count == 1,
+                        move |this, _window, cx| {
+                            this.pending_discard = Some(PendingDiscard {
+                                path: path.clone(),
+                                staged: kind == ScmSectionKind::Staged,
+                            });
+                            cx.notify();
+                        },
+                        cx,
+                    ));
+                }
+                items.push(self.context_item(
+                    "ctx-git-refresh-resource",
+                    self.tr("Refresh", "刷新"),
+                    false,
+                    |this, _window, cx| this.refresh_git(cx),
+                    cx,
+                ));
+            }
+        }
+
+        let panel = div()
+            .absolute()
+            .left(px(menu.x))
+            .top(px(menu.y))
+            .w(px(190.0))
+            .py_1()
+            .rounded_md()
+            .bg(rgba(theme::panel_alt()))
+            .border_1()
+            .border_color(rgba(theme::border_strong()))
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(items);
+
+        div()
+            .absolute()
+            .occlude()
+            .top_0()
+            .left_0()
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _event, _window, cx| {
+                    this.context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(panel)
+            .into_any_element()
+    }
+
+    pub(super) fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.rename.take() else {
+            return;
+        };
+        let value = state.input.read(cx).value().trim().to_string();
+        if value.is_empty() {
+            return;
+        }
+        match &state.target {
+            RenameTarget::Tab(tab_id) => {
+                self.layout.rename_tab(tab_id, value);
+            }
+            RenameTarget::Pane(pane_id) => {
+                if let Some(pane) = self.panes.get_mut(pane_id) {
+                    pane.title = value;
+                }
+            }
+        }
+        self.persist_layouts();
+        cx.notify();
+    }
+}

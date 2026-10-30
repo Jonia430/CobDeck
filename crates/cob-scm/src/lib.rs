@@ -139,22 +139,6 @@ impl ScmSection {
     }
 }
 
-/// The action shown on the repository row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScmAction {
-    Commit,
-    Publish,
-    Sync,
-    Continue,
-    None,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ScmActionButton {
-    pub action: ScmAction,
-    pub enabled: bool,
-}
-
 /// Settings that affect grouping and open behavior. These mirror the small set
 /// of VS Code Git settings CobDeck actually supports.
 #[derive(Clone, Copy, Debug)]
@@ -282,7 +266,6 @@ pub struct ScmSnapshot {
     pub operation: GitOperation,
     /// Always contains all four sections, in display order.
     pub sections: Vec<ScmSection>,
-    pub action_button: ScmActionButton,
     pub error: Option<String>,
 }
 
@@ -342,39 +325,6 @@ impl ScmSnapshot {
             ScmSection::new(ScmSectionKind::Untracked, untracked),
         ];
 
-        let total: usize = sections.iter().map(ScmSection::count).sum();
-        let has_conflicts = sections[0].count() > 0;
-        let detached = status.branch.is_empty() || status.branch == "detached";
-        // Action Button priority, matching `actionButton.ts`: a merge/rebase in
-        // progress wins, then commit, then publish, then sync, then a disabled
-        // commit button for a clean branch with an upstream.
-        let action_button = if has_conflicts || status.operation.is_active() {
-            ScmActionButton {
-                action: ScmAction::Continue,
-                enabled: !has_conflicts,
-            }
-        } else if total > 0 {
-            ScmActionButton {
-                action: ScmAction::Commit,
-                enabled: true,
-            }
-        } else if !detached && status.upstream.is_none() {
-            ScmActionButton {
-                action: ScmAction::Publish,
-                enabled: true,
-            }
-        } else if status.ahead > 0 || status.behind > 0 {
-            ScmActionButton {
-                action: ScmAction::Sync,
-                enabled: true,
-            }
-        } else {
-            ScmActionButton {
-                action: ScmAction::Commit,
-                enabled: false,
-            }
-        };
-
         Self {
             root: status.root.clone(),
             branch: status.branch.clone(),
@@ -383,7 +333,6 @@ impl ScmSnapshot {
             behind: status.behind,
             operation: status.operation,
             sections,
-            action_button,
             error: status.error.clone(),
         }
     }
@@ -633,8 +582,6 @@ mod tests {
             1
         );
         assert_eq!(snapshot.total(), 2);
-        assert_eq!(snapshot.action_button.action, ScmAction::Commit);
-        assert!(snapshot.action_button.enabled);
     }
 
     #[test]
@@ -668,33 +615,19 @@ mod tests {
     }
 
     #[test]
-    fn conflicts_go_to_merge_and_offer_continue() {
+    fn conflicts_go_to_merge() {
         let status = make_status(vec![file('U', 'U', true, true, "conflict", "U")]);
         let snapshot = ScmSnapshot::from_status(&status, &ScmOptions::default());
         let merge = snapshot.section(ScmSectionKind::Merge).unwrap();
         assert_eq!(merge.count(), 1);
         assert_eq!(merge.resources[0].code, '!');
-        assert_eq!(snapshot.action_button.action, ScmAction::Continue);
-        // Continue is disabled until every conflict is marked resolved.
-        assert!(!snapshot.action_button.enabled);
     }
 
     #[test]
-    fn clean_repository_disables_commit() {
+    fn clean_repository_has_no_sections() {
         let snapshot = ScmSnapshot::from_status(&make_status(Vec::new()), &ScmOptions::default());
         assert!(snapshot.is_clean());
-        assert_eq!(snapshot.action_button.action, ScmAction::Commit);
-        assert!(!snapshot.action_button.enabled);
         assert!(snapshot.visible_sections(&ScmOptions::default()).is_empty());
-    }
-
-    #[test]
-    fn ahead_or_behind_offers_sync() {
-        let mut status = make_status(Vec::new());
-        status.ahead = 2;
-        let snapshot = ScmSnapshot::from_status(&status, &ScmOptions::default());
-        assert_eq!(snapshot.action_button.action, ScmAction::Sync);
-        assert!(snapshot.action_button.enabled);
     }
 
     #[test]
@@ -779,30 +712,6 @@ mod tests {
             state.anchor_path(ScmSectionKind::Changes).as_deref(),
             Some("a")
         );
-    }
-
-    #[test]
-    fn clean_branch_without_upstream_offers_publish() {
-        let mut status = make_status(Vec::new());
-        status.upstream = None;
-        let snapshot = ScmSnapshot::from_status(&status, &ScmOptions::default());
-        assert_eq!(snapshot.action_button.action, ScmAction::Publish);
-        assert!(snapshot.action_button.enabled);
-    }
-
-    #[test]
-    fn merge_in_progress_offers_continue_but_disabled_while_conflicted() {
-        let mut status = make_status(Vec::new());
-        status.operation = GitOperation::Merge;
-        let snapshot = ScmSnapshot::from_status(&status, &ScmOptions::default());
-        assert_eq!(snapshot.action_button.action, ScmAction::Continue);
-        assert!(snapshot.action_button.enabled);
-
-        let mut conflicted = make_status(vec![file('U', 'U', true, true, "conflict", "U")]);
-        conflicted.operation = GitOperation::Merge;
-        let snapshot = ScmSnapshot::from_status(&conflicted, &ScmOptions::default());
-        assert_eq!(snapshot.action_button.action, ScmAction::Continue);
-        assert!(!snapshot.action_button.enabled);
     }
 
     #[test]

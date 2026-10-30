@@ -1,0 +1,2605 @@
+//! SCM / Git: dock rendering and the actions behind it.
+//!
+//! Child module of `app`. The methods were moved out of `app.rs` mechanically,
+//! so they still take `&self`/`&mut self` on `CobDeckApp` and share the fields
+//! defined in the parent module. Cross-module calls are `pub(super)`; this
+//! split does not change behavior.
+
+use super::*;
+
+impl CobDeckApp {
+    /// Render one row of the virtualized SCM list. Only the visible slice is
+    /// built each frame, which keeps dragging/resizing smooth even when the
+    /// repository has thousands of changed paths.
+    fn render_git_panel_row(&self, row: &GitPanelRow, cx: &mut Context<Self>) -> AnyElement {
+        match row {
+            GitPanelRow::Section {
+                kind,
+                count,
+                empty,
+                open,
+            } => self.git_section_header(*kind, *count, *empty, *open, cx),
+            GitPanelRow::Empty => div()
+                .h(px(24.0))
+                .px_3()
+                .flex()
+                .items_center()
+                .text_xs()
+                .text_color(rgba(theme::faint()))
+                .child(self.tr("No changes", "没有更改"))
+                .into_any_element(),
+            GitPanelRow::Folder {
+                depth,
+                name,
+                key,
+                count,
+                collapsed,
+            } => self.git_folder_row(*depth, name, key, *count, *collapsed, cx),
+            GitPanelRow::File {
+                section,
+                depth,
+                name,
+                path,
+            } => {
+                let file = self
+                    .git_status
+                    .as_ref()
+                    .and_then(|status| status.files.iter().find(|file| &file.path == path))
+                    .cloned();
+                let Some(file) = file else {
+                    return div().h(px(24.0)).into_any_element();
+                };
+                let ordered: Vec<String> = self
+                    .scm
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.section(*section))
+                    .map(|section| {
+                        section
+                            .resources
+                            .iter()
+                            .map(|resource| resource.path.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.git_file_row(&file, *section, *depth, name, &ordered, cx)
+            }
+        }
+    }
+
+    fn git_section_header(
+        &self,
+        kind: ScmSectionKind,
+        count: usize,
+        empty: bool,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (label_en, label_zh) = match kind {
+            ScmSectionKind::Merge => ("MERGE CHANGES", "合并更改"),
+            ScmSectionKind::Staged => ("STAGED CHANGES", "已暂存的更改"),
+            ScmSectionKind::Changes => ("CHANGES", "更改"),
+            ScmSectionKind::Untracked => ("UNTRACKED CHANGES", "未跟踪的更改"),
+        };
+        let (action_en, action_zh) = if kind == ScmSectionKind::Staged {
+            ("unstage all", "全部取消暂存")
+        } else {
+            ("stage all", "全部暂存")
+        };
+        let id = kind.id();
+        div()
+            .id(SharedString::from(format!("git-section-{id}")))
+            .h(px(24.0))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .text_color(rgba(theme::muted()))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(theme::hover())))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.scm.toggle_section(kind);
+                this.git_rows_revision = this.git_rows_revision.wrapping_add(1);
+                cx.notify();
+            }))
+            .child(div().w(px(12.0)).child(if open { "▾" } else { "▸" }))
+            .child(
+                div()
+                    .flex_1()
+                    .child(format!("{} · {}", self.tr(label_en, label_zh), count)),
+            )
+            .when(!empty, |this| {
+                this.child(
+                    div()
+                        .id(SharedString::from(format!("git-section-action-{id}")))
+                        .px_1()
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgba(theme::text())))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            match kind {
+                                ScmSectionKind::Staged => this.git_unstage_section(kind, cx),
+                                _ => this.git_stage_section(kind, cx),
+                            }
+                        }))
+                        .child(self.tr(action_en, action_zh)),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn git_file_row(
+        &self,
+        file: &GitFile,
+        kind: ScmSectionKind,
+        depth: usize,
+        name: &str,
+        ordered: &[String],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let path = file.path.clone();
+        let open_path = file.path.clone();
+        let open_orig = file.orig_path.clone();
+        let select_path = file.path.clone();
+        let context_path = file.path.clone();
+        let hunk_path = file.path.clone();
+        let discard_path = file.path.clone();
+        let ordered_for_click = ordered.to_vec();
+        let label = file.label.clone();
+        let display = name.to_string();
+        let staged = kind == ScmSectionKind::Staged;
+        let section = kind.id();
+        let drag_paths = if self.scm.is_selected(kind, &file.path) {
+            self.scm.paths_in(kind)
+        } else {
+            vec![file.path.clone()]
+        };
+        let drag_root = if let Some(remote) = self.remote_git.as_ref() {
+            remote.root.clone()
+        } else {
+            self.git
+                .as_ref()
+                .map(|repo| repo.root().to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let drag_label = if drag_paths.len() == 1 {
+            display.clone()
+        } else {
+            format!("{} {}", drag_paths.len(), self.tr("items", "项"))
+        };
+        let file_drag = FileDrag {
+            remote: self.remote_git.is_some(),
+            root: drag_root,
+            paths: drag_paths,
+            label: drag_label,
+        };
+        let mut row = div()
+            .id(SharedString::from(format!("git-{section}-{}", file.path)))
+            .pl(px(8.0 + depth as f32 * 14.0))
+            .pr_2()
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .on_drag(file_drag, |drag, _, _, cx| {
+                cx.new(|_| FileDragGhost {
+                    label: drag.label.clone(),
+                })
+            })
+            .when(self.scm.is_selected(kind, &file.path), |this| {
+                this.bg(rgba(theme::selected()))
+            })
+            .hover(|style| style.bg(rgba(theme::hover())))
+            .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
+                let (ctrl, shift) = match event {
+                    ClickEvent::Mouse(event) => (
+                        event.down.modifiers.control || event.down.modifiers.platform,
+                        event.down.modifiers.shift,
+                    ),
+                    ClickEvent::Keyboard(_) => (false, false),
+                };
+                if shift {
+                    let anchor = this
+                        .scm
+                        .anchor_path(kind)
+                        .unwrap_or_else(|| select_path.clone());
+                    this.scm
+                        .select_range(kind, &ordered_for_click, &anchor, &select_path);
+                } else if ctrl {
+                    this.scm.toggle_selection(kind, &select_path);
+                } else {
+                    this.scm.select_only(kind, &select_path);
+                    this.open_diff(&open_path, open_orig.as_deref(), staged, cx);
+                }
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    if !this.scm.is_selected(kind, &context_path) {
+                        this.scm.select_only(kind, &context_path);
+                    }
+                    this.open_context_menu(
+                        ContextMenuTarget::GitResource {
+                            section: kind,
+                            path: context_path.clone(),
+                        },
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .child(
+                div()
+                    .w(px(12.0))
+                    .text_xs()
+                    .text_color(rgba(git_label_color(&label)))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .text_xs()
+                    .text_color(rgba(theme::text()))
+                    .child(display),
+            );
+        if staged {
+            row = row
+                .child(
+                    div()
+                        .id(SharedString::from(format!("git-unstage-{}", file.path)))
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgba(theme::muted()))
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgba(theme::text())))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.git_unstage(path.clone(), cx);
+                        }))
+                        .child("−"),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("git-hunks-{}", file.path)))
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgba(theme::muted()))
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgba(theme::text())))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.open_hunks(hunk_path.clone(), true, cx);
+                        }))
+                        .child("▤"),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "git-discard-staged-{}",
+                            file.path
+                        )))
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgba(theme::muted()))
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgba(theme::danger())))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.pending_discard = Some(PendingDiscard {
+                                path: discard_path.clone(),
+                                staged: true,
+                            });
+                            cx.notify();
+                        }))
+                        .child("↺"),
+                );
+        } else {
+            let resolving = kind == ScmSectionKind::Merge;
+            if resolving {
+                let ours_path = file.path.clone();
+                let theirs_path = file.path.clone();
+                row = row
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("git-ours-{}", file.path)))
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(theme::accent()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.resolve_git_conflict(
+                                    ours_path.clone(),
+                                    Some(ConflictSide::Ours),
+                                    cx,
+                                );
+                            }))
+                            .child("O"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("git-theirs-{}", file.path)))
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(theme::info()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.resolve_git_conflict(
+                                    theirs_path.clone(),
+                                    Some(ConflictSide::Theirs),
+                                    cx,
+                                );
+                            }))
+                            .child("T"),
+                    );
+            }
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "git-stage-{section}-{}",
+                        file.path
+                    )))
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgba(theme::accent()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.git_stage(path.clone(), cx);
+                    }))
+                    .child(if resolving { "✓" } else { "+" }),
+            );
+            // Conflicts have no meaningful hunk preview and must not be
+            // discarded from this row; staging the file is the resolve action.
+            if !resolving {
+                row = row
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "git-hunks-{section}-{}",
+                                file.path
+                            )))
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(theme::text())))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.open_hunks(hunk_path.clone(), false, cx);
+                            }))
+                            .child("▤"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "git-discard-{section}-{}",
+                                file.path
+                            )))
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(theme::danger())))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.pending_discard = Some(PendingDiscard {
+                                    path: discard_path.clone(),
+                                    staged: false,
+                                });
+                                cx.notify();
+                            }))
+                            .child("↺"),
+                    );
+            }
+        }
+        row.into_any_element()
+    }
+
+    fn git_folder_row(
+        &self,
+        depth: usize,
+        name: &str,
+        key: &str,
+        count: usize,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key_for_click = key.to_string();
+        let display = name.to_string();
+        div()
+            .id(SharedString::from(format!("git-tree-{key}")))
+            .pl(px(6.0 + depth as f32 * 14.0))
+            .pr_2()
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(theme::hover())))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                if !this.git_tree_collapsed.remove(&key_for_click) {
+                    this.git_tree_collapsed.insert(key_for_click.clone());
+                }
+                this.git_rows_revision = this.git_rows_revision.wrapping_add(1);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(12.0))
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(if collapsed { "▸" } else { "▾" }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .text_xs()
+                    .text_color(rgba(theme::text_secondary()))
+                    .child(display),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(theme::faint()))
+                    .child(count.to_string()),
+            )
+            .into_any_element()
+    }
+
+    /// Render the body of the GIT dock tab.
+    pub(super) fn render_git(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(status) = self.git_status.as_ref() else {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgba(theme::text()))
+                        .child(self.tr("Git unavailable", "Git 不可用")),
+                )
+                .child(
+                    div().text_xs().text_color(rgba(theme::muted())).child(
+                        self.git_error
+                            .clone()
+                            .unwrap_or_else(|| "not a git repository".to_string()),
+                    ),
+                )
+                .into_any_element();
+        };
+
+        let branch = status.branch.clone();
+        let ahead = status.ahead;
+        let behind = status.behind;
+        let options = self.scm_options();
+        // Borrow the cached snapshot; only build a fallback when the panel is
+        // rendered before the first refresh has populated it.
+        let fallback;
+        let snapshot = match self.scm.snapshot.as_ref() {
+            Some(snapshot) => snapshot,
+            None => {
+                fallback = ScmSnapshot::from_status(status, &options);
+                &fallback
+            }
+        };
+        let sections = snapshot.visible_sections(&options);
+        let file_by_path: HashMap<&str, &GitFile> = status
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file))
+            .collect();
+        let tree_view = self.git_tree_view;
+        let graph_open = self.git_graph_open;
+
+        let top = div()
+            .px_2()
+            .py_1()
+            .flex()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(rgba(theme::border()))
+            .child(
+                div()
+                    .id("git-branch")
+                    .flex_1()
+                    .text_sm()
+                    .text_color(rgba(theme::text()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.show_branches = !this.show_branches;
+                        cx.notify();
+                    }))
+                    .child(format!("⑂ {branch}")),
+            )
+            .when(ahead > 0, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(theme::accent()))
+                        .child(format!("↑{ahead}")),
+                )
+            })
+            .when(behind > 0, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(theme::danger()))
+                        .child(format!("↓{behind}")),
+                )
+            })
+            .child(
+                div()
+                    .id("git-view-toggle")
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgba(if tree_view {
+                        theme::accent()
+                    } else {
+                        theme::muted()
+                    }))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgba(theme::text())))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.git_tree_view = !this.git_tree_view;
+                        this.git_rows_revision = this.git_rows_revision.wrapping_add(1);
+                        cx.notify();
+                    }))
+                    .child(if tree_view {
+                        format!("⊞ {}", self.tr("tree", "树形"))
+                    } else {
+                        format!("☰ {}", self.tr("list", "列表"))
+                    }),
+            )
+            .child(
+                div()
+                    .id("git-fetch")
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgba(theme::text())))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.git_remote(GitRemote::Fetch, cx);
+                    }))
+                    .child("F"),
+            )
+            .child(
+                div()
+                    .id("git-pull")
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgba(theme::text())))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.git_remote(GitRemote::Pull, cx);
+                    }))
+                    .child("P"),
+            )
+            .child(
+                div()
+                    .id("git-push")
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgba(theme::text())))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.git_remote(GitRemote::Push, cx);
+                    }))
+                    .child("↑"),
+            )
+            .child(
+                div()
+                    .id("git-stash")
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.stash_changes(cx);
+                    }))
+                    .child("St"),
+            )
+            .child(
+                div()
+                    .id("git-refresh")
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.refresh_git(cx);
+                    }))
+                    .child("↻"),
+            );
+
+        let mut branches: Vec<AnyElement> = Vec::new();
+        if self.show_branches {
+            let details: Vec<GitBranch> = if self.git_branch_details.is_empty() {
+                self.git_branches
+                    .iter()
+                    .map(|name| GitBranch {
+                        name: name.clone(),
+                        current: name == &branch,
+                        upstream: None,
+                        ahead: 0,
+                        behind: 0,
+                    })
+                    .collect()
+            } else {
+                self.git_branch_details.clone()
+            };
+            for candidate in &details {
+                let is_current = candidate.current || candidate.name == branch;
+                let candidate_name = candidate.name.clone();
+                let delete_name = candidate.name.clone();
+                let upstream = candidate.upstream.clone();
+                let ahead = candidate.ahead;
+                let behind = candidate.behind;
+                branches.push(
+                    div()
+                        .id(SharedString::from(format!("git-branch-{}", candidate.name)))
+                        .px_3()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .cursor_pointer()
+                        .when(is_current, |this| this.bg(rgba(theme::selected())))
+                        .hover(|style| style.bg(rgba(theme::hover())))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.switch_git_branch(candidate_name.clone(), cx);
+                        }))
+                        .child(
+                            div()
+                                .text_color(rgba(if is_current {
+                                    theme::accent()
+                                } else {
+                                    theme::muted()
+                                }))
+                                .child(if is_current { "●" } else { "○" }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_color(rgba(theme::text()))
+                                .child(candidate.name.clone()),
+                        )
+                        .when_some(upstream, |this, upstream| {
+                            this.child(
+                                div()
+                                    .text_color(rgba(theme::faint()))
+                                    .child(format!("→ {upstream}")),
+                            )
+                        })
+                        .when(ahead > 0, |this| {
+                            this.child(
+                                div()
+                                    .text_color(rgba(theme::accent()))
+                                    .child(format!("↑{ahead}")),
+                            )
+                        })
+                        .when(behind > 0, |this| {
+                            this.child(
+                                div()
+                                    .text_color(rgba(theme::danger()))
+                                    .child(format!("↓{behind}")),
+                            )
+                        })
+                        .when(!is_current, |this| {
+                            this.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "git-branch-delete-{}",
+                                        candidate.name
+                                    )))
+                                    .px_1()
+                                    .text_color(rgba(theme::muted()))
+                                    .hover(|style| style.text_color(rgba(theme::danger())))
+                                    .on_click(cx.listener(
+                                        move |this, event: &ClickEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                            let _ = event;
+                                            this.delete_git_branch(delete_name.clone(), cx);
+                                        },
+                                    ))
+                                    .child("×"),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+            branches.push(
+                div()
+                    .id("git-new-branch")
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(rgba(theme::accent()))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.start_new_branch(window, cx);
+                    }))
+                    .child("+")
+                    .child(self.tr("New branch", "新建分支"))
+                    .into_any_element(),
+            );
+            if let Some(input) = self.branch_input.clone() {
+                branches.push(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(input)
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id("git-branch-create")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgba(theme::accent_bg()))
+                                        .text_color(rgba(theme::accent()))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.commit_new_branch(cx);
+                                        }))
+                                        .child(self.tr("Create", "创建")),
+                                )
+                                .child(
+                                    div()
+                                        .id("git-branch-cancel")
+                                        .px_2()
+                                        .py_0p5()
+                                        .text_color(rgba(theme::muted()))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.branch_input = None;
+                                            this.branch_error = None;
+                                            cx.notify();
+                                        }))
+                                        .child(self.tr("Cancel", "取消")),
+                                ),
+                        )
+                        .when_some(self.branch_error.clone(), |this, error| {
+                            this.child(div().text_color(rgba(theme::danger())).child(error))
+                        })
+                        .into_any_element(),
+                );
+            }
+        }
+
+        // Flatten the sections into owned rows. `uniform_list` below only
+        // renders the visible slice, and the flattened model is cached until
+        // the status/tree/collapse state changes, so resizing the editor does
+        // not rebuild a tree for thousands of paths on every frame.
+        let revision = self.git_rows_revision;
+        let cached = {
+            let cache = self.git_rows_cache.borrow();
+            (cache.0 == revision).then(|| cache.1.clone())
+        };
+        let rows = match cached {
+            Some(rows) => rows,
+            None => {
+                let mut rows: Vec<GitPanelRow> = Vec::new();
+                for section in &sections {
+                    let kind = section.kind;
+                    let open = !self.scm.is_collapsed(kind);
+                    let files: Vec<&GitFile> = section
+                        .resources
+                        .iter()
+                        .filter_map(|resource| file_by_path.get(resource.path.as_str()).copied())
+                        .collect();
+                    rows.push(GitPanelRow::Section {
+                        kind,
+                        count: section.count(),
+                        empty: files.is_empty(),
+                        open,
+                    });
+                    if !open {
+                        continue;
+                    }
+                    if files.is_empty() {
+                        rows.push(GitPanelRow::Empty);
+                        continue;
+                    }
+                    if tree_view {
+                        for row in git_tree_rows(&files, kind.id(), &self.git_tree_collapsed) {
+                            match row {
+                                GitTreeRow::Dir {
+                                    depth,
+                                    name,
+                                    key,
+                                    count,
+                                    collapsed,
+                                } => rows.push(GitPanelRow::Folder {
+                                    depth,
+                                    name,
+                                    key,
+                                    count,
+                                    collapsed,
+                                }),
+                                GitTreeRow::File { depth, name, file } => {
+                                    rows.push(GitPanelRow::File {
+                                        section: kind,
+                                        depth,
+                                        name,
+                                        path: file.path.clone(),
+                                    })
+                                }
+                            }
+                        }
+                    } else {
+                        for file in files {
+                            rows.push(GitPanelRow::File {
+                                section: kind,
+                                depth: 0,
+                                name: file.path.clone(),
+                                path: file.path.clone(),
+                            });
+                        }
+                    }
+                }
+                let rows = Rc::new(rows);
+                *self.git_rows_cache.borrow_mut() = (revision, rows.clone());
+                rows
+            }
+        };
+        let row_count = rows.len();
+        let processor = cx.processor(move |this, range: Range<usize>, _window, cx| {
+            let mut items = Vec::with_capacity(range.len());
+            for index in range {
+                if let Some(row) = rows.get(index) {
+                    items.push(this.render_git_panel_row(row, cx));
+                } else {
+                    items.push(div().h(px(24.0)).into_any_element());
+                }
+            }
+            items
+        });
+
+        let mut graph_rows: Vec<AnyElement> = Vec::new();
+        if self.git_log.is_empty() {
+            graph_rows.push(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_xs()
+                    .text_color(rgba(theme::faint()))
+                    .child(self.tr("No commits", "没有提交"))
+                    .into_any_element(),
+            );
+        } else {
+            for commit in &self.git_log {
+                let hash = commit.hash.clone();
+                let hash_for_click = hash.clone();
+                let subject = commit.subject.clone();
+                let date = commit.date.clone();
+                graph_rows.push(
+                    div()
+                        .id(SharedString::from(format!("git-commit-{hash}")))
+                        .px_3()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgba(theme::hover())))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.open_commit(hash_for_click.clone(), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .w(px(8.0))
+                                .text_xs()
+                                .text_color(rgba(theme::accent()))
+                                .child("●"),
+                        )
+                        .child(
+                            div()
+                                .w(px(54.0))
+                                .text_xs()
+                                .text_color(rgba(theme::accent()))
+                                .child(hash),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .text_xs()
+                                .text_color(rgba(theme::text()))
+                                .child(subject),
+                        )
+                        .child(div().text_xs().text_color(rgba(theme::muted())).child(date))
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let graph_header = div()
+            .id("git-graph-header")
+            .px_2()
+            .py_1()
+            .border_t_1()
+            .border_color(rgba(theme::border()))
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .text_color(rgba(theme::muted()))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(theme::hover())))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.git_graph_open = !this.git_graph_open;
+                cx.notify();
+            }))
+            .child(div().w(px(12.0)).child(if graph_open { "▾" } else { "▸" }))
+            .child(div().flex_1().child(format!(
+                "{} · {}",
+                self.tr("GRAPH", "提交图"),
+                self.git_log.len()
+            )))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(theme::faint()))
+                    .child(if graph_open {
+                        self.tr("collapse", "收起")
+                    } else {
+                        self.tr("expand", "展开")
+                    }),
+            );
+
+        let mut stash_rows: Vec<AnyElement> = Vec::new();
+        for stash in &self.git_stashes {
+            let index = stash.index;
+            let name = stash.name.clone();
+            let date = stash.date.clone();
+            stash_rows.push(
+                div()
+                    .id(SharedString::from(format!("git-stash-{index}")))
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_color(rgba(theme::text()))
+                            .child(name),
+                    )
+                    .child(div().text_color(rgba(theme::faint())).child(date))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("git-stash-apply-{index}")))
+                            .px_1()
+                            .text_color(rgba(theme::accent()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.apply_stash(index, false, cx);
+                            }))
+                            .child("apply"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("git-stash-pop-{index}")))
+                            .px_1()
+                            .text_color(rgba(theme::accent()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.apply_stash(index, true, cx);
+                            }))
+                            .child("pop"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("git-stash-drop-{index}")))
+                            .px_1()
+                            .text_color(rgba(theme::danger()))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.drop_stash(index, cx);
+                            }))
+                            .child("drop"),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let stash_count = self.git_stashes.len();
+        let stashes_open = self.git_stashes_open;
+
+        let error = self.git_error.clone();
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(top)
+            .child(
+                div()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(rgba(theme::border()))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(rgba(theme::faint()))
+                                    .child(format!(
+                                        "{} ({})",
+                                        self.tr(
+                                            "Message · Ctrl+Enter to commit",
+                                            "提交信息 · Ctrl+Enter 提交"
+                                        ),
+                                        branch
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("git-amend")
+                                    .px_1()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .text_color(rgba(if self.git_amend {
+                                        theme::accent()
+                                    } else {
+                                        theme::muted()
+                                    }))
+                                    .when(self.git_amend, |this| this.bg(rgba(theme::accent_bg())))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.git_amend = !this.git_amend;
+                                        cx.notify();
+                                    }))
+                                    .child("amend"),
+                            )
+                            .when(self.settings.scm.always_sign_off, |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgba(theme::muted()))
+                                        .child("sign-off"),
+                                )
+                            }),
+                    )
+                    .child(self.git_message.clone())
+                    .when(self.settings.scm.input_validation, |this| {
+                        let message = self.git_message.read(cx).value().trim().to_string();
+                        this.when_some(
+                            validate_commit_message(
+                                &message,
+                                self.settings.scm.input_validation_length,
+                                self.settings.scm.input_validation_subject_length,
+                            ),
+                            |this, validation| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgba(match validation.severity {
+                                            ValidationSeverity::Error => theme::danger(),
+                                            ValidationSeverity::Warning => theme::warn(),
+                                            ValidationSeverity::Info => theme::muted(),
+                                        }))
+                                        .child(validation.message),
+                                )
+                            },
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .h(px(30.0))
+                            .w_full()
+                            .overflow_hidden()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgba(theme::accent_border_strong()))
+                            .bg(rgba(theme::accent_bg()))
+                            .child(
+                                div()
+                                    .id("git-commit")
+                                    .flex_1()
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(rgba(theme::accent()))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgba(theme::accent_hover())))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.git_commit(cx);
+                                    }))
+                                    .child("✓")
+                                    .child(self.tr("Commit", "提交")),
+                            )
+                            .child(
+                                div()
+                                    .w(px(1.0))
+                                    .h_full()
+                                    .bg(rgba(theme::accent_border_strong())),
+                            )
+                            .child(
+                                div()
+                                    .id("git-commit-menu")
+                                    .w(px(30.0))
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(rgba(theme::accent()))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgba(theme::accent_hover())))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_context_menu(
+                                                ContextMenuTarget::GitCommit,
+                                                f32::from(event.position.x),
+                                                f32::from(event.position.y),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child("▾"),
+                            ),
+                    ),
+            )
+            .when(self.show_branches && !branches.is_empty(), |this| {
+                this.child(
+                    div()
+                        .id("git-branches")
+                        .flex_shrink_0()
+                        .max_h(px(220.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .children(branches),
+                )
+            })
+            .child(
+                div().id("git-scroll").flex_1().min_h(px(0.0)).child(
+                    uniform_list("git-rows", row_count, processor)
+                        .size_full()
+                        .track_scroll(self.git_scroll.clone()),
+                ),
+            )
+            .child(graph_header)
+            .when(graph_open, |this| {
+                this.child(
+                    div()
+                        .id("git-graph-scroll")
+                        .flex_shrink_0()
+                        .max_h(px(220.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .children(graph_rows),
+                )
+            })
+            .when(stash_count > 0 || stashes_open, |this| {
+                this.child(
+                    div()
+                        .id("git-stash-header")
+                        .px_2()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(rgba(theme::border()))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(rgba(theme::muted()))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgba(theme::hover())))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.git_stashes_open = !this.git_stashes_open;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .w(px(12.0))
+                                .child(if stashes_open { "▾" } else { "▸" }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(format!("{} · {stash_count}", self.tr("STASHES", "储藏"))),
+                        ),
+                )
+                .when(stashes_open, |this| {
+                    this.child(
+                        div()
+                            .id("git-stash-scroll")
+                            .flex_shrink_0()
+                            .max_h(px(160.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .children(stash_rows),
+                    )
+                })
+            })
+            .when(error.is_some(), |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(rgba(theme::danger()))
+                        .child(error.clone().unwrap_or_default()),
+                )
+            })
+            .into_any_element()
+    }
+    pub(super) fn sync_git(&mut self) {
+        // A workspace/pane switch invalidates any in-flight save refresh.
+        self.git_async_generation = self.git_async_generation.wrapping_add(1);
+        if let Some(remote) = self.active_remote_git() {
+            self.remote_git = Some(remote);
+            self.git = None;
+            self.git_status = None;
+            self.git_error = None;
+            self.sync_scm_snapshot();
+            return;
+        }
+        self.remote_git = None;
+        let Some(root) = self.workspaces.active_root() else {
+            self.git = None;
+            self.git_status = None;
+            self.git_error = Some("no workspace".to_string());
+            self.sync_scm_snapshot();
+            return;
+        };
+        match GitRepo::new(root) {
+            Ok(repo) => {
+                self.git_status = repo.status().ok();
+                self.git_branches = repo.branches().unwrap_or_default();
+                self.git_branch_details = repo.branches_detailed().unwrap_or_default();
+                self.git_log = repo.log(15).unwrap_or_default();
+                self.git_stashes = repo.stash_list().unwrap_or_default();
+                self.git_error = match self.git_status {
+                    Some(_) => None,
+                    None => Some("could not read git status".to_string()),
+                };
+                self.git = Some(repo);
+                self.sync_scm_snapshot();
+            }
+            Err(error) => {
+                self.git = None;
+                self.git_status = None;
+                self.git_error = Some(error.to_string());
+                self.sync_scm_snapshot();
+            }
+        }
+    }
+
+    /// Settings that affect SCM grouping. Kept in one place so the UI and the
+    /// snapshot always agree.
+    pub(super) fn scm_options(&self) -> ScmOptions {
+        let untracked = match self.settings.scm.untracked_changes {
+            UntrackedChanges::Mixed => UntrackedMode::Mixed,
+            UntrackedChanges::Separate => UntrackedMode::Separate,
+            UntrackedChanges::Hidden => UntrackedMode::Hidden,
+        };
+        ScmOptions {
+            untracked,
+            open_diff_on_click: self.settings.scm.open_diff_on_click,
+            always_show_staged: self.settings.scm.always_show_staged,
+        }
+    }
+
+    /// Rebuild the SCM view model from the last Git status. Called after every
+    /// status refresh so the panel never renders a stale grouping.
+    pub(super) fn sync_scm_snapshot(&mut self) {
+        let options = self.scm_options();
+        match self.git_status.as_ref() {
+            Some(status) => {
+                let snapshot = ScmSnapshot::from_status(status, &options);
+                self.scm.set_snapshot(snapshot);
+            }
+            None => self.scm = ScmViewState::default(),
+        }
+        self.git_rows_revision = self.git_rows_revision.wrapping_add(1);
+    }
+
+    /// Debounced refresh after an editor save. Several files can be saved in
+    /// one autosave pass; only the last refresh should run.
+    pub(super) fn schedule_git_refresh(&mut self, cx: &mut Context<Self>) {
+        self.git_refresh_generation = self.git_refresh_generation.wrapping_add(1);
+        let generation = self.git_refresh_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.git_refresh_generation == generation {
+                    this.refresh_git_async(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Save-triggered refresh. Git status is a blocking subprocess, so it runs
+    /// on a worker thread; a generation counter discards stale results.
+    pub(super) fn refresh_git_async(&mut self, cx: &mut Context<Self>) {
+        if self.remote_git.is_some() {
+            self.refresh_remote_git(cx);
+            return;
+        }
+        let Some(repo) = self.git.clone() else {
+            return;
+        };
+        self.git_async_generation = self.git_async_generation.wrapping_add(1);
+        let generation = self.git_async_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(repo.status());
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.git_async_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(status) => {
+                        this.git_status = Some(status);
+                        this.sync_scm_snapshot();
+                        this.git_error = None;
+                        this.close_stale_git_views(cx);
+                        this.refresh_quick_diff();
+                    }
+                    Err(error) => this.git_error = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn refresh_git(&mut self, cx: &mut Context<Self>) {
+        // A synchronous refresh supersedes any save-triggered worker result.
+        self.git_async_generation = self.git_async_generation.wrapping_add(1);
+        if self.remote_git.is_some() {
+            self.refresh_remote_git(cx);
+            return;
+        }
+        if let Some(repo) = self.git.as_ref() {
+            match repo.status() {
+                Ok(status) => {
+                    self.git_status = Some(status);
+                    self.git_branches = repo.branches().unwrap_or_default();
+                    self.git_branch_details = repo.branches_detailed().unwrap_or_default();
+                    self.git_log = repo.log(15).unwrap_or_default();
+                    self.git_stashes = repo.stash_list().unwrap_or_default();
+                    self.git_error = None;
+                    self.sync_scm_snapshot();
+                    self.close_stale_git_views(cx);
+                    self.refresh_quick_diff();
+                }
+                Err(error) => self.git_error = Some(error.to_string()),
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn refresh_remote_git(&mut self, cx: &mut Context<Self>) {
+        let Some(remote) = self.remote_git.clone() else {
+            return;
+        };
+        self.remote_git_generation += 1;
+        let generation = self.remote_git_generation;
+        let root = remote.root.clone();
+        let root_for_task = root.clone();
+        let root_for_update = root.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let status_command = format!(
+                "git -C {} status --porcelain=v2 --branch --untracked-files=all",
+                shq(&root_for_task)
+            );
+            let branch_command = format!(
+                "git -C {} branch --format=%(refname:short)",
+                shq(&root_for_task)
+            );
+            let log_command = format!(
+                "git -C {} log -n 15 --format=%h%x09%an%x09%ad%x09%s --date=short",
+                shq(&root_for_task)
+            );
+            let status = remote
+                .control
+                .exec(&status_command, Duration::from_secs(8), 2 * 1024 * 1024)
+                .await;
+            let branches = remote
+                .control
+                .exec(&branch_command, Duration::from_secs(8), 512 * 1024)
+                .await;
+            let log = remote
+                .control
+                .exec(&log_command, Duration::from_secs(8), 1024 * 1024)
+                .await;
+            let _ = tx.send((status, branches, log)).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok((status, branches, log)) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.remote_git_generation != generation {
+                    return;
+                }
+                let mut status_refreshed = false;
+                match status {
+                    Ok(output) if !output.rejected && !output.timed_out => {
+                        this.git_status = Some(parse_status(
+                            &output.stdout_text(),
+                            PathBuf::from(&root_for_update),
+                        ));
+                        this.sync_scm_snapshot();
+                        status_refreshed = true;
+                        if output.stderr.is_empty() {
+                            this.git_error = None;
+                        } else {
+                            this.git_error = Some(output.stderr_text());
+                        }
+                    }
+                    Ok(output) => {
+                        let error = output.stderr_text();
+                        this.git_error = Some(if error.is_empty() {
+                            "remote git command failed".to_string()
+                        } else {
+                            error
+                        });
+                    }
+                    Err(error) => this.git_error = Some(format!("{error:#}")),
+                }
+                if let Ok(output) = branches {
+                    if !output.rejected && !output.timed_out {
+                        this.git_branches = parse_branches(&output.stdout_text());
+                    }
+                }
+                if let Ok(output) = log {
+                    if !output.rejected && !output.timed_out {
+                        this.git_log = parse_log(&output.stdout_text());
+                    }
+                }
+                if status_refreshed {
+                    this.close_stale_git_views(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Recompute gutter marks for the active editor from `git diff`. Quick Diff
+    /// is local-only; remote panes fall back to the diff tab.
+    pub(super) fn refresh_quick_diff(&mut self) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        if file.remote.is_some() || file.diff.is_some() || file.binary {
+            return;
+        }
+        let path = file.path.clone();
+        let Some(repo) = self.git.as_ref() else {
+            self.quick_diff_marks.remove(&path);
+            return;
+        };
+        let Ok(hunks) = repo.diff_hunks(&path, false) else {
+            self.quick_diff_marks.remove(&path);
+            return;
+        };
+        let mut marks = Vec::new();
+        for hunk in hunks {
+            let Some((old_start, old_count, new_start, new_count)) =
+                parse_hunk_header(&hunk.header)
+            else {
+                continue;
+            };
+            if new_count == 0 {
+                marks.push(QuickDiffMark {
+                    line: new_start.max(1),
+                    kind: QuickDiffKind::Deleted,
+                });
+                continue;
+            }
+            for line in new_start..new_start + new_count {
+                marks.push(QuickDiffMark {
+                    line,
+                    kind: if old_count == 0 {
+                        QuickDiffKind::Added
+                    } else {
+                        QuickDiffKind::Modified
+                    },
+                });
+            }
+            let _ = old_start;
+        }
+        marks.sort_by_key(|mark| mark.line);
+        marks.dedup_by_key(|mark| mark.line);
+        self.quick_diff_marks.insert(path, marks);
+    }
+
+    /// Close Git views whose changes no longer exist, for example after the
+    /// user committed and pushed a file that was open in a diff tab. Leaving
+    /// the stale tab around invites reverting content that is already in the
+    /// branch.
+    pub(super) fn close_stale_git_views(&mut self, cx: &mut Context<Self>) {
+        let Some(status) = self.git_status.clone() else {
+            return;
+        };
+        let root = status.root.clone();
+        let active_remote = self.remote_git.is_some();
+
+        if let Some(hunks) = self.hunks.as_ref() {
+            if hunks.repo_root == root
+                && hunks.remote.is_some() == active_remote
+                && git_side_is_stale(&status, &hunks.path, hunks.staged)
+            {
+                self.hunks = None;
+            }
+        }
+
+        let mut stale = Vec::new();
+        for (index, file) in self.editors.iter().enumerate() {
+            let Some(view) = file.diff.as_ref() else {
+                continue;
+            };
+            let view = view.borrow();
+            if view.repo_root != root || view.remote.is_some() != active_remote {
+                continue;
+            }
+            if git_side_is_stale(&status, &view.diff.path, view.diff.staged) {
+                stale.push(index);
+            }
+        }
+        if stale.is_empty() {
+            return;
+        }
+
+        let active_removed = stale.contains(&self.active_editor);
+        let removed_before = stale
+            .iter()
+            .filter(|&&index| index < self.active_editor)
+            .count();
+        for &index in stale.iter().rev() {
+            self.editors.remove(index);
+        }
+        if self.editors.is_empty() {
+            self.active_editor = 0;
+            self.editor_fullscreen = false;
+            self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
+        } else {
+            self.active_editor = self
+                .active_editor
+                .saturating_sub(removed_before)
+                .min(self.editors.len() - 1);
+            if active_removed {
+                self.focus_editor_pending = true;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Remove an open side-by-side diff tab for `path`/`staged`. Used when a
+    /// reload finds that the change being reviewed is gone.
+    pub(super) fn remove_diff_tab(
+        &mut self,
+        path: &str,
+        staged: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = self.editors.iter().position(|file| {
+            file.diff.as_ref().is_some_and(|view| {
+                let view = view.borrow();
+                view.diff.path == path && view.diff.staged == staged
+            })
+        }) else {
+            return false;
+        };
+        let was_active = index == self.active_editor;
+        self.editors.remove(index);
+        if was_active {
+            if self.editors.is_empty() {
+                self.active_editor = 0;
+                self.editor_fullscreen = false;
+                self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
+            } else {
+                self.active_editor = self.active_editor.min(self.editors.len() - 1);
+                self.focus_editor_pending = true;
+            }
+        } else if index < self.active_editor {
+            self.active_editor -= 1;
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn open_hunks(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_git.clone() {
+            let remote_for_view = remote.clone();
+            let command = format!(
+                "git -C {} diff --no-color --no-ext-diff --unified=3{} -- {}",
+                shq(&remote.root),
+                if staged { " --cached" } else { "" },
+                shq(&path)
+            );
+            let path_for_update = path.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let result = remote
+                    .control
+                    .exec(&command, Duration::from_secs(10), 2 * 1024 * 1024)
+                    .await;
+                let _ = tx.send(result).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(output) => {
+                            this.hunks = Some(HunkView {
+                                path: path_for_update,
+                                staged,
+                                hunks: parse_hunks(&output.stdout_text()),
+                                repo_root: PathBuf::from(&remote_for_view.root),
+                                remote: Some(remote_for_view),
+                            });
+                            this.hunk_scroll.scroll_to_item(0);
+                            this.git_error = None;
+                        }
+                        Err(error) => this.git_error = Some(format!("{error:#}")),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        let Some(repo) = self.git.as_ref() else {
+            return;
+        };
+        let repo_root = repo.root().to_path_buf();
+        match repo.diff_hunks(&path, staged) {
+            Ok(hunks) => {
+                self.hunks = Some(HunkView {
+                    path,
+                    staged,
+                    hunks,
+                    repo_root,
+                    remote: None,
+                });
+                self.hunk_scroll.scroll_to_item(0);
+                self.git_error = None;
+            }
+            Err(error) => self.git_error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn apply_hunk(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(view) = self.hunks.as_ref() else {
+            return;
+        };
+        let Some(hunk) = view.hunks.get(index).cloned() else {
+            return;
+        };
+        let path = view.path.clone();
+        let staged = view.staged;
+        let remote = view.remote.clone();
+        if let Some(remote) = remote {
+            let patch = hunk_patch(&path, &hunk);
+            let command = format!(
+                "git -C {} apply --cached --whitespace=nowarn{} -",
+                shq(&remote.root),
+                if staged { " --reverse" } else { "" }
+            );
+            let generation = self.remote_git_generation;
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let result = remote
+                    .control
+                    .exec_with_stdin(
+                        &command,
+                        patch.as_bytes(),
+                        Duration::from_secs(15),
+                        1024 * 1024,
+                    )
+                    .await;
+                let _ = tx.send(result).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if this.remote_git_generation != generation {
+                        return;
+                    }
+                    match result {
+                        Ok(output) if output.exit_status == Some(0) && !output.rejected => {
+                            this.hunks = None;
+                            this.git_error = None;
+                            this.refresh_remote_git(cx);
+                        }
+                        Ok(output) => {
+                            let error = output.stderr_text();
+                            this.git_error = Some(if error.is_empty() {
+                                "remote git apply failed".to_string()
+                            } else {
+                                error
+                            });
+                        }
+                        Err(error) => this.git_error = Some(format!("{error:#}")),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        let Some(repo) = self.git.as_ref() else {
+            return;
+        };
+        match repo.stage_hunk(&path, &hunk, staged) {
+            Ok(()) => {
+                self.hunks = None;
+                self.git_error = None;
+                self.refresh_git(cx);
+            }
+            Err(error) => self.git_error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn git_stage(&mut self, path: String, cx: &mut Context<Self>) {
+        self.git_stage_many(vec![path], cx);
+    }
+
+    pub(super) fn git_stage_many(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(remote) = self.remote_git.clone() {
+            let list = paths
+                .iter()
+                .map(|path| shq(path))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let command = format!("git -C {} add -- {}", shq(&remote.root), list);
+            self.remote_git_run(command, cx);
+            return;
+        }
+        let error = if let Some(repo) = self.git.as_ref() {
+            repo.stage(&paths).err().map(|error| error.to_string())
+        } else {
+            None
+        };
+        self.refresh_git(cx);
+        if let Some(error) = error {
+            // A successful status refresh clears `git_error`; re-apply the
+            // staging failure so the panel does not silently look unchanged.
+            self.git_error = Some(error);
+            cx.notify();
+        }
+        for path in &paths {
+            self.reload_open_diff(path, cx);
+        }
+    }
+
+    pub(super) fn git_unstage(&mut self, path: String, cx: &mut Context<Self>) {
+        self.git_unstage_many(vec![path], cx);
+    }
+
+    pub(super) fn git_unstage_many(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(remote) = self.remote_git.clone() {
+            let list = paths
+                .iter()
+                .map(|path| shq(path))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let command = format!("git -C {} reset -- {}", shq(&remote.root), list);
+            self.remote_git_run(command, cx);
+            return;
+        }
+        if let Some(repo) = self.git.as_ref() {
+            if let Err(error) = repo.unstage(&paths) {
+                self.git_error = Some(error.to_string());
+            }
+        }
+        self.refresh_git(cx);
+        for path in &paths {
+            self.reload_open_diff(path, cx);
+        }
+    }
+
+    pub(super) fn git_section_paths(&self, kind: ScmSectionKind) -> Vec<String> {
+        self.scm
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.section(kind))
+            .map(|section| {
+                section
+                    .resources
+                    .iter()
+                    .map(|resource| resource.path.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn git_stage_section(&mut self, kind: ScmSectionKind, cx: &mut Context<Self>) {
+        let paths = self.git_section_paths(kind);
+        self.git_stage_many(paths, cx);
+    }
+
+    pub(super) fn git_unstage_section(&mut self, kind: ScmSectionKind, cx: &mut Context<Self>) {
+        let paths = self.git_section_paths(kind);
+        self.git_unstage_many(paths, cx);
+    }
+
+    pub(super) fn git_discard(&mut self, path: String, cx: &mut Context<Self>) {
+        let untracked = self
+            .git_status
+            .as_ref()
+            .and_then(|status| status.files.iter().find(|file| file.path == path))
+            .is_some_and(|file| file.index == '?' || file.kind == "untracked");
+        if let Some(remote) = self.remote_git.clone() {
+            let command = if untracked {
+                format!("git -C {} clean -f -- {}", shq(&remote.root), shq(&path))
+            } else {
+                format!(
+                    "git -C {} restore --worktree -- {}",
+                    shq(&remote.root),
+                    shq(&path)
+                )
+            };
+            self.remote_git_run(command, cx);
+            return;
+        }
+        if untracked && self.settings.scm.discard_untracked_to_trash {
+            if let Some(fs) = self.fs.as_ref() {
+                match fs.delete_to_trash(&path) {
+                    Ok(()) => self
+                        .file_undo
+                        .push(FileUndo::Trashed { path: path.clone() }),
+                    Err(error) => {
+                        self.git_error = Some(error.to_string());
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            self.reload_tree();
+            self.refresh_local_inline_parent(&parent_path(&path));
+            self.refresh_git(cx);
+            cx.notify();
+            return;
+        }
+        if let Some(repo) = self.git.as_ref() {
+            if let Err(error) = repo.discard(&[path.clone()]) {
+                self.git_error = Some(error.to_string());
+            }
+        }
+        self.refresh_git(cx);
+        self.reload_open_diff(&path, cx);
+    }
+
+    /// Discard a staged entry completely: unstage it and throw away the
+    /// working-tree content as well, so the file returns to HEAD.
+    pub(super) fn git_discard_staged(&mut self, path: String, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_git.clone() {
+            let directory = shq(&remote.root);
+            let file = shq(&path);
+            let command = format!(
+                "git -C {directory} reset -- {file} && git -C {directory} restore --worktree -- {file} || git -C {directory} clean -f -- {file}"
+            );
+            self.remote_git_run(command, cx);
+            return;
+        }
+        if let Some(repo) = self.git.as_ref() {
+            if let Err(error) = repo.discard_staged(&[path.clone()]) {
+                self.git_error = Some(error.to_string());
+            }
+        }
+        self.refresh_git(cx);
+        self.reload_open_diff(&path, cx);
+    }
+
+    /// Run the discard that the confirmation dialog is asking about.
+    pub(super) fn confirm_discard(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_discard.take() else {
+            return;
+        };
+        if pending.staged {
+            self.git_discard_staged(pending.path, cx);
+        } else {
+            self.git_discard(pending.path, cx);
+        }
+        cx.notify();
+    }
+
+    /// Confirmation for the ↺ buttons: discarding throws work away, so it should
+    /// never happen on a single stray click.
+    pub(super) fn discard_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(pending) = self.pending_discard.as_ref() else {
+            return div().into_any_element();
+        };
+        let path = pending.path.clone();
+        let staged = pending.staged;
+        div()
+            .absolute()
+            .occlude()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::overlay())
+            .child(
+                div()
+                    .w(px(420.0))
+                    .rounded_lg()
+                    .bg(rgba(theme::panel()))
+                    .border_1()
+                    .border_color(rgba(theme::border_strong()))
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(self.tr("Discard changes?", "丢弃修改？")),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgba(theme::danger()))
+                            .child(path),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .child(if staged {
+                                self.tr(
+                                    "The file is unstaged and restored to HEAD. These changes cannot be recovered.",
+                                    "会取消暂存并把文件恢复到 HEAD，这些改动无法恢复。",
+                                )
+                            } else {
+                                self.tr(
+                                    "The file is restored to HEAD. These changes cannot be recovered.",
+                                    "会把文件恢复到 HEAD，这些改动无法恢复。",
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("discard-cancel")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgba(theme::input_bg()))
+                                    .border_1()
+                                    .border_color(rgba(theme::border_soft()))
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgba(theme::hover_strong())))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.pending_discard = None;
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("Cancel", "取消")),
+                            )
+                            .child(
+                                div()
+                                    .id("discard-confirm")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .bg(rgba(theme::danger_bg()))
+                                    .border_1()
+                                    .border_color(rgba(theme::danger_border()))
+                                    .text_sm()
+                                    .text_color(rgba(theme::danger_text()))
+                                    .cursor_pointer()
+                                    .hover(|style| {
+                                        style
+                                            .bg(rgba(theme::danger()))
+                                            .text_color(rgba(theme::bg()))
+                                    })
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.confirm_discard(cx);
+                                    }))
+                                    .child(self.tr("Discard", "丢弃")),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+    /// Refresh an already-open side-by-side tab for `path` after a Git action
+    /// changes its underlying content.
+    pub(super) fn reload_open_diff(&mut self, path: &str, cx: &mut Context<Self>) {
+        // Only refresh the tab that is actually on screen: replacing an
+        // inactive tab through `set_active_file` would steal the user's focus.
+        let found = self.active_file().and_then(|file| {
+            file.diff.as_ref().and_then(|view| {
+                let borrowed = view.borrow();
+                if borrowed.diff.path == path {
+                    Some((borrowed.diff.staged, borrowed.orig_path.clone()))
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some((staged, orig)) = found {
+            self.load_diff(path, orig.as_deref(), staged, None, cx);
+        }
+    }
+
+    pub(super) fn commit_options(&self) -> CommitOptions {
+        CommitOptions {
+            amend: self.git_amend,
+            sign_off: self.settings.scm.always_sign_off,
+            all: false,
+            no_verify: false,
+            allow_empty: false,
+        }
+    }
+
+    /// Validate the input before committing. Empty messages are errors; length
+    /// hints are warnings shown under the input but do not block the commit.
+    pub(super) fn commit_message_for_commit(&mut self, cx: &Context<Self>) -> Option<String> {
+        let message = self.git_message.read(cx).value().trim().to_string();
+        if self.settings.scm.input_validation
+            && let Some(validation) = validate_commit_message(
+                &message,
+                self.settings.scm.input_validation_length,
+                self.settings.scm.input_validation_subject_length,
+            )
+            && validation.severity == ValidationSeverity::Error
+        {
+            self.git_error = Some(validation.message);
+            return None;
+        }
+        if message.is_empty() && !self.git_amend {
+            self.git_error = Some("commit message is empty".to_string());
+            return None;
+        }
+        Some(message)
+    }
+
+    /// Apply smart commit and return the paths that must be staged, if any.
+    pub(super) fn smart_commit_decision(&self) -> (SmartCommitPlan, Vec<String>) {
+        let Some(snapshot) = self.scm.snapshot.as_ref() else {
+            return (SmartCommitPlan::Nothing, Vec::new());
+        };
+        let staged = snapshot
+            .section(ScmSectionKind::Staged)
+            .map(|section| section.count())
+            .unwrap_or(0);
+        let changes = snapshot
+            .section(ScmSectionKind::Changes)
+            .map(|section| section.count())
+            .unwrap_or(0);
+        let untracked = snapshot
+            .section(ScmSectionKind::Untracked)
+            .map(|section| section.count())
+            .unwrap_or(0);
+        // `mixed` puts untracked files in Changes, so derive them separately.
+        let untracked_only = self
+            .git_status
+            .as_ref()
+            .map(|status| {
+                status
+                    .files
+                    .iter()
+                    .filter(|file| file.index == '?' || file.kind == "untracked")
+                    .count()
+            })
+            .unwrap_or(untracked);
+        let changes_tracked = changes.saturating_sub(untracked_only);
+        let plan = cob_scm::smart_commit_plan(
+            staged,
+            changes_tracked,
+            untracked_only,
+            self.settings.scm.enable_smart_commit,
+            matches!(
+                self.settings.scm.smart_commit_changes,
+                SmartCommitChanges::Tracked
+            ),
+        );
+        let paths = match plan {
+            SmartCommitPlan::StageTracked => snapshot
+                .section(ScmSectionKind::Changes)
+                .map(|section| {
+                    section
+                        .resources
+                        .iter()
+                        .filter(|resource| resource.code != 'U')
+                        .map(|resource| resource.path.clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        (plan, paths)
+    }
+
+    pub(super) fn git_commit(&mut self, cx: &mut Context<Self>) {
+        let Some(message) = self.commit_message_for_commit(cx) else {
+            cx.notify();
+            return;
+        };
+        let options = self.commit_options();
+        if let Some(remote) = self.remote_git.clone() {
+            let stage = match self.smart_commit_decision().0 {
+                SmartCommitPlan::StageAll => "git add -A && ",
+                SmartCommitPlan::StageTracked => "git add -u && ",
+                SmartCommitPlan::NoStagedChanges => {
+                    self.git_error = Some(
+                        "no staged changes; enable smart commit or stage files first".to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                SmartCommitPlan::Nothing => {
+                    self.git_error = Some("there are no changes to commit".to_string());
+                    cx.notify();
+                    return;
+                }
+                _ => "",
+            };
+            let mut flags = String::new();
+            if options.amend {
+                flags.push_str(" --amend");
+            }
+            if options.sign_off {
+                flags.push_str(" --signoff");
+            }
+            if message.is_empty() {
+                flags.push_str(" --no-edit");
+            }
+            let command = if message.is_empty() {
+                format!("{stage}git -C {} commit{flags}", shq(&remote.root))
+            } else {
+                format!(
+                    "{stage}git -C {} commit{flags} -m {}",
+                    shq(&remote.root),
+                    shq(&message)
+                )
+            };
+            self.git_message.update(cx, |field, cx| field.clear(cx));
+            self.git_amend = false;
+            self.remote_git_run(command, cx);
+            return;
+        }
+        let (plan, paths) = self.smart_commit_decision();
+        match plan {
+            SmartCommitPlan::NoStagedChanges => {
+                self.git_error =
+                    Some("no staged changes; enable smart commit or stage files first".to_string());
+                cx.notify();
+                return;
+            }
+            SmartCommitPlan::Nothing => {
+                self.git_error = Some("there are no changes to commit".to_string());
+                cx.notify();
+                return;
+            }
+            SmartCommitPlan::StageAll => {
+                if let Some(repo) = self.git.as_ref()
+                    && let Err(error) = repo.stage_all()
+                {
+                    self.git_error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+            SmartCommitPlan::StageTracked => {
+                if !paths.is_empty()
+                    && let Some(repo) = self.git.as_ref()
+                    && let Err(error) = repo.stage(&paths)
+                {
+                    self.git_error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+            SmartCommitPlan::CommitIndex => {}
+        }
+        let result = self
+            .git
+            .as_ref()
+            .ok_or_else(|| "not a git repository".to_string())
+            .and_then(|repo| {
+                repo.commit_with(&message, options)
+                    .map_err(|error| error.to_string())
+            });
+        match result {
+            Ok(_) => {
+                self.git_message.update(cx, |field, cx| field.clear(cx));
+                self.git_error = None;
+                self.git_amend = false;
+                match self.settings.scm.post_commit_command {
+                    PostCommitCommand::Push | PostCommitCommand::Sync => {
+                        self.git_remote(GitRemote::Push, cx);
+                    }
+                    PostCommitCommand::None => {}
+                }
+            }
+            Err(error) => self.git_error = Some(error),
+        }
+        self.refresh_git(cx);
+    }
+
+    pub(super) fn git_commit_and_push(&mut self, cx: &mut Context<Self>) {
+        let previous = self.settings.scm.post_commit_command;
+        self.settings.scm.post_commit_command = PostCommitCommand::Push;
+        self.git_commit(cx);
+        // The post-commit setting is a preference, not a one-shot; keep it.
+        self.settings.scm.post_commit_command = previous;
+    }
+
+    pub(super) fn switch_git_branch(&mut self, branch: String, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_git.clone() {
+            let command = format!("git -C {} switch -- {}", shq(&remote.root), shq(&branch));
+            self.show_branches = false;
+            self.remote_git_run(command, cx);
+            return;
+        }
+        if let Some(repo) = self.git.as_ref() {
+            match repo.switch_branch(&branch) {
+                Ok(()) => {
+                    self.git_error = None;
+                    self.show_branches = false;
+                }
+                Err(error) => self.git_error = Some(error.to_string()),
+            }
+        }
+        self.refresh_git(cx);
+    }
+
+    /// Run the SCM Action Button: Commit, Publish, Sync or Continue.
+    /// Push the current branch and set its upstream (`git push -u`).
+    pub(super) fn git_publish(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.scm.snapshot.clone() else {
+            return;
+        };
+        let branch = snapshot.branch.clone();
+        if branch.is_empty() {
+            return;
+        }
+        if let Some(remote) = self.remote_git.clone() {
+            let command = format!(
+                "git -C {} push -u origin {}",
+                shq(&remote.root),
+                shq(&branch)
+            );
+            self.remote_git_run(command, cx);
+        } else if let Some(repo) = self.git.as_ref() {
+            match repo.publish_branch(&branch) {
+                Ok(output) => {
+                    let first = output.lines().next().unwrap_or("").trim();
+                    self.git_error = (!first.is_empty()).then(|| first.to_string());
+                }
+                Err(error) => self.git_error = Some(error.to_string()),
+            }
+            self.refresh_git(cx);
+        }
+    }
+
+    pub(super) fn git_sync(&mut self, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_git.clone() {
+            let command = format!(
+                "git -C {} pull --ff-only --no-rebase --no-edit && git -C {} push",
+                shq(&remote.root),
+                shq(&remote.root)
+            );
+            self.remote_git_run(command, cx);
+            return;
+        }
+        let Some(repo) = self.git.as_ref() else {
+            return;
+        };
+        let result = repo.pull().and_then(|_| repo.push());
+        match result {
+            Ok(output) => {
+                let first = output.lines().next().unwrap_or("").trim();
+                self.git_error = (!first.is_empty()).then(|| first.to_string());
+            }
+            Err(error) => self.git_error = Some(error.to_string()),
+        }
+        self.refresh_git(cx);
+    }
+
+    pub(super) fn git_continue(&mut self, cx: &mut Context<Self>) {
+        if self.remote_git.is_some() {
+            let operation = self
+                .git_status
+                .as_ref()
+                .map(|status| status.operation)
+                .unwrap_or(GitOperation::None);
+            let verb = match operation {
+                GitOperation::Merge | GitOperation::None => "commit --no-edit",
+                GitOperation::Rebase => "rebase --continue",
+                GitOperation::CherryPick => "cherry-pick --continue",
+            };
+            if let Some(remote) = self.remote_git.clone() {
+                let command = format!("git -C {} {verb}", shq(&remote.root));
+                self.remote_git_run(command, cx);
+            }
+            return;
+        }
+        let Some(repo) = self.git.as_ref() else {
+            return;
+        };
+        let result = match repo.operation() {
+            GitOperation::Merge => repo.merge_continue(),
+            GitOperation::Rebase => repo.rebase_continue(),
+            GitOperation::CherryPick => repo.cherry_pick_continue(),
+            GitOperation::None => repo.merge_continue(),
+        };
+        match result {
+            Ok(_) => self.git_error = None,
+            Err(error) => self.git_error = Some(error.to_string()),
+        }
+        self.refresh_git(cx);
+    }
+
+    pub(super) fn resolve_git_conflict(
+        &mut self,
+        path: String,
+        side: Option<ConflictSide>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(remote) = self.remote_git.clone() {
+            let flag = match side {
+                Some(ConflictSide::Ours) => "checkout --ours -- ",
+                Some(ConflictSide::Theirs) => "checkout --theirs -- ",
+                None => "",
+            };
+            let command = if flag.is_empty() {
+                format!("git -C {} add -- {}", shq(&remote.root), shq(&path))
+            } else {
+                format!(
+                    "git -C {} {flag}{} && git -C {} add -- {}",
+                    shq(&remote.root),
+                    shq(&path),
+                    shq(&remote.root),
+                    shq(&path)
+                )
+            };
+            self.remote_git_run(command, cx);
+            return;
+        }
+        if let Some(repo) = self.git.as_ref() {
+            let result = match side {
+                Some(side) => repo.resolve_conflict(&path, side),
+                None => repo.mark_resolved(&path),
+            };
+            if let Err(error) = result {
+                self.git_error = Some(error.to_string());
+            }
+        }
+        self.reload_open_diff(&path, cx);
+        self.refresh_git(cx);
+    }
+
+    pub(super) fn start_new_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| TextField::new("", "new branch name", false, cx));
+        input.read(cx).focus(window);
+        self.branch_input = Some(input);
+        self.branch_error = None;
+        cx.notify();
+    }
+
+    pub(super) fn commit_new_branch(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = self.branch_input.clone() else {
+            return;
+        };
+        let name = input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.branch_error = Some(self.tr("Enter a branch name.", "请输入分支名。"));
+            cx.notify();
+            return;
+        }
+        if let Some(remote) = self.remote_git.clone() {
+            let command = format!("git -C {} switch -c {}", shq(&remote.root), shq(&name));
+            self.branch_input = None;
+            self.remote_git_run(command, cx);
+            return;
+        }
+        if let Some(repo) = self.git.as_ref() {
+            match repo.create_branch(&name) {
+                Ok(()) => {
+                    self.branch_input = None;
+                    self.branch_error = None;
+                    self.git_error = None;
+                }
+                Err(error) => self.branch_error = Some(error.to_string()),
+            }
+        }
+        self.refresh_git(cx);
+        cx.notify();
+    }
+
+    pub(super) fn delete_git_branch(&mut self, name: String, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_git.clone() {
+            let command = format!("git -C {} branch -d -- {}", shq(&remote.root), shq(&name));
+            self.remote_git_run(command, cx);
+            return;
+        }
+        if let Some(repo) = self.git.as_ref() {
+            match repo.delete_branch(&name, false) {
+                Ok(()) => self.git_error = None,
+                Err(error) => self.git_error = Some(error.to_string()),
+            }
+        }
+        self.refresh_git(cx);
+    }
+
+    pub(super) fn stash_changes(&mut self, cx: &mut Context<Self>) {
+        if let Some(repo) = self.git.as_ref() {
+            match repo.stash("CobDeck stash", true) {
+                Ok(_) => self.git_error = None,
+                Err(error) => self.git_error = Some(error.to_string()),
+            }
+        }
+        self.git_stashes_open = true;
+        self.refresh_git(cx);
+    }
+
+    pub(super) fn apply_stash(&mut self, index: usize, pop: bool, cx: &mut Context<Self>) {
+        if let Some(repo) = self.git.as_ref() {
+            match repo.stash_apply(index, pop) {
+                Ok(_) => self.git_error = None,
+                Err(error) => self.git_error = Some(error.to_string()),
+            }
+        }
+        self.refresh_git(cx);
+    }
+
+    pub(super) fn drop_stash(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(repo) = self.git.as_ref() {
+            match repo.stash_drop(index) {
+                Ok(()) => self.git_error = None,
+                Err(error) => self.git_error = Some(error.to_string()),
+            }
+        }
+        self.refresh_git(cx);
+    }
+
+    pub(super) fn git_remote(&mut self, action: GitRemote, cx: &mut Context<Self>) {
+        if let Some(remote) = self.remote_git.clone() {
+            let verb = match action {
+                GitRemote::Fetch => "fetch --prune --no-recurse-submodules",
+                GitRemote::Pull => "pull --ff-only --no-rebase --no-edit",
+                GitRemote::Push => "push",
+            };
+            let command = format!("git -C {} {verb}", shq(&remote.root));
+            self.remote_git_run(command, cx);
+            return;
+        }
+        let Some(repo) = self.git.as_ref() else {
+            return;
+        };
+        let result = match action {
+            GitRemote::Fetch => repo.fetch(),
+            GitRemote::Pull => repo.pull(),
+            GitRemote::Push => repo.push(),
+        };
+        match result {
+            Ok(output) => {
+                let first = output.lines().next().unwrap_or("").trim();
+                self.git_error = (!first.is_empty()).then(|| first.to_string());
+            }
+            Err(error) => self.git_error = Some(error.to_string()),
+        }
+        self.refresh_git(cx);
+    }
+
+    pub(super) fn remote_git_run(&mut self, command: String, cx: &mut Context<Self>) {
+        let Some(remote) = self.remote_git.clone() else {
+            return;
+        };
+        let generation = self.remote_git_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result = remote
+                .control
+                .exec(&command, Duration::from_secs(20), 1024 * 1024)
+                .await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.remote_git_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(output) => {
+                        let failed = output.rejected
+                            || output.timed_out
+                            || output.exit_status.is_some_and(|status| status != 0);
+                        if failed {
+                            let error = output.stderr_text();
+                            this.git_error = Some(if error.is_empty() {
+                                "remote git command failed".to_string()
+                            } else {
+                                error
+                            });
+                        } else {
+                            this.git_error = None;
+                        }
+                    }
+                    Err(error) => this.git_error = Some(format!("{error:#}")),
+                }
+                this.refresh_remote_git(cx);
+            });
+        })
+        .detach();
+    }
+}

@@ -95,6 +95,7 @@ impl ThemeSpec {
             hover,
             hover_strong,
             selected,
+            selection_bg: mix(panel, accent, if dark { 0.28 } else { 0.22 }),
             tab_active_bg: mix(panel, text, 0.05),
             tab_inactive_bg: mix(panel, bg, 0.45),
             border: self.border,
@@ -418,6 +419,9 @@ pub struct UiPalette {
     pub hover: u32,
     pub hover_strong: u32,
     pub selected: u32,
+    /// Text-selection background; stronger and more saturated than `selected`
+    /// so a dragged selection is unmistakable.
+    pub selection_bg: u32,
     pub tab_active_bg: u32,
     pub tab_inactive_bg: u32,
     pub border: u32,
@@ -521,6 +525,7 @@ accessors!(
     hover,
     hover_strong,
     selected,
+    selection_bg,
     tab_active_bg,
     tab_inactive_bg,
     border,

@@ -1,0 +1,423 @@
+//! Terminal panes: tabs, splits, focus and shell environment.
+//!
+//! Child module of `app`. Methods were moved out of `app.rs` mechanically and
+//! still take `CobDeckApp`; they share the state defined in the parent module.
+
+use super::*;
+
+impl CobDeckApp {
+    pub(super) fn active_pane(&self) -> Option<&PaneRuntime> {
+        let tab = self.layout.active()?;
+        tab.active_pane
+            .as_deref()
+            .and_then(|pane_id| self.panes.get(pane_id))
+    }
+
+    /// Whether keyboard focus currently sits in a terminal pane. A pane can be
+    /// focused without being the layout's active pane (for example after
+    /// clicking its text area), so inspect the focus handles directly.
+    pub(super) fn terminal_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.panes
+            .values()
+            .any(|pane| pane.view.read(cx).focus_handle.is_focused(window))
+    }
+
+    /// Whether a dialog or the command palette is capturing keys, in which
+    /// case editor navigation shortcuts should leave the keys alone.
+    pub(super) fn modal_is_open(&self) -> bool {
+        self.palette_open
+            || self.agent_explain_open
+            || self.show_settings
+            || self.show_ssh
+            || self.rename.is_some()
+            || self.workspace_input.is_some()
+            || self.file_dialog.is_some()
+            || self.inline_file_edit.is_some()
+            || self.new_tab_input.is_some()
+            || self.custom_agent_form.is_some()
+            || self.hunks.is_some()
+            || self.pending_workspace_close.is_some()
+            || self.pending_discard.is_some()
+    }
+
+    pub(super) fn active_ids(&self) -> Option<(String, String)> {
+        let tab = self.layout.active()?;
+        let pane = tab.active_pane.clone()?;
+        Some((tab.id.clone(), pane))
+    }
+
+    pub(super) fn active_remote(&self) -> Option<RemoteFs> {
+        let (_, pane_id) = self.active_ids()?;
+        self.panes.get(&pane_id)?.remote_fs.clone()
+    }
+
+    pub(super) fn active_remote_git(&self) -> Option<RemoteGit> {
+        let (_, pane_id) = self.active_ids()?;
+        let pane = self.panes.get(&pane_id)?;
+        Some(RemoteGit {
+            control: pane.ssh_control.clone()?,
+            root: pane.remote_root.clone()?,
+        })
+    }
+
+    /// Directory a new local shell should start in.
+    ///
+    /// Every tab belongs to the active workspace, so the workspace root wins
+    /// even when the pane a split starts from was launched elsewhere. Saved
+    /// layouts used to keep whatever directory the app happened to run in, so
+    /// preferring the pane's own directory would keep resurrecting that stale
+    /// path. The pane directory and the process directory only matter for
+    /// layouts restored without a workspace.
+    pub(super) fn shell_cwd(&self, pane_cwd: Option<PathBuf>) -> Option<PathBuf> {
+        preferred_shell_cwd(
+            self.workspaces.active_root(),
+            pane_cwd,
+            std::env::current_dir().ok(),
+        )
+    }
+
+    /// Tell a local shell where the app's writable state lives. PSReadLine
+    /// keeps its history under `%APPDATA%`, which sandboxed or policy-restricted
+    /// launches cannot write, and then prints a history error after every
+    /// command; the shell moves history here when its default path is denied.
+    pub(super) fn shell_env(&self) -> Vec<(String, String)> {
+        self.state_path
+            .parent()
+            .map(|dir| {
+                vec![(
+                    cob_brand::STATE_DIR_ENV.to_string(),
+                    dir.to_string_lossy().into_owned(),
+                )]
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn spawn_local_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.spawn_local_tab_named(None, window, cx)
+    }
+
+    pub(super) fn spawn_local_tab_named(
+        &mut self,
+        name: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let cwd = self.shell_cwd(self.active_pane().and_then(|pane| pane.cwd.clone()));
+        match self.spawn_local_pane(window, cx, cwd) {
+            Ok(pane_id) => {
+                let title = name
+                    .filter(|name| !name.trim().is_empty())
+                    .or_else(|| self.panes.get(&pane_id).map(|pane| pane.title.clone()))
+                    .unwrap_or_else(|| "shell".to_string());
+                let tab_id = self.next_id("t");
+                self.layout
+                    .add_tab(TabLayout::new(tab_id, title, pane_id.clone()));
+                self.focus_pending = Some(pane_id);
+                self.error = None;
+                self.persist_layouts();
+                cx.notify();
+                true
+            }
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub(super) fn next_tab_name(&self) -> String {
+        let used: std::collections::HashSet<&str> = self
+            .layout
+            .tabs
+            .iter()
+            .map(|tab| tab.title.as_str())
+            .collect();
+        let mut number = 1usize;
+        loop {
+            let candidate = number.to_string();
+            if !used.contains(candidate.as_str()) {
+                return candidate;
+            }
+            number += 1;
+        }
+    }
+
+    pub(super) fn open_new_tab_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default_name = self.next_tab_name();
+        let input =
+            cx.new(|cx| TextField::new(default_name, "tab name", false, cx).select_all_on_type());
+        input.read(cx).focus(window);
+        self.new_tab_input = Some(input);
+        cx.notify();
+    }
+
+    pub(super) fn commit_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.new_tab_input.clone() else {
+            return;
+        };
+        let typed = input.read(cx).value().trim().to_string();
+        let name = if typed.is_empty() {
+            self.next_tab_name()
+        } else {
+            typed
+        };
+        if self.spawn_local_tab_named(Some(name), window, cx) {
+            self.new_tab_input = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn spawn_local_pane(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        cwd: Option<PathBuf>,
+    ) -> Result<String, String> {
+        let cwd = cwd.or_else(|| self.shell_cwd(None));
+        let config = SessionConfig {
+            cwd,
+            env: self.shell_env(),
+            cols: 100,
+            rows: 28,
+            label: String::new(),
+            starship: self.starship_launch(),
+            ..SessionConfig::default()
+        };
+        self.spawn_pane_config(window, cx, config)
+    }
+
+    pub(super) fn spawn_pane_config(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        config: SessionConfig,
+    ) -> Result<String, String> {
+        let program = config.program.clone();
+        let args = config.args.clone();
+        let cwd = config.cwd.clone();
+        let handle = Arc::new(spawn_local(config).map_err(|error| format!("{error:#}"))?);
+        let title = self.unique_title(&handle.label);
+        let kind = handle.kind;
+        let view = cx.new(|cx| TerminalView::new(handle.clone(), cx));
+        let font_size = self.settings.font_size;
+        view.update(cx, |view, cx| {
+            view.font_size = font_size;
+            cx.notify();
+        });
+        view.read(cx).focus(window);
+        let pane_id = self.next_id("p");
+        self.panes.insert(
+            pane_id.clone(),
+            PaneRuntime {
+                session: handle,
+                view,
+                title,
+                kind,
+                cwd,
+                program,
+                args,
+                ssh_control: None,
+                ssh_ip: None,
+                remote_fs: None,
+                remote_root: None,
+            },
+        );
+        Ok(pane_id)
+    }
+
+    pub(super) fn split_pane(
+        &mut self,
+        tab_id: String,
+        pane_id: String,
+        direction: SplitDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self.panes.get(&pane_id) else {
+            return;
+        };
+        if pane.kind != SessionKind::Local {
+            self.error =
+                Some("SSH split needs a saved connection profile (next milestone).".into());
+            cx.notify();
+            return;
+        }
+        let cwd = self.shell_cwd(pane.cwd.clone());
+        match self.spawn_local_pane(window, cx, cwd) {
+            Ok(new_pane_id) => {
+                let split_id = self.next_id("s");
+                if self.layout.split_pane(
+                    &tab_id,
+                    &pane_id,
+                    direction,
+                    split_id,
+                    new_pane_id.clone(),
+                    0.5,
+                ) {
+                    self.layout.set_active_pane(&tab_id, &new_pane_id);
+                    self.focus_pending = Some(new_pane_id);
+                } else {
+                    self.close_pane(&new_pane_id, cx);
+                }
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+        self.persist_layouts();
+        cx.notify();
+    }
+
+    pub(super) fn close_pane(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.layout.pane_tab(pane_id).cloned() else {
+            return;
+        };
+        if let Some(pane) = self.panes.remove(pane_id) {
+            pane.session.kill();
+        }
+        self.layout.remove_pane(&tab.id, pane_id);
+        if self.layout.tab(&tab.id).is_some_and(|tab| tab.is_empty()) {
+            self.layout.remove_tab(&tab.id);
+        }
+        self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
+        self.persist_layouts();
+        cx.notify();
+    }
+
+    pub(super) fn close_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let leaves: Vec<String> = self
+            .layout
+            .tab(tab_id)
+            .map(|tab| tab.leaves().into_iter().map(str::to_string).collect())
+            .unwrap_or_default();
+        for pane_id in leaves {
+            if let Some(pane) = self.panes.remove(&pane_id) {
+                pane.session.kill();
+            }
+        }
+        self.layout.remove_tab(tab_id);
+        self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
+        self.persist_layouts();
+        cx.notify();
+    }
+
+    pub(super) fn activate_tab(
+        &mut self,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.layout.activate_tab(tab_id) {
+            if let Some(pane_id) = self
+                .layout
+                .tab(tab_id)
+                .and_then(|tab| tab.active_pane.clone())
+            {
+                self.focus_pending = Some(pane_id);
+            }
+            self.focus_active(window, cx);
+            self.sync_git();
+            self.sync_remote_tree(cx);
+            if self.active_remote_git().is_some() {
+                self.scan_remote_agents(cx);
+            }
+            if self.dock_tab == DockTab::Git {
+                self.refresh_git(cx);
+            }
+            self.persist_layouts();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn activate_pane(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.layout.set_active_pane(tab_id, pane_id) {
+            if let Some(pane) = self.panes.get(pane_id) {
+                pane.view.read(cx).focus(window);
+            }
+            self.sync_git();
+            self.sync_remote_tree(cx);
+            if self.active_remote_git().is_some() {
+                self.scan_remote_agents(cx);
+            }
+            if self.dock_tab == DockTab::Git {
+                self.refresh_git(cx);
+            }
+            self.persist_layouts();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, pane_id)) = self.active_ids() {
+            if let Some(pane) = self.panes.get(&pane_id) {
+                pane.view.read(cx).focus(window);
+            }
+            self.focus_pending = None;
+        }
+    }
+
+    pub(super) fn split_active(
+        &mut self,
+        direction: SplitDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((tab_id, pane_id)) = self.active_ids() {
+            self.split_pane(tab_id, pane_id, direction, window, cx);
+        }
+    }
+
+    pub(super) fn next_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.layout.tabs.is_empty() {
+            return;
+        }
+        let current = self
+            .layout
+            .tabs
+            .iter()
+            .position(|tab| Some(tab.id.as_str()) == self.layout.active_tab.as_deref())
+            .unwrap_or(0);
+        let len = self.layout.tabs.len();
+        let next = if forward {
+            (current + 1) % len
+        } else {
+            (current + len - 1) % len
+        };
+        let tab_id = self.layout.tabs[next].id.clone();
+        self.activate_tab(&tab_id, window, cx);
+    }
+
+    pub(super) fn focus_next_pane(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.layout.active() else {
+            return;
+        };
+        let leaves: Vec<String> = tab.leaves().into_iter().map(str::to_string).collect();
+        if leaves.is_empty() {
+            return;
+        }
+        let current = tab
+            .active_pane
+            .as_ref()
+            .and_then(|active| leaves.iter().position(|pane| pane == active))
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % leaves.len()
+        } else {
+            (current + leaves.len() - 1) % leaves.len()
+        };
+        let tab_id = tab.id.clone();
+        let pane_id = leaves[next].clone();
+        self.activate_pane(&tab_id, &pane_id, window, cx);
+    }
+}

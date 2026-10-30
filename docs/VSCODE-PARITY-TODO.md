@@ -23,9 +23,13 @@
 - FILES 系统剪贴板：本地复制写入 Windows `CF_HDROP`（`DROPFILES` 头部 + UTF-16 双 NUL 列表），可直接粘贴到资源管理器/其他应用；剪切与 SSH 远程路径仍走应用内剪贴板。`apps/desktop/src/clipboard.rs` 带 DROPFILES 布局单测和一个手动剪贴板回环测试。
 - FILES 文件嵌套与自定义 badge：`explorer.file_nesting` + `explorer.file_nesting_patterns`（`${capture}`、逗号分隔子模式、多级嵌套、默认 VS Code 规则）把相关文件收进父文件；`explorer.badges` 用 glob 定义角标文字/颜色。模型在 `cob-explorer`（`glob.rs` / `nesting.rs`），嵌套是可见行的纯投影，树本身仍保存真实路径，因此选择、拖放、Reveal、过滤都复用原有逻辑；Settings 新增两个开关。
 - Git 装饰收口（A2.1）：冲突改用 `!`，不再与未跟踪的 `U` 混淆（`GitFile.kind` 现在正确区分 untracked / conflict / ignored）；FILES badge 悬停显示状态、已暂存/未暂存、重命名来源和路径；目录聚合按 `! > D > M > T > R > C > A > U > I` 取最严重状态，颜色向面板混合表示“继承来的”状态，tooltip 给出各状态计数。
-- Worktree（A2.2）：`GitRepo::worktrees/add_worktree/remove_worktree` 解析 `git worktree list --porcelain`；GIT 面板新增 WORKTREES 区：当前工作树标记、其他工作树可“打开为 workspace”或移除，`+` 新建（分支名 + 可选目录 + 是否新建分支）。移除有未提交改动的工作树时由 git 拒绝，不静默丢数据。仅本地仓库；远端 GIT 暂不显示该区。
-- Timeline（A2.2）：`GitRepo::file_log`（`git log --follow`）驱动 GIT 面板 TIMELINE 区，列出当前编辑器文件的提交历史，点击复用现有 commit diff；远程文件通过 exec 通道执行同一命令。
+- Worktree / Timeline 移除（2026-10-30，产品决定）：这两个区是 VS Code 对齐阶段加的，PRD/PRODUCT 只要求 Git 变更查看与暂存/提交，实际使用频率低。已删除 GIT 面板的 WORKTREES 与 TIMELINE 分区、相关状态/快捷键/异步刷新，以及 `cob-git` 的 `GitWorktree`、`parse_worktrees`、`worktrees/add_worktree/remove_worktree`、`file_log` 和对应测试。GIT 面板保留变更/暂存、提交、分支和提交历史。
 - 优先级调整：阶段一先做 VS Code 对齐（A1–A5），shell/终端/Agent 打磨移到阶段二。
+- `app.rs` 机械拆分完成：新增 `src/app/` 子模块（FILES、SCM、SEARCH、editor、settings、SSH、workspaces、dock、shell、modals、keys、context_menu、panes、palette），`app.rs` 22,308 → 4,172 行；子模块通过 `use super::*` 共享父模块类型，跨模块方法为 `pub(super)`，行为不变，每步构建通过、最终测试全绿。
+- 编辑器渲染虚拟化（A4 第一项）：普通编辑器不再每帧构建最多 5000 个行元素，改为 `EditorLineIndex`（每行字节范围 + 最大列数）+ `uniform_list`，只渲染可见行；行高 18px、padding 仍在列表内，因此 `editor_line_column` 的点击映射不变；滚动由独立的 `UniformListScrollHandle` 承载，光标 reveal 与打开文件回顶走 `scroll_to_item`。行索引按 `(path, version)` 缓存，切换/重载文件时清空。
+- diff 与 SEARCH 虚拟化（A4 第二、三项）：diff 把 hunk 行、gap 切换行、展开上下文行扁平化为 18px 的 `DiffListRow`，`render_diff_body` 改用 `uniform_list`，`diff_focus_hunk` 迁移到扁平索引；SEARCH 把分组头、命中行、上下文行扁平化为 22px 的 `SearchListRow` 并使用 `uniform_list`。两者都只构造可见行，并新增扁平模型的单元测试。
+- 帧预算（A4 第五项，构造阶段）：`FrameBudget` 统计根视图 `render` 构造耗时，debug 构建每 300 帧写一次 `log::debug!` 摘要（`RUST_LOG=debug`）。layout/paint 不在 GPUI 公开 API 内，未覆盖。
+- 渲染隔离（A4 第四项）：完成数据层隔离（虚拟化 + 行索引缓存）；Entity 级隔离（把面板放进独立 view）需要迁移事件与状态所有权，未做，单独排期。
 
 ## 执行顺序（2026-10-30）
 
@@ -39,15 +43,15 @@
    - [ ] 回收站删除的真实窗口验收；100k 文件滚动/展开实测。
 2. **A2 SCM / Git 功能收口**
    - [x] Git 装饰 tooltip、目录聚合颜色、更细的状态优先级；
-   - [x] worktree / timeline；
+   - [x] worktree / timeline（已按产品决定于 2026-10-30 移除，见“已完成”）；
    - [ ] 多仓库 / 多根 workspace：需要先改 `cob-workspace` 的单根模型（`Workspace.root` → 多根 + 路径前缀）、FILES/搜索/编辑器的路径作用域，以及 `app.rs` 里单一的 `git: Option<GitRepo>`；工作量大且会动 A4 要拆的代码，建议 A4 之后再单独排期。
 3. **A3 Editor / diff 功能边界**
    - [ ] diff 编辑器 staged 侧 undo、错误恢复与冲突提示；
    - [ ] 大文件 / 超长行 / 图片查看器的视口渲染、降级与内存上限；
    - [ ] Search Editor（可选，最后做）。
 4. **A4 渲染性能（P6）**
-   - 前置：`app.rs` 机械拆分（P0 第二项），避免在 2.1 万行文件上继续堆改动；
-   - 编辑器行模型统一 + 虚拟化 → diff 行模型扁平化 + 虚拟化 → SEARCH 结果虚拟化 → 渲染隔离 → 帧预算基线。
+   - 前置：`app.rs` 机械拆分（P0 第二项）——已完成（2026-10-30）；
+   - 编辑器行模型统一 + 虚拟化（已完成）→ diff 行模型扁平化 + 虚拟化（已完成）→ SEARCH 结果虚拟化（已完成）→ 渲染隔离（数据层已完成，Entity 级待排期）→ 帧预算基线（构造阶段已接入）。
 5. **A5 验证收口**
    - GUI 冒烟：FILES 虚拟化拖放、内联输入 IME、搜索替换、Open Editors、目录 Git 装饰；
    - 回收站验收、`cargo test --workspace` 全绿。
@@ -70,7 +74,8 @@
   - 保持 `cob-explorer` 纯模型，不引入 async trait。
   - 本地同步 I/O 与远程 async SFTP 通过 desktop 层枚举分派。
   - 迁移 FILES、搜索、编辑器保存后，删除 app.rs 中分散的 `LocalFs`/`RemoteFs` 分支。
-- [ ] 拆分 `apps/desktop/src/app.rs`：先机械移动（FILES、GIT、editor、settings、SSH），每步保持编译和测试通过。
+- [x] 拆分 `apps/desktop/src/app.rs`：先机械移动（FILES、GIT、editor、settings、SSH），每步保持编译和测试通过。
+  - 2026-10-30 完成：拆成 `src/app/` 下 15 个子模块（files、scm、search、editor、settings、ssh、workspaces、dock、shell、modals、keys、context_menu、panes、palette，加原有 connections），`app.rs` 从 22,308 行降到 4,172 行；每步 `cargo build` 通过，最终 `cargo fmt` 干净、`cargo test --workspace` 334 通过。
 - [x] Settings 模型补充 `scm.*`/`explorer.*` 选项：
   - `untrackedChanges`、`confirmDelete`、`autoReveal`
   - 排序、隐藏文件、exclude 的 UI 持久化
@@ -91,13 +96,14 @@
 
 ## P2：SCM / Git
 
-- [x] SCM Action Button 真正接入 Commit / Commit & Push / Sync / Continue 动作。
+- [x] SCM Action Button 曾接入 Commit / Commit & Push / Sync / Continue；2026-10-30 按产品决定移除（与提交按钮重复），Sync / Publish / Continue 并入提交下拉菜单。
 - [x] 提交消息校验：空消息、长度/首行提示、smart commit、amend、signoff、Ctrl+Enter。
 - [x] Quick Diff：编辑器 gutter 显示 added/modified/deleted 标记，点击标记打开 diff。
 - [x] 分支管理：创建/删除/切换、upstream 显示、publish/sync；远程通过 `git -C` 执行。
 - [x] 冲突处理：Merge 组打开文件、接受 ours/theirs、暂存即标记解决。
 - [ ] 多仓库/多根 workspace（见 A2 说明：需要先改 workspace 单根模型）。
-- [x] stash / worktree / timeline：stash、worktree（列表/新建/移除/打开为 workspace，仅本地）、timeline（活动文件的 `git log --follow`，本地 + 远程）均已实现。
+- [x] stash：已实现；已暂存侧的 undo 仍待办。
+- [x] ~~worktree / timeline~~：2026-10-30 按产品决定移除（PRD 不要求，实际使用频率低），GIT 面板只保留变更/暂存、提交、分支和提交历史。
 - [x] Git 装饰 tooltip、目录聚合颜色与更细的状态优先级：见 2026-10-30 已完成条目。
 - [x] 未跟踪文件 discard 的回收站/永久删除策略与确认（本地走回收站并可 Ctrl+Z；远程走 `git clean`）。
 
@@ -133,13 +139,17 @@
 
 ## P6：渲染性能与渲染架构
 
-- [ ] 统一编辑器内容行模型并虚拟化：
-  - 普通编辑器目前按行构建（`take(5000)`），拖动/滚动时仍会重建大量行元素；改为扁平行模型 + `uniform_list`/视口渲染，保留光标、行号、find 高亮和 IME。
-  - Git diff 目前一次性构建所有 hunk 行与 gap（`render_diff_body`）；把 diff 行、展开的 gap 行扁平化为统一行模型并虚拟化，同时把 `diff_focus_hunk` 和滚动定位迁移到扁平索引。
-  - SEARCH 结果目前非虚拟化（最多 `maxResults` 行）；分组树扁平化后使用 `uniform_list`。
-  - GIT 主列表已虚拟化并缓存行模型；如 branch/graph/stash 数量继续增长，也纳入同一行模型。
+- [x] 统一编辑器内容行模型并虚拟化：
+  - [x] 普通编辑器：`EditorLineIndex` 扁平行模型 + `uniform_list` 视口渲染，保留光标、行号、find 高亮、IME、点击定位和水平滚动；5000 行显示上限保持不变（2026-10-30）。行索引按 `(path, version)` 缓存，缩放窗口不再重扫缓冲区；切换/重载文件时清空缓存。
+  - [x] Git diff：`DiffListRow` 把 hunk 行、gap 切换行和展开的上下文行扁平化为统一 18px 行模型，`render_diff_body` 改用 `uniform_list` 只渲染可见行；`diff_focus_hunk` 与滚动定位迁移到扁平索引（2026-10-30）。
+  - [x] SEARCH：分组头、命中行和上下文行扁平化为统一 22px 行模型，结果列表改用 `uniform_list`；折叠文件只影响扁平模型，不构造元素（2026-10-30）。
+  - [x] GIT 主列表已虚拟化并缓存行模型；如 branch/graph/stash 数量继续增长，也纳入同一行模型。
 - [ ] 渲染隔离：把编辑器内容、GIT/SEARCH 面板等重内容放进独立 Entity view，宽度变化只触发布局而不是整棵根视图重建；避免拖动分界线时重跑所有面板的构建逻辑。
-- [ ] 帧预算与回归基线：在 debug 构建中记录 render/layout/paint 耗时；为 2k+ Git 变更、10k diff 行、100k 文件树、20k 搜索结果建立手工或脚本基准，目标是拖动/滚动 60fps。
+  - [x] 数据层隔离（2026-10-30）：编辑器/ diff / SEARCH 全部虚拟化，编辑器行索引缓存；宽度变化时只重建可见行，不再构造全部行元素。
+  - [ ] Entity 级隔离仍未做：面板的事件监听依赖 `Context<CobDeckApp>`，拆成子 Entity 需要迁移事件与状态所有权，属于跨全部 UI 的重构，单独排期。
+- [ ] 帧预算与回归基线：
+  - [x] 构造阶段计时（2026-10-30）：`FrameBudget` 统计根视图 `render` 的元素构造耗时，debug 构建每 300 帧输出一次 `log::debug!` 摘要（`RUST_LOG=debug` 查看）。GPUI 未公开 layout/paint 计时，因此只覆盖构造阶段。
+  - [ ] 真实窗口 60fps 手工基准：2k+ Git 变更、10k diff 行、100k 文件树、20k 搜索结果仍需要在 GUI 中实测；模型层的扁平化有单元测试覆盖行数/索引正确性。
 - [ ] 大文件/长行视口：普通编辑器超过 5000 行、超长行、图片查看器的渲染边界、降级提示与内存上限。
 - [ ] 真实窗口自动化冒烟：把本次诊断用的 PowerShell 截图/点击/输入/拖动流程产品化为 `scripts/` 下的 smoke 脚本，覆盖 modal 输入、分界线拖动、GIT/SEARCH 和 diff。
 

@@ -52,26 +52,77 @@ fn initial_window_size(
     }
 }
 
+/// First writable location for a runtime file. Prefers the per-user data
+/// directory and falls back to a portable `.cobdeck` folder next to the
+/// executable or in the working directory, matching the state-file policy.
+fn runtime_file(name: &str) -> Option<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = dirs::data_local_dir() {
+        candidates.push(dir.join(cob_brand::SLUG).join(name));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(cob_brand::HIDDEN_DIR).join(name));
+    }
+    if let Ok(dir) = std::env::current_dir() {
+        candidates.push(dir.join(cob_brand::HIDDEN_DIR).join(name));
+    }
+    candidates.into_iter().find(|path| {
+        path.parent()
+            .is_some_and(|parent| std::fs::create_dir_all(parent).is_ok())
+            && std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .is_ok()
+    })
+}
+
+/// Panics raised inside GPUI/Win32 callbacks abort the process, and a GUI
+/// process has no console, so keep the message and a backtrace on disk.
+fn install_panic_hook() {
+    let path = runtime_file("panic.log");
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write as _;
+        let message = format!("{info}");
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        eprintln!("{message}\n{backtrace}");
+        if let Some(path) = &path
+            && let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+        {
+            let seconds = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            let _ = writeln!(
+                file,
+                "=== panic at unix {seconds} ===\n{message}\n{backtrace}\n"
+            );
+        }
+    }));
+}
+
 fn init_logging() {
     let mut builder =
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
-    if let Some(dir) = dirs::data_local_dir() {
-        let path = dir.join(cob_brand::SLUG).join(cob_brand::LOG_FILE);
-        if std::fs::create_dir_all(path.parent().unwrap_or(&dir)).is_ok() {
-            if let Ok(file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-            {
-                builder.target(env_logger::Target::Pipe(Box::new(file)));
-            }
-        }
+    if let Some(path) = runtime_file(cob_brand::LOG_FILE)
+        && let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+    {
+        builder.target(env_logger::Target::Pipe(Box::new(file)));
     }
     let _ = builder.try_init();
 }
 
 fn main() {
     enable_dpi_awareness();
+    install_panic_hook();
     init_logging();
 
     gpui::Application::new().run(|cx| {

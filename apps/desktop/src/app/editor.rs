@@ -1,0 +1,4119 @@
+//! Editor: open files, save/autosave, find/replace, diff, navigation and rendering.
+//!
+//! Child module of `app`. Methods were moved out of `app.rs` mechanically and
+//! still take `CobDeckApp`; they share the state defined in the parent module.
+
+use super::*;
+
+/// Upper bound on rendered lines for the plain-text editor. The viewport only
+/// builds the visible slice; the cap still limits the scrollable range so a
+/// multi-megabyte minified file cannot make the scrollbar meaningless.
+const EDITOR_MAX_LINES: usize = 5000;
+
+/// Byte ranges for every editor line, built once per frame so the virtualized
+/// list can address a row in O(1). A trailing newline produces an empty last
+/// line, matching `str::split('\n')`.
+pub(super) struct EditorLineIndex {
+    ranges: Vec<Range<usize>>,
+    /// Longest line in characters; drives the horizontal scroll extent.
+    max_columns: usize,
+}
+
+impl EditorLineIndex {
+    fn new(text: &str, max_lines: usize) -> Self {
+        let mut ranges = Vec::new();
+        let mut max_columns = 0;
+        let mut columns = 0;
+        let mut start = 0;
+        for (offset, byte) in text.bytes().enumerate() {
+            if byte == b'\n' {
+                ranges.push(start..offset);
+                max_columns = max_columns.max(columns);
+                if ranges.len() >= max_lines {
+                    return Self {
+                        ranges,
+                        max_columns,
+                    };
+                }
+                start = offset + 1;
+                columns = 0;
+            } else if byte & 0xC0 != 0x80 {
+                // Count UTF-8 scalar values rather than continuation bytes.
+                columns += 1;
+            }
+        }
+        if ranges.len() < max_lines {
+            ranges.push(start..text.len());
+            max_columns = max_columns.max(columns);
+        }
+        Self {
+            ranges,
+            max_columns,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.ranges.len()
+    }
+}
+
+/// Expand a byte offset to the identifier-like run around it (double-click).
+fn word_range(text: &str, offset: usize) -> (usize, usize) {
+    let offset = offset.min(text.len());
+    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let start = text[..offset]
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| !is_word(*ch))
+        .map(|(index, ch)| index + ch.len_utf8())
+        .unwrap_or(0);
+    let end = text[offset..]
+        .char_indices()
+        .find(|(_, ch)| !is_word(*ch))
+        .map(|(index, _)| offset + index)
+        .unwrap_or(text.len());
+    (start, end)
+}
+
+/// The logical line around `cursor`, including its trailing newline. This is
+/// what Ctrl+C / Ctrl+X copy when there is no selection, like VS Code.
+fn line_range(text: &str, cursor: usize) -> (usize, usize) {
+    let cursor = cursor.min(text.len());
+    let start = text[..cursor]
+        .rfind('\n')
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let end = text[cursor..]
+        .find('\n')
+        .map(|offset| cursor + offset + 1)
+        .unwrap_or(text.len());
+    (start, end)
+}
+
+/// Intersection of an absolute selection with one line, rebased to the line.
+/// Returns `None` when the selection does not reach the line at all; the
+/// subtraction must stay lazy or a selection before the line underflows.
+fn line_selection(line: &Range<usize>, selection: &Range<usize>) -> Option<Range<usize>> {
+    let from = selection.start.max(line.start);
+    let to = selection.end.min(line.end);
+    if from < to {
+        Some(from - line.start..to - line.start)
+    } else {
+        None
+    }
+}
+
+fn selection_highlight() -> HighlightStyle {
+    HighlightStyle {
+        background_color: Some(Hsla::from(rgb(theme::selection_bg()))),
+        ..Default::default()
+    }
+}
+
+/// One row of the flattened diff list. Gaps become a toggle row plus one row
+/// per expanded context line, so every entry is the same height and
+/// `uniform_list` can lay them out without measuring each row.
+#[derive(Clone, Copy)]
+enum DiffListRow {
+    GapToggle {
+        gap_index: usize,
+        count: usize,
+    },
+    Context {
+        old_line: usize,
+        new_line: usize,
+    },
+    Line {
+        row_index: usize,
+        revert_hunk: Option<usize>,
+    },
+}
+
+fn diff_list_rows(diff: &FileDiff, expanded: &HashSet<usize>) -> Vec<DiffListRow> {
+    let mut rows = Vec::new();
+    for (hunk_index, hunk) in diff.hunks.iter().enumerate() {
+        if hunk_index > 0 {
+            let previous = &diff.hunks[hunk_index - 1];
+            let gap_index = hunk_index - 1;
+            let old_start = previous.old_start + previous.old_len;
+            let new_start = previous.new_start + previous.new_len;
+            let count = hunk.old_start.saturating_sub(old_start);
+            if count > 0 {
+                rows.push(DiffListRow::GapToggle { gap_index, count });
+                if expanded.contains(&gap_index) {
+                    for offset in 0..count {
+                        rows.push(DiffListRow::Context {
+                            old_line: old_start + offset,
+                            new_line: new_start + offset,
+                        });
+                    }
+                }
+            }
+        }
+        for row_index in hunk.first_row..hunk.last_row {
+            rows.push(DiffListRow::Line {
+                row_index,
+                revert_hunk: (row_index == hunk.first_change_row).then_some(hunk_index),
+            });
+        }
+    }
+    rows
+}
+
+/// Flat index of the first line of `hunk_index`, mirroring [`diff_list_rows`].
+fn diff_hunk_flat_index(diff: &FileDiff, expanded: &HashSet<usize>, hunk_index: usize) -> usize {
+    let mut index = 0;
+    for (position, hunk) in diff.hunks.iter().enumerate() {
+        if position > 0 {
+            let previous = &diff.hunks[position - 1];
+            let gap_index = position - 1;
+            let count = hunk
+                .old_start
+                .saturating_sub(previous.old_start + previous.old_len);
+            if count > 0 {
+                index += 1;
+                if expanded.contains(&gap_index) {
+                    index += count;
+                }
+            }
+        }
+        if position == hunk_index {
+            return index;
+        }
+        index += hunk.last_row - hunk.first_row;
+    }
+    index
+}
+
+impl CobDeckApp {
+    pub(super) fn open_git_file(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_git.is_some() {
+            self.open_remote_at(path, None, 0, cx);
+        } else {
+            self.open_path(path, window, cx);
+        }
+    }
+
+    pub(super) fn open_diff(
+        &mut self,
+        path: &str,
+        orig_path: Option<&str>,
+        staged: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // Keep the file we are leaving in the back history; the diff view
+        // itself is generated, so it never becomes a history entry.
+        self.remember_position(&NavPosition {
+            path: format!("diff: {path}"),
+            line: 0,
+            column: 0,
+        });
+        self.load_diff(path, orig_path, staged, None, cx);
+    }
+
+    /// Rebuild a side-by-side diff tab. Used both for opening it from the Git
+    /// panel and for refreshing it in place after a hunk revert.
+    pub(super) fn load_diff(
+        &mut self,
+        path: &str,
+        orig_path: Option<&str>,
+        staged: bool,
+        focus_hunk: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(remote) = self.remote_git.clone() {
+            let remote_fs = self.active_remote();
+            let remote_fs_for_update = remote_fs.clone();
+            let path = path.to_string();
+            let orig = orig_path.map(str::to_string);
+            let (tx, rx) = async_channel::bounded(1);
+            let orig_for_task = orig.clone();
+            let remote_for_task = remote.clone();
+            runtime::runtime().spawn(async move {
+                let orig = orig_for_task;
+                let remote = remote_for_task;
+                let old_path = orig.clone().unwrap_or_else(|| path.clone());
+                let old_spec = if staged {
+                    format!("HEAD:{old_path}")
+                } else {
+                    format!(":{old_path}")
+                };
+                let old_command = format!("git -C {} show {}", shq(&remote.root), shq(&old_spec));
+                let old = match remote
+                    .control
+                    .exec(&old_command, Duration::from_secs(15), 2 * 1024 * 1024)
+                    .await
+                {
+                    Ok(output) => {
+                        let mut truncated = output.truncated;
+                        if output.timed_out || output.rejected {
+                            let _ = tx.send(Err("remote git show failed".to_string())).await;
+                            return;
+                        }
+                        let stderr = output.stderr_text();
+                        let bytes = if stderr.is_empty() {
+                            Some(output.stdout)
+                        } else if remote_show_missing(&stderr) {
+                            None
+                        } else {
+                            let _ = tx.send(Err(stderr)).await;
+                            return;
+                        };
+                        if bytes
+                            .as_ref()
+                            .is_some_and(|bytes| bytes.len() > 2 * 1024 * 1024)
+                        {
+                            truncated = true;
+                        }
+                        (bytes, truncated)
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Err(format!("{error:#}"))).await;
+                        return;
+                    }
+                };
+                let new = if staged {
+                    let new_spec = format!(":{path}");
+                    let new_command =
+                        format!("git -C {} show {}", shq(&remote.root), shq(&new_spec));
+                    match remote
+                        .control
+                        .exec(&new_command, Duration::from_secs(15), 2 * 1024 * 1024)
+                        .await
+                    {
+                        Ok(output) => {
+                            if output.timed_out || output.rejected {
+                                let _ = tx.send(Err("remote git show failed".to_string())).await;
+                                return;
+                            }
+                            let stderr = output.stderr_text();
+                            if stderr.is_empty() {
+                                (Some(output.stdout), output.truncated)
+                            } else if remote_show_missing(&stderr) {
+                                (None, output.truncated)
+                            } else {
+                                let _ = tx.send(Err(stderr)).await;
+                                return;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = tx.send(Err(format!("{error:#}"))).await;
+                            return;
+                        }
+                    }
+                } else {
+                    let fs = match remote_fs {
+                        Some(fs) => Some(fs),
+                        None => RemoteFs::connect(remote.control.clone(), remote.root.clone())
+                            .await
+                            .ok(),
+                    };
+                    match fs {
+                        Some(fs) => match fs.read_file(&path).await {
+                            Ok(file) => {
+                                let truncated = file.bytes.len() > 2 * 1024 * 1024;
+                                (Some(file.bytes), truncated)
+                            }
+                            Err(RemoteFsError::NotFound(_)) => (None, false),
+                            Err(RemoteFsError::TooLarge(_)) => (None, true),
+                            Err(error) => {
+                                let _ = tx.send(Err(error.to_string())).await;
+                                return;
+                            }
+                        },
+                        None => (None, false),
+                    }
+                };
+                let truncated = old.1 || new.1;
+                let diff = FileDiff::build(
+                    &path,
+                    &orig.clone().unwrap_or_else(|| path.clone()),
+                    staged,
+                    old.0.as_deref(),
+                    new.0.as_deref(),
+                    truncated,
+                );
+                let _ = tx.send(Ok(diff)).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(diff) => {
+                            if diff.hunks.is_empty() && focus_hunk.is_some() {
+                                let path = diff.path.clone();
+                                this.remove_diff_tab(&path, staged, cx);
+                                return;
+                            }
+                            let repo_root = PathBuf::from(&remote.root);
+                            let working = remote_fs_for_update
+                                .as_ref()
+                                .and_then(|fs| remote_diff_working(&diff, fs));
+                            this.set_active_file(
+                                OpenFile::from_file_diff(
+                                    diff,
+                                    orig,
+                                    Some(remote),
+                                    repo_root,
+                                    working,
+                                ),
+                                false,
+                                cx,
+                            );
+                            this.focus_editor_pending = true;
+                            if let Some(index) = focus_hunk {
+                                this.diff_focus_hunk(index, cx);
+                            }
+                        }
+                        Err(error) => this.git_error = Some(error),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+        let Some(repo) = self.git.as_ref() else {
+            self.git_error = Some("not a git repository".to_string());
+            cx.notify();
+            return;
+        };
+        let repo_root = repo.root().to_path_buf();
+        match repo.file_diff(path, orig_path, staged) {
+            Ok(diff) => {
+                if diff.hunks.is_empty() && focus_hunk.is_some() {
+                    self.remove_diff_tab(path, staged, cx);
+                    return;
+                }
+                let working = self
+                    .fs
+                    .as_ref()
+                    .and_then(|fs| local_diff_working(&diff, fs));
+                self.set_active_file(
+                    OpenFile::from_file_diff(
+                        diff,
+                        orig_path.map(str::to_string),
+                        None,
+                        repo_root,
+                        working,
+                    ),
+                    false,
+                    cx,
+                );
+                self.focus_editor_pending = true;
+                if let Some(index) = focus_hunk {
+                    self.diff_focus_hunk(index, cx);
+                }
+            }
+            Err(error) => self.git_error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn diff_focus_hunk(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(view) = self.active_file().and_then(|file| file.diff.clone()) else {
+            return;
+        };
+        let mut borrowed = view.borrow_mut();
+        if borrowed.diff.hunks.is_empty() {
+            borrowed.current_hunk = None;
+            drop(borrowed);
+            cx.notify();
+            return;
+        }
+        let index = index.min(borrowed.diff.hunks.len() - 1);
+        borrowed.current_hunk = Some(index);
+        let flat = diff_hunk_flat_index(&borrowed.diff, &borrowed.expanded_gaps, index);
+        drop(borrowed);
+        self.diff_scroll.scroll_to_item(flat, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    /// Move to the next/previous changed block in the active side-by-side
+    /// diff, wrapping at the ends the way VS Code's diff review does.
+    pub(super) fn diff_nav(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(view) = self.active_file().and_then(|file| file.diff.clone()) else {
+            return;
+        };
+        let next = {
+            let borrowed = view.borrow();
+            let total = borrowed.diff.hunks.len();
+            if total == 0 {
+                return;
+            }
+            match borrowed.current_hunk {
+                Some(current) if delta < 0 => {
+                    if current == 0 {
+                        total - 1
+                    } else {
+                        current - 1
+                    }
+                }
+                Some(current) => (current + 1) % total,
+                None => {
+                    if delta < 0 {
+                        total - 1
+                    } else {
+                        0
+                    }
+                }
+            }
+        };
+        self.diff_focus_hunk(next, cx);
+    }
+
+    /// Revert exactly one changed block, either in the working tree or in the
+    /// index for a staged diff.
+    pub(super) fn diff_revert_hunk(
+        &mut self,
+        tab_index: usize,
+        hunk_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self
+            .editors
+            .get(tab_index)
+            .and_then(|file| file.diff.clone())
+        else {
+            return;
+        };
+        let (hunk, path, orig_path, staged, remote) = {
+            let borrowed = view.borrow();
+            if borrowed.busy {
+                return;
+            }
+            let Some(hunk) = borrowed.diff.hunks.get(hunk_index).cloned() else {
+                return;
+            };
+            (
+                hunk,
+                borrowed.diff.path.clone(),
+                borrowed.orig_path.clone(),
+                borrowed.diff.staged,
+                borrowed.remote.clone(),
+            )
+        };
+        {
+            let mut borrowed = view.borrow_mut();
+            borrowed.busy = true;
+            borrowed.error = None;
+        }
+        cx.notify();
+
+        let Some(remote) = remote else {
+            let result = {
+                let borrowed = view.borrow();
+                match self.git.as_ref() {
+                    Some(repo) => if staged {
+                        repo.revert_index_hunk(&borrowed.diff, &hunk)
+                    } else {
+                        repo.revert_worktree_hunk(&borrowed.diff, &hunk)
+                    }
+                    .map_err(|error| error.to_string()),
+                    None => Err("not a git repository".to_string()),
+                }
+            };
+            match result {
+                Ok(()) => {
+                    self.refresh_git(cx);
+                    self.load_diff(&path, orig_path.as_deref(), staged, Some(hunk_index), cx);
+                }
+                Err(error) => {
+                    let mut borrowed = view.borrow_mut();
+                    borrowed.busy = false;
+                    borrowed.error = Some(error);
+                    cx.notify();
+                }
+            }
+            return;
+        };
+
+        if staged {
+            let patch = match view.borrow().diff.patch_for_hunk(&hunk) {
+                Ok(patch) => patch,
+                Err(error) => {
+                    let mut borrowed = view.borrow_mut();
+                    borrowed.busy = false;
+                    borrowed.error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            };
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let command = format!(
+                    "git -C {} apply --cached --reverse --whitespace=nowarn -",
+                    shq(&remote.root)
+                );
+                let result = remote
+                    .control
+                    .exec_with_stdin(
+                        &command,
+                        patch.as_bytes(),
+                        Duration::from_secs(20),
+                        64 * 1024,
+                    )
+                    .await;
+                let _ = tx.send(result).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let outcome = match result {
+                    Ok(output)
+                        if !output.timed_out
+                            && output.stderr.is_empty()
+                            && output.exit_status.unwrap_or(0) == 0 =>
+                    {
+                        Ok(())
+                    }
+                    Ok(output) => Err(if output.stderr.is_empty() {
+                        "remote git apply failed".to_string()
+                    } else {
+                        output.stderr_text()
+                    }),
+                    Err(error) => Err(format!("{error:#}")),
+                };
+                let _ = this.update(cx, |this, cx| match outcome {
+                    Ok(()) => {
+                        this.refresh_git(cx);
+                        this.load_diff(&path, orig_path.as_deref(), staged, Some(hunk_index), cx);
+                    }
+                    Err(error) => {
+                        let mut borrowed = view.borrow_mut();
+                        borrowed.busy = false;
+                        borrowed.error = Some(error);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let (bytes, delete) = match view.borrow().diff.reverted_worktree_bytes(&hunk) {
+            Ok(result) => result,
+            Err(error) => {
+                let mut borrowed = view.borrow_mut();
+                borrowed.busy = false;
+                borrowed.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let Some(fs) = self.active_remote() else {
+            let mut borrowed = view.borrow_mut();
+            borrowed.busy = false;
+            borrowed.error = Some("remote workspace is no longer connected".to_string());
+            cx.notify();
+            return;
+        };
+        let expected = view.borrow().diff.clone();
+        let path_for_task = path.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result = async {
+                if expected.new_exists {
+                    let current = fs
+                        .read_file(&path_for_task)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    if !expected.worktree_matches(&current.bytes) {
+                        return Err(
+                            "file changed on disk since the diff was loaded; reopen it".to_string()
+                        );
+                    }
+                } else {
+                    match fs.read_file(&path_for_task).await {
+                        Ok(_) => {
+                            return Err(
+                                "file changed on disk since the diff was loaded; reopen it"
+                                    .to_string(),
+                            );
+                        }
+                        Err(RemoteFsError::NotFound(_)) => {}
+                        Err(error) => return Err(error.to_string()),
+                    }
+                }
+                if delete {
+                    fs.delete_file(&path_for_task)
+                        .await
+                        .map_err(|error| error.to_string())
+                } else {
+                    fs.write_file(&path_for_task, &bytes)
+                        .await
+                        .map_err(|error| error.to_string())
+                }
+            }
+            .await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    this.refresh_git(cx);
+                    this.load_diff(&path, orig_path.as_deref(), staged, Some(hunk_index), cx);
+                }
+                Err(error) => {
+                    let mut borrowed = view.borrow_mut();
+                    borrowed.busy = false;
+                    borrowed.error = Some(error);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_commit(
+        &mut self,
+        hash: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let valid = hash == "HEAD"
+            || (hash.len() >= 4
+                && hash.len() <= 40
+                && hash.chars().all(|ch| ch.is_ascii_hexdigit()));
+        if !valid {
+            self.git_error = Some("invalid commit id".to_string());
+            cx.notify();
+            return;
+        }
+        self.remember_position(&NavPosition {
+            path: format!("commit: {hash}"),
+            line: 0,
+            column: 0,
+        });
+        if let Some(remote) = self.remote_git.clone() {
+            let command = format!(
+                "git -C {} show --no-color --no-ext-diff --format=fuller --stat --patch {}",
+                shq(&remote.root),
+                shq(&hash)
+            );
+            let label = format!("commit {hash}");
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let result = remote
+                    .control
+                    .exec(&command, Duration::from_secs(15), 2 * 1024 * 1024)
+                    .await;
+                let _ = tx.send(result).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(output) => {
+                            let binary = output.stdout.iter().any(|byte| *byte == 0);
+                            let text = output.stdout_text();
+                            this.set_active_file(
+                                OpenFile::from_diff(
+                                    &label,
+                                    GitDiff {
+                                        path: label.clone(),
+                                        staged: false,
+                                        text,
+                                        binary,
+                                        truncated: output.truncated,
+                                    },
+                                ),
+                                false,
+                                cx,
+                            );
+                            this.focus_editor_pending = true;
+                        }
+                        Err(error) => this.git_error = Some(format!("{error:#}")),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        let Some(repo) = self.git.as_ref() else {
+            return;
+        };
+        match repo.show(&hash) {
+            Ok(text) => {
+                let label = format!("commit {hash}");
+                self.set_active_file(
+                    OpenFile::from_diff(
+                        &label,
+                        GitDiff {
+                            path: label.clone(),
+                            staged: false,
+                            text,
+                            binary: false,
+                            truncated: false,
+                        },
+                    ),
+                    false,
+                    cx,
+                );
+                self.focus_editor_pending = true;
+            }
+            Err(error) => self.git_error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_at(
+        &mut self,
+        path: &str,
+        line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.remember_position(&NavPosition {
+            path: path.to_string(),
+            line: line.unwrap_or(1).saturating_sub(1),
+            column: 0,
+        });
+        if self.active_remote().is_some() {
+            self.open_remote_at(path, line, 0, cx);
+            return;
+        }
+        self.open_path(path, window, cx);
+        if let (Some(line), Some(file)) = (line, self.active_file_mut()) {
+            file.cursor = line_offset(&file.text, line);
+        }
+        self.reveal_editor_cursor();
+        cx.notify();
+    }
+
+    /// Where the caret is right now, if Alt+Left could come back to it. Diff
+    /// and commit views are rendered on demand, so they are not positions the
+    /// history can restore.
+    pub(super) fn nav_position(&self) -> Option<NavPosition> {
+        self.position_of(self.active_editor)
+    }
+
+    pub(super) fn position_of(&self, index: usize) -> Option<NavPosition> {
+        let file = self.editors.get(index)?;
+        if file.read_only {
+            return None;
+        }
+        let (line, column) = file.cursor_line_column();
+        Some(NavPosition {
+            path: file.path.clone(),
+            line,
+            column,
+        })
+    }
+
+    /// Remember the caret before a deliberate jump (opening a file, a click,
+    /// a palette result) so Alt+Left can retrace it.
+    pub(super) fn remember_position(&mut self, target: &NavPosition) {
+        let current = self.nav_position();
+        self.nav.note(current, target);
+    }
+
+    pub(super) fn navigate_back(&mut self, cx: &mut Context<Self>) {
+        let current = self.nav_position();
+        if let Some(target) = self.nav.go_back(current) {
+            self.navigate_to(&target, cx);
+        }
+    }
+
+    pub(super) fn navigate_forward(&mut self, cx: &mut Context<Self>) {
+        let current = self.nav_position();
+        if let Some(target) = self.nav.go_forward(current) {
+            self.navigate_to(&target, cx);
+        }
+    }
+
+    pub(super) fn navigate_to(&mut self, target: &NavPosition, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .editors
+            .iter()
+            .position(|file| file.path == target.path)
+        {
+            self.active_editor = index;
+            if let Some(file) = self.active_file_mut() {
+                file.cursor = line_column_offset(&file.text, target.line, target.column);
+            }
+            self.focus_editor_pending = true;
+            self.reveal_editor_cursor();
+            cx.notify();
+            return;
+        }
+        if self.active_remote().is_some() {
+            self.open_remote_at(&target.path, Some(target.line + 1), target.column, cx);
+            return;
+        }
+        let Some(fs) = self.fs.as_ref() else {
+            return;
+        };
+        match fs.read_file(&target.path) {
+            Ok(content) => {
+                let mut file = OpenFile::from_content(content);
+                file.cursor = line_column_offset(&file.text, target.line, target.column);
+                self.set_active_file(file, false, cx);
+                self.focus_editor_pending = true;
+                self.reveal_editor_cursor();
+            }
+            Err(error) => self.file_tree.error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn save_open_file(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(active_path) = self
+            .editors
+            .get(self.active_editor)
+            .map(|file| file.path.clone())
+        else {
+            return;
+        };
+        let Some(index) = self
+            .editors
+            .iter()
+            .position(|file| file.path == active_path)
+        else {
+            return;
+        };
+        let _ = self.save_file_at(index, force, cx);
+        self.refresh_diff_models(cx);
+    }
+
+    pub(super) fn save_file_at(
+        &mut self,
+        index: usize,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(file) = self.editors.get(index) else {
+            return false;
+        };
+        if file.binary || file.read_only {
+            return true;
+        }
+        let (key, path, text, etag, remote, encoding, eol) = (
+            file.path.clone(),
+            file.save_path.clone().unwrap_or_else(|| file.path.clone()),
+            file.text.clone(),
+            file.etag.clone(),
+            file.remote.clone(),
+            file.encoding,
+            file.eol,
+        );
+        if let Some(remote) = remote {
+            let saved_text = text.clone();
+            let path_for_update = key;
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let expected = (!etag.is_empty()).then_some(etag.as_str());
+                let result = remote
+                    .write_file_encoded(&path, &text, encoding, eol, expected)
+                    .await
+                    .map_err(|error| error.to_string());
+                let _ = tx.send(result).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    let saved = if let Some(file) = this
+                        .editors
+                        .iter_mut()
+                        .find(|file| file.path == path_for_update)
+                    {
+                        match result {
+                            Ok(etag) => {
+                                file.original = saved_text.clone();
+                                file.size = saved_text.len() as u64;
+                                file.etag = etag;
+                                file.error = None;
+                                file.conflict = None;
+                                file.external_change = None;
+                                true
+                            }
+                            Err(error) => {
+                                file.error = Some(error);
+                                false
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if saved {
+                        this.schedule_git_refresh(cx);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return true;
+        }
+        let result = match self.fs.as_ref() {
+            Some(fs) => fs.write_file_encoded(
+                &path,
+                &text,
+                encoding,
+                eol,
+                (!etag.is_empty()).then_some(etag.as_str()),
+                force,
+            ),
+            None => return false,
+        };
+        let Some(file) = self.editors.iter_mut().find(|file| file.path == key) else {
+            return false;
+        };
+        let saved = match result {
+            Ok(written) => {
+                file.etag = written.etag;
+                file.mtime = written.mtime;
+                file.size = written.size;
+                file.original = file.text.clone();
+                file.error = None;
+                file.conflict = None;
+                file.external_change = None;
+                true
+            }
+            Err(FsError::Conflict {
+                current_etag,
+                mtime,
+                size,
+            }) => {
+                file.conflict = Some(ConflictState {
+                    current_etag,
+                    mtime,
+                    size,
+                });
+                false
+            }
+            Err(error) => {
+                file.error = Some(error.to_string());
+                false
+            }
+        };
+        if saved {
+            self.schedule_git_refresh(cx);
+            self.refresh_quick_diff();
+        }
+        cx.notify();
+        saved
+    }
+
+    pub(super) fn autosave_dirty_files(&mut self, cx: &mut Context<Self>) {
+        let dirty: Vec<String> = self
+            .editors
+            .iter()
+            .filter(|file| {
+                file.dirty() && !file.binary && !file.read_only && file.conflict.is_none()
+            })
+            .map(|file| file.path.clone())
+            .collect();
+        for path in dirty {
+            if let Some(index) = self.editors.iter().position(|file| file.path == path) {
+                let _ = self.save_file_at(index, false, cx);
+            }
+        }
+        self.refresh_diff_models(cx);
+    }
+
+    /// Recompute side-by-side rows after the editable right side changed. The
+    /// text is already visible; this only updates hunk alignment and colours.
+    pub(super) fn refresh_diff_models(&mut self, cx: &mut Context<Self>) {
+        for file in &mut self.editors {
+            let Some(view) = file.diff.as_ref() else {
+                continue;
+            };
+            if file.read_only {
+                continue;
+            }
+            let text = file.text.clone();
+            let mut borrowed = view.borrow_mut();
+            if borrowed.working_text == text {
+                continue;
+            }
+            borrowed.working_text = text.clone();
+            borrowed.diff.update_working_text(&text);
+            borrowed.expanded_gaps.clear();
+            borrowed.current_hunk = if borrowed.diff.hunks.is_empty() {
+                None
+            } else {
+                Some(
+                    borrowed
+                        .current_hunk
+                        .unwrap_or(0)
+                        .min(borrowed.diff.hunks.len() - 1),
+                )
+            };
+        }
+        cx.notify();
+    }
+
+    pub(super) fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
+        // Off and focus-change modes do not run a timer. Focus-change saves are
+        // performed when the active editor or workspace changes; window-change
+        // saves are performed from `render` when activation drops.
+        if !matches!(self.settings.editor.auto_save, AutoSaveMode::AfterDelay) {
+            return;
+        }
+        let delay = self.settings.editor.auto_save_delay_ms.max(50);
+        self.autosave_generation = self.autosave_generation.wrapping_add(1);
+        let generation = self.autosave_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.autosave_generation == generation {
+                    this.autosave_dirty_files(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Reload the active editor from disk after an external change. Keeps the
+    /// cursor and the preview flag but discards the buffer's edits.
+    pub(super) fn reload_active_from_disk(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        let path = file.path.clone();
+        let cursor = file.cursor;
+        let preview = file.tab_preview;
+        if let Some(remote) = file.remote.clone() {
+            let remote_for_task = remote.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let result = remote_for_task.read_file(&path).await;
+                let _ = tx.send(result).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(content) => {
+                            let mut file = OpenFile::from_remote(content, remote);
+                            file.cursor = cursor.min(file.text.len());
+                            file.tab_preview = preview;
+                            this.set_active_file(file, preview, cx);
+                        }
+                        Err(error) => this.file_tree.error = Some(error.to_string()),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        let Some(fs) = self.fs.as_ref() else {
+            return;
+        };
+        if let Ok(content) = fs.read_file(&path) {
+            let mut file = OpenFile::from_content(content);
+            file.cursor = cursor.min(file.text.len());
+            file.tab_preview = preview;
+            self.set_active_file(file, preview, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_open_file(&mut self, cx: &mut Context<Self>) {
+        let index = self.active_editor;
+        self.close_editor_at(index, cx);
+    }
+
+    /// Show the rendered Markdown view instead of the source, or go back to
+    /// editing. Only Markdown tabs have a preview.
+    pub(super) fn toggle_markdown_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.active_file_mut() else {
+            return;
+        };
+        if file.binary || file.language != "markdown" {
+            return;
+        }
+        file.preview = !file.preview;
+        let previewing = file.preview;
+        if previewing {
+            self.preview_scroll.scroll_to_item(0);
+        } else {
+            self.focus_editor_pending = true;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_markdown_preview(&self, file: &OpenFile, width: f32) -> AnyElement {
+        div()
+            .id("markdown-preview")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_scroll()
+            .track_scroll(&self.preview_scroll)
+            .child(markdown::render(&file.text, width))
+            .into_any_element()
+    }
+
+    /// Open the find bar (and optionally its replace row) and focus the query.
+    pub(super) fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if replace {
+            self.find.replace_open = true;
+        }
+        if !self.find.open {
+            self.find.open = true;
+            self.find.signature = None;
+        }
+        // The editor's focus is restored from a pending flag on the next frame;
+        // without clearing it the query input would lose focus immediately.
+        self.focus_editor_pending = false;
+        self.sync_find(cx);
+        let input = self.find.query.clone();
+        input.read(cx).focus(window);
+        cx.notify();
+    }
+
+    pub(super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find.open = false;
+        self.find.matches.clear();
+        self.find.index = None;
+        self.find.signature = None;
+        window.focus(&self.editor_focus);
+        self.focus_editor_pending = false;
+        cx.notify();
+    }
+
+    /// Rescan the buffer when the query, the options or the text changed.
+    /// Called from `render`, so it must stay cheap when nothing changed.
+    pub(super) fn sync_find(&mut self, cx: &mut Context<Self>) {
+        if !self.find.open {
+            return;
+        }
+        let query = self.find.query.read(cx).value().to_string();
+        let case_sensitive = self.find.case_sensitive;
+        let whole_word = self.find.whole_word;
+        let regex = self.find.regex;
+        let preserve_case = self.find.preserve_case;
+        let Some(file) = self.active_file() else {
+            self.find.matches.clear();
+            self.find.index = None;
+            self.find.signature = None;
+            return;
+        };
+        let signature = FindSignature {
+            path: file.path.clone(),
+            version: file.version,
+            len: file.text.len(),
+            query: query.clone(),
+            case_sensitive,
+            whole_word,
+            regex,
+            preserve_case,
+        };
+        if self.find.signature.as_ref() == Some(&signature) {
+            return;
+        }
+        let options_changed = self.find.signature.as_ref().map_or(true, |previous| {
+            previous.query != signature.query
+                || previous.case_sensitive != case_sensitive
+                || previous.whole_word != whole_word
+                || previous.regex != regex
+                || previous.preserve_case != preserve_case
+                || previous.path != signature.path
+        });
+        let text = file.text.clone();
+        let cursor = file.cursor;
+        let matches = find::find_matches(&text, &query, case_sensitive, whole_word, regex);
+        self.find.index = if matches.is_empty() {
+            None
+        } else if options_changed {
+            // Start from the caret the way other editors do: the first match at
+            // or after it, wrapping to the last one before it.
+            matches
+                .iter()
+                .position(|range| range.start >= cursor)
+                .or(Some(matches.len() - 1))
+        } else {
+            self.find
+                .index
+                .filter(|index| *index < matches.len())
+                .or(Some(0))
+        };
+        self.find.matches = matches;
+        self.find.signature = Some(signature);
+        if options_changed {
+            self.reveal_find_match();
+        }
+        cx.notify();
+    }
+
+    /// Drop the cached matches and rescan immediately (query edit, toggles).
+    pub(super) fn refresh_find(&mut self, cx: &mut Context<Self>) {
+        self.find.signature = None;
+        self.sync_find(cx);
+        cx.notify();
+    }
+
+    pub(super) fn reveal_find_match(&mut self) {
+        let Some(range) = self
+            .find
+            .index
+            .and_then(|index| self.find.matches.get(index).cloned())
+        else {
+            return;
+        };
+        if let Some(file) = self.active_file_mut() {
+            file.cursor = range.start;
+        }
+        self.reveal_editor_cursor();
+    }
+
+    pub(super) fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.sync_find(cx);
+        let total = self.find.matches.len();
+        if total == 0 {
+            return;
+        }
+        let next = match (self.find.index, forward) {
+            (Some(index), true) => (index + 1) % total,
+            (Some(index), false) => (index + total - 1) % total,
+            (None, true) => 0,
+            (None, false) => total - 1,
+        };
+        self.find.index = Some(next);
+        self.reveal_find_match();
+        cx.notify();
+    }
+
+    pub(super) fn replace_current(&mut self, cx: &mut Context<Self>) {
+        self.sync_find(cx);
+        let replacement = self.find.replacement.read(cx).value().to_string();
+        let query = self.find.query.read(cx).value().to_string();
+        let Some(range) = self
+            .find
+            .index
+            .and_then(|index| self.find.matches.get(index).cloned())
+        else {
+            return;
+        };
+        let options = SearchOptions {
+            case_sensitive: self.find.case_sensitive,
+            regex: self.find.regex,
+            whole_word: self.find.whole_word,
+            preserve_case: self.find.preserve_case,
+            ..SearchOptions::default()
+        };
+        let Some(file) = self.active_file_mut() else {
+            return;
+        };
+        if file.read_only {
+            return;
+        }
+        let updated = match cob_search::replace_at(
+            &file.text,
+            range.start,
+            range.end,
+            &query,
+            &replacement,
+            &options,
+        ) {
+            Ok(updated) => updated,
+            Err(error) => {
+                file.error = Some(error.to_string());
+                return;
+            }
+        };
+        push_undo(file);
+        let replacement_len = updated.len() - (file.text.len() - range.len());
+        file.text = updated;
+        file.cursor = range.start + replacement_len;
+        file.selection_anchor = None;
+        file.version = file.version.wrapping_add(1);
+        file.tab_preview = false;
+        self.refresh_find(cx);
+        self.reveal_find_match();
+        self.schedule_autosave(cx);
+        cx.notify();
+    }
+
+    pub(super) fn replace_all(&mut self, cx: &mut Context<Self>) {
+        self.sync_find(cx);
+        if self.find.matches.is_empty() {
+            return;
+        }
+        let replacement = self.find.replacement.read(cx).value().to_string();
+        let query = self.find.query.read(cx).value().to_string();
+        let options = SearchOptions {
+            case_sensitive: self.find.case_sensitive,
+            regex: self.find.regex,
+            whole_word: self.find.whole_word,
+            preserve_case: self.find.preserve_case,
+            ..SearchOptions::default()
+        };
+        let Some(file) = self.active_file_mut() else {
+            return;
+        };
+        if file.read_only {
+            return;
+        }
+        let (text, count) =
+            match cob_search::replace_all_in_text(&file.text, &query, &replacement, &options) {
+                Ok(result) => result,
+                Err(error) => {
+                    file.error = Some(error.to_string());
+                    return;
+                }
+            };
+        if count == 0 {
+            return;
+        }
+        push_undo(file);
+        file.cursor = file.cursor.min(text.len());
+        file.text = text;
+        file.selection_anchor = None;
+        file.version = file.version.wrapping_add(1);
+        file.tab_preview = false;
+        self.refresh_find(cx);
+        self.find.index = None;
+        self.schedule_autosave(cx);
+        cx.notify();
+    }
+
+    /// A small square toggle (case / whole word) in the find bar.
+    pub(super) fn find_option_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        active: bool,
+        option: FindOption,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .px_1()
+            .py_1()
+            .rounded_sm()
+            .flex_shrink_0()
+            .text_xs()
+            .text_color(rgba(if active {
+                theme::accent()
+            } else {
+                theme::muted()
+            }))
+            .when(active, |this| this.bg(rgba(theme::accent_bg_dim())))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(theme::hover_strong())))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                match option {
+                    FindOption::Case => this.find.case_sensitive = !this.find.case_sensitive,
+                    FindOption::Word => this.find.whole_word = !this.find.whole_word,
+                    FindOption::Regex => this.find.regex = !this.find.regex,
+                    FindOption::PreserveCase => this.find.preserve_case = !this.find.preserve_case,
+                }
+                this.refresh_find(cx);
+            }))
+            .child(label)
+            .into_any_element()
+    }
+
+    pub(super) fn find_nav_button(
+        &self,
+        id: &'static str,
+        glyph: &'static str,
+        forward: bool,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .px_1()
+            .py_1()
+            .rounded_sm()
+            .flex_shrink_0()
+            .text_xs()
+            .text_color(rgba(if enabled {
+                theme::text_secondary()
+            } else {
+                theme::disabled()
+            }))
+            .when(enabled, |this| {
+                this.cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover_strong())))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.find_step(forward, cx);
+                    }))
+            })
+            .child(glyph)
+            .into_any_element()
+    }
+
+    pub(super) fn render_find_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let total = self.find.matches.len();
+        let current = self.find.index.map(|index| index + 1).unwrap_or(0);
+        let query = self.find.query.read(cx).value().to_string();
+        let count = if query.is_empty() {
+            String::new()
+        } else if total == 0 {
+            self.tr("No results", "无结果").to_string()
+        } else {
+            format!("{current}/{total}")
+        };
+        let can_replace = total > 0;
+        let replace_label = self.tr("Replace", "替换");
+        let replace_all_label = self.tr("Replace All", "全部替换");
+
+        let mut bar = div()
+            .id("find-bar")
+            .absolute()
+            .top_2()
+            .right_2()
+            .w(px(360.0))
+            .p_2()
+            .rounded_md()
+            .bg(rgba(theme::panel_alt()))
+            .border_1()
+            .border_color(rgba(theme::border_strong()))
+            .flex()
+            .flex_col()
+            .gap_1()
+            // The bar sits above the editor pane, which focuses the editor on
+            // any click; keep clicks inside it here.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _event, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("find-expand")
+                            .w(px(18.0))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(theme::text())))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.find.replace_open = !this.find.replace_open;
+                                cx.notify();
+                            }))
+                            .child(if self.find.replace_open { "▾" } else { "▸" }),
+                    )
+                    .child(div().flex_1().min_w(px(0.0)).child(self.find.query.clone()))
+                    .child(self.find_option_button(
+                        "find-case",
+                        "Aa",
+                        self.find.case_sensitive,
+                        FindOption::Case,
+                        cx,
+                    ))
+                    .child(self.find_option_button(
+                        "find-word",
+                        "ab",
+                        self.find.whole_word,
+                        FindOption::Word,
+                        cx,
+                    ))
+                    .child(self.find_option_button(
+                        "find-regex",
+                        ".*",
+                        self.find.regex,
+                        FindOption::Regex,
+                        cx,
+                    ))
+                    .child(self.find_option_button(
+                        "find-preserve",
+                        "AB",
+                        self.find.preserve_case,
+                        FindOption::PreserveCase,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .child(count),
+                    )
+                    .child(self.find_nav_button("find-prev", "↑", false, total > 0, cx))
+                    .child(self.find_nav_button("find-next", "↓", true, total > 0, cx))
+                    .child(
+                        div()
+                            .id("find-close")
+                            .px_1()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(theme::text())))
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.close_find(window, cx);
+                            }))
+                            .child("×"),
+                    ),
+            );
+        if self.find.replace_open {
+            bar = bar.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(div().w(px(18.0)).flex_shrink_0())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(self.find.replacement.clone()),
+                    )
+                    .child(self.find_text_button(
+                        "find-replace-one",
+                        replace_label,
+                        can_replace,
+                        false,
+                        cx,
+                    ))
+                    .child(self.find_text_button(
+                        "find-replace-all",
+                        replace_all_label,
+                        can_replace,
+                        true,
+                        cx,
+                    )),
+            );
+        }
+        bar.into_any_element()
+    }
+
+    pub(super) fn find_text_button(
+        &self,
+        id: &'static str,
+        label: String,
+        enabled: bool,
+        all: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .flex_shrink_0()
+            .text_xs()
+            .text_color(rgba(if enabled {
+                theme::text_secondary()
+            } else {
+                theme::disabled()
+            }))
+            .when(enabled, |this| {
+                this.cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover_strong())))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        if all {
+                            this.replace_all(cx);
+                        } else {
+                            this.replace_current(cx);
+                        }
+                    }))
+            })
+            .child(label)
+            .into_any_element()
+    }
+
+    /// Focus the text area and move the caret to the character under the
+    /// pointer. Without this, typing after clicking a line would silently edit
+    /// the previous caret position, which is usually somewhere off screen.
+    pub(super) fn editor_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.editor_focus);
+        self.focus_editor_pending = false;
+        // The plain editor scrolls through the virtualized list's base handle;
+        // the diff view tracks `editor_scroll` directly.
+        let (bounds, offset) = {
+            let scroll = self.editor_lines_scroll.0.borrow();
+            (scroll.base_handle.bounds(), scroll.base_handle.offset())
+        };
+        let local_x = f32::from(event.position.x - bounds.origin.x) - f32::from(offset.x);
+        let local_y = f32::from(event.position.y - bounds.origin.y) - f32::from(offset.y);
+        let (line, column) = editor_line_column(local_x, local_y);
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        if file.binary || file.read_only {
+            return;
+        }
+        // Clicking a Quick Diff marker in the gutter opens the file's diff.
+        let path = file.path.clone();
+        let in_gutter = local_x < EDITOR_PADDING + EDITOR_GUTTER;
+        let marked = self
+            .quick_diff_marks
+            .get(&path)
+            .is_some_and(|marks| marks.iter().any(|mark| mark.line == line + 1));
+        if in_gutter && marked && file.diff.is_none() {
+            self.open_diff(&path, None, false, cx);
+            return;
+        }
+        let offset = line_column_offset(&file.text, line, column);
+        let shift = event.modifiers.shift;
+        let click_count = event.click_count;
+        let target = NavPosition { path, line, column };
+        self.remember_position(&target);
+        if let Some(file) = self.active_file_mut() {
+            if click_count >= 2 {
+                // Double-click selects the identifier under the pointer.
+                let (start, end) = word_range(&file.text, offset);
+                file.selection_anchor = Some(start);
+                file.cursor = end;
+            } else if shift {
+                file.selection_anchor = Some(file.selection_anchor.unwrap_or(file.cursor));
+                file.cursor = offset;
+            } else {
+                // Keep the press point as a drag anchor; mouse-up clears it if
+                // the pointer never moved.
+                file.selection_anchor = Some(offset);
+                file.cursor = offset;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Extend the selection while the left button is held. `editor_mouse_down`
+    /// sets the anchor; a drag that started outside the editor is ignored.
+    pub(super) fn editor_mouse_drag(
+        &mut self,
+        event: &gpui::MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        if file.binary || file.read_only {
+            return;
+        }
+        let (bounds, offset) = {
+            let scroll = self.editor_lines_scroll.0.borrow();
+            (scroll.base_handle.bounds(), scroll.base_handle.offset())
+        };
+        let local_x = f32::from(event.position.x - bounds.origin.x) - f32::from(offset.x);
+        let local_y = f32::from(event.position.y - bounds.origin.y) - f32::from(offset.y);
+        let (line, column) = editor_line_column(local_x, local_y);
+        if let Some(file) = self.active_file_mut() {
+            if file.selection_anchor.is_none() {
+                return;
+            }
+            file.cursor = line_column_offset(&file.text, line, column);
+        }
+        self.reveal_editor_cursor();
+        cx.notify();
+    }
+
+    /// A press that never moved leaves an empty anchor; drop it so the next
+    /// click or arrow key does not treat it as a selection.
+    pub(super) fn editor_mouse_up(
+        &mut self,
+        _event: &gpui::MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(file) = self.active_file_mut()
+            && file.selection_anchor == Some(file.cursor)
+        {
+            file.selection_anchor = None;
+        }
+        cx.notify();
+    }
+
+    /// Scroll the smallest amount that keeps the caret line visible.
+    pub(super) fn reveal_editor_cursor(&self) {
+        if let Some(file) = self.active_file() {
+            // Diff rows are hunk-aligned, not one child per file line, so the
+            // normal line-index scroll would jump to an unrelated row.
+            if file.diff.is_some() {
+                return;
+            }
+            let (line, _) = file.cursor_line_column();
+            self.editor_lines_scroll
+                .scroll_to_item(line, ScrollStrategy::Top);
+        }
+    }
+
+    pub(super) fn editor_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Key repeat arrives as consecutive key-down events marked `is_held`.
+        // Dropping them would make holding Backspace/arrows a no-op; printable
+        // repeats still fall through to WM_CHAR, so they are not doubled.
+        if self.editor_ime_marked.is_some() {
+            return;
+        }
+        let keystroke = &event.keystroke;
+        let ctrl = keystroke.modifiers.control || keystroke.modifiers.platform;
+        if ctrl && !event.is_held && keystroke.key.eq_ignore_ascii_case("s") {
+            self.save_open_file(false, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.active_file().is_some_and(|file| file.diff.is_some()) {
+            let key = keystroke.key.to_ascii_lowercase();
+            if key == "f7" {
+                self.diff_nav(if keystroke.modifiers.shift { -1 } else { 1 }, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if keystroke.modifiers.alt && (key == "down" || key == "up") {
+                self.diff_nav(if key == "down" { 1 } else { -1 }, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if keystroke.key == "escape" {
+            // Escape clears a selection first; only a second press closes the
+            // tab (or leaves fullscreen).
+            if let Some(file) = self.active_file_mut()
+                && file.selection_anchor.is_some()
+            {
+                file.selection_anchor = None;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.editor_fullscreen {
+                self.editor_fullscreen = false;
+                self.focus_editor_pending = true;
+                cx.notify();
+            } else {
+                self.close_open_file(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if ctrl && keystroke.key.eq_ignore_ascii_case("z") {
+            if let Some(file) = self.active_file_mut() {
+                if keystroke.modifiers.shift {
+                    redo_edit(file);
+                } else {
+                    undo_edit(file);
+                }
+            }
+            self.reveal_editor_cursor();
+            cx.notify();
+            self.schedule_autosave(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if ctrl && keystroke.key.eq_ignore_ascii_case("y") {
+            if let Some(file) = self.active_file_mut() {
+                redo_edit(file);
+            }
+            self.reveal_editor_cursor();
+            cx.notify();
+            self.schedule_autosave(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if ctrl && !event.is_held && !keystroke.modifiers.shift {
+            match keystroke.key.to_ascii_lowercase().as_str() {
+                "a" => {
+                    self.editor_select_all(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "c" => {
+                    self.editor_copy(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "x" => {
+                    self.editor_cut(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "v" => {
+                    self.editor_paste(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if ctrl {
+            cx.stop_propagation();
+            return;
+        }
+        let shift = keystroke.modifiers.shift;
+        let Some(file) = self.active_file_mut() else {
+            return;
+        };
+        if file.binary || file.read_only {
+            return;
+        }
+        let key = keystroke.key.as_str();
+        if !matches!(
+            key,
+            "left"
+                | "right"
+                | "up"
+                | "down"
+                | "home"
+                | "end"
+                | "backspace"
+                | "delete"
+                | "enter"
+                | "tab"
+        ) {
+            // Don't consume printable keys: the platform translates them into
+            // WM_CHAR, which reaches the input handler (and IME).
+            return;
+        }
+        let edit = matches!(key, "backspace" | "delete" | "enter" | "tab");
+        // Where a shift-extended selection starts when none is active yet.
+        let anchor_before = file.selection_anchor.unwrap_or(file.cursor);
+        match key {
+            "left" => {
+                if !shift && let Some(range) = file.selection_range() {
+                    file.cursor = range.start;
+                } else if let Some((index, _)) = file.text[..file.cursor].char_indices().next_back()
+                {
+                    file.cursor = index;
+                }
+            }
+            "right" => {
+                if !shift && let Some(range) = file.selection_range() {
+                    file.cursor = range.end;
+                } else if let Some(ch) = file.text[file.cursor..].chars().next() {
+                    file.cursor += ch.len_utf8();
+                }
+            }
+            "up" | "down" => move_cursor_line(file, key == "down"),
+            "home" => {
+                file.cursor = file.text[..file.cursor]
+                    .rfind('\n')
+                    .map(|index| index + 1)
+                    .unwrap_or(0);
+            }
+            "end" => {
+                file.cursor = file.text[file.cursor..]
+                    .find('\n')
+                    .map(|offset| file.cursor + offset)
+                    .unwrap_or(file.text.len());
+            }
+            "backspace" => {
+                if let Some(range) = file.selection_range() {
+                    replace_editor_text(file, range, "", true);
+                } else if let Some((index, _)) = file.text[..file.cursor].char_indices().next_back()
+                {
+                    push_undo(file);
+                    file.text.remove(index);
+                    file.cursor = index;
+                    file.selection_anchor = None;
+                    file.version = file.version.wrapping_add(1);
+                    file.tab_preview = false;
+                }
+            }
+            "delete" => {
+                if let Some(range) = file.selection_range() {
+                    replace_editor_text(file, range, "", true);
+                } else if let Some(ch) = file.text[file.cursor..].chars().next() {
+                    let end = file.cursor + ch.len_utf8();
+                    push_undo(file);
+                    file.text.replace_range(file.cursor..end, "");
+                    file.selection_anchor = None;
+                    file.version = file.version.wrapping_add(1);
+                    file.tab_preview = false;
+                }
+            }
+            "enter" => {
+                if let Some(range) = file.selection_range() {
+                    replace_editor_text(file, range, "\n", true);
+                } else {
+                    push_undo(file);
+                    // The buffer is always LF; `write_file_encoded` restores the
+                    // file's CRLF/CR when saving.
+                    file.text.insert(file.cursor, '\n');
+                    file.cursor += 1;
+                    file.selection_anchor = None;
+                    file.version = file.version.wrapping_add(1);
+                    file.tab_preview = false;
+                }
+            }
+            "tab" => {
+                if let Some(range) = file.selection_range() {
+                    replace_editor_text(file, range, "  ", true);
+                } else {
+                    push_undo(file);
+                    file.text.insert_str(file.cursor, "  ");
+                    file.cursor += 2;
+                    file.selection_anchor = None;
+                    file.version = file.version.wrapping_add(1);
+                    file.tab_preview = false;
+                }
+            }
+            _ => return,
+        }
+        if !edit {
+            if shift {
+                file.selection_anchor = Some(anchor_before);
+            } else {
+                file.selection_anchor = None;
+            }
+        }
+        file.error = None;
+        cx.notify();
+        self.reveal_editor_cursor();
+        self.schedule_autosave(cx);
+        let _ = window;
+        cx.stop_propagation();
+    }
+
+    fn editor_select_all(&mut self, cx: &mut Context<Self>) {
+        if let Some(file) = self.active_file_mut() {
+            if file.binary || file.read_only {
+                return;
+            }
+            file.selection_anchor = Some(0);
+            file.cursor = file.text.len();
+            cx.notify();
+        }
+    }
+
+    /// Copy the selection, or the current line when there is no selection.
+    fn editor_copy(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        let range = file.selection_range().unwrap_or_else(|| {
+            let (start, end) = line_range(&file.text, file.cursor);
+            start..end
+        });
+        if range.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(file.text[range].to_string()));
+    }
+
+    fn editor_cut(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        if file.binary || file.read_only {
+            return;
+        }
+        let range = file.selection_range().unwrap_or_else(|| {
+            let (start, end) = line_range(&file.text, file.cursor);
+            start..end
+        });
+        if range.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            file.text[range.clone()].to_string(),
+        ));
+        if let Some(file) = self.active_file_mut() {
+            replace_editor_text(file, range, "", true);
+        }
+        self.reveal_editor_cursor();
+        self.schedule_autosave(cx);
+        cx.notify();
+    }
+
+    fn editor_paste(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if text.is_empty() {
+            return;
+        }
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        if file.binary || file.read_only {
+            return;
+        }
+        let range = file.selection_range().unwrap_or(file.cursor..file.cursor);
+        if let Some(file) = self.active_file_mut() {
+            replace_editor_text(file, range, &text, true);
+        }
+        self.reveal_editor_cursor();
+        self.schedule_autosave(cx);
+        cx.notify();
+    }
+
+    pub(super) fn editor_replace_ime_range(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        record_history: bool,
+    ) -> Option<Range<usize>> {
+        let file = self.active_file_mut()?;
+        if file.binary || file.read_only {
+            return None;
+        }
+        Some(replace_editor_text(file, range, text, record_history))
+    }
+
+    pub(super) fn inline_edit_cell(&self, input: Entity<TextField>) -> AnyElement {
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .child(input)
+            .into_any_element()
+    }
+
+    /// Build one fixed-height row of the virtualized plain-text editor.
+    /// `uniform_list` only asks for the visible slice, so this stays cheap even
+    /// for a buffer at the 5000-line cap.
+    fn editor_line_element(
+        &self,
+        file: &OpenFile,
+        index: usize,
+        range: &Range<usize>,
+        cursor_line: usize,
+        current_match: Option<&Range<usize>>,
+        min_row_width: f32,
+    ) -> AnyElement {
+        let line = &file.text[range.clone()];
+        let active = index == cursor_line;
+        let line_no = (index + 1).to_string();
+        let selection = file.selection_range();
+        let selected = selection
+            .as_ref()
+            .and_then(|selection| line_selection(range, selection));
+        // A selection that reaches past this line's newline paints a small
+        // block, so selecting empty lines is visible too.
+        let newline_selected = selection.as_ref().is_some_and(|selection| {
+            range.end < file.text.len() && selection.start <= range.end && selection.end > range.end
+        });
+        let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+        if self.find.open {
+            for found in &self.find.matches {
+                if found.start >= range.start && found.end <= range.end {
+                    // `StyledText` requires sorted, disjoint runs. A find match
+                    // under the selection would overlap it, so the selection
+                    // background wins there.
+                    if let Some(selection) = selection.as_ref()
+                        && found.start < selection.end
+                        && selection.start < found.end
+                    {
+                        continue;
+                    }
+                    highlights.push((
+                        found.start - range.start..found.end - range.start,
+                        find::highlight(Some(found) == current_match),
+                    ));
+                }
+            }
+        }
+        if let Some(selected) = selected {
+            highlights.push((selected, selection_highlight()));
+        }
+        highlights.sort_by_key(|(range, _)| range.start);
+        let quick_diff = self
+            .quick_diff_marks
+            .get(&file.path)
+            .and_then(|marks| marks.iter().find(|mark| mark.line == index + 1))
+            .map(|mark| mark.kind);
+        let gutter = div()
+            .w(px(EDITOR_GUTTER))
+            .flex_shrink_0()
+            .pr_2()
+            .text_right()
+            .text_xs()
+            .text_color(rgba(theme::dim()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_1()
+                    .child({
+                        let mut marker = div().w(px(3.0)).h(px(14.0)).flex_shrink_0();
+                        if let Some(kind) = quick_diff {
+                            marker = marker.bg(rgba(match kind {
+                                QuickDiffKind::Added => theme::info(),
+                                QuickDiffKind::Modified => theme::warn(),
+                                QuickDiffKind::Deleted => theme::danger(),
+                            }));
+                        }
+                        marker
+                    })
+                    .child(line_no),
+            );
+        if active {
+            let (_, cursor_col) = file.cursor_line_column();
+            let cursor_byte = line
+                .char_indices()
+                .nth(cursor_col)
+                .map(|(offset, _)| offset)
+                .unwrap_or(line.len());
+            let before = line[..cursor_byte].to_string();
+            let after = line[cursor_byte..].to_string();
+            let before_highlights = find::clip(&highlights, 0, cursor_byte);
+            let after_highlights = find::clip(&highlights, cursor_byte, line.len());
+            div()
+                .flex()
+                .h(px(EDITOR_LINE_HEIGHT))
+                .min_w(px(min_row_width))
+                .child(gutter)
+                .child(
+                    div()
+                        .flex()
+                        .text_xs()
+                        .text_color(rgba(theme::text()))
+                        .whitespace_nowrap()
+                        .child(StyledText::new(before).with_highlights(before_highlights))
+                        .child(div().w(px(2.0)).h(px(15.0)).bg(rgba(theme::accent())))
+                        .child(StyledText::new(after).with_highlights(after_highlights))
+                        .when(newline_selected, |this| {
+                            this.child(div().w(px(6.0)).h(px(15.0)).bg(rgba(theme::selection_bg())))
+                        }),
+                )
+                .into_any_element()
+        } else if highlights.is_empty() {
+            div()
+                .flex()
+                .h(px(EDITOR_LINE_HEIGHT))
+                .min_w(px(min_row_width))
+                .child(gutter)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(theme::text_secondary()))
+                        .whitespace_nowrap()
+                        .child(line.to_string())
+                        .when(newline_selected, |this| {
+                            this.child(div().w(px(6.0)).h(px(15.0)).bg(rgba(theme::selection_bg())))
+                        }),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .h(px(EDITOR_LINE_HEIGHT))
+                .min_w(px(min_row_width))
+                .child(gutter)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(theme::text_secondary()))
+                        .whitespace_nowrap()
+                        .child(StyledText::new(line.to_string()).with_highlights(highlights))
+                        .when(newline_selected, |this| {
+                            this.child(div().w(px(6.0)).h(px(15.0)).bg(rgba(theme::selection_bg())))
+                        }),
+                )
+                .into_any_element()
+        }
+    }
+
+    pub(super) fn render_editor_fullscreen(
+        &self,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id("editor-fullscreen-panel")
+            .absolute()
+            .occlude()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(rgba(theme::bg()))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, window, _cx| {
+                    window.focus(&this.editor_focus);
+                    this.focus_editor_pending = false;
+                }),
+            )
+            .child(self.render_editor(width, window, cx))
+            .into_any_element()
+    }
+
+    pub(super) fn render_editor_panel(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let viewport_width = logical_window_size(window).0;
+        let width = self.editor_panel_width(viewport_width);
+
+        div()
+            .h_full()
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id("editor-resizer")
+                    .w(px(6.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .bg(rgba(theme::selected()))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(|style| style.bg(rgba(theme::accent_border())))
+                    .on_drag(EditorResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.save_settings();
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.save_settings();
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("editor-panel")
+                    .w(px(width))
+                    .min_w(px(0.0))
+                    .max_w(px(width))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .bg(rgba(theme::editor_bg()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, window, _cx| {
+                            window.focus(&this.editor_focus);
+                            this.focus_editor_pending = false;
+                        }),
+                    )
+                    .child(self.render_editor(width, window, cx)),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_editor(
+        &self,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(file) = self.active_file().cloned() else {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgba(theme::muted()))
+                .child(self.tr("No file open", "未打开文件"))
+                .into_any_element();
+        };
+        let editor_focus = self.editor_focus.clone();
+        let editor_entity = cx.entity();
+        let image_metrics = Rc::new(Cell::new(ImageViewerMetrics::default()));
+        let dirty = file.dirty();
+        let mut editor_tabs = Vec::new();
+        for (index, tab) in self.editors.iter().enumerate() {
+            let active = index == self.active_editor;
+            let label = if let Some(rest) = tab.path.strip_prefix("diff (staged): ") {
+                format!(
+                    "{} · staged diff",
+                    rest.rsplit(['/', '\\']).next().unwrap_or(rest)
+                )
+            } else if let Some(rest) = tab.path.strip_prefix("diff: ") {
+                format!("{} · diff", rest.rsplit(['/', '\\']).next().unwrap_or(rest))
+            } else {
+                tab.path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(&tab.path)
+                    .to_string()
+            };
+            let modified = tab.dirty();
+            let close_index = index;
+            editor_tabs.push(
+                div()
+                    .id(SharedString::from(format!("editor-tab-{index}")))
+                    .h_full()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .border_r_1()
+                    .border_color(rgba(theme::border()))
+                    .cursor_pointer()
+                    .when(active, |this| this.bg(rgba(theme::selected())))
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
+                        if let Some(target) = this.position_of(index) {
+                            this.remember_position(&target);
+                        }
+                        this.active_editor = index;
+                        if let ClickEvent::Mouse(event) = event
+                            && event.down.click_count >= 2
+                            && let Some(file) = this.editors.get_mut(index)
+                        {
+                            file.tab_preview = false;
+                        }
+                        this.focus_editor_pending = true;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(if active {
+                                theme::text()
+                            } else if tab.tab_preview {
+                                theme::dim()
+                            } else {
+                                theme::muted()
+                            }))
+                            .child(label),
+                    )
+                    .when(modified, |this| {
+                        this.child(div().text_xs().text_color(rgba(theme::accent())).child("●"))
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("editor-tab-close-{index}")))
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .hover(|style| style.text_color(rgba(theme::text())))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.close_editor_at(close_index, cx);
+                            }))
+                            .child("×"),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let tabs = div()
+            .h(px(26.0))
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(rgba(theme::border()))
+            .children(editor_tabs);
+
+        // Side-by-side Git diffs get their own header and body. The working
+        // tree side is editable; the header and the index side stay read-only.
+        if let Some(view) = file.diff.clone() {
+            let body = self.render_diff_body(&view, &file, window, cx);
+            return div()
+                .relative()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                // Registered behind the rows so it owns text/IME input without
+                // swallowing the mouse clicks that place the diff caret.
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, cx| {
+                            window.handle_input(
+                                &editor_focus,
+                                ElementInputHandler::new(bounds, editor_entity.clone()),
+                                cx,
+                            );
+                        },
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                )
+                .child(tabs)
+                .child(self.render_diff_header(&file, &view, cx))
+                .child(body)
+                .into_any_element();
+        }
+
+        let image_controls = if file.image {
+            Some(self.image_zoom_controls(&image_metrics, cx))
+        } else {
+            None
+        };
+        let header = div()
+            .px_2()
+            .py_1()
+            .flex()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(rgba(theme::border()))
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .text_sm()
+                    .text_color(rgba(theme::text()))
+                    .child(file.path.clone()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(format!(
+                        "{} · {} B · {}",
+                        file.language,
+                        file.size,
+                        if file.read_only {
+                            self.tr("read-only", "只读")
+                        } else if file.conflict.is_some() {
+                            self.tr("conflict", "有冲突")
+                        } else if dirty {
+                            self.tr("saving…", "保存中…")
+                        } else {
+                            self.tr("saved", "已保存")
+                        }
+                    )),
+            )
+            .children(image_controls)
+            .when(file.language == "markdown" && !file.binary, |this| {
+                this.child(
+                    div()
+                        .id("editor-preview-toggle")
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .text_xs()
+                        .text_color(rgba(if file.preview {
+                            theme::accent()
+                        } else {
+                            theme::muted()
+                        }))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgba(theme::accent_bg())))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.toggle_markdown_preview(cx);
+                        }))
+                        .child(if file.preview {
+                            self.tr("Edit", "编辑")
+                        } else {
+                            self.tr("Preview", "预览")
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .id("editor-fullscreen")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgba(theme::accent()))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::accent_bg())))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.editor_fullscreen = !this.editor_fullscreen;
+                        this.focus_editor_pending = true;
+                        cx.notify();
+                    }))
+                    .child(if self.editor_fullscreen {
+                        self.tr("Restore", "还原")
+                    } else {
+                        self.tr("Fullscreen", "全屏")
+                    }),
+            )
+            .child(
+                div()
+                    .id("close-file")
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgba(theme::text())))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.close_open_file(cx);
+                    }))
+                    .child("×"),
+            );
+
+        let body = if file.binary {
+            if file.image {
+                self.render_image_viewer(&file, &image_metrics, cx)
+            } else {
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(rgba(theme::muted()))
+                    .child(format!(
+                        "binary file · {} B · {}",
+                        file.size,
+                        display_path(&file.abs_path)
+                    ))
+                    .into_any_element()
+            }
+        } else if file.preview {
+            self.render_markdown_preview(&file, width)
+        } else {
+            let cached = {
+                let cache = self.editor_lines_cache.borrow();
+                cache.as_ref().and_then(|(path, version, lines)| {
+                    (path == &file.path && *version == file.version).then(|| lines.clone())
+                })
+            };
+            let lines = match cached {
+                Some(lines) => lines,
+                None => {
+                    let lines = Rc::new(EditorLineIndex::new(&file.text, EDITOR_MAX_LINES));
+                    *self.editor_lines_cache.borrow_mut() =
+                        Some((file.path.clone(), file.version, lines.clone()));
+                    lines
+                }
+            };
+            let line_count = lines.len();
+            let min_row_width = EDITOR_GUTTER + lines.max_columns as f32 * EDITOR_CHAR_WIDTH;
+            let processor = cx.processor(move |this, range: Range<usize>, _window, _cx| {
+                let mut items = Vec::with_capacity(range.len());
+                let Some(file) = this.active_file() else {
+                    return items;
+                };
+                let (cursor_line, _) = file.cursor_line_column();
+                let current_match = this
+                    .find
+                    .index
+                    .and_then(|index| this.find.matches.get(index));
+                for index in range {
+                    if let Some(line_range) = lines.ranges.get(index) {
+                        items.push(this.editor_line_element(
+                            file,
+                            index,
+                            line_range,
+                            cursor_line,
+                            current_match,
+                            min_row_width,
+                        ));
+                    }
+                }
+                items
+            });
+            div()
+                .id("editor-body")
+                .flex_1()
+                .min_h(px(0.0))
+                .flex()
+                .flex_col()
+                .font_family(TERMINAL_FONT_FAMILY)
+                .cursor(CursorStyle::IBeam)
+                .track_focus(&self.editor_focus)
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::editor_mouse_down))
+                .on_mouse_move(cx.listener(Self::editor_mouse_drag))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::editor_mouse_up))
+                .on_key_down(cx.listener(Self::editor_key))
+                .child(
+                    uniform_list("editor-lines", line_count, processor)
+                        .size_full()
+                        .p_2()
+                        .with_horizontal_sizing_behavior(
+                            ListHorizontalSizingBehavior::Unconstrained,
+                        )
+                        .track_scroll(self.editor_lines_scroll.clone()),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .relative()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .when(file.truncated, |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(rgba(theme::warn()))
+                        .child(self.tr(
+                            "file is larger than 5 MB; showing the first 5 MB",
+                            "文件超过 5 MB，仅显示前 5 MB",
+                        )),
+                )
+            })
+            .child(tabs)
+            .child(header)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(body)
+                    .when(self.find.open, |this| this.child(self.render_find_bar(cx))),
+            )
+            .when(file.error.is_some(), |this| {
+                this.child(
+                    div()
+                        .p_2()
+                        .bg(rgba(theme::danger_bg()))
+                        .text_xs()
+                        .text_color(rgba(theme::danger_text()))
+                        .child(file.error.clone().unwrap_or_default()),
+                )
+            })
+            .when(file.conflict.is_some(), |this| {
+                let conflict = file.conflict.clone().unwrap_or(ConflictState {
+                    current_etag: String::new(),
+                    mtime: 0,
+                    size: 0,
+                });
+                this.child(
+                    div()
+                        .p_2()
+                        .border_t_1()
+                        .border_color(rgba(theme::border()))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .bg(rgba(theme::warn_bg()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(rgba(theme::warn()))
+                                .child(format!(
+                                    "changed on disk ({} B, mtime {}, etag {})",
+                                    conflict.size, conflict.mtime, conflict.current_etag
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("conflict-reload")
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    if let Some(path) =
+                                        this.active_file().map(|file| file.path.clone())
+                                    {
+                                        if let Some(fs) = this.fs.as_ref() {
+                                            if let Ok(content) = fs.read_file(&path) {
+                                                this.set_active_file(
+                                                    OpenFile::from_content(content),
+                                                    false,
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(self.tr("Reload", "重新加载")),
+                        )
+                        .child(
+                            div()
+                                .id("conflict-force")
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(rgba(theme::danger()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.save_open_file(true, cx);
+                                }))
+                                .child(self.tr("Force", "强制")),
+                        ),
+                )
+            })
+            .when(file.external_change.is_some() || file.orphan, |this| {
+                let deleted = file.orphan;
+                let message = if deleted {
+                    self.tr(
+                        "This file was deleted on disk. The buffer is kept.",
+                        "文件已在磁盘上删除，缓冲区仍保留。",
+                    )
+                } else {
+                    self.tr(
+                        "This file changed on disk. Reload or keep your edits.",
+                        "文件已在磁盘上修改；可重新加载或保留当前编辑。",
+                    )
+                };
+                this.child(
+                    div()
+                        .p_2()
+                        .border_t_1()
+                        .border_color(rgba(theme::border()))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .bg(rgba(theme::warn_bg()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(rgba(theme::warn()))
+                                .child(message),
+                        )
+                        .when(!deleted, |this| {
+                            this.child(
+                                div()
+                                    .id("external-reload")
+                                    .px_2()
+                                    .py_1()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.reload_active_from_disk(cx);
+                                    }))
+                                    .child(self.tr("Reload", "重新加载")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("external-keep")
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(rgba(theme::accent()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    if let Some(file) = this.active_file_mut() {
+                                        file.external_change = None;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(self.tr("Keep", "保留")),
+                        )
+                        .child(
+                            div()
+                                .id("external-save")
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .text_color(rgba(theme::danger()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.save_open_file(true, cx);
+                                }))
+                                .child(self.tr("Overwrite", "覆盖保存")),
+                        ),
+                )
+            })
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        window.handle_input(
+                            &editor_focus,
+                            ElementInputHandler::new(bounds, editor_entity.clone()),
+                            cx,
+                        );
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .into_any_element()
+    }
+
+    /// Header for the side-by-side diff tab: file identity, change navigation,
+    /// per-file discard, fullscreen and close.
+    pub(super) fn render_diff_header(
+        &self,
+        file: &OpenFile,
+        view: &Rc<RefCell<DiffView>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let borrowed = view.borrow();
+        let diff = &borrowed.diff;
+        let total = diff.hunks.len();
+        let current = borrowed.current_hunk.map(|index| index + 1).unwrap_or(0);
+        let busy = borrowed.busy;
+        let error = borrowed.error.clone();
+        let staged = diff.staged;
+        let old_label = if diff.old_exists {
+            if staged {
+                self.tr("HEAD", "HEAD")
+            } else {
+                self.tr("Index", "暂存区")
+            }
+        } else {
+            self.tr("(empty)", "（空）")
+        };
+        let new_label = if diff.new_exists {
+            if staged {
+                self.tr("Index", "暂存区")
+            } else {
+                self.tr("Working tree", "工作区")
+            }
+        } else {
+            self.tr("(deleted)", "（已删除）")
+        };
+        let stats = format!("+{} −{}", diff.additions, diff.deletions);
+        let busy_label = busy.then(|| self.tr("applying…", "正在应用…"));
+
+        div()
+            .flex()
+            .flex_col()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(rgba(theme::border()))
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_sm()
+                                    .text_color(rgba(theme::text()))
+                                    .child(diff.path.clone()),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .text_color(rgba(theme::muted()))
+                                    .child(format!("{old_label} → {new_label} · {stats}")),
+                            ),
+                    )
+                    .when(busy_label.is_some(), |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(theme::accent()))
+                                .child(busy_label.clone().unwrap_or_default()),
+                        )
+                    })
+                    .when(total > 0, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id("diff-prev")
+                                        .px_1()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .text_color(rgba(theme::muted()))
+                                        .cursor_pointer()
+                                        .hover(|style| {
+                                            style
+                                                .bg(rgba(theme::hover()))
+                                                .text_color(rgba(theme::text()))
+                                        })
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.diff_nav(-1, cx);
+                                        }))
+                                        .child("↑"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(52.0))
+                                        .text_center()
+                                        .text_xs()
+                                        .text_color(rgba(theme::text_secondary()))
+                                        .child(format!("{current} / {total}")),
+                                )
+                                .child(
+                                    div()
+                                        .id("diff-next")
+                                        .px_1()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .text_color(rgba(theme::muted()))
+                                        .cursor_pointer()
+                                        .hover(|style| {
+                                            style
+                                                .bg(rgba(theme::hover()))
+                                                .text_color(rgba(theme::text()))
+                                        })
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.diff_nav(1, cx);
+                                        }))
+                                        .child("↓"),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("diff-fullscreen")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(rgba(theme::accent()))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgba(theme::accent_bg())))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.editor_fullscreen = !this.editor_fullscreen;
+                                this.focus_editor_pending = true;
+                                cx.notify();
+                            }))
+                            .child(if self.editor_fullscreen {
+                                self.tr("Restore", "还原")
+                            } else {
+                                self.tr("Fullscreen", "全屏")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("diff-close")
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(theme::text())))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.close_open_file(cx);
+                            }))
+                            .child("×"),
+                    ),
+            )
+            .when(error.is_some(), |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(rgba(theme::danger_text()))
+                        .bg(rgba(theme::danger_bg()))
+                        .child(error.clone().unwrap_or_default()),
+                )
+            })
+            .when(file.error.is_some(), |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(rgba(theme::danger_text()))
+                        .bg(rgba(theme::danger_bg()))
+                        .child(file.error.clone().unwrap_or_default()),
+                )
+            })
+            .when(file.conflict.is_some(), |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(rgba(theme::warn()))
+                        .bg(rgba(theme::warn_bg()))
+                        .child(self.tr(
+                            "file changed on disk; saving is paused",
+                            "文件已在磁盘上变化，保存已暂停",
+                        )),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Side-by-side body: a column header plus a scroll area whose direct
+    /// children are diff rows and one collapsible child per unchanged gap.
+    pub(super) fn render_diff_body(
+        &self,
+        view: &Rc<RefCell<DiffView>>,
+        file: &OpenFile,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let borrowed = view.borrow();
+        let diff = &borrowed.diff;
+        let tab_index = self.active_editor;
+        let staged = diff.staged;
+        let editable = !file.read_only && !file.binary && !file.truncated;
+        let old_label = if diff.old_exists {
+            if staged {
+                self.tr("HEAD", "HEAD")
+            } else {
+                self.tr("Index", "暂存区")
+            }
+        } else {
+            self.tr("(empty)", "（空）")
+        };
+        let new_label = if diff.new_exists {
+            if staged {
+                self.tr("Index", "暂存区")
+            } else {
+                self.tr("Working tree", "工作区")
+            }
+        } else {
+            self.tr("(deleted)", "（已删除）")
+        };
+
+        if diff.binary {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(rgba(theme::muted()))
+                .child(self.tr(
+                    "binary or non-UTF-8 file; no side-by-side diff",
+                    "二进制或非 UTF-8 文件，无法并排对比",
+                ))
+                .into_any_element();
+        }
+        if diff.truncated {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(rgba(theme::warn()))
+                .child(self.tr(
+                    "file is too large for a side-by-side diff",
+                    "文件过大，无法并排对比",
+                ))
+                .into_any_element();
+        }
+        if diff.hunks.is_empty() {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(rgba(theme::muted()))
+                .child(self.tr("no textual changes", "没有文本更改"))
+                .into_any_element();
+        }
+
+        let column_header = div()
+            .flex()
+            .h(px(22.0))
+            .flex_shrink_0()
+            .items_center()
+            .border_b_1()
+            .border_color(rgba(theme::border()))
+            .bg(rgba(theme::panel_alt()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .px_2()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(old_label),
+            )
+            .child(div().w(px(24.0)).flex_shrink_0())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .px_2()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(new_label),
+            );
+
+        let rows = Rc::new(diff_list_rows(diff, &borrowed.expanded_gaps));
+        let row_count = rows.len();
+        let view_for_rows = view.clone();
+        let processor = cx.processor(move |this, range: Range<usize>, _window, cx| {
+            let mut items = Vec::with_capacity(range.len());
+            let Some(file) = this.active_file() else {
+                return items;
+            };
+            let working = working_lines(&file.text);
+            // The diff caret is shown for the active tab even while the OS
+            // window focus is on another pane; clicking a right-side row sets
+            // it.
+            let cursor = if editable {
+                let (line, column) = file.cursor_line_column();
+                Some((line + 1, column))
+            } else {
+                None
+            };
+            for index in range {
+                if let Some(entry) = rows.get(index) {
+                    items.push(this.render_diff_list_row(
+                        &view_for_rows,
+                        *entry,
+                        tab_index,
+                        &working,
+                        cursor,
+                        editable,
+                        cx,
+                    ));
+                }
+            }
+            items
+        });
+
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(column_header)
+            .child(
+                div()
+                    .id("diff-scroll")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .track_focus(&self.editor_focus)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, window, _cx| {
+                            window.focus(&this.editor_focus);
+                            this.focus_editor_pending = false;
+                        }),
+                    )
+                    .on_key_down(cx.listener(Self::editor_key))
+                    .font_family(TERMINAL_FONT_FAMILY)
+                    .child(
+                        uniform_list("diff-rows", row_count, processor)
+                            .size_full()
+                            .track_scroll(self.diff_scroll.clone()),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Render one flattened diff row without building the rest of the list.
+    fn render_diff_list_row(
+        &self,
+        view: &Rc<RefCell<DiffView>>,
+        entry: DiffListRow,
+        tab_index: usize,
+        working_lines: &[&str],
+        cursor: Option<(usize, usize)>,
+        editable: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match entry {
+            DiffListRow::GapToggle { gap_index, count } => {
+                let expanded = view.borrow().expanded_gaps.contains(&gap_index);
+                self.render_diff_gap_toggle(view, gap_index, count, expanded, cx)
+            }
+            DiffListRow::Context { old_line, new_line } => {
+                let borrowed = view.borrow();
+                diff_context_row(
+                    old_line + 1,
+                    new_line + 1,
+                    borrowed.diff.old_lines.get(old_line),
+                    borrowed.diff.new_lines.get(new_line),
+                )
+            }
+            DiffListRow::Line {
+                row_index,
+                revert_hunk,
+            } => {
+                let borrowed = view.borrow();
+                let row = &borrowed.diff.rows[row_index];
+                self.render_diff_row(
+                    row,
+                    tab_index,
+                    revert_hunk,
+                    working_lines,
+                    cursor,
+                    editable,
+                    cx,
+                )
+            }
+        }
+    }
+
+    /// One 18px "N unchanged lines" bar. Expanded context lines are separate
+    /// flattened rows, so this row keeps the list height uniform.
+    fn render_diff_gap_toggle(
+        &self,
+        view: &Rc<RefCell<DiffView>>,
+        gap_index: usize,
+        count: usize,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let gap_view = view.clone();
+        let label = if expanded {
+            format!("⌃ {count} {}", self.tr("unchanged lines", "行未更改"))
+        } else {
+            format!("⋯ {count} {}", self.tr("unchanged lines", "行未更改"))
+        };
+        div()
+            .id(SharedString::from(format!("diff-gap-toggle-{gap_index}")))
+            .h(px(18.0))
+            .flex_shrink_0()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .bg(rgba(theme::panel_alt()))
+            .text_xs()
+            .text_color(rgba(theme::muted()))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(theme::hover())))
+            .on_click(cx.listener(move |_this, _event, _window, cx| {
+                let mut borrowed = gap_view.borrow_mut();
+                if !borrowed.expanded_gaps.remove(&gap_index) {
+                    borrowed.expanded_gaps.insert(gap_index);
+                }
+                drop(borrowed);
+                cx.notify();
+            }))
+            .child(label)
+            .into_any_element()
+    }
+
+    pub(super) fn render_diff_row(
+        &self,
+        row: &DiffRow,
+        tab_index: usize,
+        revert_hunk: Option<usize>,
+        working_lines: &[&str],
+        cursor: Option<(usize, usize)>,
+        editable: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let removed = matches!(row.kind, DiffRowKind::Removed | DiffRowKind::Modified);
+        let added = matches!(row.kind, DiffRowKind::Added | DiffRowKind::Modified);
+        let left_color = if removed {
+            theme::danger_text()
+        } else {
+            theme::text_secondary()
+        };
+        let right_color = if added {
+            theme::success_text()
+        } else {
+            theme::text_secondary()
+        };
+        let left_bg = removed.then(|| theme::diff_removed_bg());
+        let right_bg = added.then(|| theme::diff_added_bg());
+        let left_text = row.old_text.as_deref().unwrap_or("");
+        // The right side is the live working-tree file, not a snapshot from the
+        // last diff, so typing appears immediately.
+        let right_text = row
+            .new_line
+            .and_then(|line| working_lines.get(line.saturating_sub(1)).copied())
+            .unwrap_or_else(|| row.new_text.as_deref().unwrap_or(""));
+        // VS Code-style inline diff: the line keeps its light added/removed
+        // tint, and only the changed span (including a single space) gets the
+        // stronger shade.
+        let (left_highlight, right_highlight) = if row.kind == DiffRowKind::Modified {
+            let (old_range, new_range) = changed_char_ranges(left_text, right_text);
+            let left =
+                (!old_range.is_empty()).then(|| (old_range, theme::diff_removed_highlight_bg()));
+            let right =
+                (!new_range.is_empty()).then(|| (new_range, theme::diff_added_highlight_bg()));
+            (left, right)
+        } else {
+            (None, None)
+        };
+        let left_content = diff_span_text(left_text, left_highlight, left_color);
+        let active_cursor = cursor.filter(|(line, _)| row.new_line == Some(*line));
+        let right_content = if let Some((_, column)) = active_cursor {
+            diff_cursor_text(right_text, column, right_color)
+        } else {
+            diff_span_text(right_text, right_highlight, right_color)
+        };
+        let click_line = row.new_line;
+
+        let left = div()
+            .flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .overflow_hidden()
+            .when_some(left_bg, |this, color| this.bg(rgba(color)))
+            .child(diff_gutter(row.old_line, removed))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(rgba(left_color))
+                    .child(left_content),
+            );
+        let right = div()
+            .flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .overflow_hidden()
+            .when_some(right_bg, |this, color| this.bg(rgba(color)))
+            .child(diff_gutter(row.new_line, added))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(rgba(right_color))
+                    .child(right_content),
+            )
+            .when(editable, |this| {
+                this.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        let Some(line) = click_line else {
+                            return;
+                        };
+                        let bounds = {
+                            let scroll = this.diff_scroll.0.borrow();
+                            scroll.base_handle.bounds()
+                        };
+                        let Some(file) = this.active_file_mut() else {
+                            return;
+                        };
+                        let width = f32::from(bounds.size.width);
+                        let text_left =
+                            f32::from(bounds.origin.x) + (width - 24.0) * 0.5 + 24.0 + 38.0;
+                        // Keep the caret inside the visible half even when the
+                        // font's real advance is a little wider than our
+                        // estimate; otherwise long lines park it past the clip.
+                        let right_width = ((width - 24.0) * 0.5 - 38.0).max(EDITOR_CHAR_WIDTH);
+                        let max_column =
+                            ((right_width - 10.0).max(0.0) / EDITOR_CHAR_WIDTH).floor() as usize;
+                        let column = (((f32::from(event.position.x) - text_left).max(0.0)
+                            / EDITOR_CHAR_WIDTH)
+                            .round() as usize)
+                            .min(max_column);
+                        let line_chars = file
+                            .text
+                            .split('\n')
+                            .nth(line.saturating_sub(1))
+                            .map(|text| text.chars().count())
+                            .unwrap_or(0);
+                        file.cursor =
+                            line_column_offset(&file.text, line - 1, column.min(line_chars));
+                        window.focus(&this.editor_focus);
+                        this.focus_editor_pending = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+            });
+
+        let middle = match revert_hunk {
+            Some(hunk_index) => div()
+                .id(SharedString::from(format!(
+                    "diff-revert-{tab_index}-{hunk_index}"
+                )))
+                .w(px(24.0))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(rgba(theme::accent()))
+                .cursor_pointer()
+                .hover(|style| style.text_color(rgba(theme::danger())))
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.diff_revert_hunk(tab_index, hunk_index, cx);
+                }))
+                .child("→")
+                .into_any_element(),
+            None => div()
+                .w(px(24.0))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().w(px(1.0)).h_full().bg(rgba(theme::border_soft())))
+                .into_any_element(),
+        };
+
+        div()
+            .flex()
+            .h(px(18.0))
+            .flex_shrink_0()
+            .w_full()
+            .child(left)
+            .child(middle)
+            .child(right)
+            .into_any_element()
+    }
+
+    /// Zoom controls shown in the editor header while an image is open.
+    pub(super) fn image_zoom_controls(
+        &self,
+        metrics: &Rc<Cell<ImageViewerMetrics>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = match self.active_file().and_then(|file| file.image_zoom) {
+            Some(zoom) => format!("{:.0}%", zoom * 100.0),
+            None => self.tr("Fit", "适应"),
+        };
+        let metrics_out = metrics.clone();
+        let metrics_in = metrics.clone();
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .id("image-zoom-out")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.image_zoom_by(1.0 / IMAGE_ZOOM_BUTTON_STEP, &metrics_out, cx);
+                    }))
+                    .child("−"),
+            )
+            .child(
+                div()
+                    .w(px(42.0))
+                    .text_center()
+                    .text_xs()
+                    .text_color(rgba(theme::text_secondary()))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .id("image-zoom-in")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.image_zoom_by(IMAGE_ZOOM_BUTTON_STEP, &metrics_in, cx);
+                    }))
+                    .child("+"),
+            )
+            .child(
+                div()
+                    .id("image-zoom-actual")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.image_set_zoom(Some(1.0), cx);
+                    }))
+                    .child("1:1"),
+            )
+            .child(
+                div()
+                    .id("image-zoom-fit")
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.image_set_zoom(None, cx);
+                    }))
+                    .child(self.tr("Fit", "适应")),
+            )
+            .into_any_element()
+    }
+
+    /// The image body. A canvas is used instead of `gpui::img()` so the bitmap
+    /// can be fitted to the available rectangle (and zoomed/panned) instead of
+    /// being laid out at its native pixel size.
+    pub(super) fn render_image_viewer(
+        &self,
+        file: &OpenFile,
+        metrics: &Rc<Cell<ImageViewerMetrics>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let path = file.abs_path.clone();
+        let source_path = file.path.clone();
+        let is_svg = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"));
+        let zoom = file.image_zoom;
+        let pan = (f32::from(file.image_pan.x), f32::from(file.image_pan.y));
+        let metrics_prepaint = metrics.clone();
+        let metrics_paint = metrics.clone();
+        let metrics_wheel = metrics.clone();
+        let metrics_drag = metrics.clone();
+        let animation = self.image_animation.clone();
+
+        let canvas = canvas(
+            move |bounds, window, cx| {
+                let resource = Resource::from(path.clone());
+                let data = window.use_asset::<ImgResourceLoader>(&resource, cx);
+                if let Some(Ok(data)) = &data {
+                    let natural = {
+                        let size = data.size(0);
+                        let factor = if is_svg { IMAGE_SVG_SUPERSAMPLE } else { 1.0 };
+                        (
+                            i32::from(size.width) as f32 / factor,
+                            i32::from(size.height) as f32 / factor,
+                        )
+                    };
+                    let viewport = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                    let scale = match zoom {
+                        Some(zoom) => zoom.clamp(IMAGE_MIN_SCALE, IMAGE_MAX_SCALE),
+                        None => image_fit_scale(viewport, natural),
+                    };
+                    let content = (natural.0 * scale, natural.1 * scale);
+                    let (pan_x, pan_y) = image_clamp_pan(pan, content, viewport);
+                    metrics_prepaint.set(ImageViewerMetrics {
+                        left: f32::from(bounds.origin.x),
+                        top: f32::from(bounds.origin.y),
+                        width: viewport.0,
+                        height: viewport.1,
+                        natural_width: natural.0,
+                        natural_height: natural.1,
+                        scale,
+                        pan_x,
+                        pan_y,
+                        loaded: true,
+                    });
+                }
+                data
+            },
+            move |bounds, data, window, _cx| {
+                let Some(Ok(data)) = data else {
+                    return;
+                };
+                let frame_metrics = metrics_paint.get();
+                if frame_metrics.natural_width <= 0.0 || frame_metrics.natural_height <= 0.0 {
+                    return;
+                }
+                let width = frame_metrics.natural_width * frame_metrics.scale;
+                let height = frame_metrics.natural_height * frame_metrics.scale;
+                let x = f32::from(bounds.origin.x)
+                    + (f32::from(bounds.size.width) - width) * 0.5
+                    + frame_metrics.pan_x;
+                let y = f32::from(bounds.origin.y)
+                    + (f32::from(bounds.size.height) - height) * 0.5
+                    + frame_metrics.pan_y;
+                let frame = image_frame_index(&animation, &source_path, &data, window);
+                let _ = window.paint_image(
+                    Bounds::new(
+                        Point { x: px(x), y: px(y) },
+                        Size::new(px(width), px(height)),
+                    ),
+                    Corners::default(),
+                    data,
+                    frame,
+                    false,
+                );
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        div()
+            .id("image-viewer")
+            .relative()
+            .flex_1()
+            .w_full()
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .cursor(if self.image_drag_origin.is_some() {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::OpenHand
+            })
+            .on_scroll_wheel(cx.listener(move |this, event, _window, cx| {
+                this.image_on_wheel(event, &metrics_wheel, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    if event.click_count >= 2 {
+                        // Double click is the usual "back to fit" gesture.
+                        this.image_set_zoom(None, cx);
+                        this.image_drag_origin = None;
+                    } else {
+                        this.image_drag_origin = this
+                            .active_file()
+                            .map(|file| (event.position, file.image_pan));
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    if this.image_drag_origin.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    if this.image_drag_origin.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_drag(ImagePanDrag, |_, _, _, cx| cx.new(|_| ImagePanGhost))
+            .on_drag_move::<ImagePanDrag>(cx.listener(
+                move |this, event: &gpui::DragMoveEvent<ImagePanDrag>, _window, cx| {
+                    this.image_on_drag(event.event.position, &metrics_drag, cx);
+                },
+            ))
+            .child(canvas)
+            .into_any_element()
+    }
+
+    /// Ctrl+wheel zooms around the pointer; a plain wheel pans a zoomed image.
+    pub(super) fn image_on_wheel(
+        &mut self,
+        event: &gpui::ScrollWheelEvent,
+        metrics: &Rc<Cell<ImageViewerMetrics>>,
+        cx: &mut Context<Self>,
+    ) {
+        let metrics = metrics.get();
+        if metrics.natural_width <= 0.0
+            || metrics.natural_height <= 0.0
+            || metrics.width <= 0.0
+            || metrics.height <= 0.0
+        {
+            return;
+        }
+        let viewport = (metrics.width, metrics.height);
+        // Several notches can arrive between two frames. The painted metrics
+        // are one frame old, so take the live zoom/pan from the file and only
+        // use the painted metrics for the bitmap size and the viewer bounds.
+        let (current_scale, stored_pan) = match self.active_file() {
+            Some(file) => (
+                file.image_zoom.unwrap_or(metrics.scale),
+                (f32::from(file.image_pan.x), f32::from(file.image_pan.y)),
+            ),
+            None => (metrics.scale, (metrics.pan_x, metrics.pan_y)),
+        };
+        let content = (
+            metrics.natural_width * current_scale,
+            metrics.natural_height * current_scale,
+        );
+        let base_pan = image_clamp_pan(stored_pan, content, viewport);
+        let (delta_x, delta_y) = match event.delta {
+            ScrollDelta::Lines(delta) => (f32::from(delta.x) * 20.0, f32::from(delta.y) * 20.0),
+            ScrollDelta::Pixels(delta) => (f32::from(delta.x), f32::from(delta.y)),
+        };
+        if event.modifiers.control {
+            if delta_y == 0.0 {
+                return;
+            }
+            let notches = match event.delta {
+                ScrollDelta::Lines(delta) => f32::from(delta.y) / 3.0,
+                ScrollDelta::Pixels(delta) => f32::from(delta.y) / 100.0,
+            };
+            let target = (current_scale * IMAGE_ZOOM_STEP.powf(notches))
+                .clamp(IMAGE_MIN_SCALE, IMAGE_MAX_SCALE);
+            if (target - current_scale).abs() < 0.0001 {
+                return;
+            }
+            let cursor = (
+                f32::from(event.position.x) - (metrics.left + metrics.width * 0.5),
+                f32::from(event.position.y) - (metrics.top + metrics.height * 0.5),
+            );
+            let new_content = (
+                metrics.natural_width * target,
+                metrics.natural_height * target,
+            );
+            let (pan_x, pan_y) = image_clamp_pan(
+                image_anchor_zoom(cursor, base_pan, current_scale, target),
+                new_content,
+                viewport,
+            );
+            if let Some(file) = self.active_file_mut() {
+                file.image_zoom = Some(target);
+                file.image_pan = Point {
+                    x: px(pan_x),
+                    y: px(pan_y),
+                };
+            }
+        } else {
+            if delta_x == 0.0 && delta_y == 0.0 {
+                return;
+            }
+            if content.0 <= viewport.0 && content.1 <= viewport.1 {
+                return;
+            }
+            let (pan_x, pan_y) = image_clamp_pan(
+                (base_pan.0 + delta_x, base_pan.1 + delta_y),
+                content,
+                viewport,
+            );
+            if let Some(file) = self.active_file_mut() {
+                file.image_pan = Point {
+                    x: px(pan_x),
+                    y: px(pan_y),
+                };
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(super) fn image_on_drag(
+        &mut self,
+        position: Point<Pixels>,
+        metrics: &Rc<Cell<ImageViewerMetrics>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((origin, start_pan)) = self.image_drag_origin else {
+            return;
+        };
+        let metrics = metrics.get();
+        if metrics.natural_width <= 0.0
+            || metrics.natural_height <= 0.0
+            || metrics.width <= 0.0
+            || metrics.height <= 0.0
+        {
+            return;
+        }
+        let dx = f32::from(position.x) - f32::from(origin.x);
+        let dy = f32::from(position.y) - f32::from(origin.y);
+        let content = (
+            metrics.natural_width * metrics.scale,
+            metrics.natural_height * metrics.scale,
+        );
+        let (pan_x, pan_y) = image_clamp_pan(
+            (f32::from(start_pan.x) + dx, f32::from(start_pan.y) + dy),
+            content,
+            (metrics.width, metrics.height),
+        );
+        if let Some(file) = self.active_file_mut() {
+            file.image_pan = Point {
+                x: px(pan_x),
+                y: px(pan_y),
+            };
+        }
+        cx.notify();
+    }
+
+    /// Multiply the current absolute scale by `factor`, keeping the centre of
+    /// the viewer fixed. Until the bitmap has been decoded there is no scale to
+    /// multiply, so the click is ignored.
+    pub(super) fn image_zoom_by(
+        &mut self,
+        factor: f32,
+        metrics: &Rc<Cell<ImageViewerMetrics>>,
+        cx: &mut Context<Self>,
+    ) {
+        let metrics = metrics.get();
+        if !metrics.loaded
+            || metrics.scale <= 0.0
+            || metrics.natural_width <= 0.0
+            || metrics.width <= 0.0
+            || metrics.height <= 0.0
+        {
+            return;
+        }
+        // Rapid clicks can land between frames; the file holds the newest
+        // scale, the painted metrics only the last frame's.
+        let (current, stored_pan) = match self.active_file() {
+            Some(file) => (
+                file.image_zoom.unwrap_or(metrics.scale),
+                (f32::from(file.image_pan.x), f32::from(file.image_pan.y)),
+            ),
+            None => (metrics.scale, (metrics.pan_x, metrics.pan_y)),
+        };
+        let target = (current * factor).clamp(IMAGE_MIN_SCALE, IMAGE_MAX_SCALE);
+        if (target - current).abs() < 0.0001 {
+            return;
+        }
+        let viewport = (metrics.width, metrics.height);
+        let visible_content = (
+            metrics.natural_width * current,
+            metrics.natural_height * current,
+        );
+        let base_pan = image_clamp_pan(stored_pan, visible_content, viewport);
+        let content = (
+            metrics.natural_width * target,
+            metrics.natural_height * target,
+        );
+        let (pan_x, pan_y) = image_clamp_pan(
+            image_anchor_zoom((0.0, 0.0), base_pan, current, target),
+            content,
+            viewport,
+        );
+        if let Some(file) = self.active_file_mut() {
+            file.image_zoom = Some(target);
+            file.image_pan = Point {
+                x: px(pan_x),
+                y: px(pan_y),
+            };
+        }
+        cx.notify();
+    }
+
+    /// `None` returns to fit-to-window, `Some(scale)` pins an absolute scale.
+    pub(super) fn image_set_zoom(&mut self, zoom: Option<f32>, cx: &mut Context<Self>) {
+        if let Some(file) = self.active_file_mut() {
+            file.image_zoom = zoom.map(|zoom| zoom.clamp(IMAGE_MIN_SCALE, IMAGE_MAX_SCALE));
+            file.image_pan = Point::default();
+            cx.notify();
+        }
+    }
+    pub(super) fn next_id(&mut self, prefix: &str) -> String {
+        self.next_id += 1;
+        format!("{prefix}{}", self.next_id)
+    }
+
+    pub(super) fn active_file(&self) -> Option<&OpenFile> {
+        self.editors.get(self.active_editor)
+    }
+
+    pub(super) fn active_file_mut(&mut self) -> Option<&mut OpenFile> {
+        self.editors.get_mut(self.active_editor)
+    }
+
+    pub(super) fn set_active_file(
+        &mut self,
+        mut file: OpenFile,
+        preview: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.settings.editor.auto_save, AutoSaveMode::OnFocusChange) {
+            let previous = self.active_editor;
+            if self
+                .editors
+                .get(previous)
+                .is_some_and(|existing| existing.dirty())
+            {
+                let _ = self.save_file_at(previous, false, cx);
+            }
+        }
+        file.tab_preview = preview;
+        if let Some(index) = self
+            .editors
+            .iter()
+            .position(|existing| existing.path == file.path)
+        {
+            self.editors[index] = file;
+            self.active_editor = index;
+        } else if preview
+            && let Some(index) = self
+                .editors
+                .iter()
+                .position(|existing| existing.tab_preview && !existing.dirty())
+        {
+            // A preview tab is a single reusable slot, like VS Code's.
+            self.editors[index] = file;
+            self.active_editor = index;
+        } else {
+            self.editors.push(file);
+            self.active_editor = self.editors.len() - 1;
+        }
+        self.focus_editor_pending = true;
+        // A new/reloaded `OpenFile` can reuse the same path and version number,
+        // so drop the cached line index instead of trusting the key alone.
+        *self.editor_lines_cache.borrow_mut() = None;
+        // Diff tabs scroll their own container; plain tabs use the virtualized
+        // line list.
+        if self.editors[self.active_editor].diff.is_some() {
+            self.diff_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        } else {
+            self.editor_lines_scroll
+                .scroll_to_item(0, ScrollStrategy::Top);
+        }
+        self.refresh_quick_diff();
+    }
+
+    pub(super) fn close_editor_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.editors.len() {
+            return;
+        }
+        if self.editors[index].dirty() && !self.save_file_at(index, false, cx) {
+            self.active_editor = index;
+            cx.notify();
+            return;
+        }
+        self.editors.remove(index);
+        self.active_editor = self.active_editor.min(self.editors.len().saturating_sub(1));
+        if self.editors.is_empty() {
+            self.editor_fullscreen = false;
+            // Closing the last file returns the keyboard to the terminal, the
+            // way a normal IDE does, instead of leaving focus on a dead handle.
+            self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
+        } else {
+            self.focus_editor_pending = true;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn unique_title(&self, base: &str) -> String {
+        let exists = |title: &str| {
+            self.panes.values().any(|pane| pane.title == title)
+                || self.layout.tabs.iter().any(|tab| tab.title == title)
+        };
+        if !exists(base) {
+            return base.to_string();
+        }
+        let mut index = 2;
+        loop {
+            let candidate = format!("{base} #{index}");
+            if !exists(&candidate) {
+                return candidate;
+            }
+            index += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_line_index_matches_split_semantics() {
+        let text = "one\ntwo\n\nfour";
+        let index = EditorLineIndex::new(text, 100);
+        let lines: Vec<&str> = index
+            .ranges
+            .iter()
+            .map(|range| &text[range.clone()])
+            .collect();
+        assert_eq!(lines, vec!["one", "two", "", "four"]);
+        assert_eq!(index.max_columns, 4);
+
+        let trailing = "one\n";
+        let index = EditorLineIndex::new(trailing, 100);
+        assert_eq!(index.len(), 2);
+        assert_eq!(&trailing[index.ranges[1].clone()], "");
+
+        let capped = "a\nb\nc\n";
+        let index = EditorLineIndex::new(capped, 2);
+        assert_eq!(index.len(), 2);
+        assert_eq!(&capped[index.ranges[1].clone()], "b");
+    }
+
+    #[test]
+    fn diff_flat_rows_expand_gaps_and_track_hunk_starts() {
+        let old: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        let new = old
+            .replace("line 2\n", "line two\n")
+            .replace("line 18\n", "line eighteen\n");
+        let diff = FileDiff::build(
+            "x",
+            "x",
+            false,
+            Some(old.as_bytes()),
+            Some(new.as_bytes()),
+            false,
+        );
+        assert_eq!(diff.hunks.len(), 2, "the fixture needs two separate hunks");
+
+        let collapsed = diff_list_rows(&diff, &HashSet::new());
+        let expanded = diff_list_rows(&diff, &HashSet::from([0]));
+        let gap_count = collapsed
+            .iter()
+            .find_map(|row| match row {
+                DiffListRow::GapToggle { count, .. } => Some(*count),
+                _ => None,
+            })
+            .expect("two hunks should leave one gap");
+        assert!(gap_count > 0);
+        assert_eq!(expanded.len() - collapsed.len(), gap_count);
+        assert!(
+            collapsed
+                .iter()
+                .any(|row| matches!(row, DiffListRow::GapToggle { .. }))
+        );
+
+        for (hunk, entry) in diff.hunks.iter().enumerate() {
+            let index = diff_hunk_flat_index(&diff, &HashSet::new(), hunk);
+            match collapsed[index] {
+                DiffListRow::Line { row_index, .. } => assert_eq!(row_index, entry.first_row),
+                _ => panic!("hunk {hunk} should start on a line row"),
+            }
+        }
+    }
+
+    #[test]
+    fn word_range_selects_the_identifier_under_the_cursor() {
+        let text = "let value_1 = other;";
+        assert_eq!(word_range(text, 6), (4, 11));
+        assert_eq!(word_range(text, 0), (0, 3));
+        // Punctuation selects an empty range.
+        assert_eq!(word_range(text, 12), (12, 12));
+    }
+
+    #[test]
+    fn line_range_includes_the_trailing_newline() {
+        let text = "one\ntwo\nthree";
+        assert_eq!(line_range(text, 0), (0, 4));
+        assert_eq!(line_range(text, 5), (4, 8));
+        assert_eq!(line_range(text, 10), (8, 13));
+    }
+
+    #[test]
+    fn line_selection_is_lazy_about_lines_outside_the_selection() {
+        // A selection before the line must not subtract line.start.
+        assert_eq!(line_selection(&(300..320), &(100..200)), None);
+        // A selection after the line.
+        assert_eq!(line_selection(&(0..20), &(40..60)), None);
+        // Partial overlap on both sides.
+        assert_eq!(line_selection(&(100..400), &(300..450)), Some(200..300));
+        // Entirely inside the line.
+        assert_eq!(line_selection(&(0..20), &(5..10)), Some(5..10));
+    }
+}

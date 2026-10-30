@@ -9,6 +9,9 @@
 .DS_Store
 Thumbs.db
 
+# Tooling only (bmad-method); not used to build or run the app
+node_modules/
+
 # Runtime state (never commit credentials)
 .cobdeck/
 *.log

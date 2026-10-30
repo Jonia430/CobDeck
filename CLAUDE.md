@@ -58,7 +58,7 @@ crates/cob-term
 
 `cob-term` must not depend on GPUI, PTY or SSH. `cob-session` must not depend on GPUI. `cob-ssh` must not know about windows. Most other crates are pure, testable domain logic: `cob-layout` (tabs/recursive splits), `cob-workspace` (workspace list + `state.json`), `cob-fs` (workspace-scoped files), `cob-git`, `cob-scm` (SCM sections/resources/view model), `cob-explorer` (lazy file-tree model), `cob-search`, `cob-remote` (SFTP FS), `cob-config`, `cob-connections`, `cob-secret`, `cob-agent`, `cob-brand`.
 
-When adding a feature, put testable logic in the relevant crate and keep `apps/desktop/src/app.rs` for wiring and rendering. That file is ~21k lines and holds nearly all UI state; it is the normal place for UI changes, but not for new domain logic.
+When adding a feature, put testable logic in the relevant crate and keep `apps/desktop/src/app.rs` for wiring. `app.rs` is now a ~4k-line shell (state types, `new()`, i18n, `Drop`/`EntityInputHandler`/`Render`, tests); feature UI and actions live in child modules under `apps/desktop/src/app/` (`files.rs`, `scm.rs`, `search.rs`, `editor.rs`, `settings.rs`, `ssh.rs`, `workspaces.rs`, `dock.rs`, `shell.rs`, `modals.rs`, `keys.rs`, `context_menu.rs`, `panes.rs`, `palette.rs`, `connections.rs`). Put UI changes in the module that owns the feature, not in the shell.
 
 ### Terminal correctness contract (do not break)
 

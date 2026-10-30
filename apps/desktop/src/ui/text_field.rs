@@ -92,9 +92,15 @@ pub struct TextField {
     history: EditHistory,
     /// The last edit was a typed character, so the next one joins its undo step.
     typing: bool,
-    /// Multi-line commit input: wraps at `wrap_width` and grows with content.
+    /// Multi-line commit input: Enter inserts a newline.
     multiline: bool,
+    /// Wrap visual lines at the measured field width and grow with content.
+    /// Every form input uses this; compact inline editors opt out.
+    wrap: bool,
     wrap_width: f32,
+    /// Last painted width. Wrapping follows the real layout width instead of a
+    /// fixed constant, so resizing a window or a dock re-flows the value.
+    width_hint: Rc<Cell<f32>>,
     /// Last painted bounds, used to map a click back to a character.
     bounds: Rc<Cell<Bounds<Pixels>>>,
 }
@@ -120,7 +126,9 @@ impl TextField {
             history: EditHistory::default(),
             typing: false,
             multiline: false,
+            wrap: true,
             wrap_width: 320.0,
+            width_hint: Rc::new(Cell::new(0.0)),
             bounds: Rc::new(Cell::new(Bounds::new(
                 point(px(0.0), px(0.0)),
                 size(px(0.0), px(0.0)),
@@ -135,17 +143,33 @@ impl TextField {
         self
     }
 
-    /// Shorter body for inline editors embedded in a list row.
+    /// Shorter body for inline editors embedded in a list row. These rows keep
+    /// a uniform height, so they stay on one line.
     pub fn compact(mut self) -> Self {
         self.height = 24.0;
+        self.wrap = false;
         self
     }
 
-    /// Turn this into a wrapping, auto-growing input (the Git commit message).
+    /// Turn this into a multi-line input: Enter inserts a newline instead of
+    /// being left to the surrounding dialog. Wrapping is already the default.
     pub fn multiline(mut self) -> Self {
         self.multiline = true;
+        self.wrap = true;
         self.wrap_width = 320.0;
         self
+    }
+
+    /// Width used to wrap visual lines: the real layout width once the field
+    /// has been painted, otherwise the explicit hint.
+    fn effective_wrap_width(&self) -> f32 {
+        if self.wrap && !self.masked {
+            let measured = self.width_hint.get();
+            if measured > 0.0 {
+                return measured;
+            }
+        }
+        self.wrap_width
     }
 
     /// The outer width available to the input, in logical pixels.
@@ -344,7 +368,7 @@ impl TextField {
     /// Split the value into visual lines, honouring both explicit newlines and
     /// the current width. Returns byte ranges into `value`.
     fn visual_lines(&self, window: &Window) -> Vec<(usize, usize)> {
-        let width = (self.wrap_width - 2.0 * MULTILINE_PADDING_X).max(40.0);
+        let width = (self.effective_wrap_width() - 2.0 * MULTILINE_PADDING_X).max(40.0);
         let (font, font_size) = Self::text_metrics(window);
         let color = Hsla::from(gpui::rgb(theme::text()));
         let text = &self.value;
@@ -620,6 +644,7 @@ impl TextField {
         let selection = self.selection();
         let caret = self.caret;
         let bounds_cell = self.bounds.clone();
+        let width_hint = self.width_hint.clone();
         let focus = self.focus.clone();
         let entity = cx.entity();
         let (font, font_size) = Self::text_metrics(window);
@@ -690,6 +715,16 @@ impl TextField {
                         bounds_cell.set(bounds);
                     },
                     move |bounds, (), window, cx| {
+                        let width = f32::from(bounds.size.width);
+                        if width > 0.0 && (width_hint.get() - width).abs() > 0.5 {
+                            width_hint.set(width);
+                            // This frame wrapped at the previous width; ask for
+                            // one more frame now that the real width is known.
+                            let entity = entity.clone();
+                            window.on_next_frame(move |_, cx| {
+                                let _ = entity.update(cx, |_, cx| cx.notify());
+                            });
+                        }
                         let origin = point(
                             bounds.origin.x + px(MULTILINE_PADDING_X),
                             bounds.origin.y + px(MULTILINE_PADDING_Y),
@@ -921,7 +956,10 @@ impl EntityInputHandler for TextField {
 
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.multiline {
+        // Masked values keep the single-line renderer so the bullets never
+        // wrap; compact inline editors stay single-line so their list row
+        // height does not change.
+        if self.multiline || (self.wrap && !self.masked) {
             return self.render_multiline(window, cx);
         }
         let focused = self.focus.is_focused(window);
