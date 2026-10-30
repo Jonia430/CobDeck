@@ -1072,7 +1072,10 @@ impl GitRepo {
     }
 
     pub fn stage(&self, paths: &[String]) -> Result<(), GitError> {
-        self.mutate_paths("add", paths)
+        // `-A` is required for deletions: `git add -- deleted.txt` fails with
+        // "pathspec did not match" and, for a section-wide stage, takes every
+        // other path down with it. VS Code stages through the same flag.
+        self.mutate_paths_with("add", paths, &["-A"])
     }
 
     pub fn diff_hunks(&self, path: &str, staged: bool) -> Result<Vec<GitHunk>, GitError> {
@@ -1510,13 +1513,24 @@ impl GitRepo {
     }
 
     fn mutate_paths(&self, command: &str, paths: &[String]) -> Result<(), GitError> {
+        self.mutate_paths_with(command, paths, &[])
+    }
+
+    fn mutate_paths_with(
+        &self,
+        command: &str,
+        paths: &[String],
+        flags: &[&str],
+    ) -> Result<(), GitError> {
         if paths.is_empty() {
             return Ok(());
         }
         for path in paths {
             check_rel(path)?;
         }
-        let mut args = vec![command, "--"];
+        let mut args = vec![command];
+        args.extend_from_slice(flags);
+        args.push("--");
         args.extend(paths.iter().map(String::as_str));
         self.run(&args).map(|_| ())
     }
@@ -1696,7 +1710,7 @@ pub fn parse_status(output: &str, root: PathBuf) -> GitStatus {
         if line.starts_with("1 ") {
             let fields: Vec<&str> = line.splitn(9, ' ').collect();
             if fields.len() == 9 {
-                if let Some(file) = parse_file(fields[1], fields[8], None) {
+                if let Some(file) = parse_file(fields[1], &unquote_status_path(fields[8]), None) {
                     status.files.push(file);
                 }
             }
@@ -1707,20 +1721,24 @@ pub fn parse_status(output: &str, root: PathBuf) -> GitStatus {
                     .split_once('\t')
                     .map(|(path, orig)| (path, Some(orig.to_string())))
                     .unwrap_or((fields[8], None));
-                if let Some(file) = parse_file(fields[1], path, orig) {
+                if let Some(file) = parse_file(
+                    fields[1],
+                    &unquote_status_path(path),
+                    orig.as_deref().map(unquote_status_path),
+                ) {
                     status.files.push(file);
                 }
             }
         } else if line.starts_with("u ") {
             let fields: Vec<&str> = line.splitn(11, ' ').collect();
             if fields.len() == 11 {
-                if let Some(file) = parse_file("UU", fields[10], None) {
+                if let Some(file) = parse_file("UU", &unquote_status_path(fields[10]), None) {
                     status.files.push(file);
                 }
             }
         } else if let Some(path) = line.strip_prefix("? ") {
             status.files.push(GitFile {
-                path: path.to_string(),
+                path: unquote_status_path(path),
                 orig_path: None,
                 index: '?',
                 worktree: '?',
@@ -1732,6 +1750,57 @@ pub fn parse_status(output: &str, root: PathBuf) -> GitStatus {
         }
     }
     status
+}
+
+/// `git status` quotes paths with C-style escapes when they contain
+/// non-ASCII bytes or control characters (the default `core.quotePath=true`).
+/// Staging the literal `"\344\270\255..."` string would fail with "pathspec
+/// did not match", so every path crossing this boundary is decoded first.
+fn unquote_status_path(path: &str) -> String {
+    if path.len() < 2 || !path.starts_with('"') || !path.ends_with('"') {
+        return path.to_string();
+    }
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 1;
+    while index + 1 < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\\' && index + 2 < bytes.len() {
+            index += 1;
+            match bytes[index] {
+                b'\\' => out.push(b'\\'),
+                b'"' => out.push(b'"'),
+                b'a' => out.push(0x07),
+                b'b' => out.push(0x08),
+                b't' => out.push(b'\t'),
+                b'n' => out.push(b'\n'),
+                b'v' => out.push(0x0b),
+                b'f' => out.push(0x0c),
+                b'r' => out.push(b'\r'),
+                b'0'..=b'7' => {
+                    let mut value = (bytes[index] - b'0') as u32;
+                    let mut digits = 1;
+                    while digits < 3
+                        && index + 2 < bytes.len()
+                        && (b'0'..=b'7').contains(&bytes[index + 1])
+                    {
+                        index += 1;
+                        value = value * 8 + (bytes[index] - b'0') as u32;
+                        digits += 1;
+                    }
+                    out.push(value as u8);
+                }
+                other => {
+                    out.push(b'\\');
+                    out.push(other);
+                }
+            }
+        } else {
+            out.push(byte);
+        }
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn parse_branches(output: &str) -> Vec<String> {
@@ -1953,6 +2022,65 @@ mod tests {
         repo.commit("test commit").unwrap();
         let clean = repo.status().unwrap();
         assert!(clean.files.iter().all(|file| file.path != "b.txt"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stage_records_a_deleted_file() {
+        let Some((dir, repo)) = temp_repo("stage-delete") else {
+            return;
+        };
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        let status = repo.status().unwrap();
+        assert!(
+            status
+                .files
+                .iter()
+                .any(|file| file.path == "a.txt" && file.unstaged)
+        );
+        // `git add -- a.txt` fails for a deletion; `-A` stages it.
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        let staged = repo.status().unwrap();
+        assert!(
+            staged
+                .files
+                .iter()
+                .any(|file| file.path == "a.txt" && file.staged && file.index == 'D')
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn status_unquotes_non_ascii_paths() {
+        let status = parse_status(
+            "? \"\\344\\270\\255\\346\\226\\207.txt\"\n",
+            std::path::PathBuf::from("."),
+        );
+        assert_eq!(status.files.len(), 1);
+        assert_eq!(status.files[0].path, "中文.txt");
+    }
+
+    #[test]
+    fn stage_accepts_a_non_ascii_path_reported_by_status() {
+        let Some((dir, repo)) = temp_repo("stage-unicode") else {
+            return;
+        };
+        std::fs::write(dir.join("中文.txt"), "new\n").unwrap();
+        let status = repo.status().unwrap();
+        let path = status
+            .files
+            .iter()
+            .find(|file| file.path == "中文.txt")
+            .map(|file| file.path.clone())
+            .expect("status should report the decoded path");
+        repo.stage(&[path]).unwrap();
+        assert!(
+            repo.status()
+                .unwrap()
+                .files
+                .iter()
+                .any(|file| file.path == "中文.txt" && file.staged)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

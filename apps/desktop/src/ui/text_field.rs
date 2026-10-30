@@ -6,16 +6,22 @@
 //! the caret (and collapse a selection), `Shift+arrows` extend it, and typing /
 //! pasting replaces the selection.
 
+use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, EntityInputHandler,
-    FocusHandle, KeyDownEvent, MouseButton, Pixels, Point, Render, SharedString, UTF16Selection,
-    Window, canvas, div, px,
+    AnyElement, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler,
+    EntityInputHandler, FocusHandle, Hsla, KeyDownEvent, MouseButton, Pixels, Point, Render,
+    SharedString, TextRun, UTF16Selection, Window, canvas, div, fill, point, px, size,
 };
 
 use crate::theme;
+
+const MULTILINE_PADDING_X: f32 = 8.0;
+const MULTILINE_PADDING_Y: f32 = 6.0;
+const MULTILINE_LINE_HEIGHT: f32 = 20.0;
 
 /// One step of the input's undo history.
 #[derive(Clone, Debug, PartialEq)]
@@ -86,6 +92,11 @@ pub struct TextField {
     history: EditHistory,
     /// The last edit was a typed character, so the next one joins its undo step.
     typing: bool,
+    /// Multi-line commit input: wraps at `wrap_width` and grows with content.
+    multiline: bool,
+    wrap_width: f32,
+    /// Last painted bounds, used to map a click back to a character.
+    bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl TextField {
@@ -108,6 +119,12 @@ impl TextField {
             marked_range: None,
             history: EditHistory::default(),
             typing: false,
+            multiline: false,
+            wrap_width: 320.0,
+            bounds: Rc::new(Cell::new(Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(px(0.0), px(0.0)),
+            ))),
         }
     }
 
@@ -122,6 +139,22 @@ impl TextField {
     pub fn compact(mut self) -> Self {
         self.height = 24.0;
         self
+    }
+
+    /// Turn this into a wrapping, auto-growing input (the Git commit message).
+    pub fn multiline(mut self) -> Self {
+        self.multiline = true;
+        self.wrap_width = 320.0;
+        self
+    }
+
+    /// The outer width available to the input, in logical pixels.
+    pub fn set_wrap_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let width = width.max(80.0);
+        if (self.wrap_width - width).abs() > 0.5 {
+            self.wrap_width = width;
+            cx.notify();
+        }
     }
 
     pub fn value(&self) -> &str {
@@ -291,6 +324,114 @@ impl TextField {
         true
     }
 
+    /// Font and size used to shape both wrapped lines and the click hit test.
+    fn text_metrics(window: &Window) -> (gpui::Font, Pixels) {
+        let style = window.text_style();
+        (style.font(), px(14.0))
+    }
+
+    fn run_for(text: &str, font: gpui::Font, color: Hsla) -> TextRun {
+        TextRun {
+            len: text.len(),
+            font,
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }
+    }
+
+    /// Split the value into visual lines, honouring both explicit newlines and
+    /// the current width. Returns byte ranges into `value`.
+    fn visual_lines(&self, window: &Window) -> Vec<(usize, usize)> {
+        let width = (self.wrap_width - 2.0 * MULTILINE_PADDING_X).max(40.0);
+        let (font, font_size) = Self::text_metrics(window);
+        let color = Hsla::from(gpui::rgb(theme::text()));
+        let text = &self.value;
+        let mut lines = Vec::new();
+        let mut logical_start = 0;
+        loop {
+            let logical_end = text[logical_start..]
+                .find('\n')
+                .map(|offset| logical_start + offset)
+                .unwrap_or(text.len());
+            let logical = &text[logical_start..logical_end];
+            if logical.is_empty() {
+                lines.push((logical_start, logical_start));
+            } else {
+                let shaped = window.text_system().shape_line(
+                    logical.to_string().into(),
+                    font_size,
+                    &[Self::run_for(logical, font.clone(), color)],
+                    None,
+                );
+                let mut segment_start = 0;
+                let mut last_break = 0;
+                for (offset, ch) in logical.char_indices() {
+                    let end = offset + ch.len_utf8();
+                    let used = shaped.x_for_index(end) - shaped.x_for_index(segment_start);
+                    if used > px(width) && offset > segment_start {
+                        let cut = if last_break > segment_start {
+                            last_break
+                        } else {
+                            offset
+                        };
+                        lines.push((logical_start + segment_start, logical_start + cut));
+                        segment_start = cut;
+                        last_break = cut;
+                    }
+                    if ch == ' ' || ch == '\t' {
+                        last_break = end;
+                    }
+                }
+                lines.push((logical_start + segment_start, logical_end));
+            }
+            if logical_end == text.len() {
+                break;
+            }
+            logical_start = logical_end + 1;
+        }
+        lines
+    }
+
+    /// Move the caret one logical line up or down, keeping the character column.
+    fn move_vertical(&mut self, up: bool, extend: bool) {
+        let caret = floor_char_boundary(&self.value, self.caret);
+        let line_start = self.value[..caret]
+            .rfind('\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        let column = self.value[line_start..caret].chars().count();
+        let target_start = if up {
+            if line_start == 0 {
+                return;
+            }
+            self.value[..line_start - 1]
+                .rfind('\n')
+                .map(|index| index + 1)
+                .unwrap_or(0)
+        } else {
+            let line_end = self.value[caret..]
+                .find('\n')
+                .map(|offset| caret + offset)
+                .unwrap_or(self.value.len());
+            if line_end == self.value.len() {
+                return;
+            }
+            line_end + 1
+        };
+        let target_end = self.value[target_start..]
+            .find('\n')
+            .map(|offset| target_start + offset)
+            .unwrap_or(self.value.len());
+        let target = self.value[target_start..target_end]
+            .char_indices()
+            .nth(column)
+            .map(|(offset, _)| target_start + offset)
+            .unwrap_or(target_end);
+        self.set_caret(target, extend);
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         // While an IME composition is active, the composition handler owns the
         // text. Let Windows finish the candidate before normal key editing.
@@ -319,8 +460,13 @@ impl TextField {
                 }
                 "v" => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        // Single-line: line breaks from the clipboard become spaces.
-                        let text = text.replace(['\r', '\n'], " ");
+                        // Single-line inputs flatten line breaks; the commit
+                        // message preserves them.
+                        let text = if self.multiline {
+                            text.replace("\r\n", "\n").replace('\r', "\n")
+                        } else {
+                            text.replace(['\r', '\n'], " ")
+                        };
                         self.insert(&text, false);
                     }
                 }
@@ -371,13 +517,44 @@ impl TextField {
                 let target = Self::next_boundary(&self.value, self.caret);
                 self.set_caret(target, shift);
             }
-            "home" => self.set_caret(0, shift),
-            "end" => self.set_caret(self.value.len(), shift),
+            "up" if self.multiline => {
+                self.move_vertical(true, shift);
+            }
+            "down" if self.multiline => {
+                self.move_vertical(false, shift);
+            }
+            "home" => {
+                if self.multiline {
+                    let caret = floor_char_boundary(&self.value, self.caret);
+                    let start = self.value[..caret]
+                        .rfind('\n')
+                        .map(|index| index + 1)
+                        .unwrap_or(0);
+                    self.set_caret(start, shift);
+                } else {
+                    self.set_caret(0, shift);
+                }
+            }
+            "end" => {
+                if self.multiline {
+                    let caret = floor_char_boundary(&self.value, self.caret);
+                    let end = self.value[caret..]
+                        .find('\n')
+                        .map(|offset| caret + offset)
+                        .unwrap_or(self.value.len());
+                    self.set_caret(end, shift);
+                } else {
+                    self.set_caret(self.value.len(), shift);
+                }
+            }
             "backspace" => {
                 self.delete_backward();
             }
             "delete" => {
                 self.delete_forward();
+            }
+            "enter" if self.multiline => {
+                self.insert("\n", false);
             }
             "enter" | "tab" | "escape" => {
                 // Leave navigation to the surrounding view.
@@ -429,6 +606,191 @@ fn text_span(color: u32, text: &str) -> gpui::AnyElement {
         .text_color(gpui::rgb(color))
         .child(text.to_string())
         .into_any_element()
+}
+
+impl TextField {
+    fn render_multiline(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let focused = self.focus.is_focused(window);
+        let empty = self.value.is_empty();
+        let lines = self.visual_lines(window);
+        let height =
+            (lines.len() as f32 * MULTILINE_LINE_HEIGHT + 2.0 * MULTILINE_PADDING_Y).max(31.0);
+        let value = self.value.clone();
+        let placeholder = self.placeholder.clone();
+        let selection = self.selection();
+        let caret = self.caret;
+        let bounds_cell = self.bounds.clone();
+        let focus = self.focus.clone();
+        let entity = cx.entity();
+        let (font, font_size) = Self::text_metrics(window);
+        let text_color = Hsla::from(gpui::rgb(if empty && !focused {
+            theme::faint()
+        } else {
+            theme::text()
+        }));
+        let selection_color = Hsla::from(gpui::rgb(theme::accent_bg()));
+        let caret_color = Hsla::from(gpui::rgb(theme::accent()));
+        let lines_for_click = lines.clone();
+        let value_for_click = value.clone();
+
+        div()
+            .relative()
+            .h(px(height))
+            .w_full()
+            .text_sm()
+            .rounded_md()
+            .bg(gpui::rgb(theme::input_bg()))
+            .border_1()
+            .border_color(gpui::rgb(if focused {
+                theme::accent()
+            } else {
+                theme::border_strong()
+            }))
+            .cursor(CursorStyle::IBeam)
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    let bounds = this.bounds.get();
+                    window.focus(&this.focus);
+                    if bounds.size.width <= px(0.0) || lines_for_click.is_empty() {
+                        return;
+                    }
+                    let relative_y =
+                        f32::from(event.position.y - bounds.origin.y) - MULTILINE_PADDING_Y;
+                    let index = ((relative_y / MULTILINE_LINE_HEIGHT).floor().max(0.0) as usize)
+                        .min(lines_for_click.len() - 1);
+                    let (start, end) = lines_for_click[index];
+                    let text = &value_for_click[start..end];
+                    let offset = if text.is_empty() {
+                        0
+                    } else {
+                        let (font, font_size) = Self::text_metrics(window);
+                        let shaped = window.text_system().shape_line(
+                            text.to_string().into(),
+                            font_size,
+                            &[Self::run_for(
+                                text,
+                                font,
+                                Hsla::from(gpui::rgb(theme::text())),
+                            )],
+                            None,
+                        );
+                        let x = f32::from(event.position.x - bounds.origin.x) - MULTILINE_PADDING_X;
+                        shaped.closest_index_for_x(px(x.max(0.0))).min(text.len())
+                    };
+                    this.set_caret(start + offset, event.modifiers.shift);
+                    cx.notify();
+                }),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_cell.set(bounds);
+                    },
+                    move |bounds, (), window, cx| {
+                        let origin = point(
+                            bounds.origin.x + px(MULTILINE_PADDING_X),
+                            bounds.origin.y + px(MULTILINE_PADDING_Y),
+                        );
+                        let mut y = origin.y;
+                        let mut caret_drawn = false;
+                        for (start, end) in &lines {
+                            let text = &value[*start..*end];
+                            let shaped = if text.is_empty() {
+                                None
+                            } else {
+                                Some(window.text_system().shape_line(
+                                    text.to_string().into(),
+                                    font_size,
+                                    &[Self::run_for(text, font.clone(), text_color)],
+                                    None,
+                                ))
+                            };
+                            if let Some(selection) = selection.as_ref() {
+                                let from = selection.start.max(*start);
+                                let to = selection.end.min(*end);
+                                if from < to {
+                                    let x0 = shaped
+                                        .as_ref()
+                                        .map(|line| line.x_for_index(from - *start))
+                                        .unwrap_or(px(0.0));
+                                    let x1 = shaped
+                                        .as_ref()
+                                        .map(|line| line.x_for_index(to - *start))
+                                        .unwrap_or(px(0.0));
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(origin.x + x0, y + px(2.0)),
+                                            size(x1 - x0, px(16.0)),
+                                        ),
+                                        selection_color,
+                                    ));
+                                }
+                            }
+                            if let Some(shaped) = &shaped {
+                                let _ = shaped.paint(
+                                    point(origin.x, y),
+                                    px(MULTILINE_LINE_HEIGHT),
+                                    window,
+                                    cx,
+                                );
+                            }
+                            let ends_at_line_break =
+                                *end == value.len() || value[*end..].starts_with('\n');
+                            if focused
+                                && !caret_drawn
+                                && caret >= *start
+                                && (caret < *end || (caret == *end && ends_at_line_break))
+                            {
+                                let x = shaped
+                                    .as_ref()
+                                    .map(|line| line.x_for_index(caret - *start))
+                                    .unwrap_or(px(0.0));
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(origin.x + x, y + px(2.0)),
+                                        size(px(2.0), px(16.0)),
+                                    ),
+                                    caret_color,
+                                ));
+                                caret_drawn = true;
+                            }
+                            y += px(MULTILINE_LINE_HEIGHT);
+                        }
+                        if empty && !focused {
+                            let shaped = window.text_system().shape_line(
+                                placeholder.clone(),
+                                font_size,
+                                &[Self::run_for(
+                                    placeholder.as_ref(),
+                                    font.clone(),
+                                    text_color,
+                                )],
+                                None,
+                            );
+                            let _ = shaped.paint(
+                                point(origin.x, origin.y),
+                                px(MULTILINE_LINE_HEIGHT),
+                                window,
+                                cx,
+                            );
+                        }
+                        window.handle_input(
+                            &focus,
+                            ElementInputHandler::new(bounds, entity.clone()),
+                            cx,
+                        );
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .into_any_element()
+    }
 }
 
 impl EntityInputHandler for TextField {
@@ -559,6 +921,9 @@ impl EntityInputHandler for TextField {
 
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.multiline {
+            return self.render_multiline(window, cx);
+        }
         let focused = self.focus.is_focused(window);
         let empty = self.value.is_empty();
         let composing = self.marked_range.is_some();
@@ -674,6 +1039,7 @@ impl Render for TextField {
                 .left_0()
                 .size_full(),
             )
+            .into_any_element()
     }
 }
 

@@ -1575,7 +1575,10 @@ impl CobDeckApp {
         let editor_scroll = ScrollHandle::new();
         let preview_scroll = ScrollHandle::new();
         let hunk_scroll = ScrollHandle::new();
-        let git_message = cx.new(|cx| TextField::new("", "commit message", false, cx));
+        let git_message = cx.new(|cx| TextField::new("", "commit message", false, cx).multiline());
+        git_message.update(cx, |field, cx| {
+            field.set_wrap_width((settings.dock_width - 16.0).max(120.0), cx);
+        });
         let palette_input = cx.new(|cx| TextField::new("", "search files · ?content", false, cx));
         let file_search_placeholder = match settings.language {
             Language::En => "Search",
@@ -5535,12 +5538,18 @@ impl CobDeckApp {
             self.remote_git_run(command, cx);
             return;
         }
-        if let Some(repo) = self.git.as_ref() {
-            if let Err(error) = repo.stage(&paths) {
-                self.git_error = Some(error.to_string());
-            }
-        }
+        let error = if let Some(repo) = self.git.as_ref() {
+            repo.stage(&paths).err().map(|error| error.to_string())
+        } else {
+            None
+        };
         self.refresh_git(cx);
+        if let Some(error) = error {
+            // A successful status refresh clears `git_error`; re-apply the
+            // staging failure so the panel does not silently look unchanged.
+            self.git_error = Some(error);
+            cx.notify();
+        }
         for path in &paths {
             self.reload_open_diff(path, cx);
         }
@@ -12698,6 +12707,9 @@ impl CobDeckApp {
                         let width = f32::from(event.bounds.right() - event.event.position.x);
                         let max = this.dock_width_max(logical_window_size(window).0);
                         this.settings.dock_width = width.clamp(240.0, max);
+                        let message_width = (this.settings.dock_width - 16.0).max(120.0);
+                        this.git_message
+                            .update(cx, |field, cx| field.set_wrap_width(message_width, cx));
                         cx.notify();
                     },
                 ))
@@ -18124,6 +18136,14 @@ impl CobDeckApp {
                             .track_scroll(&self.hunk_scroll)
                             .children(rows),
                     )
+                    .when_some(self.git_error.clone(), |this, error| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(theme::danger()))
+                                .child(error),
+                        )
+                    })
                     .child(
                         div()
                             .text_xs()
