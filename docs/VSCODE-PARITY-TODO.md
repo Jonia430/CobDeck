@@ -22,6 +22,9 @@
 
 - FILES 系统剪贴板：本地复制写入 Windows `CF_HDROP`（`DROPFILES` 头部 + UTF-16 双 NUL 列表），可直接粘贴到资源管理器/其他应用；剪切与 SSH 远程路径仍走应用内剪贴板。`apps/desktop/src/clipboard.rs` 带 DROPFILES 布局单测和一个手动剪贴板回环测试。
 - FILES 文件嵌套与自定义 badge：`explorer.file_nesting` + `explorer.file_nesting_patterns`（`${capture}`、逗号分隔子模式、多级嵌套、默认 VS Code 规则）把相关文件收进父文件；`explorer.badges` 用 glob 定义角标文字/颜色。模型在 `cob-explorer`（`glob.rs` / `nesting.rs`），嵌套是可见行的纯投影，树本身仍保存真实路径，因此选择、拖放、Reveal、过滤都复用原有逻辑；Settings 新增两个开关。
+- Git 装饰收口（A2.1）：冲突改用 `!`，不再与未跟踪的 `U` 混淆（`GitFile.kind` 现在正确区分 untracked / conflict / ignored）；FILES badge 悬停显示状态、已暂存/未暂存、重命名来源和路径；目录聚合按 `! > D > M > T > R > C > A > U > I` 取最严重状态，颜色向面板混合表示“继承来的”状态，tooltip 给出各状态计数。
+- Worktree（A2.2）：`GitRepo::worktrees/add_worktree/remove_worktree` 解析 `git worktree list --porcelain`；GIT 面板新增 WORKTREES 区：当前工作树标记、其他工作树可“打开为 workspace”或移除，`+` 新建（分支名 + 可选目录 + 是否新建分支）。移除有未提交改动的工作树时由 git 拒绝，不静默丢数据。仅本地仓库；远端 GIT 暂不显示该区。
+- Timeline（A2.2）：`GitRepo::file_log`（`git log --follow`）驱动 GIT 面板 TIMELINE 区，列出当前编辑器文件的提交历史，点击复用现有 commit diff；远程文件通过 exec 通道执行同一命令。
 - 优先级调整：阶段一先做 VS Code 对齐（A1–A5），shell/终端/Agent 打磨移到阶段二。
 
 ## 执行顺序（2026-10-30）
@@ -35,9 +38,9 @@
    - [x] file nesting 与自定义 badge 规则；
    - [ ] 回收站删除的真实窗口验收；100k 文件滚动/展开实测。
 2. **A2 SCM / Git 功能收口**
-   - [ ] Git 装饰 tooltip、目录聚合颜色、更细的状态优先级；
-   - [ ] worktree / timeline；
-   - [ ] 多仓库 / 多根 workspace。
+   - [x] Git 装饰 tooltip、目录聚合颜色、更细的状态优先级；
+   - [x] worktree / timeline；
+   - [ ] 多仓库 / 多根 workspace：需要先改 `cob-workspace` 的单根模型（`Workspace.root` → 多根 + 路径前缀）、FILES/搜索/编辑器的路径作用域，以及 `app.rs` 里单一的 `git: Option<GitRepo>`；工作量大且会动 A4 要拆的代码，建议 A4 之后再单独排期。
 3. **A3 Editor / diff 功能边界**
    - [ ] diff 编辑器 staged 侧 undo、错误恢复与冲突提示；
    - [ ] 大文件 / 超长行 / 图片查看器的视口渲染、降级与内存上限；
@@ -93,9 +96,9 @@
 - [x] Quick Diff：编辑器 gutter 显示 added/modified/deleted 标记，点击标记打开 diff。
 - [x] 分支管理：创建/删除/切换、upstream 显示、publish/sync；远程通过 `git -C` 执行。
 - [x] 冲突处理：Merge 组打开文件、接受 ours/theirs、暂存即标记解决。
-- [ ] 多仓库/多根 workspace。
-- [ ] stash / worktree / timeline（stash 已实现，worktree/timeline 未做）。
-- [ ] Git 装饰 tooltip、目录聚合颜色与更细的状态优先级。
+- [ ] 多仓库/多根 workspace（见 A2 说明：需要先改 workspace 单根模型）。
+- [x] stash / worktree / timeline：stash、worktree（列表/新建/移除/打开为 workspace，仅本地）、timeline（活动文件的 `git log --follow`，本地 + 远程）均已实现。
+- [x] Git 装饰 tooltip、目录聚合颜色与更细的状态优先级：见 2026-10-30 已完成条目。
 - [x] 未跟踪文件 discard 的回收站/永久删除策略与确认（本地走回收站并可 Ctrl+Z；远程走 `git clean`）。
 
 ## P3：Search

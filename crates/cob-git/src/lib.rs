@@ -987,6 +987,22 @@ pub struct GitStash {
     pub date: String,
 }
 
+/// One entry of `git worktree list --porcelain`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitWorktree {
+    /// Absolute path of the worktree (the main checkout or a linked one).
+    pub path: PathBuf,
+    pub head: Option<String>,
+    /// Short branch name when the worktree is on a branch.
+    pub branch: Option<String>,
+    pub bare: bool,
+    pub detached: bool,
+    pub locked: bool,
+    pub prunable: bool,
+    /// Whether this is the worktree the panel is showing.
+    pub current: bool,
+}
+
 #[derive(Clone)]
 pub struct GitRepo {
     root: PathBuf,
@@ -1456,6 +1472,49 @@ impl GitRepo {
         self.run(&["stash", "drop", &reference]).map(|_| ())
     }
 
+    // -- worktrees ---------------------------------------------------------
+
+    /// Every worktree of this repository, the main checkout first.
+    pub fn worktrees(&self) -> Result<Vec<GitWorktree>, GitError> {
+        let output = self.run(&["worktree", "list", "--porcelain"])?;
+        Ok(parse_worktrees(&output, &self.root))
+    }
+
+    /// Add a worktree at `path`. With `create_branch`, `git worktree add -b`
+    /// creates the branch; otherwise `branch` must already exist.
+    pub fn add_worktree(
+        &self,
+        path: &Path,
+        branch: &str,
+        create_branch: bool,
+    ) -> Result<String, GitError> {
+        check_branch_name(branch)?;
+        if path.as_os_str().is_empty() {
+            return Err(GitError("worktree path is empty".to_string()));
+        }
+        let path = path.to_string_lossy().to_string();
+        let mut args = vec!["worktree", "add"];
+        if create_branch {
+            args.push("-b");
+            args.push(branch);
+        }
+        args.push(&path);
+        if !create_branch {
+            args.push(branch);
+        }
+        self.run(&args)
+    }
+
+    /// Remove a worktree. Git refuses when it has uncommitted changes, which is
+    /// the behavior the panel wants: no silent data loss.
+    pub fn remove_worktree(&self, path: &Path) -> Result<(), GitError> {
+        if path.as_os_str().is_empty() {
+            return Err(GitError("worktree path is empty".to_string()));
+        }
+        let path = path.to_string_lossy().to_string();
+        self.run(&["worktree", "remove", "--", &path]).map(|_| ())
+    }
+
     pub fn fetch(&self) -> Result<String, GitError> {
         self.run(&["fetch", "--prune", "--no-recurse-submodules"])
     }
@@ -1489,6 +1548,24 @@ impl GitRepo {
             &count,
             "--format=%h%x09%an%x09%ad%x09%s",
             "--date=short",
+        ])?;
+        Ok(parse_log(&output))
+    }
+
+    /// Commits that touched one path, newest first. `--follow` keeps history
+    /// across renames, which is what the timeline wants.
+    pub fn file_log(&self, path: &str, limit: usize) -> Result<Vec<GitCommit>, GitError> {
+        check_rel(path)?;
+        let count = limit.clamp(1, 100).to_string();
+        let output = self.run(&[
+            "log",
+            "-n",
+            &count,
+            "--follow",
+            "--format=%h%x09%an%x09%ad%x09%s",
+            "--date=short",
+            "--",
+            path,
         ])?;
         Ok(parse_log(&output))
     }
@@ -1871,6 +1948,85 @@ pub fn parse_stash_list(output: &str) -> Vec<GitStash> {
         .collect()
 }
 
+/// Parse `git worktree list --porcelain`. The first block is the main
+/// worktree; `current_root` marks the block that is the repository the panel
+/// was opened for (which can itself be a linked worktree).
+pub fn parse_worktrees(output: &str, current_root: &Path) -> Vec<GitWorktree> {
+    let mut entries = Vec::new();
+    let mut current: Option<GitWorktree> = None;
+    for line in output.lines() {
+        if line.is_empty() {
+            if let Some(entry) = current.take() {
+                entries.push(finish_worktree(entry, current_root));
+            }
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("worktree ") {
+            if let Some(entry) = current.take() {
+                entries.push(finish_worktree(entry, current_root));
+            }
+            current = Some(GitWorktree {
+                path: PathBuf::from(path),
+                head: None,
+                branch: None,
+                bare: false,
+                detached: false,
+                locked: false,
+                prunable: false,
+                current: false,
+            });
+            continue;
+        }
+        let Some(entry) = current.as_mut() else {
+            continue;
+        };
+        if let Some(value) = line.strip_prefix("HEAD ") {
+            entry.head = Some(value.to_string());
+        } else if let Some(value) = line.strip_prefix("branch ") {
+            entry.branch = Some(
+                value
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(value)
+                    .to_string(),
+            );
+        } else if line == "bare" {
+            entry.bare = true;
+        } else if line == "detached" {
+            entry.detached = true;
+        } else if line == "locked" || line.starts_with("locked ") {
+            entry.locked = true;
+        } else if line == "prunable" || line.starts_with("prunable ") {
+            entry.prunable = true;
+        }
+    }
+    if let Some(entry) = current.take() {
+        entries.push(finish_worktree(entry, current_root));
+    }
+    entries
+}
+
+fn finish_worktree(mut entry: GitWorktree, current_root: &Path) -> GitWorktree {
+    entry.current = same_path(&entry.path, current_root);
+    entry
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => normalize_path(a) == normalize_path(b),
+    }
+}
+
+fn normalize_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_lowercase()
+}
+
 fn check_branch_name(branch: &str) -> Result<(), GitError> {
     if branch.is_empty()
         || branch.starts_with('-')
@@ -1917,9 +2073,12 @@ fn parse_file(xy: &str, path: &str, orig_path: Option<String>) -> Option<GitFile
         'D' => "D",
         'R' => "R",
         'C' => "C",
-        'U' => "U",
+        // A conflict must not look like an untracked file: VS Code uses `!`
+        // for conflicted resources and `U` for untracked ones.
+        'U' => "!",
         'T' => "T",
         '?' => "U",
+        '!' => "I",
         _ => "M",
     };
     let kind = match label {
@@ -1928,8 +2087,10 @@ fn parse_file(xy: &str, path: &str, orig_path: Option<String>) -> Option<GitFile
         "D" => "deleted",
         "R" => "renamed",
         "C" => "copied",
-        "U" => "conflict",
+        "!" => "conflict",
+        "U" => "untracked",
         "T" => "typechange",
+        "I" => "ignored",
         _ => "modified",
     };
     Some(GitFile {
@@ -2022,6 +2183,128 @@ mod tests {
         repo.commit("test commit").unwrap();
         let clean = repo.status().unwrap();
         assert!(clean.files.iter().all(|file| file.path != "b.txt"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn status_labels_separate_untracked_and_conflicted_files() {
+        let untracked = parse_file("??", "new.txt", None).unwrap();
+        assert_eq!(untracked.label, "U");
+        assert_eq!(untracked.kind, "untracked");
+        assert!(!untracked.staged);
+
+        let conflicted = parse_file("UU", "both.txt", None).unwrap();
+        assert_eq!(conflicted.label, "!");
+        assert_eq!(conflicted.kind, "conflict");
+
+        let modified = parse_file(" M", "a.txt", None).unwrap();
+        assert_eq!(modified.label, "M");
+        assert_eq!(modified.kind, "modified");
+        assert!(modified.unstaged && !modified.staged);
+
+        let staged = parse_file("M ", "a.txt", None).unwrap();
+        assert_eq!(staged.label, "M");
+        assert!(staged.staged && !staged.unstaged);
+
+        let ignored = parse_file("!!", "debug.log", None).unwrap();
+        assert_eq!(ignored.label, "I");
+        assert_eq!(ignored.kind, "ignored");
+    }
+
+    #[test]
+    fn parse_worktrees_reads_porcelain_output() {
+        let output = "\
+worktree /repo
+HEAD aaaa111
+branch refs/heads/main
+
+worktree /repo-feature
+HEAD bbbb222
+branch refs/heads/feature/x
+locked maintenance
+
+worktree /repo-detached
+HEAD cccc333
+detached
+prunable
+";
+        let entries = parse_worktrees(output, Path::new("/repo"));
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].path, PathBuf::from("/repo"));
+        assert_eq!(entries[0].branch.as_deref(), Some("main"));
+        assert!(entries[0].current);
+        assert!(!entries[0].locked);
+
+        assert_eq!(entries[1].branch.as_deref(), Some("feature/x"));
+        assert!(entries[1].locked);
+        assert!(!entries[1].current);
+
+        assert!(entries[2].detached);
+        assert!(entries[2].prunable);
+        assert!(entries[2].branch.is_none());
+
+        // A linked worktree can be the current one when the panel is opened
+        // from inside it.
+        let entries = parse_worktrees(output, Path::new("/repo-feature"));
+        assert!(entries[1].current);
+        assert!(!entries[0].current);
+    }
+
+    #[test]
+    fn worktrees_are_added_listed_and_removed() {
+        let Some((dir, repo)) = temp_repo("worktrees") else {
+            return;
+        };
+        let initial = repo.worktrees().unwrap();
+        assert_eq!(initial.len(), 1);
+        assert!(initial[0].current);
+        assert!(initial[0].branch.is_some());
+
+        let path = dir.join("feature-wt");
+        repo.add_worktree(&path, "feature", true).unwrap();
+        let listed = repo.worktrees().unwrap();
+        assert_eq!(listed.len(), 2);
+        let added = listed
+            .iter()
+            .find(|worktree| same_path(&worktree.path, &path))
+            .expect("new worktree is listed");
+        assert_eq!(added.branch.as_deref(), Some("feature"));
+        assert!(!added.current);
+
+        // Git refuses to check the same branch out twice; the panel surfaces
+        // that error instead of silently reusing the worktree.
+        assert!(
+            repo.add_worktree(&dir.join("second"), "feature", false)
+                .is_err()
+        );
+
+        repo.remove_worktree(&path).unwrap();
+        assert_eq!(repo.worktrees().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn file_log_tracks_one_path() {
+        let Some((dir, repo)) = temp_repo("file-log") else {
+            return;
+        };
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.commit("update a").unwrap();
+        std::fs::write(dir.join("b.txt"), "b\n").unwrap();
+        repo.stage(&["b.txt".to_string()]).unwrap();
+        repo.commit("add b").unwrap();
+
+        let a = repo.file_log("a.txt", 10).unwrap();
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0].subject, "update a");
+        assert_eq!(a[1].subject, "initial");
+
+        let b = repo.file_log("b.txt", 10).unwrap();
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].subject, "add b");
+
+        assert!(repo.file_log("../outside", 10).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

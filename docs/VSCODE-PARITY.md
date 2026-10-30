@@ -1011,8 +1011,10 @@ pub struct SearchMatch {
 - [x] 2026-10-29：GIT 变更列表 `uniform_list` 虚拟化 + 行模型按 revision 缓存；编辑器分界线拖动提升到根视图并固定 panel 宽度；所有 modal/右键菜单/全屏编辑器加 `occlude()`，修复点击穿透和输入框失焦；`cargo run -p cobdeck` 增加 `default-run`。
 - [x] 2026-10-30：FILES 系统剪贴板（Windows `CF_HDROP`），本地复制可直接粘贴到资源管理器/其他应用。
 - [x] 2026-10-30：FILES 文件嵌套与自定义 badge。`explorer.file_nesting` 按 `explorer.file_nesting_patterns`（`${capture}`、逗号分隔子模式、多级嵌套、默认 VS Code 规则）把相关文件收进父文件；`explorer.badges` 用 glob 定义角标文字/颜色（名称或相对路径匹配）。嵌套组可折叠，过滤、Reveal 与 `Ctrl+A` 都走同一份可见行投影，树本身仍是真实文件路径。
+- [x] 2026-10-30：Git 装饰收口。冲突改为 `!`（未跟踪仍是 `U`），`GitFile.kind` 区分 untracked / conflict / ignored；FILES badge 悬停显示状态、已暂存/未暂存、重命名来源和路径；目录聚合按 `! > D > M > T > R > C > A > U > I` 取最严重状态，颜色向面板混合表示继承状态，tooltip 列出各状态计数。
+- [x] 2026-10-30：Worktree 与 Timeline。`cob-git` 新增 `GitWorktree`、`worktrees`、`add_worktree`、`remove_worktree`、`file_log`；GIT 面板新增 WORKTREES（列表/新建/移除/打开为 workspace，仅本地）与 TIMELINE（活动文件 `git log --follow`，本地 + 远程，点击复用 commit diff）两个区。
 - [ ] 渲染性能重构（P6）：普通编辑器行、diff 行、SEARCH 结果统一为可虚拟化的行模型；编辑器/GIT/SEARCH 内容拆成独立 Entity view；建立 2k Git 变更 / 10k diff / 100k 文件树基准。
-- [ ] 仍未完成：FilesService 统一门面、`app.rs` 拆分、大仓库性能实测、多仓库/worktree/timeline、diff staged 侧 undo、GUI 冒烟。
+- [ ] 仍未完成：FilesService 统一门面、`app.rs` 拆分、大仓库性能实测、多仓库/多根 workspace、diff staged 侧 undo、GUI 冒烟。
 
 ### Phase 0 验收
 

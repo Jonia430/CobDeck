@@ -553,6 +553,12 @@ accessors!(
     info,
 );
 
+/// Blend two colors, `t == 0` keeping `a` and `t == 1` returning `b`. Used to
+/// dim aggregated decorations (for example a directory's Git status).
+pub fn blend(a: u32, b: u32, t: f32) -> u32 {
+    mix(a, b, t)
+}
+
 fn mix(a: u32, b: u32, t: f32) -> u32 {
     let t = t.clamp(0.0, 1.0);
     let channel = |shift: u32| {

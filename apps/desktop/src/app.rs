@@ -26,8 +26,8 @@ use cob_fs::{
 };
 use cob_git::{
     CommitOptions, ConflictSide, DiffHunk, DiffRow, DiffRowKind, FileDiff, GitBranch, GitCommit,
-    GitDiff, GitFile, GitHunk, GitOperation, GitRepo, GitStash, GitStatus, parse_branches,
-    parse_hunks, parse_log, parse_status,
+    GitDiff, GitFile, GitHunk, GitOperation, GitRepo, GitStash, GitStatus, GitWorktree,
+    parse_branches, parse_hunks, parse_log, parse_status,
 };
 use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
 use cob_remote::{RemoteEntry, RemoteFile, RemoteFs, RemoteFsError, RemoteKind};
@@ -1195,6 +1195,38 @@ struct SidebarSession {
     active: bool,
 }
 
+/// A decoration painted before the file name: a one-letter badge with its
+/// color and an optional hover tooltip (full Git status, path, rename source).
+#[derive(Clone)]
+struct FileBadge {
+    label: String,
+    color: u32,
+    tooltip: Option<String>,
+}
+
+/// Minimal multi-line text tooltip for decorations.
+struct TextTooltip {
+    lines: Vec<String>,
+}
+
+impl Render for TextTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .max_w(px(420.0))
+            .bg(rgba(theme::panel_alt()))
+            .border_1()
+            .border_color(rgba(theme::border_strong()))
+            .text_xs()
+            .text_color(rgba(theme::text_secondary()))
+            .children(self.lines.iter().cloned().map(|line| div().child(line)))
+    }
+}
+
 #[derive(Clone)]
 enum FileListRow {
     OpenEditorsHeader,
@@ -1214,7 +1246,7 @@ enum FileListRow {
         selected: bool,
         has_error: bool,
         has_nested: bool,
-        badge: Option<(String, u32)>,
+        badge: Option<FileBadge>,
         editing: bool,
         ordered: Rc<Vec<String>>,
     },
@@ -1505,6 +1537,17 @@ pub struct CobDeckApp {
     git_log: Vec<GitCommit>,
     git_stashes: Vec<GitStash>,
     git_stashes_open: bool,
+    git_worktrees: Vec<GitWorktree>,
+    git_worktrees_open: bool,
+    worktree_branch_input: Option<Entity<TextField>>,
+    worktree_path_input: Option<Entity<TextField>>,
+    worktree_create_branch: bool,
+    worktree_error: Option<String>,
+    /// Commits that touched the active editor file (`git log --follow`).
+    git_timeline: Vec<GitCommit>,
+    git_timeline_path: Option<String>,
+    git_timeline_open: bool,
+    git_timeline_generation: u64,
     show_branches: bool,
     git_amend: bool,
     branch_input: Option<Entity<TextField>>,
@@ -1728,6 +1771,16 @@ impl CobDeckApp {
             git_log: Vec::new(),
             git_stashes: Vec::new(),
             git_stashes_open: false,
+            git_worktrees: Vec::new(),
+            git_worktrees_open: false,
+            worktree_branch_input: None,
+            worktree_path_input: None,
+            worktree_create_branch: true,
+            worktree_error: None,
+            git_timeline: Vec::new(),
+            git_timeline_path: None,
+            git_timeline_open: true,
+            git_timeline_generation: 0,
             show_branches: false,
             git_amend: false,
             branch_input: None,
@@ -1829,6 +1882,7 @@ impl CobDeckApp {
         self.focus_editor_pending = true;
         self.editor_scroll.scroll_to_item(0);
         self.refresh_quick_diff();
+        self.sync_git_timeline(cx, false);
     }
 
     fn close_editor_at(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -2302,6 +2356,21 @@ impl CobDeckApp {
             cx.stop_propagation();
             cx.notify();
             return;
+        }
+
+        // The worktree form owns Enter/Escape while it is open; typing still
+        // reaches the focused field.
+        if self.worktree_branch_input.is_some() {
+            if key == "escape" {
+                self.cancel_new_worktree(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key == "enter" {
+                self.commit_new_worktree(cx);
+                cx.stop_propagation();
+                return;
+            }
         }
 
         if self.agent_explain_open {
@@ -5031,10 +5100,14 @@ impl CobDeckApp {
     fn sync_git(&mut self) {
         // A workspace/pane switch invalidates any in-flight save refresh.
         self.git_async_generation = self.git_async_generation.wrapping_add(1);
+        self.git_timeline_generation = self.git_timeline_generation.wrapping_add(1);
+        self.git_timeline_path = None;
+        self.git_timeline.clear();
         if let Some(remote) = self.active_remote_git() {
             self.remote_git = Some(remote);
             self.git = None;
             self.git_status = None;
+            self.git_worktrees.clear();
             self.git_error = None;
             self.sync_scm_snapshot();
             return;
@@ -5054,6 +5127,7 @@ impl CobDeckApp {
                 self.git_branch_details = repo.branches_detailed().unwrap_or_default();
                 self.git_log = repo.log(15).unwrap_or_default();
                 self.git_stashes = repo.stash_list().unwrap_or_default();
+                self.git_worktrees = repo.worktrees().unwrap_or_default();
                 self.git_error = match self.git_status {
                     Some(_) => None,
                     None => Some("could not read git status".to_string()),
@@ -5172,6 +5246,7 @@ impl CobDeckApp {
                     self.git_branch_details = repo.branches_detailed().unwrap_or_default();
                     self.git_log = repo.log(15).unwrap_or_default();
                     self.git_stashes = repo.stash_list().unwrap_or_default();
+                    self.git_worktrees = repo.worktrees().unwrap_or_default();
                     self.git_error = None;
                     self.sync_scm_snapshot();
                     self.close_stale_git_views(cx);
@@ -5180,6 +5255,7 @@ impl CobDeckApp {
                 Err(error) => self.git_error = Some(error.to_string()),
             }
         }
+        self.sync_git_timeline(cx, true);
         cx.notify();
     }
 
@@ -6373,6 +6449,153 @@ impl CobDeckApp {
             }
         }
         self.refresh_git(cx);
+    }
+
+    // -- worktrees ---------------------------------------------------------
+
+    fn start_new_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.git.is_none() {
+            self.git_error =
+                Some(self.tr("Worktrees need a local repository.", "工作树需要本地仓库。"));
+            cx.notify();
+            return;
+        }
+        let branch = cx.new(|cx| TextField::new("", "new branch name", false, cx));
+        let path = cx
+            .new(|cx| TextField::new("", "worktree folder (blank = next to the repo)", false, cx));
+        branch.read(cx).focus(window);
+        self.git_worktrees_open = true;
+        self.worktree_branch_input = Some(branch);
+        self.worktree_path_input = Some(path);
+        self.worktree_create_branch = true;
+        self.worktree_error = None;
+        cx.notify();
+    }
+
+    fn cancel_new_worktree(&mut self, cx: &mut Context<Self>) {
+        self.worktree_branch_input = None;
+        self.worktree_path_input = None;
+        self.worktree_error = None;
+        cx.notify();
+    }
+
+    fn commit_new_worktree(&mut self, cx: &mut Context<Self>) {
+        let (Some(branch_input), Some(path_input)) = (
+            self.worktree_branch_input.clone(),
+            self.worktree_path_input.clone(),
+        ) else {
+            return;
+        };
+        let branch = branch_input.read(cx).value().trim().to_string();
+        let raw_path = path_input.read(cx).value().trim().to_string();
+        if branch.is_empty() {
+            self.worktree_error = Some(self.tr("Enter a branch name.", "请输入分支名。"));
+            cx.notify();
+            return;
+        }
+        let Some(repo) = self.git.as_ref() else {
+            return;
+        };
+        let path = if raw_path.is_empty() {
+            default_worktree_path(repo.root(), &branch)
+        } else {
+            expand_tilde(&raw_path)
+        };
+        match repo.add_worktree(&path, &branch, self.worktree_create_branch) {
+            Ok(_) => {
+                self.worktree_branch_input = None;
+                self.worktree_path_input = None;
+                self.worktree_error = None;
+                self.git_worktrees_open = true;
+            }
+            Err(error) => self.worktree_error = Some(error.to_string()),
+        }
+        self.refresh_git(cx);
+    }
+
+    fn open_git_worktree(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        match self.workspaces.add_local(path) {
+            Ok(workspace) => self.switch_workspace(&workspace.id, window, cx),
+            Err(error) => {
+                self.git_error = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn remove_git_worktree(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(repo) = self.git.as_ref() {
+            match repo.remove_worktree(&path) {
+                Ok(()) => self.git_error = None,
+                Err(error) => self.git_error = Some(error.to_string()),
+            }
+        }
+        self.refresh_git(cx);
+    }
+
+    /// Refresh the TIMELINE list for the active editor file. `force` re-reads
+    /// history even when the path did not change (after a commit or save).
+    fn sync_git_timeline(&mut self, cx: &mut Context<Self>, force: bool) {
+        let Some((raw_path, remote_file)) = self
+            .active_file()
+            .map(|file| (file.path.clone(), file.remote.is_some()))
+        else {
+            self.git_timeline.clear();
+            self.git_timeline_path = None;
+            return;
+        };
+        // Diff tabs carry a synthetic label; history belongs to the file.
+        let path = timeline_source_path(&raw_path).to_string();
+        if !force && self.git_timeline_path.as_deref() == Some(path.as_str()) {
+            return;
+        }
+        self.git_timeline_path = Some(path.clone());
+        self.git_timeline_generation = self.git_timeline_generation.wrapping_add(1);
+        let generation = self.git_timeline_generation;
+        if !remote_file {
+            if let Some(repo) = self.git.as_ref() {
+                self.git_timeline = repo.file_log(&path, 15).unwrap_or_default();
+            } else {
+                self.git_timeline.clear();
+            }
+            return;
+        }
+        self.git_timeline.clear();
+        let Some(remote) = self.remote_git.clone() else {
+            return;
+        };
+        let command = format!(
+            "git -C {} log -n 15 --follow --format=%h%x09%an%x09%ad%x09%s --date=short -- {}",
+            shq(&remote.root),
+            shq(&path)
+        );
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result = remote
+                .control
+                .exec(&command, Duration::from_secs(15), 256 * 1024)
+                .await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.git_timeline_generation != generation {
+                    return;
+                }
+                if let Ok(output) = result
+                    && !output.rejected
+                    && !output.timed_out
+                    && output.exit_status.is_none_or(|status| status == 0)
+                {
+                    this.git_timeline = parse_log(&output.stdout_text());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn stash_changes(&mut self, cx: &mut Context<Self>) {
@@ -11075,9 +11298,14 @@ impl CobDeckApp {
         for row in visible {
             let editing = rename_path == Some(row.path.as_str());
             let explorer = self.explorer_for(remote);
-            let custom_badge = explorer
-                .badge(&row.path, &row.name)
-                .map(|(label, color)| (label.to_string(), color.unwrap_or(theme::accent())));
+            let custom_badge =
+                explorer
+                    .badge(&row.path, &row.name)
+                    .map(|(label, color)| FileBadge {
+                        label: label.to_string(),
+                        color: color.unwrap_or(theme::accent()),
+                        tooltip: None,
+                    });
             rows.push(FileListRow::Tree {
                 badge: custom_badge.or_else(|| self.git_badge(&row.path, row.kind.is_dir())),
                 path: row.path.clone(),
@@ -11303,6 +11531,7 @@ impl CobDeckApp {
             .on_click(cx.listener(move |this, _event, window, cx| {
                 this.active_editor = index_for_click.min(this.editors.len().saturating_sub(1));
                 this.focus_editor_pending = true;
+                this.sync_git_timeline(cx, false);
                 window.activate_window();
                 cx.notify();
             }))
@@ -11408,7 +11637,7 @@ impl CobDeckApp {
         selected: bool,
         has_error: bool,
         has_nested: bool,
-        badge: Option<(String, u32)>,
+        badge: Option<FileBadge>,
         editing: bool,
         ordered: Rc<Vec<String>>,
         remote: bool,
@@ -11476,6 +11705,30 @@ impl CobDeckApp {
             format!("file-{}", path)
         };
         let nested_row_id = format!("{row_id}-nested");
+        let badge_id = format!("{row_id}-badge");
+        let badge_element: Option<AnyElement> = badge.as_ref().map(|badge| {
+            let lines: Vec<String> = badge
+                .tooltip
+                .as_ref()
+                .map(|text| text.lines().map(str::to_string).collect())
+                .unwrap_or_default();
+            let element = div()
+                .id(SharedString::from(badge_id))
+                .w(px(10.0))
+                .text_xs()
+                .text_color(rgba(badge.color))
+                .child(badge.label.clone());
+            if lines.is_empty() {
+                element.into_any_element()
+            } else {
+                element
+                    .tooltip(move |_window, cx| {
+                        let lines = lines.clone();
+                        cx.new(|_| TextTooltip { lines }).into()
+                    })
+                    .into_any_element()
+            }
+        });
         div()
             .id(SharedString::from(row_id))
             .h(px(24.0))
@@ -11600,16 +11853,7 @@ impl CobDeckApp {
                     icon_element.into_any_element()
                 }
             })
-            .when(badge.is_some(), |this| {
-                let (label, color) = badge.clone().unwrap_or_default();
-                this.child(
-                    div()
-                        .w(px(10.0))
-                        .text_xs()
-                        .text_color(rgba(color))
-                        .child(label),
-                )
-            })
+            .when_some(badge_element, |this, badge| this.child(badge))
             .when(has_error, |this| {
                 this.child(
                     div()
@@ -11623,16 +11867,95 @@ impl CobDeckApp {
             .into_any_element()
     }
 
-    fn git_badge(&self, path: &str, is_dir: bool) -> Option<(String, u32)> {
+    /// The Git decoration for one FILES row. Directories aggregate every
+    /// descendant: the worst status wins, the color is dimmed to show that it
+    /// is inherited, and the tooltip lists the status breakdown.
+    fn git_badge(&self, path: &str, is_dir: bool) -> Option<FileBadge> {
         let status = self.git_status.as_ref()?;
         if let Some(file) = status.files.iter().find(|file| file.path == path) {
-            return Some((file.label.clone(), git_label_color(&file.label)));
+            return Some(self.file_badge(file));
         }
         if !is_dir {
             return None;
         }
         let file = git_directory_badge(&status.files, path)?;
-        Some((file.label.clone(), git_label_color(&file.label)))
+        let prefix = format!("{path}/");
+        let mut counts: Vec<(&str, usize)> = Vec::new();
+        for entry in status
+            .files
+            .iter()
+            .filter(|entry| entry.path.starts_with(&prefix))
+        {
+            match counts.iter_mut().find(|(label, _)| *label == entry.label) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((entry.label.as_str(), 1)),
+            }
+        }
+        counts.sort_by_key(|(label, _)| git_label_rank(label));
+        let breakdown = counts
+            .iter()
+            .map(|(label, count)| format!("{count} {}", self.git_status_name(label).to_lowercase()))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        Some(FileBadge {
+            label: file.label.clone(),
+            // Dimmed toward the panel so an aggregated directory status reads as
+            // inherited rather than tracked for the directory itself.
+            color: theme::blend(git_label_color(&file.label), theme::panel(), 0.35),
+            tooltip: Some(breakdown),
+        })
+    }
+
+    /// A file-level decoration with a tooltip describing the exact status.
+    fn file_badge(&self, file: &GitFile) -> FileBadge {
+        let mut tooltip = self.git_status_name(&file.label);
+        let qualifier = self.git_status_qualifier(file);
+        if !qualifier.is_empty() {
+            tooltip.push_str(" · ");
+            tooltip.push_str(&qualifier);
+        }
+        if let Some(original) = &file.orig_path {
+            tooltip.push('\n');
+            tooltip.push_str(&self.tr("from", "来自"));
+            tooltip.push(' ');
+            tooltip.push_str(original);
+        }
+        tooltip.push('\n');
+        tooltip.push_str(&file.path);
+        FileBadge {
+            label: file.label.clone(),
+            color: git_label_color(&file.label),
+            tooltip: Some(tooltip),
+        }
+    }
+
+    fn git_status_name(&self, label: &str) -> String {
+        match label {
+            "!" => self.tr("Conflict", "冲突"),
+            "D" => self.tr("Deleted", "已删除"),
+            "M" => self.tr("Modified", "已修改"),
+            "T" => self.tr("Type changed", "类型变更"),
+            "R" => self.tr("Renamed", "已重命名"),
+            "C" => self.tr("Copied", "已复制"),
+            "A" => self.tr("Added", "已添加"),
+            "U" => self.tr("Untracked", "未跟踪"),
+            "I" => self.tr("Ignored", "已忽略"),
+            _ => self.tr("Changed", "已更改"),
+        }
+    }
+
+    fn git_status_qualifier(&self, file: &GitFile) -> String {
+        // Untracked and conflicted resources have no meaningful index/worktree
+        // split, so only report the qualifier when it adds information.
+        if matches!(file.label.as_str(), "U" | "I" | "!") {
+            return String::new();
+        }
+        match (file.staged, file.unstaged) {
+            (true, true) => self.tr("staged + unstaged", "已暂存 + 未暂存"),
+            (true, false) => self.tr("staged", "已暂存"),
+            (false, true) => self.tr("unstaged", "未暂存"),
+            (false, false) => String::new(),
+        }
     }
 
     fn render_remote_files(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -14028,6 +14351,314 @@ impl CobDeckApp {
         let stash_count = self.git_stashes.len();
         let stashes_open = self.git_stashes_open;
 
+        let worktrees_open = self.git_worktrees_open;
+        let mut worktree_rows: Vec<AnyElement> = Vec::new();
+        if self.git_worktrees.is_empty() {
+            worktree_rows.push(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgba(theme::faint()))
+                    .child(self.tr("No additional worktrees", "没有额外工作树"))
+                    .into_any_element(),
+            );
+        } else {
+            for worktree in &self.git_worktrees {
+                let path = worktree.path.clone();
+                let path_text = worktree.path.to_string_lossy().to_string();
+                let label = worktree
+                    .branch
+                    .clone()
+                    .or_else(|| {
+                        worktree
+                            .head
+                            .clone()
+                            .map(|head| format!("detached @ {head}"))
+                    })
+                    .unwrap_or_else(|| self.tr("detached", "游离"));
+                let current = worktree.current;
+                let open_path = path.clone();
+                let remove_path = path.clone();
+                worktree_rows.push(
+                    div()
+                        .id(SharedString::from(format!("git-worktree-{path_text}")))
+                        .px_3()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .when(current, |this| this.bg(rgba(theme::selected())))
+                        .hover(|style| style.bg(rgba(theme::hover())))
+                        .child(
+                            div()
+                                .text_color(rgba(if current {
+                                    theme::accent()
+                                } else {
+                                    theme::muted()
+                                }))
+                                .child(if current { "●" } else { "○" }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_color(rgba(theme::text()))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(170.0))
+                                .truncate()
+                                .text_color(rgba(theme::faint()))
+                                .child(path_text),
+                        )
+                        .when(!current, |this| {
+                            this.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "git-worktree-open-{open_path:?}"
+                                    )))
+                                    .px_1()
+                                    .text_color(rgba(theme::accent()))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _event, window, cx| {
+                                        this.open_git_worktree(open_path.clone(), window, cx);
+                                    }))
+                                    .child(self.tr("open", "打开")),
+                            )
+                        })
+                        .when(!current, |this| {
+                            this.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "git-worktree-remove-{remove_path:?}"
+                                    )))
+                                    .px_1()
+                                    .text_color(rgba(theme::danger()))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        this.remove_git_worktree(remove_path.clone(), cx);
+                                    }))
+                                    .child("×"),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+        }
+        if let (Some(branch_input), Some(path_input)) = (
+            self.worktree_branch_input.clone(),
+            self.worktree_path_input.clone(),
+        ) {
+            let create_branch = self.worktree_create_branch;
+            worktree_rows.push(
+                div()
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .child(self.tr("branch", "分支")),
+                    )
+                    .child(branch_input)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .child(self.tr("folder (optional)", "目录（可选）")),
+                    )
+                    .child(path_input)
+                    .child(
+                        div()
+                            .id("git-worktree-new-branch")
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .cursor_pointer()
+                            .text_color(rgba(if create_branch {
+                                theme::accent()
+                            } else {
+                                theme::muted()
+                            }))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.worktree_create_branch = !this.worktree_create_branch;
+                                cx.notify();
+                            }))
+                            .child(if create_branch { "[x]" } else { "[ ]" })
+                            .child(self.tr("create a new branch", "新建分支")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("git-worktree-create")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(rgba(theme::accent_bg()))
+                                    .text_color(rgba(theme::accent()))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.commit_new_worktree(cx);
+                                    }))
+                                    .child(self.tr("Create", "创建")),
+                            )
+                            .child(
+                                div()
+                                    .id("git-worktree-cancel")
+                                    .px_2()
+                                    .py_0p5()
+                                    .text_color(rgba(theme::muted()))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.cancel_new_worktree(cx);
+                                    }))
+                                    .child(self.tr("Cancel", "取消")),
+                            ),
+                    )
+                    .when_some(self.worktree_error.clone(), |this, error| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(theme::danger()))
+                                .child(error),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+        let worktree_count = self.git_worktrees.len();
+        let worktree_header = div()
+            .id("git-worktree-header")
+            .px_2()
+            .py_1()
+            .border_t_1()
+            .border_color(rgba(theme::border()))
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .text_color(rgba(theme::muted()))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(theme::hover())))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.git_worktrees_open = !this.git_worktrees_open;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(12.0))
+                    .child(if worktrees_open { "▾" } else { "▸" }),
+            )
+            .child(div().flex_1().child(format!(
+                "{} · {worktree_count}",
+                self.tr("WORKTREES", "工作树")
+            )))
+            .child(
+                div()
+                    .id("git-worktree-add")
+                    .px_1()
+                    .text_color(rgba(theme::accent()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        cx.stop_propagation();
+                        this.start_new_worktree(window, cx);
+                    }))
+                    .child("+"),
+            );
+
+        let timeline_open = self.git_timeline_open;
+        let timeline_name = self
+            .git_timeline_path
+            .as_deref()
+            .map(|path| path.rsplit('/').next().unwrap_or(path))
+            .unwrap_or_default()
+            .to_string();
+        let mut timeline_rows: Vec<AnyElement> = Vec::new();
+        if self.git_timeline.is_empty() {
+            timeline_rows.push(
+                div()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgba(theme::faint()))
+                    .child(self.tr("No commits for this file", "该文件没有提交历史"))
+                    .into_any_element(),
+            );
+        } else {
+            for commit in &self.git_timeline {
+                let hash = commit.hash.clone();
+                let hash_for_click = hash.clone();
+                let subject = commit.subject.clone();
+                let date = commit.date.clone();
+                timeline_rows.push(
+                    div()
+                        .id(SharedString::from(format!("git-timeline-{hash}")))
+                        .px_3()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_xs()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgba(theme::hover())))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.open_commit(hash_for_click.clone(), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .w(px(54.0))
+                                .text_color(rgba(theme::accent()))
+                                .child(hash),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_color(rgba(theme::text()))
+                                .child(subject),
+                        )
+                        .child(div().text_color(rgba(theme::faint())).child(date))
+                        .into_any_element(),
+                );
+            }
+        }
+        let timeline_header = div()
+            .id("git-timeline-header")
+            .px_2()
+            .py_1()
+            .border_t_1()
+            .border_color(rgba(theme::border()))
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .text_color(rgba(theme::muted()))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(theme::hover())))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.git_timeline_open = !this.git_timeline_open;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(12.0))
+                    .child(if timeline_open { "▾" } else { "▸" }),
+            )
+            .child(div().flex_1().child(format!(
+                "{} · {timeline_name}",
+                self.tr("TIMELINE", "时间线")
+            )));
+
         let error = self.git_error.clone();
         div()
             .flex_1()
@@ -14252,6 +14883,34 @@ impl CobDeckApp {
                     )
                 })
             })
+            .when(self.git.is_some(), |this| {
+                this.child(worktree_header).when(worktrees_open, |this| {
+                    this.child(
+                        div()
+                            .id("git-worktree-scroll")
+                            .flex_shrink_0()
+                            .max_h(px(180.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .children(worktree_rows),
+                    )
+                })
+            })
+            .when(self.git_timeline_path.is_some(), |this| {
+                this.child(timeline_header).when(timeline_open, |this| {
+                    this.child(
+                        div()
+                            .id("git-timeline-scroll")
+                            .flex_shrink_0()
+                            .max_h(px(160.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .children(timeline_rows),
+                    )
+                })
+            })
             .when(error.is_some(), |this| {
                 this.child(
                     div()
@@ -14410,6 +15069,7 @@ impl CobDeckApp {
                             file.tab_preview = false;
                         }
                         this.focus_editor_pending = true;
+                        this.sync_git_timeline(cx, false);
                         cx.notify();
                     }))
                     .child(
@@ -20009,25 +20669,27 @@ fn git_directory_badge<'a>(files: &'a [GitFile], path: &str) -> Option<&'a GitFi
 
 fn git_label_rank(label: &str) -> u8 {
     match label {
-        "U" => 0,
+        "!" => 0,
         "D" => 1,
         "M" => 2,
-        "R" => 3,
-        "C" => 4,
-        "A" => 5,
-        "T" => 6,
-        _ => 7,
+        "T" => 3,
+        "R" => 4,
+        "C" => 5,
+        "A" => 6,
+        "U" => 7,
+        "I" => 8,
+        _ => 9,
     }
 }
 
 fn git_label_color(label: &str) -> u32 {
     match label {
+        "!" | "D" => theme::danger(),
+        "M" | "T" => theme::warn(),
+        "R" | "C" => theme::info(),
         "A" => theme::accent(),
-        "D" => theme::danger(),
-        "U" => theme::danger(),
-        "R" => theme::info(),
-        "C" => theme::info(),
-        _ => theme::warn(),
+        "U" => theme::success_text(),
+        _ => theme::muted(),
     }
 }
 
@@ -20832,6 +21494,27 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+/// Where a new worktree goes when the user leaves the path field empty:
+/// `<repo-name>-<branch>` next to the repository, with path separators in the
+/// branch flattened so `feature/x` creates a sibling folder.
+fn default_worktree_path(root: &Path, branch: &str) -> PathBuf {
+    let parent = root.parent().unwrap_or(root);
+    let name = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("repo");
+    let branch = branch.replace(['/', '\\'], "-");
+    parent.join(format!("{name}-{branch}"))
+}
+
+/// The file a timeline belongs to. Diff tabs are labeled
+/// `diff: <path>` / `diff (staged): <path>`, but the history is the file's.
+fn timeline_source_path(path: &str) -> &str {
+    path.strip_prefix("diff (staged): ")
+        .or_else(|| path.strip_prefix("diff: "))
+        .unwrap_or(path)
+}
+
 fn local_shell_kind() -> ShellKind {
     if cfg!(windows) {
         ShellKind::PowerShell
@@ -21550,14 +22233,15 @@ mod tests {
         };
         let files = vec![
             git("src/a.rs", "M"),
-            git("src/conflict.rs", "U"),
+            git("src/conflict.rs", "!"),
             git("src/deep/b.rs", "D"),
+            git("src/type.rs", "T"),
             git("src2/other.rs", "U"),
             git("src/new.rs", "A"),
         ];
         assert_eq!(
             git_directory_badge(&files, "src").map(|file| file.label.as_str()),
-            Some("U")
+            Some("!")
         );
         assert!(git_directory_badge(&files, "src/deep").is_some());
         assert!(git_directory_badge(&files, "missing").is_none());
@@ -21596,6 +22280,29 @@ mod tests {
         assert!(
             rows.iter()
                 .any(|row| matches!(row, GitTreeRow::File { name, .. } if name == "node_modules"))
+        );
+    }
+
+    #[test]
+    fn timeline_paths_strip_diff_labels() {
+        assert_eq!(timeline_source_path("src/main.rs"), "src/main.rs");
+        assert_eq!(timeline_source_path("diff: src/main.rs"), "src/main.rs");
+        assert_eq!(
+            timeline_source_path("diff (staged): src/main.rs"),
+            "src/main.rs"
+        );
+    }
+
+    #[test]
+    fn default_worktree_path_is_a_sibling_folder() {
+        let root = Path::new("D:/work/cob-deck");
+        assert_eq!(
+            default_worktree_path(root, "feature"),
+            PathBuf::from("D:/work/cob-deck-feature")
+        );
+        assert_eq!(
+            default_worktree_path(root, "feature/x"),
+            PathBuf::from("D:/work/cob-deck-feature-x")
         );
     }
 }
