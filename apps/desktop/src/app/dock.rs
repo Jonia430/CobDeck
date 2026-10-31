@@ -42,6 +42,9 @@ impl CobDeckApp {
                             MouseButton::Right,
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
+                                if !this.finish_inline_file_edit(window, cx) {
+                                    return;
+                                }
                                 this.open_context_menu(
                                     ContextMenuTarget::Files {
                                         remote: false,
@@ -85,6 +88,9 @@ impl CobDeckApp {
                             MouseButton::Right,
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
+                                if !this.finish_inline_file_edit(window, cx) {
+                                    return;
+                                }
                                 this.open_context_menu(
                                     ContextMenuTarget::Files {
                                         remote: false,

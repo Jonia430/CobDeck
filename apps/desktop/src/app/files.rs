@@ -1468,6 +1468,65 @@ impl CobDeckApp {
         cx.notify();
     }
 
+    /// Cancel the inline editor when it holds nothing but whitespace. Clicking
+    /// elsewhere with an empty name means "never mind", not "please type a
+    /// name"; a prefilled rename keeps its value and commits as before.
+    /// Returns true when the editor was cancelled, so the caller can carry on
+    /// with the click that moved focus away.
+    pub(super) fn cancel_empty_inline_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        let empty = self
+            .inline_file_edit
+            .as_ref()
+            .is_some_and(|edit| edit.input.read(cx).value().trim().is_empty());
+        if empty {
+            self.clear_inline_file_error();
+            self.inline_file_edit = None;
+            cx.notify();
+        }
+        empty
+    }
+
+    /// Drop an empty inline name once focus has moved to another panel. Click
+    /// handlers already resolve the FILES cases; this covers clicks into the
+    /// editor or a terminal, so no dangling row survives until the next key.
+    pub(super) fn sync_inline_file_edit(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let state = {
+            let Some(edit) = self.inline_file_edit.as_ref() else {
+                return;
+            };
+            if edit.busy {
+                return;
+            }
+            let input = edit.input.read(cx);
+            (
+                input.is_focused(window),
+                input.is_composing(),
+                input.value().trim().is_empty(),
+            )
+        };
+        if state.0 || !state.2 || state.1 {
+            return;
+        }
+        self.clear_inline_file_error();
+        self.inline_file_edit = None;
+        cx.notify();
+    }
+
+    /// Resolve the inline editor because a click moved focus away. An empty
+    /// name is abandoned; a typed name is committed. Returns false when the
+    /// click must stop because the editor is still busy or its save failed.
+    pub(super) fn finish_inline_file_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.inline_file_edit.is_none() || self.cancel_empty_inline_edit(cx) {
+            return true;
+        }
+        self.commit_inline_file_edit(window, cx);
+        self.inline_file_edit.is_none()
+    }
+
     pub(super) fn clear_inline_file_error(&mut self) {
         if self
             .inline_file_edit
@@ -2330,7 +2389,10 @@ impl CobDeckApp {
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    if this.inline_file_edit.is_some() {
+                    // An empty inline name is abandoned when the user reaches
+                    // for another row's menu; a typed name still commits first
+                    // so the menu acts on the result.
+                    if !this.finish_inline_file_edit(window, cx) {
                         return;
                     }
                     window.focus(&this.files_focus);
@@ -2350,14 +2412,11 @@ impl CobDeckApp {
                 }),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if this.inline_file_edit.is_some() {
-                    if editing {
-                        return;
-                    }
-                    this.commit_inline_file_edit(window, cx);
-                    if this.inline_file_edit.is_some() {
-                        return;
-                    }
+                if this.inline_file_edit.is_some() && editing {
+                    return;
+                }
+                if !this.finish_inline_file_edit(window, cx) {
+                    return;
                 }
                 window.focus(&this.files_focus);
                 let (ctrl, shift) = match event {
@@ -2554,6 +2613,9 @@ impl CobDeckApp {
                         MouseButton::Right,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
+                            if !this.finish_inline_file_edit(window, cx) {
+                                return;
+                            }
                             this.open_context_menu(
                                 ContextMenuTarget::Files {
                                     remote: true,
@@ -2595,6 +2657,9 @@ impl CobDeckApp {
                         MouseButton::Right,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
+                            if !this.finish_inline_file_edit(window, cx) {
+                                return;
+                            }
                             this.open_context_menu(
                                 ContextMenuTarget::Files {
                                     remote: true,

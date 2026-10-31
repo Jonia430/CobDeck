@@ -2221,6 +2221,7 @@ impl Render for CobDeckApp {
         self.sync_palette(cx);
         self.sync_file_search(cx);
         self.sync_find(cx);
+        self.sync_inline_file_edit(window, cx);
         let (root_width, root_height) = logical_window_size(window);
         if let Some(pane_id) = self.focus_pending.take() {
             if let Some(pane) = self.panes.get(&pane_id) {
