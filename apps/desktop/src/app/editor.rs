@@ -85,6 +85,20 @@ impl EditorLineIndex {
     }
 }
 
+/// Indices to close for `scope`, relative to `target`. Ascending, so callers
+/// can remove from the back and keep the remaining indices valid.
+fn editor_close_targets(len: usize, target: usize, scope: EditorCloseScope) -> Vec<usize> {
+    if target >= len {
+        return Vec::new();
+    }
+    match scope {
+        EditorCloseScope::This => vec![target],
+        EditorCloseScope::Others => (0..len).filter(|index| *index != target).collect(),
+        EditorCloseScope::Right => (target + 1..len).collect(),
+        EditorCloseScope::Left => (0..target).collect(),
+    }
+}
+
 /// Cut a line to the layout budget. Returns the visible slice and whether
 /// content was dropped; callers append an ellipsis.
 fn clamp_editor_line(line: &str) -> (&str, bool) {
@@ -2793,22 +2807,10 @@ impl CobDeckApp {
         let mut editor_tabs = Vec::new();
         for (index, tab) in self.editors.iter().enumerate() {
             let active = index == self.active_editor;
-            let label = if let Some(rest) = tab.path.strip_prefix("diff (staged): ") {
-                format!(
-                    "{} · staged diff",
-                    rest.rsplit(['/', '\\']).next().unwrap_or(rest)
-                )
-            } else if let Some(rest) = tab.path.strip_prefix("diff: ") {
-                format!("{} · diff", rest.rsplit(['/', '\\']).next().unwrap_or(rest))
-            } else {
-                tab.path
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(&tab.path)
-                    .to_string()
-            };
+            let label = editor_tab_label(tab);
             let modified = tab.dirty();
             let close_index = index;
+            let menu_path = tab.path.clone();
             editor_tabs.push(
                 div()
                     .id(SharedString::from(format!("editor-tab-{index}")))
@@ -2822,6 +2824,19 @@ impl CobDeckApp {
                     .cursor_pointer()
                     .when(active, |this| this.bg(rgba(theme::selected())))
                     .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_context_menu(
+                                ContextMenuTarget::EditorTab(menu_path.clone()),
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
                         if let Some(target) = this.position_of(index) {
                             this.remember_position(&target);
@@ -2869,12 +2884,77 @@ impl CobDeckApp {
         }
         let tabs = div()
             .h(px(26.0))
+            .w_full()
+            .min_w(px(0.0))
             .flex()
             .items_center()
             .overflow_hidden()
             .border_b_1()
             .border_color(rgba(theme::border()))
-            .children(editor_tabs);
+            .child(
+                div()
+                    .id("editor-tabs-scroll")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.editor_tabs_scroll)
+                    .on_scroll_wheel(cx.listener(
+                        |this, event: &gpui::ScrollWheelEvent, _window, cx| {
+                            // A vertical wheel over the tab strip scrolls it
+                            // sideways, like VS Code; horizontal deltas work too.
+                            let delta = event.delta.pixel_delta(px(20.0));
+                            let handle = &this.editor_tabs_scroll;
+                            let offset = handle.offset();
+                            let max_x = f32::from(handle.max_offset().width);
+                            let next =
+                                (f32::from(offset.x) + f32::from(delta.x) + f32::from(delta.y))
+                                    .clamp(-max_x, 0.0);
+                            handle.set_offset(Point {
+                                x: px(next),
+                                y: px(0.0),
+                            });
+                            cx.stop_propagation();
+                            cx.notify();
+                        },
+                    ))
+                    .children(editor_tabs),
+            )
+            .child(
+                div()
+                    .id("editor-tabs-menu")
+                    .h_full()
+                    .px_2()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .border_l_1()
+                    .border_color(rgba(theme::border()))
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .cursor_pointer()
+                    .hover(|style| {
+                        style
+                            .bg(rgba(theme::hover()))
+                            .text_color(rgba(theme::text()))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_context_menu(
+                                ContextMenuTarget::EditorTabList,
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child("▾"),
+            );
 
         // Side-by-side Git diffs get their own header and body. The working
         // tree side is editable; the header and the index side stay read-only.
@@ -4536,6 +4616,71 @@ impl CobDeckApp {
         self.refresh_quick_diff();
     }
 
+    /// Activate an editor tab by index and scroll it into view. Used by the
+    /// overflow list, where the chosen tab may sit outside the visible strip.
+    pub(super) fn activate_editor(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.editors.len() {
+            return;
+        }
+        if let Some(target) = self.position_of(index) {
+            self.remember_position(&target);
+        }
+        self.active_editor = index;
+        self.focus_editor_pending = true;
+        self.reveal_editor_tab(index);
+        cx.notify();
+    }
+
+    /// Close tabs relative to `path`: only this tab, the others, or one side.
+    pub(super) fn close_editor_scope(
+        &mut self,
+        path: &str,
+        scope: EditorCloseScope,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.editors.iter().position(|file| file.path == path) else {
+            return;
+        };
+        let targets = editor_close_targets(self.editors.len(), target, scope);
+        // Remove from the back so earlier indices stay valid. A failed save
+        // keeps that tab open, which is why the loop does not assume success.
+        for index in targets.into_iter().rev() {
+            self.close_editor_at(index, cx);
+        }
+        if let Some(index) = self.editors.iter().position(|file| file.path == path) {
+            self.active_editor = index;
+            self.reveal_editor_tab(index);
+        }
+        cx.notify();
+    }
+
+    /// Scroll the tab strip just enough to show `index`.
+    fn reveal_editor_tab(&self, index: usize) {
+        let handle = &self.editor_tabs_scroll;
+        let Some(item) = handle.bounds_for_item(index) else {
+            return;
+        };
+        let view = handle.bounds();
+        let offset = handle.offset();
+        let max_x = f32::from(handle.max_offset().width);
+        let left = f32::from(item.left()) + f32::from(offset.x);
+        let right = f32::from(item.right()) + f32::from(offset.x);
+        let view_left = f32::from(view.left());
+        let view_right = f32::from(view.right());
+        let mut next = f32::from(offset.x);
+        if left < view_left {
+            next += view_left - left;
+        } else if right > view_right {
+            next -= right - view_right;
+        } else {
+            return;
+        }
+        handle.set_offset(Point {
+            x: px(next.clamp(-max_x, 0.0)),
+            y: px(0.0),
+        });
+    }
+
     pub(super) fn close_editor_at(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= self.editors.len() {
             return;
@@ -4602,6 +4747,22 @@ mod tests {
         let index = EditorLineIndex::new(capped, 2);
         assert_eq!(index.len(), 2);
         assert_eq!(&capped[index.ranges[1].clone()], "b");
+    }
+
+    #[test]
+    fn editor_close_scopes_list_the_remaining_tabs() {
+        assert_eq!(editor_close_targets(4, 1, EditorCloseScope::This), vec![1]);
+        assert_eq!(
+            editor_close_targets(4, 1, EditorCloseScope::Others),
+            vec![0, 2, 3]
+        );
+        assert_eq!(
+            editor_close_targets(4, 1, EditorCloseScope::Right),
+            vec![2, 3]
+        );
+        assert_eq!(editor_close_targets(4, 1, EditorCloseScope::Left), vec![0]);
+        assert!(editor_close_targets(4, 4, EditorCloseScope::Right).is_empty());
+        assert!(editor_close_targets(4, 0, EditorCloseScope::Left).is_empty());
     }
 
     #[test]

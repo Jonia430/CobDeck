@@ -2006,15 +2006,6 @@ impl CobDeckApp {
 
     pub(super) fn build_file_rows(&self, remote: bool) -> Vec<FileListRow> {
         let mut rows = Vec::new();
-        if !self.editors.is_empty() {
-            rows.push(FileListRow::OpenEditorsHeader);
-            if !self.open_editors_collapsed {
-                for index in 0..self.editors.len() {
-                    rows.push(FileListRow::OpenEditor { index });
-                }
-            }
-        }
-
         let visible = self.explorer_for(remote).visible_rows();
         let ordered = Rc::new(
             visible
@@ -2139,8 +2130,6 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match row {
-            FileListRow::OpenEditorsHeader => self.open_editors_header_element(cx),
-            FileListRow::OpenEditor { index } => self.open_editor_element(*index, cx),
             FileListRow::InlineNew { parent, directory } => {
                 self.inline_new_element(parent, *directory, cx)
             }
@@ -2172,181 +2161,6 @@ impl CobDeckApp {
                 cx,
             ),
         }
-    }
-
-    pub(super) fn open_editors_header_element(&self, cx: &mut Context<Self>) -> AnyElement {
-        let collapsed = self.open_editors_collapsed;
-        div()
-            .id("open-editors-header")
-            .h(px(24.0))
-            .px_2()
-            .flex()
-            .items_center()
-            .gap_1()
-            .cursor_pointer()
-            .hover(|style| style.bg(rgba(theme::hover())))
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.open_editors_collapsed = !this.open_editors_collapsed;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .w(px(10.0))
-                    .text_xs()
-                    .text_color(rgba(theme::muted()))
-                    .child(if collapsed { "▸" } else { "▾" }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .text_xs()
-                    .text_color(rgba(theme::muted()))
-                    .child(format!(
-                        "{} ({})",
-                        self.tr("OPEN EDITORS", "已打开"),
-                        self.editors.len()
-                    )),
-            )
-            .child(
-                div()
-                    .id("open-editors-save-all")
-                    .px_1()
-                    .text_xs()
-                    .text_color(rgba(theme::muted()))
-                    .cursor_pointer()
-                    .hover(|style| style.text_color(rgba(theme::text())))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        cx.stop_propagation();
-                        this.save_all_open_files(cx);
-                    }))
-                    .child(self.tr("save all", "全部保存")),
-            )
-            .child(
-                div()
-                    .id("open-editors-close-all")
-                    .px_1()
-                    .text_xs()
-                    .text_color(rgba(theme::muted()))
-                    .cursor_pointer()
-                    .hover(|style| style.text_color(rgba(theme::text())))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        cx.stop_propagation();
-                        this.close_all_open_files(cx);
-                    }))
-                    .child(self.tr("close all", "全部关闭")),
-            )
-            .into_any_element()
-    }
-
-    pub(super) fn save_all_open_files(&mut self, cx: &mut Context<Self>) {
-        for index in 0..self.editors.len() {
-            let _ = self.save_file_at(index, false, cx);
-        }
-        self.refresh_diff_models(cx);
-    }
-
-    pub(super) fn close_all_open_files(&mut self, cx: &mut Context<Self>) {
-        while !self.editors.is_empty() {
-            self.close_editor_at(self.editors.len() - 1, cx);
-            // A failed save keeps the dirty tab; stop rather than looping.
-            if !self.editors.is_empty() && self.editors[self.editors.len() - 1].dirty() {
-                break;
-            }
-        }
-        cx.notify();
-    }
-
-    pub(super) fn open_editor_element(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
-        let Some(editor) = self.editors.get(index) else {
-            return div().h(px(24.0)).into_any_element();
-        };
-        let active = index == self.active_editor;
-        let dirty = editor.dirty();
-        let has_error = editor.error.is_some();
-        let name = editor
-            .path
-            .rsplit('/')
-            .next()
-            .unwrap_or(editor.path.as_str())
-            .to_string();
-        let directory = parent_path(&editor.path);
-        let index_for_click = index;
-        let index_for_close = index;
-        div()
-            .id(SharedString::from(format!("open-editor-{index}")))
-            .h(px(24.0))
-            .px_2()
-            .flex()
-            .items_center()
-            .gap_1()
-            .cursor_pointer()
-            .when(active, |this| this.bg(rgba(theme::selected())))
-            .hover(|style| style.bg(rgba(theme::hover())))
-            .on_click(cx.listener(move |this, _event, window, cx| {
-                this.active_editor = index_for_click.min(this.editors.len().saturating_sub(1));
-                this.focus_editor_pending = true;
-                window.activate_window();
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .w(px(10.0))
-                    .text_xs()
-                    .text_color(rgba(if active {
-                        theme::accent()
-                    } else {
-                        theme::dim()
-                    }))
-                    .child(if dirty { "●" } else { "·" }),
-            )
-            .when(has_error, |this| {
-                this.child(
-                    div()
-                        .w(px(10.0))
-                        .text_xs()
-                        .text_color(rgba(theme::danger()))
-                        .child("!"),
-                )
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_sm()
-                    .text_color(rgba(if active {
-                        theme::text()
-                    } else {
-                        theme::text_secondary()
-                    }))
-                    .child(name),
-            )
-            .when(!directory.is_empty(), |this| {
-                this.child(
-                    div()
-                        .max_w(px(80.0))
-                        .flex_shrink_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(rgba(theme::dim()))
-                        .child(directory),
-                )
-            })
-            .child(
-                div()
-                    .id(SharedString::from(format!("open-editor-close-{index}")))
-                    .px_1()
-                    .text_xs()
-                    .text_color(rgba(theme::dim()))
-                    .cursor_pointer()
-                    .hover(|style| style.text_color(rgba(theme::danger())))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        cx.stop_propagation();
-                        this.close_editor_at(index_for_close, cx);
-                    }))
-                    .child("×"),
-            )
-            .into_any_element()
     }
 
     pub(super) fn inline_new_element(

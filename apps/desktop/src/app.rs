@@ -657,6 +657,25 @@ struct OpenFile {
     save_path: Option<String>,
 }
 
+/// Display label for an editor tab. Diff tabs carry a generated path prefix,
+/// so only the file name and a diff marker are shown.
+fn editor_tab_label(file: &OpenFile) -> String {
+    if let Some(rest) = file.path.strip_prefix("diff (staged): ") {
+        format!(
+            "{} · staged diff",
+            rest.rsplit(['/', '\\']).next().unwrap_or(rest)
+        )
+    } else if let Some(rest) = file.path.strip_prefix("diff: ") {
+        format!("{} · diff", rest.rsplit(['/', '\\']).next().unwrap_or(rest))
+    } else {
+        file.path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&file.path)
+            .to_string()
+    }
+}
+
 impl OpenFile {
     /// Ordered selection range, or `None` when only a caret is active.
     fn selection_range(&self) -> Option<Range<usize>> {
@@ -1227,6 +1246,11 @@ struct RenameState {
 #[derive(Clone, Debug)]
 enum ContextMenuTarget {
     Tab(String),
+    /// Right click on an editor tab. The path identifies the tab because its
+    /// index shifts when other tabs close.
+    EditorTab(String),
+    /// The open-editors list at the right end of the editor tab row.
+    EditorTabList,
     Pane {
         tab_id: String,
         pane_id: String,
@@ -1300,12 +1324,18 @@ impl Render for TextTooltip {
     }
 }
 
+/// Which editor tabs a close action removes, relative to the tab it was
+/// invoked from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditorCloseScope {
+    This,
+    Others,
+    Right,
+    Left,
+}
+
 #[derive(Clone)]
 enum FileListRow {
-    OpenEditorsHeader,
-    OpenEditor {
-        index: usize,
-    },
     InlineNew {
         parent: String,
         directory: bool,
@@ -1570,7 +1600,6 @@ pub struct CobDeckApp {
     file_dialog: Option<FileDialog>,
     inline_file_edit: Option<InlineFileEdit>,
     inline_file_generation: u64,
-    open_editors_collapsed: bool,
     custom_agent_form: Option<CustomAgentForm>,
     file_error: Option<String>,
     remote_tree: RemoteTreeState,
@@ -1581,6 +1610,12 @@ pub struct CobDeckApp {
     active_editor: usize,
     nav: NavigationHistory,
     editor_focus: gpui::FocusHandle,
+    /// Horizontal scroll of the editor tab strip. Tabs past the right edge are
+    /// hidden until the wheel or the overflow list brings them into view.
+    editor_tabs_scroll: ScrollHandle,
+    /// Scroll state of the context menu panel, for long menus such as the
+    /// open-editors list.
+    context_menu_scroll: ScrollHandle,
     /// Scroll state of the virtualized side-by-side diff row list.
     diff_scroll: UniformListScrollHandle,
     /// The last hunk revert, so a diff tab can undo it. `load_diff` replaces
@@ -1809,7 +1844,6 @@ impl CobDeckApp {
             file_dialog: None,
             inline_file_edit: None,
             inline_file_generation: 0,
-            open_editors_collapsed: false,
             custom_agent_form: None,
             file_error: None,
             remote_tree: RemoteTreeState::default(),
@@ -1820,6 +1854,8 @@ impl CobDeckApp {
             active_editor: 0,
             nav: NavigationHistory::default(),
             editor_focus,
+            editor_tabs_scroll: ScrollHandle::new(),
+            context_menu_scroll: ScrollHandle::new(),
             diff_scroll,
             diff_revert_undo: None,
             editor_lines_scroll,

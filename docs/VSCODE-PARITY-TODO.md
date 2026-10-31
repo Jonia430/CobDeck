@@ -44,7 +44,8 @@
 - 大文件 / 长行 / 图片边界（A3 第二项）：编辑器行索引上限从 5,000 提到 100,000 行，超出时在顶部显示“仅显示前 N / M 行”，不再静默丢掉尾部；单行按 4,000 列裁切并加省略号，`max_columns` 同步封顶，避免压缩/混淆文件把一行铺成数百万像素。图片查看器在交给 GPUI 解码前读取文件头：PNG/JPEG/GIF/BMP/WEBP 像素数超过 3,200 万或文件超过 32 MB 时拒绝预览并提示用外部程序打开，防止解压炸弹耗尽内存；其余格式只按文件大小限制。新增 `app/image_info.rs` 纯探测函数与 5 个单测。
 - stash 内容查看：点击 GIT 面板的储藏行打开只读统一 diff（与提交历史同样的 `git show` 视图）；本地走 `cob-git::stash_diff`（`--include-untracked`，旧版 Git 自动降级），远程走 `git -C ... stash show`。apply / pop / drop 按钮各自阻止事件冒泡，避免顺带打开 diff。新增 `stash_diff_shows_tracked_and_untracked_changes` 单测。
 - 帧预算基准入口：`FrameBudget` 现在在 release 构建里也能通过 `COBDECK_FRAME_BUDGET=1`（配合 `RUST_LOG=debug`）输出构造耗时摘要，供真实窗口 60fps 基准使用；仍只覆盖构造阶段。
-- `cargo test --workspace`：345 通过、0 失败、2 ignored（2026-10-31，含本次新增的删除结果、行索引、patch 往返、图片头与 stash diff 单测）。
+- 编辑器标签栏（2026-10-31）：标签右键菜单提供 **关闭标签 / 关闭其他 / 关闭右侧 / 关闭左侧**（按路径定位，关闭前自动落盘，保存失败会保留该标签）；移除 FILES 顶部 OPEN EDITORS 列表和“全部保存 / 全部关闭”入口（默认 350ms 自动保存已覆盖保存需求）；标签行改为横向滚动容器，鼠标滚轮上下滚动即左右移动标签，最右侧 `▾` 打开已打开文件列表（dirty 圆点、当前项打勾），点击直接切换并自动滚动到该标签。关闭范围是纯函数 `editor_close_targets`，带单测。
+- `cargo test --workspace`：346 通过、0 失败、2 ignored（2026-10-31，含本次新增的删除结果、行索引、patch 往返、图片头、stash diff 与标签关闭范围单测）。
 - 阶段一收口（2026-10-31）：A1 已验收；A2 的多仓库/多根 workspace、A3 的 Search Editor、A4 的 Entity 级渲染隔离均决定不做；A3 的 diff 撤销与大文件/长行/图片边界已完成；阶段一只剩真实窗口 60fps 基准。
 
 ## 执行顺序（2026-10-30）
@@ -71,7 +72,7 @@
 5. **A5 验证收口**
    - GUI 冒烟：FILES 虚拟化拖放、内联输入 IME、搜索替换、Open Editors、目录 Git 装饰——已完成（2026-10-31），期间修复 Replace All 的行索引越界崩溃；
    - 回收站验收（2026-10-31 通过）：删除对话框只问一次——`can_recycle` 探测 `$Recycle.Bin\<SID>` 可写时承诺“移到回收站”，不可写时直接提示“永久删除且无法撤销”，Shell 不再弹第二个框；Low 完整性会话走 `Permanent` 分支并跳过 `Ctrl+Z`，普通权限窗口的“删除→检查回收站→Ctrl+Z 还原”已人工验证；
-   - `cargo test --workspace` 全绿（2026-10-31：345 通过、2 ignored）。
+   - `cargo test --workspace` 全绿（2026-10-31：346 通过、2 ignored）。
 
 ### 阶段二：shell / 终端 / Agent 打磨（阶段一完成后再排）
 

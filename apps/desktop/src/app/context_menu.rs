@@ -30,6 +30,10 @@ impl CobDeckApp {
         let (viewport_width, viewport_height) = logical_window_size(window);
         let (menu_width, menu_height) = match &target {
             ContextMenuTarget::Files { remote, .. } => (210.0, if *remote { 424.0 } else { 360.0 }),
+            ContextMenuTarget::EditorTabList => {
+                let rows = self.editors.len() as f32;
+                (250.0, (rows * 28.0 + 16.0).clamp(60.0, 420.0))
+            }
             _ => (198.0, 154.0),
         };
         let max_x = (viewport_width - menu_width).max(8.0);
@@ -42,6 +46,10 @@ impl CobDeckApp {
         } else {
             x
         };
+        self.context_menu_scroll.set_offset(Point {
+            x: px(0.0),
+            y: px(0.0),
+        });
         self.context_menu = Some(ContextMenuState {
             x: x.clamp(8.0, max_x),
             y: y.clamp(8.0, max_y),
@@ -52,7 +60,7 @@ impl CobDeckApp {
 
     pub(super) fn context_item(
         &self,
-        id: &'static str,
+        id: impl Into<SharedString>,
         label: String,
         danger: bool,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
@@ -63,13 +71,14 @@ impl CobDeckApp {
 
     pub(super) fn context_item_enabled(
         &self,
-        id: &'static str,
+        id: impl Into<SharedString>,
         label: String,
         danger: bool,
         enabled: bool,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let id = id.into();
         let color = if !enabled {
             theme::disabled()
         } else if danger {
@@ -146,6 +155,77 @@ impl CobDeckApp {
                     },
                     cx,
                 ));
+            }
+            ContextMenuTarget::EditorTab(path) => {
+                let Some(index) = self.editors.iter().position(|file| &file.path == path) else {
+                    return div().into_any_element();
+                };
+                let count = self.editors.len();
+                let close_path = path.clone();
+                let others_path = path.clone();
+                let right_path = path.clone();
+                let left_path = path.clone();
+                items.push(self.context_item(
+                    "ctx-editor-close",
+                    self.tr("Close", "关闭标签"),
+                    false,
+                    move |this, _window, cx| {
+                        this.close_editor_scope(&close_path, EditorCloseScope::This, cx);
+                    },
+                    cx,
+                ));
+                items.push(self.context_item_enabled(
+                    "ctx-editor-close-others",
+                    self.tr("Close others", "关闭其他"),
+                    false,
+                    count > 1,
+                    move |this, _window, cx| {
+                        this.close_editor_scope(&others_path, EditorCloseScope::Others, cx);
+                    },
+                    cx,
+                ));
+                items.push(self.context_item_enabled(
+                    "ctx-editor-close-right",
+                    self.tr("Close to the right", "关闭右侧"),
+                    false,
+                    index + 1 < count,
+                    move |this, _window, cx| {
+                        this.close_editor_scope(&right_path, EditorCloseScope::Right, cx);
+                    },
+                    cx,
+                ));
+                items.push(self.context_item_enabled(
+                    "ctx-editor-close-left",
+                    self.tr("Close to the left", "关闭左侧"),
+                    false,
+                    index > 0,
+                    move |this, _window, cx| {
+                        this.close_editor_scope(&left_path, EditorCloseScope::Left, cx);
+                    },
+                    cx,
+                ));
+            }
+            ContextMenuTarget::EditorTabList => {
+                let active = self.active_editor;
+                let entries: Vec<(usize, String, bool, bool)> = self
+                    .editors
+                    .iter()
+                    .enumerate()
+                    .map(|(index, file)| {
+                        (index, editor_tab_label(file), file.dirty(), index == active)
+                    })
+                    .collect();
+                for (index, label, dirty, is_active) in entries {
+                    let marker = if is_active { "✓" } else { " " };
+                    let dot = if dirty { "● " } else { "" };
+                    items.push(self.context_item(
+                        SharedString::from(format!("ctx-open-editor-{index}")),
+                        format!("{marker} {dot}{label}"),
+                        false,
+                        move |this, _window, cx| this.activate_editor(index, cx),
+                        cx,
+                    ));
+                }
             }
             ContextMenuTarget::Pane { tab_id, pane_id } => {
                 let tab_id_for_split = tab_id.clone();
@@ -571,10 +651,12 @@ impl CobDeckApp {
         }
 
         let panel = div()
+            .id("context-menu-panel")
             .absolute()
             .left(px(menu.x))
             .top(px(menu.y))
             .w(px(190.0))
+            .max_h(px(420.0))
             .py_1()
             .rounded_md()
             .bg(rgba(theme::panel_alt()))
@@ -582,6 +664,23 @@ impl CobDeckApp {
             .border_color(rgba(theme::border_strong()))
             .flex()
             .flex_col()
+            .overflow_y_scroll()
+            .track_scroll(&self.context_menu_scroll)
+            .on_scroll_wheel(
+                cx.listener(|this, event: &gpui::ScrollWheelEvent, _window, cx| {
+                    let delta = event.delta.pixel_delta(px(20.0));
+                    let handle = &this.context_menu_scroll;
+                    let offset = handle.offset();
+                    let max_y = f32::from(handle.max_offset().height);
+                    let next = (f32::from(offset.y) + f32::from(delta.y)).clamp(-max_y, 0.0);
+                    handle.set_offset(Point {
+                        x: px(0.0),
+                        y: px(next),
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(items);
 
