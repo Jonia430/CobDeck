@@ -96,6 +96,8 @@ fn editor_close_targets(len: usize, target: usize, scope: EditorCloseScope) -> V
         EditorCloseScope::Others => (0..len).filter(|index| *index != target).collect(),
         EditorCloseScope::Right => (target + 1..len).collect(),
         EditorCloseScope::Left => (0..target).collect(),
+        // These depend on the dirty state, which the caller resolves.
+        EditorCloseScope::Saved | EditorCloseScope::All => Vec::new(),
     }
 }
 
@@ -4631,6 +4633,84 @@ impl CobDeckApp {
         cx.notify();
     }
 
+    /// Workspace-relative and absolute paths for an editor tab, when it has a
+    /// file behind it. Diff tabs resolve their underlying file; generated
+    /// commit views do not.
+    pub(super) fn editor_tab_paths(&self, path: &str) -> Option<(String, String)> {
+        let file = self.editors.iter().find(|file| file.path == path)?;
+        let relative = if let Some(save_path) = file.save_path.as_ref() {
+            save_path.clone()
+        } else if let Some(rest) = file.path.strip_prefix("diff (staged): ") {
+            rest.to_string()
+        } else if let Some(rest) = file.path.strip_prefix("diff: ") {
+            rest.to_string()
+        } else if !file.abs_path.as_os_str().is_empty() {
+            file.path.clone()
+        } else {
+            return None;
+        };
+        // A remote tab keeps its real root on the SFTP handle or, for staged
+        // diffs, on the diff view; `abs_path` is only a local cache then.
+        let remote_root = file
+            .remote
+            .as_ref()
+            .map(|fs| fs.root().to_string())
+            .or_else(|| {
+                file.diff.as_ref().and_then(|view| {
+                    let borrowed = view.borrow();
+                    borrowed.remote.as_ref().map(|remote| remote.root.clone())
+                })
+            });
+        let absolute = match remote_root {
+            Some(root) => format!("{}/{}", root.trim_end_matches('/'), relative),
+            None => self
+                .workspaces
+                .active_root()
+                .map(|root| root.join(&relative).display().to_string())
+                .unwrap_or_else(|| relative.clone()),
+        };
+        Some((relative, absolute))
+    }
+
+    /// Copy an editor tab's absolute or workspace-relative path.
+    pub(super) fn copy_editor_tab_path(
+        &mut self,
+        path: &str,
+        relative: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((relative_path, absolute)) = self.editor_tab_paths(path) else {
+            return;
+        };
+        let text = if relative { relative_path } else { absolute };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    /// Reveal the tab's file in the FILES panel.
+    pub(super) fn reveal_editor_tab_in_explorer(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some((relative, _)) = self.editor_tab_paths(path) else {
+            return;
+        };
+        self.show_dock = true;
+        self.dock_tab = DockTab::Files;
+        if self.active_remote().is_some() {
+            if !self.remote_tree.explorer.reveal(&relative) {
+                self.reload_remote_tree(cx);
+            }
+        } else {
+            self.reveal_local_path(&relative);
+        }
+        cx.notify();
+    }
+
+    /// Pin a preview tab so the next single-click open does not replace it.
+    pub(super) fn keep_editor_tab_open(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(file) = self.editors.iter_mut().find(|file| file.path == path) {
+            file.tab_preview = false;
+        }
+        cx.notify();
+    }
+
     /// Close tabs relative to `path`: only this tab, the others, or one side.
     pub(super) fn close_editor_scope(
         &mut self,
@@ -4641,7 +4721,14 @@ impl CobDeckApp {
         let Some(target) = self.editors.iter().position(|file| file.path == path) else {
             return;
         };
-        let targets = editor_close_targets(self.editors.len(), target, scope);
+        let len = self.editors.len();
+        let targets = match scope {
+            EditorCloseScope::Saved => (0..len)
+                .filter(|index| !self.editors[*index].dirty())
+                .collect(),
+            EditorCloseScope::All => (0..len).collect(),
+            _ => editor_close_targets(len, target, scope),
+        };
         // Remove from the back so earlier indices stay valid. A failed save
         // keeps that tab open, which is why the loop does not assume success.
         for index in targets.into_iter().rev() {
@@ -4763,6 +4850,9 @@ mod tests {
         assert_eq!(editor_close_targets(4, 1, EditorCloseScope::Left), vec![0]);
         assert!(editor_close_targets(4, 4, EditorCloseScope::Right).is_empty());
         assert!(editor_close_targets(4, 0, EditorCloseScope::Left).is_empty());
+        // Saved/All depend on dirty state, so the caller resolves them.
+        assert!(editor_close_targets(4, 1, EditorCloseScope::Saved).is_empty());
+        assert!(editor_close_targets(4, 1, EditorCloseScope::All).is_empty());
     }
 
     #[test]

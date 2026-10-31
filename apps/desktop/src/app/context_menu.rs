@@ -34,6 +34,7 @@ impl CobDeckApp {
                 let rows = self.editors.len() as f32;
                 (250.0, (rows * 28.0 + 16.0).clamp(60.0, 420.0))
             }
+            ContextMenuTarget::EditorTab(_) => (210.0, 360.0),
             _ => (198.0, 154.0),
         };
         let max_x = (viewport_width - menu_width).max(8.0);
@@ -161,49 +162,114 @@ impl CobDeckApp {
                     return div().into_any_element();
                 };
                 let count = self.editors.len();
-                let close_path = path.clone();
-                let others_path = path.clone();
-                let right_path = path.clone();
-                let left_path = path.clone();
-                items.push(self.context_item(
-                    "ctx-editor-close",
-                    self.tr("Close", "关闭标签"),
-                    false,
-                    move |this, _window, cx| {
-                        this.close_editor_scope(&close_path, EditorCloseScope::This, cx);
-                    },
-                    cx,
-                ));
+                let saved_available = self.editors.iter().any(|file| !file.dirty());
+                let preview = self.editors.get(index).is_some_and(|file| file.tab_preview);
+                let has_path = self.editor_tab_paths(path).is_some();
+                let separator = || {
+                    div()
+                        .mx_2()
+                        .my_1()
+                        .h(px(1.0))
+                        .bg(rgba(theme::separator()))
+                        .into_any_element()
+                };
+                for (id, label, scope, enabled) in [
+                    (
+                        "ctx-editor-close",
+                        self.tr("Close", "关闭标签"),
+                        EditorCloseScope::This,
+                        true,
+                    ),
+                    (
+                        "ctx-editor-close-others",
+                        self.tr("Close others", "关闭其他"),
+                        EditorCloseScope::Others,
+                        count > 1,
+                    ),
+                    (
+                        "ctx-editor-close-right",
+                        self.tr("Close to the right", "关闭右侧"),
+                        EditorCloseScope::Right,
+                        index + 1 < count,
+                    ),
+                    (
+                        "ctx-editor-close-left",
+                        self.tr("Close to the left", "关闭左侧"),
+                        EditorCloseScope::Left,
+                        index > 0,
+                    ),
+                    (
+                        "ctx-editor-close-saved",
+                        self.tr("Close saved", "关闭已保存"),
+                        EditorCloseScope::Saved,
+                        saved_available,
+                    ),
+                    (
+                        "ctx-editor-close-all",
+                        self.tr("Close all", "全部关闭"),
+                        EditorCloseScope::All,
+                        true,
+                    ),
+                ] {
+                    let tab_path = path.clone();
+                    items.push(self.context_item_enabled(
+                        id,
+                        label,
+                        false,
+                        enabled,
+                        move |this, _window, cx| {
+                            this.close_editor_scope(&tab_path, scope, cx);
+                        },
+                        cx,
+                    ));
+                }
+                items.push(separator());
+                let copy_path = path.clone();
                 items.push(self.context_item_enabled(
-                    "ctx-editor-close-others",
-                    self.tr("Close others", "关闭其他"),
+                    "ctx-editor-copy-path",
+                    self.tr("Copy path", "复制路径"),
                     false,
-                    count > 1,
+                    has_path,
                     move |this, _window, cx| {
-                        this.close_editor_scope(&others_path, EditorCloseScope::Others, cx);
+                        this.copy_editor_tab_path(&copy_path, false, cx);
                     },
                     cx,
                 ));
+                let copy_relative = path.clone();
                 items.push(self.context_item_enabled(
-                    "ctx-editor-close-right",
-                    self.tr("Close to the right", "关闭右侧"),
+                    "ctx-editor-copy-relative-path",
+                    self.tr("Copy relative path", "复制相对路径"),
                     false,
-                    index + 1 < count,
+                    has_path,
                     move |this, _window, cx| {
-                        this.close_editor_scope(&right_path, EditorCloseScope::Right, cx);
+                        this.copy_editor_tab_path(&copy_relative, true, cx);
                     },
                     cx,
                 ));
+                items.push(separator());
+                let reveal_path = path.clone();
                 items.push(self.context_item_enabled(
-                    "ctx-editor-close-left",
-                    self.tr("Close to the left", "关闭左侧"),
+                    "ctx-editor-reveal",
+                    self.tr("Reveal in Explorer", "在文件树中显示"),
                     false,
-                    index > 0,
+                    has_path,
                     move |this, _window, cx| {
-                        this.close_editor_scope(&left_path, EditorCloseScope::Left, cx);
+                        this.reveal_editor_tab_in_explorer(&reveal_path, cx);
                     },
                     cx,
                 ));
+                if preview {
+                    let keep_path = path.clone();
+                    items.push(self.context_item(
+                        "ctx-editor-keep-open",
+                        self.tr("Keep open", "固定标签"),
+                        false,
+                        move |this, _window, cx| {
+                            this.keep_editor_tab_open(&keep_path, cx);
+                        },
+                        cx,
+                    ));
+                }
             }
             ContextMenuTarget::EditorTabList => {
                 let active = self.active_editor;

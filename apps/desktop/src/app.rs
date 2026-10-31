@@ -1332,6 +1332,9 @@ enum EditorCloseScope {
     Others,
     Right,
     Left,
+    /// Every tab without unsaved changes.
+    Saved,
+    All,
 }
 
 #[derive(Clone)]
