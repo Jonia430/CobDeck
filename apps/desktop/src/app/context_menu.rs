@@ -397,11 +397,23 @@ impl CobDeckApp {
                     },
                     cx,
                 ));
-                let show_hidden = if remote {
-                    self.remote_tree.explorer.show_hidden
-                } else {
-                    self.file_tree.explorer.show_hidden
+                let sort_label = match self.settings.explorer.sort_order {
+                    ExplorerSortOrder::Default => self.tr("Sort: name", "排序：名称"),
+                    ExplorerSortOrder::Mixed => self.tr("Sort: mixed", "排序：混合"),
+                    ExplorerSortOrder::FilesFirst => {
+                        self.tr("Sort: folders first", "排序：目录优先")
+                    }
+                    ExplorerSortOrder::Type => self.tr("Sort: type", "排序：类型"),
+                    ExplorerSortOrder::Modified => self.tr("Sort: modified", "排序：修改时间"),
                 };
+                items.push(self.context_item(
+                    "ctx-files-sort",
+                    sort_label,
+                    false,
+                    move |this, _window, cx| this.cycle_explorer_sort(cx),
+                    cx,
+                ));
+                let show_hidden = self.settings.explorer.show_hidden;
                 items.push(self.context_item(
                     "ctx-files-hidden",
                     format!(
@@ -411,17 +423,7 @@ impl CobDeckApp {
                     ),
                     false,
                     move |this, _window, cx| {
-                        if remote {
-                            this.remote_tree.explorer.show_hidden =
-                                !this.remote_tree.explorer.show_hidden;
-                            this.remote_tree.explorer.set_nodes(Vec::new());
-                            this.reload_remote_tree(cx);
-                        } else {
-                            this.file_tree.explorer.show_hidden =
-                                !this.file_tree.explorer.show_hidden;
-                            this.reload_tree();
-                            cx.notify();
-                        }
+                        this.toggle_show_hidden(cx);
                     },
                     cx,
                 ));

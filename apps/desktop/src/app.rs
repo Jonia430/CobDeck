@@ -328,9 +328,9 @@ struct FileSearchState {
     generation: u64,
     /// Files whose match list is folded in the grouped SEARCH view.
     collapsed_files: HashSet<String>,
-    /// Recent queries, newest first.
+    /// Recent queries, newest first. They are shown in place of the empty
+    /// result area, so there is no separate disclosure toggle.
     history: Vec<String>,
-    history_open: bool,
     /// A Replace All batch that can be rolled back from the notice row.
     replace_undo: Option<ReplaceUndoBatch>,
 }
@@ -1528,7 +1528,6 @@ pub struct CobDeckApp {
     file_tree_scroll: UniformListScrollHandle,
     remote_tree_scroll: UniformListScrollHandle,
     file_tree: FileTreeState,
-    tree_filter: Entity<TextField>,
     file_clipboard: Option<FileClipboard>,
     file_undo: UndoStack,
     file_search: FileSearchState,
@@ -1679,7 +1678,6 @@ impl CobDeckApp {
             Language::Zh => "搜索",
         };
         let file_search_input = cx.new(|cx| TextField::new("", file_search_placeholder, false, cx));
-        let tree_filter = cx.new(|cx| TextField::new("", "filter files", false, cx).compact());
         let file_search_replace = cx.new(|cx| TextField::new("", "replace with", false, cx));
         let search_include = cx.new(|cx| {
             TextField::new(
@@ -1736,7 +1734,6 @@ impl CobDeckApp {
             file_tree_scroll: UniformListScrollHandle::new(),
             remote_tree_scroll: UniformListScrollHandle::new(),
             file_tree: FileTreeState::default(),
-            tree_filter,
             file_clipboard: None,
             file_undo: UndoStack::default(),
             file_search: FileSearchState {
@@ -1767,7 +1764,6 @@ impl CobDeckApp {
                 generation: 0,
                 collapsed_files: HashSet::new(),
                 history: Vec::new(),
-                history_open: false,
                 replace_undo: None,
             },
             file_dialog: None,
@@ -2137,7 +2133,6 @@ impl Render for CobDeckApp {
         let frame_started = Instant::now();
         self.remember_window_size(window);
         self.handle_window_autosave(window, cx);
-        self.sync_tree_filter(cx);
         self.sync_palette(cx);
         self.sync_file_search(cx);
         self.sync_find(cx);

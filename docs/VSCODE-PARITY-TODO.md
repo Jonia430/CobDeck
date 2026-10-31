@@ -3,6 +3,8 @@
 更新于 2026-10-30。产品需求见 [PRD.md](PRD.md)，已确认的产品意图与架构取舍见 [PRODUCT.md](PRODUCT.md)；本文只记录实现待办，不改变 PRD 的产品目标。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
 
 > **优先级（2026-10-30 调整）**：**阶段一 = VS Code 对齐（功能 + 渲染性能）**，按下方 A1–A5 顺序推进；**阶段二 = shell / 终端 / Agent 打磨**（P3 真实 UI 验证、P7 剩余、P8）。Agent 归属、SSH 远端探测和诊断入口已完成并冻结，不在阶段一继续扩展。
+>
+> **2026-10-31 收口**：A1 已验收，A2 除多仓库/多根 workspace 外已完成；多仓库/多根按产品决定**不做**，剩余阶段一工作为 A3（diff/大文件边界）和 A4（Entity 级渲染隔离、真实窗口基准）。
 
 ## 2026-10-29 已修复
 
@@ -31,6 +33,14 @@
 - 帧预算（A4 第五项，构造阶段）：`FrameBudget` 统计根视图 `render` 构造耗时，debug 构建每 300 帧写一次 `log::debug!` 摘要（`RUST_LOG=debug`）。layout/paint 不在 GPUI 公开 API 内，未覆盖。
 - 渲染隔离（A4 第四项）：完成数据层隔离（虚拟化 + 行索引缓存）；Entity 级隔离（把面板放进独立 view）需要迁移事件与状态所有权，未做，单独排期。
 
+## 2026-10-31 已完成
+
+- A5 GUI 冒烟（真实窗口）：FILES 虚拟化拖放（树内移动到目录、拖到终端插入带引号的绝对路径）、内联新建的 IME 组合输入（拼音候选提交为中文文件名并创建成功）、SEARCH Replace All 与一步撤销、Open Editors（计数、切换、dirty 圆点、Ctrl+S 保存）、目录 Git 装饰（`M` 字母与汇总 tooltip）均通过。截图证据在 `target/a5/`（构建产物目录，不入库）。
+- 修复 Replace All 崩溃（A5 冒烟发现）：替换后 `reload_open_files` 用 `OpenFile::from_content` 重建缓冲，version 归零，虚拟化编辑器仍拿旧文本的 `EditorLineIndex` 切片，`start byte index 31 is out of bounds for string of length 30` 直接 panic。现在 `EditorLineIndex` 保存原文本字节长度，`fits()` 拒绝长度不匹配的缓存；`reload_open_files`、外部修改 reload 和 workspace 切换都会清空缓存；新增 `editor_line_index_rejects_a_shorter_reloaded_buffer` 单测。
+- 回收站删除安全化（A5 验收发现，2026-10-31 二次修订）：`trash` 5.x 在 Windows 用 `IFileOperation` 并屏蔽全部 UI，无法回收时会静默永久删除——自动化会话（Low 完整性，不能写 `$Recycle.Bin`）里删除文件既没有回收站条目也没有提示。第一版改成 `SHFileOperationW`（`FOF_ALLOWUNDO | FOF_SILENT | FOF_WANTNUKEWARNING`），虽然不会再静默，但会在 CobDeck 确认框之后再弹一个系统“确实要永久删除吗”，而且 `windows_trash` 用 `spawn().join()` 从 UI 线程等结果，弹框期间主窗口一直“未响应”。现在：`LocalFs::can_recycle` 预先探测 `$Recycle.Bin\<SID>` 能否写入，删除对话框据此承诺“移到回收站”或明确提示“永久删除且无法撤销”；Shell 调用改为 `FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO`（不弹任何系统框），`delete_to_trash` 用回收站 `$I` 元数据确认结果并返回 `DeleteOutcome`，只有 `Recycled` 才记 `Ctrl+Z`；删除在工作线程执行，UI 只等 channel。新增 `the_recycle_probe_names_the_token_sid_folder` 与 `delete_reports_what_happened_to_the_entry` 单测。
+- `cargo test --workspace`：338 通过、0 失败、2 ignored（2026-10-31，含本次新增的删除结果与行索引单测）。
+- 阶段一收口（2026-10-31）：A1 已验收；A2 的多仓库/多根 workspace 决定不做；下一项为 A3（diff staged 侧 undo、大文件/长行/图片边界，Search Editor 可选）与 A4（Entity 级渲染隔离、真实窗口 60fps 基准）。
+
 ## 执行顺序（2026-10-30）
 
 阶段一的目标是让文件 / Git / 编辑器 / 搜索达到 VS Code 对齐的功能与性能下限；shell、终端质量和 Agent 状态打磨统一放到阶段二。
@@ -40,11 +50,11 @@
 1. **A1 FILES 功能收口**
    - [x] Windows `CF_HDROP` 系统剪贴板：FILES 复制本地文件后可粘贴到资源管理器/其他应用；
    - [x] file nesting 与自定义 badge 规则；
-   - [ ] 回收站删除的真实窗口验收；100k 文件滚动/展开实测。
+   - [x] 回收站删除的真实窗口验收、100k 文件滚动/展开实测（2026-10-31 验收通过）。
 2. **A2 SCM / Git 功能收口**
    - [x] Git 装饰 tooltip、目录聚合颜色、更细的状态优先级；
    - [x] worktree / timeline（已按产品决定于 2026-10-30 移除，见“已完成”）；
-   - [ ] 多仓库 / 多根 workspace：需要先改 `cob-workspace` 的单根模型（`Workspace.root` → 多根 + 路径前缀）、FILES/搜索/编辑器的路径作用域，以及 `app.rs` 里单一的 `git: Option<GitRepo>`；工作量大且会动 A4 要拆的代码，建议 A4 之后再单独排期。
+   - [x] ~~多仓库 / 多根 workspace~~：2026-10-31 产品决定**不做**。单根 workspace 是 PRD 的工作单位；多根需要改 `cob-workspace` 模型、FILES/搜索/编辑器路径作用域和 `git` 状态，收益不足以支撑。
 3. **A3 Editor / diff 功能边界**
    - [ ] diff 编辑器 staged 侧 undo、错误恢复与冲突提示；
    - [ ] 大文件 / 超长行 / 图片查看器的视口渲染、降级与内存上限；
@@ -53,8 +63,9 @@
    - 前置：`app.rs` 机械拆分（P0 第二项）——已完成（2026-10-30）；
    - 编辑器行模型统一 + 虚拟化（已完成）→ diff 行模型扁平化 + 虚拟化（已完成）→ SEARCH 结果虚拟化（已完成）→ 渲染隔离（数据层已完成，Entity 级待排期）→ 帧预算基线（构造阶段已接入）。
 5. **A5 验证收口**
-   - GUI 冒烟：FILES 虚拟化拖放、内联输入 IME、搜索替换、Open Editors、目录 Git 装饰；
-   - 回收站验收、`cargo test --workspace` 全绿。
+   - GUI 冒烟：FILES 虚拟化拖放、内联输入 IME、搜索替换、Open Editors、目录 Git 装饰——已完成（2026-10-31），期间修复 Replace All 的行索引越界崩溃；
+   - 回收站验收（2026-10-31 通过）：删除对话框只问一次——`can_recycle` 探测 `$Recycle.Bin\<SID>` 可写时承诺“移到回收站”，不可写时直接提示“永久删除且无法撤销”，Shell 不再弹第二个框；Low 完整性会话走 `Permanent` 分支并跳过 `Ctrl+Z`，普通权限窗口的“删除→检查回收站→Ctrl+Z 还原”已人工验证；
+   - `cargo test --workspace` 全绿（2026-10-31：338 通过、2 ignored）。
 
 ### 阶段二：shell / 终端 / Agent 打磨（阶段一完成后再排）
 
@@ -87,12 +98,12 @@
 - [x] 远程目录复制：`RemoteFs::copy` 递归复制目录，符号链接跳过。
 - [x] 远程非空目录删除：`RemoteFs::delete` 支持递归删除。
 - [x] 远程文件变化刷新：窗口重新获得焦点时刷新远程树与 Git；操作后定向刷新。
-- [x] 树内排序/过滤 UI（排序循环按钮、隐藏文件开关、文件名过滤框）。
+- [x] 树内排序/隐藏文件切换（2026-10-30 调整：树上的过滤行整体移除，排序循环和隐藏文件开关移入文件区右键菜单；内容搜索只在 SEARCH 视图）。
 - [x] Reveal in Explorer：`ExplorerState::reveal` + 自动展开祖先；`explorer.autoReveal` 可开关。
 - [x] 文件嵌套（file nesting）与自定义 badge 规则：见 2026-10-30 已完成条目；设置项为 `explorer.file_nesting` / `file_nesting_expand` / `file_nesting_patterns` / `badges`。
 - [ ] 大仓库实测：100k 文件滚动帧率、展开耗时、选择批量操作的响应（性能基线与虚拟化见 P6）。
 - [x] 系统剪贴板（Windows CF_HDROP）：本地 FILES 复制（`Ctrl+C` / 右键 Copy）写入 `CF_HDROP`，可从 CobDeck 粘贴到 Explorer/其他应用；剪切与远程文件保持应用内剪贴板。DROPFILES 布局有单测，真实剪贴板回环用 `cargo test -p cobdeck system_clipboard -- --ignored` 手动验证（会替换剪贴板）。
-- [ ] 回收站删除链路真实窗口验收：自动化进程里 `trash` crate 未生成回收站条目；需在 CobDeck GUI 中删除→检查回收站→Ctrl+Z 还原。
+- [x] 回收站删除链路真实窗口验收（2026-10-31）：删除前用 `LocalFs::can_recycle` 判断，Low 完整性下对话框说明“永久删除且无法撤销”；普通权限窗口的“删除→检查回收站→Ctrl+Z 还原”已验收。
 
 ## P2：SCM / Git
 
@@ -101,7 +112,7 @@
 - [x] Quick Diff：编辑器 gutter 显示 added/modified/deleted 标记，点击标记打开 diff。
 - [x] 分支管理：创建/删除/切换、upstream 显示、publish/sync；远程通过 `git -C` 执行。
 - [x] 冲突处理：Merge 组打开文件、接受 ours/theirs、暂存即标记解决。
-- [ ] 多仓库/多根 workspace（见 A2 说明：需要先改 workspace 单根模型）。
+- [x] ~~多仓库/多根 workspace~~：2026-10-31 决定不做（见 A2 说明）。
 - [x] stash：已实现；已暂存侧的 undo 仍待办。
 - [x] ~~worktree / timeline~~：2026-10-30 按产品决定移除（PRD 不要求，实际使用频率低），GIT 面板只保留变更/暂存、提交、分支和提交历史。
 - [x] Git 装饰 tooltip、目录聚合颜色与更细的状态优先级：见 2026-10-30 已完成条目。
@@ -132,7 +143,7 @@
 
 ## P5：验证与文档
 
-- [ ] GUI 冒烟：FILES 虚拟化拖放、内联输入 IME、搜索替换、Open Editors、目录 Git 装饰。
+- [x] GUI 冒烟：FILES 虚拟化拖放、内联输入 IME、搜索替换、Open Editors、目录 Git 装饰（2026-10-31）。
 - [x] 远程 e2e：SFTP 测试覆盖递归复制、递归删除、编码/EOL 往返与 etag 冲突。
 - [x] `cargo clippy --workspace --all-targets`：已补装 clippy 组件并运行；无 error，剩余为既有风格 warning。
 - [x] 更新 README 的已知限制；macOS 回收站 restore 在 `LocalFs::restore_from_trash` 返回明确的 Unsupported，README 已写明。

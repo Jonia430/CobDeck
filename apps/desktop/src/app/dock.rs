@@ -11,14 +11,11 @@ impl CobDeckApp {
         let search_tab_active = self.show_dock && self.dock_tab == DockTab::Search;
         let viewport_width = logical_window_size(window).0;
         let width = self.dock_panel_width(viewport_width);
-        let searching = !self.file_search.query.is_empty();
 
         let body = if git_tab_active {
             self.render_git(cx)
         } else if search_tab_active {
             self.render_search(cx)
-        } else if searching {
-            self.render_file_search(cx)
         } else if self.active_remote().is_some() {
             self.render_remote_files(cx)
         } else {
@@ -76,7 +73,6 @@ impl CobDeckApp {
                                 .child(root),
                         ),
                 )
-                .child(self.tree_filter_bar(cx))
                 .child(
                     div()
                         .id("file-tree-scroll")
@@ -146,50 +142,6 @@ impl CobDeckApp {
                         cx.notify();
                     },
                 ))
-                .child(
-                    div()
-                        .h(px(38.0))
-                        .px_2()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .border_b_1()
-                        .border_color(rgba(theme::border()))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(rgba(theme::text()))
-                                .child(if git_active {
-                                    self.tr("GIT", "GIT")
-                                } else if self.dock_tab == DockTab::Search {
-                                    self.tr("SEARCH", "搜索")
-                                } else {
-                                    self.tr("FILES", "文件")
-                                }),
-                        )
-                        .when(!git_active && self.dock_tab != DockTab::Search, |this| {
-                            this.child(self.file_search_control(cx))
-                        })
-                        .when(git_active || self.dock_tab == DockTab::Search, |this| {
-                            this.child(div().flex_1())
-                        })
-                        .child(
-                            div()
-                                .id("dock-close")
-                                .flex_shrink_0()
-                                .px_1()
-                                .text_xs()
-                                .text_color(rgba(theme::muted()))
-                                .cursor_pointer()
-                                .hover(|style| style.text_color(rgba(theme::text())))
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.show_dock = false;
-                                    cx.notify();
-                                }))
-                                .child("×"),
-                        ),
-                )
                 .child(body)
         });
 

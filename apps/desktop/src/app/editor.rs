@@ -17,6 +17,8 @@ pub(super) struct EditorLineIndex {
     ranges: Vec<Range<usize>>,
     /// Longest line in characters; drives the horizontal scroll extent.
     max_columns: usize,
+    /// Byte length of the text the ranges were built from.
+    text_len: usize,
 }
 
 impl EditorLineIndex {
@@ -33,6 +35,7 @@ impl EditorLineIndex {
                     return Self {
                         ranges,
                         max_columns,
+                        text_len: text.len(),
                     };
                 }
                 start = offset + 1;
@@ -49,11 +52,25 @@ impl EditorLineIndex {
         Self {
             ranges,
             max_columns,
+            text_len: text.len(),
         }
     }
 
     fn len(&self) -> usize {
         self.ranges.len()
+    }
+
+    /// Ranges stay valid only for the text they were built from. Edits bump
+    /// `OpenFile::version`, but a reload replaces the whole file and resets the
+    /// version to 0, so a cached index can outlive its buffer. Requiring the
+    /// original byte length keeps slicing in bounds and refuses a shrunk or
+    /// grown buffer.
+    fn fits(&self, text: &str) -> bool {
+        self.text_len == text.len()
+            && self
+                .ranges
+                .last()
+                .is_none_or(|range| range.end <= text.len())
     }
 }
 
@@ -2589,7 +2606,8 @@ impl CobDeckApp {
             let cached = {
                 let cache = self.editor_lines_cache.borrow();
                 cache.as_ref().and_then(|(path, version, lines)| {
-                    (path == &file.path && *version == file.version).then(|| lines.clone())
+                    (path == &file.path && *version == file.version && lines.fits(&file.text))
+                        .then(|| lines.clone())
                 })
             };
             let lines = match cached {
@@ -4044,6 +4062,20 @@ mod tests {
         let index = EditorLineIndex::new(capped, 2);
         assert_eq!(index.len(), 2);
         assert_eq!(&capped[index.ranges[1].clone()], "b");
+    }
+
+    #[test]
+    fn editor_line_index_rejects_a_shorter_reloaded_buffer() {
+        // Replace All can rewrite an open file while its cached index still
+        // describes the previous text; the last cached range must not be
+        // trusted once the buffer shrinks (it used to panic while slicing).
+        let index = EditorLineIndex::new("# Smoke\n\noriginal\nchanged line\n", 100);
+        assert!(index.fits("# Smoke\n\noriginal\nchanged line\n"));
+        assert!(!index.fits("# Smoke\n\nrevised\nchanged line\n"));
+        assert!(!index.fits(&format!(
+            "# Smoke\n\noriginal\nchanged line\n{}",
+            "x".repeat(10)
+        )));
     }
 
     #[test]

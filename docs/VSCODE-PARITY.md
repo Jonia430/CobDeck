@@ -660,7 +660,7 @@ pub struct CommandContext {
 ┌──────────────────────────────────────────────┐
 │ rail: FILES | SEARCH | GIT                    │
 ├──────────────────────────────────────────────┤
-│ FILES: 标题 + 新建/刷新/折叠 + 文件名过滤      │
+│ FILES: 根路径行（右键菜单：新建/刷新/排序/隐藏）│
 │        Open Editors（可折叠）                  │
 │        File tree                              │
 ├──────────────────────────────────────────────┤
@@ -668,12 +668,12 @@ pub struct CommandContext {
 │         结果树（按文件分组）+ 计数/取消        │
 ├──────────────────────────────────────────────┤
 │ GIT: branch/ahead/behind + fetch/pull/push    │
-│      commit input + Action Button             │
+│      commit input                             │
 │      Merge/Staged/Changes/Untracked sections  │
 └──────────────────────────────────────────────┘
 ```
 
-FILES 头部输入框只做文件名过滤；内容搜索在 SEARCH。这样与 VS Code 的 Explorer/Search 分区一致，也避免一个输入框同时承担两种语义。
+右侧面板不保留顶部标题栏（标签 + 关闭 ×）：当前视图由 rail 高亮表示，再次点击已激活的 rail 按钮即收起面板。FILES 也不再单独占一行做文件名过滤——内容搜索归 SEARCH，排序和隐藏文件开关放进文件区右键菜单，避免每行控件挤占树的高度。
 
 ### 5.8 设置新增（建议最小集）
 
@@ -816,7 +816,7 @@ CobDeck 不重写 Monaco，只复刻“文件编辑工作流”：
 #### UI
 
 - 右侧栏新增 `SEARCH` 视图（与 FILES/GIT 并列）。
-- 顶部：搜索框 + 替换展开按钮；Aa / ab / .* / AB 四个 toggle；include/exclude 详情；搜索历史下拉。
+- 顶部：搜索框左侧的 `▸` / `▾` 展开替换行（与 VS Code 一致，替换不再单设按钮）；右侧 Aa / ab / .* / AB 四个 toggle 和 `⋯` 详情；include/exclude 详情；搜索历史在输入为空时直接列在结果区，不再有独立的下拉按钮。
 - 状态：Idle / Searching / Slow（2s 后显示 Cancel）；结果计数 “N results in M files”；limit/truncated 提示；错误显示在输入框下方。
 - 结果树：folder → file → match；file 行显示路径和计数；match 行显示行号 + 高亮预览；支持 tree/list、全部展开/折叠。
 - 点击结果打开文件并定位到 line/column；F4/Shift+F4 下一个/上一个；Enter 打开；Esc 清除。
@@ -978,7 +978,7 @@ pub struct SearchMatch {
   - 远程复制文件走 SFTP read/write；远程目录复制明确报错；远程剪切用 `rename`。
   - 冲突自动生成 `name copy.ext` / `name copy 2.ext`；复制保留剪贴板，剪切成功后清空。
   - 粘贴后刷新目标/源目录；粘贴目标来自右键行（文件取父目录，目录取自身）。
-- [x] 本地删除走系统回收站（`trash` 5.2.9）；远程删除仍是永久删除，确认框文案区分；`LocalFs::delete_to_trash` 不跟随最终 symlink。
+- [x] 本地删除走系统回收站；Windows 用 `SHFileOperationW` + `FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION`，Shell 不弹任何框——确认只有 CobDeck 自己那一次。能否回收由 `LocalFs::can_recycle` 预先判断（探测 `$Recycle.Bin\<SID>` 是否可写）：可回收时对话框承诺“移到回收站”，进程用不了回收站时（如 Low 完整性沙箱）对话框改为提示“永久删除且无法撤销”，`delete_to_trash` 返回 `Recycled` / `Permanent`，只有前者才记 `Ctrl+Z` 撤销。删除在工作线程执行，不再阻塞 GPUI。`SHFileOperationW` 不接受 verbatim `\\?\` 路径，超过 `MAX_PATH` 的路径会报错并保留文件（系统未开启长路径时 Rust 本身也无法访问）。远程删除仍是永久删除，确认框文案区分；`LocalFs::delete_to_trash` 不跟随最终 symlink。
 - [x] GIT 面板修复：`git status` 加 `--untracked-files=all`，`node_modules/.hunk` 这类嵌套未跟踪文件会单独列出；树行名称对尾随 `/` 做防护，不再出现空名称。
 - [x] FILES 内联新建/重命名：
   - 右键 New file / New folder / Rename 不再打开路径弹窗；名称输入框直接嵌在树行里，缩进反映父目录。
@@ -1014,7 +1014,9 @@ pub struct SearchMatch {
 - [x] 2026-10-30：Git 装饰收口。冲突改为 `!`（未跟踪仍是 `U`），`GitFile.kind` 区分 untracked / conflict / ignored；FILES badge 悬停显示状态、已暂存/未暂存、重命名来源和路径；目录聚合按 `! > D > M > T > R > C > A > U > I` 取最严重状态，颜色向面板混合表示继承状态，tooltip 列出各状态计数。
 - [x] 2026-10-30：Worktree 与 Timeline 曾按 VS Code 对齐实现，同日按产品决定移除（PRD 只要求 Git 变更与暂存/提交）；GIT 面板现在只保留变更/暂存、提交、分支和提交历史。
 - [x] 2026-10-30 渲染性能（P6）：普通编辑器、diff、SEARCH 结果都改为扁平行模型 + `uniform_list`，只构建可见行；编辑器行索引按 `(path, version)` 缓存；`app.rs` 机械拆分为 `src/app/` 下的功能模块。
-- [ ] 仍未完成：Entity 级渲染隔离、真实窗口 60fps 基准、FilesService 统一门面、多仓库/多根 workspace、diff staged 侧 undo、GUI 冒烟。
+- [x] 2026-10-31 A5 GUI 冒烟：FILES 虚拟化拖放（树内移动、拖到终端插入路径）、内联新建的 IME 组合输入（拼音候选提交为中文文件名）、SEARCH Replace All 与撤销、Open Editors（计数/切换/dirty/保存）、目录 Git 装饰与 tooltip 均通过真实窗口验证。
+- [x] 2026-10-31 修复 Replace All 崩溃：替换后重载已打开文件时 `OpenFile` 从 version 0 重新开始，虚拟化编辑器仍用旧文本的行索引切片，越界 panic。`EditorLineIndex` 现在记录原文本字节长度，`fits()` 拒绝不匹配的缓冲；重载/外部修改/切换 workspace 时清空缓存，并有单测覆盖缩短和变长的重载。
+- [ ] 仍未完成：Entity 级渲染隔离、真实窗口 60fps 基准、FilesService 统一门面、diff staged 侧 undo、大文件/长行/图片边界。多仓库/多根 workspace 已于 2026-10-31 决定不做；回收站“删除→检查回收站→Ctrl+Z”已完成真实窗口验收。
 
 ### Phase 0 验收
 
@@ -1076,7 +1078,7 @@ pub struct SearchMatch {
 7. **自动保存默认**：CobDeck 现在 350ms 自动保存；VS Code 桌面默认关闭。建议保留 350ms 默认，仅提供开关，避免用户感知突变。
 8. **Preview tab**：VS Code 单击预览、双击固定；CobDeck 当前单击即固定。建议后置为可选设置。
 9. **Merge editor**：完整三栏合并是独立大项目；v1 只做冲突分组 + 打开文件/接受 ours/theirs。
-10. **多仓库/多根**：`WorkspaceSet` 目前一个 workspace 一个 root；多仓库需要先扩展 workspace 模型，后置。
+10. **多仓库/多根**：`WorkspaceSet` 目前一个 workspace 一个 root；多仓库需要先扩展 workspace 模型。2026-10-31 产品决定不做——单根 workspace 就是 PRD 的工作单位。
 11. **搜索实现**：继续用 `regex` + 自研遍历，还是引入 `ignore`/`globset`/`grep-searcher`？建议引入 `ignore` + `globset` 处理 exclude/.gitignore，保留 `regex` 匹配，不依赖 ripgrep 二进制。
 12. **app.rs 拆分风险**：先机械移动、保持行为不变，再改逻辑；每步编译+测试。
 

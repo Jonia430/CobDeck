@@ -829,13 +829,23 @@ impl CobDeckApp {
         let Some(fs) = self.fs.as_ref() else {
             return;
         };
+        let mut reloaded = false;
         for editor in &mut self.editors {
             if editor.dirty() || !paths.iter().any(|path| path == &editor.path) {
                 continue;
             }
             if let Ok(content) = fs.read_file(&editor.path) {
+                // Keep the version moving forward: a fresh `OpenFile` starts at
+                // 0, which would otherwise match the cached line index of the
+                // text we are replacing.
+                let version = editor.version.wrapping_add(1);
                 *editor = OpenFile::from_content(content);
+                editor.version = version;
+                reloaded = true;
             }
+        }
+        if reloaded {
+            *self.editor_lines_cache.borrow_mut() = None;
         }
     }
 
@@ -990,7 +1000,6 @@ impl CobDeckApp {
                         this.file_search
                             .input
                             .update(cx, |input, cx| input.set_value(value.clone(), cx));
-                        this.file_search.history_open = false;
                         this.rerun_file_search(cx);
                     }))
                     .child(query.clone())
@@ -1012,17 +1021,20 @@ impl CobDeckApp {
                     .gap_1()
                     .child(
                         div()
-                            .id("search-history-toggle")
+                            .id("search-replace-toggle")
                             .w(px(16.0))
                             .flex_shrink_0()
                             .text_xs()
                             .text_color(rgba(theme::muted()))
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.file_search.history_open = !this.file_search.history_open;
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.file_search.replace_open = !this.file_search.replace_open;
+                                if this.file_search.replace_open {
+                                    this.file_search.replace.read(cx).focus(window);
+                                }
                                 cx.notify();
                             }))
-                            .child(if self.file_search.history_open {
+                            .child(if self.file_search.replace_open {
                                 "▾"
                             } else {
                                 "▸"
@@ -1071,18 +1083,6 @@ impl CobDeckApp {
                         },
                     ))
                     .child(toggle(
-                        "search-view-replace",
-                        "⇄",
-                        self.file_search.replace_open,
-                        |this, window, cx| {
-                            this.file_search.replace_open = !this.file_search.replace_open;
-                            if this.file_search.replace_open {
-                                this.file_search.replace.read(cx).focus(window);
-                            }
-                            cx.notify();
-                        },
-                    ))
-                    .child(toggle(
                         "search-view-options",
                         "⋯",
                         self.file_search.options_open,
@@ -1092,20 +1092,6 @@ impl CobDeckApp {
                         },
                     )),
             )
-            .when(self.file_search.history_open, |this| {
-                this.child(
-                    div()
-                        .id("search-history")
-                        .mx_2()
-                        .max_h(px(160.0))
-                        .overflow_y_scroll()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(rgba(theme::border()))
-                        .bg(rgba(theme::panel_alt()))
-                        .children(history_rows),
-                )
-            })
             .when(self.file_search.options_open, |this| {
                 this.child(
                     div()
@@ -1238,34 +1224,56 @@ impl CobDeckApp {
                         ),
                 )
             })
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
+            // The chevron in front of the query opens Replace; recent queries
+            // take the place of the empty state while there is no query.
+            .when(
+                self.file_search.query.is_empty() && !history_rows.is_empty(),
+                |this| {
+                    this.child(
                         div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(rgba(theme::dim()))
-                            .child(summary),
+                            .id("search-history")
+                            .mx_2()
+                            .mt_1()
+                            .max_h(px(200.0))
+                            .overflow_y_scroll()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgba(theme::border()))
+                            .bg(rgba(theme::panel_alt()))
+                            .children(history_rows),
                     )
-                    .when(self.file_search.replace_undo.is_some(), |this| {
-                        this.child(
-                            div()
-                                .id("search-undo-replace")
-                                .text_xs()
-                                .text_color(rgba(theme::accent()))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.undo_search_replace(cx);
-                                }))
-                                .child(self.tr("Undo", "撤销")),
-                        )
-                    }),
+                },
             )
+            .when(!self.file_search.query.is_empty(), |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(rgba(theme::dim()))
+                                .child(summary),
+                        )
+                        .when(self.file_search.replace_undo.is_some(), |this| {
+                            this.child(
+                                div()
+                                    .id("search-undo-replace")
+                                    .text_xs()
+                                    .text_color(rgba(theme::accent()))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.undo_search_replace(cx);
+                                    }))
+                                    .child(self.tr("Undo", "撤销")),
+                            )
+                        }),
+                )
+            })
             .when_some(self.file_search.error.clone(), |this, error| {
                 this.child(
                     div()
@@ -1295,6 +1303,7 @@ impl CobDeckApp {
                     .flex_col()
                     .when(
                         !self.file_search.busy
+                            && !self.file_search.query.is_empty()
                             && self.file_search.results.is_empty()
                             && self.file_search.error.is_none(),
                         |this| {

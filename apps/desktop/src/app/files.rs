@@ -33,18 +33,6 @@ impl CobDeckApp {
         }
     }
 
-    /// Mirror the FILES filter input into both trees. Rendering only reads the
-    /// value, so this never schedules a second frame.
-    pub(super) fn sync_tree_filter(&mut self, cx: &Context<Self>) {
-        let value = self.tree_filter.read(cx).value().trim().to_string();
-        if self.file_tree.explorer.filter != value {
-            self.file_tree.explorer.filter = value.clone();
-        }
-        if self.remote_tree.explorer.filter != value {
-            self.remote_tree.explorer.filter = value;
-        }
-    }
-
     pub(super) fn cycle_explorer_sort(&mut self, cx: &mut Context<Self>) {
         let all = ExplorerSortOrder::ALL;
         let index = all
@@ -63,6 +51,9 @@ impl CobDeckApp {
         self.save_settings();
         self.reload_tree();
         if self.active_remote().is_some() {
+            // Hidden entries can sit anywhere in the tree, so drop the loaded
+            // remote nodes instead of only refreshing the root.
+            self.remote_tree.explorer.set_nodes(Vec::new());
             self.reload_remote_tree(cx);
         }
         cx.notify();
@@ -71,6 +62,9 @@ impl CobDeckApp {
     pub(super) fn sync_workspace_fs(&mut self, cx: &mut Context<Self>) {
         self.editor_fullscreen = false;
         self.dock_tab = DockTab::Files;
+        // Editors are swapped with the workspace; the cached line index belongs
+        // to the previous one.
+        *self.editor_lines_cache.borrow_mut() = None;
         self.apply_explorer_settings();
         self.file_tree.explorer.clear_selection();
         self.file_dialog = None;
@@ -737,6 +731,7 @@ impl CobDeckApp {
         }
         let close_on_delete = self.settings.editor.close_on_file_delete;
         let mut remove = Vec::new();
+        let mut reloaded = false;
         {
             let Some(fs) = self.fs.as_ref() else {
                 return;
@@ -769,9 +764,12 @@ impl CobDeckApp {
                             if content.etag != editor.etag {
                                 let cursor = editor.cursor;
                                 let preview = editor.tab_preview;
+                                let version = editor.version.wrapping_add(1);
                                 *editor = OpenFile::from_content(content);
+                                editor.version = version;
                                 editor.cursor = cursor.min(editor.text.len());
                                 editor.tab_preview = preview;
+                                reloaded = true;
                             }
                             editor.external_change = None;
                         } else if content.etag != editor.etag {
@@ -785,7 +783,15 @@ impl CobDeckApp {
                 }
             }
         }
+        if reloaded {
+            // Reloaded buffers get a new `OpenFile`; drop the virtualized line
+            // index so the next frame rebuilds it from the new text.
+            *self.editor_lines_cache.borrow_mut() = None;
+        }
         if remove.is_empty() {
+            if reloaded {
+                cx.notify();
+            }
             return;
         }
         for index in remove.into_iter().rev() {
@@ -2787,7 +2793,6 @@ impl CobDeckApp {
                             );
                         }),
                     )
-                    .child(self.tree_filter_bar(cx))
                     .child(self.file_list_view(true, cx))
                     .when(self.remote_tree.loading, |this| {
                         this.child(
@@ -2811,345 +2816,6 @@ impl CobDeckApp {
             .into_any_element()
     }
 
-    pub(super) fn tree_filter_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let sort_label = match self.settings.explorer.sort_order {
-            ExplorerSortOrder::Default => "A-Z",
-            ExplorerSortOrder::Mixed => "Mix",
-            ExplorerSortOrder::FilesFirst => "File",
-            ExplorerSortOrder::Type => "Ext",
-            ExplorerSortOrder::Modified => "Time",
-        };
-        div()
-            .px_2()
-            .pb_1()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(self.tree_filter.clone()),
-            )
-            .child(
-                div()
-                    .id("tree-sort")
-                    .px_1()
-                    .rounded_sm()
-                    .text_xs()
-                    .text_color(rgba(theme::muted()))
-                    .cursor_pointer()
-                    .hover(|style| style.text_color(rgba(theme::text())))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.cycle_explorer_sort(cx);
-                    }))
-                    .child(sort_label),
-            )
-            .child(
-                div()
-                    .id("tree-hidden")
-                    .px_1()
-                    .rounded_sm()
-                    .text_xs()
-                    .text_color(rgba(if self.settings.explorer.show_hidden {
-                        theme::accent()
-                    } else {
-                        theme::muted()
-                    }))
-                    .cursor_pointer()
-                    .hover(|style| style.text_color(rgba(theme::text())))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.toggle_show_hidden(cx);
-                    }))
-                    .child(".·"),
-            )
-            .into_any_element()
-    }
-
-    pub(super) fn file_search_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let toggle = |id: &'static str,
-                      label: &'static str,
-                      active: bool,
-                      action: fn(&mut Self, &mut Window, &mut Context<Self>)| {
-            div()
-                .id(id)
-                .w(px(22.0))
-                .h(px(22.0))
-                .rounded_sm()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .cursor_pointer()
-                .when(active, |this| {
-                    this.bg(rgba(theme::accent_bg()))
-                        .text_color(rgba(theme::accent()))
-                        .border_1()
-                        .border_color(rgba(theme::accent_border()))
-                })
-                .when(!active, |this| {
-                    this.text_color(rgba(theme::muted()))
-                        .hover(|style| style.bg(rgba(theme::hover())))
-                })
-                .on_click(cx.listener(move |this, _event, window, cx| action(this, window, cx)))
-                .child(label)
-        };
-        div()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(self.file_search.input.clone()),
-            )
-            .child(toggle(
-                "search-case",
-                "Aa",
-                self.file_search.case_sensitive,
-                |this, _window, cx| {
-                    this.file_search.case_sensitive = !this.file_search.case_sensitive;
-                    this.rerun_file_search(cx);
-                },
-            ))
-            .child(toggle(
-                "search-word",
-                "W",
-                self.file_search.whole_word,
-                |this, _window, cx| {
-                    this.file_search.whole_word = !this.file_search.whole_word;
-                    this.rerun_file_search(cx);
-                },
-            ))
-            .child(toggle(
-                "search-regex",
-                ".*",
-                self.file_search.regex,
-                |this, _window, cx| {
-                    this.file_search.regex = !this.file_search.regex;
-                    this.rerun_file_search(cx);
-                },
-            ))
-            .child(toggle(
-                "search-replace",
-                "⇄",
-                self.file_search.replace_open,
-                |this, window, cx| {
-                    this.file_search.replace_open = !this.file_search.replace_open;
-                    if this.file_search.replace_open {
-                        this.file_search.replace.read(cx).focus(window);
-                    }
-                    cx.notify();
-                },
-            ))
-    }
-
-    pub(super) fn render_file_search(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut rows = Vec::new();
-        for (index, hit) in self.file_search.results.iter().enumerate() {
-            let selected = index == self.file_search.index;
-            let (primary, secondary) = match hit {
-                FileSearchHit::File { path, name } => {
-                    let parent = path
-                        .rsplit_once('/')
-                        .map(|(parent, _)| parent)
-                        .unwrap_or("");
-                    (name.clone(), parent.to_string())
-                }
-                FileSearchHit::Content {
-                    path,
-                    line,
-                    preview,
-                    ..
-                } => (format!("{path}:{line}"), preview.clone()),
-            };
-            rows.push(
-                div()
-                    .id(SharedString::from(format!("file-search-result-{index}")))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .cursor_pointer()
-                    .when(selected, |this| this.bg(rgba(theme::selected())))
-                    .hover(|style| style.bg(rgba(theme::hover())))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.open_file_search_hit(index, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .w(px(10.0))
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(rgba(theme::dim()))
-                                    .child("·"),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(rgba(if selected {
-                                        theme::text()
-                                    } else {
-                                        theme::text_secondary()
-                                    }))
-                                    .child(primary),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .pl(px(14.0))
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgba(theme::dim()))
-                            .child(secondary),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        let mut summary = if self.file_search.busy {
-            self.tr("searching…", "搜索中…")
-        } else {
-            format!(
-                "{} {}",
-                self.file_search.results.len(),
-                self.tr("results", "个结果")
-            )
-        };
-        if self.file_search.timed_out {
-            summary.push_str(" · ");
-            summary.push_str(&self.tr("timed out", "已超时"));
-        }
-        if self.file_search.truncated {
-            summary.push_str(" · ");
-            summary.push_str(&self.tr("partial results", "结果已截断"));
-        }
-
-        div()
-            .flex_1()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(rgba(theme::dim()))
-                    .child(summary),
-            )
-            .when(self.file_search.replace_open, |this| {
-                this.child(
-                    div()
-                        .px_2()
-                        .pb_1()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(self.file_search.replace.clone()),
-                        )
-                        .child(
-                            div()
-                                .id("search-replace-one")
-                                .px_2()
-                                .py_2()
-                                .rounded_md()
-                                .bg(rgba(theme::input_bg()))
-                                .border_1()
-                                .border_color(rgba(theme::border_strong()))
-                                .text_xs()
-                                .text_color(rgba(theme::text_secondary()))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.replace_selected_file_search_hit(cx);
-                                }))
-                                .child(self.tr("Replace", "替换")),
-                        )
-                        .child(
-                            div()
-                                .id("search-replace-all")
-                                .px_2()
-                                .py_2()
-                                .rounded_md()
-                                .bg(rgba(theme::accent_bg()))
-                                .border_1()
-                                .border_color(rgba(theme::accent_border()))
-                                .text_xs()
-                                .text_color(rgba(theme::accent()))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.replace_all_file_search(cx);
-                                }))
-                                .child(self.tr("Replace All", "全部替换")),
-                        ),
-                )
-            })
-            .when_some(self.file_search.notice.clone(), |this, notice| {
-                this.child(
-                    div()
-                        .px_2()
-                        .pb_1()
-                        .text_xs()
-                        .text_color(rgba(theme::info()))
-                        .child(notice),
-                )
-            })
-            .when(self.file_search.error.is_some(), |this| {
-                this.child(
-                    div()
-                        .mx_2()
-                        .mb_1()
-                        .text_xs()
-                        .text_color(rgba(theme::danger()))
-                        .child(self.file_search.error.clone().unwrap_or_default()),
-                )
-            })
-            .child(
-                div()
-                    .id("file-search-scroll")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .children(rows)
-                    .when(
-                        !self.file_search.busy
-                            && self.file_search.results.is_empty()
-                            && self.file_search.error.is_none(),
-                        |this| {
-                            this.child(
-                                div()
-                                    .p_3()
-                                    .text_xs()
-                                    .text_color(rgba(theme::faint()))
-                                    .child(self.tr(
-                                        "no matching files or content",
-                                        "没有匹配的文件或内容",
-                                    )),
-                            )
-                        },
-                    ),
-            )
-            .into_any_element()
-    }
     pub(super) fn explorer_sort(&self) -> SortOrder {
         match self.settings.explorer.sort_order {
             ExplorerSortOrder::Default => SortOrder::Default,
