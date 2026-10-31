@@ -1016,7 +1016,8 @@ pub struct SearchMatch {
 - [x] 2026-10-30 渲染性能（P6）：普通编辑器、diff、SEARCH 结果都改为扁平行模型 + `uniform_list`，只构建可见行；编辑器行索引按 `(path, version)` 缓存；`app.rs` 机械拆分为 `src/app/` 下的功能模块。
 - [x] 2026-10-31 A5 GUI 冒烟：FILES 虚拟化拖放（树内移动、拖到终端插入路径）、内联新建的 IME 组合输入（拼音候选提交为中文文件名）、SEARCH Replace All 与撤销、Open Editors（计数/切换/dirty/保存）、目录 Git 装饰与 tooltip 均通过真实窗口验证。
 - [x] 2026-10-31 修复 Replace All 崩溃：替换后重载已打开文件时 `OpenFile` 从 version 0 重新开始，虚拟化编辑器仍用旧文本的行索引切片，越界 panic。`EditorLineIndex` 现在记录原文本字节长度，`fits()` 拒绝不匹配的缓冲；重载/外部修改/切换 workspace 时清空缓存，并有单测覆盖缩短和变长的重载。
-- [ ] 仍未完成：Entity 级渲染隔离、真实窗口 60fps 基准、FilesService 统一门面、diff staged 侧 undo、大文件/长行/图片边界。多仓库/多根 workspace 已于 2026-10-31 决定不做；回收站“删除→检查回收站→Ctrl+Z”已完成真实窗口验收。
+- [x] 2026-10-31 diff 撤销与错误恢复：hunk 还原记录前向 patch，头部 **撤销还原** 与 `Ctrl+Z` 可在本地/远程、工作区/暂存区四条路径上恢复；还原失败的错误横幅提供 **重新加载**，`git apply` 过期/冲突错误有统一提示；重建 diff 失败不再让 tab 永久 `busy`；未解决冲突的文件禁止按 hunk 丢弃。还原最后一个 hunk 后 diff 保持“没有文本更改”，撤销仍然可达。
+- [ ] 仍未完成：Entity 级渲染隔离、真实窗口 60fps 基准、FilesService 统一门面、大文件/长行/图片边界。多仓库/多根 workspace 已于 2026-10-31 决定不做；回收站“删除→检查回收站→Ctrl+Z”已完成真实窗口验收。
 
 ### Phase 0 验收
 

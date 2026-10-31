@@ -233,6 +233,31 @@ impl CobDeckApp {
         self.load_diff(path, orig_path, staged, None, cx);
     }
 
+    /// Report a failed diff rebuild on the tab it was rebuilding. The tab is
+    /// marked busy before the reload and would otherwise stay busy forever,
+    /// silently ignoring every later hunk revert.
+    fn fail_diff_reload(&mut self, path: &str, staged: bool, message: String) {
+        let mut surfaced = false;
+        for file in &self.editors {
+            let Some(view) = file.diff.as_ref() else {
+                continue;
+            };
+            let matches = {
+                let borrowed = view.borrow();
+                borrowed.diff.path == path && borrowed.diff.staged == staged
+            };
+            if matches {
+                let mut borrowed = view.borrow_mut();
+                borrowed.busy = false;
+                borrowed.error = Some(message.clone());
+                surfaced = true;
+            }
+        }
+        if !surfaced {
+            self.git_error = Some(message);
+        }
+    }
+
     /// Rebuild a side-by-side diff tab. Used both for opening it from the Git
     /// panel and for refreshing it in place after a hunk revert.
     pub(super) fn load_diff(
@@ -251,6 +276,7 @@ impl CobDeckApp {
             let (tx, rx) = async_channel::bounded(1);
             let orig_for_task = orig.clone();
             let remote_for_task = remote.clone();
+            let path_for_update = path.clone();
             runtime::runtime().spawn(async move {
                 let orig = orig_for_task;
                 let remote = remote_for_task;
@@ -364,7 +390,13 @@ impl CobDeckApp {
                 let _ = this.update(cx, |this, cx| {
                     match result {
                         Ok(diff) => {
-                            if diff.hunks.is_empty() && focus_hunk.is_some() {
+                            // Keep an emptied diff open when its last revert can
+                            // still be undone, so the undo action stays reachable.
+                            let keep_for_undo = this
+                                .diff_revert_undo
+                                .as_ref()
+                                .is_some_and(|undo| undo.matches(&diff.path, staged));
+                            if diff.hunks.is_empty() && focus_hunk.is_some() && !keep_for_undo {
                                 let path = diff.path.clone();
                                 this.remove_diff_tab(&path, staged, cx);
                                 return;
@@ -389,7 +421,7 @@ impl CobDeckApp {
                                 this.diff_focus_hunk(index, cx);
                             }
                         }
-                        Err(error) => this.git_error = Some(error),
+                        Err(error) => this.fail_diff_reload(&path_for_update, staged, error),
                     }
                     cx.notify();
                 });
@@ -406,7 +438,13 @@ impl CobDeckApp {
         let repo_root = repo.root().to_path_buf();
         match repo.file_diff(path, orig_path, staged) {
             Ok(diff) => {
-                if diff.hunks.is_empty() && focus_hunk.is_some() {
+                // Keep an emptied diff open when its last revert can still be
+                // undone, so the undo action stays reachable.
+                let keep_for_undo = self
+                    .diff_revert_undo
+                    .as_ref()
+                    .is_some_and(|undo| undo.matches(path, staged));
+                if diff.hunks.is_empty() && focus_hunk.is_some() && !keep_for_undo {
                     self.remove_diff_tab(path, staged, cx);
                     return;
                 }
@@ -430,7 +468,7 @@ impl CobDeckApp {
                     self.diff_focus_hunk(index, cx);
                 }
             }
-            Err(error) => self.git_error = Some(error.to_string()),
+            Err(error) => self.fail_diff_reload(path, staged, error.to_string()),
         }
         cx.notify();
     }
@@ -487,6 +525,188 @@ impl CobDeckApp {
         self.diff_focus_hunk(next, cx);
     }
 
+    /// Whether `git status` reports unresolved conflicts for `path`. Rewriting
+    /// hunks of a conflicted file would mangle the conflict markers, so the
+    /// diff view asks the user to resolve them first.
+    fn diff_path_conflicted(&self, path: &str) -> bool {
+        self.git_status.as_ref().is_some_and(|status| {
+            status
+                .files
+                .iter()
+                .any(|file| file.path == path && file.kind == "conflict")
+        })
+    }
+
+    /// Turn a raw `git apply` failure into something the diff banner can show.
+    /// A patch that no longer applies almost always means the file changed
+    /// after the diff was built, so the actionable advice is to reload.
+    fn diff_revert_error(&self, error: &str) -> String {
+        let lower = error.to_lowercase();
+        if lower.contains("does not apply")
+            || lower.contains("patch failed")
+            || lower.contains("does not match index")
+            || lower.contains("corrupt patch")
+        {
+            self.tr(
+                "The change no longer applies; reload the diff and try again.",
+                "改动已无法应用，请重新加载 diff 后再试。",
+            )
+            .to_string()
+        } else {
+            error.to_string()
+        }
+    }
+
+    fn remember_diff_revert(
+        &mut self,
+        path: &str,
+        staged: bool,
+        patch: Option<String>,
+        remote: Option<RemoteGit>,
+    ) {
+        self.diff_revert_undo = patch.map(|patch| DiffRevertUndo {
+            path: path.to_string(),
+            staged,
+            patch,
+            remote,
+        });
+    }
+
+    /// Undo the last hunk revert by applying its patch forward to the same
+    /// side the revert ran against.
+    pub(super) fn diff_undo_revert(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.active_file().and_then(|file| file.diff.clone()) else {
+            return;
+        };
+        let (path, orig_path, staged) = {
+            let borrowed = view.borrow();
+            (
+                borrowed.diff.path.clone(),
+                borrowed.orig_path.clone(),
+                borrowed.diff.staged,
+            )
+        };
+        let Some(undo) = self.diff_revert_undo.take() else {
+            return;
+        };
+        if !undo.matches(&path, staged) || view.borrow().busy {
+            self.diff_revert_undo = Some(undo);
+            return;
+        }
+        {
+            let mut borrowed = view.borrow_mut();
+            borrowed.busy = true;
+            borrowed.error = None;
+        }
+        cx.notify();
+
+        let patch = undo.patch.clone();
+        let Some(remote) = undo.remote else {
+            let result = match self.git.as_ref() {
+                Some(repo) => if staged {
+                    repo.apply_index_patch(&patch)
+                } else {
+                    repo.apply_worktree_patch(&patch)
+                }
+                .map_err(|error| error.to_string()),
+                None => Err("not a git repository".to_string()),
+            };
+            match result {
+                Ok(()) => {
+                    self.refresh_git(cx);
+                    self.load_diff(&path, orig_path.as_deref(), staged, None, cx);
+                }
+                Err(error) => {
+                    let message = self.diff_revert_error(&error);
+                    let mut borrowed = view.borrow_mut();
+                    borrowed.busy = false;
+                    borrowed.error = Some(message);
+                    cx.notify();
+                }
+            }
+            return;
+        };
+
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let mut target = String::new();
+            if staged {
+                target.push_str(" --cached");
+            }
+            let command = format!(
+                "git -C {} apply{} --whitespace=nowarn -",
+                shq(&remote.root),
+                target
+            );
+            let result = remote
+                .control
+                .exec_with_stdin(
+                    &command,
+                    patch.as_bytes(),
+                    Duration::from_secs(20),
+                    64 * 1024,
+                )
+                .await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let outcome = match result {
+                Ok(output)
+                    if !output.timed_out && output.stderr.is_empty()
+                        && output.exit_status.unwrap_or(0) == 0 =>
+                {
+                    Ok(())
+                }
+                Ok(output) => Err(if output.stderr.is_empty() {
+                    "remote git apply failed".to_string()
+                } else {
+                    output.stderr_text()
+                }),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            let _ = this.update(cx, |this, cx| match outcome {
+                Ok(()) => {
+                    this.refresh_git(cx);
+                    this.load_diff(&path, orig_path.as_deref(), staged, None, cx);
+                }
+                Err(error) => {
+                    let message = this.diff_revert_error(&error);
+                    let mut borrowed = view.borrow_mut();
+                    borrowed.busy = false;
+                    borrowed.error = Some(message);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Rebuild the active diff tab. The diff banner offers this after a failed
+    /// apply so a stale view does not keep rejecting hunks.
+    pub(super) fn diff_reload_active(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.active_file().and_then(|file| file.diff.clone()) else {
+            return;
+        };
+        let (path, orig_path, staged, focus) = {
+            let borrowed = view.borrow();
+            (
+                borrowed.diff.path.clone(),
+                borrowed.orig_path.clone(),
+                borrowed.diff.staged,
+                borrowed.current_hunk,
+            )
+        };
+        {
+            let mut borrowed = view.borrow_mut();
+            borrowed.busy = false;
+            borrowed.error = None;
+        }
+        self.load_diff(&path, orig_path.as_deref(), staged, focus, cx);
+    }
+
     /// Revert exactly one changed block, either in the working tree or in the
     /// index for a staged diff.
     pub(super) fn diff_revert_hunk(
@@ -518,6 +738,22 @@ impl CobDeckApp {
                 borrowed.remote.clone(),
             )
         };
+        if self.diff_path_conflicted(&path) {
+            let mut borrowed = view.borrow_mut();
+            borrowed.busy = false;
+            borrowed.error = Some(
+                self.tr(
+                    "This file has unresolved conflicts. Resolve them before discarding hunks.",
+                    "该文件存在未解决的冲突，请先解决冲突再丢弃改动。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        // Capture the forward patch before reverting: applying it again is the
+        // undo for both the index and the working-tree paths.
+        let undo_patch = view.borrow().diff.patch_for_hunk(&hunk).ok();
         {
             let mut borrowed = view.borrow_mut();
             borrowed.busy = true;
@@ -540,13 +776,15 @@ impl CobDeckApp {
             };
             match result {
                 Ok(()) => {
+                    self.remember_diff_revert(&path, staged, undo_patch, None);
                     self.refresh_git(cx);
                     self.load_diff(&path, orig_path.as_deref(), staged, Some(hunk_index), cx);
                 }
                 Err(error) => {
+                    let message = self.diff_revert_error(&error);
                     let mut borrowed = view.borrow_mut();
                     borrowed.busy = false;
-                    borrowed.error = Some(error);
+                    borrowed.error = Some(message);
                     cx.notify();
                 }
             }
@@ -564,6 +802,8 @@ impl CobDeckApp {
                     return;
                 }
             };
+            let undo_remote = remote.clone();
+            let undo_patch_for_undo = undo_patch.clone();
             let (tx, rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {
                 let command = format!(
@@ -602,13 +842,20 @@ impl CobDeckApp {
                 };
                 let _ = this.update(cx, |this, cx| match outcome {
                     Ok(()) => {
+                        this.remember_diff_revert(
+                            &path,
+                            staged,
+                            undo_patch_for_undo,
+                            Some(undo_remote),
+                        );
                         this.refresh_git(cx);
                         this.load_diff(&path, orig_path.as_deref(), staged, Some(hunk_index), cx);
                     }
                     Err(error) => {
+                        let message = this.diff_revert_error(&error);
                         let mut borrowed = view.borrow_mut();
                         borrowed.busy = false;
-                        borrowed.error = Some(error);
+                        borrowed.error = Some(message);
                         cx.notify();
                     }
                 });
@@ -636,6 +883,8 @@ impl CobDeckApp {
         };
         let expected = view.borrow().diff.clone();
         let path_for_task = path.clone();
+        let undo_remote = remote.clone();
+        let undo_patch_for_undo = undo_patch.clone();
         let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
             let result = async {
@@ -680,13 +929,20 @@ impl CobDeckApp {
             };
             let _ = this.update(cx, |this, cx| match result {
                 Ok(()) => {
+                    this.remember_diff_revert(
+                        &path,
+                        staged,
+                        undo_patch_for_undo,
+                        Some(undo_remote),
+                    );
                     this.refresh_git(cx);
                     this.load_diff(&path, orig_path.as_deref(), staged, Some(hunk_index), cx);
                 }
                 Err(error) => {
+                    let message = this.diff_revert_error(&error);
                     let mut borrowed = view.borrow_mut();
                     borrowed.busy = false;
-                    borrowed.error = Some(error);
+                    borrowed.error = Some(message);
                     cx.notify();
                 }
             });
@@ -1807,6 +2063,24 @@ impl CobDeckApp {
                 self.diff_nav(if key == "down" { 1 } else { -1 }, cx);
                 cx.stop_propagation();
                 return;
+            }
+            // Ctrl+Z in a diff undoes the last hunk revert instead of the text
+            // undo stack, which is empty for generated diff tabs.
+            if ctrl && !keystroke.modifiers.shift && key == "z" {
+                let undo_available = self
+                    .active_file()
+                    .and_then(|file| file.diff.as_ref())
+                    .is_some_and(|view| {
+                        let borrowed = view.borrow();
+                        self.diff_revert_undo.as_ref().is_some_and(|undo| {
+                            undo.matches(&borrowed.diff.path, borrowed.diff.staged)
+                        })
+                    });
+                if undo_available {
+                    self.diff_undo_revert(cx);
+                    cx.stop_propagation();
+                    return;
+                }
             }
         }
         if keystroke.key == "escape" {
@@ -3001,6 +3275,27 @@ impl CobDeckApp {
                                 ),
                         )
                     })
+                    .when(
+                        self.diff_revert_undo
+                            .as_ref()
+                            .is_some_and(|undo| undo.matches(&diff.path, staged)),
+                        |this| {
+                            this.child(
+                                div()
+                                    .id("diff-undo-revert")
+                                    .px_1()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .text_color(rgba(theme::accent()))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgba(theme::accent_bg())))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.diff_undo_revert(cx);
+                                    }))
+                                    .child(self.tr("Undo revert", "撤销还原")),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .id("diff-fullscreen")
@@ -3041,10 +3336,29 @@ impl CobDeckApp {
                     div()
                         .px_2()
                         .py_1()
-                        .text_xs()
-                        .text_color(rgba(theme::danger_text()))
+                        .flex()
+                        .items_center()
+                        .gap_2()
                         .bg(rgba(theme::danger_bg()))
-                        .child(error.clone().unwrap_or_default()),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_xs()
+                                .text_color(rgba(theme::danger_text()))
+                                .child(error.clone().unwrap_or_default()),
+                        )
+                        .child(
+                            div()
+                                .id("diff-reload")
+                                .text_xs()
+                                .text_color(rgba(theme::accent()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.diff_reload_active(cx);
+                                }))
+                                .child(self.tr("Reload", "重新加载")),
+                        ),
                 )
             })
             .when(file.error.is_some(), |this| {

@@ -38,7 +38,8 @@
 - A5 GUI 冒烟（真实窗口）：FILES 虚拟化拖放（树内移动到目录、拖到终端插入带引号的绝对路径）、内联新建的 IME 组合输入（拼音候选提交为中文文件名并创建成功）、SEARCH Replace All 与一步撤销、Open Editors（计数、切换、dirty 圆点、Ctrl+S 保存）、目录 Git 装饰（`M` 字母与汇总 tooltip）均通过。截图证据在 `target/a5/`（构建产物目录，不入库）。
 - 修复 Replace All 崩溃（A5 冒烟发现）：替换后 `reload_open_files` 用 `OpenFile::from_content` 重建缓冲，version 归零，虚拟化编辑器仍拿旧文本的 `EditorLineIndex` 切片，`start byte index 31 is out of bounds for string of length 30` 直接 panic。现在 `EditorLineIndex` 保存原文本字节长度，`fits()` 拒绝长度不匹配的缓存；`reload_open_files`、外部修改 reload 和 workspace 切换都会清空缓存；新增 `editor_line_index_rejects_a_shorter_reloaded_buffer` 单测。
 - 回收站删除安全化（A5 验收发现，2026-10-31 二次修订）：`trash` 5.x 在 Windows 用 `IFileOperation` 并屏蔽全部 UI，无法回收时会静默永久删除——自动化会话（Low 完整性，不能写 `$Recycle.Bin`）里删除文件既没有回收站条目也没有提示。第一版改成 `SHFileOperationW`（`FOF_ALLOWUNDO | FOF_SILENT | FOF_WANTNUKEWARNING`），虽然不会再静默，但会在 CobDeck 确认框之后再弹一个系统“确实要永久删除吗”，而且 `windows_trash` 用 `spawn().join()` 从 UI 线程等结果，弹框期间主窗口一直“未响应”。现在：`LocalFs::can_recycle` 预先探测 `$Recycle.Bin\<SID>` 能否写入，删除对话框据此承诺“移到回收站”或明确提示“永久删除且无法撤销”；Shell 调用改为 `FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO`（不弹任何系统框），`delete_to_trash` 用回收站 `$I` 元数据确认结果并返回 `DeleteOutcome`，只有 `Recycled` 才记 `Ctrl+Z`；删除在工作线程执行，UI 只等 channel。新增 `the_recycle_probe_names_the_token_sid_folder` 与 `delete_reports_what_happened_to_the_entry` 单测。
-- `cargo test --workspace`：338 通过、0 失败、2 ignored（2026-10-31，含本次新增的删除结果与行索引单测）。
+- diff 撤销与错误恢复（A3 第一项）：hunk 还原成功后记录其前向 patch，diff 头部出现 **撤销还原**，`Ctrl+Z` 也可触发；本地/远程、工作区/暂存区四个路径都通过 `git apply`（必要时 `--cached`）恢复，`cob-git` 新增 `apply_worktree_patch` / `apply_index_patch` 及往返单测。还原失败时错误横幅提供 **重新加载**；`git apply` 冲突/过期错误统一提示“改动已无法应用，请重新加载”。`load_diff` 失败不再让 tab 永久停在 `busy`，而是把错误落到该 diff 视图；有未解决冲突的文件禁止按 hunk 丢弃，提示先解决冲突。还原最后一个 hunk 后 diff 保留为“没有文本更改”状态，以便撤销。
+- `cargo test --workspace`：339 通过、0 失败、2 ignored（2026-10-31，含本次新增的删除结果、行索引与 patch 往返回归单测）。
 - 阶段一收口（2026-10-31）：A1 已验收；A2 的多仓库/多根 workspace 决定不做；下一项为 A3（diff staged 侧 undo、大文件/长行/图片边界，Search Editor 可选）与 A4（Entity 级渲染隔离、真实窗口 60fps 基准）。
 
 ## 执行顺序（2026-10-30）
@@ -56,7 +57,7 @@
    - [x] worktree / timeline（已按产品决定于 2026-10-30 移除，见“已完成”）；
    - [x] ~~多仓库 / 多根 workspace~~：2026-10-31 产品决定**不做**。单根 workspace 是 PRD 的工作单位；多根需要改 `cob-workspace` 模型、FILES/搜索/编辑器路径作用域和 `git` 状态，收益不足以支撑。
 3. **A3 Editor / diff 功能边界**
-   - [ ] diff 编辑器 staged 侧 undo、错误恢复与冲突提示；
+   - [x] diff 编辑器 staged 侧 undo、错误恢复与冲突提示（2026-10-31，见“已完成”）；
    - [ ] 大文件 / 超长行 / 图片查看器的视口渲染、降级与内存上限；
    - [ ] Search Editor（可选，最后做）。
 4. **A4 渲染性能（P6）**
@@ -65,7 +66,7 @@
 5. **A5 验证收口**
    - GUI 冒烟：FILES 虚拟化拖放、内联输入 IME、搜索替换、Open Editors、目录 Git 装饰——已完成（2026-10-31），期间修复 Replace All 的行索引越界崩溃；
    - 回收站验收（2026-10-31 通过）：删除对话框只问一次——`can_recycle` 探测 `$Recycle.Bin\<SID>` 可写时承诺“移到回收站”，不可写时直接提示“永久删除且无法撤销”，Shell 不再弹第二个框；Low 完整性会话走 `Permanent` 分支并跳过 `Ctrl+Z`，普通权限窗口的“删除→检查回收站→Ctrl+Z 还原”已人工验证；
-   - `cargo test --workspace` 全绿（2026-10-31：338 通过、2 ignored）。
+   - `cargo test --workspace` 全绿（2026-10-31：339 通过、2 ignored）。
 
 ### 阶段二：shell / 终端 / Agent 打磨（阶段一完成后再排）
 
@@ -139,7 +140,7 @@
 - [x] 按 workspace 恢复 open editors / active file / 光标位置（`workspace-state.json`）。
 - [x] find/replace 的 preserve case（`AB`）与 regex capture 替换。
 - [ ] 大文件/长行/图片的视口渲染与性能边界（统一行模型与虚拟化见 P6）。
-- [ ] diff 编辑器的 staged 侧 undo、错误恢复与冲突提示。
+- [x] diff 编辑器的 staged 侧 undo、错误恢复与冲突提示（2026-10-31）。
 
 ## P5：验证与文档
 

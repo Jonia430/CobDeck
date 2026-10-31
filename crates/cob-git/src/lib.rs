@@ -1179,6 +1179,20 @@ impl GitRepo {
         .map(|_| ())
     }
 
+    /// Re-apply a hunk patch to the working tree. This is how the editor undoes
+    /// a working-tree hunk revert: the revert wrote the old side directly, so
+    /// the forward patch restores the new side.
+    pub fn apply_worktree_patch(&self, patch: &str) -> Result<(), GitError> {
+        self.run_stdin(&["apply", "--whitespace=nowarn", "-"], patch)
+            .map(|_| ())
+    }
+
+    /// Re-apply a hunk patch to the index, undoing a staged hunk revert.
+    pub fn apply_index_patch(&self, patch: &str) -> Result<(), GitError> {
+        self.run_stdin(&["apply", "--cached", "--whitespace=nowarn", "-"], patch)
+            .map(|_| ())
+    }
+
     fn read_blob(&self, spec: &str) -> Result<RawSide, GitError> {
         match self.run_bytes(&["show", spec]) {
             Ok(bytes) if bytes.len() > SIDE_LIMIT => Ok(RawSide::TooLarge),
@@ -2455,6 +2469,40 @@ mod tests {
         let cached = repo.run(&["diff", "--cached"]).unwrap();
         assert!(!cached.contains("+line two"));
         assert!(cached.contains("+line eighteen"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn applying_a_hunk_patch_undoes_a_revert() {
+        let Some((dir, repo)) = temp_repo("apply-hunk-patch") else {
+            return;
+        };
+        let base = numbered(10);
+        std::fs::write(dir.join("a.txt"), &base).unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.commit("base").unwrap();
+        let changed = base.replace("line 2\n", "line two\n");
+        std::fs::write(dir.join("a.txt"), &changed).unwrap();
+
+        // Working tree: revert, then apply the same hunk forward to undo it.
+        let diff = repo.file_diff("a.txt", None, false).unwrap();
+        let patch = diff.patch_for_hunk(&diff.hunks[0]).unwrap();
+        repo.revert_worktree_hunk(&diff, &diff.hunks[0]).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), base);
+        repo.apply_worktree_patch(&patch).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            changed
+        );
+
+        // Index: same round trip against the staged side.
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        let diff = repo.file_diff("a.txt", None, true).unwrap();
+        let patch = diff.patch_for_hunk(&diff.hunks[0]).unwrap();
+        repo.revert_index_hunk(&diff, &diff.hunks[0]).unwrap();
+        assert!(!repo.run(&["diff", "--cached"]).unwrap().contains("+line two"));
+        repo.apply_index_patch(&patch).unwrap();
+        assert!(repo.run(&["diff", "--cached"]).unwrap().contains("+line two"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

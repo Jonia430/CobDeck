@@ -214,6 +214,24 @@ struct DiffView {
     working_text: String,
 }
 
+/// The last hunk revert in a diff tab, kept so it can be undone. A revert
+/// reloads the diff and replaces its `DiffView`, so this record cannot live
+/// inside the view; it is matched by path and side instead.
+struct DiffRevertUndo {
+    path: String,
+    staged: bool,
+    /// Forward patch for the reverted hunk: applying it restores the change.
+    patch: String,
+    /// Remote repository when the revert ran over SSH.
+    remote: Option<RemoteGit>,
+}
+
+impl DiffRevertUndo {
+    fn matches(&self, path: &str, staged: bool) -> bool {
+        self.path == path && self.staged == staged
+    }
+}
+
 /// Editable working-tree side of an unstaged diff.
 struct DiffWorkingFile {
     text: String,
@@ -1547,6 +1565,9 @@ pub struct CobDeckApp {
     editor_focus: gpui::FocusHandle,
     /// Scroll state of the virtualized side-by-side diff row list.
     diff_scroll: UniformListScrollHandle,
+    /// The last hunk revert, so a diff tab can undo it. `load_diff` replaces
+    /// the whole `DiffView`, so this record lives on the app instead.
+    diff_revert_undo: Option<DiffRevertUndo>,
     /// Scroll state of the virtualized plain-text editor line list.
     editor_lines_scroll: UniformListScrollHandle,
     /// Scroll state of the virtualized SEARCH result list.
@@ -1781,6 +1802,7 @@ impl CobDeckApp {
             nav: NavigationHistory::default(),
             editor_focus,
             diff_scroll,
+            diff_revert_undo: None,
             editor_lines_scroll,
             search_scroll,
             preview_scroll,
