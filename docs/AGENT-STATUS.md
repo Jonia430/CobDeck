@@ -131,6 +131,8 @@ echo $$; ps -axo pid,ppid,args 2>/dev/null || ps -eo pid,ppid,args || ps -A -o p
 
 ## 下一步计划
 
+> 2026-10-31 阶段二启动：P3 真实 Agent UI 验证优先，其余顺序见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) 的 S1–S7。
+
 ### P1 本地 ConPTY 进程归属（已完成，2026-10-29）
 
 - 已从 `portable-pty` 取得 shell 子进程 PID，由独立监听线程每 750ms 扫描后代；Windows 用 Toolhelp + `ProcessCommandLineInformation`，Linux 用 `/proc`。

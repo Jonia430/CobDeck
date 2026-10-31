@@ -5,6 +5,8 @@
 > **优先级（2026-10-30 调整）**：**阶段一 = VS Code 对齐（功能 + 渲染性能）**，按下方 A1–A5 顺序推进；**阶段二 = shell / 终端 / Agent 打磨**（P3 真实 UI 验证、P7 剩余、P8）。Agent 归属、SSH 远端探测和诊断入口已完成并冻结，不在阶段一继续扩展。
 >
 > **2026-10-31 收口**：A1 已验收，A2 除多仓库/多根 workspace 外已完成；多仓库/多根、Search Editor、Entity 级渲染隔离均按产品决定**不做**。阶段一剩余只有真实窗口 60fps 基准；A3 的 diff 撤销与大文件/长行/图片边界已完成。
+>
+> **2026-10-31 阶段二启动**：shell / 终端 / Agent 打磨按下方 S1–S7 顺序推进，S1（真实 Agent UI 验证）优先。
 
 ## 2026-10-29 已修复
 
@@ -73,15 +75,17 @@
 
 ### 阶段二：shell / 终端 / Agent 打磨（阶段一完成后再排）
 
-- P3 真实 Agent UI 验证（审批框、transcript viewer、窄窗口换行、`/btw`）；
-- P7 更多 agent 清单（aider/crush/goose）与缺失区域（`osc_progress`、`prompt_box_body`、prompt marker）；
-- 远端边缘环境（BusyBox `ps`、容器内 sshd、fish 登录 shell）；
-- P8 ConPTY no-pull 取舍（patch/vendor `alacritty_terminal` 或接受已知偏差）。
+阶段一已收口（只剩真实窗口 60fps 基准，不阻塞）。阶段二按以下顺序推进，每项完成时保持 `cargo test --workspace` 全绿并更新 [AGENT-STATUS.md](AGENT-STATUS.md) 的验证记录：
 
-### 支撑性工作（穿插）
+1. **S1 真实 Agent UI 验证（P3，最高优先级）**：先 Claude Code，再 Codex，再 Gemini / OpenCode / Cursor / Amp。逐项核对审批框、transcript viewer、窄窗口换行、`/btw`、启动与退出清徽标；用命令面板 **Explain agent state** 观察命中规则、可见证据和判定层。误报/漏报固化为 `cob-agent::detect` 的合成屏幕测试，并记录到 AGENT-STATUS.md。
+2. **S2 屏幕清单缺失区域（P4，由 S1 结论驱动）**：`osc_progress`（OSC 9;4）、`prompt_box_body`、`after_last_prompt_marker` / `before_current_prompt_marker`、`last_non_empty_above_prompt_box`。目前用 `whole_recent` / `bottom_non_empty_lines` 近似；只有 S1 证明近似会误判时才实现，避免为对齐而过度设计。
+3. **S3 更多 agent 清单（P4）**：aider / crush / goose。先在真实 UI 采集屏幕，再新增清单与合成测试；禁止直接照搬 Herdr 的 TOML 而不验证。
+4. **S4 远端边缘环境**：BusyBox `ps`（字段/列差异）、容器内 sshd（进程树布局不同）、fish 登录 shell（`$$` 不可用）。产物是 `identify_agent_from_ps` 的合成输入测试、`probe_agent` 的安全降级，以及可选的真实主机 e2e。
+5. **S5 ConPTY vs SSH 语义（P8，决策项）**：默认按“接受与 Ghostty 的已知偏差”收口并写清文档；只有出现明确用户影响时才 patch/vendor `alacritty_terminal` 暴露 `resize_pull_scrollback`。
+6. **S6 支撑：FilesService 统一 Local/Remote（P0）**：统一 list/stat/read/write 与 create/rename/delete/copy，迁移 FILES、搜索、编辑器保存，删除分散的 `LocalFs`/`RemoteFs` 分支。它是 S7 的前置。
+7. **S7 SFTP 拖拽上传/下载（PRODUCT 3.2，未排期）**：上传先行（资源管理器 → 远程目录行，悬停目录即目标），下载随后（远程文件拖出到资源管理器/桌面）；覆盖重名/覆盖确认、进度、取消、单文件失败不阻断、断线/权限错误可见、临时文件清理。Windows 优先，复用现有 SSH/SFTP 与 OLE / `CF_HDROP`。
 
-- `FilesService` 统一 Local/Remote：与 A1/A3 并行，避免继续扩散 `LocalFs`/`RemoteFs` 分支；
-- `app.rs` 拆分：A4 前置必做。
+穿插验证项（不阻塞阶段二功能）：真实窗口 60fps 基准、100k 文件大仓库实测、把 PowerShell 冒烟流程产品化为 `scripts/` 下的 smoke 脚本。
 
 ## P0：跨层基础
 
