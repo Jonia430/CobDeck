@@ -874,7 +874,12 @@ mod tests {
         tracker.feed(b"booting", 1000);
 
         tracker.observe_screen(
-            &screen(&["Do you want to proceed?", "❯ 1. Yes", "  2. No"]),
+            &screen(&[
+                "Do you want to proceed?",
+                "❯ 1. Yes",
+                "  2. No",
+                "esc to cancel · tab to amend",
+            ]),
             1100,
         );
         assert_eq!(tracker.snapshot().status, SessionStatus::Blocked);
@@ -889,7 +894,12 @@ mod tests {
         tracker.set_agent(Some(claude_agent()), None);
         tracker.feed(b"booting", 1000);
         tracker.observe_screen(
-            &screen(&["Do you want to proceed?", "❯ 1. Yes", "  2. No"]),
+            &screen(&[
+                "Do you want to proceed?",
+                "❯ 1. Yes",
+                "  2. No",
+                "esc to cancel · tab to amend",
+            ]),
             1100,
         );
         let meta = tracker.snapshot();
@@ -907,7 +917,12 @@ mod tests {
         tracker.set_agent(Some(claude_agent()), None);
         tracker.feed(b"booting", 1000);
         tracker.observe_screen(
-            &screen(&["Do you want to proceed?", "❯ 1. Yes", "  2. No"]),
+            &screen(&[
+                "Do you want to proceed?",
+                "❯ 1. Yes",
+                "  2. No",
+                "esc to cancel · tab to amend",
+            ]),
             1100,
         );
         tracker.feed(b"\x1b]7501;{\"state\":\"working\"}\x07", 1200);
@@ -928,7 +943,12 @@ mod tests {
         tracker.set_agent(Some(claude_agent()), None);
         tracker.feed(b"booting", 1000);
         tracker.observe_screen(
-            &screen(&["Do you want to proceed?", "❯ 1. Yes", "  2. No"]),
+            &screen(&[
+                "Do you want to proceed?",
+                "❯ 1. Yes",
+                "  2. No",
+                "esc to cancel · tab to amend",
+            ]),
             1100,
         );
         // A different blocked rule keeps the status but changes the evidence.
@@ -966,7 +986,12 @@ mod tests {
         tracker.set_agent(Some(claude_agent()), None);
         tracker.feed(b"booting", 1000);
         tracker.observe_screen(
-            &screen(&["Do you want to proceed?", "❯ 1. Yes", "  2. No"]),
+            &screen(&[
+                "Do you want to proceed?",
+                "❯ 1. Yes",
+                "  2. No",
+                "esc to cancel · tab to amend",
+            ]),
             1100,
         );
         assert_eq!(tracker.snapshot().status, SessionStatus::Blocked);

@@ -6,7 +6,7 @@
 >
 > **2026-10-31 收口**：A1 已验收，A2 除多仓库/多根 workspace 外已完成；多仓库/多根、Search Editor、Entity 级渲染隔离均按产品决定**不做**。阶段一剩余只有真实窗口 60fps 基准；A3 的 diff 撤销与大文件/长行/图片边界已完成。
 >
-> **2026-10-31 阶段二启动**：shell / 终端 / Agent 打磨按下方 S1–S7 顺序推进，S1（真实 Agent UI 验证）优先。
+> **2026-10-31 阶段二启动**：shell / 终端 / Agent 打磨按下方 S1–S7 顺序推进，S1（真实 Agent UI 验证）优先；S1 的 Claude Code 部分已完成，其余 agent 待安装后继续。
 
 ## 2026-10-29 已修复
 
@@ -45,7 +45,9 @@
 - stash 内容查看：点击 GIT 面板的储藏行打开只读统一 diff（与提交历史同样的 `git show` 视图）；本地走 `cob-git::stash_diff`（`--include-untracked`，旧版 Git 自动降级），远程走 `git -C ... stash show`。apply / pop / drop 按钮各自阻止事件冒泡，避免顺带打开 diff。新增 `stash_diff_shows_tracked_and_untracked_changes` 单测。
 - 帧预算基准入口：`FrameBudget` 现在在 release 构建里也能通过 `COBDECK_FRAME_BUDGET=1`（配合 `RUST_LOG=debug`）输出构造耗时摘要，供真实窗口 60fps 基准使用；仍只覆盖构造阶段。
 - 编辑器标签栏（2026-10-31）：标签右键菜单按 VS Code 补齐——**关闭标签 / 关闭其他 / 关闭右侧 / 关闭左侧 / 关闭已保存 / 全部关闭**，以及 **复制路径 / 复制相对路径 / 在文件树中显示 / 固定预览标签**（按路径定位，关闭前自动落盘，保存失败会保留该标签；diff 标签解析到其源文件，远程路径使用远端根，commit 等生成视图禁用路径操作）；移除 FILES 顶部 OPEN EDITORS 列表和“全部保存 / 全部关闭”入口（默认 350ms 自动保存已覆盖保存需求）；标签行改为横向滚动容器，鼠标滚轮上下滚动即左右移动标签，最右侧 `▾` 打开已打开文件列表（dirty 圆点、当前项打勾），点击直接切换并自动滚动到该标签。关闭范围是纯函数 `editor_close_targets`，带单测。
-- `cargo test --workspace`：346 通过、0 失败、2 ignored（2026-10-31，含本次新增的删除结果、行索引、patch 往返、图片头、stash diff 与标签关闭范围单测）。
+- S1 真实 Agent UI 验证（Claude Code 部分，2026-10-31）：新增 opt-in 采集器 `crates/cob-session/tests/agent_ui_capture.rs`，在 ConPTY 中启动 PowerShell → `claude`，按场景驱动键盘并记录可见屏幕 + `SessionMeta` 判定层 + `detect()` 结果（产物在 `crates/cob-session/target/agent-ui/`，不入库；`COBDECK_AGENT_UI_CAPTURE=1 cargo test -p cob-session --test agent_ui_capture -- --ignored --nocapture`）。实测 Claude Code 2.1.316 后修正三处：审批框按工具措辞（“Do you want to create …?”）改用 `permission_prompt`（原先只靠 `amend_hint` 兜底）、首启目录信任对话框新增 `workspace_trust`、`/btw` 覆盖层改为整屏匹配的 `Skip` 规则（短答案不再卡 Working，长答案不再提前 Idle）。新增 4 个合成屏幕测试；证据与逐场景结论见 [AGENT-STATUS.md](AGENT-STATUS.md)。Codex / Gemini / OpenCode / Cursor / Amp 未安装，仍未实测。
+- S5 决定（2026-10-31）：ConPTY 与 SSH 继续共用同一 VT 语义，接受与 Ghostty 的已知偏差（`alacritty_terminal 0.26` 无 `resize_pull_scrollback` 开关），不 patch/vendor 依赖；原因与 resize 测试契约见 [RESIZE.md](RESIZE.md)。S2 经 S1 结论确认暂不需要新增 `prompt_box_body` / prompt marker / `osc_progress` 区域（S1 只发现 `/btw` 的区域近似问题，已用整屏规则修正）。
+- `cargo test --workspace`：350 通过、0 失败、3 ignored（2026-10-31，含 S1 新增的 4 个屏幕规则单测与 1 个 opt-in 采集器）。
 - 阶段一收口（2026-10-31）：A1 已验收；A2 的多仓库/多根 workspace、A3 的 Search Editor、A4 的 Entity 级渲染隔离均决定不做；A3 的 diff 撤销与大文件/长行/图片边界已完成；阶段一只剩真实窗口 60fps 基准。
 
 ## 执行顺序（2026-10-30）
@@ -79,10 +81,13 @@
 阶段一已收口（只剩真实窗口 60fps 基准，不阻塞）。阶段二按以下顺序推进，每项完成时保持 `cargo test --workspace` 全绿并更新 [AGENT-STATUS.md](AGENT-STATUS.md) 的验证记录：
 
 1. **S1 真实 Agent UI 验证（P3，最高优先级）**：先 Claude Code，再 Codex，再 Gemini / OpenCode / Cursor / Amp。逐项核对审批框、transcript viewer、窄窗口换行、`/btw`、启动与退出清徽标；用命令面板 **Explain agent state** 观察命中规则、可见证据和判定层。误报/漏报固化为 `cob-agent::detect` 的合成屏幕测试，并记录到 AGENT-STATUS.md。
+   - Claude Code（2.1.316）已完成（2026-10-31）：采集器、逐场景结论与三处规则修正见 [AGENT-STATUS.md](AGENT-STATUS.md)。其余 agent 待安装后沿用 `agent_ui_capture.rs` 逐项核对。
 2. **S2 屏幕清单缺失区域（P4，由 S1 结论驱动）**：`osc_progress`（OSC 9;4）、`prompt_box_body`、`after_last_prompt_marker` / `before_current_prompt_marker`、`last_non_empty_above_prompt_box`。目前用 `whole_recent` / `bottom_non_empty_lines` 近似；只有 S1 证明近似会误判时才实现，避免为对齐而过度设计。
+   - 2026-10-31：S1 只发现 `/btw` 的 `bottom_non_empty_lines` 近似问题，已改用整屏匹配修正；暂无证据表明需要新增这些区域，保持不实现。
 3. **S3 更多 agent 清单（P4）**：aider / crush / goose。先在真实 UI 采集屏幕，再新增清单与合成测试；禁止直接照搬 Herdr 的 TOML 而不验证。
 4. **S4 远端边缘环境**：BusyBox `ps`（字段/列差异）、容器内 sshd（进程树布局不同）、fish 登录 shell（`$$` 不可用）。产物是 `identify_agent_from_ps` 的合成输入测试、`probe_agent` 的安全降级，以及可选的真实主机 e2e。
 5. **S5 ConPTY vs SSH 语义（P8，决策项）**：默认按“接受与 Ghostty 的已知偏差”收口并写清文档；只有出现明确用户影响时才 patch/vendor `alacritty_terminal` 暴露 `resize_pull_scrollback`。
+   - 2026-10-31 决定：接受已知偏差，不 fork/patch 依赖；原因、现状与 resize 测试契约见 [RESIZE.md](RESIZE.md)。出现明确用户影响时再评估。
 6. **S6 支撑：FilesService 统一 Local/Remote（P0）**：统一 list/stat/read/write 与 create/rename/delete/copy，迁移 FILES、搜索、编辑器保存，删除分散的 `LocalFs`/`RemoteFs` 分支。它是 S7 的前置。
 7. **S7 SFTP 拖拽上传/下载（PRODUCT 3.2，未排期）**：上传先行（资源管理器 → 远程目录行，悬停目录即目标），下载随后（远程文件拖出到资源管理器/桌面）；覆盖重名/覆盖确认、进度、取消、单文件失败不阻断、断线/权限错误可见、临时文件清理。Windows 优先，复用现有 SSH/SFTP 与 OLE / `CF_HDROP`。
 
@@ -186,7 +191,8 @@
 - [x] **SSH 远端进程归属**（P2，2026-10-29）：`SshControl::probe_agent` 在 exec 通道执行 `echo $$; ps -axo/-eo/-A -o …`，用 exec shell 的父进程（连接 sshd）作为根，交互 shell 是它的另一个子进程；`cob-agent::identify_agent_from_ps` 复用本地匹配规则，`Unavailable` 不清除徽标。桌面每 2 秒探测一次，pane 关闭后由 `Weak` 自动停止。详见 [AGENT-STATUS.md](AGENT-STATUS.md) P2。
 - [x] **状态诊断入口**（P3，2026-10-29）：`SessionMeta.diagnostics` 暴露屏幕清单与否、命中规则、`visible_*`、集成上报状态/年龄和判定层；命令面板新增 **Explain agent state** 只读弹窗，展示 agent 来源（builtin/user/process）与上述证据。
 - [x] **真实 SSH 主机验证**（P3，2026-10-29）：Alibaba Cloud Linux 8 + OpenSSH + procps-ng 3.3.15 上验证了 `Snapshot(None)` 基线、改名 `claude` 进程的 `Direct` 归属和退出后清除；固化为 `crates/cob-ssh/tests/remote_probe_e2e.rs`（opt-in，凭据只从环境变量读取）。BusyBox/容器/fish 仍待测。
-- [ ] **真实 Agent UI 验证**（P3，下一优先级）：用真实 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 逐条核对规则（审批框、transcript viewer、窄窗口换行、`/btw`）；把误报/漏报固化为合成屏幕测试。
+- [x] **真实 Agent UI 验证（Claude Code 部分）**（P3，2026-10-31）：Claude Code 2.1.316 逐条核对审批框、transcript viewer、窄窗口换行、`/btw`、启动与退出清徽标；修正 `permission_prompt`、新增 `workspace_trust`、把 `/btw` 改为 `Skip`，并固化 4 个合成屏幕测试。证据见 [AGENT-STATUS.md](AGENT-STATUS.md)。
+- [ ] **真实 Agent UI 验证（其余 agent）**：Codex / Gemini / OpenCode / Cursor / Amp 仍未实测（当前开发机未安装），沿用 `agent_ui_capture.rs` 的采集流程。
 - [ ] **更多 agent 的屏幕清单**：当前内置 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp；`aider`/`crush`/`goose` 等仍用通用启发式。继续移植 Herdr 的对应 TOML 前需按真实 UI 验证，避免误报 blocked。`osc_progress` 区域和 `prompt_box_body`/prompt marker 区域尚未实现。
 - [x] 文件内容全屏：已支持（PRD P2 已完成），保留验收。
 - [x] 本地布局/会话恢复：已支持 `layouts.json` / `workspace-state.json`，保留验收；跨设备同步按已确认架构不做。
@@ -199,7 +205,7 @@
 
 - [x] **DEC 2026 synchronized output**：`vte 0.15` 本身会在 `CSI ? 2026 h/l` 之间缓冲字节，网格不会出现半帧；本次补齐宿主侧超时（`Terminal::flush_sync_if_expired` 由 actor tick 调用，等价于 alacritty event loop 的 `stop_sync`），并在会话结束时冲刷残余同步块，避免程序不发 `l` 时输出永久滞留。测试覆盖完整块、跨 `feed` 拆分与超时冲刷。
 - [x] **soft-wrap reflow**：`alacritty_terminal` 的列宽 reflow 足够保留内容；新增 `soft_wrapped_content_survives_continuous_column_changes`，用 16 条 70 字符长行穿过 9 组宽度（8–90 列），每步断言拼接后的内容与原始内容完全一致。注意：缩窄列时若光标停在满行行尾，alacritty 会把该逻辑行的前半段推进 scrollback（`display_offset = 0` 时不在视口），内容不丢，属于 alacritty 的光标锚定行为，不另做补偿。
-- [ ] **ConPTY vs SSH 语义**：调查结论（2026-10-29）：`alacritty_terminal 0.26` 的 `Grid::grow_lines` 在增行时总是从 history 回拉（`from_history = min(history_size, lines_added)`），`Config` 没有 `resize_pull_scrollback` 开关，`Term::resize` 也不暴露该策略。因此在“不 fork/不 patch 依赖”的约束下无法实现 ConPTY 的 no-pull 语义；当前本地与 SSH 共用同一 VT 行为；actor 侧已用 `stream_resize_keeps_output_ordered_and_updates_dimensions`（SSH）和 `conpty_resize_updates_dimensions_and_keeps_the_prompt`（Windows 本地 ConPTY，缩/放后 prompt 不丢）验证 resize 与输出同队列、尺寸正确。需要真正区分时，只能 patch/vendor `alacritty_terminal` 给 `Config` 加开关，或接受与 Ghostty 的已知偏差。
+- [x] **ConPTY vs SSH 语义（2026-10-31 决定接受已知偏差）**：调查结论（2026-10-29）：`alacritty_terminal 0.26` 的 `Grid::grow_lines` 在增行时总是从 history 回拉（`from_history = min(history_size, lines_added)`），`Config` 没有 `resize_pull_scrollback` 开关，`Term::resize` 也不暴露该策略。因此在“不 fork/不 patch 依赖”的约束下无法实现 ConPTY 的 no-pull 语义；当前本地与 SSH 共用同一 VT 行为；actor 侧已用 `stream_resize_keeps_output_ordered_and_updates_dimensions`（SSH）和 `conpty_resize_updates_dimensions_and_keeps_the_prompt`（Windows 本地 ConPTY，缩/放后 prompt 不丢）验证 resize 与输出同队列、尺寸正确。按 S5 决定：接受与 Ghostty 的已知偏差（[RESIZE.md](RESIZE.md) 已写明），不 patch/vendor；只有出现明确用户影响时才重新评估。
 - [x] **回归**：在现有「编号 token 恰好一次」之外，新增 `synchronized_status_repaint_and_flood_survive_resizes`（同步块/CUP 状态栏 + 8 组宽度 + 每轮 60 行输出，token 恰好一次、同步块不提前上屏）与 `tui_scroll_region_output_never_duplicates`（DECSTBM 滚动区 + 状态栏 + 连续列宽，断言不重复）；不断言与 Ghostty 像素级一致。
 
 ## 待排期：SFTP 拖拽上传/下载（2026-10-30 记录，未实现）

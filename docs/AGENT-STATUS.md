@@ -1,6 +1,6 @@
 # Agent 状态检测（Herdr 对齐）
 
-更新于 2026-10-29。实现位置：`crates/cob-agent/src/detect.rs`、`crates/cob-agent/src/process.rs`（进程树归属与 `ps` 解析）、`crates/cob-agent/src/status.rs`、`crates/cob-session/src/process.rs`（本地平台枚举与监听线程）、`crates/cob-session/src/actor.rs`、`crates/cob-ssh/src/lib.rs`（远端探测）、`apps/desktop/src/app.rs`（远端监听循环）。待办汇总见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) P7。
+更新于 2026-10-31。实现位置：`crates/cob-agent/src/detect.rs`、`crates/cob-agent/src/process.rs`（进程树归属与 `ps` 解析）、`crates/cob-agent/src/status.rs`、`crates/cob-session/src/process.rs`（本地平台枚举与监听线程）、`crates/cob-session/src/actor.rs`、`crates/cob-session/tests/agent_ui_capture.rs`（S1 真实 UI 采集器）、`crates/cob-ssh/src/lib.rs`（远端探测）、`apps/desktop/src/app.rs`（远端监听循环）。待办汇总见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) P7。
 
 参考实现：Herdr v0.9.5（Apache-2.0）的 `src/detect/manifest.rs`、`src/detect/mod.rs`、`src/pane/agent_detection.rs`、`src/detect/manifests/*.toml`。本项目的规则是按这些清单重写的子集，不是原样复制；语义（大小写、门结构、优先级、回退）已按源码对齐。
 
@@ -96,7 +96,7 @@ echo $$; ps -axo pid,ppid,args 2>/dev/null || ps -eo pid,ppid,args || ps -A -o p
 
 | Agent | 清单 | working | blocked | idle | 备注 |
 | --- | --- | --- | --- | --- | --- |
-| Claude Code | ✅ | ✅ | ✅ | ✅ | 含 MCP elicitation、dynamic workflow、/btw overlay |
+| Claude Code | ✅ | ✅ | ✅ | ✅ | 2.1.316 实测（S1）；含 MCP elicitation、dynamic workflow、/btw overlay |
 | Codex | ✅ | ✅ | ✅ | ✅ | 含 trust directory、startup update、弱 blocker |
 | Gemini | ✅ | ✅ | ✅ | 回退 | 规则来自 Herdr v0.9.5 |
 | OpenCode | ✅ | ✅ | ✅ | 回退 | 含进度条 working |
@@ -120,9 +120,40 @@ echo $$; ps -axo pid,ppid,args 2>/dev/null || ps -eo pid,ppid,args || ps -A -o p
 
 测试：`diagnostics_explain_a_screen_rule`、`diagnostics_explain_the_visible_blocker_override`、`diagnostics_explain_the_generic_heuristic`。
 
+## 真实 Claude Code UI 验证（S1，2026-10-31）
+
+方法：新增 opt-in 采集器 `crates/cob-session/tests/agent_ui_capture.rs`，用 `spawn_local` 在 ConPTY 里启动 PowerShell，再按用户方式输入 `claude`；按场景驱动键盘（Enter、Esc、Ctrl+O、resize、`/exit`），记录每一幕的可见屏幕、`SessionMeta` 判定层和 `detect()` 结果，写到 `crates/cob-session/target/agent-ui/<stamp>/`（构建产物，不入库）。默认 ignored，且需显式开启：
+
+```text
+COBDECK_AGENT_UI_CAPTURE=1 cargo test -p cob-session --test agent_ui_capture -- --ignored --nocapture
+```
+
+环境：Claude Code 2.1.316（Windows 11、ConPTY、100×32，窄屏 40×32）。审批框用 `--permission-mode manual` 加会话级 `permissions.ask` 强制显示（用户自己的 allow 规则会直接放行）；采集器会清除嵌套会话标记 `CLAUDECODE` / `CLAUDE_CODE_CHILD_SESSION`。
+
+| 场景 | 真实屏幕证据 | 修正前判定 | 现在判定 |
+| --- | --- | --- | --- |
+| 首次进入目录 | “Quick safety check: …” + 编号选项 + Enter/Esc | `blocked_form` | `workspace_trust`（Blocked） |
+| 空闲输入框 | `❯` + 分隔线 + 模式页脚 | `prompt_idle`（正确） | 不变 |
+| 生成中 | 标题 `◐ Claude Code` + “· Processing…” + “esc to interrupt” | `osc_title_working`（正确） | 不变 |
+| 写入审批 | “Do you want to create …?” + `1. Yes` / `3. No` | 仅靠 `amend_hint`（“Tab to amend”）兜底 | `permission_prompt`（Blocked） |
+| Esc 取消审批 | “User rejected write …” | `prompt_idle`（正确） | 不变 |
+| Ctrl+O transcript | “Showing detailed transcript … ctrl+o to toggle” | `transcript_viewer`（Skip） | 不变 |
+| `/btw` 覆盖层（短/长答案） | `/btw …` + “Esc to close” | 短答案卡在 Working；长答案提前回到 Idle | `btw_overlay`（Skip） |
+| 窄屏 40 列 | 输入框与页脚换行 | `prompt_idle`（正确） | 不变 |
+| `/exit` | 回到 PowerShell 提示符 | 徽标清除（正确） | 不变 |
+
+修正：
+
+- `permission_prompt`：2.1 按工具措辞提问（“Do you want to create/run …?”），旧规则只认 “Do you want to proceed?”，真实审批框实际是被 `amend_hint` 判成 Blocked 的。现在匹配任意 “Do you want to …?” 问句（允许窄屏换行）+ 编号 Yes/No + “Esc to cancel”。
+- `workspace_trust`：首次进入目录的信任对话框原本落到通用 `blocked_form`；新增专用规则（Blocked），诊断里能直接看到是哪种阻塞。
+- `/btw` 覆盖层：原 `btw_overlay_working` 用 `Bottom(5)`，只在答案很短时命中——短答案答完后一直报 Working，长答案流式输出时 `/btw` 行滚出底部区域又错误回到 Idle。现在整屏匹配 `/btw` + “Esc to close”，状态为 `Skip`（保持上一状态）；覆盖层开着时不再把徽标钉在 Working。
+- 合成测试固化：`claude_blocked_permission_prompt_names_the_tool`、`claude_permission_prompt_survives_wrapping`、`claude_workspace_trust_prompt`、`claude_btw_overlay_keeps_the_previous_state`。
+
+未覆盖：Codex / Gemini / OpenCode / Cursor / Amp 未安装，未实测；MCP elicitation 与 dynamic workflow 弹窗无法在本地稳定触发，仍只有合成测试。采集环境里 Claude 写 `%LOCALAPPDATA%\Temp\claude` 被拒绝（沙箱/权限），只影响工具执行，不影响审批框、状态栏等 UI 判定。
+
 ## 已知缺口（按优先级）
 
-1. **真实 Agent UI 验证**：远端 `ps` 探测已在真实主机上验证（见 P2），但屏幕规则从 Herdr 清单重写，尚未在真实 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 上逐个核对误报。需要采集真实屏幕（含审批框、transcript viewer、窄窗口换行）后调整；诊断弹窗就是为这一步准备的观察工具。BusyBox `ps`、容器内 sshd、fish 登录 shell 仍未实测。
+1. **真实 Agent UI 验证**：Claude Code 2.1.316 已实测（见上）；Codex / Gemini / OpenCode / Cursor / Amp 仍未实测。远端 `ps` 探测已在真实主机上验证（见 P2），BusyBox `ps`、容器内 sshd、fish 登录 shell 仍未实测。
 2. **缺失区域**：`osc_progress`（OSC 9;4）、`prompt_box_body`、`after_last_prompt_marker` / `before_current_prompt_marker`、`last_non_empty_above_prompt_box` 未实现；相关规则目前用 `whole_recent` / `bottom_non_empty_lines` 近似。
 3. **清单加载**：规则内置在 Rust 中，没有 Herdr 的本地覆盖 / 远程清单更新 / `min_engine_version` 校验。需要时再实现 TOML 加载。
 4. **非 Windows 本地归属**：Linux 已按 `/proc` 实现；macOS 暂不枚举进程，退化为命令识别。
@@ -131,7 +162,7 @@ echo $$; ps -axo pid,ppid,args 2>/dev/null || ps -eo pid,ppid,args || ps -A -o p
 
 ## 下一步计划
 
-> 2026-10-31 阶段二启动：P3 真实 Agent UI 验证优先，其余顺序见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) 的 S1–S7。
+> 2026-10-31 阶段二启动：P3 真实 Agent UI 验证优先，其余顺序见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) 的 S1–S7。Claude Code 的 UI 核对已完成（见上文“真实 Claude Code UI 验证”），其余 agent 待安装后沿用同一采集器。
 
 ### P1 本地 ConPTY 进程归属（已完成，2026-10-29）
 
@@ -146,12 +177,13 @@ echo $$; ps -axo pid,ppid,args 2>/dev/null || ps -eo pid,ppid,args || ps -A -o p
 - 桌面端每个 SSH pane 每 2 秒探测一次，只清除自己发布过的 agent；pane 关闭后任务因 `Weak` 失效自动退出。
 - 证据：`cob-agent` 的远端快照单测（典型布局、无匹配、缺 `ps`、缺兄弟会话、其他登录会话隔离）；`cob-ssh` e2e 验证 `probe_agent` 在无进程信息的服务器上返回 `Unavailable`。真实远端主机验证并入 P3。
 
-### P3 诊断与真实 UI 验证（诊断入口已完成，验证待做）
+### P3 诊断与真实 UI 验证（Claude Code 已验证，其余 agent 待做）
 
 - [x] `SessionMeta.diagnostics`（`AgentDiagnostics` / `StatusReason`）+ 命令面板 **Explain agent state** 只读弹窗，见上文“状态诊断”。
-- [ ] 用真实 agent 逐条核对规则；优先验证审批框、transcript viewer、窄窗口换行、`/btw` 等边界。打开诊断弹窗即可看到命中规则、可见证据与判定层。
+- [x] 用真实 Claude Code 2.1.316 核对审批框、transcript viewer、窄窗口换行、`/btw`、启动与退出清徽标（2026-10-31，见上）。采集器直接读取 `SessionMeta` 的判定层与命中规则，等价于诊断弹窗的证据。
+- [ ] Codex / Gemini / OpenCode / Cursor / Amp 的同类核对；这些 CLI 在当前开发机上未安装。
 - [x] 在真实 SSH 主机上核对 P2 的 `ps` 探测（Alibaba Cloud Linux 8 + procps-ng，见 P2 的“真实主机验证”）；BusyBox `ps`、容器、fish 登录 shell 仍待测。
-- [ ] 把误报/漏报固化为合成屏幕测试（`detect.rs` 已有测试模式）。
+- [x] 把 Claude Code 的误报/漏报固化为合成屏幕测试（`detect.rs` 的 4 个新测试）。
 
 ### P4 清单扩展
 

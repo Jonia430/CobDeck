@@ -907,7 +907,9 @@ mod tests {
             "#d97757",
         )));
 
-        peer.output(b"\x1b[2J\x1b[HDo you want to proceed?\r\n\xe2\x9d\xaf 1. Yes\r\n  2. No");
+        peer.output(
+            b"\x1b[2J\x1b[HDo you want to proceed?\r\n\xe2\x9d\xaf 1. Yes\r\n  2. No\r\nEsc to cancel",
+        );
         assert!(
             wait_for_status(&handle, SessionStatus::Blocked, Duration::from_secs(2)),
             "permission prompt was not detected"

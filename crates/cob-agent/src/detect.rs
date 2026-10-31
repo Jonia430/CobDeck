@@ -329,6 +329,20 @@ static CLAUDE_RULES: &[Rule] = &[
             ]),
         ],
     ),
+    // First run in a directory: the folder-trust dialog. It also satisfies
+    // `blocked_form`, but naming it keeps the diagnostics specific.
+    rule(
+        "workspace_trust",
+        ScreenState::Blocked,
+        985,
+        Region::Whole,
+        VISIBLE_BLOCKER,
+        &[
+            Test::Regex(r"(?is)quick safety check[^?]{0,200}\?"),
+            Test::Contains("yes, i trust this folder"),
+            Test::Contains("enter to confirm"),
+        ],
+    ),
     rule(
         "blocked_form",
         ScreenState::Blocked,
@@ -343,15 +357,21 @@ static CLAUDE_RULES: &[Rule] = &[
             ]),
         ],
     ),
+    // The `/btw` overlay is a side question, not the main turn. Claude Code
+    // keeps the idle title while it streams and leaves the overlay open after
+    // the answer completes, so its mere presence says nothing about the main
+    // session. Treat it as an overlay (Skip) and keep the previous status.
+    // The region must be the whole screen: with a long answer the `/btw`
+    // prompt scrolls out of the bottom lines while the overlay is still open.
     rule(
-        "btw_overlay_working",
-        ScreenState::Working,
+        "btw_overlay",
+        ScreenState::Skip,
         975,
-        Region::Bottom(5),
-        VISIBLE_WORKING,
+        Region::Whole,
+        NOT_VISIBLE,
         &[
             Test::LineRegex(r"^\s*/btw(?:\s|$)"),
-            Test::LineRegex(r"(?i)esc to close\s*$"),
+            Test::Contains("esc to close"),
         ],
     ),
     rule(
@@ -372,6 +392,11 @@ static CLAUDE_RULES: &[Rule] = &[
             r"(?i)^\s*[*·✢✳✶✻✽]\s+waiting for [1-9]\d* background agents? to finish\s*$",
         )],
     ),
+    // Claude Code 2.1 words the approval question per tool ("Do you want to
+    // create X?", "Do you want to run Y?") instead of the older
+    // "Do you want to proceed?". The question can wrap at narrow widths, so
+    // match it across lines; numbered Yes/No options plus the Esc hint keep
+    // prose out.
     rule(
         "permission_prompt",
         ScreenState::Blocked,
@@ -379,12 +404,10 @@ static CLAUDE_RULES: &[Rule] = &[
         Region::Whole,
         VISIBLE_BLOCKER,
         &[
-            Test::Contains("do you want to proceed?"),
-            Test::Any(&[
-                Test::LineRegex(r"(?i)^[\s│┃]*❯?\s*1\.\s*yes\b"),
-                Test::LineRegex(r"(?i)^[\s│┃]*❯?\s*2\.\s*(yes|no)\b"),
-                Test::LineRegex(r"(?i)^[\s│┃]*❯?\s*3\.\s*no\b"),
-            ]),
+            Test::Regex(r"(?is)do you want to [^?]{0,160}\?"),
+            Test::LineRegex(r"(?i)^[\s│┃]*❯?\s*\d\.\s*yes\b"),
+            Test::LineRegex(r"(?i)^[\s│┃]*❯?\s*\d\.\s*no\b"),
+            Test::Contains("esc to cancel"),
         ],
     ),
     rule(
@@ -849,6 +872,141 @@ mod tests {
         .expect("a rule matches");
         assert_eq!(detection.state, ScreenState::Blocked);
         assert_eq!(detection.rule, "permission_prompt");
+    }
+
+    /// Captured from Claude Code 2.1.316: the tool-specific approval wording.
+    #[test]
+    fn claude_blocked_permission_prompt_names_the_tool() {
+        let detection = detect_claude(&[
+            "  194",
+            "  DONE",
+            "",
+            "❯ Use the Write tool to create a file named cobdeck-approval-test.txt containing hello.",
+            "",
+            "  Thought for 1s (ctrl+o to expand)",
+            "",
+            "● Write(cobdeck-approval-test.txt)",
+            "",
+            "────────────────────────────────────────────────────────────────────────────────────────",
+            " Create file",
+            " cobdeck-approval-test.txt",
+            "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+            "  1 hello",
+            "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+            " Do you want to create cobdeck-approval-test.txt?",
+            " ❯ 1. Yes",
+            "   2. Yes, and switch to accept edits (auto-approve file edits and common file commands) for this",
+            "      session (shift+tab)",
+            "   3. No",
+            "",
+            " Esc to cancel · Tab to amend",
+        ])
+        .expect("a rule matches");
+        assert_eq!(detection.state, ScreenState::Blocked);
+        assert_eq!(detection.rule, "permission_prompt");
+        assert!(detection.visible_blocker);
+    }
+
+    /// The question wraps at narrow widths; the rule must still match.
+    #[test]
+    fn claude_permission_prompt_survives_wrapping() {
+        let detection = detect_claude(&[
+            " Do you want to create",
+            " cobdeck-approval-test.txt?",
+            " ❯ 1. Yes",
+            "   2. Yes, and switch to accept edits",
+            "   3. No",
+            " Esc to cancel · Tab to amend",
+        ])
+        .expect("a rule matches");
+        assert_eq!(detection.state, ScreenState::Blocked);
+        assert_eq!(detection.rule, "permission_prompt");
+    }
+
+    /// Captured from Claude Code 2.1.316 on first launch in a directory.
+    #[test]
+    fn claude_workspace_trust_prompt() {
+        let detection = detect_claude(&[
+            "",
+            "────────────────────────────────────────────────────────────────────────────────────────",
+            " Accessing workspace:",
+            "",
+            " C:\\Users\\user",
+            "",
+            " Quick safety check: Is this a project you created or one you trust? (Like your own code, a",
+            " well-known open source project, or work from your team). If not, take a moment to review what's in",
+            " this folder first.",
+            "",
+            " Claude Code'll be able to read, edit, and execute files here.",
+            "",
+            " ❯ No, exit",
+            "   Yes, I trust this folder",
+            "",
+            " Enter to confirm · Esc to cancel",
+        ])
+        .expect("a rule matches");
+        assert_eq!(detection.state, ScreenState::Blocked);
+        assert_eq!(detection.rule, "workspace_trust");
+        assert!(detection.visible_blocker);
+    }
+
+    /// Captured from Claude Code 2.1.316: `/btw` keeps the idle title while it
+    /// streams and the overlay stays open after the answer. A long answer
+    /// scrolls the `/btw` line out of the bottom region, so this also guards
+    /// the region change.
+    #[test]
+    fn claude_btw_overlay_keeps_the_previous_state() {
+        let detection = detect_claude(&[
+            "● OK",
+            "",
+            "✻ Crunched for 0s · done 13:49",
+            "",
+            "❯ /btw count slowly from 1 to 30, one number per line",
+            "",
+            "  /btw count slowly from 1 to 30, one number per line",
+            "",
+            "    1",
+            "    2",
+            "    3",
+            "    4",
+            "    5",
+            "    6",
+            "    7",
+            "    8",
+            "    9",
+            "    10",
+            "    11",
+            "    12",
+            "    13",
+            "    14",
+            "    15",
+            "    16",
+            "    17",
+            "    18",
+            "    19",
+            "    20",
+            "    21",
+            "",
+            "  ↑/↓ to scroll · c to copy · f to fork · Esc to close",
+        ])
+        .expect("a rule matches");
+        assert_eq!(detection.state, ScreenState::Skip);
+        assert_eq!(detection.rule, "btw_overlay");
+        assert!(!detection.visible_working);
+
+        // The short-answer variant used to report Working until the overlay
+        // was closed, which pinned the badge in the wrong state.
+        let short = detect_claude(&[
+            "❯ /btw what is 2+2?",
+            "",
+            "  /btw what is 2+2?",
+            "",
+            "    4",
+            "",
+            "  ↑/↓ to scroll · c to copy · f to fork · Esc to close",
+        ])
+        .expect("a rule matches");
+        assert_eq!(short.state, ScreenState::Skip);
     }
 
     #[test]
