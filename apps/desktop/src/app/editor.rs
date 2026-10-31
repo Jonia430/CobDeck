@@ -1066,6 +1066,123 @@ impl CobDeckApp {
         cx.notify();
     }
 
+    /// Open a read-only unified diff of one stash entry, the same way the
+    /// commit history renders `git show`.
+    pub(super) fn open_stash(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.remember_position(&NavPosition {
+            path: format!("stash: {index}"),
+            line: 0,
+            column: 0,
+        });
+        let name = self
+            .git_stashes
+            .iter()
+            .find(|stash| stash.index == index)
+            .map(|stash| stash.name.clone())
+            .unwrap_or_default();
+        let label = if name.is_empty() {
+            format!("stash@{{{index}}}")
+        } else {
+            format!("stash@{{{index}}}: {name}")
+        };
+        if let Some(remote) = self.remote_git.clone() {
+            let reference = format!("stash@{{{index}}}");
+            let command = format!(
+                "git -C {} stash show --patch --include-untracked --no-color {}",
+                shq(&remote.root),
+                shq(&reference)
+            );
+            let fallback = format!(
+                "git -C {} stash show --patch --no-color {}",
+                shq(&remote.root),
+                shq(&reference)
+            );
+            let label_for_task = label.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let mut result = remote
+                    .control
+                    .exec(&command, Duration::from_secs(15), 2 * 1024 * 1024)
+                    .await;
+                // Git older than 2.32 rejects --include-untracked.
+                let needs_fallback = match &result {
+                    Ok(output) => {
+                        !output.stderr.is_empty()
+                            && (output.stderr_text().contains("unknown option")
+                                || output.stderr_text().contains("usage:"))
+                    }
+                    Err(_) => false,
+                };
+                if needs_fallback {
+                    result = remote
+                        .control
+                        .exec(&fallback, Duration::from_secs(15), 2 * 1024 * 1024)
+                        .await;
+                }
+                let _ = tx.send(result).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(output) => {
+                            let binary = output.stdout.iter().any(|byte| *byte == 0);
+                            let text = output.stdout_text();
+                            this.set_active_file(
+                                OpenFile::from_diff(
+                                    &label_for_task,
+                                    GitDiff {
+                                        path: label_for_task.clone(),
+                                        staged: false,
+                                        text,
+                                        binary,
+                                        truncated: output.truncated,
+                                    },
+                                ),
+                                false,
+                                cx,
+                            );
+                            this.focus_editor_pending = true;
+                        }
+                        Err(error) => this.git_error = Some(format!("{error:#}")),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        let Some(repo) = self.git.as_ref() else {
+            self.git_error = Some("not a git repository".to_string());
+            cx.notify();
+            return;
+        };
+        match repo.stash_diff(index) {
+            Ok(text) => {
+                let binary = text.as_bytes().contains(&0);
+                self.set_active_file(
+                    OpenFile::from_diff(
+                        &label,
+                        GitDiff {
+                            path: label.clone(),
+                            staged: false,
+                            text,
+                            binary,
+                            truncated: false,
+                        },
+                    ),
+                    false,
+                    cx,
+                );
+                self.focus_editor_pending = true;
+            }
+            Err(error) => self.git_error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
     pub(super) fn open_at(
         &mut self,
         path: &str,

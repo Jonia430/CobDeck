@@ -1002,7 +1002,7 @@ pub struct SearchMatch {
 - [ ] `app.rs` 拆分。
 - [x] Settings 分组：`explorer.*`、`editor.*`、`search.*`、`scm.*`，全部带 serde 默认与 clamp，旧 `settings.json` 可直接加载；Settings → General 暴露常用开关。
 - [x] `cob-fs`：`stat`、`TextEncoding`（UTF-8/BOM/UTF-16LE/BE）、`LineEnding`（LF/CRLF/CR）、`write_file_encoded`；`cob-remote` 同步补齐编码/EOL、etag 写前置校验、递归 `copy`、递归 `delete`、`stat` 与 settings exclude。
-- [x] SCM：smart commit、amend/signoff、消息校验、分支创建/删除/publish、ours/theirs 冲突解决、stash 列表/apply/pop/drop、未跟踪文件丢弃到回收站；`GitStatus` 增加 upstream 与 merge/rebase/cherry-pick 状态。Action Button 曾按 VS Code 实现，2026-10-30 按产品决定移除（与提交按钮重复），Sync / Publish / Continue 并入提交下拉菜单。
+- [x] SCM：smart commit、amend/signoff、消息校验、分支创建/删除/publish、ours/theirs 冲突解决、stash 列表/apply/pop/drop、点击储藏行查看其完整 diff（2026-10-31）、未跟踪文件丢弃到回收站；`GitStatus` 增加 upstream 与 merge/rebase/cherry-pick 状态。Action Button 曾按 VS Code 实现，2026-10-30 按产品决定移除（与提交按钮重复），Sync / Publish / Continue 并入提交下拉菜单。
 - [x] Quick Diff：编辑器 gutter 标记 added/modified/deleted，点击标记打开 diff。
 - [x] SEARCH 独立视图：Aa/ab/.*/AB、include/exclude、multiline、context lines、maxResults、分组/折叠、F4 导航、历史、Replace/Replace All 与一步撤销。
 - [x] 远程搜索替换：SFTP 逐文件读改写，带 etag 校验；远程 context lines 明确降级。

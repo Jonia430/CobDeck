@@ -1470,6 +1470,27 @@ impl GitRepo {
         self.run(&["stash", "drop", &reference]).map(|_| ())
     }
 
+    /// Unified diff of one stash entry. CobDeck stashes with
+    /// `--include-untracked`, so the diff asks for those files too; Git older
+    /// than 2.32 does not know the flag and gets the tracked-only diff.
+    pub fn stash_diff(&self, index: usize) -> Result<String, GitError> {
+        let reference = format!("stash@{{{index}}}");
+        match self.run(&[
+            "stash",
+            "show",
+            "--patch",
+            "--include-untracked",
+            "--no-color",
+            reference.as_str(),
+        ]) {
+            Ok(output) => Ok(output),
+            Err(error) if error.0.contains("unknown option") || error.0.contains("usage:") => {
+                self.run(&["stash", "show", "--patch", "--no-color", reference.as_str()])
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn fetch(&self) -> Result<String, GitError> {
         self.run(&["fetch", "--prune", "--no-recurse-submodules"])
     }
@@ -2509,6 +2530,27 @@ mod tests {
                 .unwrap()
                 .contains("+line two")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stash_diff_shows_tracked_and_untracked_changes() {
+        let Some((dir, repo)) = temp_repo("stash-diff") else {
+            return;
+        };
+        std::fs::write(dir.join("a.txt"), "one\ntwo changed\n").unwrap();
+        std::fs::write(dir.join("fresh.txt"), "fresh\n").unwrap();
+        repo.stash("view me", true).unwrap();
+
+        let stashes = repo.stash_list().unwrap();
+        assert_eq!(stashes.len(), 1);
+        assert!(stashes[0].name.contains("view me"));
+
+        let diff = repo.stash_diff(0).unwrap();
+        assert!(diff.contains("a.txt"));
+        assert!(diff.contains("+two changed"));
+        assert!(diff.contains("fresh.txt"));
+        assert!(diff.contains("+fresh"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

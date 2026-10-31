@@ -40,8 +40,9 @@
 - 回收站删除安全化（A5 验收发现，2026-10-31 二次修订）：`trash` 5.x 在 Windows 用 `IFileOperation` 并屏蔽全部 UI，无法回收时会静默永久删除——自动化会话（Low 完整性，不能写 `$Recycle.Bin`）里删除文件既没有回收站条目也没有提示。第一版改成 `SHFileOperationW`（`FOF_ALLOWUNDO | FOF_SILENT | FOF_WANTNUKEWARNING`），虽然不会再静默，但会在 CobDeck 确认框之后再弹一个系统“确实要永久删除吗”，而且 `windows_trash` 用 `spawn().join()` 从 UI 线程等结果，弹框期间主窗口一直“未响应”。现在：`LocalFs::can_recycle` 预先探测 `$Recycle.Bin\<SID>` 能否写入，删除对话框据此承诺“移到回收站”或明确提示“永久删除且无法撤销”；Shell 调用改为 `FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO`（不弹任何系统框），`delete_to_trash` 用回收站 `$I` 元数据确认结果并返回 `DeleteOutcome`，只有 `Recycled` 才记 `Ctrl+Z`；删除在工作线程执行，UI 只等 channel。新增 `the_recycle_probe_names_the_token_sid_folder` 与 `delete_reports_what_happened_to_the_entry` 单测。
 - diff 撤销与错误恢复（A3 第一项）：hunk 还原成功后记录其前向 patch，diff 头部出现 **撤销还原**，`Ctrl+Z` 也可触发；本地/远程、工作区/暂存区四个路径都通过 `git apply`（必要时 `--cached`）恢复，`cob-git` 新增 `apply_worktree_patch` / `apply_index_patch` 及往返单测。还原失败时错误横幅提供 **重新加载**；`git apply` 冲突/过期错误统一提示“改动已无法应用，请重新加载”。`load_diff` 失败不再让 tab 永久停在 `busy`，而是把错误落到该 diff 视图；有未解决冲突的文件禁止按 hunk 丢弃，提示先解决冲突。还原最后一个 hunk 后 diff 保留为“没有文本更改”状态，以便撤销。
 - 大文件 / 长行 / 图片边界（A3 第二项）：编辑器行索引上限从 5,000 提到 100,000 行，超出时在顶部显示“仅显示前 N / M 行”，不再静默丢掉尾部；单行按 4,000 列裁切并加省略号，`max_columns` 同步封顶，避免压缩/混淆文件把一行铺成数百万像素。图片查看器在交给 GPUI 解码前读取文件头：PNG/JPEG/GIF/BMP/WEBP 像素数超过 3,200 万或文件超过 32 MB 时拒绝预览并提示用外部程序打开，防止解压炸弹耗尽内存；其余格式只按文件大小限制。新增 `app/image_info.rs` 纯探测函数与 5 个单测。
+- stash 内容查看：点击 GIT 面板的储藏行打开只读统一 diff（与提交历史同样的 `git show` 视图）；本地走 `cob-git::stash_diff`（`--include-untracked`，旧版 Git 自动降级），远程走 `git -C ... stash show`。apply / pop / drop 按钮各自阻止事件冒泡，避免顺带打开 diff。新增 `stash_diff_shows_tracked_and_untracked_changes` 单测。
 - 帧预算基准入口：`FrameBudget` 现在在 release 构建里也能通过 `COBDECK_FRAME_BUDGET=1`（配合 `RUST_LOG=debug`）输出构造耗时摘要，供真实窗口 60fps 基准使用；仍只覆盖构造阶段。
-- `cargo test --workspace`：344 通过、0 失败、2 ignored（2026-10-31，含本次新增的删除结果、行索引、patch 往返与图片头单测）。
+- `cargo test --workspace`：345 通过、0 失败、2 ignored（2026-10-31，含本次新增的删除结果、行索引、patch 往返、图片头与 stash diff 单测）。
 - 阶段一收口（2026-10-31）：A1 已验收；A2 的多仓库/多根 workspace 决定不做；下一项为 A3（diff staged 侧 undo、大文件/长行/图片边界，Search Editor 可选）与 A4（Entity 级渲染隔离、真实窗口 60fps 基准）。
 
 ## 执行顺序（2026-10-30）
@@ -68,7 +69,7 @@
 5. **A5 验证收口**
    - GUI 冒烟：FILES 虚拟化拖放、内联输入 IME、搜索替换、Open Editors、目录 Git 装饰——已完成（2026-10-31），期间修复 Replace All 的行索引越界崩溃；
    - 回收站验收（2026-10-31 通过）：删除对话框只问一次——`can_recycle` 探测 `$Recycle.Bin\<SID>` 可写时承诺“移到回收站”，不可写时直接提示“永久删除且无法撤销”，Shell 不再弹第二个框；Low 完整性会话走 `Permanent` 分支并跳过 `Ctrl+Z`，普通权限窗口的“删除→检查回收站→Ctrl+Z 还原”已人工验证；
-   - `cargo test --workspace` 全绿（2026-10-31：344 通过、2 ignored）。
+   - `cargo test --workspace` 全绿（2026-10-31：345 通过、2 ignored）。
 
 ### 阶段二：shell / 终端 / Agent 打磨（阶段一完成后再排）
 

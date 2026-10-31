@@ -988,7 +988,11 @@ impl CobDeckApp {
                     .items_center()
                     .gap_2()
                     .text_xs()
+                    .cursor_pointer()
                     .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.open_stash(index, cx);
+                    }))
                     .child(
                         div()
                             .flex_1()
@@ -1004,6 +1008,7 @@ impl CobDeckApp {
                             .text_color(rgba(theme::accent()))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
                                 this.apply_stash(index, false, cx);
                             }))
                             .child("apply"),
@@ -1015,6 +1020,7 @@ impl CobDeckApp {
                             .text_color(rgba(theme::accent()))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
                                 this.apply_stash(index, true, cx);
                             }))
                             .child("pop"),
@@ -1026,6 +1032,7 @@ impl CobDeckApp {
                             .text_color(rgba(theme::danger()))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
                                 this.drop_stash(index, cx);
                             }))
                             .child("drop"),
