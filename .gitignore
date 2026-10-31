@@ -1,6 +1,8 @@
 # Rust
 /target/
 **/target/
+# Alternate CARGO_TARGET_DIR used for ad-hoc builds.
+/target-dsh/
 *.rs.bk
 
 # Local editor / OS
@@ -17,3 +19,8 @@ node_modules/
 *.log
 .scratch/
 .worktrees/
+
+# Code-signing material (private keys never belong in Git)
+*.pfx
+*.cer
+certs/
