@@ -4,7 +4,7 @@
 
 > **优先级（2026-10-30 调整）**：**阶段一 = VS Code 对齐（功能 + 渲染性能）**，按下方 A1–A5 顺序推进；**阶段二 = shell / 终端 / Agent 打磨**（P3 真实 UI 验证、P7 剩余、P8）。Agent 归属、SSH 远端探测和诊断入口已完成并冻结，不在阶段一继续扩展。
 >
-> **2026-10-31 收口**：A1 已验收，A2 除多仓库/多根 workspace 外已完成；多仓库/多根按产品决定**不做**，剩余阶段一工作为 A3（diff/大文件边界）和 A4（Entity 级渲染隔离、真实窗口基准）。
+> **2026-10-31 收口**：A1 已验收，A2 除多仓库/多根 workspace 外已完成；多仓库/多根、Search Editor、Entity 级渲染隔离均按产品决定**不做**。阶段一剩余只有真实窗口 60fps 基准；A3 的 diff 撤销与大文件/长行/图片边界已完成。
 
 ## 2026-10-29 已修复
 
@@ -31,7 +31,7 @@
 - 编辑器渲染虚拟化（A4 第一项）：普通编辑器不再每帧构建最多 5000 个行元素，改为 `EditorLineIndex`（每行字节范围 + 最大列数）+ `uniform_list`，只渲染可见行；行高 18px、padding 仍在列表内，因此 `editor_line_column` 的点击映射不变；滚动由独立的 `UniformListScrollHandle` 承载，光标 reveal 与打开文件回顶走 `scroll_to_item`。行索引按 `(path, version)` 缓存，切换/重载文件时清空。
 - diff 与 SEARCH 虚拟化（A4 第二、三项）：diff 把 hunk 行、gap 切换行、展开上下文行扁平化为 18px 的 `DiffListRow`，`render_diff_body` 改用 `uniform_list`，`diff_focus_hunk` 迁移到扁平索引；SEARCH 把分组头、命中行、上下文行扁平化为 22px 的 `SearchListRow` 并使用 `uniform_list`。两者都只构造可见行，并新增扁平模型的单元测试。
 - 帧预算（A4 第五项，构造阶段）：`FrameBudget` 统计根视图 `render` 构造耗时，debug 构建每 300 帧写一次 `log::debug!` 摘要（`RUST_LOG=debug`）。layout/paint 不在 GPUI 公开 API 内，未覆盖。
-- 渲染隔离（A4 第四项）：完成数据层隔离（虚拟化 + 行索引缓存）；Entity 级隔离（把面板放进独立 view）需要迁移事件与状态所有权，未做，单独排期。
+- 渲染隔离（A4 第四项）：完成数据层隔离（虚拟化 + 行索引缓存）；Entity 级隔离（把面板放进独立 view）2026-10-31 评估后在 GPUI 0.2.2 上不可行，决定不做，证据见 P6。
 
 ## 2026-10-31 已完成
 
@@ -43,7 +43,7 @@
 - stash 内容查看：点击 GIT 面板的储藏行打开只读统一 diff（与提交历史同样的 `git show` 视图）；本地走 `cob-git::stash_diff`（`--include-untracked`，旧版 Git 自动降级），远程走 `git -C ... stash show`。apply / pop / drop 按钮各自阻止事件冒泡，避免顺带打开 diff。新增 `stash_diff_shows_tracked_and_untracked_changes` 单测。
 - 帧预算基准入口：`FrameBudget` 现在在 release 构建里也能通过 `COBDECK_FRAME_BUDGET=1`（配合 `RUST_LOG=debug`）输出构造耗时摘要，供真实窗口 60fps 基准使用；仍只覆盖构造阶段。
 - `cargo test --workspace`：345 通过、0 失败、2 ignored（2026-10-31，含本次新增的删除结果、行索引、patch 往返、图片头与 stash diff 单测）。
-- 阶段一收口（2026-10-31）：A1 已验收；A2 的多仓库/多根 workspace 决定不做；下一项为 A3（diff staged 侧 undo、大文件/长行/图片边界，Search Editor 可选）与 A4（Entity 级渲染隔离、真实窗口 60fps 基准）。
+- 阶段一收口（2026-10-31）：A1 已验收；A2 的多仓库/多根 workspace、A3 的 Search Editor、A4 的 Entity 级渲染隔离均决定不做；A3 的 diff 撤销与大文件/长行/图片边界已完成；阶段一只剩真实窗口 60fps 基准。
 
 ## 执行顺序（2026-10-30）
 
@@ -62,10 +62,10 @@
 3. **A3 Editor / diff 功能边界**
    - [x] diff 编辑器 staged 侧 undo、错误恢复与冲突提示（2026-10-31，见“已完成”）；
    - [x] 大文件 / 超长行 / 图片查看器的视口渲染、降级与内存上限（2026-10-31，见“已完成”）；
-   - [ ] Search Editor（可选，最后做）。
+   - [x] ~~Search Editor~~：2026-10-31 决定不做。现有 SEARCH 面板已经覆盖“结果列表 + 点击打开源文件编辑”，完整版需要多文件写回与冲突处理，只读汇总版使用频率不足以证明维护成本。
 4. **A4 渲染性能（P6）**
    - 前置：`app.rs` 机械拆分（P0 第二项）——已完成（2026-10-30）；
-   - 编辑器行模型统一 + 虚拟化（已完成）→ diff 行模型扁平化 + 虚拟化（已完成）→ SEARCH 结果虚拟化（已完成）→ 渲染隔离（数据层已完成，Entity 级待排期）→ 帧预算基线（构造阶段已接入）。
+   - 编辑器行模型统一 + 虚拟化（已完成）→ diff 行模型扁平化 + 虚拟化（已完成）→ SEARCH 结果虚拟化（已完成）→ 渲染隔离（数据层已完成，Entity 级评估后不做）→ 帧预算基线（构造阶段已接入）。
 5. **A5 验证收口**
    - GUI 冒烟：FILES 虚拟化拖放、内联输入 IME、搜索替换、Open Editors、目录 Git 装饰——已完成（2026-10-31），期间修复 Replace All 的行索引越界崩溃；
    - 回收站验收（2026-10-31 通过）：删除对话框只问一次——`can_recycle` 探测 `$Recycle.Bin\<SID>` 可写时承诺“移到回收站”，不可写时直接提示“永久删除且无法撤销”，Shell 不再弹第二个框；Low 完整性会话走 `Permanent` 分支并跳过 `Ctrl+Z`，普通权限窗口的“删除→检查回收站→Ctrl+Z 还原”已人工验证；
@@ -132,7 +132,7 @@
 - [x] preserve case（`AB`），支持 `\u/\l/\U/\L` 与 `$1..$99`。
 - [x] context lines、multiline、maxResults 设置；远程 context lines 明确降级（grep 输出无法区分上下文行）。
 - [x] 搜索历史与最近查询 UI。
-- [ ] Search Editor 或“在编辑器中打开结果”（可选）。
+- [x] ~~Search Editor / “在编辑器中打开结果”~~：2026-10-31 决定不做（现有 SEARCH 视图已覆盖结果浏览与打开文件编辑）。
 
 ## P4：Editor
 
@@ -159,9 +159,9 @@
   - [x] Git diff：`DiffListRow` 把 hunk 行、gap 切换行和展开的上下文行扁平化为统一 18px 行模型，`render_diff_body` 改用 `uniform_list` 只渲染可见行；`diff_focus_hunk` 与滚动定位迁移到扁平索引（2026-10-30）。
   - [x] SEARCH：分组头、命中行和上下文行扁平化为统一 22px 行模型，结果列表改用 `uniform_list`；折叠文件只影响扁平模型，不构造元素（2026-10-30）。
   - [x] GIT 主列表已虚拟化并缓存行模型；如 branch/graph/stash 数量继续增长，也纳入同一行模型。
-- [ ] 渲染隔离：把编辑器内容、GIT/SEARCH 面板等重内容放进独立 Entity view，宽度变化只触发布局而不是整棵根视图重建；避免拖动分界线时重跑所有面板的构建逻辑。
+- [x] 渲染隔离（2026-10-31 收口）：数据层隔离已完成；Entity 级隔离经评估在 GPUI 0.2.2 上不可行，决定不做。
   - [x] 数据层隔离（2026-10-30）：编辑器/ diff / SEARCH 全部虚拟化，编辑器行索引缓存；宽度变化时只重建可见行，不再构造全部行元素。
-  - [ ] Entity 级隔离（2026-10-31 评估，建议按“不做”收口）：GPUI 0.2.2 的 `AnyView` 只在 `!window.refreshing` 时复用子视图的 prepaint，而父视图渲染子视图时恰好处于 `refreshing`；同时 `Window::mark_view_dirty` 会把子视图的所有祖先一并标脏。拖动分界线会修改根视图的宽度状态并 notify 根视图，因此所有可见面板必然重建，拆成子 Entity 无法达到“宽度变化只触发布局”的目标。每帧构造已经由数据层虚拟化限制在可见行，除非升级 GPUI，否则只保留真实窗口基准，不再做这项重构。
+  - [x] ~~Entity 级隔离~~（2026-10-31 评估，决定不做）：GPUI 0.2.2 的 `AnyView` 只在 `!window.refreshing` 时复用子视图的 prepaint，而父视图渲染子视图时恰好处于 `refreshing`；同时 `Window::mark_view_dirty` 会把子视图的所有祖先一并标脏。拖动分界线会修改根视图的宽度状态并 notify 根视图，因此所有可见面板必然重建，拆成子 Entity 无法达到“宽度变化只触发布局”的目标。每帧构造已经由数据层虚拟化限制在可见行，除非升级 GPUI，否则只保留真实窗口基准，不再做这项重构。
 - [ ] 帧预算与回归基线：
   - [x] 构造阶段计时（2026-10-30，2026-10-31 扩展）：`FrameBudget` 统计根视图 `render` 的元素构造耗时，每 300 帧输出一次 `log::debug!` 摘要（`RUST_LOG=debug` 查看）；release 构建设置 `COBDECK_FRAME_BUDGET=1` 也会启用，便于做真实窗口基准。GPUI 未公开 layout/paint 计时，因此只覆盖构造阶段。
   - [ ] 真实窗口 60fps 手工基准：2k+ Git 变更、10k diff 行、100k 文件树、20k 搜索结果仍需要在 GUI 中实测；模型层的扁平化有单元测试覆盖行数/索引正确性。

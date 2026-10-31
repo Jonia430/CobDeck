@@ -264,7 +264,7 @@
 #### 3.3.5 Search Editor 与 Quick Open
 
 - Search Editor：结果即文档，`.code-search` 文件；头部是 `# Query / # Flags / # Including / # Excluding / # ContextLines`，正文是 `path:` + `line: text` / `line  text`（context）。`search.mode=view|reuseEditor|newEditor` 默认 `view`。
-- Search Editor 是 context lines 和可保存/分享查询的载体，但**不是核心必需**。
+- Search Editor 是 context lines 和可保存/分享查询的载体，但**不是核心必需**。2026-10-31 决定不做：现有 SEARCH 视图已覆盖“结果列表 + 点击打开源文件编辑”。
 - Quick Open（无前缀）只搜文件名，`maxResults=512`，支持 `@` 符号和 `:` 行号。
 - `%` quick text search 是轻量内容搜索（30 文件、每文件 10 match、75ms 防抖），可迁移到 Search View。
 - 完整 Search View 才提供 include/exclude、open-editors/changed-files、replace、历史、tree/list、批量操作。
@@ -887,7 +887,7 @@ pub struct SearchMatch {
 
 #### 暂不做
 
-- Search Editor（`.code-search`）、context lines 文档、AI/semantic、notebook、扩展搜索 provider。
+- Search Editor（`.code-search`）、context lines 文档、AI/semantic、notebook、扩展搜索 provider。（Search Editor 于 2026-10-31 决定不做。）
 - `%` 轻量内容搜索可继续用现有命令面板 `?` 代替。
 
 #### 验收
@@ -1018,7 +1018,8 @@ pub struct SearchMatch {
 - [x] 2026-10-31 修复 Replace All 崩溃：替换后重载已打开文件时 `OpenFile` 从 version 0 重新开始，虚拟化编辑器仍用旧文本的行索引切片，越界 panic。`EditorLineIndex` 现在记录原文本字节长度，`fits()` 拒绝不匹配的缓冲；重载/外部修改/切换 workspace 时清空缓存，并有单测覆盖缩短和变长的重载。
 - [x] 2026-10-31 大文件/长行/图片边界：编辑器行上限 100,000 行并在超出时显示“仅显示前 N / M 行”；单行裁切到 4,000 列并加省略号；图片查看器在解码前探测 PNG/JPEG/GIF/BMP/WEBP 头部，超过 3,200 万像素或 32 MB 时拒绝预览。
 - [x] 2026-10-31 diff 撤销与错误恢复：hunk 还原记录前向 patch，头部 **撤销还原** 与 `Ctrl+Z` 可在本地/远程、工作区/暂存区四条路径上恢复；还原失败的错误横幅提供 **重新加载**，`git apply` 过期/冲突错误有统一提示；重建 diff 失败不再让 tab 永久 `busy`；未解决冲突的文件禁止按 hunk 丢弃。还原最后一个 hunk 后 diff 保持“没有文本更改”，撤销仍然可达。
-- [ ] 仍未完成：真实窗口 60fps 基准、FilesService 统一门面。Entity 级渲染隔离经 2026-10-31 评估后建议不做：GPUI 0.2.2 在父视图渲染时强制子视图重绘，且子视图通知会把祖先标脏，拆 Entity 无法避免拖动分界线时的整树重建；数据层虚拟化已把每帧构造限制在可见行。多仓库/多根 workspace 已于 2026-10-31 决定不做；回收站与大文件/长行/图片边界已完成。
+- [x] 2026-10-31 阶段一决策收口：Search Editor 与 Entity 级渲染隔离**不做**。Entity 隔离不可行的依据：GPUI 0.2.2 在父视图渲染时强制子视图重绘（prepaint 缓存要求 `!window.refreshing`），且子视图通知会把祖先标脏，拆 Entity 无法避免拖动分界线时的整树重建；数据层虚拟化已把每帧构造限制在可见行。
+- [ ] 仍未完成：真实窗口 60fps 基准、FilesService 统一门面。多仓库/多根 workspace、Search Editor、Entity 级渲染隔离已于 2026-10-31 决定不做；回收站、stash 内容查看与大文件/长行/图片边界已完成。
 
 ### Phase 0 验收
 
