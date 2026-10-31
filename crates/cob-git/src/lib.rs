@@ -2490,19 +2490,25 @@ mod tests {
         repo.revert_worktree_hunk(&diff, &diff.hunks[0]).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), base);
         repo.apply_worktree_patch(&patch).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
-            changed
-        );
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), changed);
 
         // Index: same round trip against the staged side.
         repo.stage(&["a.txt".to_string()]).unwrap();
         let diff = repo.file_diff("a.txt", None, true).unwrap();
         let patch = diff.patch_for_hunk(&diff.hunks[0]).unwrap();
         repo.revert_index_hunk(&diff, &diff.hunks[0]).unwrap();
-        assert!(!repo.run(&["diff", "--cached"]).unwrap().contains("+line two"));
+        assert!(
+            !repo
+                .run(&["diff", "--cached"])
+                .unwrap()
+                .contains("+line two")
+        );
         repo.apply_index_patch(&patch).unwrap();
-        assert!(repo.run(&["diff", "--cached"]).unwrap().contains("+line two"));
+        assert!(
+            repo.run(&["diff", "--cached"])
+                .unwrap()
+                .contains("+line two")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

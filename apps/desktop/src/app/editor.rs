@@ -3,22 +3,32 @@
 //! Child module of `app`. Methods were moved out of `app.rs` mechanically and
 //! still take `CobDeckApp`; they share the state defined in the parent module.
 
+use super::image_info::ImageLimit;
 use super::*;
 
 /// Upper bound on rendered lines for the plain-text editor. The viewport only
-/// builds the visible slice; the cap still limits the scrollable range so a
-/// multi-megabyte minified file cannot make the scrollbar meaningless.
-const EDITOR_MAX_LINES: usize = 5000;
+/// builds the visible slice, but the index is rebuilt from the whole buffer
+/// after every edit, so a pathological file needs a ceiling. Buffers above it
+/// show a notice instead of silently hiding the tail.
+const EDITOR_MAX_LINES: usize = 100_000;
+
+/// Longest line the editor lays out. A minified file can be one multi-megabyte
+/// line; shaping all of it would stall the frame, so the visible text is cut
+/// after this many columns and marked with an ellipsis.
+const EDITOR_MAX_LINE_COLUMNS: usize = 4_000;
 
 /// Byte ranges for every editor line, built once per frame so the virtualized
 /// list can address a row in O(1). A trailing newline produces an empty last
 /// line, matching `str::split('\n')`.
 pub(super) struct EditorLineIndex {
     ranges: Vec<Range<usize>>,
-    /// Longest line in characters; drives the horizontal scroll extent.
+    /// Longest line in characters, capped at [`EDITOR_MAX_LINE_COLUMNS`];
+    /// drives the horizontal scroll extent.
     max_columns: usize,
     /// Byte length of the text the ranges were built from.
     text_len: usize,
+    /// Logical lines beyond the render cap; zero unless the buffer was cut.
+    hidden_lines: usize,
 }
 
 impl EditorLineIndex {
@@ -27,16 +37,13 @@ impl EditorLineIndex {
         let mut max_columns = 0;
         let mut columns = 0;
         let mut start = 0;
+        let mut total_lines = 0usize;
         for (offset, byte) in text.bytes().enumerate() {
             if byte == b'\n' {
-                ranges.push(start..offset);
-                max_columns = max_columns.max(columns);
-                if ranges.len() >= max_lines {
-                    return Self {
-                        ranges,
-                        max_columns,
-                        text_len: text.len(),
-                    };
+                total_lines += 1;
+                if ranges.len() < max_lines {
+                    ranges.push(start..offset);
+                    max_columns = max_columns.max(columns);
                 }
                 start = offset + 1;
                 columns = 0;
@@ -45,13 +52,17 @@ impl EditorLineIndex {
                 columns += 1;
             }
         }
+        // The segment after the last newline is a line too, even when empty,
+        // matching `str::split('\n')`.
+        total_lines += 1;
         if ranges.len() < max_lines {
             ranges.push(start..text.len());
             max_columns = max_columns.max(columns);
         }
         Self {
+            hidden_lines: total_lines.saturating_sub(ranges.len()),
             ranges,
-            max_columns,
+            max_columns: max_columns.min(EDITOR_MAX_LINE_COLUMNS),
             text_len: text.len(),
         }
     }
@@ -71,6 +82,15 @@ impl EditorLineIndex {
                 .ranges
                 .last()
                 .is_none_or(|range| range.end <= text.len())
+    }
+}
+
+/// Cut a line to the layout budget. Returns the visible slice and whether
+/// content was dropped; callers append an ellipsis.
+fn clamp_editor_line(line: &str) -> (&str, bool) {
+    match line.char_indices().nth(EDITOR_MAX_LINE_COLUMNS) {
+        Some((offset, _)) => (&line[..offset], true),
+        None => (line, false),
     }
 }
 
@@ -655,7 +675,8 @@ impl CobDeckApp {
             };
             let outcome = match result {
                 Ok(output)
-                    if !output.timed_out && output.stderr.is_empty()
+                    if !output.timed_out
+                        && output.stderr.is_empty()
                         && output.exit_status.unwrap_or(0) == 0 =>
                 {
                     Ok(())
@@ -2389,7 +2410,9 @@ impl CobDeckApp {
         current_match: Option<&Range<usize>>,
         min_row_width: f32,
     ) -> AnyElement {
-        let line = &file.text[range.clone()];
+        let raw_line = &file.text[range.clone()];
+        let (line, clipped) = clamp_editor_line(raw_line);
+        let line_len = line.len();
         let active = index == cursor_line;
         let line_no = (index + 1).to_string();
         let selection = file.selection_range();
@@ -2424,6 +2447,13 @@ impl CobDeckApp {
         if let Some(selected) = selected {
             highlights.push((selected, selection_highlight()));
         }
+        // A clipped line only paints the part it lays out; ranges that reach
+        // past the cut would make `StyledText` index outside the string.
+        for (highlight, _) in &mut highlights {
+            highlight.start = highlight.start.min(line_len);
+            highlight.end = highlight.end.min(line_len);
+        }
+        highlights.retain(|(highlight, _)| !highlight.is_empty());
         highlights.sort_by_key(|(range, _)| range.start);
         let quick_diff = self
             .quick_diff_marks
@@ -2481,6 +2511,9 @@ impl CobDeckApp {
                         .child(StyledText::new(before).with_highlights(before_highlights))
                         .child(div().w(px(2.0)).h(px(15.0)).bg(rgba(theme::accent())))
                         .child(StyledText::new(after).with_highlights(after_highlights))
+                        .when(clipped, |this| {
+                            this.child(div().text_color(rgba(theme::dim())).child("…"))
+                        })
                         .when(newline_selected, |this| {
                             this.child(div().w(px(6.0)).h(px(15.0)).bg(rgba(theme::selection_bg())))
                         }),
@@ -2497,7 +2530,11 @@ impl CobDeckApp {
                         .text_xs()
                         .text_color(rgba(theme::text_secondary()))
                         .whitespace_nowrap()
-                        .child(line.to_string())
+                        .child(if clipped {
+                            format!("{line}…")
+                        } else {
+                            line.to_string()
+                        })
                         .when(newline_selected, |this| {
                             this.child(div().w(px(6.0)).h(px(15.0)).bg(rgba(theme::selection_bg())))
                         }),
@@ -2515,6 +2552,9 @@ impl CobDeckApp {
                         .text_color(rgba(theme::text_secondary()))
                         .whitespace_nowrap()
                         .child(StyledText::new(line.to_string()).with_highlights(highlights))
+                        .when(clipped, |this| {
+                            this.child(div().text_color(rgba(theme::dim())).child("…"))
+                        })
                         .when(newline_selected, |this| {
                             this.child(div().w(px(6.0)).h(px(15.0)).bg(rgba(theme::selection_bg())))
                         }),
@@ -2858,7 +2898,10 @@ impl CobDeckApp {
 
         let body = if file.binary {
             if file.image {
-                self.render_image_viewer(&file, &image_metrics, cx)
+                match file.image_limit {
+                    Some(limit) => self.render_image_limit(limit),
+                    None => self.render_image_viewer(&file, &image_metrics, cx),
+                }
             } else {
                 div()
                     .flex_1()
@@ -2894,6 +2937,8 @@ impl CobDeckApp {
                 }
             };
             let line_count = lines.len();
+            let hidden_lines = lines.hidden_lines;
+            let total_lines = line_count + hidden_lines;
             let min_row_width = EDITOR_GUTTER + lines.max_columns as f32 * EDITOR_CHAR_WIDTH;
             let processor = cx.processor(move |this, range: Range<usize>, _window, _cx| {
                 let mut items = Vec::with_capacity(range.len());
@@ -2932,9 +2977,29 @@ impl CobDeckApp {
                 .on_mouse_move(cx.listener(Self::editor_mouse_drag))
                 .on_mouse_up(MouseButton::Left, cx.listener(Self::editor_mouse_up))
                 .on_key_down(cx.listener(Self::editor_key))
+                .when(hidden_lines > 0, |this| {
+                    this.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .text_color(rgba(theme::warn()))
+                            .bg(rgba(theme::warn_bg()))
+                            .child(format!(
+                                "{} {line_count} / {total_lines} {}",
+                                self.tr("Showing the first", "仅显示前"),
+                                self.tr(
+                                    "lines; rendering is capped for very large files.",
+                                    "行；超大文件会限制编辑器渲染。"
+                                )
+                            )),
+                    )
+                })
                 .child(
                     uniform_list("editor-lines", line_count, processor)
-                        .size_full()
+                        .flex_1()
+                        .w_full()
+                        .min_h(px(0.0))
                         .p_2()
                         .with_horizontal_sizing_behavior(
                             ListHorizontalSizingBehavior::Unconstrained,
@@ -3906,6 +3971,50 @@ impl CobDeckApp {
             .into_any_element()
     }
 
+    /// Shown instead of the image viewer when decoding would exceed the
+    /// preview bounds. The asset loader is never called in this state, so the
+    /// bitmap is not decoded at all.
+    pub(super) fn render_image_limit(&self, limit: ImageLimit) -> AnyElement {
+        let detail = match limit {
+            ImageLimit::Bytes(bytes) => format!(
+                "{} {:.1} MB.",
+                self.tr(
+                    "The image is larger than the 32 MB preview limit:",
+                    "图片超过 32 MB 的预览上限："
+                ),
+                bytes as f64 / (1024.0 * 1024.0)
+            ),
+            ImageLimit::Pixels { width, height } => format!(
+                "{} {width} × {height}.",
+                self.tr(
+                    "The image is larger than the 32-megapixel preview limit:",
+                    "图片超过 3200 万像素的预览上限："
+                )
+            ),
+        };
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .px_4()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgba(theme::warn()))
+                    .child(detail),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(self.tr("Open it in an external viewer.", "请用外部程序打开。")),
+            )
+            .into_any_element()
+    }
+
     /// The image body. A canvas is used instead of `gpui::img()` so the bitmap
     /// can be fitted to the available rectangle (and zoomed/panned) instead of
     /// being laid out at its native pixel size.
@@ -4390,6 +4499,33 @@ mod tests {
             "# Smoke\n\noriginal\nchanged line\n{}",
             "x".repeat(10)
         )));
+    }
+
+    #[test]
+    fn editor_line_index_reports_lines_hidden_by_the_cap() {
+        let text = "a\nb\nc\nd\n";
+        let index = EditorLineIndex::new(text, 3);
+        assert_eq!(index.len(), 3);
+        assert_eq!(index.hidden_lines, 2);
+        let full = EditorLineIndex::new(text, 100);
+        assert_eq!(full.hidden_lines, 0);
+        assert_eq!(full.len(), 5);
+        // The scroll extent never follows a pathological line past the cut.
+        let long = format!("{}\n", "x".repeat(EDITOR_MAX_LINE_COLUMNS + 10));
+        let index = EditorLineIndex::new(&long, 10);
+        assert_eq!(index.max_columns, EDITOR_MAX_LINE_COLUMNS);
+    }
+
+    #[test]
+    fn a_pathological_line_is_clamped_to_the_column_budget() {
+        let long = "x".repeat(EDITOR_MAX_LINE_COLUMNS + 10);
+        let (line, clipped) = clamp_editor_line(&long);
+        assert!(clipped);
+        assert_eq!(line.chars().count(), EDITOR_MAX_LINE_COLUMNS);
+
+        let (line, clipped) = clamp_editor_line("short");
+        assert!(!clipped);
+        assert_eq!(line, "short");
     }
 
     #[test]

@@ -180,6 +180,7 @@ impl CobDeckApp {
                         .to_string(),
                         binary: false,
                         image: false,
+                        image_limit: None,
                         truncated: false,
                         read_only: false,
                         cursor: entry.cursor.min(entry.text.len()),

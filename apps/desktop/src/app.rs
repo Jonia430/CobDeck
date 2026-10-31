@@ -57,6 +57,7 @@ mod context_menu;
 mod dock;
 mod editor;
 mod files;
+mod image_info;
 mod keys;
 mod modals;
 mod palette;
@@ -615,6 +616,9 @@ struct OpenFile {
     language: String,
     binary: bool,
     image: bool,
+    /// Why the image viewer must not decode this tab (`image_info`). `None`
+    /// means previews are allowed.
+    image_limit: Option<image_info::ImageLimit>,
     truncated: bool,
     read_only: bool,
     cursor: usize,
@@ -663,6 +667,11 @@ impl OpenFile {
     }
 
     fn from_content(content: FileContent) -> Self {
+        let image_limit = if content.image {
+            image_info::limit_for_path(&content.abs_path)
+        } else {
+            None
+        };
         Self {
             path: content.path,
             abs_path: content.abs_path,
@@ -676,6 +685,7 @@ impl OpenFile {
             language: content.language,
             binary: content.binary,
             image: content.image,
+            image_limit,
             truncated: content.truncated,
             read_only: false,
             cursor: 0,
@@ -726,6 +736,11 @@ impl OpenFile {
                 image = false;
             }
         }
+        let image_limit = if image {
+            image_info::limit_for_bytes(&content.bytes)
+        } else {
+            None
+        };
         Self {
             path: content.path,
             abs_path,
@@ -739,6 +754,7 @@ impl OpenFile {
             language,
             binary: content.binary,
             image,
+            image_limit,
             truncated: content.truncated,
             read_only: false,
             cursor: 0,
@@ -778,6 +794,7 @@ impl OpenFile {
             language: "diff".to_string(),
             binary: false,
             image: false,
+            image_limit: None,
             truncated: diff.truncated,
             read_only: true,
             cursor: 0,
@@ -856,6 +873,7 @@ impl OpenFile {
             language: "diff".to_string(),
             binary: !editable && diff.binary,
             image: false,
+            image_limit: None,
             truncated: diff.truncated,
             read_only: !editable,
             cursor: 0,
@@ -3708,6 +3726,7 @@ mod tests {
             language: "text".to_string(),
             binary: false,
             image: false,
+            image_limit: None,
             truncated: false,
             read_only: false,
             cursor: text.len(),
