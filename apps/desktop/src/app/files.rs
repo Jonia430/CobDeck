@@ -1382,6 +1382,7 @@ impl CobDeckApp {
             anchor,
             error: None,
             busy: false,
+            auto_commit_attempted: false,
         });
         self.file_error = None;
         if remote {
@@ -1425,6 +1426,7 @@ impl CobDeckApp {
             anchor: Some(path),
             error: None,
             busy: false,
+            auto_commit_attempted: false,
         });
         self.file_error = None;
         if remote {
@@ -1489,7 +1491,7 @@ impl CobDeckApp {
     /// Drop an empty inline name once focus has moved to another panel. Click
     /// handlers already resolve the FILES cases; this covers clicks into the
     /// editor or a terminal, so no dangling row survives until the next key.
-    pub(super) fn sync_inline_file_edit(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn sync_inline_file_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = {
             let Some(edit) = self.inline_file_edit.as_ref() else {
                 return;
@@ -1504,12 +1506,33 @@ impl CobDeckApp {
                 input.value().trim().is_empty(),
             )
         };
-        if state.0 || !state.2 || state.1 {
+        if state.0 || state.1 {
+            // Focus is back in the field; a later blur may try again.
+            if let Some(edit) = self.inline_file_edit.as_mut() {
+                edit.auto_commit_attempted = false;
+            }
             return;
         }
-        self.clear_inline_file_error();
-        self.inline_file_edit = None;
-        cx.notify();
+        if state.2 {
+            self.clear_inline_file_error();
+            self.inline_file_edit = None;
+            cx.notify();
+            return;
+        }
+        // VS Code creates the entry as soon as the field loses focus with a
+        // name in it. Only the first blur tries, so an invalid name shows its
+        // error once instead of being retried on every frame.
+        if self
+            .inline_file_edit
+            .as_ref()
+            .is_some_and(|edit| edit.auto_commit_attempted)
+        {
+            return;
+        }
+        if let Some(edit) = self.inline_file_edit.as_mut() {
+            edit.auto_commit_attempted = true;
+        }
+        self.commit_inline_file_edit(window, cx);
     }
 
     /// Resolve the inline editor because a click moved focus away. An empty

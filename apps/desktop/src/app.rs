@@ -485,6 +485,9 @@ struct InlineFileEdit {
     anchor: Option<String>,
     error: Option<String>,
     busy: bool,
+    /// Set after a focus-loss auto-commit so an invalid name is not retried
+    /// on every frame; cleared when the field is focused again.
+    auto_commit_attempted: bool,
 }
 
 struct CustomAgentForm {
