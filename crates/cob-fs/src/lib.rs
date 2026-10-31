@@ -217,6 +217,19 @@ impl From<std::io::Error> for FsError {
     }
 }
 
+/// What a delete actually did. The system trash is not reachable from every
+/// host process (a low-integrity process cannot write `$Recycle.Bin`, for
+/// example), so a delete may have to be permanent. Callers must not offer an
+/// undo unless this is [`DeleteOutcome::Recycled`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// The entry is in the system trash and can be restored.
+    Recycled,
+    /// The host cannot use the system trash, so the entry is gone for good.
+    Permanent,
+}
+
+#[derive(Clone)]
 pub struct LocalFs {
     root: PathBuf,
     /// Extra gitignore-style exclusions from settings.
@@ -698,12 +711,53 @@ impl LocalFs {
         Ok(())
     }
 
-    /// Move a workspace entry to the platform trash. The final component is
-    /// not followed, so a symlink is moved rather than its target.
-    pub fn delete_to_trash(&self, relative: &str) -> Result<(), FsError> {
+    /// Whether a delete in this process can reach the system trash. Sandboxed
+    /// hosts (low integrity, for example) cannot write `$Recycle.Bin`, and the
+    /// shell silently destroys the entry instead of recycling it, so the UI
+    /// asks before deleting rather than promising a restore it cannot deliver.
+    pub fn can_recycle(&self) -> bool {
+        #[cfg(windows)]
+        {
+            windows_recycle_available(&self.root)
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
+    }
+
+    /// Delete a workspace entry, preferring the system trash.
+    ///
+    /// The final component is not followed, so a symlink is moved rather than
+    /// its target. The shell never shows UI here: CobDeck owns the single
+    /// confirmation, and [`LocalFs::can_recycle`] already told the caller
+    /// whether the entry will be recycled or destroyed.
+    pub fn delete_to_trash(&self, relative: &str) -> Result<DeleteOutcome, FsError> {
         let (_path, target) = self.resolve_parent(relative)?;
-        trash::delete(&target).map_err(|error| FsError::Io(error.to_string()))?;
-        Ok(())
+        #[cfg(windows)]
+        {
+            let before = newest_recycle_entry(&target).map(|entry| entry.0);
+            let recycled = if self.can_recycle() {
+                windows_trash(&target)?;
+                // The shell can still fall back to a permanent delete (size
+                // limits, a race on the bin folder). Trust the recycle-bin
+                // metadata, not the return code, before promising an undo.
+                newest_recycle_entry(&target).map(|entry| entry.0) != before
+            } else {
+                remove_entry(&target)?;
+                false
+            };
+            Ok(if recycled {
+                DeleteOutcome::Recycled
+            } else {
+                DeleteOutcome::Permanent
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            trash::delete(&target).map_err(|error| FsError::Io(error.to_string()))?;
+            Ok(DeleteOutcome::Recycled)
+        }
     }
 
     /// Restore the most recently deleted copy of `relative` from the system
@@ -994,22 +1048,229 @@ fn parse_recycle_metadata(bytes: &[u8]) -> Option<(String, u64)> {
     Some((String::from_utf16_lossy(&units), deleted))
 }
 
-/// Restore a Windows recycle-bin item by reading its `$I` metadata and moving
-/// the paired `$R` payload back to the original path. This avoids depending on
-/// an interactive shell session, which is not available in every host process.
+/// Encode `target` for `SHFileOperationW`, removing the verbatim prefix that
+/// `fs::canonicalize` adds and appending the double NUL terminator the shell
+/// API requires.
 #[cfg(windows)]
-fn restore_windows_trash(target: &Path, relative: &str) -> Result<(), FsError> {
-    let volume = target
-        .ancestors()
-        .last()
-        .ok_or_else(|| FsError::NotFound(relative.to_string()))?;
+fn shell_wide_path(target: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let wide: Vec<u16> = target.as_os_str().encode_wide().collect();
+    let mut from = Vec::with_capacity(wide.len() + 2);
+    let mut start = 0;
+    if wide.starts_with(&['\\' as u16, '\\' as u16, '?' as u16, '\\' as u16]) {
+        if wide.get(4..8) == Some(&['U' as u16, 'N' as u16, 'C' as u16, '\\' as u16]) {
+            // `\\?\UNC\server\share` -> `\\server\share`
+            from.extend(['\\' as u16, '\\' as u16]);
+            start = 8;
+        } else {
+            // `\\?\D:\...` -> `D:\...`
+            start = 4;
+        }
+    }
+    from.extend_from_slice(&wide[start..]);
+    from.extend([0, 0]);
+    from
+}
+
+/// Send `target` to the Windows Recycle Bin without any shell UI.
+///
+/// The shell is silent on purpose: CobDeck owns the single confirmation, and
+/// the modal already told the user whether the entry will be recycled or
+/// destroyed (see [`LocalFs::can_recycle`]). Keeping
+/// `FOF_WANTNUKEWARNING` around would make Windows ask a second time, with a
+/// different wording, whenever the bin is unreachable.
+///
+/// `fs::canonicalize` returns a verbatim `\\?\` path, which the shell API
+/// rejects, so the prefix is removed before the call.
+#[cfg(windows)]
+fn windows_trash(target: &Path) -> Result<(), FsError> {
+    use std::ptr::{null, null_mut};
+
+    #[repr(C)]
+    struct ShFileOpStructW {
+        hwnd: *mut core::ffi::c_void,
+        w_func: u32,
+        p_from: *const u16,
+        p_to: *const u16,
+        f_flags: u16,
+        any_operations_aborted: i32,
+        name_mappings: *mut core::ffi::c_void,
+        progress_title: *const u16,
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHFileOperationW(operation: *mut ShFileOpStructW) -> i32;
+    }
+
+    const FO_DELETE: u32 = 3;
+    const FOF_SILENT: u16 = 0x0004;
+    const FOF_NOCONFIRMATION: u16 = 0x0010;
+    const FOF_ALLOWUNDO: u16 = 0x0040;
+
+    let from = shell_wide_path(target);
+
+    let mut operation = ShFileOpStructW {
+        hwnd: null_mut(),
+        w_func: FO_DELETE,
+        p_from: from.as_ptr(),
+        p_to: null(),
+        f_flags: FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO,
+        any_operations_aborted: 0,
+        name_mappings: null_mut(),
+        progress_title: null(),
+    };
+    let result = unsafe { SHFileOperationW(&mut operation) };
+    if result != 0 {
+        return Err(FsError::Io(format!(
+            "moving to the recycle bin failed (shell error {result})"
+        )));
+    }
+    if operation.any_operations_aborted != 0 {
+        return Err(FsError::Io(
+            "moving to the recycle bin was cancelled".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the current process can put `target` into the recycle bin.
+///
+/// The shell needs write access to `$Recycle.Bin\<SID>` on the volume that
+/// holds the entry. A low-integrity host cannot write it and the shell then
+/// destroys the entry instead, so probe that folder with a short-lived file
+/// rather than trusting the shell's return code.
+#[cfg(windows)]
+fn windows_recycle_available(target: &Path) -> bool {
+    let Some(volume) = target.ancestors().last() else {
+        return false;
+    };
+    let Some(sid) = current_user_sid() else {
+        return false;
+    };
+    let bin = volume.join("$Recycle.Bin").join(sid);
+    if !bin.is_dir() {
+        // No per-user bin folder on this volume (a network share or removable
+        // media, for example): Windows would delete permanently, so report
+        // that instead of promising a restore.
+        return false;
+    }
+    probe_writable(&bin)
+}
+
+#[cfg(windows)]
+fn probe_writable(dir: &Path) -> bool {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or(0);
+    let probe = dir.join(format!("cobdeck-probe-{}-{nanos}.tmp", std::process::id()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Name of the current user's SID (`S-1-5-21-...`), the folder name the shell
+/// uses inside `$Recycle.Bin`.
+#[cfg(windows)]
+fn current_user_sid() -> Option<String> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process: *mut core::ffi::c_void,
+            desired_access: u32,
+            token: *mut *mut core::ffi::c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token: *mut core::ffi::c_void,
+            class: u32,
+            info: *mut core::ffi::c_void,
+            len: u32,
+            used: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut core::ffi::c_void, string: *mut *mut u16) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        fn LocalFree(memory: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        // `TOKEN_USER` is a `SID_AND_ATTRIBUTES` (one pointer plus a DWORD)
+        // followed by the SID itself, so the buffer carries both. 256 bytes is
+        // far more than any account SID needs.
+        let mut buffer = [0usize; 32];
+        let mut used = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            buffer.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buffer) as u32,
+            &mut used,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        let sid = *buffer.as_ptr().cast::<*mut core::ffi::c_void>();
+        let mut string = std::ptr::null_mut();
+        if ConvertSidToStringSidW(sid, &mut string) == 0 {
+            return None;
+        }
+        let mut len = 0;
+        while *string.add(len) != 0 {
+            len += 1;
+        }
+        let value = String::from_utf16_lossy(std::slice::from_raw_parts(string, len));
+        LocalFree(string.cast());
+        Some(value)
+    }
+}
+
+/// Destroy a file, directory tree or symlink without touching the trash. The
+/// final component is not followed, so a symlink is unlinked instead of its
+/// target.
+#[cfg(windows)]
+fn remove_entry(target: &Path) -> Result<(), FsError> {
+    let file_type = fs::symlink_metadata(target)?.file_type();
+    if file_type.is_symlink() {
+        fs::remove_dir(target).or_else(|_| fs::remove_file(target))?;
+    } else if file_type.is_dir() {
+        fs::remove_dir_all(target)?;
+    } else {
+        fs::remove_file(target)?;
+    }
+    Ok(())
+}
+
+/// Newest recycle-bin entry of `target`: its deletion time, the `$I` metadata
+/// file and the `$R` payload.
+#[cfg(windows)]
+fn newest_recycle_entry(target: &Path) -> Option<(u64, PathBuf, PathBuf)> {
+    let volume = target.ancestors().last()?;
     let recycle_bin = volume.join("$Recycle.Bin");
     let target_key = normalize_recycle_path(&target.to_string_lossy());
     let mut best: Option<(u64, PathBuf, PathBuf)> = None;
 
-    let Ok(sid_dirs) = fs::read_dir(&recycle_bin) else {
-        return Err(FsError::NotFound(relative.to_string()));
-    };
+    let sid_dirs = fs::read_dir(&recycle_bin).ok()?;
     for sid_dir in sid_dirs.flatten() {
         let Ok(file_type) = sid_dir.file_type() else {
             continue;
@@ -1053,8 +1314,15 @@ fn restore_windows_trash(target: &Path, relative: &str) -> Result<(), FsError> {
             }
         }
     }
+    best
+}
 
-    let Some((_, metadata, payload)) = best else {
+/// Restore a Windows recycle-bin item by reading its `$I` metadata and moving
+/// the paired `$R` payload back to the original path. This avoids depending on
+/// an interactive shell session, which is not available in every host process.
+#[cfg(windows)]
+fn restore_windows_trash(target: &Path, relative: &str) -> Result<(), FsError> {
+    let Some((_, metadata, payload)) = newest_recycle_entry(target) else {
         return Err(FsError::NotFound(relative.to_string()));
     };
     if fs::symlink_metadata(target).is_ok() {
@@ -1404,6 +1672,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// The trash is a per-user folder named after the token SID; the shell
+    /// cannot recycle anything when the process cannot write it.
+    #[cfg(windows)]
+    #[test]
+    fn the_recycle_probe_names_the_token_sid_folder() {
+        let sid = current_user_sid().expect("current user SID");
+        assert!(sid.starts_with("S-1-"), "{sid}");
+        assert!(!sid.contains('\\'), "{sid}");
+    }
+
+    /// A host without a writable `$Recycle.Bin` must report `Permanent` so the
+    /// UI never offers an undo it cannot honour. A normal Windows host sends
+    /// the temporary file to the trash instead; both outcomes are accepted.
+    #[cfg(windows)]
+    #[test]
+    fn delete_reports_what_happened_to_the_entry() {
+        let root = temp_dir("trash-outcome");
+        let fs = LocalFs::new(&root).unwrap();
+        fs.create_file("gone.txt").unwrap();
+        let outcome = fs.delete_to_trash("gone.txt").unwrap();
+        assert!(!root.join("gone.txt").exists());
+        assert_eq!(
+            outcome,
+            if fs.can_recycle() {
+                DeleteOutcome::Recycled
+            } else {
+                DeleteOutcome::Permanent
+            }
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn binary_and_image_detection() {
         let root = temp_dir("binary");
@@ -1618,6 +1918,19 @@ mod tests {
             normalize_recycle_path(r"D:\work\note.txt"),
             normalize_recycle_path(r"D:\work\other.txt")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_path_drops_the_verbatim_prefix_and_double_terminates() {
+        let wide = shell_wide_path(Path::new(r"\\?\D:\work\cob-deck\note.txt"));
+        let text = String::from_utf16_lossy(&wide[..wide.len() - 2]);
+        assert_eq!(text, r"D:\work\cob-deck\note.txt");
+        assert_eq!(&wide[wide.len() - 2..], &[0, 0]);
+
+        let wide = shell_wide_path(Path::new(r"\\?\UNC\server\share\note.txt"));
+        let text = String::from_utf16_lossy(&wide[..wide.len() - 2]);
+        assert_eq!(text, r"\\server\share\note.txt");
     }
 
     #[test]

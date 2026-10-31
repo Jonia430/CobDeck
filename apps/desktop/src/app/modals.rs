@@ -37,17 +37,22 @@ impl CobDeckApp {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgba(if dialog.remote {
+                    .text_color(rgba(if dialog.remote || !dialog.recyclable {
                         theme::danger()
                     } else {
                         theme::muted()
                     }))
                     .child(if dialog.remote {
                         self.tr("This cannot be undone.", "此操作不可撤销。")
-                    } else {
+                    } else if dialog.recyclable {
                         self.tr(
                             "It will be moved to the system trash.",
                             "文件会移动到系统回收站。",
+                        )
+                    } else {
+                        self.tr(
+                            "The system trash is unavailable here, so the file will be deleted permanently and cannot be restored.",
+                            "当前无法使用系统回收站，文件将被永久删除且无法恢复。",
                         )
                     }),
             )

@@ -22,7 +22,8 @@ use cob_explorer::{
     SortOrder, UndoStack,
 };
 use cob_fs::{
-    Entry, EntryKind, FileContent, FsError, LineEnding, LocalFs, TextEncoding, fuzzy_file_score,
+    DeleteOutcome, Entry, EntryKind, FileContent, FsError, LineEnding, LocalFs, TextEncoding,
+    fuzzy_file_score,
 };
 use cob_git::{
     CommitOptions, ConflictSide, DiffRow, DiffRowKind, FileDiff, GitBranch, GitCommit, GitDiff,
@@ -440,6 +441,9 @@ struct FileDialog {
     path: String,
     remote: bool,
     busy: bool,
+    /// Local delete: the host can reach the system trash. The modal promises a
+    /// restore only in that case, because a sandboxed host permanently deletes.
+    recyclable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

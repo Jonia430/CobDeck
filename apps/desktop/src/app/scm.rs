@@ -1911,9 +1911,12 @@ impl CobDeckApp {
         if untracked && self.settings.scm.discard_untracked_to_trash {
             if let Some(fs) = self.fs.as_ref() {
                 match fs.delete_to_trash(&path) {
-                    Ok(()) => self
+                    Ok(DeleteOutcome::Recycled) => self
                         .file_undo
                         .push(FileUndo::Trashed { path: path.clone() }),
+                    // A host without a reachable trash destroys the file, so
+                    // there is nothing to undo.
+                    Ok(DeleteOutcome::Permanent) => {}
                     Err(error) => {
                         self.git_error = Some(error.to_string());
                         cx.notify();

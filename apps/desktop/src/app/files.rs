@@ -1292,10 +1292,12 @@ impl CobDeckApp {
 
     pub(super) fn open_file_delete_dialog(&mut self, path: String, cx: &mut Context<Self>) {
         let remote = self.active_remote().is_some();
+        let recyclable = !remote && self.fs.as_ref().is_some_and(|fs| fs.can_recycle());
         self.file_dialog = Some(FileDialog {
             path,
             remote,
             busy: false,
+            recyclable,
         });
         self.file_error = None;
         if !self.settings.explorer.confirm_delete {
@@ -1854,28 +1856,64 @@ impl CobDeckApp {
             return;
         }
 
-        let Some(fs) = self.fs.as_ref() else {
+        let Some(fs) = self.fs.clone() else {
             return;
         };
-        match fs.delete_to_trash(&path) {
-            Ok(()) => {
-                self.forget_editors_under(&path);
-                self.file_undo
-                    .push(FileUndo::Trashed { path: path.clone() });
-                self.file_dialog = None;
-                self.file_error = None;
-                self.refresh_local_inline_parent(&parent);
-                if !parent.is_empty() {
-                    self.file_tree.explorer.select_only(&parent);
-                }
-                self.schedule_git_refresh(cx);
-                cx.notify();
-            }
-            Err(error) => {
-                self.file_error = Some(error.to_string());
-                cx.notify();
-            }
+        if let Some(dialog) = self.file_dialog.as_mut() {
+            dialog.busy = true;
         }
+        // The delete goes through the shell and can block on a slow or locked
+        // volume, so it runs on a worker thread and the modal stays responsive.
+        let path_for_task = path.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(fs.delete_to_trash(&path_for_task));
+        });
+        let path_for_ui = path.clone();
+        let parent_for_ui = parent.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let dialog_matches = this
+                    .file_dialog
+                    .as_ref()
+                    .is_some_and(|dialog| dialog.path == path_for_ui);
+                match result {
+                    Ok(outcome) => {
+                        this.forget_editors_under(&path_for_ui);
+                        // Only a real trash entry can be restored, so a host
+                        // that permanently deletes must not offer an undo.
+                        if outcome == DeleteOutcome::Recycled {
+                            this.file_undo.push(FileUndo::Trashed {
+                                path: path_for_ui.clone(),
+                            });
+                        }
+                        if dialog_matches {
+                            this.file_dialog = None;
+                            this.file_error = None;
+                        }
+                        this.refresh_local_inline_parent(&parent_for_ui);
+                        if !parent_for_ui.is_empty() {
+                            this.file_tree.explorer.select_only(&parent_for_ui);
+                        }
+                        this.schedule_git_refresh(cx);
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        if dialog_matches {
+                            if let Some(dialog) = this.file_dialog.as_mut() {
+                                dialog.busy = false;
+                            }
+                            this.file_error = Some(error.to_string());
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn insert_selected_path(&mut self, cx: &mut Context<Self>) {
