@@ -1656,7 +1656,8 @@ pub struct CobDeckApp {
     last_window_save: Instant,
     /// Last observed activation state, for `on_window_change` auto save.
     last_window_active: bool,
-    /// Rolling window of root-render construction times (debug builds only).
+    /// Rolling window of root-render construction times (debug builds, or a
+    /// release build with `COBDECK_FRAME_BUDGET=1`).
     frame_budget: FrameBudget,
     /// Cached line index for the active plain-text file, keyed by path and
     /// buffer version, so resizing the window does not re-scan the buffer.
@@ -1949,9 +1950,14 @@ impl CobDeckApp {
 
     /// Record how long building the root element tree took. GPUI runs layout
     /// and paint after `Render::render` returns, so this only covers element
-    /// construction; enable `RUST_LOG=debug` to see the rolling summary.
+    /// construction; enable `RUST_LOG=debug` to see the rolling summary. The
+    /// counters also work in release builds behind `COBDECK_FRAME_BUDGET=1`,
+    /// where a manual 60fps baseline can be measured.
     fn record_frame_time(&mut self, elapsed: Duration) {
-        if !cfg!(debug_assertions) {
+        static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+            cfg!(debug_assertions) || std::env::var_os("COBDECK_FRAME_BUDGET").is_some()
+        });
+        if !*ENABLED {
             return;
         }
         self.frame_budget.frames += 1;

@@ -40,6 +40,7 @@
 - 回收站删除安全化（A5 验收发现，2026-10-31 二次修订）：`trash` 5.x 在 Windows 用 `IFileOperation` 并屏蔽全部 UI，无法回收时会静默永久删除——自动化会话（Low 完整性，不能写 `$Recycle.Bin`）里删除文件既没有回收站条目也没有提示。第一版改成 `SHFileOperationW`（`FOF_ALLOWUNDO | FOF_SILENT | FOF_WANTNUKEWARNING`），虽然不会再静默，但会在 CobDeck 确认框之后再弹一个系统“确实要永久删除吗”，而且 `windows_trash` 用 `spawn().join()` 从 UI 线程等结果，弹框期间主窗口一直“未响应”。现在：`LocalFs::can_recycle` 预先探测 `$Recycle.Bin\<SID>` 能否写入，删除对话框据此承诺“移到回收站”或明确提示“永久删除且无法撤销”；Shell 调用改为 `FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO`（不弹任何系统框），`delete_to_trash` 用回收站 `$I` 元数据确认结果并返回 `DeleteOutcome`，只有 `Recycled` 才记 `Ctrl+Z`；删除在工作线程执行，UI 只等 channel。新增 `the_recycle_probe_names_the_token_sid_folder` 与 `delete_reports_what_happened_to_the_entry` 单测。
 - diff 撤销与错误恢复（A3 第一项）：hunk 还原成功后记录其前向 patch，diff 头部出现 **撤销还原**，`Ctrl+Z` 也可触发；本地/远程、工作区/暂存区四个路径都通过 `git apply`（必要时 `--cached`）恢复，`cob-git` 新增 `apply_worktree_patch` / `apply_index_patch` 及往返单测。还原失败时错误横幅提供 **重新加载**；`git apply` 冲突/过期错误统一提示“改动已无法应用，请重新加载”。`load_diff` 失败不再让 tab 永久停在 `busy`，而是把错误落到该 diff 视图；有未解决冲突的文件禁止按 hunk 丢弃，提示先解决冲突。还原最后一个 hunk 后 diff 保留为“没有文本更改”状态，以便撤销。
 - 大文件 / 长行 / 图片边界（A3 第二项）：编辑器行索引上限从 5,000 提到 100,000 行，超出时在顶部显示“仅显示前 N / M 行”，不再静默丢掉尾部；单行按 4,000 列裁切并加省略号，`max_columns` 同步封顶，避免压缩/混淆文件把一行铺成数百万像素。图片查看器在交给 GPUI 解码前读取文件头：PNG/JPEG/GIF/BMP/WEBP 像素数超过 3,200 万或文件超过 32 MB 时拒绝预览并提示用外部程序打开，防止解压炸弹耗尽内存；其余格式只按文件大小限制。新增 `app/image_info.rs` 纯探测函数与 5 个单测。
+- 帧预算基准入口：`FrameBudget` 现在在 release 构建里也能通过 `COBDECK_FRAME_BUDGET=1`（配合 `RUST_LOG=debug`）输出构造耗时摘要，供真实窗口 60fps 基准使用；仍只覆盖构造阶段。
 - `cargo test --workspace`：344 通过、0 失败、2 ignored（2026-10-31，含本次新增的删除结果、行索引、patch 往返与图片头单测）。
 - 阶段一收口（2026-10-31）：A1 已验收；A2 的多仓库/多根 workspace 决定不做；下一项为 A3（diff staged 侧 undo、大文件/长行/图片边界，Search Editor 可选）与 A4（Entity 级渲染隔离、真实窗口 60fps 基准）。
 
@@ -153,15 +154,15 @@
 ## P6：渲染性能与渲染架构
 
 - [x] 统一编辑器内容行模型并虚拟化：
-  - [x] 普通编辑器：`EditorLineIndex` 扁平行模型 + `uniform_list` 视口渲染，保留光标、行号、find 高亮、IME、点击定位和水平滚动；5000 行显示上限保持不变（2026-10-30）。行索引按 `(path, version)` 缓存，缩放窗口不再重扫缓冲区；切换/重载文件时清空缓存。
+  - [x] 普通编辑器：`EditorLineIndex` 扁平行模型 + `uniform_list` 视口渲染，保留光标、行号、find 高亮、IME、点击定位和水平滚动。行索引按 `(path, version)` 缓存，缩放窗口不再重扫缓冲区；切换/重载文件时清空缓存。行上限已由 5,000 提升到 100,000 并带截断提示（2026-10-31，见 A3 条目）。
   - [x] Git diff：`DiffListRow` 把 hunk 行、gap 切换行和展开的上下文行扁平化为统一 18px 行模型，`render_diff_body` 改用 `uniform_list` 只渲染可见行；`diff_focus_hunk` 与滚动定位迁移到扁平索引（2026-10-30）。
   - [x] SEARCH：分组头、命中行和上下文行扁平化为统一 22px 行模型，结果列表改用 `uniform_list`；折叠文件只影响扁平模型，不构造元素（2026-10-30）。
   - [x] GIT 主列表已虚拟化并缓存行模型；如 branch/graph/stash 数量继续增长，也纳入同一行模型。
 - [ ] 渲染隔离：把编辑器内容、GIT/SEARCH 面板等重内容放进独立 Entity view，宽度变化只触发布局而不是整棵根视图重建；避免拖动分界线时重跑所有面板的构建逻辑。
   - [x] 数据层隔离（2026-10-30）：编辑器/ diff / SEARCH 全部虚拟化，编辑器行索引缓存；宽度变化时只重建可见行，不再构造全部行元素。
-  - [ ] Entity 级隔离仍未做：面板的事件监听依赖 `Context<CobDeckApp>`，拆成子 Entity 需要迁移事件与状态所有权，属于跨全部 UI 的重构，单独排期。
+  - [ ] Entity 级隔离（2026-10-31 评估，建议按“不做”收口）：GPUI 0.2.2 的 `AnyView` 只在 `!window.refreshing` 时复用子视图的 prepaint，而父视图渲染子视图时恰好处于 `refreshing`；同时 `Window::mark_view_dirty` 会把子视图的所有祖先一并标脏。拖动分界线会修改根视图的宽度状态并 notify 根视图，因此所有可见面板必然重建，拆成子 Entity 无法达到“宽度变化只触发布局”的目标。每帧构造已经由数据层虚拟化限制在可见行，除非升级 GPUI，否则只保留真实窗口基准，不再做这项重构。
 - [ ] 帧预算与回归基线：
-  - [x] 构造阶段计时（2026-10-30）：`FrameBudget` 统计根视图 `render` 的元素构造耗时，debug 构建每 300 帧输出一次 `log::debug!` 摘要（`RUST_LOG=debug` 查看）。GPUI 未公开 layout/paint 计时，因此只覆盖构造阶段。
+  - [x] 构造阶段计时（2026-10-30，2026-10-31 扩展）：`FrameBudget` 统计根视图 `render` 的元素构造耗时，每 300 帧输出一次 `log::debug!` 摘要（`RUST_LOG=debug` 查看）；release 构建设置 `COBDECK_FRAME_BUDGET=1` 也会启用，便于做真实窗口基准。GPUI 未公开 layout/paint 计时，因此只覆盖构造阶段。
   - [ ] 真实窗口 60fps 手工基准：2k+ Git 变更、10k diff 行、100k 文件树、20k 搜索结果仍需要在 GUI 中实测；模型层的扁平化有单元测试覆盖行数/索引正确性。
 - [x] 大文件/长行视口：普通编辑器 100k 行上限（超出显示提示，不再静默截断）、单行 4,000 列裁切、图片查看器 32 MB/32 MP 解码上限与降级提示（2026-10-31）。
 - [ ] 真实窗口自动化冒烟：把本次诊断用的 PowerShell 截图/点击/输入/拖动流程产品化为 `scripts/` 下的 smoke 脚本，覆盖 modal 输入、分界线拖动、GIT/SEARCH 和 diff。
