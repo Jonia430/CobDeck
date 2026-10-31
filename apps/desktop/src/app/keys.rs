@@ -87,6 +87,15 @@ impl CobDeckApp {
             return;
         }
 
+        if self.show_ssh_picker {
+            if key == "escape" {
+                self.close_ssh_picker(cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+
         if self.show_ssh {
             if key == "escape" {
                 self.close_ssh(cx);
@@ -358,6 +367,7 @@ impl CobDeckApp {
             && !self.palette_open
             && !self.show_settings
             && !self.show_ssh
+            && !self.show_ssh_picker
             && self.rename.is_none()
             && self.workspace_input.is_none()
             && self.file_dialog.is_none()
@@ -491,6 +501,7 @@ impl CobDeckApp {
         }
 
         if self.show_ssh
+            || self.show_ssh_picker
             || self.rename.is_some()
             || self.workspace_input.is_some()
             || self.file_dialog.is_some()

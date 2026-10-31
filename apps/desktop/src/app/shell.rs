@@ -12,6 +12,7 @@ impl CobDeckApp {
         let mut workspace_groups = Vec::new();
         for workspace in self.workspaces.workspaces() {
             let is_active = active_workspace_id.as_deref() == Some(workspace.id.as_str());
+            let show_terminals = workspace.show_terminals;
             let sessions = if is_active {
                 collect_sidebar_sessions(
                     &workspace.id,
@@ -19,6 +20,7 @@ impl CobDeckApp {
                     Some(&self.panes),
                     None,
                     true,
+                    show_terminals,
                     cx,
                 )
             } else if let Some(space) = self.spaces.get(&workspace.id) {
@@ -28,6 +30,7 @@ impl CobDeckApp {
                     Some(&space.panes),
                     None,
                     false,
+                    show_terminals,
                     cx,
                 )
             } else if let Some(stored) = self.stored_layouts.spaces.get(&workspace.id) {
@@ -37,6 +40,7 @@ impl CobDeckApp {
                     None,
                     Some(stored),
                     false,
+                    show_terminals,
                     cx,
                 )
             } else {
@@ -45,6 +49,7 @@ impl CobDeckApp {
             let session_count = sessions.len();
             let expanded = !self.collapsed_workspaces.contains(&workspace.id);
             let workspace_id = workspace.id.clone();
+            let menu_id = workspace.id.clone();
             let toggle_id = workspace.id.clone();
             let remove_id = workspace.id.clone();
             let workspace_name = workspace.name.clone();
@@ -79,6 +84,19 @@ impl CobDeckApp {
                 .on_click(cx.listener(move |this, _event, window, cx| {
                     this.switch_workspace(&workspace_id, window, cx);
                 }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_context_menu(
+                            ContextMenuTarget::Workspace(menu_id.clone()),
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            window,
+                            cx,
+                        );
+                    }),
+                )
                 .child(
                     div()
                         .id(SharedString::from(format!(
@@ -181,13 +199,18 @@ impl CobDeckApp {
                     .flex_col();
 
                 if sessions.is_empty() {
+                    let empty_label = if show_terminals {
+                        self.tr("no sessions", "没有会话")
+                    } else {
+                        self.tr("no agents", "没有 Agent")
+                    };
                     session_column = session_column.child(
                         div()
                             .px_2()
                             .py_1()
                             .text_xs()
                             .text_color(rgba(theme::dim()))
-                            .child(self.tr("no sessions", "没有会话")),
+                            .child(empty_label),
                     );
                 } else {
                     for session in sessions {
@@ -200,6 +223,16 @@ impl CobDeckApp {
                         let status_label = self.tr_status(status);
                         let show_status = status != SessionStatus::Idle;
                         let kind = session.kind;
+                        let agent_badge = session.agent_tag.clone().map(|(name, color)| {
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px_1()
+                                .rounded_sm()
+                                .text_xs()
+                                .text_color(rgba(color))
+                                .child(name)
+                        });
                         session_column = session_column.child(
                             div()
                                 .id(SharedString::from(format!("session-{session_id}")))
@@ -240,6 +273,7 @@ impl CobDeckApp {
                                         })
                                         .child(session.title),
                                 )
+                                .children(agent_badge)
                                 .when(show_status, |this| {
                                     this.child(
                                         div()
@@ -965,7 +999,7 @@ impl CobDeckApp {
                     (
                         "—".to_string(),
                         tab.title.clone(),
-                        "local",
+                        if self.is_remote() { "ssh" } else { "local" },
                         SessionStatus::Idle,
                     )
                 }
@@ -973,7 +1007,7 @@ impl CobDeckApp {
                 (
                     "—".to_string(),
                     tab.title.clone(),
-                    "local",
+                    if self.is_remote() { "ssh" } else { "local" },
                     SessionStatus::Idle,
                 )
             }
@@ -981,7 +1015,7 @@ impl CobDeckApp {
             (
                 "—".to_string(),
                 "no session".to_string(),
-                "local",
+                if self.is_remote() { "ssh" } else { "local" },
                 SessionStatus::Idle,
             )
         };
@@ -991,7 +1025,12 @@ impl CobDeckApp {
             .and_then(|tab| tab.active_pane.as_deref())
             .and_then(|pane_id| self.panes.get(pane_id))
             .and_then(|pane| pane.ssh_control.as_ref())
-            .map(|control| control.config().label());
+            .map(|control| control.config().label())
+            .or_else(|| {
+                self.remote
+                    .as_ref()
+                    .map(|remote| format!("{}@{}", remote.user, remote.host))
+            });
         let encoding_label = self
             .active_file()
             .filter(|file| !file.binary && file.diff.is_none())
@@ -1031,8 +1070,8 @@ impl CobDeckApp {
                     .gap_1()
                     .cursor_pointer()
                     .hover(|style| style.bg(rgba(theme::hover())))
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.open_ssh(window, cx);
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.open_ssh_picker(cx);
                     }))
                     .child(
                         div()
@@ -1159,6 +1198,7 @@ impl CobDeckApp {
         let (window_width, _) = logical_window_size(window);
         let nav_width = TITLEBAR_NAV_BUTTON * 2.0 + TITLEBAR_NAV_GAP;
         let left_width = ((window_width - nav_width) / 2.0).max(0.0);
+        let remote_badge = self.remote_label();
 
         div()
             .h(px(TITLEBAR_HEIGHT))
@@ -1187,7 +1227,20 @@ impl CobDeckApp {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgba(theme::text()))
                             .child(cob_brand::NAME),
-                    ),
+                    )
+                    .when_some(remote_badge, |this, label| {
+                        this.child(
+                            div()
+                                .max_w(px(220.0))
+                                .truncate()
+                                .px_1()
+                                .rounded_sm()
+                                .bg(rgba(theme::accent_bg()))
+                                .text_xs()
+                                .text_color(rgba(theme::accent()))
+                                .child(label),
+                        )
+                    }),
             )
             .child(
                 div()

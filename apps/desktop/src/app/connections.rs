@@ -156,6 +156,11 @@ impl CobDeckApp {
     }
 
     pub(crate) fn record_local_workspace(&mut self) {
+        // Remote roots look like `PathBuf`s but are POSIX strings; they must
+        // never enter the local recents list.
+        if self.is_remote() {
+            return;
+        }
         if let Some(root) = self.workspaces.active_root() {
             self.connections.record_local(&root);
         }

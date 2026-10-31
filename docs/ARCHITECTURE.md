@@ -138,7 +138,7 @@ UI 不做增量 patch，也不假设两帧之间的差异。这样即使 UI 掉�
    - 未知 + `accept_unknown_host_key` → 追加后接受；追加失败（只读 profile、沙箱、文件被占用）不阻断本次连接，而是记录 warning 并通过 `SshSession::warning` 显示，下次连接重新询问；
    - 未知且未授权 → 拒绝，并给出 SHA256 指纹。
 2. 认证：password 或 private key（支持 passphrase；RSA 自动协商 hash）。
-3. `channel_open_session` → `request_pty("xterm-256color", cols, rows)` → `request_shell`。
+3. `channel_open_session` → `request_pty("xterm-256color", cols, rows)` → `request_shell`。若 `SshConfig.start_dir` 非空，在 shell 启动后写入一行 `cd -- '<绝对路径>'`，让远程工作区的新 tab 从 workspace 根目录开始。
 4. `spawn_stream` 创建 session actor 和 `StreamPeer`。
 5. Tokio task 循环 `select!`：
    - `StreamCommand::Write` → `channel.data_bytes`；
@@ -147,6 +147,17 @@ UI 不做增量 patch，也不假设两帧之间的差异。这样即使 UI 掉�
    - `channel.wait()` → `Feed::Bytes` / `Feed::Exit`。
 
 SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令，没有终端状态复制。
+
+### 远程窗口模型
+
+连接成功后不把 SSH pane 插入当前工作区，而是由 `app/remote.rs` 用 `App::open_window` 打开一个新窗口。窗口持有 `RemoteWindow { user, host, port, home, control, config }`：
+
+- 工作区根是远程绝对路径，列表和布局存到 `state.json` 同级的 `remote/<user>@<host>-<port>/`；
+- 窗口打开时不自动建 workspace：先弹出远程文件夹选择器，默认路径是该主机上次的 workspace 根，否则是 `pwd`；连接本身放进 `pending_remote_session`，确认文件夹后成为第一个 tab（必要时向 shell 写入 `cd`），不额外建一条连接；
+- 之后每个 tab/分屏各自调用 `connect_session`（复用窗口的 `SshConfig`，其中包含内存中的认证材料），因此仍然满足“一个连接只有一个登录 shell”，`probe_agent` 的 sshd 进程树不会被同一连接上的其他 shell 污染；
+- 新 tab 用 `start_dir` 进入 workspace 根；
+- `ensure_remote_workspace` 为活动 pane 建立 `RemoteFs` 并同步 FILES/GIT/Agent；窗口级 `control` 只用于远程目录选择器的 `list_remote_dirs` / `canonical_remote_dir`，避免新工作区首个 tab 尚未连上时选择器不可用；
+- 本地窗口恢复旧 `layouts.json` 时拒绝 `ssh` pane，防止重新出现本地/远程混用。
 
 ## 测试策略
 

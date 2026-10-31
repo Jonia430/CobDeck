@@ -1,0 +1,1030 @@
+//! Remote windows: one SSH host per window, remote workspaces and the remote
+//! folder picker.
+//!
+//! A remote window never holds local panes. Each tab opens its own SSH
+//! connection (the same credentials as the window) so the process probe keeps
+//! attributing agents per pane instead of seeing every shell on the host.
+//!
+//! Child module of `app`. Methods still take `CobDeckApp`; they share the state
+//! defined in the parent module.
+
+use super::*;
+
+use cob_connections::RecentEntry;
+use cob_remote::{canonical_remote_dir, list_remote_dirs};
+use gpui::{TitlebarOptions, WindowBounds, WindowOptions, size};
+
+/// Where a newly connected remote pane should be inserted. The target is
+/// captured before the async connection so a user switching workspaces while
+/// the connection opens still gets the pane in the right place.
+enum RemoteInsert {
+    Tab {
+        name: Option<String>,
+    },
+    Split {
+        tab_id: String,
+        pane_id: String,
+        direction: SplitDirection,
+    },
+}
+
+/// `remote/<user>@<host>-<port>/state.json`, beside the local `state.json`.
+pub(super) fn remote_state_path(global_state_path: &Path, config: &SshConfig) -> PathBuf {
+    let base = global_state_path.parent().unwrap_or_else(|| Path::new("."));
+    let raw = format!("{}@{}", config.user, config.host);
+    let safe: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '@') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    base.join("remote")
+        .join(format!("{safe}-{}", config.port))
+        .join("state.json")
+}
+
+impl CobDeckApp {
+    pub(super) fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    pub(super) fn remote_label(&self) -> Option<String> {
+        self.remote.as_ref().map(|remote| {
+            if remote.port == 22 {
+                format!("SSH {}@{}", remote.user, remote.host)
+            } else {
+                format!("SSH {}@{}:{}", remote.user, remote.host, remote.port)
+            }
+        })
+    }
+
+    /// Root of the active workspace as a remote path, when this is a remote
+    /// window.
+    pub(super) fn remote_root_string(&self) -> Option<String> {
+        self.is_remote()
+            .then(|| self.workspaces.active_root())
+            .flatten()
+            .map(|root| display_path(&root))
+    }
+
+    /// A control channel for work that is not tied to one pane (folder
+    /// picker, path lookup). Prefers the active pane, then any pane in the
+    /// window.
+    pub(super) fn remote_control(&self) -> Option<SshControl> {
+        if let Some(pane) = self.active_pane()
+            && let Some(control) = &pane.ssh_control
+        {
+            return Some(control.clone());
+        }
+        self.panes
+            .values()
+            .find_map(|pane| pane.ssh_control.clone())
+            .or_else(|| self.remote.as_ref().map(|remote| remote.control.clone()))
+    }
+
+    /// Clear the picker but keep its generation monotonic, so a late SFTP
+    /// reply from a closed dialog cannot repopulate a reopened one.
+    fn reset_remote_picker(&mut self) {
+        let generation = self.remote_picker.generation.wrapping_add(1);
+        self.remote_picker = RemotePickerState {
+            generation,
+            ..RemotePickerState::default()
+        };
+    }
+
+    fn remote_config_with_root(&self, root: Option<&str>) -> Option<SshConfig> {
+        let remote = self.remote.as_ref()?;
+        let mut config = remote.config.clone();
+        config.start_dir = root.map(str::to_string);
+        config.cols = 100;
+        config.rows = 28;
+        Some(config)
+    }
+
+    /// Open the window that owns this SSH connection. Called after the shell
+    /// is authenticated and its `pwd` is known.
+    pub(super) fn open_remote_window(
+        &mut self,
+        cx: &mut Context<Self>,
+        session: SshSession,
+        config: SshConfig,
+        home: String,
+    ) -> Result<(), String> {
+        let title = format!("{} — {}@{}", cob_brand::NAME, config.user, config.host);
+        let remote = RemoteWindow {
+            host: config.host.clone(),
+            port: config.port,
+            user: config.user.clone(),
+            home,
+            control: session.control.clone(),
+            config,
+        };
+        let width = self.settings.window_width.unwrap_or(1500.0);
+        let height = self.settings.window_height.unwrap_or(900.0);
+        let display = Bounds::maximized(None, cx);
+        let fitted = crate::initial_window_size(
+            width,
+            height,
+            f32::from(display.size.width),
+            f32::from(display.size.height),
+        );
+        let bounds = Bounds::centered(None, size(px(fitted.width), px(fitted.height)), cx);
+        let handle = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(title.into()),
+                        appears_transparent: true,
+                        ..Default::default()
+                    }),
+                    window_min_size: Some(size(px(fitted.min_width), px(fitted.min_height))),
+                    ..Default::default()
+                },
+                move |window, cx| cx.new(|cx| CobDeckApp::new_remote(window, cx, remote, session)),
+            )
+            .map_err(|error| format!("cannot open the SSH window: {error}"))?;
+        // Connecting should feel like VS Code: the new remote window comes to
+        // the front instead of leaving focus on the local window.
+        let _ = handle.update(cx, |_, window, _| window.activate_window());
+        Ok(())
+    }
+
+    /// Turn the connection that opened the window into the first tab of the
+    /// workspace the user picked. The tab goes into a `SpaceRuntime`, so
+    /// `switch_workspace` activates it exactly like a workspace that was
+    /// already open.
+    fn install_pending_remote_session(
+        &mut self,
+        workspace_id: &str,
+        root: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.pending_remote_session.take() else {
+            return;
+        };
+        let (pane_id, pane) = self.build_remote_pane(cx, session, Some(root.to_string()));
+        // The initial shell starts at the login directory. If the chosen
+        // folder differs, enter it the same way a new tab does; the shell
+        // buffers the line until it is ready.
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.home != root)
+        {
+            pane.session.write(format!("cd -- {}\r", shq(root)));
+        }
+        let mut layout = Layout::new();
+        let tab_id = self.next_id("t");
+        layout.add_tab(TabLayout::new(tab_id, "1".to_string(), pane_id.clone()));
+        let mut panes = HashMap::new();
+        panes.insert(pane_id, pane);
+        self.spaces.insert(
+            workspace_id.to_string(),
+            SpaceRuntime {
+                layout,
+                panes,
+                editors: Vec::new(),
+                active_editor: 0,
+            },
+        );
+    }
+
+    /// Drop the connection that opened the window when the user picks a
+    /// different route (an existing workspace) instead of choosing a folder.
+    pub(super) fn discard_pending_remote_session(&mut self) {
+        if let Some(session) = self.pending_remote_session.take() {
+            session.terminal.kill();
+        }
+    }
+
+    fn build_remote_pane(
+        &mut self,
+        cx: &mut Context<Self>,
+        session: SshSession,
+        root: Option<String>,
+    ) -> (String, PaneRuntime) {
+        let SshSession {
+            terminal,
+            control,
+            remote_ip,
+            warning: _,
+        } = session;
+        let handle = Arc::new(terminal);
+        let title = self.unique_title(&handle.label);
+        let kind = handle.kind;
+        let view = cx.new(|cx| TerminalView::new(handle.clone(), cx));
+        let font_size = self.settings.font_size;
+        view.update(cx, |view, cx| {
+            view.font_size = font_size;
+            cx.notify();
+        });
+        let pane_id = self.next_id("p");
+        let registry = resolve_registry(&self.settings.agents, &self.settings.disabled_agents);
+        Self::spawn_remote_agent_watch(handle.clone(), control.clone(), registry);
+        let pane = PaneRuntime {
+            session: handle,
+            view,
+            title,
+            kind,
+            cwd: None,
+            program: None,
+            args: Vec::new(),
+            ssh_control: Some(control),
+            ssh_ip: remote_ip,
+            remote_fs: None,
+            remote_root: root,
+        };
+        (pane_id, pane)
+    }
+
+    /// Open one more SSH connection for a tab or split in the active remote
+    /// workspace.
+    pub(super) fn spawn_remote_tab_named(
+        &mut self,
+        name: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(workspace_id) = self.workspaces.active_id().map(str::to_string) else {
+            self.error = Some(
+                self.tr("No remote workspace is active.", "没有活动的远程工作区。")
+                    .to_string(),
+            );
+            cx.notify();
+            return false;
+        };
+        let root = self.remote_root_string();
+        self.start_remote_connection(workspace_id, root, RemoteInsert::Tab { name }, cx);
+        true
+    }
+
+    pub(super) fn split_remote_pane(
+        &mut self,
+        tab_id: String,
+        pane_id: String,
+        direction: SplitDirection,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace_id) = self.workspaces.active_id().map(str::to_string) else {
+            return;
+        };
+        let root = self.remote_root_string();
+        self.start_remote_connection(
+            workspace_id,
+            root,
+            RemoteInsert::Split {
+                tab_id,
+                pane_id,
+                direction,
+            },
+            cx,
+        );
+    }
+
+    fn start_remote_connection(
+        &mut self,
+        workspace_id: String,
+        root: Option<String>,
+        target: RemoteInsert,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(config) = self.remote_config_with_root(root.as_deref()) else {
+            self.error = Some(
+                self.tr(
+                    "This window is not connected to SSH.",
+                    "此窗口没有 SSH 连接。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result =
+                tokio::time::timeout(Duration::from_secs(20), cob_ssh::connect_session(config))
+                    .await;
+            let result = match result {
+                Ok(Ok(session)) => Ok(session),
+                Ok(Err(error)) => Err(format!("{error:#}")),
+                Err(_) => Err("SSH connection timed out.".to_string()),
+            };
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(session) => {
+                    this.finish_remote_connection(&workspace_id, root, session, target, cx);
+                }
+                Err(error) => {
+                    if this.workspaces.active_id() == Some(workspace_id.as_str()) {
+                        this.error = Some(error);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_remote_connection(
+        &mut self,
+        workspace_id: &str,
+        root: Option<String>,
+        session: SshSession,
+        target: RemoteInsert,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.workspaces.active_id() == Some(workspace_id);
+        if !active && !self.spaces.contains_key(workspace_id) {
+            // The workspace was closed while the connection was opening.
+            session.terminal.kill();
+            return;
+        }
+        let (pane_id, pane) = self.build_remote_pane(cx, session, root);
+
+        match target {
+            RemoteInsert::Tab { name } => {
+                let tab_id = self.next_id("t");
+                if active {
+                    let title = name
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or_else(|| self.next_tab_name());
+                    self.panes.insert(pane_id.clone(), pane);
+                    self.layout
+                        .add_tab(TabLayout::new(tab_id, title, pane_id.clone()));
+                    self.focus_pending = Some(pane_id);
+                    self.ensure_remote_workspace(cx);
+                } else if let Some(space) = self.spaces.get_mut(workspace_id) {
+                    let title = name
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            next_numbered_title(
+                                space.layout.tabs.iter().map(|tab| tab.title.as_str()),
+                            )
+                        });
+                    space.panes.insert(pane_id.clone(), pane);
+                    space.layout.add_tab(TabLayout::new(tab_id, title, pane_id));
+                }
+                cx.notify();
+            }
+            RemoteInsert::Split {
+                tab_id,
+                pane_id: target_pane,
+                direction,
+            } => {
+                let split_id = self.next_id("s");
+                if active {
+                    if self.layout.split_pane(
+                        &tab_id,
+                        &target_pane,
+                        direction,
+                        split_id,
+                        pane_id.clone(),
+                        0.5,
+                    ) {
+                        self.panes.insert(pane_id.clone(), pane);
+                        self.layout.set_active_pane(&tab_id, &pane_id);
+                        self.focus_pending = Some(pane_id);
+                        self.ensure_remote_workspace(cx);
+                    } else {
+                        pane.session.kill();
+                    }
+                } else if let Some(space) = self.spaces.get_mut(workspace_id) {
+                    if space.layout.split_pane(
+                        &tab_id,
+                        &target_pane,
+                        direction,
+                        split_id,
+                        pane_id.clone(),
+                        0.5,
+                    ) {
+                        space.panes.insert(pane_id.clone(), pane);
+                        space.layout.set_active_pane(&tab_id, &pane_id);
+                    } else {
+                        pane.session.kill();
+                    }
+                } else {
+                    pane.session.kill();
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// Resolve the `RemoteFs` root for the active pane once. Workspace
+    /// switching, the first tab and every new tab call this; the pending pane
+    /// id keeps repeated frames from opening duplicate SFTP channels.
+    pub(super) fn ensure_remote_workspace(&mut self, cx: &mut Context<Self>) {
+        if !self.is_remote() {
+            return;
+        }
+        let Some(pane_id) = self.layout.active().and_then(|tab| tab.active_pane.clone()) else {
+            return;
+        };
+        let Some(pane) = self.panes.get(&pane_id) else {
+            return;
+        };
+        if pane.remote_fs.is_some() {
+            return;
+        }
+        let Some(control) = pane.ssh_control.clone() else {
+            return;
+        };
+        if self.remote_fs_pending.as_deref() == Some(pane_id.as_str()) {
+            return;
+        }
+        let root = pane
+            .remote_root
+            .clone()
+            .or_else(|| self.remote_root_string());
+        let excludes = self.settings.exclude.clone();
+        self.remote_fs_pending = Some(pane_id.clone());
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let root = match root {
+                Some(root) => root,
+                None => match control.exec("pwd", Duration::from_secs(6), 4096).await {
+                    Ok(output) => {
+                        let pwd = output.stdout_text().trim().to_string();
+                        if !pwd.starts_with('/') {
+                            let _ = tx
+                                .send(Err("remote pwd did not return an absolute path".to_string()))
+                                .await;
+                            return;
+                        }
+                        pwd
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Err(format!("{error:#}"))).await;
+                        return;
+                    }
+                },
+            };
+            let fs = RemoteFs::connect(control, root.clone())
+                .await
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(Ok((root, fs))).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.remote_fs_pending.as_deref() == Some(pane_id.as_str()) {
+                    this.remote_fs_pending = None;
+                }
+                match result {
+                    Ok((_, Ok(mut fs))) => {
+                        fs.set_excludes(excludes);
+                        // Store the server's canonical root so Git, search
+                        // and drag-to-terminal paths agree with SFTP even
+                        // when the workspace was a symlink.
+                        let root = fs.root().to_string();
+                        if let Some(pane) = this.panes.get_mut(&pane_id) {
+                            pane.remote_root = Some(root.clone());
+                            pane.remote_fs = Some(fs);
+                        } else {
+                            return;
+                        }
+                        this.record_connected_ssh(&pane_id, &root);
+                        let active = this
+                            .layout
+                            .active()
+                            .and_then(|tab| tab.active_pane.as_deref())
+                            == Some(pane_id.as_str());
+                        if active {
+                            this.sync_git();
+                            this.sync_remote_tree(cx);
+                            this.scan_remote_agents(cx);
+                            if this.dock_tab == DockTab::Git {
+                                this.refresh_git(cx);
+                            }
+                        }
+                        cx.notify();
+                    }
+                    Ok((_, Err(error))) => {
+                        let active = this
+                            .layout
+                            .active()
+                            .and_then(|tab| tab.active_pane.as_deref())
+                            == Some(pane_id.as_str());
+                        if active {
+                            this.error = Some(error);
+                        }
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        let active = this
+                            .layout
+                            .active()
+                            .and_then(|tab| tab.active_pane.as_deref())
+                            == Some(pane_id.as_str());
+                        if active {
+                            this.error = Some(error);
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn open_remote_workspace_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let home = self
+            .remote
+            .as_ref()
+            .map(|remote| remote.home.clone())
+            .unwrap_or_else(|| "/".to_string());
+        let base = self.remote_root_string().unwrap_or(home);
+        let initial = if base.ends_with('/') {
+            base
+        } else {
+            format!("{base}/")
+        };
+        let input = cx.new(|cx| TextField::new(initial, "/home/user/project", false, cx));
+        input.read(cx).focus(window);
+        self.workspace_input = Some(input);
+        self.workspace_error = None;
+        self.reset_remote_picker();
+        self.sync_remote_workspace_picker(cx);
+        cx.notify();
+    }
+
+    /// Poll the dialog's text field from `render`, and list the parent
+    /// directory once per edit. This keeps the text field itself free of a
+    /// callbacks API while still giving VS Code-style suggestions.
+    pub(super) fn sync_remote_workspace_picker(&mut self, cx: &mut Context<Self>) {
+        if !self.is_remote() {
+            return;
+        }
+        let Some(input) = self.workspace_input.clone() else {
+            if !self.remote_picker.query.is_empty()
+                || !self.remote_picker.dirs.is_empty()
+                || self.remote_picker.error.is_some()
+                || self.remote_picker.validating
+            {
+                self.reset_remote_picker();
+            }
+            return;
+        };
+        let query = input.read(cx).value().to_string();
+        if query == self.remote_picker.query {
+            return;
+        }
+        self.remote_picker.query = query.clone();
+        self.remote_picker.error = None;
+        self.remote_picker.generation = self.remote_picker.generation.wrapping_add(1);
+        let generation = self.remote_picker.generation;
+        let home = self
+            .remote
+            .as_ref()
+            .map(|remote| remote.home.clone())
+            .unwrap_or_default();
+        let Some((parent, prefix)) = split_remote_query(&query, &home) else {
+            self.remote_picker.dirs.clear();
+            self.remote_picker.loading = false;
+            cx.notify();
+            return;
+        };
+        let Some(control) = self.remote_control() else {
+            self.remote_picker.dirs.clear();
+            self.remote_picker.loading = false;
+            self.remote_picker.error = Some(
+                self.tr("No active SSH connection.", "没有活动的 SSH 连接。")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        self.remote_picker.dirs.clear();
+        self.remote_picker.loading = true;
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result = list_remote_dirs(&control, &parent).await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.remote_picker.generation != generation || this.workspace_input.is_none() {
+                    return;
+                }
+                this.remote_picker.loading = false;
+                match result {
+                    Ok(dirs) => {
+                        let needle = prefix.to_lowercase();
+                        this.remote_picker.dirs = dirs
+                            .into_iter()
+                            .filter(|dir| {
+                                needle.is_empty() || dir.name.to_lowercase().starts_with(&needle)
+                            })
+                            .take(12)
+                            .collect();
+                    }
+                    Err(error) => {
+                        this.remote_picker.dirs.clear();
+                        this.remote_picker.error = Some(format!("{error:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// A suggestion click completes the typed path and lists its children.
+    pub(super) fn pick_remote_dir(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self.workspace_input.clone() else {
+            return;
+        };
+        let next = if path.ends_with('/') {
+            path.to_string()
+        } else {
+            format!("{path}/")
+        };
+        input.update(cx, |field, cx| field.set_value(next, cx));
+        self.remote_picker.query = String::new();
+        self.remote_picker.generation = self.remote_picker.generation.wrapping_add(1);
+        self.sync_remote_workspace_picker(cx);
+        input.read(cx).focus(window);
+        cx.notify();
+    }
+
+    pub(super) fn commit_remote_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote_picker.validating {
+            return;
+        }
+        let Some(input) = self.workspace_input.clone() else {
+            return;
+        };
+        let raw = input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.workspace_error = Some(
+                self.tr("Enter a remote folder path.", "请输入远程目录路径。")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let home = self
+            .remote
+            .as_ref()
+            .map(|remote| remote.home.clone())
+            .unwrap_or_default();
+        let path = expand_remote_tilde(&raw, &home);
+        if !path.starts_with('/') {
+            self.workspace_error = Some(
+                self.tr(
+                    "The remote path must be absolute (start with /).",
+                    "远程路径必须是绝对路径（以 / 开头）。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(control) = self.remote_control() else {
+            self.workspace_error = Some(
+                self.tr("No active SSH connection.", "没有活动的 SSH 连接。")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        self.remote_picker.validating = true;
+        self.workspace_error = None;
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result = canonical_remote_dir(&control, &path)
+                .await
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(result).await;
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.remote_picker.validating = false;
+                if this.workspace_input.is_none() {
+                    this.reset_remote_picker();
+                    return;
+                }
+                match result {
+                    Ok(root) => this.adopt_remote_workspace(root, window, cx),
+                    Err(error) => {
+                        this.workspace_error = Some(error);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn adopt_remote_workspace(
+        &mut self,
+        root: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.workspaces.active_id().map(str::to_string);
+        let pane_root = root.clone();
+        let workspace = match self.workspaces.add_remote(root) {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                self.workspace_error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        // Reuse the shell that opened the window for the first folder instead
+        // of authenticating a second connection.
+        self.install_pending_remote_session(&workspace.id, &pane_root, cx);
+        if let Some(previous) = previous {
+            self.workspaces.activate(&previous);
+        }
+        self.workspace_input = None;
+        self.workspace_error = None;
+        self.reset_remote_picker();
+        self.switch_workspace(&workspace.id, window, cx);
+        // When the new workspace is already the active one, `switch_workspace`
+        // takes its "same workspace" early return and skips persistence. Save
+        // the new workspace explicitly so it survives closing the window.
+        self.persist_state();
+        self.persist_layouts();
+    }
+
+    pub(super) fn remote_picker_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.is_remote() {
+            return div().into_any_element();
+        }
+        let mut suggestions = Vec::new();
+        for dir in &self.remote_picker.dirs {
+            let path = dir.path.clone();
+            let name = dir.name.clone();
+            let full = format!("{path}/");
+            suggestions.push(
+                div()
+                    .id(SharedString::from(format!("remote-dir-{path}")))
+                    .mx_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.pick_remote_dir(&path, window, cx);
+                    }))
+                    .child(div().text_xs().text_color(rgba(theme::accent())).child("▸"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_sm()
+                            .text_color(rgba(theme::text()))
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(300.0))
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgba(theme::dim()))
+                            .child(full),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let status = if self.remote_picker.validating {
+            Some(
+                self.tr("Checking the remote folder…", "正在检查远程目录…")
+                    .to_string(),
+            )
+        } else if self.remote_picker.loading {
+            Some(self.tr("Looking up folders…", "正在读取目录…").to_string())
+        } else if let Some(error) = &self.remote_picker.error {
+            Some(error.clone())
+        } else if suggestions.is_empty() && !self.remote_picker.query.trim().is_empty() {
+            Some(
+                self.tr(
+                    "No subfolders match; Add still checks the typed path.",
+                    "没有匹配的子目录；仍可直接添加输入的路径。",
+                )
+                .to_string(),
+            )
+        } else {
+            None
+        };
+
+        div()
+            .id("remote-workspace-picker")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(190.0))
+            .overflow_y_scroll()
+            .children(suggestions)
+            .when_some(status, |this, status| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(rgba(if self.remote_picker.error.is_some() {
+                            theme::danger_text()
+                        } else {
+                            theme::dim()
+                        }))
+                        .child(status),
+                )
+            })
+            .into_any_element()
+    }
+
+    pub(super) fn remote_workspace_recent_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(remote) = &self.remote else {
+            return div().into_any_element();
+        };
+        let mut rows = Vec::new();
+        for entry in self.connections.recent_entries() {
+            let RecentEntry::Ssh {
+                user,
+                host,
+                port,
+                path,
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            if user != &remote.user
+                || !host.eq_ignore_ascii_case(&remote.host)
+                || *port != remote.port
+                || path.is_empty()
+            {
+                continue;
+            }
+            let path = path.clone();
+            let drill = format!("{path}/");
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("remote-recent-{path}")))
+                    .mx_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.pick_remote_dir(&drill, window, cx);
+                    }))
+                    .child(div().text_xs().text_color(rgba(theme::muted())).child("↺"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_sm()
+                            .text_color(rgba(theme::text_secondary()))
+                            .child(path),
+                    )
+                    .into_any_element(),
+            );
+            if rows.len() >= 6 {
+                break;
+            }
+        }
+        if rows.is_empty() {
+            return div().into_any_element();
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .px_2()
+                    .text_xs()
+                    .text_color(rgba(theme::faint()))
+                    .child(self.tr("RECENT ON THIS HOST", "此主机最近目录")),
+            )
+            .children(rows)
+            .into_any_element()
+    }
+}
+
+/// Split the typed text into `(parent to list, name prefix to match)`.
+fn split_remote_query(query: &str, home: &str) -> Option<(String, String)> {
+    let text = expand_remote_tilde(query.trim(), home);
+    if !text.starts_with('/') {
+        return None;
+    }
+    if text.ends_with('/') {
+        let parent = if text.len() > 1 {
+            text.trim_end_matches('/').to_string()
+        } else {
+            "/".to_string()
+        };
+        return Some((parent, String::new()));
+    }
+    match text.rsplit_once('/') {
+        Some(("", name)) => Some(("/".to_string(), name.to_string())),
+        Some((parent, name)) => Some((parent.to_string(), name.to_string())),
+        None => None,
+    }
+}
+
+fn expand_remote_tilde(query: &str, home: &str) -> String {
+    if query == "~" {
+        home.to_string()
+    } else if let Some(rest) = query.strip_prefix("~/") {
+        format!("{}/{}", home.trim_end_matches('/'), rest)
+    } else {
+        query.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_queries_split_into_parent_and_prefix() {
+        assert_eq!(
+            split_remote_query("/home/dev/", "/home/dev"),
+            Some(("/home/dev".to_string(), String::new()))
+        );
+        assert_eq!(
+            split_remote_query("/home/dev", "/home/dev"),
+            Some(("/home".to_string(), "dev".to_string()))
+        );
+        assert_eq!(
+            split_remote_query("/", "/home/dev"),
+            Some(("/".to_string(), String::new()))
+        );
+        assert_eq!(
+            split_remote_query("~/work", "/home/dev"),
+            Some(("/home/dev".to_string(), "work".to_string()))
+        );
+        assert_eq!(split_remote_query("relative", "/home/dev"), None);
+        assert_eq!(split_remote_query("", "/home/dev"), None);
+    }
+
+    #[test]
+    fn tilde_expands_only_as_a_path_prefix() {
+        assert_eq!(expand_remote_tilde("~", "/home/dev"), "/home/dev");
+        assert_eq!(expand_remote_tilde("~/src", "/home/dev"), "/home/dev/src");
+        assert_eq!(expand_remote_tilde("~user/src", "/home/dev"), "~user/src");
+        assert_eq!(expand_remote_tilde("/srv", "/home/dev"), "/srv");
+    }
+
+    #[test]
+    fn remote_state_is_scoped_to_the_account_and_port() {
+        let base = PathBuf::from("/tmp/cobdeck/state.json");
+        let config = SshConfig {
+            host: "example.com".into(),
+            port: 2222,
+            user: "root".into(),
+            auth: SshAuth::Password("x".into()),
+            cols: 80,
+            rows: 24,
+            scrollback: 1000,
+            accept_unknown_host_key: false,
+            known_hosts_path: None,
+            start_dir: None,
+        };
+        let path = remote_state_path(&base, &config);
+        assert!(path.ends_with("remote/root@example.com-2222/state.json"));
+    }
+}

@@ -16,7 +16,7 @@ impl CobDeckApp {
             self.render_git(cx)
         } else if search_tab_active {
             self.render_search(cx)
-        } else if self.active_remote().is_some() {
+        } else if self.is_remote() || self.active_remote().is_some() {
             self.render_remote_files(cx)
         } else {
             let root = self

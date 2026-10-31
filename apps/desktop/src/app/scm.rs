@@ -1291,6 +1291,15 @@ impl CobDeckApp {
             return;
         }
         self.remote_git = None;
+        if self.is_remote() {
+            // Without an active remote pane there is nothing to run
+            // `git -C` against; never fall through to a local repository.
+            self.git = None;
+            self.git_status = None;
+            self.git_error = None;
+            self.sync_scm_snapshot();
+            return;
+        }
         let Some(root) = self.workspaces.active_root() else {
             self.git = None;
             self.git_status = None;

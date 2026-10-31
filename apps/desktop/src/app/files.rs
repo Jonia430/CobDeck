@@ -71,6 +71,23 @@ impl CobDeckApp {
         self.inline_file_edit = None;
         self.file_undo.clear();
         self.file_error = None;
+        if self.is_remote() {
+            // A remote window has no local filesystem at all: FILES reads the
+            // active pane's RemoteFs, and a watcher would be meaningless.
+            self.fs = None;
+            self.files_watcher = None;
+            self.file_tree.explorer.set_nodes(Vec::new());
+            self.file_tree.error = None;
+            self.remote_tree.explorer.set_nodes(Vec::new());
+            self.file_tree_scroll
+                .scroll_to_item(0, gpui::ScrollStrategy::Top);
+            self.remote_tree_scroll
+                .scroll_to_item(0, gpui::ScrollStrategy::Top);
+            self.sync_git();
+            self.sync_remote_tree(cx);
+            self.ensure_remote_workspace(cx);
+            return;
+        }
         self.fs = self
             .workspaces
             .active_root()

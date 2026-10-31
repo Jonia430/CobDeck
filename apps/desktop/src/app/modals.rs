@@ -828,7 +828,15 @@ impl CobDeckApp {
             return div().into_any_element();
         };
         let error = self.workspace_error.clone();
-        let recent_section = self.workspace_recent_section(cx);
+        let remote = self.is_remote();
+        let recent_section = if remote {
+            self.remote_workspace_recent_section(cx)
+        } else {
+            self.workspace_recent_section(cx)
+        };
+        let picker_section = remote
+            .then(|| self.remote_picker_section(cx))
+            .unwrap_or_else(|| div().into_any_element());
         div()
             .absolute()
             .occlude()
@@ -854,14 +862,30 @@ impl CobDeckApp {
                         div()
                             .text_lg()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .child(self.tr("Add workspace", "添加工作区")),
+                            .child(if remote {
+                                self.tr("Open Remote Folder", "打开远程文件夹")
+                            } else {
+                                self.tr("Add workspace", "添加工作区")
+                            }),
                     )
-                    .child(div().text_xs().text_color(rgba(theme::muted())).child(self.tr(
-                        "A workspace is a local folder. Recent local folders and SSH sessions are listed below.",
-                        "工作区是本地目录。下面可以快速选择最近打开的本机目录或 SSH 会话。",
-                    )))
-                    .child(field_label_string(self.tr("FOLDER", "目录")))
+                    .child(div().text_xs().text_color(rgba(theme::muted())).child(if remote {
+                        self.tr(
+                            "Type a folder on the SSH host. Subfolders appear as you type; click one to enter it.",
+                            "输入 SSH 主机上的目录。输入时会列出子目录，点击即可进入。",
+                        )
+                    } else {
+                        self.tr(
+                            "A workspace is a local folder. Recent local folders and SSH sessions are listed below.",
+                            "工作区是本地目录。下面可以快速选择最近打开的本机目录或 SSH 会话。",
+                        )
+                    }))
+                    .child(field_label_string(if remote {
+                        self.tr("REMOTE FOLDER", "远程目录")
+                    } else {
+                        self.tr("FOLDER", "目录")
+                    }))
                     .child(input)
+                    .child(picker_section)
                     .child(recent_section)
                     .when(error.is_some(), |this| {
                         this.child(
@@ -914,7 +938,11 @@ impl CobDeckApp {
                                     .on_click(cx.listener(|this, _event, window, cx| {
                                         this.commit_workspace(window, cx);
                                     }))
-                                    .child(self.tr("Add", "添加")),
+                                    .child(if remote {
+                                        self.tr("Open", "打开")
+                                    } else {
+                                        self.tr("Add", "添加")
+                                    }),
                             ),
                     ),
             )

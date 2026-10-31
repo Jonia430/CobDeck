@@ -211,7 +211,7 @@ impl CobDeckApp {
                     self.refresh_git(cx);
                 }
                 PaletteCommand::ConnectSsh => {
-                    self.open_ssh(window, cx);
+                    self.open_ssh_picker(cx);
                 }
                 PaletteCommand::RefreshAgents => {
                     self.scan_agents(cx);

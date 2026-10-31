@@ -15,6 +15,23 @@ impl CobDeckApp {
         }
     }
 
+    /// Toggle ordinary terminal panes in one workspace's sidebar section. The
+    /// choice is per workspace and persisted in `state.json`.
+    pub(super) fn toggle_workspace_terminals(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(show) = self
+            .workspaces
+            .get(id)
+            .map(|workspace| workspace.show_terminals)
+        else {
+            return;
+        };
+        if !self.workspaces.set_show_terminals(id, !show) {
+            return;
+        }
+        self.persist_state();
+        cx.notify();
+    }
+
     pub(super) fn layouts_path(&self) -> PathBuf {
         self.state_path.with_file_name("layouts.json")
     }
@@ -297,72 +314,20 @@ impl CobDeckApp {
         }
         for pane_id in &leaf_ids {
             match stored.panes.get(pane_id) {
-                Some(pane) if pane.local || pane.ssh.is_some() => {}
+                // A local window must never resurrect an SSH pane: remote
+                // panes now belong to their own window. Old layouts that
+                // still contain one fall back to a fresh local tab.
+                Some(pane) if pane.local && pane.ssh.is_none() => {}
                 _ => return false,
             }
         }
 
         let mut panes: HashMap<String, PaneRuntime> = HashMap::new();
-        let mut restored_ssh = Vec::new();
         let mut max_id = 0u64;
         for pane_id in &leaf_ids {
             let Some(pane) = stored.panes.get(pane_id) else {
                 continue;
             };
-            if let Some(ssh) = &pane.ssh {
-                let config = SshConfig {
-                    host: ssh.host.clone(),
-                    port: ssh.port,
-                    user: ssh.user.clone(),
-                    auth: SshAuth::Key {
-                        path: ssh.key_path.clone(),
-                        passphrase: None,
-                    },
-                    cols: 100,
-                    rows: 28,
-                    scrollback: 10_000,
-                    accept_unknown_host_key: ssh.accept_unknown_host_key,
-                    known_hosts_path: None,
-                };
-                let result = runtime::runtime().block_on(tokio::time::timeout(
-                    Duration::from_secs(15),
-                    cob_ssh::connect_session(config),
-                ));
-                let session = match result {
-                    Ok(Ok(session)) => session,
-                    _ => {
-                        for pane in panes.values() {
-                            pane.session.kill();
-                        }
-                        return false;
-                    }
-                };
-                let remote_ip = session.remote_ip.clone();
-                let handle = Arc::new(session.terminal);
-                let control = session.control;
-                let view = cx.new(|cx| TerminalView::new(handle.clone(), cx));
-                panes.insert(
-                    pane_id.clone(),
-                    PaneRuntime {
-                        session: handle,
-                        view,
-                        title: pane.title.clone(),
-                        kind: SessionKind::Ssh,
-                        cwd: None,
-                        program: None,
-                        args: Vec::new(),
-                        ssh_control: Some(control.clone()),
-                        ssh_ip: remote_ip,
-                        remote_fs: None,
-                        remote_root: None,
-                    },
-                );
-                restored_ssh.push((pane_id.clone(), control));
-                if let Some(digits) = pane_id.strip_prefix('p') {
-                    max_id = max_id.max(digits.parse::<u64>().unwrap_or(0));
-                }
-                continue;
-            }
             let cwd = self.shell_cwd(pane.cwd.clone());
             let config = SessionConfig {
                 program: pane.program.clone(),
@@ -421,9 +386,6 @@ impl CobDeckApp {
         self.layout = stored.layout;
         self.panes = panes;
         self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
-        for (pane_id, control) in restored_ssh {
-            self.start_remote_workspace(pane_id, control, cx);
-        }
         if let Some(pane_id) = self.focus_pending.clone() {
             if let Some(pane) = self.panes.get(&pane_id) {
                 pane.view.read(cx).focus(window);
@@ -447,6 +409,13 @@ impl CobDeckApp {
                 .min(self.editors.len().saturating_sub(1));
             return true;
         }
+        if self.is_remote() {
+            // Remote layouts are not replayed after a reconnect: every pane
+            // needs a fresh authenticated connection, and the window itself
+            // only exists because one is already open. A remote workspace
+            // starts with one tab in `switch_workspace`.
+            return false;
+        }
         if let Some(stored) = self.stored_layouts.spaces.get(id).cloned() {
             return self.restore_stored_layout(stored, window, cx);
         }
@@ -460,6 +429,9 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         let id = id.to_string();
+        // Choosing an existing workspace instead of the folder picker means
+        // the connection that opened the window is no longer needed.
+        self.discard_pending_remote_session();
         // Selecting a workspace always reveals its sessions; the chevron is
         // the one place that folds them back up.
         self.collapsed_workspaces.remove(&id);
@@ -467,8 +439,11 @@ impl CobDeckApp {
             if self.layout.tabs.is_empty() && !self.load_workspace_runtime(&id, window, cx) {
                 self.spawn_local_tab(window, cx);
             }
-            if self.fs.is_none() {
+            if self.fs.is_none() && !self.is_remote() {
                 self.sync_workspace_fs(cx);
+            }
+            if self.is_remote() {
+                self.ensure_remote_workspace(cx);
             }
             return;
         }
@@ -538,6 +513,7 @@ impl CobDeckApp {
     }
 
     pub(super) fn load_space(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.discard_pending_remote_session();
         self.editors.clear();
         self.active_editor = 0;
         if !self.load_workspace_runtime(id, window, cx) {
@@ -611,6 +587,10 @@ impl CobDeckApp {
     }
 
     pub(super) fn open_workspace_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_remote() {
+            self.open_remote_workspace_modal(window, cx);
+            return;
+        }
         let input = cx.new(|cx| TextField::new("", "D:\\src or ~/src", false, cx));
         input.read(cx).focus(window);
         self.workspace_input = Some(input);
@@ -619,6 +599,10 @@ impl CobDeckApp {
     }
 
     pub(super) fn commit_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_remote() {
+            self.commit_remote_workspace(window, cx);
+            return;
+        }
         let Some(input) = self.workspace_input.clone() else {
             return;
         };

@@ -17,6 +17,11 @@ pub struct Workspace {
     pub name: String,
     pub root: PathBuf,
     pub created_at: u64,
+    /// List ordinary terminal panes in the sidebar. Off by default: the
+    /// sidebar is an agent monitor, and terminals only appear when the user
+    /// turns this on for the workspace.
+    #[serde(default)]
+    pub show_terminals: bool,
 }
 
 impl Workspace {
@@ -32,6 +37,27 @@ impl Workspace {
             name,
             root,
             created_at: now_secs(),
+            show_terminals: false,
+        }
+    }
+
+    /// A workspace whose root is an absolute POSIX path on an SSH host. The
+    /// root is stored in the same field as a local folder because the remote
+    /// window never mixes the two lists; the string is kept verbatim apart
+    /// from separator normalisation.
+    pub fn new_remote(id: impl Into<String>, root: impl Into<String>) -> Self {
+        let root = root.into();
+        let name = root
+            .rsplit('/')
+            .find(|part| !part.is_empty())
+            .unwrap_or("/")
+            .to_string();
+        Self {
+            id: id.into(),
+            name,
+            root: PathBuf::from(root),
+            created_at: now_secs(),
+            show_terminals: false,
         }
     }
 }
@@ -41,6 +67,8 @@ pub enum WorkspaceError {
     Missing(PathBuf),
     NotDirectory(PathBuf),
     Canonicalize(PathBuf, String),
+    /// Remote roots must be absolute POSIX paths without `.`/`..` segments.
+    InvalidRemoteRoot(String),
     Io(String),
 }
 
@@ -53,6 +81,9 @@ impl std::fmt::Display for WorkspaceError {
             }
             Self::Canonicalize(path, error) => {
                 write!(f, "cannot resolve {}: {error}", path.display())
+            }
+            Self::InvalidRemoteRoot(root) => {
+                write!(f, "invalid remote workspace path: {root}")
             }
             Self::Io(error) => write!(f, "{error}"),
         }
@@ -158,6 +189,32 @@ impl WorkspaceSet {
         Ok(workspace)
     }
 
+    /// Add or activate a remote workspace root. There is no local filesystem
+    /// check: the caller validates the directory over SFTP and passes the
+    /// canonical absolute path. Exact string equality (POSIX, case-sensitive)
+    /// is what makes two remote folders the same workspace.
+    pub fn add_remote(&mut self, root: impl Into<String>) -> Result<Workspace, WorkspaceError> {
+        let raw = root.into();
+        let root = normalize_remote_root(&raw)
+            .ok_or_else(|| WorkspaceError::InvalidRemoteRoot(raw.clone()))?;
+        if let Some(existing) = self
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.root.to_string_lossy() == root.as_str())
+        {
+            let existing = existing.clone();
+            self.active_workspace = Some(existing.id.clone());
+            return Ok(existing);
+        }
+
+        let id = format!("w{}", self.next_id);
+        self.next_id += 1;
+        let workspace = Workspace::new_remote(id.clone(), root);
+        self.workspaces.push(workspace.clone());
+        self.active_workspace = Some(id);
+        Ok(workspace)
+    }
+
     pub fn remove(&mut self, id: &str) -> Option<Workspace> {
         let index = self
             .workspaces
@@ -172,6 +229,21 @@ impl WorkspaceSet {
                 .map(|workspace| workspace.id.clone());
         }
         Some(removed)
+    }
+
+    /// Turn ordinary terminal panes on or off in this workspace's sidebar
+    /// section. Returns whether the workspace exists.
+    pub fn set_show_terminals(&mut self, id: &str, show: bool) -> bool {
+        if let Some(workspace) = self
+            .workspaces
+            .iter_mut()
+            .find(|workspace| workspace.id == id)
+        {
+            workspace.show_terminals = show;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn rename(&mut self, id: &str, name: impl Into<String>) -> bool {
@@ -201,37 +273,47 @@ impl WorkspaceSet {
         }
     }
 
+    /// Load a persisted set without adding a fallback workspace. This is what
+    /// a remote window uses: its list starts empty and is filled with the
+    /// directory the SSH shell reported. Returns `None` when the file is
+    /// missing or unreadable.
+    pub fn load(path: &Path) -> Option<Self> {
+        let text = fs::read_to_string(path).ok()?;
+        match serde_json::from_str::<PersistedState>(&text) {
+            Ok(mut state) => {
+                let max_id = state
+                    .workspaces
+                    .iter()
+                    .filter_map(|workspace| workspace.id.strip_prefix('w'))
+                    .filter_map(|suffix| suffix.parse::<u64>().ok())
+                    .max()
+                    .unwrap_or(0);
+                state.next_id = state.next_id.max(max_id + 1);
+                let mut set = Self {
+                    workspaces: state.workspaces,
+                    active_workspace: state.active_workspace,
+                    next_id: state.next_id,
+                };
+                for workspace in &mut set.workspaces {
+                    workspace.root = simplify_path(workspace.root.clone());
+                }
+                set.validate_active();
+                Some(set)
+            }
+            Err(error) => {
+                log_broken(path, &error.to_string());
+                None
+            }
+        }
+    }
+
     /// Load state, migrate/validate it, and fall back to a workspace at
     /// `fallback_root` when the file is missing or unreadable.
     pub fn load_or_default(path: &Path, fallback_root: PathBuf) -> Self {
-        if let Ok(text) = fs::read_to_string(path) {
-            match serde_json::from_str::<PersistedState>(&text) {
-                Ok(mut state) => {
-                    if !state.workspaces.is_empty() {
-                        let max_id = state
-                            .workspaces
-                            .iter()
-                            .filter_map(|workspace| workspace.id.strip_prefix('w'))
-                            .filter_map(|suffix| suffix.parse::<u64>().ok())
-                            .max()
-                            .unwrap_or(0);
-                        state.next_id = state.next_id.max(max_id + 1);
-                        let mut set = Self {
-                            workspaces: state.workspaces,
-                            active_workspace: state.active_workspace,
-                            next_id: state.next_id,
-                        };
-                        for workspace in &mut set.workspaces {
-                            workspace.root = simplify_path(workspace.root.clone());
-                        }
-                        set.validate_active();
-                        return set;
-                    }
-                }
-                Err(error) => {
-                    log_broken(path, &error.to_string());
-                }
-            }
+        if let Some(set) = Self::load(path)
+            && !set.is_empty()
+        {
+            return set;
         }
 
         let mut set = Self::default();
@@ -299,6 +381,25 @@ fn simplify_path(path: PathBuf) -> PathBuf {
         return PathBuf::from(rest);
     }
     path
+}
+
+/// Canonical spelling of a remote (POSIX) root: absolute, no empty or `.`
+/// segments, no trailing slash except for `/` itself. `..` is rejected
+/// because the caller must canonicalize over SFTP before adding it.
+fn normalize_remote_root(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if !raw.starts_with('/') || raw.contains('\0') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in raw.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => return None,
+            _ => parts.push(part),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
 }
 
 fn now_secs() -> u64 {
@@ -383,6 +484,100 @@ mod tests {
             simplify_path(fs::canonicalize(&root).unwrap())
         );
         let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn terminals_are_hidden_by_default_and_persist_per_workspace() {
+        let root = temp_dir("terminals-root");
+        let state_dir = temp_dir("terminals-dir");
+        let path = state_dir.join("state.json");
+        let mut set = WorkspaceSet::new_default(root.clone()).unwrap();
+        let id = set.active_id().unwrap().to_string();
+        assert!(
+            !set.active().unwrap().show_terminals,
+            "the sidebar must start as an agent monitor"
+        );
+
+        assert!(set.set_show_terminals(&id, true));
+        set.save(&path).unwrap();
+        let mut loaded = WorkspaceSet::load_or_default(&path, temp_dir("fallback"));
+        assert!(loaded.get(&id).unwrap().show_terminals);
+        assert!(!loaded.set_show_terminals("missing", true));
+
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn state_without_show_terminals_keeps_terminals_hidden() {
+        let state_dir = temp_dir("legacy-terminals");
+        let path = state_dir.join("state.json");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(
+            &path,
+            r#"{"version":1,"workspaces":[{"id":"w1","name":"old","root":"C:\\old","created_at":1}],"active_workspace":"w1","next_id":2}"#,
+        )
+        .unwrap();
+
+        let loaded = WorkspaceSet::load_or_default(&path, temp_dir("fallback"));
+        assert_eq!(loaded.len(), 1);
+        assert!(!loaded.get("w1").unwrap().show_terminals);
+
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn remote_workspaces_need_no_local_directory_and_dedup_exactly() {
+        let mut set = WorkspaceSet::default();
+        let added = set.add_remote("/srv/app/").unwrap();
+        assert_eq!(set.active_id(), Some(added.id.as_str()));
+        assert_eq!(added.name, "app");
+        assert_eq!(added.root.to_string_lossy(), "/srv/app");
+
+        let duplicate = set.add_remote("/srv//app").unwrap();
+        assert_eq!(duplicate.id, added.id);
+        assert_eq!(set.len(), 1);
+
+        // Remote paths are case-sensitive even when CobDeck runs on Windows.
+        set.add_remote("/srv/App").unwrap();
+        assert_eq!(set.len(), 2);
+
+        assert!(matches!(
+            set.add_remote("relative/path"),
+            Err(WorkspaceError::InvalidRemoteRoot(_))
+        ));
+        assert!(matches!(
+            set.add_remote("/srv/../etc"),
+            Err(WorkspaceError::InvalidRemoteRoot(_))
+        ));
+
+        let root = set.add_remote("/").unwrap();
+        assert_eq!(root.name, "/");
+        assert_eq!(root.root.to_string_lossy(), "/");
+    }
+
+    #[test]
+    fn remote_state_roundtrips_without_a_local_fallback() {
+        let state_dir = temp_dir("remote-state");
+        let path = state_dir.join("state.json");
+        assert!(WorkspaceSet::load(&path).is_none());
+
+        let mut set = WorkspaceSet::default();
+        set.add_remote("/home/dev/work").unwrap();
+        let active = set.active_id().unwrap().to_string();
+        set.rename(&active, "Remote work");
+        set.save(&path).unwrap();
+
+        let loaded = WorkspaceSet::load(&path).expect("remote state");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.active().unwrap().name, "Remote work");
+        assert_eq!(loaded.active_id(), Some(active.as_str()));
+        assert_eq!(
+            loaded.active().unwrap().root.to_string_lossy(),
+            "/home/dev/work"
+        );
+
         let _ = fs::remove_dir_all(state_dir);
     }
 

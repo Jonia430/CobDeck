@@ -31,7 +31,7 @@ use cob_git::{
     parse_log, parse_status,
 };
 use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
-use cob_remote::{RemoteEntry, RemoteFile, RemoteFs, RemoteFsError, RemoteKind};
+use cob_remote::{RemoteDirEntry, RemoteEntry, RemoteFile, RemoteFs, RemoteFsError, RemoteKind};
 use cob_scm::{
     ScmOptions, ScmSectionKind, ScmSnapshot, ScmViewState, SmartCommitPlan, UntrackedMode,
     ValidationSeverity, validate_commit_message,
@@ -62,6 +62,7 @@ mod keys;
 mod modals;
 mod palette;
 mod panes;
+mod remote;
 mod scm;
 mod search;
 mod settings;
@@ -71,6 +72,7 @@ mod workspaces;
 
 use self::connections::Connections;
 use self::editor::EditorLineIndex;
+use self::remote::remote_state_path;
 
 use crate::find;
 use crate::fonts::TERMINAL_FONT_FAMILY;
@@ -1235,6 +1237,37 @@ struct SshForm {
     busy: bool,
 }
 
+/// One SSH host bound to one window. A remote window never contains local
+/// panes and a local window never contains SSH panes: connecting pops a new
+/// window, like VS Code's remote windows. The auth material stays in memory
+/// (`SshConfig` redacts it in `Debug`) so every tab can open its own SSH
+/// connection and keep per-pane agent probing exact.
+pub(super) struct RemoteWindow {
+    pub(super) host: String,
+    pub(super) port: u16,
+    pub(super) user: String,
+    /// Directory the login shell reported (`pwd`). Used as the first
+    /// workspace root and as the `~` base in the remote folder picker.
+    pub(super) home: String,
+    /// The first connection's control channel. Kept for folder lookups and
+    /// validation while a newly switched workspace is still opening its first
+    /// tab.
+    pub(super) control: SshControl,
+    pub(super) config: SshConfig,
+}
+
+/// State of the remote folder picker shown by the add-workspace dialog.
+#[derive(Default)]
+struct RemotePickerState {
+    /// Last text field value that was listed, to avoid a request per frame.
+    query: String,
+    generation: u64,
+    loading: bool,
+    validating: bool,
+    dirs: Vec<RemoteDirEntry>,
+    error: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 enum RenameTarget {
     Tab(String),
@@ -1249,6 +1282,8 @@ struct RenameState {
 #[derive(Clone, Debug)]
 enum ContextMenuTarget {
     Tab(String),
+    /// Right click on a workspace header in the sidebar.
+    Workspace(String),
     /// Right click on an editor tab. The path identifies the tab because its
     /// index shifts when other tabs close.
     EditorTab(String),
@@ -1293,6 +1328,9 @@ struct SidebarSession {
     status: SessionStatus,
     kind: String,
     active: bool,
+    /// Agent name and color, shown as a badge when `title` is the session
+    /// topic rather than the agent name itself.
+    agent_tag: Option<(String, u32)>,
 }
 
 /// A decoration painted before the file name: a one-letter badge with its
@@ -1515,36 +1553,149 @@ impl Render for DragGhost {
     }
 }
 
+/// The sidebar works as an agent monitor: ordinary terminal panes are hidden
+/// unless the workspace opts in. Stored panes (a workspace that is not open in
+/// this window) have no live agent state, so they only appear when terminals
+/// are shown.
+fn sidebar_session_visible(show_terminals: bool, has_agent: bool) -> bool {
+    show_terminals || has_agent
+}
+
+/// Default tab titles are the lowest free positive number ("1", "2", ...),
+/// matching Herdr's numbered tabs. User-renamed titles simply occupy their
+/// number.
+fn next_numbered_title<'a>(titles: impl Iterator<Item = &'a str>) -> String {
+    let used: std::collections::HashSet<&str> = titles.collect();
+    let mut number = 1usize;
+    loop {
+        let candidate = number.to_string();
+        if !used.contains(candidate.as_str()) {
+            return candidate;
+        }
+        number += 1;
+    }
+}
+
+/// Agents prefix their terminal title with a status glyph ("✳ topic",
+/// "◐ topic", "⠋ topic"). The title is the conversation topic; the glyph is
+/// not part of it.
+fn strip_session_status_glyph(title: &str) -> &str {
+    let mut rest = title.trim();
+    while let Some(first) = rest.chars().next() {
+        if is_session_status_glyph(first) {
+            rest = &rest[first.len_utf8()..];
+        } else {
+            break;
+        }
+    }
+    rest.trim()
+}
+
+fn is_session_status_glyph(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2800}'..='\u{28FF}' | '\u{25D0}'..='\u{25D3}' | '✳' | '✻' | '✽' | '✶' | '✢' | '·' | '*'
+    )
+}
+
+/// A shell/terminal default title; an agent pane must not show it as a topic.
+fn is_shell_window_title(title: &str) -> bool {
+    matches!(
+        title.to_ascii_lowercase().as_str(),
+        "windows powershell"
+            | "powershell"
+            | "powershell 7"
+            | "pwsh"
+            | "pwsh.exe"
+            | "cmd"
+            | "cmd.exe"
+            | "command prompt"
+            | "windows terminal"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "sh"
+            | "dash"
+            | "ksh"
+            | "tcsh"
+            | "ssh"
+            | "login"
+    )
+}
+
+/// Sidebar label for an agent pane: the conversation topic the agent publishes
+/// as its terminal title, else the agent name. The pane's own title stays the
+/// shell name forever, so it must never win here.
+fn sidebar_agent_label(agent_name: &str, session_title: Option<&str>, pane_title: &str) -> String {
+    let topic = session_title
+        .map(strip_session_status_glyph)
+        .unwrap_or_default();
+    if topic.is_empty()
+        || topic.eq_ignore_ascii_case(agent_name)
+        || topic.eq_ignore_ascii_case(pane_title)
+        || is_shell_window_title(topic)
+    {
+        agent_name.to_string()
+    } else {
+        topic.to_string()
+    }
+}
+
 fn collect_sidebar_sessions(
     workspace_id: &str,
     layout: &Layout,
     panes: Option<&HashMap<String, PaneRuntime>>,
     stored: Option<&StoredSpace>,
     active_workspace: bool,
+    show_terminals: bool,
     cx: &Context<CobDeckApp>,
 ) -> Vec<SidebarSession> {
     let mut sessions = Vec::new();
     for tab in &layout.tabs {
         for pane_id in tab.leaves() {
-            let (title, status, kind) =
+            let (title, status, kind, has_agent, agent_tag) =
                 if let Some(pane) = panes.and_then(|panes| panes.get(pane_id)) {
+                    let view = pane.view.read(cx);
+                    let meta = &view.meta;
+                    let agent = meta.agent.as_ref();
+                    let title = match agent {
+                        Some(agent) => {
+                            sidebar_agent_label(&agent.name, meta.title.as_deref(), &pane.title)
+                        }
+                        None => pane.title.clone(),
+                    };
+                    let agent_tag = agent.and_then(|agent| {
+                        (title != agent.name).then(|| {
+                            (
+                                agent.name.clone(),
+                                parse_hex_color(&agent.color).unwrap_or(theme::muted()),
+                            )
+                        })
+                    });
                     (
-                        pane.title.clone(),
-                        pane.view.read(cx).meta.status,
+                        title,
+                        meta.status,
                         match pane.kind {
                             SessionKind::Local => "local",
                             SessionKind::Ssh => "ssh",
                         },
+                        agent.is_some(),
+                        agent_tag,
                     )
                 } else if let Some(pane) = stored.and_then(|space| space.panes.get(pane_id)) {
                     (
                         pane.title.clone(),
                         SessionStatus::Idle,
                         if pane.local { "local" } else { "ssh" },
+                        false,
+                        None,
                     )
                 } else {
                     continue;
                 };
+            if !sidebar_session_visible(show_terminals, has_agent) {
+                continue;
+            }
             sessions.push(SidebarSession {
                 workspace_id: workspace_id.to_string(),
                 tab_id: tab.id.clone(),
@@ -1555,6 +1706,7 @@ fn collect_sidebar_sessions(
                 active: active_workspace
                     && layout.active_tab.as_deref() == Some(tab.id.as_str())
                     && tab.active_pane.as_deref() == Some(pane_id),
+                agent_tag,
             });
         }
     }
@@ -1567,6 +1719,19 @@ pub struct CobDeckApp {
     next_id: u64,
     ssh: SshForm,
     show_ssh: bool,
+    /// VS Code-style remote quick pick: saved hosts plus "Connect to Host…".
+    show_ssh_picker: bool,
+    /// `Some` when this window is bound to one SSH host. All panes in the
+    /// window are remote and the workspace roots are POSIX paths.
+    remote: Option<RemoteWindow>,
+    /// The connection that opened this remote window. Its shell becomes the
+    /// first tab of the first remote folder the user opens, so connecting does
+    /// not create a workspace or a second SSH connection.
+    pending_remote_session: Option<SshSession>,
+    remote_picker: RemotePickerState,
+    /// Pane whose `RemoteFs` is being resolved, so repeated frames do not
+    /// open the same SFTP channel twice.
+    remote_fs_pending: Option<String>,
     rename: Option<RenameState>,
     context_menu: Option<ContextMenuState>,
     focus_pending: Option<String>,
@@ -1716,17 +1881,53 @@ struct FrameBudget {
 
 impl CobDeckApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let state_path = app_state_path();
+        Self::build(window, cx, None, None)
+    }
+
+    /// Root view of a remote window. The connection is already authenticated;
+    /// `install_remote_session` puts its shell into the first tab.
+    pub(super) fn new_remote(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        remote: RemoteWindow,
+        session: SshSession,
+    ) -> Self {
+        Self::build(window, cx, Some(remote), Some(session))
+    }
+
+    fn build(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        remote: Option<RemoteWindow>,
+        session: Option<SshSession>,
+    ) -> Self {
+        // Settings, recents and saved sessions stay global. Only workspace and
+        // layout state is scoped to the remote connection.
+        let global_state_path = app_state_path();
+        let state_path = match &remote {
+            Some(remote) => remote_state_path(&global_state_path, &remote.config),
+            None => global_state_path.clone(),
+        };
         let fallback_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let workspaces = WorkspaceSet::load_or_default(&state_path, fallback_root);
-        let connections = Connections::load(&state_path);
+        let workspaces = match &remote {
+            // A remote window starts with no open folder: the folder picker
+            // fills it, seeded by the last workspace for this host or `pwd`.
+            Some(_) => WorkspaceSet::load(&state_path).unwrap_or_default(),
+            None => WorkspaceSet::load_or_default(&state_path, fallback_root),
+        };
+        let connections = Connections::load(&global_state_path);
         let stored_layouts = load_layout_store(&state_path);
         let workspace_state_path = state_path.with_file_name("workspace-state.json");
         let workspace_states = load_workspace_states(&workspace_state_path);
-        let settings_path = cob_config::settings_path(&state_path);
+        let settings_path = cob_config::settings_path(&global_state_path);
         let settings = AppSettings::load_or_default(&settings_path);
         theme::set_theme(settings.theme);
-        let starship = starship::install(&state_path);
+        // Starship is injected into local PTYs only.
+        let starship = if remote.is_none() {
+            starship::install(&state_path)
+        } else {
+            None
+        };
         if let Some(tools) = &starship {
             tools.set_theme(settings.shell_prompt);
         }
@@ -1786,6 +1987,11 @@ impl CobDeckApp {
             next_id: 0,
             ssh,
             show_ssh: false,
+            show_ssh_picker: false,
+            remote,
+            pending_remote_session: session,
+            remote_picker: RemotePickerState::default(),
+            remote_fs_pending: None,
             rename: None,
             context_menu: None,
             focus_pending: None,
@@ -1939,18 +2145,35 @@ impl CobDeckApp {
             last_window_save: Instant::now() - Duration::from_secs(1),
             last_window_active: true,
         };
-        if !app.restore_active_layout(window, cx) {
-            app.spawn_local_tab(window, cx);
+        if app.is_remote() {
+            // A host key that could not be persisted is reported even while
+            // the folder picker is open; the session itself is usable.
+            app.error = app
+                .pending_remote_session
+                .as_ref()
+                .and_then(|session| session.warning.clone());
+            app.apply_font_size(cx);
+            app.sync_workspace_fs(cx);
+            app.persist_state();
+            app.persist_layouts();
+            app.scan_agents(cx);
+            // VS Code opens the remote folder picker in the new window. The
+            // initial shell stays pending until a folder is chosen.
+            app.open_remote_workspace_modal(window, cx);
+        } else {
+            if !app.restore_active_layout(window, cx) {
+                app.spawn_local_tab(window, cx);
+            }
+            app.apply_font_size(cx);
+            app.sync_workspace_fs(cx);
+            if let Some(id) = app.workspaces.active_id().map(str::to_string) {
+                app.restore_workspace_editors(&id);
+            }
+            app.seed_connections();
+            app.persist_state();
+            app.persist_layouts();
+            app.scan_agents(cx);
         }
-        app.apply_font_size(cx);
-        app.sync_workspace_fs(cx);
-        if let Some(id) = app.workspaces.active_id().map(str::to_string) {
-            app.restore_workspace_editors(&id);
-        }
-        app.seed_connections();
-        app.persist_state();
-        app.persist_layouts();
-        app.scan_agents(cx);
         app
     }
 
@@ -2224,6 +2447,7 @@ impl Render for CobDeckApp {
         self.sync_palette(cx);
         self.sync_file_search(cx);
         self.sync_find(cx);
+        self.sync_remote_workspace_picker(cx);
         self.sync_inline_file_edit(window, cx);
         let (root_width, root_height) = logical_window_size(window);
         if let Some(pane_id) = self.focus_pending.take() {
@@ -2246,6 +2470,42 @@ impl Render for CobDeckApp {
             .and_then(|tab| tab.root.clone().map(|root| (tab.id.clone(), root)));
         let content = if let Some((tab_id, root)) = active_root {
             self.render_node(&tab_id, &root, window, cx)
+        } else if self.is_remote() {
+            let no_workspace = self.workspaces.active().is_none();
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .text_color(rgba(theme::muted()))
+                .child(if no_workspace {
+                    self.tr("No remote folder is open.", "还没有打开远程目录。")
+                } else {
+                    self.tr("Opening the remote workspace…", "正在打开远程工作区…")
+                })
+                .when(no_workspace, |this| {
+                    this.child(
+                        div()
+                            .id("open-remote-folder")
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgba(theme::accent_bg()))
+                            .border_1()
+                            .border_color(rgba(theme::accent_border()))
+                            .text_sm()
+                            .text_color(rgba(theme::accent()))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgba(theme::accent_hover())))
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.open_workspace_modal(window, cx);
+                            }))
+                            .child(self.tr("Open Remote Folder…", "打开远程目录…")),
+                    )
+                })
+                .into_any_element()
         } else {
             div()
                 .size_full()
@@ -2270,6 +2530,7 @@ impl Render for CobDeckApp {
             .then(|| self.render_editor_fullscreen(root_width, window, cx));
         let dock = self.render_dock(window, cx);
         let ssh_modal = self.show_ssh.then(|| self.ssh_modal(cx).into_any_element());
+        let ssh_picker_modal = self.show_ssh_picker.then(|| self.ssh_picker_modal(cx));
         let rename_modal = self.rename.is_some().then(|| self.rename_modal(cx));
         let workspace_modal = self
             .workspace_input
@@ -2397,6 +2658,7 @@ impl Render for CobDeckApp {
             .child(status)
             .children(editor_overlay)
             .children(ssh_modal)
+            .children(ssh_picker_modal)
             .children(rename_modal)
             .children(workspace_modal)
             .children(new_tab_modal)
@@ -3475,10 +3737,11 @@ fn stepper_button(
         .child(label)
 }
 
+/// Remote servers are entered as `root` unless the user picks a saved profile
+/// or edits the field. The local Windows account name is almost never valid on
+/// a Linux host and only causes failed connections.
 fn default_user() -> String {
-    std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_default()
+    "root".to_string()
 }
 
 fn default_key_path() -> PathBuf {
@@ -3545,6 +3808,79 @@ fn dropped_path_line(paths: &[String], root: &str, remote: bool, shell: ShellKin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_form_starts_with_the_root_user() {
+        // Linux servers rarely have the local Windows account name; `root`
+        // is the common case and can still be edited per connection.
+        assert_eq!(default_user(), "root");
+    }
+
+    #[test]
+    fn sidebar_shows_agents_but_hides_plain_terminals_by_default() {
+        assert!(sidebar_session_visible(false, true));
+        assert!(!sidebar_session_visible(false, false));
+        assert!(sidebar_session_visible(true, false));
+        assert!(sidebar_session_visible(true, true));
+    }
+
+    #[test]
+    fn default_tab_titles_are_the_lowest_free_numbers() {
+        assert_eq!(next_numbered_title(std::iter::empty::<&str>()), "1");
+        assert_eq!(next_numbered_title(["1", "2"].into_iter()), "3");
+        assert_eq!(next_numbered_title(["1", "3"].into_iter()), "2");
+        assert_eq!(next_numbered_title(["build", "1"].into_iter()), "2");
+    }
+
+    #[test]
+    fn sidebar_agent_label_prefers_the_session_topic() {
+        assert_eq!(
+            sidebar_agent_label(
+                "Claude Code",
+                Some("✳ Counting to 200"),
+                "Windows PowerShell"
+            ),
+            "Counting to 200"
+        );
+        assert_eq!(
+            sidebar_agent_label("Claude Code", Some("◐ Fix the build"), "Windows PowerShell"),
+            "Fix the build"
+        );
+        assert_eq!(
+            sidebar_agent_label("Claude Code", Some("⠋ Claude Code"), "Windows PowerShell"),
+            "Claude Code"
+        );
+        assert_eq!(
+            sidebar_agent_label(
+                "Claude Code",
+                Some("Windows PowerShell"),
+                "Windows PowerShell"
+            ),
+            "Claude Code"
+        );
+        assert_eq!(
+            sidebar_agent_label("Claude Code", None, "Windows PowerShell"),
+            "Claude Code"
+        );
+        assert_eq!(
+            sidebar_agent_label("Codex", Some("✳ Refactor auth"), "bash"),
+            "Refactor auth"
+        );
+    }
+
+    #[test]
+    fn session_topics_lose_the_status_glyph() {
+        assert_eq!(
+            strip_session_status_glyph("✳ Counting to 200"),
+            "Counting to 200"
+        );
+        assert_eq!(
+            strip_session_status_glyph("  ⠋  Claude Code "),
+            "Claude Code"
+        );
+        assert_eq!(strip_session_status_glyph("Plain topic"), "Plain topic");
+        assert_eq!(strip_session_status_glyph(""), "");
+    }
 
     #[test]
     fn dropped_remote_paths_are_absolute_and_quoted() {

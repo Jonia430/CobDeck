@@ -58,6 +58,11 @@ pub struct SshConfig {
     pub accept_unknown_host_key: bool,
     /// Override the known_hosts file (tests / portable installs).
     pub known_hosts_path: Option<PathBuf>,
+    /// Directory the interactive shell should enter after it starts. Used by
+    /// remote workspace tabs so a new pane opens at the workspace root. The
+    /// shell still starts as a normal login shell; the `cd` is a single
+    /// quoted line written to its PTY, the same way a terminal profile would.
+    pub start_dir: Option<String>,
 }
 
 impl fmt::Debug for SshConfig {
@@ -72,6 +77,7 @@ impl fmt::Debug for SshConfig {
             .field("scrollback", &self.scrollback)
             .field("accept_unknown_host_key", &self.accept_unknown_host_key)
             .field("known_hosts_path", &self.known_hosts_path)
+            .field("start_dir", &self.start_dir)
             .finish()
     }
 }
@@ -501,6 +507,19 @@ pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
         .request_shell(true)
         .await
         .context("server rejected the shell request")?;
+    if let Some(dir) = config.start_dir.as_deref().filter(|dir| !dir.is_empty()) {
+        if !dir.starts_with('/') || dir.contains('\0') {
+            bail!("remote start directory must be an absolute POSIX path: {dir}");
+        }
+        // The shell has not printed its prompt yet, but PTY input is buffered
+        // by the server until it does. One quoted line is enough to enter the
+        // workspace root; no output is parsed or replayed.
+        let command = format!("cd -- {}\r", posix_quote(dir));
+        channel
+            .data_bytes(command.into_bytes())
+            .await
+            .context("failed to send the remote start directory")?;
+    }
 
     let label = config.label();
     let (handle, peer) = spawn_stream(config.cols, config.rows, config.scrollback, label)?;
@@ -516,6 +535,12 @@ pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
         remote_ip,
         warning: warning.lock().await.clone(),
     })
+}
+
+/// Quote a value for a POSIX shell single-quoted argument. Newlines inside
+/// single quotes are literal, so only the quote character itself needs care.
+fn posix_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Best-effort peer address for the UI. The transport still connects with the
@@ -646,11 +671,20 @@ mod tests {
             scrollback: 1000,
             accept_unknown_host_key: false,
             known_hosts_path: None,
+            start_dir: None,
         };
         assert_eq!(config.label(), "dev@example.com");
         let debug = format!("{config:?}");
         assert!(!debug.contains("x\""));
         assert!(debug.contains("Password(***)"));
+    }
+
+    #[test]
+    fn start_dir_is_quoted_for_posix_shells() {
+        assert_eq!(posix_quote("/srv/my app"), "'/srv/my app'");
+        assert_eq!(posix_quote("/srv/it's"), "'/srv/it'\\''s'");
+        // Newlines stay inside the quotes instead of ending the command.
+        assert_eq!(posix_quote("/srv/a\nb"), "'/srv/a\nb'");
     }
 
     #[test]

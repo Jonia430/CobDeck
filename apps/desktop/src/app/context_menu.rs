@@ -125,6 +125,27 @@ impl CobDeckApp {
         };
         let mut items = Vec::new();
         match &menu.target {
+            ContextMenuTarget::Workspace(workspace_id) => {
+                let Some(workspace) = self.workspaces.get(workspace_id) else {
+                    return div().into_any_element();
+                };
+                let show_terminals = workspace.show_terminals;
+                let id = workspace_id.clone();
+                let label = if show_terminals {
+                    format!("✓ {}", self.tr("Show terminals", "显示终端"))
+                } else {
+                    self.tr("Show terminals", "显示终端")
+                };
+                items.push(self.context_item(
+                    "ctx-workspace-terminals",
+                    label,
+                    false,
+                    move |this, _window, cx| {
+                        this.toggle_workspace_terminals(&id, cx);
+                    },
+                    cx,
+                ));
+            }
             ContextMenuTarget::Tab(tab_id) => {
                 let tab_id_for_rename = tab_id.clone();
                 let tab_id_for_close = tab_id.clone();

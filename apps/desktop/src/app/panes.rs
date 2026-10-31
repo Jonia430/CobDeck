@@ -29,6 +29,7 @@ impl CobDeckApp {
             || self.agent_explain_open
             || self.show_settings
             || self.show_ssh
+            || self.show_ssh_picker
             || self.rename.is_some()
             || self.workspace_input.is_some()
             || self.file_dialog.is_some()
@@ -102,13 +103,18 @@ impl CobDeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.is_remote() {
+            return self.spawn_remote_tab_named(name, cx);
+        }
         let cwd = self.shell_cwd(self.active_pane().and_then(|pane| pane.cwd.clone()));
         match self.spawn_local_pane(window, cx, cwd) {
             Ok(pane_id) => {
+                // New tabs are numbered like Herdr ("1", "2", ...); the
+                // shell label belongs to the pane, not the tab. A name typed
+                // in the new-tab dialog still wins.
                 let title = name
                     .filter(|name| !name.trim().is_empty())
-                    .or_else(|| self.panes.get(&pane_id).map(|pane| pane.title.clone()))
-                    .unwrap_or_else(|| "shell".to_string());
+                    .unwrap_or_else(|| self.next_tab_name());
                 let tab_id = self.next_id("t");
                 self.layout
                     .add_tab(TabLayout::new(tab_id, title, pane_id.clone()));
@@ -127,20 +133,7 @@ impl CobDeckApp {
     }
 
     pub(super) fn next_tab_name(&self) -> String {
-        let used: std::collections::HashSet<&str> = self
-            .layout
-            .tabs
-            .iter()
-            .map(|tab| tab.title.as_str())
-            .collect();
-        let mut number = 1usize;
-        loop {
-            let candidate = number.to_string();
-            if !used.contains(candidate.as_str()) {
-                return candidate;
-            }
-            number += 1;
-        }
+        next_numbered_title(self.layout.tabs.iter().map(|tab| tab.title.as_str()))
     }
 
     pub(super) fn open_new_tab_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -237,6 +230,10 @@ impl CobDeckApp {
         let Some(pane) = self.panes.get(&pane_id) else {
             return;
         };
+        if self.is_remote() {
+            self.split_remote_pane(tab_id, pane_id, direction, cx);
+            return;
+        }
         if pane.kind != SessionKind::Local {
             self.error =
                 Some("SSH split needs a saved connection profile (next milestone).".into());
@@ -318,7 +315,10 @@ impl CobDeckApp {
             self.focus_active(window, cx);
             self.sync_git();
             self.sync_remote_tree(cx);
-            if self.active_remote_git().is_some() {
+            if self.is_remote() {
+                self.ensure_remote_workspace(cx);
+                self.scan_remote_agents(cx);
+            } else if self.active_remote_git().is_some() {
                 self.scan_remote_agents(cx);
             }
             if self.dock_tab == DockTab::Git {
@@ -342,7 +342,10 @@ impl CobDeckApp {
             }
             self.sync_git();
             self.sync_remote_tree(cx);
-            if self.active_remote_git().is_some() {
+            if self.is_remote() {
+                self.ensure_remote_workspace(cx);
+                self.scan_remote_agents(cx);
+            } else if self.active_remote_git().is_some() {
                 self.scan_remote_agents(cx);
             }
             if self.dock_tab == DockTab::Git {

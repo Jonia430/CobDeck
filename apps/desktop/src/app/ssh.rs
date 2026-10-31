@@ -6,13 +6,53 @@
 use super::*;
 
 impl CobDeckApp {
+    /// The bottom-left remote button opens this list first, the way VS Code
+    /// shows its remote host picker. The full form is one click away and is
+    /// still the place to edit a host or enter a password.
+    pub(super) fn open_ssh_picker(&mut self, cx: &mut Context<Self>) {
+        self.show_ssh_picker = true;
+        self.show_ssh = false;
+        self.ssh.error = None;
+        cx.notify();
+    }
+
+    pub(super) fn close_ssh_picker(&mut self, cx: &mut Context<Self>) {
+        self.show_ssh_picker = false;
+        cx.notify();
+    }
+
     pub(super) fn open_ssh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_ssh_picker = false;
         self.show_ssh = true;
         self.ssh.error = None;
         self.ssh.password.update(cx, |field, cx| field.clear(cx));
         let host = self.ssh.host.clone();
         host.read(cx).focus(window);
         cx.notify();
+    }
+
+    /// Pick a saved host from the remote quick pick. Known credentials connect
+    /// immediately; otherwise the form opens at the secret field. This mirrors
+    /// VS Code: choosing a host is the action, not filling a form first.
+    pub(super) fn connect_saved_session(
+        &mut self,
+        saved: cob_connections::SavedSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_ssh_picker = false;
+        self.apply_saved_ssh(&saved, cx);
+        if saved.is_key() || saved.has_secret() {
+            // Keep the form visible while the connection is in flight so a
+            // refused password or host key error has somewhere to land.
+            self.show_ssh = true;
+            self.connect_ssh(cx);
+        } else {
+            self.show_ssh = true;
+            self.ssh.error = None;
+            self.focus_ssh_secret(window, cx);
+            cx.notify();
+        }
     }
 
     pub(super) fn connect_ssh(&mut self, cx: &mut Context<Self>) {
@@ -79,6 +119,7 @@ impl CobDeckApp {
             scrollback: 10_000,
             accept_unknown_host_key: self.ssh.trust_new,
             known_hosts_path: None,
+            start_dir: None,
         };
         let config_for_save = config.clone();
         self.ssh.busy = true;
@@ -97,13 +138,48 @@ impl CobDeckApp {
             let Ok(result) = rx.recv().await else {
                 return;
             };
+            let session = match result {
+                Ok(session) => session,
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.ssh.busy = false;
+                        this.ssh.error = Some(error);
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let ip = session.remote_ip.clone();
+            // The remote window suggests the shell's `pwd` as the first
+            // folder. `SshControl` uses Tokio primitives internally, so this
+            // must run on the process runtime; awaiting it directly on GPUI's
+            // foreground executor panics with "there is no reactor running".
+            let control = session.control.clone();
+            let (pwd_tx, pwd_rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let pwd = control
+                    .exec("pwd", Duration::from_secs(6), 4096)
+                    .await
+                    .ok()
+                    .map(|output| output.stdout_text().trim().to_string())
+                    .filter(|pwd| pwd.starts_with('/'));
+                let _ = pwd_tx.send(pwd).await;
+            });
+            let pwd = pwd_rx.recv().await.ok().flatten();
+            let Some(pwd) = pwd else {
+                session.terminal.kill();
+                let _ = this.update(cx, |this, cx| {
+                    this.ssh.busy = false;
+                    this.ssh.error = Some("remote pwd did not return an absolute path".to_string());
+                    cx.notify();
+                });
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
                 this.ssh.busy = false;
-                match result {
-                    Ok(session) => {
-                        let ip = session.remote_ip.clone();
-                        this.add_ssh_tab(session, cx);
-                        this.remember_connected_ssh(&config_for_save, ip.as_deref());
+                this.remember_connected_ssh(&config_for_save, ip.as_deref());
+                match this.open_remote_window(cx, session, config_for_save.clone(), pwd) {
+                    Ok(()) => {
                         this.close_ssh(cx);
                     }
                     Err(error) => {
@@ -114,47 +190,6 @@ impl CobDeckApp {
             });
         })
         .detach();
-    }
-
-    pub(super) fn add_ssh_tab(&mut self, session: SshSession, cx: &mut Context<Self>) {
-        let SshSession {
-            terminal,
-            control,
-            remote_ip,
-            warning,
-        } = session;
-        let handle = Arc::new(terminal);
-        let title = self.unique_title(&handle.label);
-        let kind = handle.kind;
-        let view = cx.new(|cx| TerminalView::new(handle.clone(), cx));
-        let pane_id = self.next_id("p");
-        let remote_control = control.clone();
-        let registry = resolve_registry(&self.settings.agents, &self.settings.disabled_agents);
-        Self::spawn_remote_agent_watch(handle.clone(), remote_control.clone(), registry);
-        self.panes.insert(
-            pane_id.clone(),
-            PaneRuntime {
-                session: handle,
-                view,
-                title: title.clone(),
-                kind,
-                cwd: None,
-                program: None,
-                args: Vec::new(),
-                ssh_control: Some(control),
-                ssh_ip: remote_ip,
-                remote_fs: None,
-                remote_root: None,
-            },
-        );
-        let tab_id = self.next_id("t");
-        self.layout
-            .add_tab(TabLayout::new(tab_id, title, pane_id.clone()));
-        self.focus_pending = Some(pane_id.clone());
-        // A trusted host key that could not be persisted is reported here but
-        // does not stop the session.
-        self.error = warning;
-        self.start_remote_workspace(pane_id, remote_control, cx);
     }
 
     /// Probe the remote process tree so an agent started through a wrapper, a
@@ -223,61 +258,10 @@ impl CobDeckApp {
         });
     }
 
-    pub(super) fn start_remote_workspace(
-        &mut self,
-        pane_id: String,
-        control: SshControl,
-        cx: &mut Context<Self>,
-    ) {
-        let (tx, rx) = async_channel::bounded(1);
-        runtime::runtime().spawn(async move {
-            let pwd = control
-                .exec("pwd", Duration::from_secs(6), 4096)
-                .await
-                .map(|output| output.stdout_text().trim().to_string())
-                .unwrap_or_default();
-            if pwd.is_empty() || !pwd.starts_with('/') {
-                let _ = tx
-                    .send((
-                        pwd,
-                        Err("remote pwd did not return an absolute path".to_string()),
-                    ))
-                    .await;
-                return;
-            }
-            let fs = RemoteFs::connect(control, pwd.clone())
-                .await
-                .map_err(|error| format!("{error:#}"));
-            let _ = tx.send((pwd, fs)).await;
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok((root, fs)) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                let excludes = this.settings.exclude.clone();
-                if let Some(pane) = this.panes.get_mut(&pane_id) {
-                    pane.remote_root = Some(root.clone());
-                    pane.remote_fs = fs.ok();
-                    if let Some(fs) = pane.remote_fs.as_mut() {
-                        fs.set_excludes(excludes);
-                    }
-                }
-                this.record_connected_ssh(&pane_id, &root);
-                this.sync_git();
-                this.sync_remote_tree(cx);
-                this.scan_remote_agents(cx);
-                if this.dock_tab == DockTab::Git {
-                    this.refresh_git(cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     pub(super) fn scan_agents(&mut self, cx: &mut Context<Self>) {
-        if self.active_remote_git().is_some() {
+        // A remote window monitors the remote host only, even before its
+        // first RemoteFs finishes connecting.
+        if self.is_remote() || self.active_remote_git().is_some() {
             self.scan_remote_agents(cx);
             return;
         }
@@ -454,8 +438,8 @@ impl CobDeckApp {
                     .text_xs()
                     .text_color(rgba(theme::muted()))
                     .child(self.tr(
-                        "The remote shell runs on the same terminal core as local sessions.",
-                        "远程 shell 与本地会话使用同一套终端内核。",
+                        "A dedicated remote window opens for this host; it never mixes local and remote panes.",
+                        "连接后会为该主机打开独立的远程窗口，本地与远程窗格不会混在一起。",
                     )),
             )
             .child(saved_section)
@@ -614,5 +598,266 @@ impl CobDeckApp {
             .justify_center()
             .bg(theme::overlay())
             .child(panel)
+    }
+
+    /// VS Code's remote host picker: saved hosts first, then "Connect to
+    /// Host…". In a remote window it also offers the folder picker.
+    pub(super) fn ssh_picker_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut sessions = self.connections.saved_sessions().to_vec();
+        sessions.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| left.host.cmp(&right.host))
+        });
+
+        let mut rows = Vec::new();
+        if self.is_remote() {
+            rows.push(
+                div()
+                    .id("ssh-picker-folder")
+                    .px_2()
+                    .py_2()
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.close_ssh_picker(cx);
+                        this.open_workspace_modal(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(18.0))
+                            .text_color(rgba(theme::accent()))
+                            .child("▤"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgba(theme::text()))
+                                    .child(self.tr("Open Remote Folder…", "打开远程目录…")),
+                            )
+                            .child(div().text_xs().text_color(rgba(theme::dim())).child(
+                                self.tr("Browse folders on this host", "浏览此主机上的目录"),
+                            )),
+                    )
+                    .into_any_element(),
+            );
+        }
+        rows.push(
+            div()
+                .id("ssh-picker-new")
+                .px_2()
+                .py_2()
+                .rounded_md()
+                .flex()
+                .items_center()
+                .gap_3()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgba(theme::hover())))
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.open_ssh(window, cx);
+                }))
+                .child(
+                    div()
+                        .w(px(18.0))
+                        .text_color(rgba(theme::accent()))
+                        .child("+"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgba(theme::text()))
+                                .child(self.tr("Connect to Host…", "连接到主机…")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(theme::dim()))
+                                .child(self.tr(
+                                    "Enter host, user, port and authentication",
+                                    "输入主机、用户、端口和认证方式",
+                                )),
+                        ),
+                )
+                .into_any_element(),
+        );
+
+        for session in &sessions {
+            let saved = session.clone();
+            let label = session.display_label();
+            let auth_label = if session.is_key() {
+                self.tr("private key", "私钥").to_string()
+            } else if session.has_secret() {
+                self.tr("saved password", "已保存密码").to_string()
+            } else {
+                self.tr("password required", "需要密码").to_string()
+            };
+            let can_connect = session.is_key() || session.has_secret();
+            let row_id = format!("ssh-picker-{}", session.id);
+            rows.push(
+                div()
+                    .id(SharedString::from(row_id))
+                    .px_2()
+                    .py_2()
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.connect_saved_session(saved.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(18.0))
+                            .text_color(rgba(if can_connect {
+                                theme::accent()
+                            } else {
+                                theme::muted()
+                            }))
+                            .child("⇄"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(rgba(theme::text()))
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgba(theme::dim()))
+                                    .child(auth_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(theme::faint()))
+                            .child(if can_connect { "→" } else { "…" }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if sessions.is_empty() {
+            rows.push(
+                div()
+                    .px_2()
+                    .py_2()
+                    .text_xs()
+                    .text_color(rgba(theme::faint()))
+                    .child(self.tr(
+                        "No saved hosts yet. Connect once and choose Save this session.",
+                        "还没有已保存主机。连接一次并勾选“保存此会话”即可。",
+                    ))
+                    .into_any_element(),
+            );
+        }
+
+        let panel = div()
+            .w(px(520.0))
+            .rounded_lg()
+            .bg(rgba(theme::panel()))
+            .border_1()
+            .border_color(rgba(theme::border_strong()))
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgba(theme::text()))
+                            .child(self.tr("Remote", "远程")),
+                    )
+                    .child(
+                        div()
+                            .id("ssh-picker-close")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgba(theme::hover())))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.close_ssh_picker(cx);
+                            }))
+                            .child(self.tr("Close", "关闭")),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(self.tr(
+                        "A connection opens its own window. Pick a saved host to reconnect, or enter a new one.",
+                        "连接会在独立窗口打开。选择已保存主机可直接重连，或输入新主机。",
+                    )),
+            )
+            .child(
+                div()
+                    .id("ssh-picker-list")
+                    .max_h(px(330.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(theme::faint()))
+                    .child(self.tr(
+                        "Saved passwords are encrypted on Windows (DPAPI).",
+                        "已保存密码在 Windows 上通过 DPAPI 加密。",
+                    )),
+            );
+
+        div()
+            .absolute()
+            .occlude()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::overlay())
+            .child(panel)
+            .into_any_element()
     }
 }

@@ -121,6 +121,78 @@ impl From<std::io::Error> for RemoteFsError {
     }
 }
 
+/// A directory suggestion for the remote workspace picker. Paths are absolute
+/// POSIX paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteDirEntry {
+    pub name: String,
+    pub path: String,
+}
+
+/// List the directories directly inside `dir`. Sibling files are ignored: the
+/// picker only helps choose a workspace root. The result is sorted like the
+/// file tree (case-insensitive by name) and capped so a huge directory cannot
+/// stall the dialog.
+pub async fn list_remote_dirs(
+    control: &SshControl,
+    dir: &str,
+) -> anyhow::Result<Vec<RemoteDirEntry>> {
+    let dir = canonical_remote_dir(control, dir).await?;
+    let sftp = control.sftp().await?;
+    let mut entries = Vec::new();
+    for entry in sftp.read_dir(&dir).await? {
+        let name = entry.file_name();
+        if name == "." || name == ".." || !entry.file_type().is_dir() {
+            continue;
+        }
+        if entries.len() >= 2000 {
+            break;
+        }
+        entries.push(RemoteDirEntry {
+            path: join_abs(&dir, &name),
+            name,
+        });
+    }
+    entries.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    Ok(entries)
+}
+
+/// Resolve an absolute remote path to the server's canonical spelling and
+/// check that it is a directory. This is the validation step used before a
+/// remote workspace is added, so the stored root matches what the remote shell
+/// and SFTP see.
+pub async fn canonical_remote_dir(control: &SshControl, dir: &str) -> anyhow::Result<String> {
+    if !dir.starts_with('/') || dir.contains('\0') {
+        anyhow::bail!("remote path must be absolute: {dir}");
+    }
+    let sftp = control.sftp().await?;
+    let canonical = sftp
+        .canonicalize(dir)
+        .await
+        .map_err(|error| anyhow::anyhow!("cannot resolve remote path {dir}: {error}"))?;
+    let metadata = sftp
+        .metadata(&canonical)
+        .await
+        .map_err(|error| anyhow::anyhow!("cannot read remote path {canonical}: {error}"))?;
+    if !metadata.file_type().is_dir() {
+        anyhow::bail!("remote path is not a directory: {canonical}");
+    }
+    Ok(canonical)
+}
+
+fn join_abs(base: &str, name: &str) -> String {
+    if base == "/" {
+        format!("/{name}")
+    } else {
+        format!("{}/{name}", base.trim_end_matches('/'))
+    }
+}
+
 #[derive(Clone)]
 pub struct RemoteFs {
     control: SshControl,
@@ -672,6 +744,13 @@ mod tests {
         assert!(is_inside("/home/dev", "/home/dev/src"));
         assert!(!is_inside("/home/dev", "/home/dev2"));
         assert!(!is_inside("/home/dev", "/home/other"));
+    }
+
+    #[test]
+    fn absolute_child_paths_keep_a_single_separator() {
+        assert_eq!(join_abs("/", "home"), "/home");
+        assert_eq!(join_abs("/home/dev", "work"), "/home/dev/work");
+        assert_eq!(join_abs("/home/dev/", "work"), "/home/dev/work");
     }
 
     #[test]
