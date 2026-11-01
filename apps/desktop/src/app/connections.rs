@@ -58,7 +58,18 @@ impl Connections {
         self.saved.secret(id).map_err(|error| error.to_string())
     }
 
+    /// Another window shares these files. Re-read before every mutation so a
+    /// whole-file write cannot erase entries that window added meanwhile.
+    fn reload_recent(&mut self) {
+        self.recent = RecentStore::load_or_default(&self.recent_path);
+    }
+
+    fn reload_saved(&mut self) {
+        self.saved = SavedSessions::load_or_default(&self.saved_path);
+    }
+
     pub(crate) fn record_local(&mut self, root: &Path) {
+        self.reload_recent();
         if self.recent.record_local(root.to_path_buf()) {
             self.save_recent();
         }
@@ -72,6 +83,7 @@ impl Connections {
         path: &str,
         ip: Option<&str>,
     ) {
+        self.reload_recent();
         if self.recent.record_ssh(user, host, port, path, ip) {
             self.save_recent();
         }
@@ -85,6 +97,7 @@ impl Connections {
         config: &SshConfig,
         ip: Option<&str>,
     ) -> Result<String, String> {
+        self.reload_saved();
         let auth = match &config.auth {
             SshAuth::Password(_) => SavedAuth::password(),
             SshAuth::Key { path, .. } => SavedAuth::key(path.clone()),
@@ -124,6 +137,7 @@ impl Connections {
     }
 
     pub(crate) fn update_ip(&mut self, host: &str, port: u16, user: &str, ip: Option<&str>) {
+        self.reload_saved();
         let Some(session) = self.saved.find(host, port, user) else {
             return;
         };
@@ -136,6 +150,7 @@ impl Connections {
     }
 
     pub(crate) fn remove_saved(&mut self, id: &str) -> bool {
+        self.reload_saved();
         if !self.saved.remove(id) {
             return false;
         }
@@ -294,6 +309,10 @@ impl CobDeckApp {
         self.show_ssh = false;
         self.editing_saved_ssh = None;
         self.ssh.error = None;
+        // Cancel any connection still in flight: it must not open a window
+        // after the user dismissed the form.
+        self.ssh.generation = self.ssh.generation.wrapping_add(1);
+        self.ssh.busy = false;
         // Keep the password out of the form after the dialog is gone.
         self.ssh.password.update(cx, |field, cx| field.clear(cx));
     }
@@ -456,7 +475,10 @@ impl CobDeckApp {
 
     /// Saved sessions, the encrypted-password hint and the remember toggle.
     pub(crate) fn ssh_saved_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut sessions = self.connections.saved_sessions().to_vec();
+        // Sort a vector of references: this section is rebuilt on every frame
+        // while it is open, and cloning every profile just to order them was
+        // pure waste.
+        let mut sessions: Vec<&SavedSession> = self.connections.saved_sessions().iter().collect();
         // Most recently used first; insertion order alone would hide the
         // session the user just reconnected to below older profiles.
         sessions.sort_by(|left, right| {
@@ -466,7 +488,7 @@ impl CobDeckApp {
                 .then_with(|| left.host.cmp(&right.host))
         });
         let mut rows = Vec::with_capacity(sessions.len());
-        for session in &sessions {
+        for session in sessions {
             let session = session.clone();
             let session_for_click = session.clone();
             let session_for_edit = session.clone();
@@ -649,5 +671,85 @@ impl CobDeckApp {
                 "将使用此会话已加密保存的密码或口令。",
             ))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_state(name: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cob-connections-{name}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("state.json")
+    }
+
+    fn config(host: &str) -> SshConfig {
+        SshConfig {
+            host: host.to_string(),
+            port: 22,
+            user: "dev".to_string(),
+            auth: SshAuth::Password(String::new()),
+            cols: 80,
+            rows: 24,
+            scrollback: 1000,
+            accept_unknown_host_key: true,
+            known_hosts_path: None,
+            known_hosts_fallback_path: None,
+        }
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_recent_workspaces() {
+        let state = temp_state("recent-merge");
+        // Both windows load before either writes, exactly like two app
+        // instances sharing the config directory.
+        let mut first = Connections::load(&state);
+        let mut second = Connections::load(&state);
+        first.record_local(Path::new("D:/work/one"));
+        second.record_local(Path::new("D:/work/two"));
+
+        let reloaded = Connections::load(&state);
+        let roots: Vec<String> = reloaded
+            .recent_entries()
+            .iter()
+            .filter_map(|entry| entry.local_root())
+            .map(|root| root.display().to_string().replace('\\', "/"))
+            .collect();
+        assert!(roots.iter().any(|root| root.ends_with("one")), "{roots:?}");
+        assert!(roots.iter().any(|root| root.ends_with("two")), "{roots:?}");
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_saved_sessions() {
+        let state = temp_state("saved-merge");
+        let mut first = Connections::load(&state);
+        let mut second = Connections::load(&state);
+        first.remember(&config("alpha"), None).unwrap();
+        second.remember(&config("beta"), None).unwrap();
+
+        let reloaded = Connections::load(&state);
+        let hosts: Vec<&str> = reloaded
+            .saved_sessions()
+            .iter()
+            .map(|session| session.host.as_str())
+            .collect();
+        assert!(hosts.contains(&"alpha"), "{hosts:?}");
+        assert!(hosts.contains(&"beta"), "{hosts:?}");
+        // Two profiles saved from two windows must not share an id.
+        let mut ids: Vec<&str> = reloaded
+            .saved_sessions()
+            .iter()
+            .map(|session| session.id.as_str())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), reloaded.saved_sessions().len());
     }
 }

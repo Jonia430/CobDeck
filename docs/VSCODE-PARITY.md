@@ -681,7 +681,7 @@ pub struct CommandContext {
 
 - Explorer：`confirm_delete`、`enable_drag_and_drop`、`compact_folders`、`sort_order`、`auto_reveal`、`decorations`、`incremental_naming`、`file_nesting`、`exclude_globs`、`show_hidden`。
 - Editor：`auto_save`（off/after_delay/on_focus_change/on_window_change）、`auto_save_delay`（默认 350ms，保持现状）、`preview_tabs`、`restore_open_editors`、`find_regex`、`find_preserve_case`。
-- Search：`case_sensitive`、`whole_word`、`regex`、`preserve_case`、`include`、`exclude`、`use_gitignore`、`context_lines`、`max_results`、`history`。
+- Search：`case_sensitive`、`whole_word`、`regex`、`preserve_case`、`include`、`exclude`、`use_gitignore`、`context_lines`、`max_results`。
 - SCM：`untracked_changes`、`always_show_staged`、`open_diff_on_click`、`smart_commit`、`input_validation`、`count_badge`、`auto_refresh`、`auto_fetch`、`show_action_button`、`post_commit`。
 
 ### 5.9 i18n / 主题 / 图标
@@ -816,7 +816,7 @@ CobDeck 不重写 Monaco，只复刻“文件编辑工作流”：
 #### UI
 
 - 右侧栏新增 `SEARCH` 视图（与 FILES/GIT 并列）。
-- 顶部：搜索框左侧的 `▸` / `▾` 展开替换行（与 VS Code 一致，替换不再单设按钮）；右侧 Aa / ab / .* / AB 四个 toggle 和 `⋯` 详情；include/exclude 详情；搜索历史在输入为空时直接列在结果区，不再有独立的下拉按钮。
+- 顶部：搜索框左侧的 `▸` / `▾` 展开替换行（与 VS Code 一致，替换不再单设按钮）；右侧 Aa / ab / .* / AB 四个 toggle 和 `⋯` 详情；include/exclude 详情。搜索历史不作为独立 UI 展示。
 - 状态：Idle / Searching / Slow（2s 后显示 Cancel）；结果计数 “N results in M files”；limit/truncated 提示；错误显示在输入框下方。
 - 结果树：folder → file → match；file 行显示路径和计数；match 行显示行号 + 高亮预览；支持 tree/list、全部展开/折叠。
 - 点击结果打开文件并定位到 line/column；F4/Shift+F4 下一个/上一个；Enter 打开；Esc 清除。
@@ -909,7 +909,7 @@ pub struct SearchMatch {
 
 #### 视图
 
-- 顶部：branch + ahead/behind + fetch/pull/push + refresh。
+- 顶部：branch + ahead/behind + `⋯` 操作菜单（fetch / pull / push / stash）+ refresh。
 - 提交输入：placeholder 带 branch；校验；Ctrl+Enter；历史。
 - Action Button：Commit → Publish → Sync 优先级。
 - Sections：Merge/Staged/Changes/Untracked；计数；空组按 `hide_when_empty`。
@@ -1020,6 +1020,7 @@ pub struct SearchMatch {
 - [x] 2026-10-31 diff 撤销与错误恢复：hunk 还原记录前向 patch，头部 **撤销还原** 与 `Ctrl+Z` 可在本地/远程、工作区/暂存区四条路径上恢复；还原失败的错误横幅提供 **重新加载**，`git apply` 过期/冲突错误有统一提示；重建 diff 失败不再让 tab 永久 `busy`；未解决冲突的文件禁止按 hunk 丢弃。还原最后一个 hunk 后 diff 保持“没有文本更改”，撤销仍然可达。
 - [x] 2026-10-31 编辑器标签栏：FILES 不再保留 OPEN EDITORS 列表及保存/关闭全部入口；标签右键菜单对齐 VS Code（关闭/关闭其他/关闭右左/关闭已保存/全部关闭/复制路径/复制相对路径/在文件树中显示/固定预览标签），超宽时滚轮横向滚动、最右侧 `▾` 列出已打开文件直接切换。
 - [x] 2026-10-31 阶段一决策收口：Search Editor 与 Entity 级渲染隔离**不做**。Entity 隔离不可行的依据：GPUI 0.2.2 在父视图渲染时强制子视图重绘（prepaint 缓存要求 `!window.refreshing`），且子视图通知会把祖先标脏，拆 Entity 无法避免拖动分界线时的整树重建；数据层虚拟化已把每帧构造限制在可见行。
+- [x] 2026-11-01 代码评审 P0 修复（详见 [CODE-REVIEW-2026-11-01.md](CODE-REVIEW-2026-11-01.md) §9）：本地/远程保存改为 rename 覆盖而不是先删后改名；本地与 SFTP 的 delete/rename/copy 不再跟随末级符号链接；远程 etag 加入内容哈希（同秒同长度改动可检测），写前置校验带 `force`，冲突横幅 Reload / Force 在本地和远程都可用；远程编辑器保存按 tab id 匹配并有 in-flight 状态，写盘失败不会关闭标签；远程新建文件走 `create_file`，上传/拖放先查重；diff 标签保存保留原编码/行尾/etag；hot exit 覆盖所有本地工作区、原子写、删除工作区时清理备份；远程 SCM 与本地一致（`add -A`、smart commit 只 stage 过滤后的路径、失败保留提交消息、Commit & Push 真正 push）；主题调色板经 `Command::SetPalette` 进入终端单元格；模态统一由 `modal_is_open` 门控快捷键；命令面板默认 `Ctrl+Shift+P`。
 - [ ] 仍未完成：真实窗口 60fps 基准、FilesService 统一门面。多仓库/多根 workspace、Search Editor、Entity 级渲染隔离已于 2026-10-31 决定不做；回收站、stash 内容查看与大文件/长行/图片边界已完成。
 
 ### Phase 0 验收

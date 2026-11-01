@@ -34,6 +34,19 @@ impl CobDeckApp {
             return;
         }
 
+        // The reset confirmation can be opened from the shortcut row that is
+        // currently recording, so it has to win over the recorder: otherwise
+        // the first Esc only cancels recording and a keystroke rebinds behind
+        // the dialog.
+        if self.pending_settings_reset.is_some() {
+            if key == "escape" {
+                self.cancel_settings_reset(cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+
         if let Some(action) = self.recording_shortcut.clone() {
             if key == "escape" {
                 self.recording_shortcut = None;
@@ -309,16 +322,18 @@ impl CobDeckApp {
             return;
         }
 
-        if !self.prefix_active {
+        // An open dialog or popup owns the keyboard: no shortcut may reach the
+        // surface underneath it.
+        if !self.prefix_active && !self.modal_is_open() {
             if let Some(action) = self.single_shortcut_action(keystroke) {
                 // A focused terminal owns Alt+Arrow (word-wise movement in a
                 // shell), Ctrl+Shift+V (paste) and Ctrl+F/H (its own search and
-                // backspace), and dialogs own every key they can see.
+                // backspace).
                 let editor_only = matches!(
                     action.as_str(),
                     "go_back" | "go_forward" | "markdown_preview" | "find" | "replace"
                 );
-                if !(editor_only && (terminal_focused || self.modal_is_open())) {
+                if !(editor_only && terminal_focused) {
                     self.execute_shortcut(&action, window, cx);
                     cx.stop_propagation();
                     return;
@@ -410,7 +425,11 @@ impl CobDeckApp {
                     true
                 }
                 "down" => {
-                    if self.palette_index + 1 < self.palette_results.len() {
+                    let rows = self
+                        .palette_results
+                        .len()
+                        .min(palette::PALETTE_VISIBLE_ROWS);
+                    if self.palette_index + 1 < rows {
                         self.palette_index += 1;
                     }
                     true
@@ -607,6 +626,17 @@ impl CobDeckApp {
                 return Some(action.clone());
             }
         }
+        // A focused terminal treats every bare Ctrl+letter (including the old
+        // Ctrl+K palette default) as a readline chord, which made the command
+        // palette unreachable from the place it is most used. Ctrl+Shift+P is
+        // the documented chord and always reaches the palette.
+        if keystroke.modifiers.control
+            && keystroke.modifiers.shift
+            && !keystroke.modifiers.alt
+            && keystroke.key.eq_ignore_ascii_case("p")
+        {
+            return Some("palette".to_string());
+        }
         None
     }
 
@@ -622,6 +652,11 @@ impl CobDeckApp {
             return;
         }
         match action {
+            "new_window" => {
+                if let Err(error) = self.open_local_window(cx) {
+                    self.error = Some(error);
+                }
+            }
             "new_tab" => {
                 self.spawn_local_tab(window, cx);
             }
@@ -635,7 +670,7 @@ impl CobDeckApp {
             "next_tab" => self.next_tab(true, window, cx),
             "prev_tab" => self.next_tab(false, window, cx),
             "toggle_sidebar" => self.sidebar_open = !self.sidebar_open,
-            "toggle_dock" => self.show_dock = !self.show_dock,
+            "toggle_dock" => self.toggle_dock_visible(cx),
             "palette" | "quick_open" => self.open_palette(window, cx),
             "save" => self.save_open_file(false, cx),
             "focus_pane" => self.focus_next_pane(true, window, cx),

@@ -41,7 +41,6 @@ fn config(temp: &std::path::Path) -> Option<SshConfig> {
         accept_unknown_host_key: true,
         known_hosts_path: Some(known_hosts_path),
         known_hosts_fallback_path: None,
-        start_dir: None,
     })
 }
 
@@ -52,7 +51,7 @@ async fn wait_for_text(
 ) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let Some(frame) = handle.frames.peek() {
+        if let Some(frame) = handle.frames().peek() {
             if frame.visible_text().contains(needle) {
                 return true;
             }

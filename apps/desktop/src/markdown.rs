@@ -455,6 +455,13 @@ pub fn parse(markdown: &str) -> Vec<Block> {
             paragraph.push(line.to_string());
             index += 1;
         }
+        if paragraph.is_empty() {
+            // The line starts a block we could not parse (a lone `|` row that
+            // is not a table is the common case). Consume it as text so the
+            // outer loop always makes progress instead of spinning forever.
+            paragraph.push(lines[index].trim().to_string());
+            index += 1;
+        }
         blocks.push(Block::Paragraph(paragraph.join(" ")));
     }
     blocks
@@ -744,6 +751,19 @@ mod tests {
         let (plain, spans) = inline("COBDECK_STATE_DIR and __init__");
         assert_eq!(plain, "COBDECK_STATE_DIR and __init__");
         assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn lone_pipe_line_terminates_parsing() {
+        // A `|` row without a separator line used to break out of the
+        // paragraph loop without advancing, freezing the UI thread forever.
+        let blocks = parse("| not a table\nplain\n");
+        assert_eq!(paragraph_text(&blocks[0]), "| not a table");
+        assert_eq!(paragraph_text(&blocks[1]), "plain");
+
+        let blocks = parse("text\n| dangling\n");
+        assert_eq!(paragraph_text(&blocks[0]), "text");
+        assert_eq!(paragraph_text(&blocks[1]), "| dangling");
     }
 
     #[test]

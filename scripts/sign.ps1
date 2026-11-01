@@ -29,6 +29,10 @@ if (-not (Test-Path $Path)) {
 }
 
 $imported = $null
+# Only a certificate this run added to the store may be removed again. A PFX
+# whose certificate was already installed belongs to the user; deleting it
+# would destroy their signing identity.
+$removeImported = $false
 try {
     if ($Pfx) {
         if (-not (Test-Path $Pfx)) {
@@ -37,8 +41,13 @@ try {
         if (-not $PfxPassword) {
             $PfxPassword = Read-Host -AsSecureString "PFX password"
         }
+        $existingThumbprints = @(Get-ChildItem Cert:\CurrentUser\My |
+            ForEach-Object { $_.Thumbprint })
         $imported = Import-PfxCertificate -FilePath $Pfx -Password $PfxPassword `
             -CertStoreLocation Cert:\CurrentUser\My
+        if ($existingThumbprints -notcontains $imported.Thumbprint) {
+            $removeImported = $true
+        }
         $cert = $imported
     } else {
         $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
@@ -74,7 +83,7 @@ try {
         Write-Warning "this machine does not trust the certificate yet; add it to 'Trusted Root Certification Authorities' and 'Trusted Publishers' to change the status."
     }
 } finally {
-    if ($imported) {
+    if ($removeImported) {
         Remove-Item "Cert:\CurrentUser\My\$($imported.Thumbprint)" -Force -ErrorAction SilentlyContinue
     }
 }

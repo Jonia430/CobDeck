@@ -528,7 +528,12 @@ impl CobDeckApp {
 
     pub(super) fn palette_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut rows = Vec::new();
-        for (index, item) in self.palette_results.iter().take(12).enumerate() {
+        for (index, item) in self
+            .palette_results
+            .iter()
+            .take(palette::PALETTE_VISIBLE_ROWS)
+            .enumerate()
+        {
             let active = index == self.palette_index;
             let label = match item {
                 PaletteItem::Command { command, .. } => self.tr_command(*command),
@@ -949,15 +954,83 @@ impl CobDeckApp {
             .into_any_element()
     }
 
-    pub(super) fn close_workspace_modal(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(id) = self.pending_workspace_close.clone() else {
-            return div().into_any_element();
+    /// Shared overlay + card + Cancel/Confirm scaffold for the small
+    /// confirmation dialogs. `content` is the title/body column; the helper
+    /// owns the shell, spacing and action buttons so every dialog looks and
+    /// behaves the same.
+    pub(super) fn confirm_dialog<OnCancel, OnConfirm>(
+        &self,
+        cx: &mut Context<Self>,
+        width: f32,
+        content: Vec<AnyElement>,
+        cancel_id: &'static str,
+        cancel_label: impl IntoElement,
+        on_cancel: OnCancel,
+        confirm_id: &'static str,
+        confirm_label: impl IntoElement,
+        danger: bool,
+        on_confirm: OnConfirm,
+    ) -> AnyElement
+    where
+        OnCancel: Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        OnConfirm: Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    {
+        let cancel = div()
+            .id(cancel_id)
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(rgba(theme::input_bg()))
+            .border_1()
+            .border_color(rgba(theme::border_soft()))
+            .text_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(theme::hover_strong())))
+            .on_click(
+                cx.listener(move |this, event, window, cx| on_cancel(this, event, window, cx)),
+            )
+            .child(cancel_label);
+
+        let confirm = if danger {
+            div()
+                .id(confirm_id)
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(rgba(theme::danger_bg()))
+                .border_1()
+                .border_color(rgba(theme::danger_border()))
+                .text_sm()
+                .text_color(rgba(theme::danger_text()))
+                .cursor_pointer()
+                .hover(|style| {
+                    style
+                        .bg(rgba(theme::danger()))
+                        .text_color(rgba(theme::bg()))
+                })
+                .on_click(
+                    cx.listener(move |this, event, window, cx| on_confirm(this, event, window, cx)),
+                )
+                .child(confirm_label)
+        } else {
+            div()
+                .id(confirm_id)
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(rgba(theme::accent_bg()))
+                .border_1()
+                .border_color(rgba(theme::accent_border()))
+                .text_sm()
+                .text_color(rgba(theme::accent()))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgba(theme::hover_strong())))
+                .on_click(
+                    cx.listener(move |this, event, window, cx| on_confirm(this, event, window, cx)),
+                )
+                .child(confirm_label)
         };
-        let name = self
-            .workspaces
-            .get(&id)
-            .map(|workspace| workspace.name.clone())
-            .unwrap_or_else(|| self.tr("this workspace", "此工作区").to_string());
+
         div()
             .absolute()
             .occlude()
@@ -970,7 +1043,7 @@ impl CobDeckApp {
             .bg(theme::overlay())
             .child(
                 div()
-                    .w(px(460.0))
+                    .w(px(width))
                     .rounded_lg()
                     .bg(rgba(theme::panel()))
                     .border_1()
@@ -979,77 +1052,64 @@ impl CobDeckApp {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child(self.tr("Close workspace", "关闭工作区")),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgba(theme::text_secondary()))
-                            .child(match self.settings.language {
-                                Language::En => format!("Close \"{name}\"?"),
-                                Language::Zh => format!("要关闭“{name}”吗？"),
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(theme::muted()))
-                            .child(self.tr(
-                                "Its tabs and terminal sessions will end. The folder itself is not deleted.",
-                                "该工作区里的标签页和终端会话会结束，文件夹本身不会被删除。",
-                            )),
-                    )
+                    .children(content)
                     .child(
                         div()
                             .flex()
                             .justify_end()
                             .gap_2()
-                            .child(
-                                div()
-                                    .id("close-workspace-cancel")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgba(theme::input_bg()))
-                                    .border_1()
-                                    .border_color(rgba(theme::border_soft()))
-                                    .text_sm()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(theme::hover_strong())))
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.pending_workspace_close = None;
-                                        cx.notify();
-                                    }))
-                                    .child(self.tr("Cancel", "取消")),
-                            )
-                            .child(
-                                div()
-                                    .id("close-workspace-confirm")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgba(theme::danger_bg()))
-                                    .border_1()
-                                    .border_color(rgba(theme::danger_border()))
-                                    .text_sm()
-                                    .text_color(rgba(theme::danger_text()))
-                                    .cursor_pointer()
-                                    .hover(|style| {
-                                        style
-                                            .bg(rgba(theme::danger()))
-                                            .text_color(rgba(theme::bg()))
-                                    })
-                                    .on_click(cx.listener(|this, _event, window, cx| {
-                                        this.confirm_remove_workspace(window, cx);
-                                    }))
-                                    .child(self.tr("Close", "关闭")),
-                            ),
+                            .child(cancel)
+                            .child(confirm),
                     ),
             )
             .into_any_element()
+    }
+
+    pub(super) fn close_workspace_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(id) = self.pending_workspace_close.clone() else {
+            return div().into_any_element();
+        };
+        let name = self
+            .workspaces
+            .get(&id)
+            .map(|workspace| workspace.name.clone())
+            .unwrap_or_else(|| self.tr("this workspace", "此工作区").to_string());
+        self.confirm_dialog(
+            cx,
+            460.0,
+            vec![
+                div()
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(self.tr("Close workspace", "关闭工作区"))
+                    .into_any_element(),
+                div()
+                    .text_sm()
+                    .text_color(rgba(theme::text_secondary()))
+                    .child(match self.settings.language {
+                        Language::En => format!("Close \"{name}\"?"),
+                        Language::Zh => format!("要关闭“{name}”吗？"),
+                    })
+                    .into_any_element(),
+                div()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(self.tr(
+                        "Its tabs and terminal sessions will end. The folder itself is not deleted.",
+                        "该工作区里的标签页和终端会话会结束，文件夹本身不会被删除。",
+                    ))
+                    .into_any_element(),
+            ],
+            "close-workspace-cancel",
+            self.tr("Cancel", "取消"),
+            |this, _event, _window, cx| {
+                this.pending_workspace_close = None;
+                cx.notify();
+            },
+            "close-workspace-confirm",
+            self.tr("Close", "关闭"),
+            true,
+            |this, _event, window, cx| this.confirm_remove_workspace(window, cx),
+        )
     }
 }

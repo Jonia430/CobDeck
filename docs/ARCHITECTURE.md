@@ -46,8 +46,10 @@ SSH task   ─►│                              │                       │
 
 - `SessionHandle::write` / `resize` / `scroll` 只是往 actor 的 crossbeam 队列投递命令。
 - actor 线程同时 `select!` 命令和字节；字节优先被处理，保证输出不会因为命令而丢失。
-- 每 8 ms 最多发布一帧；快速输出时中间帧被覆盖，最新帧始终完整。
-- 会话结束发布最后一帧并发送 `SessionEvent::Exited`。
+- 每 8 ms 最多发布一帧；快速输出时中间帧被覆盖，最新帧始终完整。滚动也走同一条节流路径，不额外分配快照。
+- 输出队列是**有界**的（`FEED_CAPACITY` = 128 个 ≤64 KiB 的块）：actor 落后时读取线程阻塞在入队，反压顺着 PTY/SSH 回到程序本身，内存不会无界增长；字节仍然一个不丢（只是生产端变慢）。
+- 会话结束发布最后一帧并发送 `SessionEvent::Exited`；`finish` 是幂等的，正常退出后再走到循环尾部也不会重复发布或被记成 killed。
+- 主题切换通过 `SessionHandle::set_palette`（即 `Command::SetPalette`）进入 actor：颜色在 `cob-term` 构建 Frame 时解析并写进 cell，UI 只画 Frame，不会自己改单元格颜色。
 
 ## resize 的顺序契约
 
@@ -63,9 +65,11 @@ Command::Resize { cols, rows } => {
             ...
         }
     }
-    // 2. 网格 reflow（alacritty_terminal）
+    // 2. 网格 reflow（alacritty_terminal）；网格至少 2×1
     if terminal.resize(cols, rows) {
-        // 3. 再通知 PTY/SSH 新尺寸
+        // 3. 再通知 PTY/SSH “终端实际采用的尺寸”，不是原始请求：
+        //    resize(0, 0) 时网格被夹到 2×1，PTY 也必须收到 2×1
+        let (cols, rows) = terminal.size();
         backend.resize(cols, rows);
     }
     // 4. 立即发布一帧
@@ -138,7 +142,7 @@ UI 不做增量 patch，也不假设两帧之间的差异。这样即使 UI 掉�
    - 未知 + `accept_unknown_host_key` → 优先追加到 `~/.ssh/known_hosts`；该文件不可写（只读 profile、杀毒软件/受控文件夹访问、沙箱、文件被占用）时改写 app 状态目录下的 fallback，下次连接直接命中；两个位置都失败时不阻断本次连接，而是记录 warning 并通过 `SshSession::warning` 显示；
    - 未知且未授权 → 拒绝，并给出 SHA256 指纹。
 2. 认证：password 或 private key（支持 passphrase；RSA 自动协商 hash）。
-3. `channel_open_session` → `request_pty("xterm-256color", cols, rows)` → `request_shell`。若 `SshConfig.start_dir` 非空，在 shell 启动后写入一行 `cd -- '<绝对路径>'`，让远程工作区的新 tab 从 workspace 根目录开始。
+3. `channel_open_session` → `request_pty("xterm-256color", cols, rows)` → `request_shell`。连接完成后不写入启动命令：shell 停在 sshd 给它的登录目录。只有 workspace 根与登录目录不同（恢复已有 workspace、新 tab、分屏目标目录）时，应用才向 PTY 写入一行带引号的 `cd`，让该 shell 进入对应目录；新主机的 `~` 工作区不写任何命令。
 4. `spawn_stream` 创建 session actor 和 `StreamPeer`。
 5. Tokio task 循环 `select!`：
    - `StreamCommand::Write` → `channel.data_bytes`；
@@ -153,11 +157,13 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 连接成功后不把 SSH pane 插入当前工作区，而是由 `app/remote.rs` 用 `App::open_window` 打开一个新窗口。窗口持有 `RemoteWindow { user, host, port, home, control, config }`：
 
 - 工作区根是远程绝对路径，列表和布局存到 `state.json` 同级的 `remote/<user>@<host>-<port>/`；
-- 窗口打开时不自动建 workspace：先弹出远程文件夹选择器，默认路径是该主机上次的 workspace 根，否则是 `pwd`；连接本身放进 `pending_remote_session`，确认文件夹后成为第一个 tab（必要时向 shell 写入 `cd`），不额外建一条连接；
+- 窗口打开时优先复用该主机上次 active 的 workspace；主机还没有工作区时才用登录 shell 的 `pwd`（`~`）作为第一个 workspace，不自动弹选择器，只有该目录无法通过 SFTP 规范化时才回退到远程文件夹选择器。连接本身放进 `pending_remote_session`，成为第一个 tab，不额外建一条连接；workspace 根与登录目录不同时，这条 shell 会收到一行 `cd` 进入 workspace 根；
 - 之后每个 tab/分屏各自调用 `connect_session`（复用窗口的 `SshConfig`，其中包含内存中的认证材料），因此仍然满足“一个连接只有一个登录 shell”，`probe_agent` 的 sshd 进程树不会被同一连接上的其他 shell 污染；
-- 新 tab 用 `start_dir` 进入 workspace 根；
+- 新 tab 建立自己的 SSH 连接后进入 workspace 根；分屏先通过源 pane 的连接探测其交互 shell 的当前目录（`PS_COMMAND` 找到 shell PID，再 `readlink /proc/<pid>/cwd`，或 `lsof`/`pwdx`），新连接随后进入该目录，探测失败时回退到 workspace 根；
 - `ensure_remote_workspace` 为活动 pane 建立 `RemoteFs` 并同步 FILES/GIT/Agent；窗口级 `control` 只用于远程目录选择器的 `list_remote_dirs` / `canonical_remote_dir`，避免新工作区首个 tab 尚未连上时选择器不可用；
 - 本地窗口恢复旧 `layouts.json` 时拒绝 `ssh` pane，防止重新出现本地/远程混用。
+
+本地分屏通过 `SessionHandle::current_dir()` 读取 shell 进程的实时 cwd（Windows 读 PEB，Linux 读 `/proc/<pid>/cwd`；macOS 本地不支持，回退到创建目录），因此用户手动 `cd` 之后分屏会落在同一个目录。
 
 ### 启动恢复
 
@@ -165,7 +171,7 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 
 启动时 `main` 读取该文件。remote 模式先打开一个本地加载窗口（不初始化本地 session），从 `ssh-sessions.json` 取回该主机的 profile 并解密 `cob-secret` 凭据，在 Tokio runtime 中连接并读取 `pwd`：
 
-- 成功：打开远程窗口（`restore = true`），跳过文件夹选择器，用 `remote/<host>/state.json` 的 active workspace 作为目标；初始连接成为该 workspace 的第一个 tab，必要时 `cd`，随后移除本地加载窗口；
+- 成功：打开远程窗口，跳过文件夹选择器，用 `remote/<user>@<host>-<port>/state.json` 的 active workspace 作为目标；初始连接成为该 workspace 的第一个 tab（必要时 `cd` 到 workspace 根），随后移除本地加载窗口；
 - 取消或失败：加载窗口转为普通本地窗口（恢复本地布局/编辑器），SSH 表单预填主机信息；没有保存密码时直接要求补密码。
 
 加载窗口的 `Drop` 在恢复未完成时跳过本地状态写入，避免空 editor 列表覆盖真实的本地状态。

@@ -6,6 +6,47 @@
 use super::*;
 
 impl CobDeckApp {
+    /// Show `tab` in the right dock, or hide the dock when that tab is already
+    /// showing. The rail buttons, the command palette and the shortcut all go
+    /// through here: the palette used to flip `show_dock` only, revealing
+    /// whichever tab happened to be selected instead of the one it named.
+    pub(super) fn toggle_dock_tab(&mut self, tab: DockTab, cx: &mut Context<Self>) {
+        if self.show_dock && self.dock_tab == tab {
+            self.show_dock = false;
+        } else {
+            self.show_dock = true;
+            self.dock_tab = tab;
+            if tab == DockTab::Git {
+                self.refresh_git(cx);
+            }
+        }
+        if tab == DockTab::Git || !self.show_dock {
+            // Leaving FILES must not keep an invisible inline editor swallowing
+            // keystrokes.
+            self.inline_file_edit = None;
+        }
+        cx.notify();
+    }
+
+    /// Show `tab` without toggling it off (command palette actions).
+    pub(super) fn show_dock_tab(&mut self, tab: DockTab, cx: &mut Context<Self>) {
+        self.show_dock = true;
+        self.dock_tab = tab;
+        if tab == DockTab::Git {
+            self.refresh_git(cx);
+        }
+        cx.notify();
+    }
+
+    /// Plain show/hide of the dock (`Ctrl+Shift+E`).
+    pub(super) fn toggle_dock_visible(&mut self, cx: &mut Context<Self>) {
+        self.show_dock = !self.show_dock;
+        if !self.show_dock {
+            self.inline_file_edit = None;
+        }
+        cx.notify();
+    }
+
     pub(super) fn render_dock(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let git_tab_active = self.show_dock && self.dock_tab == DockTab::Git;
         let search_tab_active = self.show_dock && self.dock_tab == DockTab::Search;
@@ -197,19 +238,7 @@ impl CobDeckApp {
                 .when(active, |this| this.bg(rgba(theme::selected())))
                 .hover(|style| style.bg(rgba(theme::hover())))
                 .on_click(cx.listener(move |this, _event, _window, cx| {
-                    if this.show_dock && this.dock_tab == tab {
-                        this.show_dock = false;
-                    } else {
-                        this.show_dock = true;
-                        this.dock_tab = tab;
-                        if tab == DockTab::Git {
-                            this.refresh_git(cx);
-                        }
-                    }
-                    if tab == DockTab::Git || !this.show_dock {
-                        this.inline_file_edit = None;
-                    }
-                    cx.notify();
+                    this.toggle_dock_tab(tab, cx);
                 }))
                 .child(
                     div()

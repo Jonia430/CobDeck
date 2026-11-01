@@ -7,11 +7,20 @@ use super::*;
 
 impl CobDeckApp {
     pub(super) fn persist_state(&mut self) {
-        if let Err(error) = self.workspaces.save(&self.state_path) {
-            self.error = Some(format!(
-                "cannot save workspace state at {}: {error}",
-                self.state_path.display()
-            ));
+        // Merge onto a fresh read: another local window shares this file, so a
+        // whole-file write would erase its workspaces. Only this window's
+        // changes since the baseline are applied.
+        match self
+            .workspaces
+            .save_merging(&self.state_path, &self.workspaces_baseline)
+        {
+            Ok(()) => self.workspaces_baseline = self.workspaces.clone(),
+            Err(error) => {
+                self.error = Some(format!(
+                    "cannot save workspace state at {}: {error}",
+                    self.state_path.display()
+                ));
+            }
         }
     }
 
@@ -37,6 +46,9 @@ impl CobDeckApp {
     }
 
     pub(super) fn persist_layouts(&mut self) {
+        // Snapshot this window's previous view before applying the live
+        // layouts; the diff against it decides which entries to write.
+        let previous = self.stored_layouts.clone();
         let active_id = self.workspaces.active_id().map(str::to_string);
         if let Some(id) = active_id.as_deref() {
             if self.layout.tabs.is_empty() {
@@ -56,34 +68,71 @@ impl CobDeckApp {
         for (id, space) in hidden {
             self.stored_layouts.spaces.insert(id, space);
         }
-        if let Err(error) = save_layout_store(&self.layouts_path(), &self.stored_layouts) {
+        // Merge only the entries this window changed over a fresh read, so a
+        // second window's layouts (and unrelated workspaces) survive.
+        let path = self.layouts_path();
+        let mut merged = load_layout_store(&path);
+        for (id, space) in &self.stored_layouts.spaces {
+            if previous.spaces.get(id) != Some(space) {
+                merged.spaces.insert(id.clone(), space.clone());
+            }
+        }
+        for id in previous.spaces.keys() {
+            if !self.stored_layouts.spaces.contains_key(id) {
+                merged.spaces.remove(id);
+            }
+        }
+        if let Err(error) = save_layout_store(&path, &merged) {
             self.error = Some(format!("cannot save layout: {error}"));
         }
     }
 
-    pub(super) fn persist_workspace_state(&mut self) {
+    /// Record the active workspace's open editors in memory. Does not write.
+    pub(super) fn capture_active_editor_state(&mut self) {
         if let Some(id) = self.workspaces.active_id().map(str::to_string) {
-            let state = WorkspaceEditorState {
-                open: self
-                    .editors
-                    .iter()
-                    .map(|file| StoredEditor {
-                        path: file.path.clone(),
-                        remote: file.remote.is_some(),
-                        cursor: file.cursor,
-                        preview: file.tab_preview,
-                    })
-                    .collect(),
-                active: self.active_editor,
-                search_history: self.file_search.history.clone(),
-            };
-            self.workspace_states.workspaces.insert(id, state);
+            self.workspace_states.workspaces.insert(
+                id,
+                WorkspaceEditorState {
+                    open: self
+                        .editors
+                        .iter()
+                        .map(|file| StoredEditor {
+                            path: file.path.clone(),
+                            remote: file.remote.is_some(),
+                            cursor: file.cursor,
+                            preview: file.tab_preview,
+                        })
+                        .collect(),
+                    active: self.active_editor,
+                },
+            );
         }
-        if let Err(error) =
-            save_workspace_states(&self.workspace_state_path, &self.workspace_states)
-        {
-            self.error = Some(format!("cannot save workspace state: {error}"));
+    }
+
+    /// Write the editor state this window changed since it last flushed. A
+    /// second local window shares `workspace-state.json`; writing the whole
+    /// in-memory map would erase the entries it owns.
+    pub(super) fn flush_workspace_states(&mut self) {
+        let mut merged = load_workspace_states(&self.workspace_state_path);
+        for (id, state) in &self.workspace_states.workspaces {
+            if self.workspace_states_saved.workspaces.get(id) != Some(state) {
+                merged.workspaces.insert(id.clone(), state.clone());
+            }
         }
+        for id in self.workspace_states_saved.workspaces.keys() {
+            if !self.workspace_states.workspaces.contains_key(id) {
+                merged.workspaces.remove(id);
+            }
+        }
+        match save_workspace_states(&self.workspace_state_path, &merged) {
+            Ok(()) => self.workspace_states_saved = self.workspace_states.clone(),
+            Err(error) => self.error = Some(format!("cannot save workspace state: {error}")),
+        }
+    }
+
+    pub(super) fn persist_workspace_state(&mut self) {
+        self.capture_active_editor_state();
+        self.flush_workspace_states();
     }
 
     /// Reopen the editors recorded for `id` when a workspace has no in-memory
@@ -97,9 +146,6 @@ impl CobDeckApp {
         let Some(state) = self.workspace_states.workspaces.get(id).cloned() else {
             return;
         };
-        if !state.search_history.is_empty() {
-            self.file_search.history = state.search_history.clone();
-        }
         let Some(fs) = self.fs.as_ref() else {
             return;
         };
@@ -111,7 +157,9 @@ impl CobDeckApp {
                 continue;
             };
             let mut file = OpenFile::from_content(content);
-            file.cursor = entry.cursor.min(file.text.len());
+            // The saved offset may fall inside a multi-byte character after the
+            // file changed; slicing the buffer there would panic on render.
+            file.cursor = editor_floor_char_boundary(&file.text, entry.cursor);
             file.tab_preview = entry.preview && self.settings.editor.preview_tabs;
             self.editors.push(file);
         }
@@ -176,6 +224,7 @@ impl CobDeckApp {
                 else {
                     // The file is gone: keep the dirty text as an orphan.
                     let mut orphan = OpenFile {
+                        id: next_open_file_id(),
                         path: entry.path.clone(),
                         abs_path: root
                             .as_ref()
@@ -200,7 +249,7 @@ impl CobDeckApp {
                         image_limit: None,
                         truncated: false,
                         read_only: false,
-                        cursor: entry.cursor.min(entry.text.len()),
+                        cursor: editor_floor_char_boundary(&entry.text, entry.cursor),
                         selection_anchor: None,
                         error: None,
                         conflict: None,
@@ -216,6 +265,8 @@ impl CobDeckApp {
                         image_pan: Point::default(),
                         diff: None,
                         save_path: None,
+                        saving: false,
+                        close_after_save: false,
                     };
                     orphan.tab_preview = false;
                     self.editors.push(orphan);
@@ -225,7 +276,7 @@ impl CobDeckApp {
             };
             file.text = entry.text;
             file.original = entry.original;
-            file.cursor = entry.cursor.min(file.text.len());
+            file.cursor = editor_floor_char_boundary(&file.text, entry.cursor);
             file.etag = entry.etag;
             file.mtime = entry.mtime;
             file.size = entry.size;
@@ -243,39 +294,19 @@ impl CobDeckApp {
         }
     }
 
+    /// Write hot-exit backups for every workspace, not just the active one:
+    /// quitting with a second workspace stashed used to lose its dirty
+    /// buffers without a trace.
     pub(super) fn write_hot_exit_backups(&self) {
-        let Some(id) = self.workspaces.active_id() else {
-            return;
-        };
-        let path = self.hot_exit_path(id);
-        let entries: Vec<BackupEntry> = self
-            .editors
-            .iter()
-            .filter(|file| file.dirty() && !file.binary && !file.read_only && file.remote.is_none())
-            .map(|file| BackupEntry {
-                path: file.path.clone(),
-                text: file.text.clone(),
-                original: file.original.clone(),
-                etag: file.etag.clone(),
-                mtime: file.mtime,
-                size: file.size,
-                cursor: file.cursor,
-                encoding: file.encoding,
-                eol: file.eol,
-            })
-            .collect();
-        if entries.is_empty() {
-            let _ = std::fs::remove_file(path);
+        if !self.settings.editor.hot_exit {
             return;
         }
-        let backup = BackupFile { entries };
-        let Ok(text) = serde_json::to_string_pretty(&backup) else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if let Some(id) = self.workspaces.active_id() {
+            write_backup_file(&self.hot_exit_path(id), &self.editors);
         }
-        let _ = std::fs::write(path, text);
+        for (id, space) in &self.spaces {
+            write_backup_file(&self.hot_exit_path(id), &space.editors);
+        }
     }
 
     pub(super) fn restore_active_layout(
@@ -338,6 +369,7 @@ impl CobDeckApp {
                 rows: 28,
                 label: pane.title.clone(),
                 starship: self.starship_launch(),
+                palette: theme::terminal_palette(),
                 ..SessionConfig::default()
             };
             match spawn_local(config) {
@@ -569,6 +601,30 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         let was_active = self.workspaces.active_id() == Some(id);
+        // Closing a workspace kills its editors. Refuse while a buffer is
+        // still unsaved rather than dropping the only copy.
+        let editors = if was_active {
+            &self.editors[..]
+        } else {
+            self.spaces
+                .get(id)
+                .map(|space| space.editors.as_slice())
+                .unwrap_or(&[])
+        };
+        let dirty = editors.iter().any(|editor| editor.dirty());
+        if dirty {
+            self.error = Some(
+                self.tr(
+                    "Save or close the workspace's unsaved files before closing it.",
+                    "关闭该工作区前，请先保存或关闭其中未保存的文件。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        // Its buffers are gone with it; the plaintext backup must go too.
+        let _ = std::fs::remove_file(self.hot_exit_path(id));
         self.collapsed_workspaces.remove(id);
         self.stored_layouts.spaces.remove(id);
         self.workspace_states.workspaces.remove(id);
@@ -647,5 +703,58 @@ impl CobDeckApp {
                 cx.notify();
             }
         }
+    }
+}
+
+/// Write one workspace's hot-exit backup atomically.
+///
+/// The file is written to a sibling temp file, flushed to disk and then
+/// renamed, so a crash mid-write keeps the previous backup instead of
+/// truncating it. An empty editor set removes the file: nothing to restore.
+fn write_backup_file(path: &Path, editors: &[OpenFile]) {
+    use std::io::Write;
+    let entries: Vec<BackupEntry> = editors
+        .iter()
+        .filter(|file| file.dirty() && !file.binary && !file.read_only && file.remote.is_none())
+        .map(|file| BackupEntry {
+            path: file.path.clone(),
+            text: file.text.clone(),
+            original: file.original.clone(),
+            etag: file.etag.clone(),
+            mtime: file.mtime,
+            size: file.size,
+            cursor: file.cursor,
+            encoding: file.encoding,
+            eol: file.eol,
+        })
+        .collect();
+    if entries.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let Ok(text) = serde_json::to_string_pretty(&BackupFile { entries }) else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(parent);
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp = path.with_file_name(format!(
+        ".{}.{}.{}.tmp",
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let write = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+    };
+    if write().is_err() {
+        let _ = std::fs::remove_file(&temp);
     }
 }

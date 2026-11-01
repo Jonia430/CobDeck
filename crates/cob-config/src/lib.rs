@@ -454,8 +454,6 @@ pub struct SearchSettings {
     pub multiline: bool,
     /// Fold case only when the pattern has no uppercase character.
     pub smart_case: bool,
-    /// Search UI mode. `files` shows the grouped result tree.
-    pub history_limit: usize,
     pub show_line_numbers: bool,
 }
 
@@ -473,7 +471,6 @@ impl Default for SearchSettings {
             max_results: 2000,
             multiline: false,
             smart_case: false,
-            history_limit: 20,
             show_line_numbers: false,
         }
     }
@@ -632,7 +629,6 @@ impl AppSettings {
         self.editor.auto_save_delay_ms = self.editor.auto_save_delay_ms.clamp(50, 60_000);
         self.search.context_lines = self.search.context_lines.min(20);
         self.search.max_results = self.search.max_results.min(200_000);
-        self.search.history_limit = self.search.history_limit.clamp(1, 100);
         self.search.include = normalize_patterns(std::mem::take(&mut self.search.include));
         self.search.exclude = normalize_patterns(std::mem::take(&mut self.search.exclude));
         self.scm.input_validation_length = self.scm.input_validation_length.clamp(10, 500);
@@ -744,7 +740,9 @@ pub fn settings_path(state_path: &Path) -> PathBuf {
 
 pub fn default_shortcuts() -> BTreeMap<String, String> {
     [
-        ("palette", "Ctrl+K"),
+        // Not Ctrl+K: a focused terminal owns bare Ctrl+letter chords for
+        // readline, so the palette could not be opened from a shell.
+        ("palette", "Ctrl+Shift+P"),
         ("quick_open", "Ctrl+P"),
         ("toggle_sidebar", "Ctrl+Shift+B"),
         ("toggle_dock", "Ctrl+Shift+E"),
@@ -761,6 +759,7 @@ pub fn default_shortcuts() -> BTreeMap<String, String> {
         ("markdown_preview", "Ctrl+Shift+V"),
         ("find", "Ctrl+F"),
         ("replace", "Ctrl+H"),
+        ("new_window", "Ctrl+Shift+N"),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -1126,7 +1125,6 @@ mod tests {
             search: SearchSettings {
                 context_lines: 999,
                 max_results: 9_999_999,
-                history_limit: 0,
                 ..SearchSettings::default()
             },
             scm: ScmSettings {
@@ -1141,7 +1139,6 @@ mod tests {
         assert_eq!(settings.editor.auto_save_delay_ms, 50);
         assert_eq!(settings.search.context_lines, 20);
         assert_eq!(settings.search.max_results, 200_000);
-        assert_eq!(settings.search.history_limit, 1);
         assert_eq!(settings.scm.input_validation_length, 10);
         assert_eq!(settings.scm.input_validation_subject_length, 10);
         assert_eq!(settings.scm.commit_history_limit, 1);

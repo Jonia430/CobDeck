@@ -24,6 +24,11 @@ impl CobDeckApp {
 
     /// Whether a dialog or the command palette is capturing keys, in which
     /// case editor navigation shortcuts should leave the keys alone.
+    /// Whether a dialog, menu or popup owns the keyboard.
+    ///
+    /// Everything that can appear above the normal layout must be listed here:
+    /// the FILES key handling and the global shortcuts are both gated on this,
+    /// so a missing flag lets keys reach the surface underneath.
     pub(super) fn modal_is_open(&self) -> bool {
         self.palette_open
             || self.agent_explain_open
@@ -41,6 +46,13 @@ impl CobDeckApp {
             || self.hunks.is_some()
             || self.pending_workspace_close.is_some()
             || self.pending_discard.is_some()
+            || self.pending_settings_reset.is_some()
+            || self.pending_move_conflict.is_some()
+            || self.context_menu.is_some()
+            || self.theme_menu_open
+            || self.prompt_menu_open
+            || self.branch_input.is_some()
+            || self.recording_shortcut.is_some()
     }
 
     pub(super) fn active_ids(&self) -> Option<(String, String)> {
@@ -186,11 +198,12 @@ impl CobDeckApp {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        config: SessionConfig,
+        mut config: SessionConfig,
     ) -> Result<String, String> {
         let program = config.program.clone();
         let args = config.args.clone();
         let cwd = config.cwd.clone();
+        config.palette = theme::terminal_palette();
         let handle = Arc::new(spawn_local(config).map_err(|error| format!("{error:#}"))?);
         let title = self.unique_title(&handle.label);
         let kind = handle.kind;
@@ -242,7 +255,14 @@ impl CobDeckApp {
             cx.notify();
             return;
         }
-        let cwd = self.shell_cwd(pane.cwd.clone());
+        // A split starts where this pane's shell is now, including a manual
+        // `cd`; the spawn directory is only the fallback when the OS cannot
+        // report the live cwd (macOS local panes).
+        let cwd = pane
+            .session
+            .current_dir()
+            .or_else(|| pane.cwd.clone())
+            .or_else(|| self.shell_cwd(None));
         match self.spawn_local_pane(window, cx, cwd) {
             Ok(new_pane_id) => {
                 let split_id = self.next_id("s");

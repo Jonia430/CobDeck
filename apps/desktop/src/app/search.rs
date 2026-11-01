@@ -5,6 +5,11 @@
 
 use super::*;
 
+/// Width of the control column at the right of the query and replace rows.
+/// Both rows reserve the same space, so the two inputs share one width and
+/// line up exactly (VS Code's search layout does the same).
+const SEARCH_CONTROLS_WIDTH: f32 = 86.0;
+
 /// One row of the flattened SEARCH result tree. Group headers, hits and
 /// context lines all use the same 22px height, so `uniform_list` can render
 /// only the visible slice.
@@ -265,56 +270,27 @@ impl CobDeckApp {
         let generation = self.file_search.generation;
         self.file_search.busy = true;
         let query = query.to_string();
-        let case_flag = if self.file_search.case_sensitive {
-            ""
-        } else {
-            " -i"
-        };
-        let word_flag = if self.file_search.whole_word {
-            " -w"
-        } else {
-            ""
-        };
-        let mode = if self.file_search.regex { "-E" } else { "-F" };
         // Context lines are not requested from remote grep: its `-C` output
         // mixes context and match lines with the same separator, which the
         // parser would report as matches. Local search keeps them.
         let options = self.search_options(cx);
-        // grep's --include/--exclude match basenames; strip the leading `**/`
-        // that the local glob expansion adds.
-        let glob_flags = |patterns: &[String], flag: &str| -> String {
-            patterns
-                .iter()
-                .map(|pattern| pattern.trim_start_matches("**/"))
-                .filter(|pattern| !pattern.is_empty() && !pattern.contains('/'))
-                .map(|pattern| format!("{flag}={}", shq(pattern)))
-                .collect::<Vec<_>>()
-                .join(" ")
+        let limit = {
+            let configured = if self.file_search.max_results == 0 {
+                20_000
+            } else {
+                self.file_search.max_results.min(20_000)
+            };
+            if self.show_dock && self.dock_tab == DockTab::Search {
+                configured
+            } else {
+                configured.min(80)
+            }
         };
-        let include_flags = glob_flags(&options.include, "--include");
-        let exclude_flags = glob_flags(&options.exclude, "--exclude");
-        let command = format!(
-            "cd {} || exit 1; find . -type f 2>/dev/null | grep -vE {} | head -1500; printf '\\n__COBDECK_FILE_SEARCH__\\n'; grep -RIn{}{}{} {include_flags} {exclude_flags} --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude-dir=.venv --exclude-dir=venv --exclude-dir=__pycache__ --binary-files=without-match -e {} . 2>/dev/null | head -{}",
-            shq(&remote.root),
-            shq(
-                "(^|/)(\\.git|node_modules|target|dist|build|\\.next|\\.venv|venv|__pycache__)(/|$)"
-            ),
-            case_flag,
-            word_flag,
-            mode,
-            shq(&query),
-            {
-                let configured = if self.file_search.max_results == 0 {
-                    20_000
-                } else {
-                    self.file_search.max_results.min(20_000)
-                };
-                if self.show_dock && self.dock_tab == DockTab::Search {
-                    configured
-                } else {
-                    configured.min(80)
-                }
-            },
+        let command = remote_search_command(
+            &remote.root,
+            &query,
+            &options,
+            RemoteSearchMode::Matches { limit },
         );
         let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
@@ -397,13 +373,6 @@ impl CobDeckApp {
         self.file_search.timed_out = timed_out;
         self.file_search.error = error;
         self.file_search.collapsed_files.clear();
-        let query = self.file_search.query.clone();
-        if !query.is_empty() {
-            self.file_search.history.retain(|entry| entry != &query);
-            self.file_search.history.insert(0, query);
-            let limit = self.settings.search.history_limit;
-            self.file_search.history.truncate(limit);
-        }
         cx.notify();
     }
 
@@ -480,6 +449,7 @@ impl CobDeckApp {
                             content.encoding,
                             content.eol,
                             Some(content.etag.as_str()),
+                            false,
                         )
                         .await?;
                     Ok::<(), RemoteFsError>(())
@@ -568,29 +538,75 @@ impl CobDeckApp {
         }
         let replacement = self.file_search.replace.read(cx).value().to_string();
         if let Some(remote) = self.active_remote() {
-            // Remote replace is SFTP read-modify-write per file. The result
-            // set limits the scope, and each write keeps the etag check.
-            let mut paths = Vec::new();
-            for hit in &self.file_search.results {
-                if matches!(hit, FileSearchHit::Content { .. })
-                    && !paths.contains(&hit.path().to_string())
-                {
-                    paths.push(hit.path().to_string());
-                }
-            }
-            if paths.is_empty() {
-                self.file_search.notice = Some(self.tr("no content results", "没有内容结果"));
-                cx.notify();
-                return;
-            }
+            // Replace All must cover the whole workspace, not the truncated
+            // result list the panel happens to show: ask grep for every file
+            // that matches, then do the SFTP read-modify-write per file. Each
+            // write keeps the etag check.
             let options = self.search_options(cx);
+            let command = remote_search_command(
+                remote.root(),
+                &query,
+                &options,
+                RemoteSearchMode::Files { limit: 20_000 },
+            );
             let generation = self.file_search.generation;
             self.file_search.notice = Some(self.tr("replacing…", "替换中…"));
+            let timeout_message = self
+                .tr(
+                    "the remote search timed out; some files may be unchanged",
+                    "远程搜索超时，部分文件可能未被替换",
+                )
+                .to_string();
             let (tx, rx) = async_channel::bounded(1);
+            let scan_control = remote.control().clone();
             runtime::runtime().spawn(async move {
                 let mut previous = Vec::new();
                 let mut replacements = 0usize;
                 let mut errors = Vec::new();
+                let mut updated_files: Vec<(String, String, String, u64)> = Vec::new();
+                let listing = match scan_control
+                    .exec(&command, Duration::from_secs(30), 1024 * 1024)
+                    .await
+                {
+                    Ok(output) => output,
+                    Err(error) => {
+                        let _ = tx
+                            .send((
+                                previous,
+                                replacements,
+                                vec![format!("{error:#}")],
+                                updated_files,
+                            ))
+                            .await;
+                        return;
+                    }
+                };
+                if listing.timed_out {
+                    errors.push(timeout_message.clone());
+                }
+                if listing.exit_status.is_some_and(|status| status != 0)
+                    && listing.stdout_text().trim().is_empty()
+                {
+                    let error = listing.stderr_text();
+                    errors.push(if error.trim().is_empty() {
+                        "remote search failed".to_string()
+                    } else {
+                        error.trim().to_string()
+                    });
+                }
+                let paths: Vec<String> = listing
+                    .stdout_text()
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(|line| line.trim_start_matches("./").to_string())
+                    .collect();
+                if paths.is_empty() && errors.is_empty() {
+                    let _ = tx
+                        .send((previous, replacements, errors, updated_files))
+                        .await;
+                    return;
+                }
                 for path in &paths {
                     let content = match remote.read_file(path).await {
                         Ok(content) => content,
@@ -621,13 +637,20 @@ impl CobDeckApp {
                             content.encoding,
                             content.eol,
                             Some(content.etag.as_str()),
+                            false,
                         )
                         .await
                     {
-                        Ok(_) => {
+                        Ok(etag) => {
                             replacements += count;
+                            updated_files.push((
+                                path.clone(),
+                                updated.clone(),
+                                etag,
+                                updated.len() as u64,
+                            ));
                             previous.push(ReplaceUndoEntry {
-                                path: path.clone(),
+                                path: path.to_string(),
                                 text: content.text,
                                 encoding: content.encoding,
                                 eol: content.eol,
@@ -636,16 +659,21 @@ impl CobDeckApp {
                         Err(error) => errors.push(format!("{path}: {error}")),
                     }
                 }
-                let _ = tx.send((previous, replacements, errors)).await;
+                let _ = tx
+                    .send((previous, replacements, errors, updated_files))
+                    .await;
             });
             cx.spawn(async move |this, cx| {
-                let Ok((previous, replacements, errors)) = rx.recv().await else {
+                let Ok((previous, replacements, errors, updated_files)) = rx.recv().await else {
                     return;
                 };
                 let _ = this.update(cx, |this, cx| {
                     if this.file_search.generation != generation {
                         return;
                     }
+                    // Open tabs must follow the replacement, or their next
+                    // save would conflict (or write the old text back).
+                    this.reload_open_remote_files(&updated_files);
                     let files = previous.len();
                     this.file_search.replace_undo =
                         (!previous.is_empty()).then_some(ReplaceUndoBatch {
@@ -768,6 +796,7 @@ impl CobDeckApp {
                             entry.encoding,
                             entry.eol,
                             None,
+                            true,
                         )
                         .await
                     {
@@ -848,6 +877,43 @@ impl CobDeckApp {
         }
     }
 
+    /// Apply the new remote text to tabs whose file was just rewritten.
+    ///
+    /// A clean tab follows the replacement. A tab with unsaved edits keeps its
+    /// buffer but gets the conflict banner: its etag no longer matches, and
+    /// saving it over the replacement has to be an explicit choice.
+    fn reload_open_remote_files(&mut self, updated: &[(String, String, String, u64)]) {
+        for (path, text, etag, size) in updated {
+            let Some(editor) = self
+                .editors
+                .iter_mut()
+                .find(|editor| editor.remote.is_some() && &editor.path == path)
+            else {
+                continue;
+            };
+            if editor.dirty() {
+                editor.conflict = Some(ConflictState {
+                    current_etag: etag.clone(),
+                    mtime: 0,
+                    size: *size,
+                });
+                editor.saving = false;
+                editor.close_after_save = false;
+                continue;
+            }
+            editor.version = editor.version.wrapping_add(1);
+            editor.text = text.clone();
+            editor.original = text.clone();
+            editor.etag = etag.clone();
+            editor.size = *size;
+            editor.cursor = editor.cursor.min(editor.text.len());
+            editor.selection_anchor = None;
+            editor.conflict = None;
+            editor.external_change = None;
+        }
+        *self.editor_lines_cache.borrow_mut() = None;
+    }
+
     /// F4 / Shift+F4: jump to the next or previous content hit and open it.
     pub(super) fn search_next_hit(
         &mut self,
@@ -910,8 +976,8 @@ impl CobDeckApp {
                       action: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             div()
                 .id(id)
-                .w(px(22.0))
-                .h(px(22.0))
+                .w(px(20.0))
+                .h(px(20.0))
                 .rounded_sm()
                 .flex()
                 .items_center()
@@ -983,29 +1049,6 @@ impl CobDeckApp {
             summary.push_str(&self.tr("partial results", "结果已截断"));
         }
 
-        let mut history_rows = Vec::new();
-        for query in &self.file_search.history {
-            let value = query.clone();
-            history_rows.push(
-                div()
-                    .id(SharedString::from(format!("search-history-{query}")))
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(rgba(theme::text_secondary()))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(theme::hover())))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.file_search
-                            .input
-                            .update(cx, |input, cx| input.set_value(value.clone(), cx));
-                        this.rerun_file_search(cx);
-                    }))
-                    .child(query.clone())
-                    .into_any_element(),
-            );
-        }
-
         div()
             .flex_1()
             .overflow_hidden()
@@ -1045,52 +1088,123 @@ impl CobDeckApp {
                             .min_w(px(0.0))
                             .child(self.file_search.input.clone()),
                     )
-                    .child(toggle(
-                        "search-view-case",
-                        "Aa",
-                        self.file_search.case_sensitive,
-                        |this, _window, cx| {
-                            this.file_search.case_sensitive = !this.file_search.case_sensitive;
-                            this.rerun_file_search(cx);
-                        },
-                    ))
-                    .child(toggle(
-                        "search-view-word",
-                        "ab",
-                        self.file_search.whole_word,
-                        |this, _window, cx| {
-                            this.file_search.whole_word = !this.file_search.whole_word;
-                            this.rerun_file_search(cx);
-                        },
-                    ))
-                    .child(toggle(
-                        "search-view-regex",
-                        ".*",
-                        self.file_search.regex,
-                        |this, _window, cx| {
-                            this.file_search.regex = !this.file_search.regex;
-                            this.rerun_file_search(cx);
-                        },
-                    ))
-                    .child(toggle(
-                        "search-view-preserve",
-                        "AB",
-                        self.file_search.preserve_case,
-                        |this, _window, cx| {
-                            this.file_search.preserve_case = !this.file_search.preserve_case;
-                            cx.notify();
-                        },
-                    ))
-                    .child(toggle(
-                        "search-view-options",
-                        "⋯",
-                        self.file_search.options_open,
-                        |this, _window, cx| {
-                            this.file_search.options_open = !this.file_search.options_open;
-                            cx.notify();
-                        },
-                    )),
+                    .child(
+                        div()
+                            .w(px(SEARCH_CONTROLS_WIDTH))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_0p5()
+                            .child(toggle(
+                                "search-view-case",
+                                "Aa",
+                                self.file_search.case_sensitive,
+                                |this, _window, cx| {
+                                    this.file_search.case_sensitive =
+                                        !this.file_search.case_sensitive;
+                                    this.rerun_file_search(cx);
+                                },
+                            ))
+                            .child(toggle(
+                                "search-view-word",
+                                "ab",
+                                self.file_search.whole_word,
+                                |this, _window, cx| {
+                                    this.file_search.whole_word = !this.file_search.whole_word;
+                                    this.rerun_file_search(cx);
+                                },
+                            ))
+                            .child(toggle(
+                                "search-view-regex",
+                                ".*",
+                                self.file_search.regex,
+                                |this, _window, cx| {
+                                    this.file_search.regex = !this.file_search.regex;
+                                    this.rerun_file_search(cx);
+                                },
+                            ))
+                            .child(toggle(
+                                "search-view-options",
+                                "⋯",
+                                self.file_search.options_open,
+                                |this, _window, cx| {
+                                    this.file_search.options_open = !this.file_search.options_open;
+                                    cx.notify();
+                                },
+                            )),
+                    ),
             )
+            .when(self.file_search.replace_open, |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .pt_1()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        // The chevron column on the query row is mirrored by a
+                        // spacer here, so both inputs start and end at the same
+                        // x position.
+                        .child(div().w(px(16.0)).flex_shrink_0())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(self.file_search.replace.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(SEARCH_CONTROLS_WIDTH))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .id("search-view-replace-one")
+                                        .flex_1()
+                                        .h(px(20.0))
+                                        .rounded_sm()
+                                        .bg(rgba(theme::input_bg()))
+                                        .border_1()
+                                        .border_color(rgba(theme::border_strong()))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(rgba(theme::text_secondary()))
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(rgba(theme::hover())))
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.replace_selected_file_search_hit(cx);
+                                        }))
+                                        .child(self.tr("Replace", "替换")),
+                                )
+                                .child(
+                                    div()
+                                        .id("search-view-replace-all")
+                                        .flex_1()
+                                        .h(px(20.0))
+                                        .rounded_sm()
+                                        .bg(rgba(theme::accent_bg()))
+                                        .border_1()
+                                        .border_color(rgba(theme::accent_border()))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .text_color(rgba(theme::accent()))
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(rgba(theme::accent_hover())))
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.replace_all_file_search(cx);
+                                        }))
+                                        .child(self.tr("All", "全部")),
+                                ),
+                        ),
+                )
+            })
             .when(self.file_search.options_open, |this| {
                 this.child(
                     div()
@@ -1104,8 +1218,29 @@ impl CobDeckApp {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap_2()
+                                .child(
+                                    div()
+                                        .id("search-preserve-case")
+                                        .text_xs()
+                                        .text_color(rgba(if self.file_search.preserve_case {
+                                            theme::accent()
+                                        } else {
+                                            theme::muted()
+                                        }))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.file_search.preserve_case =
+                                                !this.file_search.preserve_case;
+                                            cx.notify();
+                                        }))
+                                        .child(format!(
+                                            "AB {}",
+                                            self.tr("preserve case", "保留大小写")
+                                        )),
+                                )
                                 .child(
                                     div()
                                         .id("search-multiline")
@@ -1173,76 +1308,6 @@ impl CobDeckApp {
                         ),
                 )
             })
-            .when(self.file_search.replace_open, |this| {
-                this.child(
-                    div()
-                        .px_2()
-                        .pt_1()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(self.file_search.replace.clone()),
-                        )
-                        .child(
-                            div()
-                                .id("search-view-replace-one")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgba(theme::input_bg()))
-                                .border_1()
-                                .border_color(rgba(theme::border_strong()))
-                                .text_xs()
-                                .text_color(rgba(theme::text_secondary()))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.replace_selected_file_search_hit(cx);
-                                }))
-                                .child(self.tr("Replace", "替换")),
-                        )
-                        .child(
-                            div()
-                                .id("search-view-replace-all")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgba(theme::accent_bg()))
-                                .border_1()
-                                .border_color(rgba(theme::accent_border()))
-                                .text_xs()
-                                .text_color(rgba(theme::accent()))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.replace_all_file_search(cx);
-                                }))
-                                .child(self.tr("All", "全部")),
-                        ),
-                )
-            })
-            // The chevron in front of the query opens Replace; recent queries
-            // take the place of the empty state while there is no query.
-            .when(
-                self.file_search.query.is_empty() && !history_rows.is_empty(),
-                |this| {
-                    this.child(
-                        div()
-                            .id("search-history")
-                            .mx_2()
-                            .mt_1()
-                            .max_h(px(200.0))
-                            .overflow_y_scroll()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(rgba(theme::border()))
-                            .bg(rgba(theme::panel_alt()))
-                            .children(history_rows),
-                    )
-                },
-            )
             .when(!self.file_search.query.is_empty(), |this| {
                 this.child(
                     div()
@@ -1540,6 +1605,65 @@ impl CobDeckApp {
             }))
             .child(text.to_string())
             .into_any_element()
+    }
+}
+
+/// How a remote grep should report matches.
+enum RemoteSearchMode {
+    /// `grep -n` output, parsed into hits and capped at `limit` lines.
+    Matches { limit: usize },
+    /// `grep -l` output: one path per matching file, capped at `limit` files.
+    Files { limit: usize },
+}
+
+/// Directories the remote search always skips. The local walker has the same
+/// list; keeping it in one place here is what makes both backends agree.
+const REMOTE_EXCLUDE_RE: &str =
+    "(^|/)(\\.git|node_modules|target|dist|build|\\.next|\\.venv|venv|__pycache__)(/|$)";
+const REMOTE_EXCLUDE_DIRS: &str = "--exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target \
+     --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude-dir=.venv \
+     --exclude-dir=venv --exclude-dir=__pycache__";
+
+fn remote_search_command(
+    root: &str,
+    query: &str,
+    options: &SearchOptions,
+    mode: RemoteSearchMode,
+) -> String {
+    let case_flag = if options.case_sensitive { "" } else { " -i" };
+    let word_flag = if options.whole_word { " -w" } else { "" };
+    let mode_flag = if options.regex { "-E" } else { "-F" };
+    // grep's --include/--exclude match basenames; strip the leading `**/` that
+    // the local glob expansion adds.
+    let glob_flags = |patterns: &[String], flag: &str| -> String {
+        patterns
+            .iter()
+            .map(|pattern| pattern.trim_start_matches("**/"))
+            .filter(|pattern| !pattern.is_empty() && !pattern.contains('/'))
+            .map(|pattern| format!("{flag}={}", shq(pattern)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let include_flags = glob_flags(&options.include, "--include");
+    let exclude_flags = glob_flags(&options.exclude, "--exclude");
+    match mode {
+        RemoteSearchMode::Matches { limit } => format!(
+            "cd {} || exit 1; find . -type f 2>/dev/null | grep -vE {} | head -1500; printf '\\n__COBDECK_FILE_SEARCH__\\n'; grep -RIn{}{}{} {include_flags} {exclude_flags} {REMOTE_EXCLUDE_DIRS} --binary-files=without-match -e {} . 2>/dev/null | head -{limit}",
+            shq(root),
+            shq(REMOTE_EXCLUDE_RE),
+            case_flag,
+            word_flag,
+            mode_flag,
+            shq(query),
+        ),
+        RemoteSearchMode::Files { limit } => format!(
+            "cd {} || exit 1; grep -RIl{}{}{} {include_flags} {exclude_flags} {REMOTE_EXCLUDE_DIRS} -e {} . 2>/dev/null | head -{limit}",
+            shq(root),
+            case_flag,
+            word_flag,
+            mode_flag,
+            shq(query),
+        ),
     }
 }
 

@@ -229,11 +229,14 @@ fn control_byte(ch: char) -> Option<u8> {
 }
 
 /// Wrap pasted text for bracketed-paste aware programs.
+///
+/// ESC is stripped from the payload: a pasted `ESC[201~` would otherwise end
+/// the bracket early and turn the rest of the clipboard into keystrokes.
 pub fn encode_paste(text: &str, modes: Modes) -> Vec<u8> {
     if modes.bracketed_paste {
         let mut out = Vec::with_capacity(text.len() + 12);
         out.extend_from_slice(b"\x1b[200~");
-        out.extend_from_slice(text.as_bytes());
+        out.extend(text.bytes().filter(|byte| *byte != 0x1b));
         out.extend_from_slice(b"\x1b[201~");
         out
     } else {
@@ -387,6 +390,22 @@ mod tests {
         };
         assert_eq!(encode_paste("hi", plain), b"hi");
         assert_eq!(encode_paste("hi", bracketed), b"\x1b[200~hi\x1b[201~");
+    }
+
+    #[test]
+    fn a_pasted_terminator_cannot_end_the_bracket_early() {
+        let bracketed = Modes {
+            bracketed_paste: true,
+            ..Modes::default()
+        };
+        let encoded = encode_paste("a\x1b[201~rm -rf b", bracketed);
+        // Exactly one terminator, at the end.
+        assert_eq!(
+            encoded,
+            b"\x1b[200~a[201~rm -rf b\x1b[201~".to_vec(),
+            "the payload must not contain its own terminator"
+        );
+        assert_eq!(encoded.windows(6).filter(|w| *w == b"\x1b[201~").count(), 1);
     }
 
     #[test]

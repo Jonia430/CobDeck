@@ -220,9 +220,6 @@ impl CobDeckApp {
                         let pane_id = session.pane_id.clone();
                         let active = session.active;
                         let status = session.status;
-                        let status_label = self.tr_status(status);
-                        let show_status = status != SessionStatus::Idle;
-                        let kind = session.kind;
                         let agent_badge = session.agent_tag.clone().map(|(name, color)| {
                             div()
                                 .flex_shrink_0()
@@ -246,6 +243,15 @@ impl CobDeckApp {
                                 .cursor_pointer()
                                 .when(active, |this| this.bg(rgba(theme::selected())))
                                 .hover(|style| style.bg(rgba(theme::hover())))
+                                .tooltip({
+                                    let status_label = self.tr_status(status);
+                                    move |_window, cx| {
+                                        cx.new(|_| TextTooltip {
+                                            lines: vec![status_label.clone()],
+                                        })
+                                        .into()
+                                    }
+                                })
                                 .on_click(cx.listener(move |this, _event, window, cx| {
                                     if this.workspaces.active_id() != Some(workspace_id.as_str()) {
                                         this.switch_workspace(&workspace_id, window, cx);
@@ -273,28 +279,7 @@ impl CobDeckApp {
                                         })
                                         .child(session.title),
                                 )
-                                .children(agent_badge)
-                                .when(show_status, |this| {
-                                    this.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .whitespace_nowrap()
-                                            .text_xs()
-                                            .text_color(rgba(status_color(status)))
-                                            .child(status_label),
-                                    )
-                                })
-                                .when(kind == "ssh", |this| {
-                                    this.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px_1()
-                                            .rounded_sm()
-                                            .text_xs()
-                                            .text_color(rgba(theme::muted()))
-                                            .child(kind),
-                                    )
-                                }),
+                                .children(agent_badge),
                         );
                     }
                 }
@@ -541,13 +526,6 @@ impl CobDeckApp {
                     .child("+"),
             )
             .child(div().flex_1())
-            .child(
-                div()
-                    .px_3()
-                    .text_xs()
-                    .text_color(rgba(theme::dim()))
-                    .child(self.tr("native · gpu", "原生 · GPU")),
-            )
     }
 
     pub(super) fn render_node(
@@ -692,24 +670,11 @@ impl CobDeckApp {
             .and_then(|tab| tab.active_pane.as_deref())
             == Some(pane_id);
         let title = pane.title.clone();
-        let title_for_label = title.clone();
+        // The header stays a shell label: agent names/status live in the
+        // sidebar, and the host is already in the status bar. A user rename
+        // still wins so double-click rename remains visible.
+        let title_for_label = self.pane_header_label(pane);
         let title_for_rename = title.clone();
-        let kind = pane.kind;
-        let ssh_label = pane
-            .ssh_control
-            .as_ref()
-            .map(|control| control.config().label());
-        let meta = pane.view.read(cx).meta.clone();
-        let status = meta.status;
-        let child_task = meta.task.clone().unwrap_or_default();
-        let agent_tag = meta.agent.as_ref().and_then(|agent| {
-            (agent.name != title).then(|| {
-                (
-                    agent.name.clone(),
-                    parse_hex_color(&agent.color).unwrap_or(theme::muted()),
-                )
-            })
-        });
         let view = pane.view.clone();
         let tab_id_owned = tab_id.to_string();
         let pane_id_owned = pane_id.to_string();
@@ -773,12 +738,6 @@ impl CobDeckApp {
             }))
             .child(
                 div()
-                    .size(px(6.0))
-                    .rounded_full()
-                    .bg(rgba(status_color(status))),
-            )
-            .child(
-                div()
                     .text_xs()
                     .text_color(rgba(if active {
                         theme::text()
@@ -787,57 +746,6 @@ impl CobDeckApp {
                     }))
                     .child(title_for_label),
             )
-            .child(
-                div()
-                    .px_1()
-                    .rounded_sm()
-                    .text_xs()
-                    .text_color(rgba(status_color(status)))
-                    .child(self.tr_status(status)),
-            )
-            .when(!child_task.is_empty(), |this| {
-                this.child(
-                    div()
-                        .max_w(px(180.0))
-                        .overflow_hidden()
-                        .text_xs()
-                        .text_color(rgba(theme::faint()))
-                        .child(child_task),
-                )
-            })
-            .when(agent_tag.is_some(), |this| {
-                let (name, color) = agent_tag.clone().unwrap_or_default();
-                this.child(
-                    div()
-                        .px_1()
-                        .rounded_sm()
-                        .bg(rgba(theme::accent_bg_dim()))
-                        .text_xs()
-                        .text_color(rgba(color))
-                        .child(name),
-                )
-            })
-            .child(
-                div()
-                    .px_1()
-                    .rounded_sm()
-                    .text_xs()
-                    .text_color(rgba(theme::faint()))
-                    .child(match kind {
-                        SessionKind::Local => "local",
-                        SessionKind::Ssh => "ssh",
-                    }),
-            )
-            .when(ssh_label.is_some(), |this| {
-                this.child(
-                    div()
-                        .max_w(px(160.0))
-                        .overflow_hidden()
-                        .text_xs()
-                        .text_color(rgba(theme::info()))
-                        .child(ssh_label.clone().unwrap_or_default()),
-                )
-            })
             .child(div().flex_1())
             .child(
                 div()
@@ -945,51 +853,44 @@ impl CobDeckApp {
             .into_any_element()
     }
 
-    pub(super) fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = self.layout.active();
-        let (size, title, kind, status) = if let Some(tab) = active {
-            if let Some(pane_id) = tab.active_pane.as_deref() {
-                if let Some(pane) = self.panes.get(pane_id) {
-                    let view = pane.view.read(cx);
-                    let frame = view.frame.as_ref();
-                    let size = frame
-                        .map(|frame| format!("{}×{}", frame.cols, frame.rows))
-                        .unwrap_or_else(|| "—".to_string());
-                    let title = view
-                        .meta
-                        .title
-                        .clone()
-                        .filter(|title| !looks_like_shell_title(title))
-                        .unwrap_or_else(|| pane.title.clone());
-                    let kind = match pane.kind {
-                        SessionKind::Local => "local",
-                        SessionKind::Ssh => "ssh",
-                    };
-                    (size, title, kind, view.meta.status)
-                } else {
-                    (
-                        "—".to_string(),
-                        tab.title.clone(),
-                        if self.is_remote() { "ssh" } else { "local" },
-                        SessionStatus::Idle,
-                    )
-                }
-            } else {
-                (
-                    "—".to_string(),
-                    tab.title.clone(),
-                    if self.is_remote() { "ssh" } else { "local" },
-                    SessionStatus::Idle,
-                )
-            }
-        } else {
-            (
-                "—".to_string(),
-                "no session".to_string(),
-                if self.is_remote() { "ssh" } else { "local" },
-                SessionStatus::Idle,
-            )
+    /// Pane headers name the shell (`bash`, `fish`, `PowerShell 7`, …) instead
+    /// of repeating the host. A manual pane rename still takes precedence.
+    fn pane_header_label(&self, pane: &PaneRuntime) -> String {
+        let default_title = match pane.kind {
+            SessionKind::Local => pane.session.label.clone(),
+            SessionKind::Ssh => pane
+                .ssh_control
+                .as_ref()
+                .map(|control| control.config().label())
+                .unwrap_or_default(),
         };
+        if !default_title.is_empty() && !is_generated_pane_title(&pane.title, &default_title) {
+            return pane.title.clone();
+        }
+        match pane.kind {
+            SessionKind::Local => pane.session.label.clone(),
+            SessionKind::Ssh => self
+                .remote
+                .as_ref()
+                .map(|remote| remote.shell.clone())
+                .unwrap_or_else(|| "ssh".to_string()),
+        }
+    }
+
+    pub(super) fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let size = self
+            .layout
+            .active()
+            .and_then(|tab| tab.active_pane.as_deref())
+            .and_then(|pane_id| self.panes.get(pane_id))
+            .and_then(|pane| {
+                pane.view
+                    .read(cx)
+                    .frame
+                    .as_ref()
+                    .map(|frame| format!("{}×{}", frame.cols, frame.rows))
+            })
+            .unwrap_or_else(|| "—".to_string());
         let ssh_label = self
             .layout
             .active()
@@ -1104,11 +1005,8 @@ impl CobDeckApp {
                             ),
                     ),
             )
-            .child(div().text_color(rgba(status_color(status))).child("●"))
             .child(div().child(size))
-            .child(div().child(self.tr_status(status)))
-            .child(div().flex_1().overflow_hidden().child(title))
-            .child(div().child(kind))
+            .child(div().flex_1())
             .when_some(encoding_label, |this, label| this.child(div().child(label)))
             .when(self.prefix_active, |this| {
                 this.child(
@@ -1213,7 +1111,6 @@ impl CobDeckApp {
         let (window_width, _) = logical_window_size(window);
         let nav_width = TITLEBAR_NAV_BUTTON * 2.0 + TITLEBAR_NAV_GAP;
         let left_width = ((window_width - nav_width) / 2.0).max(0.0);
-        let remote_badge = self.remote_label();
 
         div()
             .h(px(TITLEBAR_HEIGHT))
@@ -1242,20 +1139,7 @@ impl CobDeckApp {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgba(theme::text()))
                             .child(cob_brand::NAME),
-                    )
-                    .when_some(remote_badge, |this, label| {
-                        this.child(
-                            div()
-                                .max_w(px(220.0))
-                                .truncate()
-                                .px_1()
-                                .rounded_sm()
-                                .bg(rgba(theme::accent_bg()))
-                                .text_xs()
-                                .text_color(rgba(theme::accent()))
-                                .child(label),
-                        )
-                    }),
+                    ),
             )
             .child(
                 div()
@@ -1293,5 +1177,43 @@ impl CobDeckApp {
                 true,
             ))
             .into_any_element()
+    }
+}
+
+/// `unique_title` appends ` #2`, ` #3`, … when several panes share a default
+/// title. Those are machine-generated, not user renames.
+fn is_generated_pane_title(title: &str, default: &str) -> bool {
+    if title == default {
+        return true;
+    }
+    let Some(rest) = title.strip_prefix(default) else {
+        return false;
+    };
+    // The generated suffix always starts with a space ("bash #2"). Without
+    // this, a user rename such as "bash2" was treated as auto-generated and
+    // overwritten by the shell's own title.
+    let Some(rest) = rest.strip_prefix(' ') else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix('#').unwrap_or(rest).trim_start();
+    !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_pane_titles_are_not_user_renames() {
+        assert!(is_generated_pane_title("PowerShell", "PowerShell"));
+        assert!(is_generated_pane_title("PowerShell #2", "PowerShell"));
+        assert!(is_generated_pane_title("PowerShell 12", "PowerShell"));
+        assert!(!is_generated_pane_title("my shell", "PowerShell"));
+        assert!(!is_generated_pane_title("PowerShell #", "PowerShell"));
+        // A name the user typed that happens to end in digits is not a
+        // generated suffix.
+        assert!(!is_generated_pane_title("PowerShell2", "PowerShell"));
+        assert!(!is_generated_pane_title("bash2", "bash"));
     }
 }

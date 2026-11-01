@@ -39,10 +39,6 @@ impl AgentView {
     pub fn enabled(&self) -> bool {
         self.agent.enabled
     }
-
-    pub fn demo(&self) -> bool {
-        self.agent.demo
-    }
 }
 
 pub struct DiscoveryOptions<'a> {
@@ -68,19 +64,12 @@ pub fn discover_local(registry: &[RegistryAgent], options: DiscoveryOptions<'_>)
 
 fn discover_one(agent: &RegistryAgent, options: &DiscoveryOptions<'_>) -> AgentView {
     let definition = &agent.definition;
-    if agent.demo {
-        if let Some(path) = demo_path(options.project_root) {
-            return AgentView {
-                agent: agent.clone(),
-                installed: true,
-                path: Some(path),
-                version: Some("built-in".to_string()),
-                health: AgentHealth::Ok,
-            };
-        }
-    }
-
-    let Some(path) = find_executable(&definition.bin, options) else {
+    // Some CLIs rename their binary between releases (Kiro: `kiro` /
+    // `kiro-cli`). Try the catalog aliases before declaring the agent missing.
+    let Some(path) = searchable_bins(definition)
+        .into_iter()
+        .find_map(|bin| find_executable(bin, options))
+    else {
         return AgentView {
             agent: agent.clone(),
             installed: false,
@@ -89,16 +78,6 @@ fn discover_one(agent: &RegistryAgent, options: &DiscoveryOptions<'_>) -> AgentV
             health: AgentHealth::Missing,
         };
     };
-
-    if agent.demo {
-        return AgentView {
-            agent: agent.clone(),
-            installed: true,
-            version: Some("built-in".to_string()),
-            path: Some(path),
-            health: AgentHealth::Ok,
-        };
-    }
 
     let should_probe = definition.launch.is_none()
         && !path
@@ -148,22 +127,14 @@ fn probe_version(path: &Path) -> Probe {
     let Ok(mut child) = command.spawn() else {
         return Probe::Failed;
     };
-    let stdout_reader = child.stdout.take().map(|stdout| {
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            let mut stdout = stdout;
-            let _ = stdout.by_ref().take(PROBE_LIMIT).read_to_string(&mut text);
-            text
-        })
-    });
-    let stderr_reader = child.stderr.take().map(|stderr| {
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            let mut stderr = stderr;
-            let _ = stderr.by_ref().take(PROBE_LIMIT).read_to_string(&mut text);
-            text
-        })
-    });
+    let stdout_reader = child
+        .stdout
+        .take()
+        .map(|stdout| std::thread::spawn(move || drain_capped(stdout)));
+    let stderr_reader = child
+        .stderr
+        .take()
+        .map(|stderr| std::thread::spawn(move || drain_capped(stderr)));
 
     let Some(status) = wait_with_timeout(&mut child, PROBE_TIMEOUT) else {
         let _ = child.kill();
@@ -186,6 +157,11 @@ fn probe_version(path: &Path) -> Probe {
             .unwrap_or_default(),
     );
 
+    // A failing `--version` is not a version: checking the exit code after
+    // reading the first line let a wrapper's error text pose as one.
+    if !status.success() {
+        return Probe::Failed;
+    }
     if let Some(line) = output
         .lines()
         .map(str::trim)
@@ -194,11 +170,21 @@ fn probe_version(path: &Path) -> Probe {
         let version: String = line.chars().take(120).collect();
         return Probe::Version(version);
     }
-    if status.success() {
-        Probe::NoVersion
-    } else {
-        Probe::Failed
-    }
+    Probe::NoVersion
+}
+
+/// Keep the first [`PROBE_LIMIT`] bytes of a pipe, then discard the rest.
+///
+/// Stopping at the limit left a chatty program blocked on a full pipe (it was
+/// killed by the timeout and reported as failed), and the reader thread never
+/// saw EOF.
+fn drain_capped(mut reader: impl Read) -> String {
+    let mut text = String::new();
+    let mut limited = reader.by_ref().take(PROBE_LIMIT);
+    let _ = limited.read_to_string(&mut text);
+    let mut sink = std::io::sink();
+    let _ = std::io::copy(&mut reader, &mut sink);
+    text
 }
 
 fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
@@ -245,33 +231,28 @@ fn apply_minimal_env(command: &mut Command) {
     }
 }
 
-fn demo_path(project_root: Option<&Path>) -> Option<PathBuf> {
-    let root = project_root?;
-    let demo = cob_brand::DEMO_AGENT;
-    let bin = root.join("bin");
-    let extensions: &[&str] = if cfg!(windows) {
-        &[".exe", ".cmd", ".ps1", ""]
-    } else {
-        &["", ".sh"]
-    };
-    for extension in extensions {
-        let path = bin.join(format!("{demo}{extension}"));
-        if path.is_file() {
-            return Some(path);
+/// Executable names a definition can install as: the catalog binary first,
+/// then every alias that is a bare name. Shared by local discovery and the
+/// remote PATH probe so both sides agree on what counts as installed.
+pub fn searchable_bins(definition: &AgentDefinition) -> Vec<&str> {
+    let mut bins = vec![definition.bin.as_str()];
+    for alias in &definition.aliases {
+        if is_searchable_alias(alias) && !bins.contains(&alias.as_str()) {
+            bins.push(alias.as_str());
         }
     }
-    let exe = if cfg!(windows) {
-        format!("{demo}.exe")
-    } else {
-        demo.to_string()
-    };
-    for profile in ["debug", "release"] {
-        let path = root.join("target").join(profile).join(&exe);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    None
+    bins
+}
+
+/// Aliases are also used for process matching; only bare executable names can
+/// be looked up on PATH (`@scope/pkg`, `herdr:pi`, `kimi code` cannot).
+fn is_searchable_alias(alias: &str) -> bool {
+    !alias.is_empty()
+        && !alias.contains(' ')
+        && !alias.contains('/')
+        && !alias.contains('\\')
+        && !alias.contains(':')
+        && !alias.starts_with('@')
 }
 
 pub fn find_executable(bin: &str, options: &DiscoveryOptions<'_>) -> Option<PathBuf> {
@@ -408,6 +389,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_version_probe_drains_past_its_cap() {
+        struct Counting<R> {
+            inner: R,
+            read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl<R: Read> Read for Counting<R> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.inner.read(buffer)?;
+                self.read
+                    .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                Ok(count)
+            }
+        }
+
+        let payload = vec![b'a'; (PROBE_LIMIT + 4096) as usize];
+        let read = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let text = drain_capped(Counting {
+            inner: std::io::Cursor::new(&payload),
+            read: read.clone(),
+        });
+        assert_eq!(text.len() as u64, PROBE_LIMIT, "the text must stay capped");
+        // The whole pipe was consumed, so the writer cannot block on a full one.
+        assert_eq!(
+            read.load(std::sync::atomic::Ordering::Relaxed),
+            payload.len()
+        );
+    }
+
+    #[test]
     fn missing_binary_is_not_found() {
         let options = DiscoveryOptions {
             project_root: None,
@@ -431,26 +441,22 @@ mod tests {
     }
 
     #[test]
-    fn demo_is_found_when_shipped() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .unwrap();
-        if !root.join("bin").is_dir() {
-            return;
-        }
+    fn searchable_bins_include_renamed_aliases_only() {
+        let definition = crate::definition::builtin_catalog()
+            .into_iter()
+            .find(|definition| definition.id == "kiro")
+            .expect("kiro is in the catalog");
+        assert_eq!(searchable_bins(&definition), vec!["kiro-cli", "kiro"]);
+    }
+
+    #[test]
+    fn bundled_demo_is_not_listed_as_an_agent() {
         let registry = crate::definition::resolve_registry(&[], &[]);
-        let views = discover_local(
-            &registry,
-            DiscoveryOptions {
-                project_root: Some(root),
-                extra_path: None,
-            },
+        assert!(
+            !registry
+                .iter()
+                .any(|agent| agent.definition.id == cob_brand::DEMO_AGENT),
+            "the demo binary must stay out of the agent list"
         );
-        let demo = views
-            .iter()
-            .find(|view| view.agent.definition.id == "cobdeck-demo")
-            .unwrap();
-        assert!(demo.installed);
     }
 }

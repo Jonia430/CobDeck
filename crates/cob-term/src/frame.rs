@@ -123,7 +123,6 @@ pub struct Frame {
     pub display_offset: usize,
     pub history_size: usize,
     pub modes: Modes,
-    pub bell: bool,
     pub generation: u64,
 }
 
@@ -138,7 +137,6 @@ impl Frame {
             display_offset: 0,
             history_size: 0,
             modes: Modes::default(),
-            bell: false,
             generation: 0,
         }
     }

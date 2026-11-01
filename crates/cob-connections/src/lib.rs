@@ -14,6 +14,7 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -609,16 +610,28 @@ fn same_remote_path(left: &str, right: &str) -> bool {
 }
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
-    let temp = path.with_extension("json.tmp");
+    // A per-write temp name keeps two windows from writing the same temp file,
+    // and renaming straight over the target means a crash can never leave the
+    // store missing (the previous delete-then-rename could).
+    let temp = path.with_file_name(format!(
+        ".{}.{}.{}.tmp",
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
     fs::write(&temp, text).map_err(|error| error.to_string())?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    let result = fs::rename(&temp, path).map_err(|error| error.to_string());
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
     }
-    fs::rename(&temp, path).map_err(|error| error.to_string())
+    result
 }
 
 fn backup_broken(path: &Path, label: &str, error: &str) {
@@ -646,7 +659,6 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 

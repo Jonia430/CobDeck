@@ -260,10 +260,34 @@ impl CobDeckApp {
         cx.notify();
     }
 
+    pub(super) fn request_settings_reset(&mut self, target: SettingsReset, cx: &mut Context<Self>) {
+        // Opening the dialog ends shortcut recording; the next key must reach
+        // the dialog, not the recorder.
+        self.recording_shortcut = None;
+        self.pending_settings_reset = Some(target);
+        cx.notify();
+    }
+
+    pub(super) fn cancel_settings_reset(&mut self, cx: &mut Context<Self>) {
+        self.pending_settings_reset = None;
+        cx.notify();
+    }
+
+    pub(super) fn confirm_settings_reset(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.pending_settings_reset.take() else {
+            return;
+        };
+        match target {
+            SettingsReset::EditorScm => self.apply_editor_scm_defaults(cx),
+            SettingsReset::Shortcuts => self.apply_default_shortcuts(cx),
+        }
+        cx.notify();
+    }
+
     /// The settings page exposes only the day-to-day editor/SCM switches. This
     /// puts every one of them (including values edited by hand in
     /// `settings.json`) back to the shipped default in one click.
-    pub(super) fn restore_editor_scm_defaults(&mut self, cx: &mut Context<Self>) {
+    fn apply_editor_scm_defaults(&mut self, cx: &mut Context<Self>) {
         self.settings.editor = cob_config::EditorSettings::default();
         self.settings.scm = cob_config::ScmSettings::default();
         let explorer = cob_config::ExplorerSettings::default();
@@ -276,7 +300,7 @@ impl CobDeckApp {
         cx.notify();
     }
 
-    pub(super) fn restore_default_shortcuts(&mut self, cx: &mut Context<Self>) {
+    fn apply_default_shortcuts(&mut self, cx: &mut Context<Self>) {
         self.settings.shortcuts = cob_config::default_shortcuts();
         self.recording_shortcut = None;
         self.save_settings();
@@ -354,11 +378,17 @@ impl CobDeckApp {
     }
 
     pub(super) fn repaint_theme(&mut self, cx: &mut Context<Self>) {
+        // `cob-term` resolves cell colours while building a frame, so the
+        // actor needs the new palette; repainting the view alone would keep
+        // the old cells.
+        let palette = theme::terminal_palette();
         for pane in self.panes.values() {
+            pane.session.set_palette(palette.clone());
             pane.view.update(cx, |_, cx| cx.notify());
         }
         for space in self.spaces.values() {
             for pane in space.panes.values() {
+                pane.session.set_palette(palette.clone());
                 pane.view.update(cx, |_, cx| cx.notify());
             }
         }
@@ -884,7 +914,10 @@ impl CobDeckApp {
                                             .cursor_pointer()
                                             .hover(|style| style.bg(rgba(theme::hover())))
                                             .on_click(cx.listener(|this, _event, _window, cx| {
-                                                this.restore_editor_scm_defaults(cx);
+                                                this.request_settings_reset(
+                                                    SettingsReset::EditorScm,
+                                                    cx,
+                                                );
                                             }))
                                             .child(self.tr("Restore defaults", "恢复默认")),
                                     ),
@@ -919,7 +952,10 @@ impl CobDeckApp {
                 for view in views {
                     let definition = &view.agent.definition;
                     let id = definition.id.clone();
-                    let disabled = self.settings.disabled(&id);
+                    // A saved definition can also carry `enabled: false`; both
+                    // flags have to agree or the row could never be turned
+                    // back on.
+                    let disabled = self.settings.disabled(&id) || !definition.enabled;
                     let installed = view.installed;
                     let enabled = installed && !disabled;
                     rows.push(
@@ -934,8 +970,18 @@ impl CobDeckApp {
                             .cursor_pointer()
                             .hover(|style| style.bg(rgba(theme::hover())))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
-                                let next = !this.settings.disabled(&id);
+                                let defined_disabled = this
+                                    .settings
+                                    .agents
+                                    .iter()
+                                    .any(|agent| agent.id == id && !agent.enabled);
+                                let next = !(this.settings.disabled(&id) || defined_disabled);
                                 this.settings.set_disabled(&id, next);
+                                if let Some(agent) =
+                                    this.settings.agents.iter_mut().find(|agent| agent.id == id)
+                                {
+                                    agent.enabled = !next;
+                                }
                                 this.save_settings();
                                 this.scan_agents(cx);
                                 cx.notify();
@@ -1137,7 +1183,10 @@ impl CobDeckApp {
                                     .cursor_pointer()
                                     .hover(|style| style.bg(rgba(theme::hover())))
                                     .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.restore_default_shortcuts(cx);
+                                        this.request_settings_reset(
+                                            SettingsReset::Shortcuts,
+                                            cx,
+                                        );
                                     }))
                                     .child(self.tr("Restore defaults", "恢复默认")),
                             ),
@@ -1238,5 +1287,56 @@ impl CobDeckApp {
                     ),
             )
             .into_any_element()
+    }
+
+    /// Confirmation for the two restore-default buttons. Both rewrite saved
+    /// settings immediately, so a stray click must not apply them silently.
+    pub(super) fn settings_reset_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(target) = self.pending_settings_reset else {
+            return div().into_any_element();
+        };
+        let (title, body) = match target {
+            SettingsReset::EditorScm => (
+                self.tr(
+                    "Restore editor & source control defaults?",
+                    "恢复编辑器与源代码管理默认设置？",
+                ),
+                self.tr(
+                    "Auto save, delete confirmation, reveal, preview tabs, search .gitignore and every hidden editor/SCM value return to their shipped defaults.",
+                    "自动保存、删除确认、自动定位、预览标签、搜索 .gitignore，以及未开放的编辑器/Git 选项都会恢复为内置默认值。",
+                ),
+            ),
+            SettingsReset::Shortcuts => (
+                self.tr("Restore default shortcuts?", "恢复默认快捷键？"),
+                self.tr(
+                    "Every shortcut returns to its default key combination. Custom bindings are lost.",
+                    "所有快捷键都会恢复为默认组合键，自定义绑定会丢失。",
+                ),
+            ),
+        };
+        self.confirm_dialog(
+            cx,
+            460.0,
+            vec![
+                div()
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(title)
+                    .into_any_element(),
+                div()
+                    .text_sm()
+                    .text_color(rgba(theme::text_secondary()))
+                    .child(body)
+                    .into_any_element(),
+            ],
+            "reset-settings-cancel",
+            self.tr("Cancel", "取消"),
+            |this, _event, _window, cx| this.cancel_settings_reset(cx),
+            "reset-settings-confirm",
+            self.tr("Confirm", "确认"),
+            false,
+            |this, _event, _window, cx| this.confirm_settings_reset(cx),
+        )
+        .into_any_element()
     }
 }

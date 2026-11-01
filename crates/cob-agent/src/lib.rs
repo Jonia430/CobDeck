@@ -18,11 +18,11 @@ pub use definition::{
 pub use detect::{Screen, ScreenDetection, ScreenState, detect, has_profile};
 pub use discover::{
     AgentHealth, AgentView, DiscoveryOptions, PROBE_LIMIT, PROBE_TIMEOUT, discover_local,
-    find_executable, registry_from_definitions, source_label,
+    find_executable, registry_from_definitions, searchable_bins, source_label,
 };
 pub use process::{
     PS_COMMAND, ProcessEntry, ProcessMatch, ProcessMatchKind, ProcessProbe, descendant_pids,
-    identify_agent, identify_agent_from_ps, needs_command_line,
+    identify_agent, identify_agent_from_ps, interactive_shell_pid_from_ps, needs_command_line,
 };
 pub use recognition::recognize_command;
 pub use status::{

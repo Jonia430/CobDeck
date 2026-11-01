@@ -28,6 +28,40 @@ enum RemoteInsert {
     },
 }
 
+/// Probe the login shell on the far side. `$SHELL` is the shell the SSH server
+/// starts for the PTY, so it names what the pane header should display. The
+/// command uses only POSIX/fish-compatible syntax; a missing or odd value
+/// falls back to `sh`.
+pub(super) async fn probe_remote_shell(control: &SshControl) -> String {
+    let output = control
+        .exec("printf '%s\\n' \"$SHELL\"", Duration::from_secs(6), 4096)
+        .await;
+    let Ok(output) = output else {
+        return "sh".to_string();
+    };
+    let path = output.stdout_text();
+    let path = path.lines().map(str::trim).find(|line| !line.is_empty());
+    let Some(path) = path else {
+        return "sh".to_string();
+    };
+    shell_basename(path)
+}
+
+/// `bash` from `/bin/bash`, `fish` from `/usr/bin/fish`, `sh` from a missing
+/// or unhelpful value. Login shells are sometimes reported as `-bash`.
+fn shell_basename(path: &str) -> String {
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('-');
+    if name.is_empty() {
+        "sh".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
 /// `remote/<user>@<host>-<port>/state.json`, beside the local `state.json`.
 pub(super) fn remote_state_path(global_state_path: &Path, config: &SshConfig) -> PathBuf {
     let base = global_state_path.parent().unwrap_or_else(|| Path::new("."));
@@ -66,16 +100,6 @@ impl CobDeckApp {
         save_last_session(&self.settings_path, &session);
     }
 
-    pub(super) fn remote_label(&self) -> Option<String> {
-        self.remote.as_ref().map(|remote| {
-            if remote.port == 22 {
-                format!("SSH {}@{}", remote.user, remote.host)
-            } else {
-                format!("SSH {}@{}:{}", remote.user, remote.host, remote.port)
-            }
-        })
-    }
-
     /// Root of the active workspace as a remote path, when this is a remote
     /// window.
     pub(super) fn remote_root_string(&self) -> Option<String> {
@@ -110,10 +134,9 @@ impl CobDeckApp {
         };
     }
 
-    fn remote_config_with_root(&self, root: Option<&str>) -> Option<SshConfig> {
+    fn remote_config(&self) -> Option<SshConfig> {
         let remote = self.remote.as_ref()?;
         let mut config = remote.config.clone();
-        config.start_dir = root.map(str::to_string);
         config.cols = 100;
         config.rows = 28;
         Some(config)
@@ -127,7 +150,7 @@ impl CobDeckApp {
         session: SshSession,
         config: SshConfig,
         home: String,
-        restore: bool,
+        shell: String,
     ) -> Result<(), String> {
         let title = format!("{} — {}@{}", cob_brand::NAME, config.user, config.host);
         let remote = RemoteWindow {
@@ -135,6 +158,7 @@ impl CobDeckApp {
             port: config.port,
             user: config.user.clone(),
             home,
+            shell,
             control: session.control.clone(),
             config,
         };
@@ -160,9 +184,7 @@ impl CobDeckApp {
                     window_min_size: Some(size(px(fitted.min_width), px(fitted.min_height))),
                     ..Default::default()
                 },
-                move |window, cx| {
-                    cx.new(|cx| CobDeckApp::new_remote(window, cx, remote, session, restore))
-                },
+                move |window, cx| cx.new(|cx| CobDeckApp::new_remote(window, cx, remote, session)),
             )
             .map_err(|error| format!("cannot open the SSH window: {error}"))?;
         // Connecting should feel like VS Code: the new remote window comes to
@@ -171,10 +193,48 @@ impl CobDeckApp {
         Ok(())
     }
 
-    /// Reopen the last active workspace in a restored remote window. The
-    /// window's initial shell becomes the first tab; no folder picker is
-    /// shown. A host that has no saved workspace still gets the picker.
-    pub(super) fn restore_remote_startup_workspace(
+    /// Open a separate local window. A remote window never hosts local panes,
+    /// so this is the way back to a local shell while staying connected.
+    pub(super) fn open_local_window(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let width = self.settings.window_width.unwrap_or(1500.0);
+        let height = self.settings.window_height.unwrap_or(900.0);
+        let display = Bounds::maximized(None, cx);
+        let fitted = crate::initial_window_size(
+            width,
+            height,
+            f32::from(display.size.width),
+            f32::from(display.size.height),
+        );
+        let bounds = Bounds::centered(None, size(px(fitted.width), px(fitted.height)), cx);
+        let handle = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(cob_brand::NAME.into()),
+                        appears_transparent: true,
+                        ..Default::default()
+                    }),
+                    window_min_size: Some(size(px(fitted.min_width), px(fitted.min_height))),
+                    ..Default::default()
+                },
+                |window, cx| cx.new(|cx| CobDeckApp::new(window, cx)),
+            )
+            .map_err(|error| {
+                format!(
+                    "{}: {error}",
+                    self.tr("Cannot open a local window", "无法打开本地窗口")
+                )
+            })?;
+        let _ = handle.update(cx, |_, window, _| window.activate_window());
+        Ok(())
+    }
+
+    /// Reuse the host's last active workspace when it has one. The window's
+    /// initial shell becomes that workspace's first tab, entering its root
+    /// only when it differs from the login directory. A host that has no
+    /// saved workspace opens `~` instead; the folder picker is a fallback.
+    pub(super) fn open_remote_start_workspace(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -198,7 +258,7 @@ impl CobDeckApp {
             self.persist_state();
             self.persist_layouts();
             self.scan_agents(cx);
-            self.open_remote_workspace_modal(window, cx);
+            self.open_remote_home_workspace(window, cx);
         }
     }
 
@@ -267,7 +327,6 @@ impl CobDeckApp {
             accept_unknown_host_key: saved.accept_unknown_host_key,
             known_hosts_path: None,
             known_hosts_fallback_path: Some(self.known_hosts_fallback.clone()),
-            start_dir: None,
         };
 
         self.startup_generation = self.startup_generation.wrapping_add(1);
@@ -284,12 +343,17 @@ impl CobDeckApp {
                 .map_err(|_| "SSH connection timed out.".to_string())?
                 .map_err(|error| format!("{error:#}"))?;
                 let control = session.control.clone();
-                let pwd = match tokio::time::timeout(
-                    Duration::from_secs(6),
-                    control.exec("pwd", Duration::from_secs(6), 4096),
-                )
-                .await
-                {
+                let shell_control = control.clone();
+                // Both probes are independent; run them concurrently so the
+                // window opens after one round trip instead of two.
+                let (pwd_result, shell) = tokio::join!(
+                    tokio::time::timeout(
+                        Duration::from_secs(6),
+                        control.exec("pwd", Duration::from_secs(6), 4096),
+                    ),
+                    probe_remote_shell(&shell_control),
+                );
+                let pwd = match pwd_result {
                     Ok(Ok(output)) => output.stdout_text().trim().to_string(),
                     Ok(Err(error)) => return Err(format!("{error:#}")),
                     Err(_) => return Err("remote pwd timed out".to_string()),
@@ -297,7 +361,7 @@ impl CobDeckApp {
                 if !pwd.starts_with('/') {
                     return Err("remote pwd did not return an absolute path".to_string());
                 }
-                Ok((session, pwd))
+                Ok((session, pwd, shell))
             }
             .await;
             let _ = tx.send(result).await;
@@ -311,12 +375,12 @@ impl CobDeckApp {
                 let current =
                     this.startup_generation == generation && this.startup_remote.is_some();
                 match result {
-                    Ok((session, pwd)) => {
+                    Ok((session, pwd, shell)) => {
                         if !current {
                             session.terminal.kill();
                             return;
                         }
-                        match this.open_remote_window(cx, session, config, pwd, true) {
+                        match this.open_remote_window(cx, session, config, pwd, shell) {
                             Ok(()) => {
                                 // The remote window is already open; removing
                                 // this loading window cannot quit the app.
@@ -391,16 +455,10 @@ impl CobDeckApp {
             return;
         };
         let (pane_id, pane) = self.build_remote_pane(cx, session, Some(root.to_string()));
-        // The initial shell starts at the login directory. If the chosen
-        // folder differs, enter it the same way a new tab does; the shell
-        // buffers the line until it is ready.
-        if self
-            .remote
-            .as_ref()
-            .is_some_and(|remote| remote.home != root)
-        {
-            pane.session.write(format!("cd -- {}\r", shq(root)));
-        }
+        // A restored or picked workspace may differ from the login directory.
+        // Move the shell into its workspace root; a new home workspace needs
+        // no command at all.
+        self.write_remote_start_dir(&pane, Some(root));
         let mut layout = Layout::new();
         let tab_id = self.next_id("t");
         layout.add_tab(TabLayout::new(tab_id, "1".to_string(), pane_id.clone()));
@@ -425,6 +483,28 @@ impl CobDeckApp {
         }
     }
 
+    /// Enter `dir` in a freshly connected shell when it is not the login
+    /// directory. The shell buffers the line until its prompt is ready, so no
+    /// output is parsed or replayed.
+    fn write_remote_start_dir(&self, pane: &PaneRuntime, dir: Option<&str>) {
+        let Some(dir) = dir.filter(|dir| {
+            dir.starts_with('/')
+                && !dir.contains('\0')
+                && !dir.contains('\n')
+                && !dir.contains('\r')
+        }) else {
+            return;
+        };
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.home == dir)
+        {
+            return;
+        }
+        pane.session.write(format!("cd -- {}\r", shq(dir)));
+    }
+
     fn build_remote_pane(
         &mut self,
         cx: &mut Context<Self>,
@@ -438,6 +518,9 @@ impl CobDeckApp {
             warning: _,
         } = session;
         let handle = Arc::new(terminal);
+        // SSH sessions are created by `cob-ssh`, which knows nothing about the
+        // UI theme; give the actor the active palette before its first frame.
+        handle.set_palette(theme::terminal_palette());
         let title = self.unique_title(&handle.label);
         let kind = handle.kind;
         let view = cx.new(|cx| TerminalView::new(handle.clone(), cx));
@@ -481,7 +564,13 @@ impl CobDeckApp {
             return false;
         };
         let root = self.remote_root_string();
-        self.start_remote_connection(workspace_id, root, RemoteInsert::Tab { name }, cx);
+        self.start_remote_connection(
+            workspace_id,
+            root.clone(),
+            root,
+            RemoteInsert::Tab { name },
+            cx,
+        );
         true
     }
 
@@ -496,26 +585,48 @@ impl CobDeckApp {
             return;
         };
         let root = self.remote_root_string();
-        self.start_remote_connection(
-            workspace_id,
-            root,
-            RemoteInsert::Split {
-                tab_id,
-                pane_id,
-                direction,
-            },
-            cx,
-        );
+        let target = RemoteInsert::Split {
+            tab_id,
+            pane_id: pane_id.clone(),
+            direction,
+        };
+        let control = self
+            .panes
+            .get(&pane_id)
+            .and_then(|pane| pane.ssh_control.clone());
+        let Some(control) = control else {
+            self.start_remote_connection(workspace_id, root.clone(), root, target, cx);
+            return;
+        };
+        // A split starts where this pane's shell is now, including a manual
+        // `cd`. Ask the source connection; the new connection is opened only
+        // after the probe answers or fails.
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let cwd = control
+                .probe_shell_cwd(Duration::from_secs(4), 512 * 1024)
+                .await;
+            let _ = tx.send(cwd).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let probed = rx.recv().await.ok().flatten();
+            let _ = this.update(cx, |this, cx| {
+                let start = probed.or_else(|| root.clone());
+                this.start_remote_connection(workspace_id, root, start, target, cx);
+            });
+        })
+        .detach();
     }
 
     fn start_remote_connection(
         &mut self,
         workspace_id: String,
         root: Option<String>,
+        start_dir: Option<String>,
         target: RemoteInsert,
         cx: &mut Context<Self>,
     ) {
-        let Some(config) = self.remote_config_with_root(root.as_deref()) else {
+        let Some(config) = self.remote_config() else {
             self.error = Some(
                 self.tr(
                     "This window is not connected to SSH.",
@@ -544,7 +655,14 @@ impl CobDeckApp {
             };
             let _ = this.update(cx, |this, cx| match result {
                 Ok(session) => {
-                    this.finish_remote_connection(&workspace_id, root, session, target, cx);
+                    this.finish_remote_connection(
+                        &workspace_id,
+                        root,
+                        start_dir,
+                        session,
+                        target,
+                        cx,
+                    );
                 }
                 Err(error) => {
                     if this.workspaces.active_id() == Some(workspace_id.as_str()) {
@@ -561,6 +679,7 @@ impl CobDeckApp {
         &mut self,
         workspace_id: &str,
         root: Option<String>,
+        start_dir: Option<String>,
         session: SshSession,
         target: RemoteInsert,
         cx: &mut Context<Self>,
@@ -572,6 +691,7 @@ impl CobDeckApp {
             return;
         }
         let (pane_id, pane) = self.build_remote_pane(cx, session, root);
+        self.write_remote_start_dir(&pane, start_dir.as_deref());
 
         match target {
             RemoteInsert::Tab { name } => {
@@ -757,6 +877,51 @@ impl CobDeckApp {
             });
         })
         .detach();
+    }
+
+    /// Open the login directory (`~`) as the first workspace of a freshly
+    /// connected remote window. Connecting should land in a usable workspace;
+    /// the folder picker is only a fallback when the directory cannot be
+    /// resolved over SFTP.
+    pub(super) fn open_remote_home_workspace(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(home) = self.remote.as_ref().map(|remote| remote.home.clone()) else {
+            self.open_remote_workspace_modal(window, cx);
+            return;
+        };
+        let Some(control) = self.remote_control() else {
+            self.open_remote_workspace_modal(window, cx);
+            return;
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result = canonical_remote_dir(&control, &home)
+                .await
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.send(result).await;
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(root) => this.adopt_remote_workspace(root, window, cx),
+                    Err(error) => {
+                        // Let the user pick another folder instead of leaving
+                        // the window with no workspace and no explanation.
+                        this.open_remote_workspace_modal(window, cx);
+                        this.workspace_error = Some(error);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(super) fn open_remote_workspace_modal(
@@ -1311,6 +1476,15 @@ mod tests {
     }
 
     #[test]
+    fn shell_basename_strips_paths_and_login_dashes() {
+        assert_eq!(shell_basename("/bin/bash"), "bash");
+        assert_eq!(shell_basename("/usr/bin/fish"), "fish");
+        assert_eq!(shell_basename("-zsh"), "zsh");
+        assert_eq!(shell_basename("bash"), "bash");
+        assert_eq!(shell_basename(""), "sh");
+    }
+
+    #[test]
     fn remote_state_is_scoped_to_the_account_and_port() {
         let base = PathBuf::from("/tmp/cobdeck/state.json");
         let config = SshConfig {
@@ -1324,7 +1498,6 @@ mod tests {
             accept_unknown_host_key: false,
             known_hosts_path: None,
             known_hosts_fallback_path: None,
-            start_dir: None,
         };
         let path = remote_state_path(&base, &config);
         assert!(path.ends_with("remote/root@example.com-2222/state.json"));

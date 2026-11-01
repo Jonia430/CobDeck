@@ -15,6 +15,9 @@ pub use actor::{
     Feed, FrameSink, SessionEvent, SessionHandle, SessionId, SessionKind, StreamCommand,
     StreamPeer, spawn_local, spawn_stream,
 };
+/// The single POSIX quoting rule shared by shell integration scripts and the
+/// remote command lines the UI builds.
+pub use shell::posix_quote;
 
 /// A bundled Starship executable and the config selected for this session.
 #[derive(Clone, Debug)]
@@ -42,6 +45,9 @@ pub struct SessionConfig {
     pub scrollback: usize,
     /// Display name in the sidebar.
     pub label: String,
+    /// Colours every cell is resolved with. The UI pushes theme changes later
+    /// with [`SessionHandle::set_palette`].
+    pub palette: cob_term::Palette,
 }
 
 impl Default for SessionConfig {
@@ -56,6 +62,7 @@ impl Default for SessionConfig {
             rows: 30,
             scrollback: 10_000,
             label: String::new(),
+            palette: cob_term::Palette::default(),
         }
     }
 }

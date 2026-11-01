@@ -68,7 +68,7 @@ impl Capture {
     }
 
     fn frame(&self) -> Option<Arc<Frame>> {
-        self.handle.frames.peek()
+        self.handle.frames().peek()
     }
 
     fn text(&self) -> String {
@@ -84,7 +84,7 @@ impl Capture {
     }
 
     fn state(&self) -> String {
-        let meta = self.handle.meta.lock();
+        let meta = self.handle.meta();
         format!(
             "{:?}/{:?}/{:?}",
             meta.status, meta.diagnostics.reason, meta.diagnostics.screen_rule
@@ -114,7 +114,7 @@ impl Capture {
             lines,
         };
         let detection = detect("claude", &screen);
-        let meta = self.handle.meta.lock().clone();
+        let meta = self.handle.meta();
         let mut report = String::new();
         report.push_str(&format!("label: {label}\n"));
         report.push_str(&format!("title: {title:?}\n"));
@@ -441,7 +441,7 @@ fn capture_claude_code_ui() {
         // while the menu is still opening.
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
-            if capture.handle.meta.lock().agent.is_none() {
+            if capture.handle.meta().agent.is_none() {
                 break;
             }
             thread::sleep(Duration::from_millis(800));
@@ -449,7 +449,7 @@ fn capture_claude_code_ui() {
         }
         capture.note_states(Duration::from_secs(1));
         capture.settle_and_save("exit", Duration::from_millis(500), Duration::from_secs(5));
-        let meta = capture.handle.meta.lock().clone();
+        let meta = capture.handle.meta();
         println!(
             "before exit: {before}; after exit: agent={:?} status={:?} title={:?}",
             meta.agent.as_ref().map(|agent| agent.id.as_str()),

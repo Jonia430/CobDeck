@@ -302,7 +302,10 @@ fn add_starship_env(spec: &mut ShellSpec, starship: &StarshipLaunch, shell: &str
     }
 }
 
-fn posix_quote(value: &str) -> String {
+/// Quote one argument for a POSIX shell (single quotes, embedded quotes
+/// escaped). The UI builds its remote command lines with the same function, so
+/// there is exactly one quoting rule: `cob_session::posix_quote`.
+pub fn posix_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 

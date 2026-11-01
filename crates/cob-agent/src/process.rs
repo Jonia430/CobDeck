@@ -174,6 +174,37 @@ pub fn identify_agent(
 /// parent, no sibling session) is `Unavailable` rather than "no agent", which
 /// keeps a remote probe failure from clearing a badge.
 pub fn identify_agent_from_ps(output: &str, registry: &[RegistryAgent]) -> ProcessProbe {
+    let Some((shell_pid, processes)) = parse_probe(output) else {
+        return ProcessProbe::Unavailable;
+    };
+    if processes.is_empty() || !processes.iter().any(|entry| entry.pid == shell_pid) {
+        return ProcessProbe::Unavailable;
+    }
+    let Some((root, _)) = probe_root(shell_pid, &processes) else {
+        return ProcessProbe::Unavailable;
+    };
+    ProcessProbe::Snapshot(identify_agent(root, &processes, registry))
+}
+
+/// PID of the pane's interactive login shell, read from the same snapshot as
+/// [`identify_agent_from_ps`]. Used to ask the kernel for the shell's current
+/// directory before a split. Returns `None` for the same layouts as
+/// `Unavailable`: without a trustworthy root or sibling shell there is no safe
+/// directory to inherit.
+pub fn interactive_shell_pid_from_ps(output: &str) -> Option<u32> {
+    let (shell_pid, processes) = parse_probe(output)?;
+    if !processes.iter().any(|entry| entry.pid == shell_pid) {
+        return None;
+    }
+    let (root, probe_branch) = probe_root(shell_pid, &processes)?;
+    processes
+        .iter()
+        .find(|entry| entry.parent == root && entry.pid != probe_branch && is_shell_process(entry))
+        .map(|entry| entry.pid)
+}
+
+/// Split the probe output into the `echo $$` pid and the `ps` rows.
+fn parse_probe(output: &str) -> Option<(u32, Vec<ProcessEntry>)> {
     let mut shell_pid = None;
     let mut processes = Vec::new();
     for line in output.lines() {
@@ -193,17 +224,7 @@ pub fn identify_agent_from_ps(output: &str, registry: &[RegistryAgent]) -> Proce
         };
         processes.push(entry);
     }
-
-    let Some(shell_pid) = shell_pid else {
-        return ProcessProbe::Unavailable;
-    };
-    if processes.is_empty() || !processes.iter().any(|entry| entry.pid == shell_pid) {
-        return ProcessProbe::Unavailable;
-    }
-    let Some(root) = probe_root(shell_pid, &processes) else {
-        return ProcessProbe::Unavailable;
-    };
-    ProcessProbe::Snapshot(identify_agent(root, &processes, registry))
+    Some((shell_pid?, processes))
 }
 
 /// How many wrapper shells may sit between the probe and the connection's
@@ -213,7 +234,9 @@ const MAX_PROBE_DEPTH: usize = 4;
 
 /// Walk up from the probe shell and return the first ancestor that has an
 /// interactive shell as a child other than the branch the probe came from.
-fn probe_root(shell_pid: u32, processes: &[ProcessEntry]) -> Option<u32> {
+/// The second value is that probe branch, so callers can tell the interactive
+/// sibling apart from a wrapper shell (`fish -c sh -c ...`) on the same branch.
+fn probe_root(shell_pid: u32, processes: &[ProcessEntry]) -> Option<(u32, u32)> {
     let mut child = shell_pid;
     for _ in 0..MAX_PROBE_DEPTH {
         let entry = processes.iter().find(|entry| entry.pid == child)?;
@@ -228,7 +251,7 @@ fn probe_root(shell_pid: u32, processes: &[ProcessEntry]) -> Option<u32> {
         // The connection sshd is usually identifiable by name; requiring
         // another child keeps a truncated or exec-only snapshot Unavailable.
         if is_sshd_process(parent_entry) && other_children {
-            return Some(parent);
+            return Some((parent, child));
         }
         // Fallback for renamed/containerised servers: the interactive shell
         // sibling identifies the root without relying on the sshd name.
@@ -236,7 +259,7 @@ fn probe_root(shell_pid: u32, processes: &[ProcessEntry]) -> Option<u32> {
             .iter()
             .any(|entry| entry.parent == parent && entry.pid != child && is_shell_process(entry));
         if has_interactive_sibling {
-            return Some(parent);
+            return Some((parent, child));
         }
         child = parent;
     }
@@ -695,6 +718,40 @@ mod tests {
             .lines()
             .filter_map(|line| parse_ps_line(line.trim()))
             .collect()
+    }
+
+    #[test]
+    fn interactive_shell_pid_skips_the_probe_branch() {
+        let output = format!(
+            "910\n{REMOTE_HEADER}\n\
+             900 700 sshd: me@pts/1\n\
+             901 900 -zsh\n\
+             910 900 sh -c echo $$; ps\n\
+             920 910 ps -eo pid,ppid,args\n"
+        );
+        assert_eq!(interactive_shell_pid_from_ps(&output), Some(901));
+    }
+
+    #[test]
+    fn interactive_shell_pid_supports_a_fish_wrapper() {
+        let output = format!(
+            "911\n{REMOTE_HEADER}\n\
+             900 700 sshd: me@pts/2\n\
+             901 900 -fish\n\
+             910 900 fish -c sh -c 'echo $$; ps'\n\
+             911 910 sh -c echo $$; ps\n"
+        );
+        assert_eq!(interactive_shell_pid_from_ps(&output), Some(901));
+    }
+
+    #[test]
+    fn interactive_shell_pid_needs_a_trusted_root() {
+        let output = format!(
+            "910\n{REMOTE_HEADER}\n\
+             900 700 sshd: me@notty\n\
+             910 900 sh -c echo $$; ps\n"
+        );
+        assert_eq!(interactive_shell_pid_from_ps(&output), None);
     }
 
     #[test]

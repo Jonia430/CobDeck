@@ -87,7 +87,11 @@ pub enum RemoteFsError {
     IsDirectory(String),
     TooLarge(String),
     Exists(String),
-    Conflict { current_etag: String },
+    Conflict {
+        current_etag: String,
+        mtime: u64,
+        size: u64,
+    },
     Sftp(String),
 }
 
@@ -99,7 +103,7 @@ impl std::fmt::Display for RemoteFsError {
             Self::IsDirectory(path) => write!(f, "remote path is a directory: {path}"),
             Self::TooLarge(path) => write!(f, "remote file is too large: {path}"),
             Self::Exists(path) => write!(f, "remote target already exists: {path}"),
-            Self::Conflict { current_etag } => {
+            Self::Conflict { current_etag, .. } => {
                 write!(f, "remote file changed on disk (etag {current_etag})")
             }
             Self::Sftp(error) => write!(f, "SFTP error: {error}"),
@@ -230,6 +234,12 @@ impl RemoteFs {
         })
     }
 
+    /// The connection behind this filesystem. Remote search and the folder
+    /// picker run shell commands on it; every call opens its own channel.
+    pub fn control(&self) -> &SshControl {
+        &self.control
+    }
+
     pub fn root(&self) -> &str {
         &self.root
     }
@@ -355,7 +365,7 @@ impl RemoteFs {
         } else {
             cob_fs::decode_text(slice, encoding)
         };
-        let etag = format!("{mtime}-{size}");
+        let etag = remote_etag(&metadata, Some(&bytes));
         Ok(RemoteFile {
             path,
             abs_path: abs,
@@ -396,7 +406,9 @@ impl RemoteFs {
     /// target. SFTP rename semantics differ between servers, so remove the
     /// target first if it exists.
     pub async fn write_file(&self, relative: &str, bytes: &[u8]) -> Result<(), RemoteFsError> {
-        self.write_bytes(relative, bytes, None).await.map(|_| ())
+        self.write_bytes(relative, bytes, None, false)
+            .await
+            .map(|_| ())
     }
 
     /// Encode text with the file's original encoding and line ending, then
@@ -409,9 +421,11 @@ impl RemoteFs {
         encoding: cob_fs::TextEncoding,
         eol: cob_fs::LineEnding,
         expected_etag: Option<&str>,
+        force: bool,
     ) -> Result<String, RemoteFsError> {
         let bytes = cob_fs::encode_text(text, encoding, eol);
-        self.write_bytes(relative, &bytes, expected_etag).await
+        self.write_bytes(relative, &bytes, expected_etag, force)
+            .await
     }
 
     async fn write_bytes(
@@ -419,6 +433,7 @@ impl RemoteFs {
         relative: &str,
         bytes: &[u8],
         expected_etag: Option<&str>,
+        force: bool,
     ) -> Result<String, RemoteFsError> {
         let (rel, target) = self.resolve_parent(relative).await?;
         let parent = target
@@ -432,16 +447,36 @@ impl RemoteFs {
             TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
         );
         let sftp = self.sftp().await?;
-        let exists = sftp.try_exists(&target).await.unwrap_or(false);
-        if let Some(expected) = expected_etag {
-            if !exists {
-                return Err(RemoteFsError::NotFound(rel));
-            }
+        // A failed stat must never be read as "the file is absent": that is how
+        // a stale editor would silently overwrite a remote change.
+        let exists = sftp.try_exists(&target).await?;
+        let existing = if exists {
             let metadata = sftp.metadata(&target).await?;
-            let current = remote_etag(&metadata);
+            if metadata.file_type().is_dir() {
+                return Err(RemoteFsError::IsDirectory(rel));
+            }
+            Some(metadata)
+        } else {
+            None
+        };
+        if let Some(expected) = expected_etag.filter(|_| !force) {
+            let Some(metadata) = existing.as_ref() else {
+                return Err(RemoteFsError::NotFound(rel));
+            };
+            // Read the target to hash it: `mtime-size` alone misses an edit
+            // that lands in the same second and keeps the length. A read
+            // failure is reported, never treated as "no conflict".
+            let current = if metadata.len() <= ETAG_HASH_LIMIT {
+                let current_bytes = sftp.read(&target).await?;
+                remote_etag(metadata, Some(&current_bytes))
+            } else {
+                remote_etag(metadata, None)
+            };
             if current != expected {
                 return Err(RemoteFsError::Conflict {
                     current_etag: current,
+                    mtime: metadata.modified().ok().and_then(to_secs).unwrap_or(0),
+                    size: metadata.len(),
                 });
             }
         }
@@ -450,11 +485,7 @@ impl RemoteFs {
             file.write_all(bytes).await?;
             file.flush().await?;
             drop(file);
-            if sftp.try_exists(&target).await.unwrap_or(false) {
-                let _ = sftp.remove_file(&target).await;
-            }
-            sftp.rename(&temp, &target).await?;
-            Ok::<(), RemoteFsError>(())
+            replace_remote_file(&sftp, &temp, &target).await
         }
         .await;
         if result.is_err() {
@@ -462,7 +493,31 @@ impl RemoteFs {
         }
         result?;
         let metadata = sftp.metadata(&target).await?;
-        Ok(remote_etag(&metadata))
+        // Must match what `read_file` will produce for the new content,
+        // otherwise the next save would conflict with itself.
+        Ok(remote_etag(&metadata, Some(bytes)))
+    }
+
+    /// Create an empty file. An existing entry is never truncated or replaced:
+    /// callers creating a "new file" must see `Exists` instead.
+    pub async fn create_file(&self, relative: &str) -> Result<(), RemoteFsError> {
+        let (rel, target) = self.resolve_parent(relative).await?;
+        let sftp = self.sftp().await?;
+        if sftp.try_exists(&target).await? {
+            return Err(RemoteFsError::Exists(rel));
+        }
+        let mut file = sftp.create(&target).await?;
+        file.flush().await?;
+        drop(file);
+        Ok(())
+    }
+
+    /// Whether `relative` names an entry on the server. A stat failure is
+    /// reported, never folded into `false`.
+    pub async fn exists(&self, relative: &str) -> Result<bool, RemoteFsError> {
+        let (_rel, target) = self.resolve_parent(relative).await?;
+        let sftp = self.sftp().await?;
+        Ok(sftp.try_exists(&target).await?)
     }
 
     pub async fn create_dir(&self, relative: &str) -> Result<(), RemoteFsError> {
@@ -476,19 +531,28 @@ impl RemoteFs {
     /// the local backend: following a link inside the source could import data
     /// outside the workspace.
     pub async fn copy(&self, from: &str, to: &str) -> Result<(), RemoteFsError> {
-        let (_from_rel, source) = self.resolve_read(from).await?;
+        // Mutations resolve the parent only, so a symlink is handled as a link
+        // rather than as the entry it points at.
+        let (from_rel, source) = self.resolve_parent(from).await?;
         let (to_rel, target) = self.resolve_parent(to).await?;
         if source == target {
             return Ok(());
         }
-        if target.starts_with(&format!("{source}/")) {
+        let sftp = self.sftp().await?;
+        let metadata = sftp.symlink_metadata(&source).await?;
+        if metadata.file_type().is_symlink() {
+            // Links inside a copied directory are skipped; a link as the source
+            // itself would copy nothing, so report it instead.
+            return Err(RemoteFsError::Sftp(format!(
+                "cannot copy symlink {from_rel}"
+            )));
+        }
+        if metadata.file_type().is_dir() && target.starts_with(&format!("{source}/")) {
             return Err(RemoteFsError::BadPath(to_rel));
         }
-        let sftp = self.sftp().await?;
-        if sftp.try_exists(&target).await.unwrap_or(false) {
+        if sftp.try_exists(&target).await? {
             return Err(RemoteFsError::Exists(to_rel));
         }
-        let metadata = sftp.symlink_metadata(&source).await?;
         self.copy_inner(&sftp, &source, &target, &metadata).await
     }
 
@@ -526,26 +590,28 @@ impl RemoteFs {
     }
 
     pub async fn rename(&self, from: &str, to: &str) -> Result<(), RemoteFsError> {
-        let (_from_rel, source) = self.resolve_read(from).await?;
-        let (_to_rel, target) = self.resolve_parent(to).await?;
+        let (_from_rel, source) = self.resolve_parent(from).await?;
+        let (to_rel, target) = self.resolve_parent(to).await?;
         if source == target {
             return Ok(());
         }
         let sftp = self.sftp().await?;
-        if sftp.try_exists(&target).await.unwrap_or(false) {
-            return Err(RemoteFsError::Sftp(format!(
-                "remote target already exists: {target}"
-            )));
+        let metadata = sftp.symlink_metadata(&source).await?;
+        if metadata.file_type().is_dir() && target.starts_with(&format!("{source}/")) {
+            return Err(RemoteFsError::BadPath(to_rel));
+        }
+        if sftp.try_exists(&target).await? {
+            return Err(RemoteFsError::Exists(to_rel));
         }
         sftp.rename(source, target).await?;
         Ok(())
     }
 
     pub async fn delete_file(&self, relative: &str) -> Result<(), RemoteFsError> {
-        let (_rel, target) = self.resolve_read(relative).await?;
+        let (_rel, target) = self.resolve_parent(relative).await?;
         let sftp = self.sftp().await?;
         let metadata = sftp.symlink_metadata(&target).await?;
-        if metadata.file_type().is_dir() {
+        if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
             return Err(RemoteFsError::BadPath(relative.to_string()));
         }
         sftp.remove_file(target).await?;
@@ -560,7 +626,9 @@ impl RemoteFs {
     /// `recursive` a non-empty directory fails with the server's error, which
     /// is the same rule the local backend applies.
     pub async fn delete(&self, relative: &str, recursive: bool) -> Result<(), RemoteFsError> {
-        let (rel, target) = self.resolve_read(relative).await?;
+        // The parent is resolved, never the entry itself: deleting a symlink
+        // unlinks the link instead of the directory or file behind it.
+        let (rel, target) = self.resolve_parent(relative).await?;
         if rel.is_empty() {
             return Err(RemoteFsError::BadPath(rel));
         }
@@ -684,17 +752,76 @@ pub fn join_rel(base: &str, name: &str) -> String {
 }
 
 fn is_inside(root: &str, candidate: &str) -> bool {
+    // A workspace rooted at `/` contains every absolute path. Without this
+    // branch `"/etc".strip_prefix("/")` yields `"etc"`, which does not start
+    // with `/`, so a root workspace rejected everything.
+    if root == "/" {
+        return candidate.starts_with('/');
+    }
+    let root = root.trim_end_matches('/');
     candidate == root
         || candidate
             .strip_prefix(root)
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Remote files do not have a content hash without a full read, so the write
-/// precondition uses the same `mtime-size` pair that `RemoteFile` exposes.
-fn remote_etag(metadata: &russh_sftp::protocol::FileAttributes) -> String {
+/// Move `temp` over `target` without ever leaving the user without a file.
+///
+/// SFTP `rename` refuses to overwrite, so the old target is moved aside first.
+/// If the second rename fails the original is put back before the error is
+/// reported; deleting the target up front (the previous behaviour) lost the
+/// file whenever the rename failed.
+async fn replace_remote_file(
+    sftp: &SftpSession,
+    temp: &str,
+    target: &str,
+) -> Result<(), RemoteFsError> {
+    if !sftp.try_exists(target).await? {
+        return sftp.rename(temp, target).await.map_err(Into::into);
+    }
+    let backup = format!(
+        "{target}.{}-save-backup-{}",
+        cob_brand::SLUG,
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    sftp.rename(target, &backup).await?;
+    match sftp.rename(temp, target).await {
+        Ok(()) => {
+            // Best effort: an undeletable backup is harmless.
+            let _ = sftp.remove_file(&backup).await;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = sftp.rename(&backup, target).await;
+            Err(error.into())
+        }
+    }
+}
+
+/// Largest file whose content is folded into the etag. Beyond it the tag falls
+/// back to `mtime-size`: reading a multi-gigabyte file on every save to detect
+/// a same-second edit is not worth it, and the editor refuses such files anyway.
+const ETAG_HASH_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// Fingerprint used as the write precondition.
+///
+/// A second-resolution mtime plus the size cannot tell two edits apart inside
+/// the same second that keep the size, so the content hash is what actually
+/// catches a remote change. It matches the local backend's etag scheme.
+fn remote_etag(metadata: &russh_sftp::protocol::FileAttributes, bytes: Option<&[u8]>) -> String {
     let mtime = metadata.modified().ok().and_then(to_secs).unwrap_or(0);
-    format!("{mtime}-{}", metadata.len())
+    let size = metadata.len();
+    match bytes {
+        Some(bytes) if size <= ETAG_HASH_LIMIT => {
+            let mut hasher = sha1::Sha1::new();
+            use sha1::Digest;
+            hasher.update(bytes);
+            let digest = hasher.finalize();
+            let hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!("{mtime}-{size}-{}", &hash[..12])
+        }
+        _ => format!("{mtime}-{size}"),
+    }
 }
 
 fn to_secs(time: std::time::SystemTime) -> Option<u64> {
@@ -744,6 +871,16 @@ mod tests {
         assert!(is_inside("/home/dev", "/home/dev/src"));
         assert!(!is_inside("/home/dev", "/home/dev2"));
         assert!(!is_inside("/home/dev", "/home/other"));
+    }
+
+    #[test]
+    fn a_root_workspace_contains_every_absolute_path() {
+        // A workspace rooted at `/` used to reject all of its own children,
+        // which made the whole window unusable.
+        assert!(is_inside("/", "/"));
+        assert!(is_inside("/", "/etc"));
+        assert!(is_inside("/", "/home/dev/src"));
+        assert!(!is_inside("/", "etc"));
     }
 
     #[test]

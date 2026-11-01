@@ -86,6 +86,7 @@
 - API 边界只接受 workspace-relative；拒绝绝对路径、`..`、NUL；`realpath` containment，不能字符串前缀；写操作 lstat 不跟随最终 symlink。
 - 文件名可移植性：无分隔符、`<>:\"|?*`、控制字符、尾随点/空格、Windows 保留名，≤255。
 - 原子写：同目录临时文件 + rename；保留 mode；冲突用 `etag = floor(mtime)-size-sha1[:12]`，不匹配 409，除非 force。
+- 2026-11-01 复核：以上三条现在**本地与远程同时成立**。`LocalFs` 与 `RemoteFs` 的 delete/rename/copy 都只解析父目录并用 `symlink_metadata` 判断末级（复制顶层链接直接报错），保存都是“临时文件 → rename 覆盖”，不再先删目标；远程 etag 与本地同构（内容哈希），`write_file_encoded` 带 `force`；Git 路径校验拒绝盘符、ADS 与 `..`，并对 `root.join(path)` 做 canonicalize containment。
 - Git 全部 argv，pathspec 走 stdin/NUL，commit message 走 `-F -`，revision 只允许 `HEAD|[0-9a-f]{4,40}`，branch 名严格校验，index 操作串行化，输出脱敏。
 - 搜索：忽略目录/隐藏规则、symlink containment、二进制跳过、1 MB/文件、200 字符 query、2 s 预算、取消语义要区分 cancelled 与 timeout。
 - 编辑器：打开即 loading、dirty 用 CRLF 归一化比较、保存中继续输入不能被覆盖、冲突 Reload/Force/Cancel、二进制/图片只读、多 tab、全屏、跳转 line/column 高亮。

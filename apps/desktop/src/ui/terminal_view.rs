@@ -48,8 +48,8 @@ impl TerminalView {
         let focus_handle = cx.focus_handle();
         let meta = session.meta();
 
-        let frames = session.frames.clone();
-        let wake = session.wake.clone();
+        let frames = session.frames().clone();
+        let wake = session.wake().clone();
         cx.spawn(async move |this, cx| {
             while wake.recv().await.is_ok() {
                 let frame = frames.take();
@@ -66,7 +66,7 @@ impl TerminalView {
         })
         .detach();
 
-        let events = session.events.clone();
+        let events = session.events().clone();
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 let result = this.update(cx, |this, cx| {
@@ -294,25 +294,21 @@ impl TerminalView {
         let Some(frame) = self.frame.as_ref() else {
             return;
         };
-        let needle = self.search_query.to_lowercase();
-        for row in 0..frame.rows as usize {
-            let text = frame.row_text(row);
-            let lower = text.to_lowercase();
-            let mut offset = 0;
-            while offset < lower.len() {
-                let Some(found) = lower[offset..].find(&needle) else {
-                    break;
-                };
-                let start_byte = offset + found;
-                let start_col = text[..start_byte].chars().count();
-                let length = needle.chars().count().max(1);
-                self.search_matches.push(Selection {
-                    start: (row, start_col),
-                    end: (row, start_col + length - 1),
-                });
-                offset = start_byte + length.max(1);
-            }
+        // The lowercased text is built one character at a time so every byte can
+        // be mapped back to the grid column it came from. Byte offsets in a
+        // whole-string `to_lowercase()` do not line up with the original (and
+        // advancing by a character count would step into the middle of a
+        // multi-byte character, which panics on the next slice).
+        let needle: String = self
+            .search_query
+            .chars()
+            .flat_map(char::to_lowercase)
+            .collect();
+        if needle.is_empty() {
+            self.selection = None;
+            return;
         }
+        self.search_matches = search_matches_in_frame(frame, &needle);
         if self.search_matches.is_empty() {
             self.selection = None;
         } else {
@@ -943,6 +939,70 @@ fn copyable_selection_text(frame: &Frame, selection: Option<Selection>) -> Optio
     (!text.is_empty()).then_some(text)
 }
 
+/// Case-folded text of one row plus the grid column of every produced
+/// character. Spacer cells (the right half of a wide character) are skipped,
+/// and zero-width characters stay attached to their cell's column.
+fn row_search_text(frame: &Frame, row: usize) -> (String, Vec<usize>) {
+    let mut text = String::new();
+    let mut columns = Vec::new();
+    if row >= frame.rows as usize {
+        return (text, columns);
+    }
+    for col in 0..frame.cols as usize {
+        let Some(cell) = frame.cell(row, col) else {
+            break;
+        };
+        if cell.spacer {
+            continue;
+        }
+        let mut push = |ch: char| {
+            for lower in ch.to_lowercase() {
+                text.push(lower);
+                columns.push(col);
+            }
+        };
+        push(cell.ch);
+        for ch in cell.zero.iter().take(cell.zero_len as usize) {
+            push(*ch);
+        }
+    }
+    (text, columns)
+}
+
+/// Every occurrence of `needle` (already lowercased) in the frame, in grid
+/// coordinates. Matching is per row: a search never spans a line break.
+fn search_matches_in_frame(frame: &Frame, needle: &str) -> Vec<Selection> {
+    let mut matches = Vec::new();
+    if needle.is_empty() {
+        return matches;
+    }
+    for row in 0..frame.rows as usize {
+        let (lower, columns) = row_search_text(frame, row);
+        let mut offset = 0;
+        while offset + needle.len() <= lower.len() {
+            let Some(found) = lower[offset..].find(needle) else {
+                break;
+            };
+            let start = offset + found;
+            let end = start + needle.len();
+            let start_char = lower[..start].chars().count();
+            let end_char = lower[..end].chars().count();
+            let (Some(&start_col), Some(&end_col)) = (
+                columns.get(start_char),
+                columns.get(end_char.saturating_sub(1)),
+            ) else {
+                break;
+            };
+            matches.push(Selection {
+                start: (row, start_col),
+                end: (row, end_col),
+            });
+            offset = end;
+        }
+    }
+    matches
+}
+
 fn selected_text(frame: &Frame, selection: Selection) -> Option<String> {
     let selection = selection.normalized();
     let mut rows = Vec::new();
@@ -1107,6 +1167,83 @@ mod tests {
             }
         }
         frame
+    }
+
+    #[test]
+    fn searching_non_ascii_text_does_not_panic() {
+        let frame = frame_with(&["下载 中文 文件"]);
+        let needle: String = "中".chars().flat_map(char::to_lowercase).collect();
+        let matches = search_matches_in_frame(&frame, &needle);
+        assert_eq!(
+            matches,
+            vec![Selection {
+                start: (0, 3),
+                end: (0, 3),
+            }]
+        );
+
+        // Two hits in one row, and the byte offset after the first one is a
+        // character boundary.
+        let frame = frame_with(&["中文中文"]);
+        let needle: String = "中文".chars().flat_map(char::to_lowercase).collect();
+        assert_eq!(
+            search_matches_in_frame(&frame, &needle),
+            vec![
+                Selection {
+                    start: (0, 0),
+                    end: (0, 1),
+                },
+                Selection {
+                    start: (0, 2),
+                    end: (0, 3),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn search_columns_skip_wide_character_spacers() {
+        let mut frame = Frame::empty(20, 1);
+        frame.cells[0].ch = 'a';
+        frame.cells[1].ch = '中';
+        frame.cells[1].wide = true;
+        frame.cells[2].spacer = true;
+        frame.cells[3].ch = '文';
+        frame.cells[3].wide = true;
+        frame.cells[4].spacer = true;
+        frame.cells[5].ch = 'a';
+        let needle: String = "a".chars().flat_map(char::to_lowercase).collect();
+        assert_eq!(
+            search_matches_in_frame(&frame, &needle),
+            vec![
+                Selection {
+                    start: (0, 0),
+                    end: (0, 0),
+                },
+                Selection {
+                    start: (0, 5),
+                    end: (0, 5),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn search_is_case_insensitive_and_ascii_safe() {
+        let frame = frame_with(&["Hello HELLO"]);
+        assert_eq!(
+            search_matches_in_frame(&frame, "hello"),
+            vec![
+                Selection {
+                    start: (0, 0),
+                    end: (0, 4),
+                },
+                Selection {
+                    start: (0, 6),
+                    end: (0, 10),
+                },
+            ]
+        );
     }
 
     #[test]

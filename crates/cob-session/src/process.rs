@@ -7,10 +7,13 @@
 //! or a resize.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use cob_agent::{ProcessMatch, RegistryAgent, descendant_pids, identify_agent, needs_command_line};
+use cob_agent::{
+    ProcessEntry, ProcessMatch, RegistryAgent, descendant_pids, identify_agent, needs_command_line,
+};
 use crossbeam_channel::Sender as CbSender;
 
 use crate::actor::{Feed, SessionId};
@@ -20,6 +23,93 @@ use crate::actor::{Feed, SessionId};
 /// poll is enough and keeps Toolhelp/`/proc` work low.
 pub const PROCESS_POLL: Duration = Duration::from_millis(750);
 
+/// How long one whole-process snapshot is shared by every watcher. Ten panes
+/// each enumerating the process table four times a second was the most
+/// expensive part of attribution on Windows; the whole table changes slowly,
+/// so a one-second-old snapshot still sees an agent within a poll or two.
+const SNAPSHOT_TTL: Duration = Duration::from_secs(1);
+
+/// Per-process command lines are far more expensive than the table itself
+/// (OpenProcess + NtQueryInformationProcess / a `/proc` read each). Cached for
+/// two poll cycles; a command line practically never changes.
+const COMMAND_TTL: Duration = Duration::from_secs(2);
+
+/// Cap on the command-line cache. Pids are recycled, so entries expire by
+/// `COMMAND_TTL`; this only bounds the map under pid churn.
+const COMMAND_CACHE_LIMIT: usize = 4096;
+
+static SNAPSHOT: Mutex<Option<(Instant, Arc<Vec<ProcessEntry>>)>> = Mutex::new(None);
+static COMMANDS: Mutex<Option<(Instant, HashMap<u32, (Instant, Option<String>)>)>> =
+    Mutex::new(None);
+
+/// The process table, refreshed at most once per [`SNAPSHOT_TTL`] for all
+/// sessions.
+fn shared_snapshot() -> Option<Arc<Vec<ProcessEntry>>> {
+    let now = Instant::now();
+    {
+        let guard = SNAPSHOT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((taken, entries)) = guard.as_ref()
+            && now.duration_since(*taken) < SNAPSHOT_TTL
+        {
+            return Some(entries.clone());
+        }
+    }
+    let entries = Arc::new(platform::snapshot());
+    if entries.is_empty() {
+        return None;
+    }
+    *SNAPSHOT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((Instant::now(), entries.clone()));
+    Some(entries)
+}
+
+/// A command line from the cache, or a fresh read.
+fn cached_command_line(pid: u32) -> Option<String> {
+    let now = Instant::now();
+    {
+        let guard = COMMANDS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, cache)) = guard.as_ref()
+            && let Some((taken, value)) = cache.get(&pid)
+            && now.duration_since(*taken) < COMMAND_TTL
+        {
+            return value.clone();
+        }
+    }
+    let value = platform::command_line(pid);
+    let mut guard = COMMANDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (_, cache) = guard.get_or_insert_with(|| (now, HashMap::new()));
+    if cache.len() >= COMMAND_CACHE_LIMIT {
+        cache.clear();
+    }
+    cache.insert(pid, (now, value.clone()));
+    value
+}
+
+/// The shell plus its descendants, in snapshot order, together with the
+/// descendant ids in breadth-first order.
+///
+/// Only this slice is copied and classified: `identify_agent` walks the tree
+/// from the shell, so the rest of the process table is noise. Keeping the
+/// relative order preserves the "later entry wins a tie" rule.
+fn subtree(shell_pid: u32, processes: &[ProcessEntry]) -> (Vec<ProcessEntry>, Vec<u32>) {
+    let descendants = descendant_pids(shell_pid, processes);
+    let keep: std::collections::HashSet<u32> = descendants.iter().copied().collect();
+    let mut out = Vec::with_capacity(keep.len() + 1);
+    for entry in processes {
+        if entry.pid == shell_pid || keep.contains(&entry.pid) {
+            out.push(entry.clone());
+        }
+    }
+    (out, descendants)
+}
+
 /// A shell that spawned a build or a test runner can have many descendants;
 /// only the first slice is classified with command lines.
 const MAX_CLASSIFIED_DESCENDANTS: usize = 128;
@@ -28,6 +118,9 @@ const MAX_CLASSIFIED_DESCENDANTS: usize = 128;
 /// missing snapshot right after startup is a race, a lasting absence means the
 /// session is ending.
 const MISSING_SHELL_LIMIT: u32 = 3;
+/// Consecutive snapshot failures tolerated before the watcher stops. At the
+/// 750 ms poll this retries for thirty seconds before giving up.
+const SNAPSHOT_ERROR_LIMIT: u32 = 40;
 
 /// Start the process watcher for a local pane. `shell_pid` is the direct child
 /// of the PTY; its descendants are what the user is running.
@@ -40,6 +133,10 @@ pub(crate) fn spawn_watcher(
     if !platform::SUPPORTED {
         return;
     }
+    // A pane that just spawned should not wait out the shared snapshot cache.
+    *SNAPSHOT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     if let Err(error) = thread::Builder::new()
         .name(format!("{}-proc-{id}", cob_brand::SLUG))
         .spawn(move || watch(shell_pid, registry, feed))
@@ -50,10 +147,12 @@ pub(crate) fn spawn_watcher(
 
 fn watch(shell_pid: u32, registry: Vec<RegistryAgent>, feed: CbSender<Feed>) {
     let mut missing = 0u32;
+    let mut errors = 0u32;
     loop {
         match scan(shell_pid, &registry) {
             Ok(Some(found)) => {
                 missing = 0;
+                errors = 0;
                 // Re-publish every poll, not only on change: typing another
                 // agent's name inside a running agent reaches the line editor
                 // and can misattribute the pane, so the process tree must
@@ -71,14 +170,21 @@ fn watch(shell_pid: u32, registry: Vec<RegistryAgent>, feed: CbSender<Feed>) {
                 if feed.send(Feed::Agent(None)).is_err() {
                     return;
                 }
+                errors = 0;
                 missing += 1;
                 if missing >= MISSING_SHELL_LIMIT {
                     return;
                 }
             }
             Err(()) => {
-                missing += 1;
-                if missing >= MISSING_SHELL_LIMIT {
+                // A snapshot failure is not proof the shell is gone. Counting
+                // it against the shell-missing limit stopped attribution for
+                // the rest of the session after three transient errors.
+                errors += 1;
+                if errors >= SNAPSHOT_ERROR_LIMIT {
+                    log::warn!(
+                        "process probe for pid {shell_pid} failed {errors} times; giving up"
+                    );
                     return;
                 }
             }
@@ -87,28 +193,29 @@ fn watch(shell_pid: u32, registry: Vec<RegistryAgent>, feed: CbSender<Feed>) {
     }
 }
 
+/// Live working directory of a local shell process. `None` when the platform
+/// cannot report it (macOS local panes, protected Windows processes).
+pub(crate) fn current_dir(pid: u32) -> Option<std::path::PathBuf> {
+    platform::current_dir(pid)
+}
+
 /// `Err` means the platform could not produce a snapshot. `Ok(None)` means the
 /// shell no longer exists; `Ok(Some)` carries the identified agent, if any.
 fn scan(shell_pid: u32, registry: &[RegistryAgent]) -> Result<Option<ProcessMatch>, ()> {
-    let mut processes = platform::snapshot();
-    if processes.is_empty() {
-        return Err(());
-    }
-    if !processes.iter().any(|entry| entry.pid == shell_pid) {
+    let snapshot = shared_snapshot().ok_or(())?;
+    if !snapshot.iter().any(|entry| entry.pid == shell_pid) {
         return Ok(None);
     }
 
+    let (mut processes, descendants) = subtree(shell_pid, &snapshot);
     let index: HashMap<u32, usize> = processes
         .iter()
         .enumerate()
         .map(|(index, entry)| (entry.pid, index))
         .collect();
-    let mut classified = vec![shell_pid];
-    classified.extend(
-        descendant_pids(shell_pid, &processes)
-            .into_iter()
-            .take(MAX_CLASSIFIED_DESCENDANTS),
-    );
+    let classified: Vec<u32> = std::iter::once(shell_pid)
+        .chain(descendants.into_iter().take(MAX_CLASSIFIED_DESCENDANTS))
+        .collect();
     for pid in classified {
         let Some(&position) = index.get(&pid) else {
             continue;
@@ -117,7 +224,7 @@ fn scan(shell_pid: u32, registry: &[RegistryAgent]) -> Result<Option<ProcessMatc
         if entry.command.is_some() || !needs_command_line(&entry.name) {
             continue;
         }
-        entry.command = platform::command_line(pid);
+        entry.command = cached_command_line(pid);
     }
     Ok(identify_agent(shell_pid, &processes, registry))
 }
@@ -129,14 +236,17 @@ mod platform {
     use std::ptr;
 
     use windows_sys::Wdk::System::Threading::{
-        NtQueryInformationProcess, ProcessCommandLineInformation,
+        NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
     };
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, UNICODE_STRING};
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    };
 
     use cob_agent::ProcessEntry;
 
@@ -223,6 +333,108 @@ mod platform {
         let len = raw.iter().position(|&unit| unit == 0).unwrap_or(raw.len());
         String::from_utf16_lossy(&raw[..len])
     }
+
+    /// Current working directory of another process. Windows has no public
+    /// per-process cwd API, so read `RTL_USER_PROCESS_PARAMETERS` through the
+    /// PEB. Any failure (protected process, architecture mismatch, older
+    /// layout) returns `None` and the caller falls back to the spawn directory.
+    pub fn current_dir(pid: u32) -> Option<std::path::PathBuf> {
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let result = read_current_dir(handle);
+            CloseHandle(handle);
+            result
+        }
+    }
+
+    fn read_current_dir(
+        handle: windows_sys::Win32::Foundation::HANDLE,
+    ) -> Option<std::path::PathBuf> {
+        #[repr(C)]
+        struct BasicInformation {
+            exit_status: i32,
+            peb_base_address: *mut c_void,
+            affinity_mask: usize,
+            base_priority: i32,
+            unique_process_id: usize,
+            inherited_from_unique_process_id: usize,
+        }
+
+        unsafe {
+            let mut info: BasicInformation = std::mem::zeroed();
+            let mut returned = 0u32;
+            let status = NtQueryInformationProcess(
+                handle,
+                ProcessBasicInformation,
+                (&mut info as *mut BasicInformation).cast(),
+                size_of::<BasicInformation>() as u32,
+                &mut returned,
+            );
+            if status < 0 || info.peb_base_address.is_null() {
+                return None;
+            }
+
+            // x64 PEB.ProcessParameters is at 0x20, x86 at 0x10.
+            let params_offset = if cfg!(target_pointer_width = "64") {
+                0x20
+            } else {
+                0x10
+            };
+            let mut params = 0usize;
+            let mut read = 0usize;
+            if ReadProcessMemory(
+                handle,
+                info.peb_base_address.cast::<u8>().add(params_offset).cast(),
+                (&mut params as *mut usize).cast(),
+                size_of::<usize>(),
+                &mut read,
+            ) == 0
+                || read != size_of::<usize>()
+                || params == 0
+            {
+                return None;
+            }
+
+            // RTL_USER_PROCESS_PARAMETERS.CurrentDirectory.DosPath is at 0x38
+            // on x64 and 0x24 on x86.
+            let current_dir_offset = if cfg!(target_pointer_width = "64") {
+                0x38
+            } else {
+                0x24
+            };
+            let mut unicode: UNICODE_STRING = std::mem::zeroed();
+            if ReadProcessMemory(
+                handle,
+                (params as *const u8).add(current_dir_offset).cast(),
+                (&mut unicode as *mut UNICODE_STRING).cast(),
+                size_of::<UNICODE_STRING>(),
+                &mut read,
+            ) == 0
+                || unicode.Buffer.is_null()
+                || unicode.Length == 0
+                || unicode.Length % 2 != 0
+            {
+                return None;
+            }
+
+            let mut units = vec![0u16; unicode.Length as usize / 2];
+            if ReadProcessMemory(
+                handle,
+                unicode.Buffer.cast(),
+                units.as_mut_ptr().cast(),
+                unicode.Length as usize,
+                &mut read,
+            ) == 0
+                || read != unicode.Length as usize
+            {
+                return None;
+            }
+            Some(std::path::PathBuf::from(String::from_utf16_lossy(&units)))
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -284,6 +496,10 @@ mod platform {
             .collect();
         Some(args.join(" "))
     }
+
+    pub fn current_dir(pid: u32) -> Option<std::path::PathBuf> {
+        fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -299,12 +515,55 @@ mod platform {
     pub fn command_line(_pid: u32) -> Option<String> {
         None
     }
+
+    pub fn current_dir(_pid: u32) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use cob_agent::{ProcessMatchKind, resolve_registry};
+
+    #[test]
+    fn current_dir_follows_this_process() {
+        if !platform::SUPPORTED {
+            return;
+        }
+        let actual = platform::current_dir(std::process::id()).expect("cwd of this process");
+        let expected = std::env::current_dir().expect("current dir");
+        assert_eq!(
+            actual.canonicalize().ok(),
+            expected.canonicalize().ok(),
+            "current_dir returned {actual:?}"
+        );
+    }
+
+    #[test]
+    fn the_subtree_holds_only_the_shell_and_its_descendants() {
+        let entry = |pid: u32, parent: u32| ProcessEntry {
+            pid,
+            parent,
+            name: format!("p{pid}"),
+            command: None,
+        };
+        // 1 -> 2 -> 4, 1 -> 3; 9 is unrelated.
+        let processes = vec![
+            entry(1, 0),
+            entry(2, 1),
+            entry(3, 1),
+            entry(4, 2),
+            entry(9, 0),
+        ];
+        let (subtree, descendants) = subtree(1, &processes);
+        let pids: Vec<u32> = subtree.iter().map(|entry| entry.pid).collect();
+        assert_eq!(pids, vec![1, 2, 3, 4]);
+        assert_eq!(descendants, vec![2, 3, 4]);
+        // Order inside the slice is the snapshot order, which the tie-break in
+        // `identify_agent` depends on.
+        assert!(subtree.windows(2).all(|pair| pair[0].pid < pair[1].pid));
+    }
 
     #[test]
     fn snapshot_contains_this_process() {

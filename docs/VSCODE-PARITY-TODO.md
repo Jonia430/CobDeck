@@ -118,7 +118,7 @@
 ## P1：Explorer / FILES
 
 - [x] 同名移动冲突确认弹窗；区分覆盖 / 取消 / 自动改名。
-- [x] 远程目录复制：`RemoteFs::copy` 递归复制目录，符号链接跳过。
+- [x] 远程目录复制：`RemoteFs::copy` 递归复制目录，符号链接跳过（2026-11-01：复制/移动/删除都不再跟随末级符号链接；以链接本身作为复制源会明确报错，而不是静默复制目标内容）。
 - [x] 远程非空目录删除：`RemoteFs::delete` 支持递归删除。
 - [x] 远程文件变化刷新：窗口重新获得焦点时刷新远程树与 Git；操作后定向刷新。
 - [x] 树内排序/隐藏文件切换（2026-10-30 调整：树上的过滤行整体移除，排序循环和隐藏文件开关移入文件区右键菜单；内容搜索只在 SEARCH 视图）。
@@ -147,15 +147,15 @@
 - [x] 结果按文件分组、每文件命中计数、折叠。
 - [x] `F4` / `Shift+F4` 下一个/上一个命中。
 - [x] replace undo：Replace All 记录每个文件的原内容/编码/EOL，可在结果栏撤销。
-- [x] 远程 Replace / Replace All：SFTP 读改写，保留远程 etag 冲突检测。
+- [x] 远程 Replace / Replace All：SFTP 读改写，保留远程 etag 冲突检测（2026-11-01：Replace All 先用 `grep -RIl` 枚举工作区内全部匹配文件，不再受面板结果条数限制；完成后重载受影响的已打开远程编辑器，脏缓冲区标记冲突）。
 - [x] preserve case（`AB`），支持 `\u/\l/\U/\L` 与 `$1..$99`。
 - [x] context lines、multiline、maxResults 设置；远程 context lines 明确降级（grep 输出无法区分上下文行）。
-- [x] 搜索历史与最近查询 UI。
+- [x] ~~搜索历史与最近查询 UI~~：2026-11-01 移除，搜索框为空时不再显示历史。
 - [x] ~~Search Editor / “在编辑器中打开结果”~~：2026-10-31 决定不做（现有 SEARCH 视图已覆盖结果浏览与打开文件编辑）。
 
 ## P4：Editor
 
-- [x] hot exit：dirty buffer 备份到 `backups/<workspace>.json`，下次启动恢复为 dirty。
+- [x] hot exit：dirty buffer 备份到 `backups/<workspace>.json`，下次启动恢复为 dirty（2026-11-01：覆盖活动与所有 stash 的工作区；写入改为临时文件 + fsync + rename；删除工作区时删除其备份；关闭仍有未保存文件的工作区会被拒绝）。
 - [x] 编码检测（UTF-8 BOM / UTF-16LE/BE），保存时保持原编码、BOM 与 EOL。
 - [x] preview tab：单击预览、双击固定；`editor.previewTabs` 默认关闭以保持现有习惯。
 - [x] 外部修改检测：干净文件自动 reload，dirty 文件显示 Reload / Keep / Overwrite，删除后 orphan。

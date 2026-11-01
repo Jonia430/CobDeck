@@ -13,6 +13,7 @@ cob-ssh.workspace = true
 ignore.workspace = true
 russh-sftp = "2.4"
 anyhow.workspace = true
+sha1.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

@@ -135,7 +135,6 @@ async fn connects_authenticates_and_echoes() {
         accept_unknown_host_key: true,
         known_hosts_path: Some(dir.path().join("known_hosts")),
         known_hosts_fallback_path: None,
-        start_dir: None,
     })
     .await
     .expect("ssh connect");
@@ -144,7 +143,7 @@ async fn connects_authenticates_and_echoes() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some(frame) = handle.frames.peek() {
+        if let Some(frame) = handle.frames().peek() {
             if frame.visible_text().contains("ECHO:hello") {
                 break;
             }
@@ -152,64 +151,6 @@ async fn connects_authenticates_and_echoes() {
         assert!(
             tokio::time::Instant::now() < deadline,
             "server output did not reach the terminal"
-        );
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn start_directory_is_written_to_the_shell() {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    let mut rng = UnwrapErr(getrandom::SysRng);
-    let server_config = Arc::new(russh::server::Config {
-        inactivity_timeout: Some(Duration::from_secs(60)),
-        keys: vec![PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap()],
-        ..Default::default()
-    });
-    let mut server = EchoServer;
-    tokio::spawn(async move {
-        let _ = server.run_on_socket(server_config, &listener).await;
-    });
-
-    let dir = tempfile::tempdir().unwrap();
-    let key = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
-    let key_path: PathBuf = dir.path().join("id_ed25519");
-    std::fs::write(&key_path, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
-
-    let handle = connect(SshConfig {
-        host: "127.0.0.1".to_string(),
-        port,
-        user: "tester".to_string(),
-        auth: SshAuth::Key {
-            path: key_path,
-            passphrase: None,
-        },
-        cols: 80,
-        rows: 24,
-        scrollback: 1000,
-        accept_unknown_host_key: true,
-        known_hosts_path: Some(dir.path().join("known_hosts")),
-        known_hosts_fallback_path: None,
-        start_dir: Some("/srv/my app".to_string()),
-    })
-    .await
-    .expect("ssh connect");
-
-    // The echo server proves the cd line reached the shell channel; quoting
-    // keeps a space in one POSIX argument.
-    let expected = "ECHO:cd -- '/srv/my app'";
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(frame) = handle.frames.peek() {
-            if frame.visible_text().contains(expected) {
-                break;
-            }
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "start directory was not sent to the shell"
         );
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
@@ -250,7 +191,6 @@ async fn control_exec_shares_the_connection() {
         accept_unknown_host_key: true,
         known_hosts_path: Some(dir.path().join("known_hosts")),
         known_hosts_fallback_path: None,
-        start_dir: None,
     })
     .await
     .expect("ssh connect");

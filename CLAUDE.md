@@ -6,6 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 CobDeck is a single native Rust process: a GPU-rendered terminal workspace built on GPUI 0.2.2, with local PTYs (`portable-pty`), SSH (`russh`), tabs/splits, a file tree, an editor, Git, search and agent status. There is no Node, browser or WebView runtime in the app.
 
+Local shells live in local windows; every SSH connection opens its own dedicated remote window. A window is either local or bound to one host — local and SSH panes are never mixed in one window.
+
 The old Web-first prototype is **not in the worktree**; it lives in Git at tag `archive/web-first-2026-10-24` (see `docs/legacy-web.md`). Do not look for `src/`, `server/` or `TerminalPane.tsx` here.
 
 ## Commands
@@ -15,7 +17,9 @@ Build/run on Windows with Rust GNU (the primary development path):
 ```powershell
 powershell -ExecutionPolicy Bypass -File ./scripts/build.ps1          # debug build
 powershell -ExecutionPolicy Bypass -File ./scripts/build.ps1 -Release # release build
+powershell -ExecutionPolicy Bypass -File ./scripts/build.ps1 -Release -Sign # release + sign
 powershell -ExecutionPolicy Bypass -File ./scripts/run.ps1            # build + launch
+powershell -ExecutionPolicy Bypass -File ./scripts/sign.ps1 -SelfSigned # sign an existing exe
 ```
 
 The scripts set up MinGW (`PATH`, `CC`, `DLLTOOL`), redirect `TEMP` into `target\tmp`, and copy `libktmw32.a` into the GNU sysroot. Plain `cargo run` on Windows GNU will fail without that environment. With the MSVC toolchain, or on Linux/macOS, plain `cargo run -p cobdeck` works.
@@ -29,8 +33,10 @@ powershell -ExecutionPolicy Bypass -File ./scripts/test.ps1                 # ca
 powershell -ExecutionPolicy Bypass -File ./scripts/test.ps1 -Package cob-term
 cargo test -p cob-term                                                      # pure crate, no Windows env needed
 cargo test -p cob-term reflow_keeps_content_exactly_once                     # single test
+cargo test -p cob-session                                                   # real ConPTY + agent attribution
 cargo test -p cob-ssh --test ssh_e2e                                        # in-process SSH server
 cargo test -p cob-remote --test sftp_e2e                                    # SFTP against that server
+cargo test -p cob-ssh --test remote_probe_e2e                               # opt-in; needs COBDECK_TEST_SSH_* env vars
 cargo test --workspace
 ```
 
@@ -44,49 +50,77 @@ There is no CI configuration; the acceptance baseline is a green `cargo test --w
 
 ```text
 apps/desktop (bin: cobdeck)
-  GPUI window, all app state, rendering, key routing
+  GPUI windows, all app state, rendering, key routing
         │  immutable Frame + input/resize/scroll commands
         ▼
 crates/cob-session
   one actor thread per session; owns the only Terminal
         ├── portable-pty          local shell
-        └── cob-ssh StreamPeer    SSH shell
+        ├── cob-ssh StreamPeer    SSH shell
+        └── process probe         local agent attribution
         ▼
 crates/cob-term
   pure VT/grid/scrollback/frame snapshot + key/mouse encoding
 ```
 
-`cob-term` must not depend on GPUI, PTY or SSH. `cob-session` must not depend on GPUI. `cob-ssh` must not know about windows. Most other crates are pure, testable domain logic: `cob-layout` (tabs/recursive splits), `cob-workspace` (workspace list + `state.json`), `cob-fs` (workspace-scoped files), `cob-git`, `cob-scm` (SCM sections/resources/view model), `cob-explorer` (lazy file-tree model), `cob-search`, `cob-remote` (SFTP FS), `cob-config`, `cob-connections`, `cob-secret`, `cob-agent`, `cob-brand`.
+`cob-term` must not depend on GPUI, PTY or SSH. `cob-session` must not depend on GPUI. `cob-ssh` must not know about windows. Most other crates are pure, testable domain logic: `cob-layout` (tabs/recursive splits), `cob-workspace` (workspace list + `state.json`), `cob-fs` (workspace-scoped files), `cob-git`, `cob-scm` (SCM sections/resources/view model), `cob-explorer` (lazy tree, nesting, globs), `cob-search`, `cob-remote` (SFTP FS), `cob-config`, `cob-connections`, `cob-secret`, `cob-agent` (catalog, process attribution, screen manifests, status machine), `cob-brand`.
 
-When adding a feature, put testable logic in the relevant crate and keep `apps/desktop/src/app.rs` for wiring. `app.rs` is now a ~4k-line shell (state types, `new()`, i18n, `Drop`/`EntityInputHandler`/`Render`, tests); feature UI and actions live in child modules under `apps/desktop/src/app/` (`files.rs`, `scm.rs`, `search.rs`, `editor.rs`, `settings.rs`, `ssh.rs`, `workspaces.rs`, `dock.rs`, `shell.rs`, `modals.rs`, `keys.rs`, `context_menu.rs`, `panes.rs`, `palette.rs`, `connections.rs`). Put UI changes in the module that owns the feature, not in the shell.
+When adding a feature, put testable logic in the relevant crate and keep `apps/desktop/src/app.rs` for wiring. `app.rs` is a ~4.8k-line shell (state types, `new()`, i18n, `Drop`/`EntityInputHandler`/`Render`, tests); feature UI and actions live in child modules under `apps/desktop/src/app/` (`files.rs`, `scm.rs`, `search.rs`, `editor.rs`, `settings.rs`, `ssh.rs`, `remote.rs`, `workspaces.rs`, `dock.rs`, `shell.rs`, `modals.rs`, `keys.rs`, `context_menu.rs`, `panes.rs`, `palette.rs`, `connections.rs`, `image_info.rs`). Put UI changes in the module that owns the feature, not in the shell.
 
 ### Terminal correctness contract (do not break)
 
 - Exactly one `Terminal` per session, owned by the session actor thread. The UI only consumes immutable `Frame` snapshots and **never parses ANSI, replays bytes or keeps a second grid**.
-- Output, input and resize all enter the same ordered queue. A resize first drains already-arrived output (up to 512 KiB), then reflows the grid, then notifies the PTY/SSH, then publishes a frame. See `Command::Resize` in `crates/cob-session/src/actor.rs` and `docs/RESIZE.md`.
-- Frames are latest-wins and may be dropped (published at most every 8 ms). Bytes are never dropped, reordered or replayed; when the actor is slow, backpressure reaches the PTY.
-- A `Frame` is a complete viewport snapshot with a monotonic `generation`. The renderer in `apps/desktop/src/ui/terminal.rs` paints it directly.
+- Output, input and resize all enter the same ordered queue. A resize first drains already-arrived output (up to 512 KiB), then reflows the grid, then notifies the PTY/SSH with the size the grid **actually took** (`Terminal::size()`, clamped to at least 2×1), then publishes a frame. See `Command::Resize` in `crates/cob-session/src/actor.rs` and `docs/RESIZE.md`.
+- Frames are latest-wins and may be dropped (published at most every 8 ms). Bytes are never dropped, reordered or replayed; the feed queue is **bounded** (`FEED_CAPACITY` = 128 chunks of ≤64 KiB), so when the actor is slow the transport blocks and backpressure reaches the PTY/SSH instead of growing memory. Scroll commands go through the same throttle.
+- `SessionHandle` exposes `frames()`, `wake()`, `events()` and `meta()` as accessors; the fields themselves are private so a holder can read the stream but never replace it or take another consumer's events.
+- A `Frame` is a complete viewport snapshot with a monotonic `generation`. The renderer in `apps/desktop/src/ui/terminal.rs` paints it directly. Cell colours are resolved inside `cob-term`, so a theme change must reach the actor: the UI pushes it with `SessionHandle::set_palette` (`Command::SetPalette`), never by repainting cells itself.
+- `Actor::finish` is idempotent and sends `SessionEvent::Exited` exactly once; a normal exit must not be re-finished as killed by the loop tail.
 - The reflow/flood regression tests in `crates/cob-term/src/terminal.rs` assert every token appears exactly once across interleaved resizes; keep them passing.
 
 ### Desktop state model
 
 - `CobDeckApp` holds the active workspace's `layout: Layout` and `panes: HashMap<pane_id, PaneRuntime>`. Other open workspaces are stashed in `spaces: HashMap<workspace_id, SpaceRuntime>`; switching swaps them.
-- A `PaneRuntime` owns the `SessionHandle`, its `TerminalView`, and for SSH panes an `SshControl` plus `RemoteFs`.
-- Persistence: `state.json` (workspace list/active id), `layouts.json` (per-workspace tabs, splits, pane config), `settings.json` (language, theme, prompt, font size, widths, shortcuts, agents), `recents.json`, `ssh-sessions.json`. All live under `dirs::config_dir()/cobdeck/`, with fallbacks to the exe directory or cwd when that is not writable.
-- The right dock (FILES/GIT), editor, terminal search, command palette and Git actions branch on the **active pane**: local pane → `LocalFs`/`cob-git`; SSH pane → `RemoteFs`/`git -C` through `SshControl::exec`.
+- A `PaneRuntime` owns the `SessionHandle`, its `TerminalView`, and for SSH panes an `SshControl` plus `RemoteFs`. `PaneRuntime.cwd` is the spawn directory; the live local cwd is `SessionHandle::current_dir()` (Windows reads the PEB, Linux reads `/proc/<pid>/cwd`; macOS local returns `None`). New tabs use the workspace root, splits use the live cwd.
+- A window is local or remote (`RemoteWindow { user, host, port, home, control, config }`), never both. Local windows restore `layouts.json`; remote windows own their workspace list and layouts under `remote/<user>@<host>-<port>/`. Remote panes are never restored into a local window.
+- Persistence, all under `dirs::config_dir()/cobdeck/` with fallbacks to the exe directory or cwd when that is not writable:
+  - `state.json` (workspace list/active id), `layouts.json` (per-workspace tabs, splits, pane config), `settings.json` (language, theme, prompt, font size, widths, shortcuts, agents, editor auto-save, explorer nesting/badges), `recents.json`, `ssh-sessions.json`;
+  - `workspace-state.json` (open files, active file, cursor positions), `last-session.json` (last active window mode: `local` or `remote{user,host,port}`), `backups/<workspace>.json` (hot-exit dirty buffers for **every** local workspace, written atomically and deleted together with the workspace), and the `remote/<user>@<host>-<port>/` subtree;
+  - `known_hosts` at the config dir is the fallback when `~/.ssh/known_hosts` is not writable.
+- Persistence files shared by several windows (`recents.json`, `ssh-sessions.json`, `settings.json`) are re-read and merged before each write; a whole-file write from one window must not erase another window's entries.
+- Closing a workspace that still has unsaved local buffers is refused; deletion of a file/directory that has a dirty editor under it is refused. Both are deliberate data-loss guards.
+- The right dock (FILES/SEARCH/GIT), editor, terminal search, command palette and Git actions branch on the **active pane**: local pane → `LocalFs`/`cob-git`; SSH pane → `RemoteFs`/`git -C` through `SshControl::exec`. The two branches must reach the same result: remote staging uses `add -A -- <paths>` (deletions included), smart commit stages only the filtered paths, a failed commit keeps the message, and Commit & Push pushes after the commit lands. Build such command lines with a pure function (e.g. `remote_commit_command`) so they can be unit-tested.
+- File writes (local and remote) are "temp file in the same directory → rename over the target". Never delete the target first; a failed rename must leave the original untouched. Remote etags hash the content, matching the local `mtime-size-sha1[:12]` scheme, and a conflict is surfaced as the Reload/Force banner, not a string error.
+- FS **mutations** (delete/rename/copy) resolve the parent only and use `symlink_metadata` on the final component: a symlink is moved/removed as a link, never as its target. Reading a top-level symlink as a copy source is refused.
 - All app input fields use the shared `ui/text_field.rs`; all colors go through `theme.rs`; all user-facing strings go through `CobDeckApp::tr(en, zh)` (or `tr_status`/`tr_command`) so English and Chinese stay in sync.
 
-### SSH
+### SSH and remote windows
 
 `cob-ssh::connect` verifies `~/.ssh/known_hosts` (unknown hosts require explicit `accept_unknown_host_key`; changed keys are always rejected), authenticates by password or private key, then requests a PTY + shell on one channel. `SshControl` opens independent exec/SFTP channels on the same connection for remote files, Git, search and agent discovery. All channels must be drained: russh's per-channel queue is bounded.
 
+A successful connection does **not** add an SSH pane to the current local workspace. `app/remote.rs` calls `App::open_window` and creates a `RemoteWindow`:
+
+- the workspace root is a remote absolute path; its `state.json`/`layouts.json` live under `remote/<user>@<host>-<port>/`;
+- a window reuses the host's last active workspace when it has one; a host with no saved workspace opens `pwd` (`~`) instead. The folder picker is only an SFTP fallback. The initial connection becomes the first tab and enters the workspace root with one `cd` only when it differs from `~`; a new home workspace writes nothing;
+- a new tab starts in the workspace root; a split starts in the source pane shell's live cwd, probed with `SshControl::probe_shell_cwd` (PS snapshot → interactive shell PID → `readlink /proc/<pid>/cwd`, `lsof` or `pwdx`), falling back to the workspace root. Each tab/split calls `connect_session` with the window's `SshConfig`; separate connections preserve "one connection, one login shell" so `probe_agent` is not polluted by sibling shells;
+- the window-level `SshControl` is used only by the folder picker until an active pane has its own `RemoteFs`.
+
+`last-session.json` records the last active window. On startup `main` restores a local window, or reconnects the saved remote host and reopens its last active remote workspace; failed/missing credentials fall back to a local window with the SSH form prefilled. The restore loader's `Drop` skips local state writes if restoration did not complete.
+
 Remote and local should behave the same; when adding a file/editor/Git/search feature, implement both sides or explicitly mark the gap.
+
+### Agent status
+
+Agent attribution is **process-only** — typed commands never create an agent. `cob-session/src/process.rs` scans descendants of the pane's shell every 750 ms (Windows Toolhelp + `NtQueryInformationProcess` command lines; Linux `/proc`; macOS local enumeration is unsupported). The whole-process snapshot is shared by every watcher (1 s TTL) and command lines are cached (2 s), so N panes cost roughly one snapshot per second instead of N. Only the pane's own subtree is copied and classified. SSH panes are probed every 2 s through an exec channel (`sh -c 'echo $$; ps …'`), locating the connection's sshd root among the shell's siblings. `cob-agent` identifies direct executables, node/bun/python script hosts and shell wrappers, deepest match wins. Screen manifests (Claude Code, Codex, Gemini, OpenCode, Cursor, Amp) plus OSC 7501/133 feed `StatusTracker`; states are published only as `SessionEvent`/`SessionMeta`, never by copying the grid, and the viewport is only re-read when the terminal `generation` changed. A failed probe keeps the current badge; an explicit "no agent" snapshot clears it. Details and the judgment order are in `docs/AGENT-STATUS.md`.
 
 ## Conventions and gotchas
 
 - **Product identity lives only in `cob-brand`** (`NAME`, `SLUG`, `STATE_DIR_ENV`, `LOG_FILE`, …). Never hardcode "CobDeck"/"cobdeck"; the legacy `hive-deck` slug is migration-only and must never be written.
 - Code comments and doc comments are English; UI copy is bilingual via `tr`; README and `docs/` are Chinese. Keep that split.
-- Filesystem APIs accept only workspace-relative paths; containment is checked with canonicalized paths, not string prefixes. Git uses argv (never a shell), pathspecs over stdin and strict revision/branch validation. Secrets (SSH password/key passphrase) are stored as `cob-secret` ciphertext (DPAPI on Windows only) and must never be logged or echoed.
+- Filesystem APIs accept only workspace-relative paths; containment is checked with canonicalized paths, not string prefixes. `cob-git` rejects drive-absolute paths, ADS (`a:b`) and `..` lexically, then canonicalizes the deepest existing ancestor of every read/write path so a symlinked component cannot escape the work tree. Git uses argv (never a shell), pathspecs over stdin and strict revision/branch validation. Secrets (SSH password/key passphrase) are stored as `cob-secret` ciphertext (DPAPI on Windows only) and must never be logged or echoed. Signing certificates (`*.pfx`, `*.cer`, `certs/`) are ignored by Git; never commit a private key.
+- Keyboard ownership is centralised in `CobDeckApp::modal_is_open` (`app/panes.rs`): every dialog/popup/menu must be listed there, because both the FILES key handling and the global shortcut dispatch are gated on it. The command palette's chord is `Ctrl+Shift+P` (a focused terminal owns bare `Ctrl+letter` for readline); `Ctrl+Shift+P` is also accepted as an alias so an old `Ctrl+K` profile still opens it.
+- One quoting rule: `cob_session::posix_quote` (the app's `shq` delegates to it). Do not hand-roll quoting for remote commands; `git -C`, grep and `cd` all go through it.
+- Dock commands have one entry point: `toggle_dock_tab` / `show_dock_tab` / `toggle_dock_visible` in `app/dock.rs`. The rail buttons, the command palette and the shortcut must call these instead of assigning `show_dock`/`dock_tab` directly.
+- The GIT panel row model (`GitPanelRow`) carries its `GitFile` and its section's ordered path list as `Rc`s; `app/scm.rs` must not re-scan `git_status.files` or re-clone a section's path list per painted row.
 - Windows DPI: the app enables PerMonitorV2 and uses **logical pixels**; do not divide layout sizes by `scale_factor()`. The titlebar logo is deliberately a PNG because GPUI 0.2.2's embedded-SVG path renders the accent color wrong.
 - `profile.release` keeps `debug-assertions = true` on purpose so GPUI compiles shaders at runtime without the Windows SDK's `fxc.exe`. Leave it unless you are also changing the build requirements.
 - `apps/desktop/build.rs` embeds the Windows icon from `resources/cobdeck.rc` at resource id 1 (GPUI loads that id).
@@ -99,9 +133,10 @@ Remote and local should behave the same; when adding a file/editor/Git/search fe
 - `README.md` — user-facing feature list, build prerequisites, known limitations (Chinese, very detailed).
 - `docs/PRD.md` — the original product requirements (copied verbatim).
 - `docs/PRODUCT.md` — confirmed product intent, the native+SSH architecture decision, PRD mapping and the guardrails future refactors must preserve.
-- `docs/ARCHITECTURE.md` — crate boundaries, session data flow, resize ordering, SSH, thread model.
+- `docs/ARCHITECTURE.md` — crate boundaries, session data flow, resize ordering, SSH, remote window model, thread model.
 - `docs/RESIZE.md` — why the single-actor design replaced snapshot replay, with the regression-test evidence.
 - `docs/MIGRATION.md` — Web→native capability map and the invariants inherited from the old implementation (layout, session metadata, agent heuristics, file/Git safety rules).
+- `docs/AGENT-STATUS.md` — process attribution, SSH remote probing, screen manifests, status judgment order and coverage matrix.
 - `docs/VSCODE-PARITY.md` — Explorer / editor / search / SCM alignment design, phase plan and REA evidence.
-- `docs/VSCODE-PARITY-TODO.md` — remaining Explorer / SCM / search / editor work, prioritized.
+- `docs/VSCODE-PARITY-TODO.md` — remaining Explorer / SCM / search / editor work plus terminal quality (P8), prioritized.
 - VS Code parity is a means, not the product goal: when a parity refactor would change the agent-centric remote workflow in `docs/PRODUCT.md`, stop and preserve the product intent.

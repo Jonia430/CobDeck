@@ -255,6 +255,7 @@ impl CobDeckApp {
             multiple: false,
             prompt: Some("Upload file".into()),
         });
+        let exists_label = self.tr("already exists", "已存在").to_string();
         cx.spawn(async move |this, cx| {
             let Ok(result) = receiver.await else {
                 return;
@@ -277,10 +278,16 @@ impl CobDeckApp {
             let (tx, rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {
                 let result = match std::fs::read(&source) {
-                    Ok(bytes) => fs
-                        .write_file(&target_for_task, &bytes)
-                        .await
-                        .map_err(|error| error.to_string()),
+                    Ok(bytes) => match fs.exists(&target_for_task).await {
+                        // Same rule as a local drop: never replace an existing
+                        // file without telling the user.
+                        Ok(true) => Err(format!("{exists_label}: {target_for_task}")),
+                        Ok(false) => fs
+                            .write_file(&target_for_task, &bytes)
+                            .await
+                            .map_err(|error| error.to_string()),
+                        Err(error) => Err(error.to_string()),
+                    },
                     Err(error) => Err(error.to_string()),
                 };
                 let _ = tx.send(result).await;
@@ -321,6 +328,7 @@ impl CobDeckApp {
                     .unwrap_or_default()
             };
             let directory_for_ui = directory.clone();
+            let exists_label = self.tr("already exists", "已存在").to_string();
             let (tx, rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {
                 for source in paths {
@@ -335,8 +343,18 @@ impl CobDeckApp {
                     let Ok(bytes) = std::fs::read(&source) else {
                         continue;
                     };
-                    if fs.write_file(&target, &bytes).await.is_err() {
-                        let _ = tx.send(Err(target)).await;
+                    // Dragging onto an existing remote name must not silently
+                    // overwrite it; the local drop path reports the same rule.
+                    let written = match fs.exists(&target).await {
+                        Ok(true) => Err(format!("{exists_label}: {target}")),
+                        Ok(false) => fs
+                            .write_file(&target, &bytes)
+                            .await
+                            .map_err(|error| error.to_string()),
+                        Err(error) => Err(error.to_string()),
+                    };
+                    if let Err(error) = written {
+                        let _ = tx.send(Err(error)).await;
                         return;
                     }
                 }
@@ -1012,7 +1030,19 @@ impl CobDeckApp {
                 let destination = if overwrite {
                     cob_fs::join_rel(&pending.target_dir, name)
                 } else {
-                    unique_local_destination(&root, &pending.target_dir, name)
+                    let Some(destination) =
+                        unique_local_destination(&root, &pending.target_dir, name)
+                    else {
+                        error = Some(format!(
+                            "{}: {name}",
+                            self.tr(
+                                "too many copies in the target folder",
+                                "目标文件夹中的副本数量过多"
+                            )
+                        ));
+                        break;
+                    };
+                    destination
                 };
                 if overwrite && fs.stat(&destination).is_ok() {
                     if let Err(error_value) = fs.delete_to_trash(&destination) {
@@ -1119,7 +1149,16 @@ impl CobDeckApp {
                 }
 
                 let name = source.rsplit('/').next().unwrap_or(source);
-                let destination = unique_local_destination(&root, &target_dir, name);
+                let Some(destination) = unique_local_destination(&root, &target_dir, name) else {
+                    error = Some(format!(
+                        "{}: {name}",
+                        self.tr(
+                            "too many copies in the target folder",
+                            "目标文件夹中的副本数量过多"
+                        )
+                    ));
+                    break;
+                };
                 let result = if clipboard.cut {
                     fs.rename(source, &destination)
                 } else {
@@ -1186,6 +1225,12 @@ impl CobDeckApp {
         };
         let clipboard_for_ui = clipboard.clone();
         let target_for_ui = target_dir.clone();
+        let too_many = self
+            .tr(
+                "too many copies in the target folder",
+                "目标文件夹中的副本数量过多",
+            )
+            .to_string();
         let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
             let mut destinations = Vec::new();
@@ -1217,7 +1262,10 @@ impl CobDeckApp {
                 }
 
                 let name = source.rsplit('/').next().unwrap_or(source);
-                let destination_name = unique_remote_destination(name, &existing);
+                let Some(destination_name) = unique_remote_destination(name, &existing) else {
+                    error = Some(format!("{too_many}: {name}"));
+                    break;
+                };
                 existing.insert(destination_name.clone());
                 let destination = if target_dir.is_empty() {
                     destination_name
@@ -1628,8 +1676,10 @@ impl CobDeckApp {
             let (tx, rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {
                 let result = match action_for_task {
+                    // `create_file` refuses an existing name; `write_file`
+                    // would silently truncate it.
                     InlineFileAction::NewFile => fs
-                        .write_file(&path_for_task, b"")
+                        .create_file(&path_for_task)
                         .await
                         .map_err(|error| error.to_string()),
                     InlineFileAction::NewDir => fs
@@ -1816,9 +1866,23 @@ impl CobDeckApp {
     }
 
     pub(super) fn forget_editors_under(&mut self, path: &str) {
+        // Removing tabs before the active one shifts its index; only clamping
+        // afterwards selected a different tab.
+        let removed_before = self
+            .editors
+            .iter()
+            .take(self.active_editor)
+            .filter(|editor| path_is_under(&editor.path, path))
+            .count();
+        let before = self.editors.len();
         self.editors
             .retain(|editor| !path_is_under(&editor.path, path));
-        self.active_editor = self.active_editor.min(self.editors.len().saturating_sub(1));
+        if self.editors.len() != before {
+            self.active_editor = self
+                .active_editor
+                .saturating_sub(removed_before)
+                .min(self.editors.len().saturating_sub(1));
+        }
     }
 
     pub(super) fn undo_file_operation(&mut self, cx: &mut Context<Self>) {
@@ -1885,6 +1949,25 @@ impl CobDeckApp {
         }
     }
 
+    /// Editors under `path` with unsaved changes. Deleting the file (or a
+    /// directory containing it) would destroy the only copy, so the delete is
+    /// refused until the user saves or closes them.
+    pub(super) fn dirty_editors_under(&self, path: &str) -> Vec<String> {
+        self.editors
+            .iter()
+            .filter(|editor| {
+                let target = editor.save_path.as_deref().unwrap_or(&editor.path);
+                editor.dirty() && path_is_under(target, path)
+            })
+            .map(|editor| {
+                editor
+                    .save_path
+                    .clone()
+                    .unwrap_or_else(|| editor.path.clone())
+            })
+            .collect()
+    }
+
     pub(super) fn commit_file_dialog(&mut self, cx: &mut Context<Self>) {
         let Some(dialog) = self.file_dialog.as_ref() else {
             return;
@@ -1895,6 +1978,20 @@ impl CobDeckApp {
         let path = dialog.path.clone();
         let remote = dialog.remote;
         let parent = parent_path(&path);
+        let dirty = self.dirty_editors_under(&path);
+        if !dirty.is_empty() {
+            self.file_error = Some(format!(
+                "{} {}",
+                self.tr(
+                    "Save or close these files before deleting:",
+                    "删除前请先保存或关闭这些文件："
+                ),
+                dirty.join(", ")
+            ));
+            self.file_dialog = None;
+            cx.notify();
+            return;
+        }
 
         if remote {
             let Some(fs) = self.active_remote() else {

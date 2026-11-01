@@ -340,6 +340,18 @@ impl russh_sftp::server::Handler for TempFs {
     }
 }
 
+/// Create a file symlink, or report that the host refuses symlinks.
+fn symlink_file(source: &Path, link: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(source, link).is_ok()
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(source, link).is_ok()
+    }
+}
+
 fn temp_root() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("hello.txt"), "hello remote\n").unwrap();
@@ -386,7 +398,6 @@ async fn sftp_list_read_write_rename_delete() {
         accept_unknown_host_key: true,
         known_hosts_path: Some(dir.path().join("known_hosts")),
         known_hosts_fallback_path: None,
-        start_dir: None,
     })
     .await
     .expect("ssh connect");
@@ -440,6 +451,7 @@ async fn sftp_list_read_write_rename_delete() {
         cob_fs::TextEncoding::Utf8Bom,
         cob_fs::LineEnding::Crlf,
         None,
+        false,
     )
     .await
     .expect("write encoded");
@@ -455,12 +467,107 @@ async fn sftp_list_read_write_rename_delete() {
             cob_fs::TextEncoding::Utf8Bom,
             cob_fs::LineEnding::Lf,
             Some("wrong-etag"),
+            false,
         )
         .await;
     assert!(matches!(
         stale,
         Err(cob_remote::RemoteFsError::Conflict { .. })
     ));
+
+    // A change that keeps the byte count (and usually lands in the same
+    // second) must still be detected: the etag hashes the content.
+    let before = fs.read_file("hello.txt").await.expect("read before");
+    fs.write_file("hello.txt", b"hello remoteX\n")
+        .await
+        .expect("same-length write");
+    let same_length = fs
+        .write_file_encoded(
+            "hello.txt",
+            "other\n",
+            cob_fs::TextEncoding::Utf8,
+            cob_fs::LineEnding::Lf,
+            Some(&before.etag),
+            false,
+        )
+        .await;
+    assert!(
+        matches!(same_length, Err(cob_remote::RemoteFsError::Conflict { .. })),
+        "a same-length edit was not detected: {same_length:?}"
+    );
+
+    // Force ignores the stale etag and replaces the file.
+    fs.write_file_encoded(
+        "bom.txt",
+        "forced\n",
+        cob_fs::TextEncoding::Utf8Bom,
+        cob_fs::LineEnding::Lf,
+        Some("wrong-etag"),
+        true,
+    )
+    .await
+    .expect("forced write");
+    assert_eq!(fs.read_file("bom.txt").await.unwrap().text, "forced\n");
+
+    // A save with the current etag replaces the content and keeps the file.
+    let etag = fs.read_file("bom.txt").await.unwrap().etag;
+    fs.write_file_encoded(
+        "bom.txt",
+        "second\n",
+        cob_fs::TextEncoding::Utf8Bom,
+        cob_fs::LineEnding::Lf,
+        Some(&etag),
+        false,
+    )
+    .await
+    .expect("save with etag");
+    assert_eq!(fs.read_file("bom.txt").await.unwrap().text, "second\n");
+
+    // Mutations never follow a symlink: deleting or moving the link leaves the
+    // target alone, and copying a link is refused.
+    if symlink_file(
+        &root.path().join("hello.txt"),
+        &root.path().join("link.txt"),
+    ) {
+        fs.delete_file("link.txt").await.expect("delete link");
+        assert!(fs::symlink_metadata(root.path().join("link.txt")).is_err());
+        assert_eq!(
+            fs::read_to_string(root.path().join("hello.txt")).unwrap(),
+            "hello remote\n"
+        );
+
+        assert!(symlink_file(
+            &root.path().join("hello.txt"),
+            &root.path().join("link.txt")
+        ));
+        fs.rename("link.txt", "moved.txt")
+            .await
+            .expect("rename link");
+        assert!(
+            fs::symlink_metadata(root.path().join("moved.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::symlink_metadata(root.path().join("hello.txt"))
+                .unwrap()
+                .file_type()
+                .is_file(),
+            true
+        );
+
+        assert!(fs.copy("moved.txt", "copied.txt").await.is_err());
+        assert!(fs::symlink_metadata(root.path().join("copied.txt")).is_err());
+    }
+
+    // The cached subsystem is released on shutdown, and no new channel can be
+    // opened on a closed connection (the cache used to hand out a dead one).
+    session.control.shutdown().await;
+    assert!(
+        session.control.sftp().await.is_err(),
+        "a closed connection must not serve the cached SFTP session"
+    );
 
     let _ = Path::new("");
     let _ = session.terminal;

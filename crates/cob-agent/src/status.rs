@@ -426,7 +426,13 @@ impl StatusTracker {
         };
         self.status_since_ms = now_ms;
         self.waiting = false;
+        // The screen evidence described a live process; keeping it would make
+        // "explain state" show a working or blocked agent that is gone.
         self.diagnostics.reason = StatusReason::Exited;
+        self.diagnostics.screen_rule = None;
+        self.diagnostics.visible_idle = false;
+        self.diagnostics.visible_blocker = false;
+        self.diagnostics.visible_working = false;
         self.diagnostics.integration = None;
         self.diagnostics.integration_age_ms = None;
     }
@@ -447,6 +453,13 @@ impl StatusTracker {
         source: Option<AgentSource>,
     ) -> MetaChange {
         let changed = self.agent != agent;
+        if !changed {
+            // The process watcher reports the same agent every poll; wiping
+            // the screen evidence each time made a blocked prompt flicker
+            // back to idle and re-fired metadata events for nothing.
+            self.agent_source = source;
+            return MetaChange::default();
+        }
         self.screen_profile = agent
             .as_ref()
             .is_some_and(|agent| detect::has_profile(&agent.id));
@@ -1087,6 +1100,60 @@ mod tests {
         tracker.feed(b"hello\n", 10);
         tracker.exit(None, 200, true);
         assert_eq!(tracker.snapshot().status, SessionStatus::Exited);
+    }
+
+    #[test]
+    fn exit_clears_the_screen_evidence() {
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.set_agent(Some(claude_agent()), None);
+        tracker.feed(b"booting", 1000);
+        tracker.observe_screen(
+            &screen(&[
+                "Do you want to proceed?",
+                "❯ 1. Yes",
+                "  2. No",
+                "esc to cancel · tab to amend",
+            ]),
+            1100,
+        );
+        assert_eq!(tracker.snapshot().status, SessionStatus::Blocked);
+
+        tracker.exit(Some(0), 1200, false);
+        let meta = tracker.snapshot();
+        assert_eq!(meta.status, SessionStatus::Exited);
+        assert!(!meta.diagnostics.visible_blocker);
+        assert!(!meta.diagnostics.visible_working);
+        assert!(!meta.diagnostics.visible_idle);
+        assert!(meta.diagnostics.screen_rule.is_none());
+        assert_eq!(meta.diagnostics.reason, StatusReason::Exited);
+    }
+
+    #[test]
+    fn repeating_the_same_agent_keeps_the_screen_state() {
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.set_agent(Some(claude_agent()), None);
+        tracker.feed(b"booting", 1000);
+        tracker.observe_screen(
+            &screen(&[
+                "Do you want to proceed?",
+                "❯ 1. Yes",
+                "  2. No",
+                "esc to cancel · tab to amend",
+            ]),
+            1100,
+        );
+        let before = tracker.snapshot();
+        assert_eq!(before.status, SessionStatus::Blocked);
+
+        // The process watcher re-reports the same agent on every poll.
+        tracker.set_agent(Some(claude_agent()), None);
+        let after = tracker.snapshot();
+        assert_eq!(after.status, before.status);
+        assert_eq!(
+            after.diagnostics.screen_rule,
+            before.diagnostics.screen_rule
+        );
+        assert!(after.diagnostics.visible_blocker);
     }
 
     #[test]

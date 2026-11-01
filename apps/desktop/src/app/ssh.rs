@@ -110,14 +110,22 @@ impl CobDeckApp {
         }
         let host = self.ssh.host.read(cx).value().trim().to_string();
         let user = self.ssh.user.read(cx).value().trim().to_string();
-        let port = self
-            .ssh
-            .port
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<u16>()
-            .unwrap_or(22);
+        // An unparsable port used to fall back to 22 silently, connecting to
+        // the wrong server while the form showed something else.
+        let port = match self.ssh.port.read(cx).value().trim().parse::<u16>() {
+            Ok(port) if port > 0 => port,
+            _ => {
+                self.ssh.error = Some(
+                    self.tr(
+                        "Port must be a number between 1 and 65535.",
+                        "端口必须是 1 到 65535 之间的数字。",
+                    )
+                    .to_string(),
+                );
+                cx.notify();
+                return;
+            }
+        };
         if host.is_empty() || user.is_empty() {
             self.ssh.error = Some("Host and user are required.".to_string());
             cx.notify();
@@ -169,18 +177,33 @@ impl CobDeckApp {
             accept_unknown_host_key: self.ssh.trust_new,
             known_hosts_path: None,
             known_hosts_fallback_path: Some(self.known_hosts_fallback.clone()),
-            start_dir: None,
         };
         let config_for_save = config.clone();
         self.ssh.busy = true;
         self.ssh.error = None;
+        let generation = self.ssh.generation;
         cx.notify();
 
+        let timeout_message = self
+            .tr(
+                "The connection timed out after 20 seconds.",
+                "连接在 20 秒后超时。",
+            )
+            .to_string();
         let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
-            let result = cob_ssh::connect_session(config)
-                .await
-                .map_err(|error| format!("{error:#}"));
+            // A black-holed host or a stalled authentication used to keep the
+            // form busy forever; every step already renders, so nothing else
+            // bounds the total time.
+            let result = match tokio::time::timeout(
+                Duration::from_secs(20),
+                cob_ssh::connect_session(config),
+            )
+            .await
+            {
+                Ok(result) => result.map_err(|error| format!("{error:#}")),
+                Err(_) => Err(timeout_message),
+            };
             let _ = tx.send(result).await;
         });
 
@@ -188,6 +211,14 @@ impl CobDeckApp {
             let Ok(result) = rx.recv().await else {
                 return;
             };
+            // Dropping the session closes it; nothing opens a window once the
+            // form was cancelled.
+            if this
+                .update(cx, |this, _| this.ssh.generation != generation)
+                .unwrap_or(true)
+            {
+                return;
+            }
             let session = match result {
                 Ok(session) => session,
                 Err(error) => {
@@ -205,17 +236,22 @@ impl CobDeckApp {
             // must run on the process runtime; awaiting it directly on GPUI's
             // foreground executor panics with "there is no reactor running".
             let control = session.control.clone();
-            let (pwd_tx, pwd_rx) = async_channel::bounded(1);
+            let shell_control = control.clone();
+            let (probe_tx, probe_rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {
-                let pwd = control
-                    .exec("pwd", Duration::from_secs(6), 4096)
-                    .await
+                // Independent execs: run them concurrently so the window opens
+                // after one round trip instead of two.
+                let (pwd_output, shell) = tokio::join!(
+                    control.exec("pwd", Duration::from_secs(6), 4096),
+                    super::remote::probe_remote_shell(&shell_control),
+                );
+                let pwd = pwd_output
                     .ok()
                     .map(|output| output.stdout_text().trim().to_string())
                     .filter(|pwd| pwd.starts_with('/'));
-                let _ = pwd_tx.send(pwd).await;
+                let _ = probe_tx.send((pwd, shell)).await;
             });
-            let pwd = pwd_rx.recv().await.ok().flatten();
+            let (pwd, shell) = probe_rx.recv().await.unwrap_or((None, "sh".to_string()));
             let Some(pwd) = pwd else {
                 session.terminal.kill();
                 let _ = this.update(cx, |this, cx| {
@@ -227,8 +263,14 @@ impl CobDeckApp {
             };
             let _ = this.update(cx, |this, cx| {
                 this.ssh.busy = false;
+                // The probing above also takes time; the form may have been
+                // cancelled in the meantime.
+                if this.ssh.generation != generation {
+                    session.terminal.kill();
+                    return;
+                }
                 this.remember_connected_ssh(&config_for_save, ip.as_deref());
-                match this.open_remote_window(cx, session, config_for_save.clone(), pwd, false) {
+                match this.open_remote_window(cx, session, config_for_save.clone(), pwd, shell) {
                     Ok(()) => {
                         this.close_ssh(cx);
                     }
@@ -392,11 +434,17 @@ impl CobDeckApp {
         self.remote_agents_scanning = true;
         self.remote_agents_root = root;
         let registry = resolve_registry(&self.settings.agents, &self.settings.disabled_agents);
-        let bins = registry
-            .iter()
-            .map(|agent| shq(&agent.definition.bin))
-            .collect::<Vec<_>>()
-            .join(" ");
+        // Probe aliases too, so a CLI installed under a renamed binary
+        // (`kiro` for `kiro-cli`) is reported as installed on both sides.
+        let mut probe: Vec<&str> = Vec::new();
+        for agent in &registry {
+            for bin in searchable_bins(&agent.definition) {
+                if !probe.contains(&bin) {
+                    probe.push(bin);
+                }
+            }
+        }
+        let bins = probe.into_iter().map(shq).collect::<Vec<_>>().join(" ");
         let script = format!(
             "for b in {bins}; do p=$(command -v \"$b\" 2>/dev/null) || p=\"\"; printf '%s\\t%s\\n' \"$b\" \"$p\"; done"
         );
@@ -430,7 +478,9 @@ impl CobDeckApp {
                 this.remote_agents = registry
                     .iter()
                     .map(|agent| {
-                        let path = paths.get(&agent.definition.bin).cloned();
+                        let path = searchable_bins(&agent.definition)
+                            .into_iter()
+                            .find_map(|bin| paths.get(bin).cloned());
                         let installed = path.is_some();
                         AgentView {
                             agent: agent.clone(),
@@ -705,7 +755,7 @@ impl CobDeckApp {
     }
 
     /// VS Code's remote host picker: saved hosts first, then "Connect to
-    /// Host…". In a remote window it also offers the folder picker.
+    /// Host…". In a remote window it also offers a separate local window.
     pub(super) fn ssh_picker_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut sessions = self.connections.saved_sessions().to_vec();
         sessions.sort_by(|left, right| {
@@ -719,7 +769,7 @@ impl CobDeckApp {
         if self.is_remote() {
             rows.push(
                 div()
-                    .id("ssh-picker-folder")
+                    .id("ssh-picker-local-window")
                     .px_2()
                     .py_2()
                     .rounded_md()
@@ -728,15 +778,18 @@ impl CobDeckApp {
                     .gap_3()
                     .cursor_pointer()
                     .hover(|style| style.bg(rgba(theme::hover())))
-                    .on_click(cx.listener(|this, _event, window, cx| {
+                    .on_click(cx.listener(|this, _event, _window, cx| {
                         this.close_ssh_picker(cx);
-                        this.open_workspace_modal(window, cx);
+                        if let Err(error) = this.open_local_window(cx) {
+                            this.error = Some(error);
+                        }
+                        cx.notify();
                     }))
                     .child(
                         div()
                             .w(px(18.0))
                             .text_color(rgba(theme::accent()))
-                            .child("▤"),
+                            .child("▣"),
                     )
                     .child(
                         div()
@@ -748,11 +801,17 @@ impl CobDeckApp {
                                 div()
                                     .text_sm()
                                     .text_color(rgba(theme::text()))
-                                    .child(self.tr("Open Remote Folder…", "打开远程目录…")),
+                                    .child(self.tr("Open Local Window…", "打开本地窗口…")),
                             )
-                            .child(div().text_xs().text_color(rgba(theme::dim())).child(
-                                self.tr("Browse folders on this host", "浏览此主机上的目录"),
-                            )),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(theme::dim()))
+                                    .child(self.tr(
+                                        "A separate local window, independent of this SSH host",
+                                        "一个独立的本地窗口，与该 SSH 主机互不影响",
+                                    )),
+                            ),
                     )
                     .into_any_element(),
             );
@@ -1020,98 +1079,41 @@ impl CobDeckApp {
             return div().into_any_element();
         };
         let label = session.display_label();
-        div()
-            .absolute()
-            .occlude()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(theme::overlay())
-            .child(
+        self.confirm_dialog(
+            cx,
+            460.0,
+            vec![
                 div()
-                    .w(px(460.0))
-                    .rounded_lg()
-                    .bg(rgba(theme::panel()))
-                    .border_1()
-                    .border_color(rgba(theme::border_strong()))
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgba(theme::text()))
-                            .child(self.tr("Delete SSH session", "删除 SSH 会话")),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgba(theme::text_secondary()))
-                            .child(match self.settings.language {
-                                Language::En => format!("Remove \"{label}\"?"),
-                                Language::Zh => format!("要删除“{label}”吗？"),
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(theme::muted()))
-                            .child(self.tr(
-                                "The saved password or key passphrase will be deleted. The key file itself is not touched.",
-                                "已保存的密码或私钥口令会一并删除；私钥文件本身不会被删除。",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("ssh-delete-cancel")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgba(theme::input_bg()))
-                                    .border_1()
-                                    .border_color(rgba(theme::border_soft()))
-                                    .text_sm()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(theme::hover_strong())))
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.cancel_delete_saved_ssh(cx);
-                                    }))
-                                    .child(self.tr("Cancel", "取消")),
-                            )
-                            .child(
-                                div()
-                                    .id("ssh-delete-confirm")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgba(theme::danger_bg()))
-                                    .border_1()
-                                    .border_color(rgba(theme::danger_border()))
-                                    .text_sm()
-                                    .text_color(rgba(theme::danger_text()))
-                                    .cursor_pointer()
-                                    .hover(|style| {
-                                        style
-                                            .bg(rgba(theme::danger()))
-                                            .text_color(rgba(theme::bg()))
-                                    })
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.confirm_delete_saved_ssh(cx);
-                                    }))
-                                    .child(self.tr("Delete", "删除")),
-                            ),
-                    ),
-            )
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgba(theme::text()))
+                    .child(self.tr("Delete SSH session", "删除 SSH 会话"))
+                    .into_any_element(),
+                div()
+                    .text_sm()
+                    .text_color(rgba(theme::text_secondary()))
+                    .child(match self.settings.language {
+                        Language::En => format!("Remove \"{label}\"?"),
+                        Language::Zh => format!("要删除“{label}”吗？"),
+                    })
+                    .into_any_element(),
+                div()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(self.tr(
+                        "The saved password or key passphrase will be deleted. The key file itself is not touched.",
+                        "已保存的密码或私钥口令会一并删除；私钥文件本身不会被删除。",
+                    ))
+                    .into_any_element(),
+            ],
+            "ssh-delete-cancel",
+            self.tr("Cancel", "取消"),
+            |this, _event, _window, cx| this.cancel_delete_saved_ssh(cx),
+            "ssh-delete-confirm",
+            self.tr("Delete", "删除"),
+            true,
+            |this, _event, _window, cx| this.confirm_delete_saved_ssh(cx),
+        )
             .into_any_element()
     }
 }

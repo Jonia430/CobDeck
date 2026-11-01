@@ -356,6 +356,7 @@ impl CobDeckApp {
                         return;
                     }
                 };
+                let mut working_meta = None;
                 let new = if staged {
                     let new_spec = format!(":{path}");
                     let new_command =
@@ -396,6 +397,16 @@ impl CobDeckApp {
                         Some(fs) => match fs.read_file(&path).await {
                             Ok(file) => {
                                 let truncated = file.bytes.len() > 2 * 1024 * 1024;
+                                // Keep the real encoding, line ending and etag
+                                // so saving the diff does not rewrite the file
+                                // as UTF-8/LF or skip the conflict check.
+                                working_meta = Some(RemoteWorkingMeta {
+                                    encoding: file.encoding,
+                                    eol: file.eol,
+                                    etag: file.etag.clone(),
+                                    mtime: file.mtime,
+                                    size: file.size,
+                                });
                                 (Some(file.bytes), truncated)
                             }
                             Err(RemoteFsError::NotFound(_)) => (None, false),
@@ -417,7 +428,7 @@ impl CobDeckApp {
                     new.0.as_deref(),
                     truncated,
                 );
-                let _ = tx.send(Ok(diff)).await;
+                let _ = tx.send(Ok((diff, working_meta))).await;
             });
             cx.spawn(async move |this, cx| {
                 let Ok(result) = rx.recv().await else {
@@ -425,7 +436,7 @@ impl CobDeckApp {
                 };
                 let _ = this.update(cx, |this, cx| {
                     match result {
-                        Ok(diff) => {
+                        Ok((diff, working_meta)) => {
                             // Keep an emptied diff open when its last revert can
                             // still be undone, so the undo action stays reachable.
                             let keep_for_undo = this
@@ -438,9 +449,10 @@ impl CobDeckApp {
                                 return;
                             }
                             let repo_root = PathBuf::from(&remote.root);
-                            let working = remote_fs_for_update
-                                .as_ref()
-                                .and_then(|fs| remote_diff_working(&diff, fs));
+                            let working = match (remote_fs_for_update.as_ref(), working_meta) {
+                                (Some(fs), Some(meta)) => remote_diff_working(&diff, fs, meta),
+                                _ => None,
+                            };
                             this.set_active_file(
                                 OpenFile::from_file_diff(
                                     diff,
@@ -1330,8 +1342,13 @@ impl CobDeckApp {
         if file.binary || file.read_only {
             return true;
         }
-        let (key, path, text, etag, remote, encoding, eol) = (
-            file.path.clone(),
+        // A remote write is already in flight; starting a second one would let
+        // two results race over the same buffer.
+        if file.saving {
+            return false;
+        }
+        let (id, path, text, etag, remote, encoding, eol) = (
+            file.id,
             file.save_path.clone().unwrap_or_else(|| file.path.clone()),
             file.text.clone(),
             file.etag.clone(),
@@ -1341,14 +1358,15 @@ impl CobDeckApp {
         );
         if let Some(remote) = remote {
             let saved_text = text.clone();
-            let path_for_update = key;
+            if let Some(file) = self.editors.iter_mut().find(|file| file.id == id) {
+                file.saving = true;
+            }
             let (tx, rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {
                 let expected = (!etag.is_empty()).then_some(etag.as_str());
                 let result = remote
-                    .write_file_encoded(&path, &text, encoding, eol, expected)
-                    .await
-                    .map_err(|error| error.to_string());
+                    .write_file_encoded(&path, &text, encoding, eol, expected, force)
+                    .await;
                 let _ = tx.send(result).await;
             });
             cx.spawn(async move |this, cx| {
@@ -1356,37 +1374,61 @@ impl CobDeckApp {
                     return;
                 };
                 let _ = this.update(cx, |this, cx| {
-                    let saved = if let Some(file) = this
-                        .editors
-                        .iter_mut()
-                        .find(|file| file.path == path_for_update)
-                    {
-                        match result {
-                            Ok(etag) => {
-                                file.original = saved_text.clone();
-                                file.size = saved_text.len() as u64;
-                                file.etag = etag;
-                                file.error = None;
-                                file.conflict = None;
-                                file.external_change = None;
-                                true
-                            }
-                            Err(error) => {
-                                file.error = Some(error);
-                                false
-                            }
+                    // Match by tab id: by the time the write lands the tab may
+                    // be gone, and the same path may be open in a new tab that
+                    // must not inherit this result.
+                    let Some(position) = this.editors.iter().position(|file| file.id == id) else {
+                        return;
+                    };
+                    let saved = match result {
+                        Ok(etag) => {
+                            let file = &mut this.editors[position];
+                            file.saving = false;
+                            file.original = saved_text.clone();
+                            file.size = saved_text.len() as u64;
+                            file.etag = etag;
+                            file.error = None;
+                            file.conflict = None;
+                            file.external_change = None;
+                            true
                         }
-                    } else {
-                        false
+                        Err(RemoteFsError::Conflict {
+                            current_etag,
+                            mtime,
+                            size,
+                        }) => {
+                            let file = &mut this.editors[position];
+                            file.saving = false;
+                            file.close_after_save = false;
+                            file.conflict = Some(ConflictState {
+                                current_etag,
+                                mtime,
+                                size,
+                            });
+                            false
+                        }
+                        Err(error) => {
+                            let file = &mut this.editors[position];
+                            file.saving = false;
+                            file.close_after_save = false;
+                            file.error = Some(error.to_string());
+                            false
+                        }
                     };
                     if saved {
                         this.schedule_git_refresh(cx);
+                        // The user asked to close while the write was in
+                        // flight; now that it landed the tab can go.
+                        if this.editors[position].close_after_save {
+                            this.close_editor_at(position, cx);
+                        }
                     }
                     cx.notify();
                 });
             })
             .detach();
-            return true;
+            // Not saved yet: closing the tab must wait for the callback.
+            return false;
         }
         let result = match self.fs.as_ref() {
             Some(fs) => fs.write_file_encoded(
@@ -1399,7 +1441,7 @@ impl CobDeckApp {
             ),
             None => return false,
         };
-        let Some(file) = self.editors.iter_mut().find(|file| file.path == key) else {
+        let Some(file) = self.editors.iter_mut().find(|file| file.id == id) else {
             return false;
         };
         let saved = match result {
@@ -1614,6 +1656,7 @@ impl CobDeckApp {
     pub(super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.find.open = false;
         self.find.matches.clear();
+        self.find.error = None;
         self.find.index = None;
         self.find.signature = None;
         window.focus(&self.editor_focus);
@@ -1634,6 +1677,7 @@ impl CobDeckApp {
         let preserve_case = self.find.preserve_case;
         let Some(file) = self.active_file() else {
             self.find.matches.clear();
+            self.find.error = None;
             self.find.index = None;
             self.find.signature = None;
             return;
@@ -1661,6 +1705,9 @@ impl CobDeckApp {
         });
         let text = file.text.clone();
         let cursor = file.cursor;
+        // An invalid pattern produces no matches; the bar must say so instead
+        // of reporting "no results".
+        self.find.error = find::query_error(&query, regex, whole_word);
         let matches = find::find_matches(&text, &query, case_sensitive, whole_word, regex);
         self.find.index = if matches.is_empty() {
             None
@@ -1891,6 +1938,8 @@ impl CobDeckApp {
         let query = self.find.query.read(cx).value().to_string();
         let count = if query.is_empty() {
             String::new()
+        } else if let Some(error) = &self.find.error {
+            format!("{}: {error}", self.tr("Invalid pattern", "正则无效"))
         } else if total == 0 {
             self.tr("No results", "无结果").to_string()
         } else {
@@ -3282,19 +3331,7 @@ impl CobDeckApp {
                                 .text_xs()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _event, _window, cx| {
-                                    if let Some(path) =
-                                        this.active_file().map(|file| file.path.clone())
-                                    {
-                                        if let Some(fs) = this.fs.as_ref() {
-                                            if let Ok(content) = fs.read_file(&path) {
-                                                this.set_active_file(
-                                                    OpenFile::from_content(content),
-                                                    false,
-                                                    cx,
-                                                );
-                                            }
-                                        }
-                                    }
+                                    this.reload_active_file(cx);
                                     cx.notify();
                                 }))
                                 .child(self.tr("Reload", "重新加载")),
@@ -4768,17 +4805,87 @@ impl CobDeckApp {
         });
     }
 
+    /// Discard the buffer and load the file again from disk (the conflict
+    /// banner's Reload). Diff tabs rebuild from git so the diff stays a diff,
+    /// and remote tabs go through SFTP instead of the local filesystem.
+    pub(super) fn reload_active_file(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        let path = file.path.clone();
+        let target = file.save_path.clone().unwrap_or_else(|| path.clone());
+        let diff = file.diff.as_ref().map(|view| view.borrow().diff.staged);
+        if let Some(staged) = diff {
+            let orig = self
+                .active_file()
+                .and_then(|file| file.diff.as_ref())
+                .and_then(|view| view.borrow().orig_path.clone());
+            self.load_diff(&target, orig.as_deref(), staged, None, cx);
+            return;
+        }
+        let remote = file.remote.clone();
+        let Some(remote) = remote else {
+            if let Some(fs) = self.fs.as_ref()
+                && let Ok(content) = fs.read_file(&target)
+            {
+                self.set_active_file(OpenFile::from_content(content), false, cx);
+            }
+            return;
+        };
+        let (tx, rx) = async_channel::bounded(1);
+        let read = remote.clone();
+        let target_for_task = target.clone();
+        runtime::runtime().spawn(async move {
+            let _ = tx.send(read.read_file(&target_for_task).await).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let Some(index) = this.editors.iter().position(|file| file.path == path) else {
+                    return;
+                };
+                match result {
+                    Ok(content) => {
+                        let mut reloaded = OpenFile::from_remote(content, remote);
+                        reloaded.version = this.editors[index].version.wrapping_add(1);
+                        this.editors[index] = reloaded;
+                        this.refresh_diff_models(cx);
+                    }
+                    Err(error) => {
+                        this.editors[index].error = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn close_editor_at(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= self.editors.len() {
             return;
         }
         if self.editors[index].dirty() && !self.save_file_at(index, false, cx) {
+            // A remote write may still be in flight. Remember the request and
+            // close from the completion callback: removing the tab now would
+            // lose the buffer if that write fails.
+            if self.editors[index].saving {
+                self.editors[index].close_after_save = true;
+            }
             self.active_editor = index;
             cx.notify();
             return;
         }
         self.editors.remove(index);
-        self.active_editor = self.active_editor.min(self.editors.len().saturating_sub(1));
+        // Closing a tab before the active one shifts every later index down.
+        // Clamping alone selected the wrong tab after that.
+        self.active_editor = if self.active_editor > index {
+            self.active_editor - 1
+        } else {
+            self.active_editor.min(self.editors.len().saturating_sub(1))
+        };
         if self.editors.is_empty() {
             self.editor_fullscreen = false;
             // Closing the last file returns the keyboard to the terminal, the

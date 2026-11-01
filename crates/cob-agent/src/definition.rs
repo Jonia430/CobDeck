@@ -403,7 +403,6 @@ pub enum AgentSource {
 pub struct RegistryAgent {
     pub definition: AgentDefinition,
     pub builtin: bool,
-    pub demo: bool,
     pub overridden: bool,
     pub source: AgentSource,
     pub enabled: bool,
@@ -462,15 +461,16 @@ fn catalog_entry(
         .with_color(color)
 }
 
-/// Built-in catalog. Users can disable entries or override display/args/env.
+/// Built-in catalog, aligned with the agents Herdr recognizes
+/// (`herdr.dev/docs/agents`). Users can disable entries or override
+/// display/args/env; the bundled demo binary is deliberately not listed.
 pub fn builtin_catalog() -> Vec<AgentDefinition> {
-    let demo_name = format!("{} Demo", cob_brand::NAME);
     vec![
         catalog_entry(
             "claude",
             "Claude Code",
             "claude",
-            &["claude", "claude-code", "@anthropic-ai/claude-code"],
+            &["claude", "claude-code"],
             "Anthropic 的终端编程 Agent",
             "#d97757",
         ),
@@ -478,58 +478,90 @@ pub fn builtin_catalog() -> Vec<AgentDefinition> {
             "codex",
             "Codex",
             "codex",
-            &["codex", "@openai/codex"],
+            &["codex"],
             "OpenAI Codex CLI",
             "#9ae6b4",
         ),
         catalog_entry(
-            "aider",
-            "Aider",
-            "aider",
-            &["aider", "aider-chat"],
-            "Aider 结对编程 Agent",
-            "#8bd49c",
+            "copilot",
+            "GitHub Copilot CLI",
+            "copilot",
+            &["copilot", "github-copilot", "ghcs"],
+            "GitHub 官方命令行 Agent",
+            "#a5b4fc",
         ),
         catalog_entry(
-            "gemini",
-            "Gemini CLI",
-            "gemini",
-            &["gemini", "@google/gemini-cli"],
-            "Google Gemini 命令行 Agent",
-            "#7cc4ff",
+            "cursor",
+            "Cursor Agent CLI",
+            "cursor-agent",
+            &["cursor-agent"],
+            "Cursor 的命令行 Agent",
+            "#7de0ff",
         ),
         catalog_entry(
             "opencode",
             "OpenCode",
             "opencode",
-            &["opencode"],
+            &["opencode", "open-code"],
             "开源终端 Agent",
             "#c0a4ff",
         ),
+        catalog_entry("pi", "Pi", "pi", &["pi"], "Pi 终端编程 Agent", "#c084fc"),
         catalog_entry(
-            "crush",
-            "Crush",
-            "crush",
-            &["crush"],
-            "Charm 的终端 Agent",
-            "#f0b866",
+            "omp",
+            "OMP",
+            "omp",
+            &["omp"],
+            "oh-my-pi 终端 Agent",
+            "#f59e0b",
         ),
         catalog_entry(
-            "cursor-agent",
-            "Cursor Agent",
-            "cursor-agent",
-            &["cursor-agent"],
-            "Cursor CLI Agent",
-            "#7de0ff",
+            "droid",
+            "Droid",
+            "droid",
+            &["droid"],
+            "Factory Droid 命令行 Agent",
+            "#4ade80",
         ),
-        catalog_entry("amp", "Amp", "amp", &["amp"], "Sourcegraph Amp", "#ff9b9b"),
         catalog_entry(
-            "goose",
-            "Goose",
-            "goose",
-            &["goose"],
-            "Block 的本地 Agent",
-            "#a9e6b8",
+            "devin",
+            "Devin CLI",
+            "devin",
+            &["devin", "devin-cli"],
+            "Devin 命令行 Agent",
+            "#60a5fa",
+        ),
+        catalog_entry(
+            "kimi",
+            "Kimi Code CLI",
+            "kimi",
+            &["kimi", "kimi-code"],
+            "Moonshot Kimi 命令行 Agent",
+            "#f472b6",
+        ),
+        catalog_entry(
+            "kilo",
+            "Kilo Code CLI",
+            "kilo",
+            &["kilo", "kilo-code"],
+            "Kilo Code 命令行 Agent",
+            "#34d399",
+        ),
+        catalog_entry(
+            "hermes",
+            "Hermes Agent",
+            "hermes",
+            &["hermes", "hermes-agent"],
+            "Hermes 终端 Agent",
+            "#fbbf24",
+        ),
+        catalog_entry(
+            "qoder",
+            "Qoder CLI",
+            "qodercli",
+            &["qodercli", "qoder", "qoderclicn", "qodercn"],
+            "Qoder 命令行 Agent",
+            "#38bdf8",
         ),
         catalog_entry(
             "qwen",
@@ -540,28 +572,108 @@ pub fn builtin_catalog() -> Vec<AgentDefinition> {
             "#7aa2f7",
         ),
         catalog_entry(
-            "copilot",
-            "GitHub Copilot CLI",
-            "copilot",
-            &["copilot", "github-copilot-cli", "@github/copilot"],
-            "GitHub 官方命令行 Agent",
-            "#a5b4fc",
+            "letta",
+            "Letta Code",
+            "letta",
+            &["letta", "letta-code"],
+            "Letta 命令行 Agent",
+            "#94a3b8",
         ),
         catalog_entry(
-            "openhands",
-            "OpenHands",
-            "openhands",
-            &["openhands"],
-            "开源自主编程 Agent",
-            "#fca5a5",
+            "mastracode",
+            "MastraCode",
+            "mastracode",
+            &["mastracode"],
+            "MastraCode 终端 Agent",
+            "#f87171",
         ),
         catalog_entry(
-            cob_brand::DEMO_AGENT,
-            &demo_name,
-            cob_brand::DEMO_AGENT,
-            &[cob_brand::DEMO_AGENT, "demo-agent"],
-            "仓库内置的脚本化演示 Agent，不调用模型",
+            "grok",
+            "Grok CLI",
+            "grok",
+            &["grok", "grok-build"],
+            "xAI Grok 命令行 Agent",
+            "#e5e7eb",
+        ),
+        catalog_entry(
+            "antigravity",
+            "Antigravity CLI",
+            "agy",
+            &["agy", "antigravity", "antigravity-cli"],
+            "Google Antigravity 命令行 Agent",
+            "#a78bfa",
+        ),
+        catalog_entry(
+            "amp",
+            "Amp",
+            "amp",
+            &["amp", "amp-local"],
+            "Sourcegraph Amp",
+            "#ff9b9b",
+        ),
+        catalog_entry(
+            "kiro",
+            "Kiro CLI",
+            "kiro-cli",
+            &["kiro-cli", "kiro"],
+            "Amazon Kiro 命令行 Agent",
+            "#fb923c",
+        ),
+        catalog_entry(
+            "maki",
+            "Maki",
+            "maki",
+            &["maki"],
+            "Maki 终端 Agent",
+            "#facc15",
+        ),
+        catalog_entry(
+            "gemini",
+            "Gemini CLI",
+            "gemini",
+            &["gemini"],
+            "Google Gemini 命令行 Agent",
+            "#7cc4ff",
+        ),
+        catalog_entry(
+            "cline",
+            "Cline",
+            "cline",
+            &["cline"],
+            "Cline 命令行 Agent",
+            "#22d3ee",
+        ),
+        catalog_entry(
+            "command-code",
+            "Command Code",
+            "command-code",
+            &["command-code", "cmdc"],
+            "Command Code 终端 Agent",
             "#c8f56a",
+        ),
+        catalog_entry(
+            "crush",
+            "Crush",
+            "crush",
+            &["crush"],
+            "Charm 的终端 Agent",
+            "#f0b866",
+        ),
+        catalog_entry(
+            "muse",
+            "Muse Code",
+            "muse",
+            &["muse", "muse-code", "muse-cli"],
+            "Muse 命令行 Agent",
+            "#e879f9",
+        ),
+        catalog_entry(
+            "prime-agent",
+            "Prime Agent",
+            "prime-agent",
+            &["prime-agent"],
+            "Prime Intellect 的编程 Agent",
+            "#fda4af",
         ),
     ]
 }
@@ -580,7 +692,6 @@ pub fn resolve_registry(
             let id = definition.id.clone();
             let enabled = definition.enabled && !disabled.contains(id.as_str());
             RegistryAgent {
-                demo: id == cob_brand::DEMO_AGENT,
                 definition,
                 builtin: true,
                 overridden: false,
@@ -632,7 +743,6 @@ pub fn resolve_registry(
         registry.push(RegistryAgent {
             definition,
             builtin: false,
-            demo: false,
             overridden: false,
             source: AgentSource::User,
             enabled,
@@ -725,12 +835,52 @@ mod tests {
 
     #[test]
     fn catalog_has_expected_agents() {
-        assert_eq!(builtin_catalog().len(), 13);
+        assert_eq!(builtin_catalog().len(), 27);
         let argv = resolve_argv(
             &AgentDefinition::new("claude", "Claude", "claude")
                 .with_aliases(&["claude"])
                 .with_color("#fff"),
         );
         assert_eq!(argv, vec!["claude"]);
+    }
+
+    /// Keep the catalog aligned with `herdr.dev/docs/agents`; the bundled demo
+    /// is a development fixture, not an agent users pick from.
+    #[test]
+    fn catalog_matches_herdr_supported_agents() {
+        let catalog = builtin_catalog();
+        let ids: Vec<&str> = catalog.iter().map(|agent| agent.id.as_str()).collect();
+        for id in [
+            "claude",
+            "codex",
+            "copilot",
+            "cursor",
+            "opencode",
+            "pi",
+            "omp",
+            "droid",
+            "devin",
+            "kimi",
+            "kilo",
+            "hermes",
+            "qoder",
+            "qwen",
+            "letta",
+            "mastracode",
+            "grok",
+            "antigravity",
+            "amp",
+            "kiro",
+            "maki",
+            "gemini",
+            "cline",
+            "command-code",
+            "crush",
+            "muse",
+            "prime-agent",
+        ] {
+            assert!(ids.contains(&id), "catalog is missing {id}");
+        }
+        assert!(!ids.contains(&cob_brand::DEMO_AGENT));
     }
 }

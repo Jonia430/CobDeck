@@ -1142,6 +1142,7 @@ impl GitRepo {
     /// since the diff was loaded.
     pub fn revert_worktree_hunk(&self, diff: &FileDiff, hunk: &DiffHunk) -> Result<(), GitError> {
         check_rel(&diff.path)?;
+        self.check_escape(&diff.path)?;
         let current = self.read_worktree(&diff.path)?;
         let matches = match (&current, diff.new_exists) {
             (RawSide::Missing, false) => true,
@@ -1209,7 +1210,33 @@ impl GitRepo {
         }
     }
 
+    /// Reject a path that resolves outside the working tree. `check_rel` is a
+    /// lexical check; a symlinked directory or file inside the repository
+    /// would otherwise make `root.join(path)` read or write anywhere.
+    fn check_escape(&self, path: &str) -> Result<(), GitError> {
+        let target = self.root.join(path);
+        // Resolve the deepest existing ancestor: a path that does not exist yet
+        // cannot escape, and git will report the missing file itself.
+        let mut probe = target.as_path();
+        loop {
+            match fs::canonicalize(probe) {
+                Ok(resolved) => {
+                    if !resolved.starts_with(&self.root) {
+                        return Err(GitError(format!("unsafe git path: {path}")));
+                    }
+                    return Ok(());
+                }
+                Err(_) => match probe.parent() {
+                    Some(parent) => probe = parent,
+                    None => return Ok(()),
+                },
+            }
+        }
+    }
+
     fn read_worktree(&self, path: &str) -> Result<RawSide, GitError> {
+        check_rel(path)?;
+        self.check_escape(path)?;
         let target = self.root.join(path);
         let metadata = match fs::metadata(&target) {
             Ok(metadata) => metadata,
@@ -1750,12 +1777,16 @@ pub fn parse_status(output: &str, root: PathBuf) -> GitStatus {
                 }
             }
         } else if line.starts_with("2 ") {
-            let fields: Vec<&str> = line.splitn(9, ' ').collect();
-            if fields.len() == 9 {
-                let (path, orig) = fields[8]
+            // A rename/copy record carries one more field than a normal entry
+            // (`<X><score>`, e.g. `R100`) before the tab-separated paths.
+            // Splitting into 9 used to fold that score into the path, which
+            // then never matched anything git could stage.
+            let fields: Vec<&str> = line.splitn(10, ' ').collect();
+            if fields.len() == 10 {
+                let (path, orig) = fields[9]
                     .split_once('\t')
                     .map(|(path, orig)| (path, Some(orig.to_string())))
-                    .unwrap_or((fields[8], None));
+                    .unwrap_or((fields[9], None));
                 if let Some(file) = parse_file(
                     fields[1],
                     &unquote_status_path(path),
@@ -1990,6 +2021,10 @@ fn check_rel(path: &str) -> Result<(), GitError> {
         || path.starts_with('/')
         || path.starts_with('\\')
         || path.contains('\0')
+        // A colon covers both Windows drive-absolute paths (`C:/x`), which
+        // `Path::join` treats as a new root, and NTFS alternate data streams
+        // (`file:stream`). Workspace names already reject it.
+        || path.contains(':')
         || path.split(['/', '\\']).any(|part| part == "..")
     {
         return Err(GitError(format!("unsafe git path: {path}")));
@@ -2123,6 +2158,19 @@ mod tests {
         );
         assert_eq!(status.files.len(), 1);
         assert_eq!(status.files[0].path, "中文.txt");
+    }
+
+    #[test]
+    fn porcelain_v2_rename_keeps_both_paths() {
+        // `<X><score>` is its own field before the tab-separated paths; folding
+        // it into the path made the entry impossible to stage.
+        let status = parse_status(
+            "2 R. N... 100644 100644 100644 aaaa bbbb R100 new name.txt\told name.txt\n",
+            std::path::PathBuf::from("."),
+        );
+        assert_eq!(status.files.len(), 1);
+        assert_eq!(status.files[0].path, "new name.txt");
+        assert_eq!(status.files[0].orig_path.as_deref(), Some("old name.txt"));
     }
 
     #[test]
@@ -2288,6 +2336,46 @@ mod tests {
         assert!(check_rel("-rf").is_err());
         assert!(check_rel("/etc/passwd").is_err());
         assert!(check_rel("src/main.rs").is_ok());
+        // Drive-absolute paths replace the root in `Path::join`, and a colon
+        // also opens an NTFS alternate data stream.
+        assert!(check_rel("C:/Windows/win.ini").is_err());
+        assert!(check_rel("C:\\Windows\\win.ini").is_err());
+        assert!(check_rel("file.txt:stream").is_err());
+        assert!(check_rel("a\\..\\b").is_err());
+    }
+
+    #[test]
+    fn a_path_outside_the_worktree_is_refused() {
+        let Some((dir, repo)) = temp_repo("escape") else {
+            return;
+        };
+        let outside = dir
+            .parent()
+            .map(|parent| parent.join("cob-git-escape-outside.txt"))
+            .unwrap();
+        std::fs::write(&outside, "outside\n").unwrap();
+
+        // A symlink inside the repository that points at a file outside it
+        // must not be readable or writable through the hunk helpers.
+        let link = dir.join("escape.txt");
+        let linked = {
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(&outside, &link).is_ok()
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, &link).is_ok()
+            }
+        };
+        if linked {
+            assert!(matches!(
+                repo.read_worktree("escape.txt"),
+                Err(GitError(message)) if message.contains("unsafe git path")
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&outside);
     }
 
     fn numbered(lines: usize) -> String {

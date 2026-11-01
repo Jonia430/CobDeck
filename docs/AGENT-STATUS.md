@@ -48,6 +48,10 @@ Windows ConPTY 没有 Unix 的“前台进程组”（Herdr 的 Windows beta 也
 - Linux：读取 `/proc/<pid>/stat` 与 `/proc/<pid>/cmdline`。
 - macOS：暂不枚举本地进程（`platform::SUPPORTED = false`）。本地 pane 因此不显示 Agent 徽标（不会退回输入命令识别）；SSH pane 仍由远端探测归属。
 - 监听线程独立于 actor，扫描失败不会阻塞终端输出或 resize；首个快照可能看不到刚创建的 shell，因此连续 3 次（约 2.25s）缺失才停止监听。每次扫描都会发布结果（包括“没有 agent”），供 actor 判断输入提示是否应当过期。
+- 快照共享（2026-11-02）：整张进程表在所有 pane 之间按 `SNAPSHOT_TTL = 1s` 共享，命令行按 `COMMAND_TTL = 2s` 缓存（`cob-session/src/process.rs`）。此前每个 pane 每 750ms 各自枚举全表并为全部后代读命令行，pane 越多开销越大；现在 N 个 pane 约等于每秒一次快照。每个 pane 只复制并分类自己的子树（shell + 后代），归属延迟最坏增加约一个轮询周期。新建 pane 会立即让共享快照失效，避免刚启动的 shell 被旧表判成“不存在”。
+- 快照失败的计数与“shell 消失”分开：连续 40 次（约 30s）快照失败才停止监听，短暂的枚举错误不会再让该 pane 永久失去归属。
+
+`probe_version`（Settings → Agents 的刷新）会读完 `--version` 的输出（只保留前 64 KiB，其余排空丢弃，避免子进程写满管道阻塞），并且**以退出码判定**：非零退出视为探测失败，不再把首行输出当成版本号。
 
 验证：
 
@@ -122,9 +126,14 @@ sh -c 'echo $$; ps -axo pid,ppid,args 2>/dev/null || ps -eo pid,ppid,args || ps 
 | `integration` / `integration_age_ms` | 8 秒 TTL 内的 OSC 7501 状态与年龄 |
 | `reason` | 当前状态的判定层：`starting` / `integration` / `visible_blocker` / `screen_manifest` / `idle_fallback` / `pending_idle` / `heuristic` / `exited` |
 
-命令面板（`Ctrl+K` / `Ctrl+Shift+P`）新增 **Explain agent state**：只读弹窗展示 agent（来源只可能是 `process`）、状态、判定层、屏幕清单与否、命中规则、可见证据和集成上报。Esc 或 Close 关闭，不改变终端或编辑器状态。这对应 Herdr 的 `agent explain`，但只暴露证据，不暴露规则表。
+命令面板（`Ctrl+Shift+P` / `Ctrl+P`）新增 **Explain agent state**：只读弹窗展示 agent（来源只可能是 `process`）、状态、判定层、屏幕清单与否、命中规则、可见证据和集成上报。Esc 或 Close 关闭，不改变终端或编辑器状态。这对应 Herdr 的 `agent explain`，但只暴露证据，不暴露规则表。
 
-测试：`diagnostics_explain_a_screen_rule`、`diagnostics_explain_the_visible_blocker_override`、`diagnostics_explain_the_generic_heuristic`。
+两条证据生命周期规则（2026-11-01）：
+
+- 进程探测每次都会把「同一个 agent」重新上报；`set_agent` 在 agent 未变化时**不再清空**屏幕规则和可见证据，否则阻塞中的审批框会在每个探测周期闪回 idle。
+- `StatusTracker::exit` 会清空 `screen_rule` 与 `visible_idle/blocker/working`：进程已经结束，再显示「正在工作时被阻塞」的证据只会误导排查。
+
+测试：`diagnostics_explain_a_screen_rule`、`diagnostics_explain_the_visible_blocker_override`、`diagnostics_explain_the_generic_heuristic`、`exit_clears_the_screen_evidence`、`repeating_the_same_agent_keeps_the_screen_state`。
 
 ## 真实 Claude Code UI 验证（S1，2026-10-31）
 

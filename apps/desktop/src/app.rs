@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use cob_agent::{
     AgentDefinition, AgentHealth, AgentView, DiscoveryOptions, ProcessProbe, RegistryAgent,
-    SessionStatus, ShellKind, discover_local, resolve_registry, tokenize_args, validate_definition,
+    SessionStatus, ShellKind, discover_local, resolve_registry, searchable_bins, tokenize_args,
+    validate_definition,
 };
 use cob_config::{
     AppSettings, AutoSaveMode, ExplorerSortOrder, Language, PostCommitCommand, ShellPrompt,
@@ -137,17 +138,15 @@ struct SpaceRuntime {
     active_editor: usize,
 }
 
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct WorkspaceEditorState {
     #[serde(default)]
     open: Vec<StoredEditor>,
     #[serde(default)]
     active: usize,
-    #[serde(default)]
-    search_history: Vec<String>,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct StoredEditor {
     path: String,
     #[serde(default)]
@@ -158,7 +157,7 @@ struct StoredEditor {
     preview: bool,
 }
 
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct WorkspaceStateStore {
     #[serde(default)]
     version: u32,
@@ -244,6 +243,10 @@ struct DiffWorkingFile {
     etag: String,
     mtime: u64,
     size: u64,
+    /// The file's real encoding and line ending. A diff tab saves back into
+    /// the working tree, so it must not rewrite the whole file as UTF-8/LF.
+    encoding: TextEncoding,
+    eol: LineEnding,
     remote: Option<RemoteFs>,
 }
 
@@ -350,9 +353,6 @@ struct FileSearchState {
     generation: u64,
     /// Files whose match list is folded in the grouped SEARCH view.
     collapsed_files: HashSet<String>,
-    /// Recent queries, newest first. They are shown in place of the empty
-    /// result area, so there is no separate disclosure toggle.
-    history: Vec<String>,
     /// A Replace All batch that can be rolled back from the notice row.
     replace_undo: Option<ReplaceUndoBatch>,
 }
@@ -402,6 +402,8 @@ struct FindState {
     preserve_case: bool,
     /// Byte ranges of the current matches in the active buffer.
     matches: Vec<Range<usize>>,
+    /// Why the pattern could not be compiled, shown in place of a match count.
+    error: Option<String>,
     /// Which match is highlighted and targeted by replace.
     index: Option<usize>,
     /// What `matches` was computed for; a mismatch means it must be rescanned.
@@ -524,6 +526,13 @@ enum SettingsToggle {
     UseGitignore,
 }
 
+/// Restore-default actions that ask for confirmation first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsReset {
+    EditorScm,
+    Shortcuts,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GitRemote {
     Fetch,
@@ -560,7 +569,7 @@ struct ExternalChange {
     deleted: bool,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct StoredPane {
     title: String,
     local: bool,
@@ -572,7 +581,7 @@ struct StoredPane {
     ssh: Option<StoredSsh>,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct StoredSsh {
     host: String,
     port: u16,
@@ -581,7 +590,7 @@ struct StoredSsh {
     accept_unknown_host_key: bool,
 }
 
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct StoredSpace {
     layout: Layout,
     panes: HashMap<String, StoredPane>,
@@ -597,6 +606,10 @@ struct LayoutStore {
 
 #[derive(Clone)]
 struct OpenFile {
+    /// Stable identity for this tab. A remote save completes after the tab may
+    /// have been closed or the same path reopened, so results are matched by
+    /// id instead of by path.
+    id: u64,
     path: String,
     abs_path: PathBuf,
     text: String,
@@ -650,6 +663,18 @@ struct OpenFile {
     /// Workspace-relative path used when saving a diff tab's editable right
     /// side. `OpenFile::path` is a diff label, not a filesystem path.
     save_path: Option<String>,
+    /// A remote save is in flight; the new bytes are not on the server yet.
+    saving: bool,
+    /// The user asked to close the tab while `saving`; the tab closes once the
+    /// write lands, and stays open (with the buffer intact) if it fails.
+    close_after_save: bool,
+}
+
+/// Identity source for new editor tabs.
+static NEXT_OPEN_FILE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_open_file_id() -> u64 {
+    NEXT_OPEN_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Display label for an editor tab. Diff tabs carry a generated path prefix,
@@ -687,6 +712,7 @@ impl OpenFile {
             None
         };
         Self {
+            id: next_open_file_id(),
             path: content.path,
             abs_path: content.abs_path,
             original: content.text.clone(),
@@ -718,6 +744,8 @@ impl OpenFile {
             image_pan: Point::default(),
             diff: None,
             save_path: None,
+            saving: false,
+            close_after_save: false,
         }
     }
 
@@ -756,6 +784,7 @@ impl OpenFile {
             None
         };
         Self {
+            id: next_open_file_id(),
             path: content.path,
             abs_path,
             original: content.text.clone(),
@@ -787,11 +816,14 @@ impl OpenFile {
             image_pan: Point::default(),
             diff: None,
             save_path: None,
+            saving: false,
+            close_after_save: false,
         }
     }
 
     fn from_diff(path: &str, diff: cob_git::GitDiff) -> Self {
         Self {
+            id: next_open_file_id(),
             path: if diff.staged {
                 format!("diff (staged): {path}")
             } else {
@@ -827,6 +859,8 @@ impl OpenFile {
             image_pan: Point::default(),
             diff: None,
             save_path: None,
+            saving: false,
+            close_after_save: false,
         }
     }
 
@@ -844,43 +878,59 @@ impl OpenFile {
         };
         let editable = working.is_some();
         let current_hunk = (!diff.hunks.is_empty()).then_some(0);
-        let (text, original, remote_fs, save_path, abs_path, etag, mtime, size, working_text) =
-            match working {
-                Some(working) => {
-                    let size = working.size.max(working.text.len() as u64);
-                    let working_text = working.text.clone();
-                    let original = working.text.clone();
-                    (
-                        working.text,
-                        original,
-                        working.remote,
-                        Some(working.save_path),
-                        working.abs_path,
-                        working.etag,
-                        working.mtime,
-                        size,
-                        working_text,
-                    )
-                }
-                None => (
-                    String::new(),
-                    String::new(),
-                    None,
-                    None,
-                    PathBuf::new(),
-                    String::new(),
-                    0,
-                    0,
-                    String::new(),
-                ),
-            };
+        let (
+            text,
+            original,
+            remote_fs,
+            save_path,
+            abs_path,
+            etag,
+            mtime,
+            size,
+            working_text,
+            encoding,
+            eol,
+        ) = match working {
+            Some(working) => {
+                let size = working.size.max(working.text.len() as u64);
+                let working_text = working.text.clone();
+                let original = working.text.clone();
+                (
+                    working.text,
+                    original,
+                    working.remote,
+                    Some(working.save_path),
+                    working.abs_path,
+                    working.etag,
+                    working.mtime,
+                    size,
+                    working_text,
+                    working.encoding,
+                    working.eol,
+                )
+            }
+            None => (
+                String::new(),
+                String::new(),
+                None,
+                None,
+                PathBuf::new(),
+                String::new(),
+                0,
+                0,
+                String::new(),
+                TextEncoding::Utf8,
+                LineEnding::Lf,
+            ),
+        };
         Self {
+            id: next_open_file_id(),
             path,
             abs_path,
             original,
             text,
-            eol: LineEnding::Lf,
-            encoding: TextEncoding::Utf8,
+            eol,
+            encoding,
             etag,
             mtime,
             size,
@@ -916,6 +966,8 @@ impl OpenFile {
                 working_text,
             }))),
             save_path,
+            saving: false,
+            close_after_save: false,
         }
     }
 
@@ -1165,6 +1217,7 @@ fn toggle_workspace_fold(collapsed: &mut HashSet<String>, id: &str) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PaletteCommand {
+    NewLocalWindow,
     NewShell,
     SplitRight,
     SplitDown,
@@ -1225,6 +1278,9 @@ struct SshForm {
     trust_new: bool,
     error: Option<String>,
     busy: bool,
+    /// Bumped when the form is cancelled. A connection that finishes after
+    /// that no longer opens a window.
+    generation: u64,
 }
 
 /// One SSH host bound to one window. A remote window never contains local
@@ -1239,6 +1295,9 @@ pub(super) struct RemoteWindow {
     /// Directory the login shell reported (`pwd`). Used as the first
     /// workspace root and as the `~` base in the remote folder picker.
     pub(super) home: String,
+    /// Login shell basename (`bash`, `fish`, `zsh`, …), shown in pane headers
+    /// instead of repeating the host name.
+    pub(super) shell: String,
     /// The first connection's control channel. Kept for folder lookups and
     /// validation while a newly switched workspace is still opening its first
     /// tab.
@@ -1312,6 +1371,8 @@ enum ContextMenuTarget {
         target: Option<String>,
     },
     GitCommit,
+    /// The `⋯` dropdown in the GIT panel header: fetch, pull, push, stash.
+    GitActions,
     GitResource {
         section: ScmSectionKind,
         path: String,
@@ -1339,7 +1400,6 @@ struct SidebarSession {
     pane_id: String,
     title: String,
     status: SessionStatus,
-    kind: String,
     active: bool,
     /// Agent name and color, shown as a badge when `title` is the session
     /// topic rather than the agent name itself.
@@ -1450,7 +1510,12 @@ enum GitPanelRow {
         section: ScmSectionKind,
         depth: usize,
         name: String,
-        path: String,
+        /// The file itself, so painting a row never rescans the whole status
+        /// list (that was O(rows × files) every frame).
+        file: Rc<GitFile>,
+        /// Every path of the row's section, shared with all its rows; only
+        /// shift-click range selection needs it.
+        ordered: Rc<Vec<String>>,
     },
 }
 
@@ -1666,7 +1731,7 @@ fn collect_sidebar_sessions(
     let mut sessions = Vec::new();
     for tab in &layout.tabs {
         for pane_id in tab.leaves() {
-            let (title, status, kind, has_agent, agent_tag) =
+            let (title, status, has_agent, agent_tag) =
                 if let Some(pane) = panes.and_then(|panes| panes.get(pane_id)) {
                     let view = pane.view.read(cx);
                     let meta = &view.meta;
@@ -1685,24 +1750,9 @@ fn collect_sidebar_sessions(
                             )
                         })
                     });
-                    (
-                        title,
-                        meta.status,
-                        match pane.kind {
-                            SessionKind::Local => "local",
-                            SessionKind::Ssh => "ssh",
-                        },
-                        agent.is_some(),
-                        agent_tag,
-                    )
+                    (title, meta.status, agent.is_some(), agent_tag)
                 } else if let Some(pane) = stored.and_then(|space| space.panes.get(pane_id)) {
-                    (
-                        pane.title.clone(),
-                        SessionStatus::Idle,
-                        if pane.local { "local" } else { "ssh" },
-                        false,
-                        None,
-                    )
+                    (pane.title.clone(), SessionStatus::Idle, false, None)
                 } else {
                     continue;
                 };
@@ -1715,7 +1765,6 @@ fn collect_sidebar_sessions(
                 pane_id: pane_id.to_string(),
                 title,
                 status,
-                kind: kind.to_string(),
                 active: active_workspace
                     && layout.active_tab.as_deref() == Some(tab.id.as_str())
                     && tab.active_pane.as_deref() == Some(pane_id),
@@ -1771,6 +1820,9 @@ pub struct CobDeckApp {
     remote_agents_scanning: bool,
     remote_agents_root: Option<String>,
     workspaces: WorkspaceSet,
+    /// Workspace list as this window last loaded or wrote it. `persist_state`
+    /// diffs against it so a second window's changes are not overwritten.
+    workspaces_baseline: WorkspaceSet,
     /// Recent workspaces and saved SSH sessions.
     connections: Connections,
     /// Workspaces whose session list is folded in the sidebar. Absent means
@@ -1878,12 +1930,16 @@ pub struct CobDeckApp {
     agent_explain_open: bool,
     stored_layouts: LayoutStore,
     workspace_states: WorkspaceStateStore,
+    /// Editor state as this window last flushed, for delta writes.
+    workspace_states_saved: WorkspaceStateStore,
     workspace_state_path: PathBuf,
     settings: AppSettings,
     settings_path: PathBuf,
     starship: Option<starship::Tools>,
     show_settings: bool,
     settings_tab: SettingsTab,
+    /// A restore-defaults click waiting for confirmation.
+    pending_settings_reset: Option<SettingsReset>,
     theme_menu_open: bool,
     prompt_menu_open: bool,
     new_tab_input: Option<Entity<TextField>>,
@@ -1911,7 +1967,7 @@ struct FrameBudget {
 
 impl CobDeckApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build(window, cx, None, None, false, None)
+        Self::build(window, cx, None, None, None)
     }
 
     /// Startup root view: the window is local until the saved SSH host is
@@ -1928,22 +1984,20 @@ impl CobDeckApp {
             cx,
             None,
             None,
-            false,
             Some(StartupRemote { user, host, port }),
         )
     }
 
     /// Root view of a remote window. The connection is already authenticated;
-    /// `install_pending_remote_session` puts its shell into the first tab.
-    /// `restore` skips the folder picker and reopens the last active workspace.
+    /// `install_pending_remote_session` puts its shell into the first tab of
+    /// the host's last workspace, or into `~` when the host has none yet.
     pub(super) fn new_remote(
         window: &mut Window,
         cx: &mut Context<Self>,
         remote: RemoteWindow,
         session: SshSession,
-        restore: bool,
     ) -> Self {
-        Self::build(window, cx, Some(remote), Some(session), restore, None)
+        Self::build(window, cx, Some(remote), Some(session), None)
     }
 
     fn build(
@@ -1951,7 +2005,6 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
         remote: Option<RemoteWindow>,
         session: Option<SshSession>,
-        restore_remote: bool,
         startup_remote: Option<StartupRemote>,
     ) -> Self {
         // Settings, recents and saved sessions stay global. Only workspace and
@@ -1996,6 +2049,7 @@ impl CobDeckApp {
             trust_new: false,
             error: None,
             busy: false,
+            generation: 0,
         };
         let files_focus = cx.focus_handle();
         let editor_focus = cx.focus_handle();
@@ -2061,6 +2115,7 @@ impl CobDeckApp {
             remote_agents: Vec::new(),
             remote_agents_scanning: false,
             remote_agents_root: None,
+            workspaces_baseline: workspaces.clone(),
             workspaces,
             connections,
             collapsed_workspaces: HashSet::new(),
@@ -2107,7 +2162,6 @@ impl CobDeckApp {
                 timed_out: false,
                 generation: 0,
                 collapsed_files: HashSet::new(),
-                history: Vec::new(),
                 replace_undo: None,
             },
             file_dialog: None,
@@ -2143,6 +2197,7 @@ impl CobDeckApp {
                 regex: settings.editor.find_regex,
                 preserve_case: settings.editor.find_preserve_case,
                 matches: Vec::new(),
+                error: None,
                 index: None,
                 signature: None,
             },
@@ -2187,6 +2242,7 @@ impl CobDeckApp {
             palette_busy: false,
             agent_explain_open: false,
             stored_layouts,
+            workspace_states_saved: workspace_states.clone(),
             workspace_states,
             workspace_state_path,
             settings,
@@ -2194,6 +2250,7 @@ impl CobDeckApp {
             starship,
             show_settings: false,
             settings_tab: SettingsTab::General,
+            pending_settings_reset: None,
             theme_menu_open: false,
             prompt_menu_open: false,
             new_tab_input: None,
@@ -2211,17 +2268,9 @@ impl CobDeckApp {
                 .and_then(|session| session.warning.clone());
             app.apply_font_size(cx);
             app.record_last_session();
-            if restore_remote {
-                app.restore_remote_startup_workspace(window, cx);
-            } else {
-                app.sync_workspace_fs(cx);
-                app.persist_state();
-                app.persist_layouts();
-                app.scan_agents(cx);
-                // VS Code opens the remote folder picker in the new window.
-                // The initial shell stays pending until a folder is chosen.
-                app.open_remote_workspace_modal(window, cx);
-            }
+            // Reuse this host's existing workspace; a host that has never
+            // been opened lands in `~`. The folder picker is a fallback only.
+            app.open_remote_start_workspace(window, cx);
         } else if app.startup_remote.is_some() {
             // The local window is only a loading screen. Keep local layouts,
             // editors and recents untouched until the remote attempt either
@@ -2258,6 +2307,7 @@ impl CobDeckApp {
 
     fn tr_command(&self, command: PaletteCommand) -> String {
         let (en, zh) = match command {
+            PaletteCommand::NewLocalWindow => ("New local window", "新建本地窗口"),
             PaletteCommand::NewShell => ("New shell", "新建终端"),
             PaletteCommand::SplitRight => ("Split right", "向右分屏"),
             PaletteCommand::SplitDown => ("Split down", "向下分屏"),
@@ -2341,26 +2391,10 @@ impl Drop for CobDeckApp {
         if self.settings.editor.hot_exit {
             self.write_hot_exit_backups();
         }
-        if let Some(id) = self.workspaces.active_id().map(str::to_string) {
-            self.workspace_states.workspaces.insert(
-                id,
-                WorkspaceEditorState {
-                    open: self
-                        .editors
-                        .iter()
-                        .map(|file| StoredEditor {
-                            path: file.path.clone(),
-                            remote: file.remote.is_some(),
-                            cursor: file.cursor,
-                            preview: file.tab_preview,
-                        })
-                        .collect(),
-                    active: self.active_editor,
-                    search_history: self.file_search.history.clone(),
-                },
-            );
-            let _ = save_workspace_states(&self.workspace_state_path, &self.workspace_states);
-        }
+        // Delta write: another local window may have flushed its own
+        // workspaces to the shared file in the meantime.
+        self.capture_active_editor_state();
+        self.flush_workspace_states();
     }
 }
 
@@ -2631,6 +2665,10 @@ impl Render for CobDeckApp {
             .then(|| self.custom_agent_modal(cx));
         let hunk_modal = self.hunks.is_some().then(|| self.hunk_modal(cx));
         let settings_modal = self.show_settings.then(|| self.settings_modal(cx));
+        let reset_settings_modal = self
+            .pending_settings_reset
+            .is_some()
+            .then(|| self.settings_reset_modal(cx));
         let explain_modal = self
             .agent_explain_open
             .then(|| self.explain_agent_modal(cx));
@@ -2744,6 +2782,7 @@ impl Render for CobDeckApp {
             .children(file_dialog_modal)
             .children(hunk_modal)
             .children(settings_modal)
+            .children(reset_settings_modal)
             .children(explain_modal)
             .children(custom_agent_modal)
             .children(palette_modal)
@@ -3032,13 +3071,6 @@ fn git_label_color(label: &str) -> u32 {
     }
 }
 
-fn looks_like_shell_title(title: &str) -> bool {
-    let lower = title.to_ascii_lowercase();
-    ["powershell", "pwsh", "cmd.exe", "bash", "zsh"]
-        .iter()
-        .any(|shell| lower.contains(shell))
-}
-
 fn snapshot_space(layout: &Layout, panes: &HashMap<String, PaneRuntime>) -> StoredSpace {
     let panes = panes
         .iter()
@@ -3256,8 +3288,11 @@ fn display_path(path: &Path) -> String {
     }
 }
 
+/// Quote one argument for a remote POSIX shell. Kept as a short local name;
+/// the rule itself lives in `cob-session` so the shell integration scripts and
+/// every `git -C`/grep command built here cannot drift apart.
 fn shq(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+    cob_session::posix_quote(value)
 }
 
 /// Reconstruct the working-tree text represented by a diff. The editor works
@@ -3284,23 +3319,42 @@ fn local_diff_working(diff: &FileDiff, fs: &LocalFs) -> Option<DiffWorkingFile> 
         etag: content.etag,
         mtime: content.mtime,
         size,
+        encoding: content.encoding,
+        eol: content.eol,
         remote: None,
     })
 }
 
-fn remote_diff_working(diff: &FileDiff, fs: &RemoteFs) -> Option<DiffWorkingFile> {
+/// What the diff loader learned about the remote file while reading it, so a
+/// save can use the same encoding, line ending and precondition the editor
+/// would.
+struct RemoteWorkingMeta {
+    encoding: TextEncoding,
+    eol: LineEnding,
+    etag: String,
+    mtime: u64,
+    size: u64,
+}
+
+fn remote_diff_working(
+    diff: &FileDiff,
+    fs: &RemoteFs,
+    meta: RemoteWorkingMeta,
+) -> Option<DiffWorkingFile> {
     if diff.staged || !diff.new_exists || diff.binary || diff.truncated {
         return None;
     }
     let text = diff_working_text(diff);
-    let size = text.len() as u64;
+    let size = meta.size.max(text.len() as u64);
     Some(DiffWorkingFile {
         text,
         save_path: diff.path.clone(),
         abs_path: PathBuf::new(),
-        etag: String::new(),
-        mtime: 0,
+        etag: meta.etag,
+        mtime: meta.mtime,
         size,
+        encoding: meta.encoding,
+        eol: meta.eol,
         remote: Some(fs.clone()),
     })
 }
@@ -3520,14 +3574,16 @@ fn copy_name(stem: &str, extension: &str, index: usize) -> String {
     }
 }
 
-fn unique_local_destination(root: &Path, dir: &str, name: &str) -> String {
+/// A free name under `root`/`dir`, or `None` when even 1000 numbered copies
+/// exist. Returning a colliding name used to overwrite that file silently.
+fn unique_local_destination(root: &Path, dir: &str, name: &str) -> Option<String> {
     let candidate = if dir.is_empty() {
         name.to_string()
     } else {
         format!("{dir}/{name}")
     };
     if !root.join(&candidate).exists() {
-        return candidate;
+        return Some(candidate);
     }
 
     let (stem, extension) = split_name_extension(name);
@@ -3539,29 +3595,24 @@ fn unique_local_destination(root: &Path, dir: &str, name: &str) -> String {
             format!("{dir}/{next}")
         };
         if !root.join(&path).exists() {
-            return path;
+            return Some(path);
         }
     }
-    let fallback = copy_name(&stem, &extension, 1000);
-    if dir.is_empty() {
-        fallback
-    } else {
-        format!("{dir}/{fallback}")
-    }
+    None
 }
 
-fn unique_remote_destination(name: &str, existing: &HashSet<String>) -> String {
+fn unique_remote_destination(name: &str, existing: &HashSet<String>) -> Option<String> {
     if !existing.contains(name) {
-        return name.to_string();
+        return Some(name.to_string());
     }
     let (stem, extension) = split_name_extension(name);
     for index in 1..1000 {
         let next = copy_name(&stem, &extension, index);
         if !existing.contains(&next) {
-            return next;
+            return Some(next);
         }
     }
-    copy_name(&stem, &extension, 1000)
+    None
 }
 
 fn collect_watch_event(result: notify::Result<notify::Event>, paths: &mut Vec<PathBuf>) {
@@ -3717,6 +3768,11 @@ fn palette_commands(query: &str) -> Vec<PaletteItem> {
     let query = query.to_ascii_lowercase();
     let commands = [
         (
+            PaletteCommand::NewLocalWindow,
+            "New local window",
+            "open a separate local window",
+        ),
+        (
             PaletteCommand::NewShell,
             "New shell",
             "open a local shell tab",
@@ -3775,6 +3831,11 @@ fn palette_commands(query: &str) -> Vec<PaletteItem> {
 
 fn parse_hex_color(value: &str) -> Option<u32> {
     let hex = value.strip_prefix('#')?;
+    // Byte slicing below is only safe for ASCII; a multi-byte colour value
+    // used to panic the settings UI.
+    if !hex.is_ascii() {
+        return None;
+    }
     let expanded = match hex.len() {
         3 => format!("{0}{0}{1}{1}{2}{2}", &hex[0..1], &hex[1..2], &hex[2..3]),
         6 | 8 => hex[..6].to_string(),
@@ -4226,8 +4287,21 @@ mod tests {
         assert_eq!(file.selection_anchor, None);
     }
 
+    #[test]
+    fn hex_colours_never_slice_through_a_character() {
+        assert_eq!(parse_hex_color("#abc"), Some(0x00aa_bbcc));
+        assert_eq!(parse_hex_color("#112233"), Some(0x0011_2233));
+        assert_eq!(parse_hex_color("#11223344"), Some(0x0011_2233));
+        assert_eq!(parse_hex_color("#"), None);
+        // Three bytes that are one CJK character: slicing `[0..1]` panicked.
+        assert_eq!(parse_hex_color("#中"), None);
+        assert_eq!(parse_hex_color("#中文"), None);
+        assert_eq!(parse_hex_color("not-a-colour"), None);
+    }
+
     fn test_file(text: &str) -> OpenFile {
         OpenFile {
+            id: next_open_file_id(),
             path: "test.txt".to_string(),
             abs_path: PathBuf::from("test.txt"),
             eol: LineEnding::detect(text.as_bytes()),
@@ -4259,6 +4333,8 @@ mod tests {
             image_pan: Point::default(),
             diff: None,
             save_path: None,
+            saving: false,
+            close_after_save: false,
         }
     }
 
@@ -4693,7 +4769,7 @@ mod tests {
         existing.insert("a copy.txt".to_string());
         assert_eq!(
             unique_remote_destination("a.txt", &existing),
-            "a copy 2.txt"
+            Some("a copy 2.txt".to_string())
         );
     }
 

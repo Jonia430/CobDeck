@@ -554,17 +554,22 @@ impl LocalFs {
                 .create_new(true)
                 .open(&temp)?;
             file.write_all(&bytes)?;
-            file.flush()?;
+            // Make the bytes durable before the rename: a crash after this
+            // point must not leave an empty file where the old one was.
+            file.sync_all()?;
             if let Some(metadata) = existing.as_ref() {
                 let _ = fs::set_permissions(&temp, metadata.permissions());
             }
-            if target.exists() {
-                fs::remove_file(&target)?;
-            }
+            // Rename replaces the target atomically (MoveFileExW with
+            // MOVEFILE_REPLACE_EXISTING on Windows). Deleting first would
+            // destroy the original whenever the rename then failed.
             fs::rename(&temp, &target)?;
             Ok(())
         })();
         if result.is_err() {
+            // The temp file may have inherited a read-only flag from the
+            // target; clear it so the cleanup unlink can succeed.
+            clear_readonly(&temp);
             let _ = fs::remove_file(&temp);
             if let Err(error) = result {
                 return Err(error);
@@ -671,15 +676,18 @@ impl LocalFs {
     }
 
     pub fn rename(&self, from: &str, to: &str) -> Result<(), FsError> {
-        let (from_path, source) = self.resolve_read(from)?;
+        // Both sides resolve the parent only: renaming a symlink moves the
+        // link, it never moves the file or directory it points at.
+        let (from_path, source) = self.resolve_parent(from)?;
         let (to_path, target) = self.resolve_parent(to)?;
         if from_path == to_path {
             return Ok(());
         }
-        if source.is_dir() && target.starts_with(&source) {
+        let source_meta = fs::symlink_metadata(&source)?;
+        if source_meta.is_dir() && target.starts_with(&source) {
             return Err(FsError::BadPath(to_path));
         }
-        if target.exists() {
+        if fs::symlink_metadata(&target).is_ok() {
             let same = cfg!(windows)
                 && source
                     .to_string_lossy()
@@ -696,15 +704,21 @@ impl LocalFs {
     /// Copy a file or directory tree to a new workspace-relative path. The
     /// destination must not exist; callers handle conflict naming.
     pub fn copy(&self, from: &str, to: &str) -> Result<(), FsError> {
-        let (from_path, source) = self.resolve_read(from)?;
+        let (from_path, source) = self.resolve_parent(from)?;
         let (to_path, target) = self.resolve_parent(to)?;
         if from_path == to_path {
             return Ok(());
         }
-        if source.is_dir() && target.starts_with(&source) {
+        let source_meta = fs::symlink_metadata(&source)?;
+        if source_meta.file_type().is_symlink() {
+            // Links inside a copied directory are skipped; a link as the
+            // source itself would silently copy nothing, so say so instead.
+            return Err(FsError::Unsupported(format!("copying symlink {from_path}")));
+        }
+        if source_meta.is_dir() && target.starts_with(&source) {
             return Err(FsError::BadPath(to_path));
         }
-        if target.exists() {
+        if fs::symlink_metadata(&target).is_ok() {
             return Err(FsError::Exists(to_path));
         }
         copy_tree(&source, &target).map_err(FsError::from)?;
@@ -810,10 +824,9 @@ impl LocalFs {
     }
 
     pub fn delete(&self, relative: &str, recursive: bool) -> Result<(), FsError> {
-        let (path, target) = self.resolve_read(relative)?;
-        if path.is_empty() {
-            return Err(FsError::BadPath(path));
-        }
+        // Deleting resolves the parent only, so a symlink is removed as a link
+        // and never as the file or directory it points at.
+        let (path, target) = self.resolve_parent(relative)?;
         let metadata = fs::symlink_metadata(&target)?;
         if metadata.file_type().is_symlink() || metadata.is_file() {
             return fs::remove_file(&target).map_err(FsError::from);
@@ -1384,6 +1397,21 @@ fn subsequence_penalty(haystack: &str, needle: &str) -> Option<usize> {
     Some(penalty)
 }
 
+/// Remove the read-only flag so a file this process created can be deleted.
+#[cfg(windows)]
+fn clear_readonly(path: &Path) {
+    if let Ok(metadata) = fs::metadata(path) {
+        let mut permissions = metadata.permissions();
+        if permissions.readonly() {
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(path, permissions);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn clear_readonly(_path: &Path) {}
+
 fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
     let metadata = fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() {
@@ -1889,6 +1917,121 @@ mod tests {
             Err(FsError::Exists(_))
         ));
         assert!(fs.copy("src", "src/inside").is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Create a symbolic link, returning `false` when the host refuses (Windows
+    /// without Developer Mode or the symlink privilege).
+    fn try_symlink(source: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(source, link).is_ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(source, link).is_ok()
+        }
+    }
+
+    fn try_symlink_dir(source: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(source, link).is_ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(source, link).is_ok()
+        }
+    }
+
+    #[test]
+    fn mutations_do_not_follow_a_symlink() {
+        let root = temp_dir("symlink-mutate");
+        fs::create_dir(root.join("real")).unwrap();
+        fs::write(root.join("real/keep.txt"), "keep").unwrap();
+        fs::write(root.join("target.txt"), "keep").unwrap();
+        let fs = LocalFs::new(&root).unwrap();
+        if !try_symlink(&root.join("target.txt"), &root.join("link.txt")) {
+            let _ = fs::remove_dir_all(root);
+            return;
+        }
+
+        // Deleting a link removes the link, never its target.
+        fs.delete("link.txt", false).unwrap();
+        assert!(!root.join("link.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("target.txt")).unwrap(),
+            "keep"
+        );
+
+        // Renaming a link moves the link and leaves the target in place.
+        assert!(try_symlink(
+            &root.join("target.txt"),
+            &root.join("link.txt")
+        ));
+        fs.rename("link.txt", "moved.txt").unwrap();
+        assert!(!root.join("link.txt").exists());
+        assert!(
+            fs::symlink_metadata(root.join("moved.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("target.txt")).unwrap(),
+            "keep"
+        );
+
+        // Copying a link is refused instead of copying the target's bytes.
+        assert!(matches!(
+            fs.copy("moved.txt", "copy.txt"),
+            Err(FsError::Unsupported(_))
+        ));
+        assert!(!root.join("copy.txt").exists());
+
+        // A link to a directory is deleted as a link, never recursively.
+        if try_symlink_dir(&root.join("real"), &root.join("dirlink")) {
+            fs.delete("dirlink", true).unwrap();
+            assert!(!root.join("dirlink").exists());
+            assert_eq!(
+                std::fs::read_to_string(root.join("real/keep.txt")).unwrap(),
+                "keep"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_save_keeps_the_original_bytes() {
+        let root = temp_dir("save-failure");
+        fs::write(root.join("a.txt"), "original").unwrap();
+        let fs = LocalFs::new(&root).unwrap();
+        let content = fs.read_file("a.txt").unwrap();
+
+        // A read-only target cannot be replaced by the rename; the save must
+        // fail without destroying what was there.
+        let mut permissions = fs::metadata(root.join("a.txt")).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(root.join("a.txt"), permissions).unwrap();
+
+        let result =
+            fs.write_file_encoded("a.txt", "new", content.encoding, content.eol, None, true);
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "original"
+        );
+
+        let mut permissions = fs::metadata(root.join("a.txt")).unwrap().permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(root.join("a.txt"), permissions).unwrap();
+        // The temp file must not be left behind.
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            1,
+            "a failed save left a temporary file behind"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

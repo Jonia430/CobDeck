@@ -42,7 +42,10 @@ impl CobDeckApp {
         // The commit split button sits on the right edge of the dock. Anchor its
         // dropdown under the arrow (right-aligned) instead of letting the clamp
         // shove it far to the left.
-        let x = if matches!(&target, ContextMenuTarget::GitCommit) {
+        let x = if matches!(
+            &target,
+            ContextMenuTarget::GitCommit | ContextMenuTarget::GitActions
+        ) {
             (x - menu_width).max(8.0)
         } else {
             x
@@ -638,6 +641,36 @@ impl CobDeckApp {
                         cx,
                     ));
                 }
+            }
+            ContextMenuTarget::GitActions => {
+                items.push(self.context_item(
+                    "ctx-git-fetch",
+                    self.tr("Fetch", "抓取"),
+                    false,
+                    |this, _window, cx| this.git_remote(GitRemote::Fetch, cx),
+                    cx,
+                ));
+                items.push(self.context_item(
+                    "ctx-git-pull",
+                    self.tr("Pull", "拉取"),
+                    false,
+                    |this, _window, cx| this.git_remote(GitRemote::Pull, cx),
+                    cx,
+                ));
+                items.push(self.context_item(
+                    "ctx-git-push",
+                    self.tr("Push", "推送"),
+                    false,
+                    |this, _window, cx| this.git_remote(GitRemote::Push, cx),
+                    cx,
+                ));
+                items.push(self.context_item(
+                    "ctx-git-stash",
+                    self.tr("Stash changes", "储藏更改"),
+                    false,
+                    |this, _window, cx| this.stash_changes(cx),
+                    cx,
+                ));
             }
             ContextMenuTarget::GitResource { section, path } => {
                 let kind = *section;

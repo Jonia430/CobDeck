@@ -11,14 +11,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
-use cob_agent::{PS_COMMAND, ProcessProbe, RegistryAgent, identify_agent_from_ps};
+use cob_agent::{
+    PS_COMMAND, ProcessProbe, RegistryAgent, identify_agent_from_ps, interactive_shell_pid_from_ps,
+};
 use cob_session::{SessionHandle, spawn_stream};
 use russh::client::{self, Handle};
 use russh::keys::known_hosts;
 use russh::keys::{PrivateKeyWithHashAlg, load_secret_key, ssh_key};
 use russh::{Channel, ChannelMsg};
 use russh_sftp::client::SftpSession;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -63,11 +65,6 @@ pub struct SshConfig {
     /// managed profile blocks writes; the app-owned file keeps the trust so
     /// the host does not need to be accepted again on every connection.
     pub known_hosts_fallback_path: Option<PathBuf>,
-    /// Directory the interactive shell should enter after it starts. Used by
-    /// remote workspace tabs so a new pane opens at the workspace root. The
-    /// shell still starts as a normal login shell; the `cd` is a single
-    /// quoted line written to its PTY, the same way a terminal profile would.
-    pub start_dir: Option<String>,
 }
 
 impl fmt::Debug for SshConfig {
@@ -83,7 +80,6 @@ impl fmt::Debug for SshConfig {
             .field("accept_unknown_host_key", &self.accept_unknown_host_key)
             .field("known_hosts_path", &self.known_hosts_path)
             .field("known_hosts_fallback_path", &self.known_hosts_fallback_path)
-            .field("start_dir", &self.start_dir)
             .finish()
     }
 }
@@ -241,8 +237,10 @@ pub struct SshControl {
 struct ControlInner {
     config: SshConfig,
     handle: Mutex<Option<Handle<ClientHandler>>>,
-    sftp: Mutex<Option<Arc<SftpSession>>>,
-    channels: Semaphore,
+    /// Cached SFTP subsystem plus the channel permit that keeps the live-channel
+    /// budget reserved while it exists.
+    sftp: Mutex<Option<(Arc<SftpSession>, OwnedSemaphorePermit)>>,
+    channels: Arc<Semaphore>,
 }
 
 impl SshControl {
@@ -252,7 +250,7 @@ impl SshControl {
                 config,
                 handle: Mutex::new(Some(handle)),
                 sftp: Mutex::new(None),
-                channels: Semaphore::new(6),
+                channels: Arc::new(Semaphore::new(6)),
             }),
         }
     }
@@ -271,21 +269,30 @@ impl SshControl {
     }
 
     /// Open one session channel, bounded by a timeout.
-    pub async fn open_session(&self) -> anyhow::Result<Channel<russh::client::Msg>> {
-        let _permit = self
+    ///
+    /// The permit is returned with the channel and must be held for as long as
+    /// the channel is used: the server's `MaxSessions` counts *open* channels,
+    /// while an acquire-and-drop would only limit concurrent opens and let a
+    /// burst exceed the limit.
+    pub async fn open_session(
+        &self,
+    ) -> anyhow::Result<(Channel<russh::client::Msg>, OwnedSemaphorePermit)> {
+        let permit = self
             .inner
             .channels
-            .acquire()
+            .clone()
+            .acquire_owned()
             .await
             .context("SSH channel limit closed")?;
         let guard = self.inner.handle.lock().await;
         let handle = guard
             .as_ref()
             .context("SSH connection is closed; reconnect required")?;
-        tokio::time::timeout(OPEN_TIMEOUT, handle.channel_open_session())
+        let channel = tokio::time::timeout(OPEN_TIMEOUT, handle.channel_open_session())
             .await
             .context("timed out opening SSH channel")?
-            .context("server refused an SSH session channel")
+            .context("server refused an SSH session channel")?;
+        Ok((channel, permit))
     }
 
     /// Execute a one-shot remote command. Output is capped and the channel is
@@ -296,7 +303,7 @@ impl SshControl {
         timeout: Duration,
         max_output: usize,
     ) -> anyhow::Result<ExecOutput> {
-        let mut channel = self.open_session().await?;
+        let (mut channel, _permit) = self.open_session().await?;
         channel
             .exec(true, command)
             .await
@@ -350,7 +357,7 @@ impl SshControl {
         timeout: Duration,
         max_output: usize,
     ) -> anyhow::Result<ExecOutput> {
-        let mut channel = self.open_session().await?;
+        let (mut channel, _permit) = self.open_session().await?;
         channel
             .exec(true, command)
             .await
@@ -424,12 +431,37 @@ impl SshControl {
         identify_agent_from_ps(&output.stdout_text(), registry)
     }
 
-    /// Lazily open an SFTP subsystem over the shared connection.
-    pub async fn sftp(&self) -> anyhow::Result<Arc<SftpSession>> {
-        if let Some(sftp) = self.inner.sftp.lock().await.clone() {
-            return Ok(sftp);
+    /// Current directory of the pane's interactive shell, used by a split so
+    /// the new shell starts where the user is. The probe runs on an exec
+    /// channel and never writes to the interactive shell.
+    pub async fn probe_shell_cwd(&self, timeout: Duration, max_output: usize) -> Option<String> {
+        let output = self.exec(PS_COMMAND, timeout, max_output).await.ok()?;
+        if output.timed_out || output.rejected || output.truncated || output.stdout.is_empty() {
+            return None;
         }
-        let mut channel = self.open_session().await?;
+        let shell_pid = interactive_shell_pid_from_ps(&output.stdout_text())?;
+        let command = format!(
+            "sh -c 'readlink /proc/{shell_pid}/cwd 2>/dev/null || \
+             lsof -a -p {shell_pid} -d cwd -Fn 2>/dev/null || \
+             pwdx {shell_pid} 2>/dev/null'"
+        );
+        let output = self.exec(&command, timeout, max_output).await.ok()?;
+        if output.timed_out || output.rejected || output.truncated {
+            return None;
+        }
+        parse_shell_cwd_output(&output.stdout_text())
+    }
+
+    /// Lazily open an SFTP subsystem over the shared connection.
+    ///
+    /// The cache lock is held across the open so two concurrent callers cannot
+    /// both create a subsystem and leak the loser's channel.
+    pub async fn sftp(&self) -> anyhow::Result<Arc<SftpSession>> {
+        let mut cached = self.inner.sftp.lock().await;
+        if let Some((sftp, _permit)) = cached.as_ref() {
+            return Ok(sftp.clone());
+        }
+        let (mut channel, permit) = self.open_session().await?;
         channel
             .request_subsystem(true, "sftp")
             .await
@@ -446,16 +478,28 @@ impl SshControl {
         })
         .await
         .context("timed out waiting for the SFTP subsystem")??;
-        let sftp = SftpSession::new(channel.into_stream())
-            .await
-            .context("failed to initialize SFTP")?;
+        // Timed while the cache lock is held: a server that never answers
+        // INIT must not block every later `sftp()` call on this connection.
+        let sftp = tokio::time::timeout(
+            Duration::from_secs(10),
+            SftpSession::new(channel.into_stream()),
+        )
+        .await
+        .context("timed out initializing SFTP")?
+        .context("failed to initialize SFTP")?;
         sftp.set_timeout(30);
         let sftp = Arc::new(sftp);
-        *self.inner.sftp.lock().await = Some(sftp.clone());
+        *cached = Some((sftp.clone(), permit));
         Ok(sftp)
     }
 
+    /// Disconnect and drop every cached channel, including the SFTP subsystem
+    /// and its reserved permit. Cloning `SshControl` after this opens nothing:
+    /// `open_session` reports that the connection is closed.
     pub async fn shutdown(&self) {
+        // Released before the connection closes so the channel count goes to
+        // zero and the server sees a clean teardown.
+        let _ = self.inner.sftp.lock().await.take();
         let handle = self.inner.handle.lock().await.take();
         if let Some(handle) = handle {
             let _ = handle
@@ -558,7 +602,7 @@ pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
     authenticate(&mut session, &config).await?;
 
     let control = SshControl::new(config.clone(), session);
-    let channel = control.open_session().await?;
+    let (channel, channel_permit) = control.open_session().await?;
     channel
         .request_pty(
             true,
@@ -575,25 +619,17 @@ pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
         .request_shell(true)
         .await
         .context("server rejected the shell request")?;
-    if let Some(dir) = config.start_dir.as_deref().filter(|dir| !dir.is_empty()) {
-        if !dir.starts_with('/') || dir.contains('\0') {
-            bail!("remote start directory must be an absolute POSIX path: {dir}");
-        }
-        // The shell has not printed its prompt yet, but PTY input is buffered
-        // by the server until it does. One quoted line is enough to enter the
-        // workspace root; no output is parsed or replayed.
-        let command = format!("cd -- {}\r", posix_quote(dir));
-        channel
-            .data_bytes(command.into_bytes())
-            .await
-            .context("failed to send the remote start directory")?;
-    }
-
+    // The shell starts exactly where sshd starts it (the login directory).
+    // Nothing is written to the PTY before the user types: no `cd`, no
+    // startup command, no output parsing.
     let label = config.label();
     let (handle, peer) = spawn_stream(config.cols, config.rows, config.scrollback, label)?;
 
     let task_control = control.clone();
     tokio::spawn(async move {
+        // The permit lives with the shell channel, so the connection's channel
+        // budget stays reserved until this login shell ends.
+        let _channel_permit = channel_permit;
         run_channel(task_control, channel, peer).await;
     });
 
@@ -603,12 +639,6 @@ pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
         remote_ip,
         warning: warning.lock().await.clone(),
     })
-}
-
-/// Quote a value for a POSIX shell single-quoted argument. Newlines inside
-/// single quotes are literal, so only the quote character itself needs care.
-fn posix_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Best-effort peer address for the UI. The transport still connects with the
@@ -723,9 +753,47 @@ async fn run_channel(
     }
 }
 
+/// Accept `readlink` (plain path), `lsof -Fn` (`n/path`) and `pwdx`
+/// (`1234: /path`). Anything else is ignored.
+fn parse_shell_cwd_output(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let line = line.trim();
+        let candidate = if let Some(rest) = line.strip_prefix('n') {
+            rest
+        } else if let Some((pid, rest)) = line.split_once(": ")
+            && pid.chars().all(|c| c.is_ascii_digit())
+        {
+            rest
+        } else {
+            line
+        };
+        if candidate.starts_with('/') && !candidate.contains('\0') {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_cwd_accepts_readlink_lsof_and_pwdx() {
+        assert_eq!(
+            parse_shell_cwd_output("/home/me/project\n"),
+            Some("/home/me/project".into())
+        );
+        assert_eq!(
+            parse_shell_cwd_output("p1234\nn/srv/app\n"),
+            Some("/srv/app".into())
+        );
+        assert_eq!(
+            parse_shell_cwd_output("1234: /home/me\n"),
+            Some("/home/me".into())
+        );
+        assert_eq!(parse_shell_cwd_output("not a path\n"), None);
+    }
 
     #[test]
     fn label_format() {
@@ -740,20 +808,11 @@ mod tests {
             accept_unknown_host_key: false,
             known_hosts_path: None,
             known_hosts_fallback_path: None,
-            start_dir: None,
         };
         assert_eq!(config.label(), "dev@example.com");
         let debug = format!("{config:?}");
         assert!(!debug.contains("x\""));
         assert!(debug.contains("Password(***)"));
-    }
-
-    #[test]
-    fn start_dir_is_quoted_for_posix_shells() {
-        assert_eq!(posix_quote("/srv/my app"), "'/srv/my app'");
-        assert_eq!(posix_quote("/srv/it's"), "'/srv/it'\\''s'");
-        // Newlines stay inside the quotes instead of ending the command.
-        assert_eq!(posix_quote("/srv/a\nb"), "'/srv/a\nb'");
     }
 
     #[test]

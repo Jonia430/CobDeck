@@ -11,7 +11,7 @@ use crossbeam_channel::{Receiver as CbReceiver, Sender as CbSender, select};
 use parking_lot::Mutex;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use cob_term::{Frame, Terminal, TerminalOutput, encode_paste};
+use cob_term::{Frame, Palette, Terminal, TerminalOutput, encode_paste};
 
 use cob_agent::{
     AgentRef, AgentSource, MetaChange, ProcessMatch, Screen, SessionMeta, StatusTracker,
@@ -76,14 +76,20 @@ impl FrameSink {
 }
 
 /// The UI-facing handle. Dropping it terminates the session.
+///
+/// The frame slot, the wake signal and the event queue are private: a holder
+/// may read them, but cannot replace the stream or steal events from another
+/// consumer. The only writer is the session actor.
 pub struct SessionHandle {
     pub id: SessionId,
     pub label: String,
     pub kind: SessionKind,
-    pub frames: FrameSink,
-    pub wake: Receiver<()>,
-    pub events: Receiver<SessionEvent>,
-    pub meta: Arc<Mutex<SessionMeta>>,
+    /// Direct PTY child for local sessions; `None` for stream sessions.
+    pub shell_pid: Option<u32>,
+    frames: FrameSink,
+    wake: Receiver<()>,
+    events: Receiver<SessionEvent>,
+    meta: Arc<Mutex<SessionMeta>>,
     cmd: CbSender<Command>,
 }
 
@@ -98,6 +104,30 @@ impl std::fmt::Debug for SessionHandle {
 }
 
 impl SessionHandle {
+    /// Latest-wins frame slot. Cloning the sink is how a view follows frames;
+    /// nothing outside the actor can publish into it.
+    pub fn frames(&self) -> &FrameSink {
+        &self.frames
+    }
+
+    /// One wake-up per published frame. A plain channel: a lost wake is
+    /// covered by the frame slot still holding the newest frame.
+    pub fn wake(&self) -> &Receiver<()> {
+        &self.wake
+    }
+
+    /// Lifecycle events (title, clipboard, meta, exit). Exactly one consumer
+    /// should drain this; the events are notifications, not state.
+    pub fn events(&self) -> &Receiver<SessionEvent> {
+        &self.events
+    }
+
+    /// Directory the local shell process is currently in. This follows a
+    /// manual `cd`, unlike the spawn directory kept by the UI.
+    pub fn current_dir(&self) -> Option<std::path::PathBuf> {
+        self.shell_pid.and_then(crate::process::current_dir)
+    }
+
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
         let _ = self.cmd.send(Command::Write(bytes.into()));
     }
@@ -124,6 +154,13 @@ impl SessionHandle {
 
     pub fn kill(&self) {
         let _ = self.cmd.send(Command::Kill);
+    }
+
+    /// Recolour every cell the terminal draws. `cob-term` resolves colours
+    /// while building a frame, so the actor must be told when the theme
+    /// changes; the UI never repaints cells itself.
+    pub fn set_palette(&self, palette: Palette) {
+        let _ = self.cmd.send(Command::SetPalette(palette));
     }
 
     pub fn meta(&self) -> SessionMeta {
@@ -168,6 +205,8 @@ enum Command {
         agent: Option<AgentRef>,
         source: Option<AgentSource>,
     },
+    /// Replace the terminal palette (theme switch).
+    SetPalette(Palette),
     Kill,
 }
 
@@ -323,7 +362,7 @@ pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
     let master = pair.master;
     let killer = child.clone_killer();
 
-    let (feed_tx, feed_rx) = crossbeam_channel::unbounded();
+    let (feed_tx, feed_rx) = crossbeam_channel::bounded(FEED_CAPACITY);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     spawn_reader(id, reader, feed_tx.clone());
     spawn_waiter(id, child, feed_tx.clone());
@@ -345,6 +384,8 @@ pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
             scrollback: config.scrollback,
             label: spec.label,
             kind: SessionKind::Local,
+            shell_pid,
+            palette: config.palette,
         },
         backend,
         feed_rx,
@@ -363,7 +404,7 @@ pub fn spawn_stream(
     label: String,
 ) -> anyhow::Result<(SessionHandle, StreamPeer)> {
     let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (feed_tx, feed_rx) = crossbeam_channel::unbounded();
+    let (feed_tx, feed_rx) = crossbeam_channel::bounded(FEED_CAPACITY);
     let backend: Box<dyn Backend> = Box::new(StreamBackend {
         commands: command_tx,
     });
@@ -374,6 +415,10 @@ pub fn spawn_stream(
             scrollback,
             label,
             kind: SessionKind::Ssh,
+            shell_pid: None,
+            // Stream sessions start with the built-in palette; the UI pushes
+            // the active theme with `SessionHandle::set_palette`.
+            palette: Palette::default(),
         },
         backend,
         feed_rx,
@@ -393,6 +438,8 @@ struct ActorConfig {
     scrollback: usize,
     label: String,
     kind: SessionKind,
+    shell_pid: Option<u32>,
+    palette: Palette,
 }
 
 fn spawn_actor(
@@ -405,7 +452,8 @@ fn spawn_actor(
     let (frames, wake) = FrameSink::new();
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
 
-    let terminal = Terminal::new(config.cols, config.rows, config.scrollback);
+    let mut terminal = Terminal::new(config.cols, config.rows, config.scrollback);
+    terminal.set_palette(config.palette);
     let tracker = StatusTracker::new(config.label.clone(), 0);
     let started = tracker.started_at();
     let meta = Arc::new(Mutex::new(tracker.snapshot()));
@@ -423,6 +471,7 @@ fn spawn_actor(
         started,
         last_meta: Instant::now() - Duration::from_secs(1),
         last_screen: Instant::now() - Duration::from_secs(1),
+        last_screen_generation: 0,
     };
     actor.publish_now();
 
@@ -435,6 +484,7 @@ fn spawn_actor(
         id,
         label: config.label,
         kind: config.kind,
+        shell_pid: config.shell_pid,
         frames,
         wake,
         events: events_rx,
@@ -444,7 +494,8 @@ fn spawn_actor(
 }
 
 fn spawn_reader(id: SessionId, mut reader: Box<dyn Read + Send>, feed: CbSender<Feed>) {
-    let _ = thread::Builder::new()
+    let thread_feed = feed.clone();
+    let spawned = thread::Builder::new()
         .name(format!("{}-reader-{id}", cob_brand::SLUG))
         .spawn(move || {
             let mut buffer = [0u8; 64 * 1024];
@@ -456,11 +507,21 @@ fn spawn_reader(id: SessionId, mut reader: Box<dyn Read + Send>, feed: CbSender<
                             return;
                         }
                     }
-                    Err(_) => break,
+                    Err(error) => {
+                        // A read failure is not a clean end of stream: report it
+                        // so the pane stops instead of silently going quiet.
+                        let _ = feed.send(Feed::Error(format!("pty read failed: {error}")));
+                        return;
+                    }
                 }
             }
             let _ = feed.send(Feed::Eof);
         });
+    if let Err(error) = spawned {
+        let _ = thread_feed.send(Feed::Error(format!(
+            "failed to start the pty reader: {error}"
+        )));
+    }
 }
 
 fn spawn_waiter(
@@ -468,18 +529,31 @@ fn spawn_waiter(
     mut child: Box<dyn portable_pty::Child + Send + Sync>,
     feed: CbSender<Feed>,
 ) {
-    let _ = thread::Builder::new()
+    let thread_feed = feed.clone();
+    let spawned = thread::Builder::new()
         .name(format!("{}-wait-{id}", cob_brand::SLUG))
         .spawn(move || {
             let code = child.wait().ok().map(|status| status.exit_code() as i32);
             let _ = feed.send(Feed::Exit(code));
         });
+    if let Err(error) = spawned {
+        // Without this wait thread the pane would never publish an exit.
+        let _ = thread_feed.send(Feed::Error(format!(
+            "failed to start the child waiter: {error}"
+        )));
+    }
 }
 
 /// How often the live screen is handed to the agent-state detector. Blocked /
 /// idle prompts only need to be noticed within a frame or two; reading the
 /// whole viewport on every output chunk would be wasteful.
 const SCREEN_POLL: Duration = Duration::from_millis(100);
+
+/// Bounded queue between the transport (PTY reader thread or SSH task) and the
+/// actor. Chunks are at most 64 KiB, so this caps buffered output at 8 MiB; a
+/// full queue blocks the reader, which is what makes the backpressure contract
+/// real. An unbounded queue grew without limit whenever the actor fell behind.
+const FEED_CAPACITY: usize = 128;
 
 struct Actor {
     id: SessionId,
@@ -496,6 +570,9 @@ struct Actor {
     last_meta: Instant,
     /// Last time the live screen was handed to the agent detector.
     last_screen: Instant,
+    /// Terminal generation the last screen observation was built from. The
+    /// detector only reads the viewport when the screen actually changed.
+    last_screen_generation: u64,
 }
 
 impl Actor {
@@ -530,7 +607,13 @@ impl Actor {
                     if self.dirty {
                         self.publish(false);
                     }
-                    if self.last_screen.elapsed() >= SCREEN_POLL && self.tracker.tracks_screen() {
+                    // Re-reading the viewport costs a String per row; skip it
+                    // when nothing was drawn since the last observation. The
+                    // time-based transitions are handled by `tick` below.
+                    if self.last_screen.elapsed() >= SCREEN_POLL
+                        && self.tracker.tracks_screen()
+                        && self.terminal.generation() != self.last_screen_generation
+                    {
                         self.observe_screen();
                     }
                     let change = self.tracker.tick(self.now_ms());
@@ -541,8 +624,12 @@ impl Actor {
             }
         }
 
-        self.publish_now();
-        self.finish(None, true);
+        // Only a loop that ended without an explicit exit (a command channel
+        // closing, for example) was killed; a normal exit already finished.
+        if !self.exited {
+            self.publish_now();
+            self.finish(None, true);
+        }
     }
 
     fn now_ms(&self) -> u64 {
@@ -600,6 +687,9 @@ impl Actor {
                 }
 
                 if self.terminal.resize(cols, rows) {
+                    // The grid clamps to at least 2x1; the PTY must be told the
+                    // size the terminal actually took, not the request.
+                    let (cols, rows) = self.terminal.size();
                     if let Err(error) = self.backend.resize(cols, rows) {
                         self.emit_error(format!("resize failed: {error}"));
                     }
@@ -613,12 +703,17 @@ impl Actor {
             }
             Command::Scroll(delta) => {
                 self.terminal.scroll(delta);
-                self.publish_now();
+                // A wheel throws several events per frame; go through the
+                // normal latest-wins publish instead of allocating a snapshot
+                // (and a scrollback copy) for each one.
+                self.dirty = true;
+                self.publish(false);
                 true
             }
             Command::ScrollToBottom => {
                 self.terminal.scroll_to_bottom();
-                self.publish_now();
+                self.dirty = true;
+                self.publish(false);
                 true
             }
             Command::Focus(focused) => {
@@ -648,6 +743,13 @@ impl Actor {
                 // Apply the agent's screen manifest immediately instead of
                 // waiting for the next poll.
                 self.observe_screen();
+                true
+            }
+            Command::SetPalette(palette) => {
+                self.terminal.set_palette(palette);
+                // Colours are baked into the frame, so the next frame has to be
+                // rebuilt even though no bytes arrived.
+                self.publish_now();
                 true
             }
             Command::Kill => {
@@ -745,6 +847,7 @@ impl Actor {
             lines: self.terminal.visible_lines(),
         };
         self.last_screen = Instant::now();
+        self.last_screen_generation = self.terminal.generation();
         let change = self.tracker.observe_screen(&screen, self.now_ms());
         if change.changed() {
             self.sync_meta(change, false);
@@ -778,6 +881,13 @@ impl Actor {
     }
 
     fn finish(&mut self, code: Option<i32>, killed: bool) -> bool {
+        // `finish` is idempotent. The loop tail calls it after a normal exit
+        // already reported one, and a second call would overwrite the exit
+        // code with `None` and claim the pane was killed.
+        if self.exited {
+            return false;
+        }
+        self.exited = true;
         // A process that exits mid-update will never send the release. Parse
         // the buffered tail so the final frame is complete; its pty responses
         // are dropped because the child is already gone.
@@ -795,10 +905,7 @@ impl Actor {
             true,
         );
         self.publish_now();
-        if !self.exited {
-            self.exited = true;
-            let _ = self.events.try_send(SessionEvent::Exited { code });
-        }
+        let _ = self.events.try_send(SessionEvent::Exited { code });
         false
     }
 
@@ -868,6 +975,82 @@ mod tests {
             thread::sleep(Duration::from_millis(15));
         }
         false
+    }
+
+    #[test]
+    fn a_flood_larger_than_the_feed_queue_arrives_completely() {
+        let (handle, peer) =
+            spawn_stream(120, 40, 1000, "flood".to_string()).expect("spawn stream");
+        // 600 chunks of 2000 bytes is well past FEED_CAPACITY, so the producer
+        // thread has to block on a full queue instead of buffering everything.
+        let producer = thread::spawn(move || {
+            let chunk = vec![b'x'; 2000];
+            for _ in 0..600 {
+                peer.output(&chunk);
+            }
+            peer.output(b"\r\nEND-OF-FLOOD\r\n");
+        });
+        assert!(
+            wait_for_text(&handle, "END-OF-FLOOD", Duration::from_secs(20)),
+            "the tail of a flood was lost"
+        );
+        producer.join().expect("producer thread");
+    }
+
+    #[test]
+    fn a_normal_exit_is_reported_once() {
+        let (handle, peer) =
+            spawn_stream(40, 10, 200, "exit-once".to_string()).expect("spawn stream");
+        peer.exit(Some(3));
+
+        // Collect events until the exit is visible in the metadata.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !handle.meta().ended_ms.is_some() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Give the actor loop time to run its tail; a second finish would
+        // publish a duplicate `Exited` event here.
+        thread::sleep(Duration::from_millis(150));
+
+        let mut exits = Vec::new();
+        while let Ok(event) = handle.events.try_recv() {
+            if let SessionEvent::Exited { code } = event {
+                exits.push(code);
+            }
+        }
+        assert_eq!(exits, vec![Some(3)], "exit was reported more than once");
+
+        let meta = handle.meta();
+        assert_eq!(meta.exit_code, Some(3));
+        // Exit code 3 is not success, and the process was not killed.
+        assert_eq!(meta.status, SessionStatus::Error);
+    }
+
+    #[test]
+    fn a_palette_change_recolors_the_next_frame() {
+        let (handle, peer) = spawn_stream(20, 4, 100, "palette".to_string()).expect("spawn stream");
+        peer.output(b"hi");
+        assert!(wait_for_text(&handle, "hi", Duration::from_secs(2)));
+
+        let desired = cob_term::Rgb::new(1, 2, 3);
+        let mut palette = Palette::default();
+        palette.foreground = desired;
+        // Cells inherit the default foreground until a program sets one.
+        handle.set_palette(palette);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(frame) = handle.frames.peek()
+                && frame.cell(0, 0).is_some_and(|cell| cell.fg == desired)
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the frame kept the old palette after set_palette"
+            );
+            thread::sleep(Duration::from_millis(15));
+        }
     }
 
     #[test]

@@ -73,7 +73,6 @@ pub struct Terminal {
     cols: u16,
     rows: u16,
     title: String,
-    bell: bool,
     generation: u64,
     effects: Arc<Mutex<Effects>>,
 }
@@ -98,7 +97,6 @@ impl Terminal {
             cols,
             rows,
             title: String::new(),
-            bell: false,
             generation: 0,
             effects,
         }
@@ -151,17 +149,19 @@ impl Terminal {
                 .extend_from_slice(formatter(window_size).as_bytes());
         }
         for (index, formatter) in effects.color_requests.drain(..) {
-            let color = if index < 256 {
-                self.palette.indexed(index as u8)
-            } else {
-                self.palette.foreground
+            // xterm reserves 256/257/258 for the foreground, background and
+            // cursor colours; every earlier index is a 256-colour palette slot.
+            let color = match index {
+                256 => self.palette.foreground,
+                257 => self.palette.background,
+                258 => self.palette.cursor,
+                index => self.palette.indexed(index as u8),
             };
             output
                 .pty_write
                 .extend_from_slice(formatter(to_ansi_rgb(color)).as_bytes());
         }
 
-        self.bell |= output.bell;
         output
     }
 
@@ -235,6 +235,13 @@ impl Terminal {
 
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    /// Bumped by every mutation that can change what the screen shows (output,
+    /// resize, scroll, palette). Cheap "did anything change" check for callers
+    /// that would otherwise rebuild the visible text on a timer.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn scroll(&mut self, delta: i32) {
@@ -331,7 +338,6 @@ impl Terminal {
             display_offset,
             history_size,
             modes: Modes::from_term_mode(*self.term.mode()),
-            bell: std::mem::take(&mut self.bell),
             generation: self.generation,
         };
         frame
@@ -454,6 +460,30 @@ mod tests {
         assert_eq!(frame.row_text(1).trim_end(), "world");
         assert_eq!(frame.cursor.row, 1);
         assert_eq!(frame.cursor.col, 5);
+    }
+
+    #[test]
+    fn scrolling_moves_the_viewport_through_history() {
+        let mut term = Terminal::new(20, 3, 100);
+        for line in 0..10 {
+            term.feed(format!("line {line}\r\n").as_bytes());
+        }
+        assert_eq!(term.scroll_display_offset(), 0);
+
+        // A positive delta scrolls up into the scrollback; the visible rows
+        // must follow, not just the offset.
+        term.scroll(2);
+        let frame = term.frame();
+        assert_eq!(frame.display_offset, 2);
+        // The live view is "line 8", "line 9" and the empty prompt row.
+        assert_eq!(frame.row_text(0).trim_end(), "line 6");
+        assert_eq!(frame.row_text(2).trim_end(), "line 8");
+
+        // A negative delta goes back towards the live edge.
+        term.scroll(-1);
+        assert_eq!(term.scroll_display_offset(), 1);
+        term.scroll_to_bottom();
+        assert_eq!(term.scroll_display_offset(), 0);
     }
 
     #[test]

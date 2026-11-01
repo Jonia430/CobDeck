@@ -32,11 +32,38 @@ pub fn find_matches(
     }
     let lowered = text.to_lowercase();
     if lowered.len() == text.len() {
-        // Offsets in the lowercased copy line up with the original, which lets
-        // the fast substring scan be reused.
-        return scan(&lowered, &query.to_lowercase(), whole_word, text);
+        // Equal byte length is necessary but not sufficient for offsets to line
+        // up: `ẞ` shrinks by one byte while `İ` grows by one, so a match in the
+        // lowercased copy can land inside a character of the original. Only
+        // reuse the fast scan when every endpoint is a char boundary of `text`;
+        // otherwise the range would panic in `&text[..offset]` downstream.
+        let matches = scan(&lowered, &query.to_lowercase(), whole_word, text);
+        if matches
+            .iter()
+            .all(|range| text.is_char_boundary(range.start) && text.is_char_boundary(range.end))
+        {
+            return matches;
+        }
     }
     scan_ignore_case(text, query, whole_word)
+}
+
+/// Why `query` cannot be used, when it cannot. The find bar shows this instead
+/// of "no results", which made a typo in a pattern look like an empty file.
+pub fn query_error(query: &str, regex: bool, whole_word: bool) -> Option<String> {
+    if query.is_empty() || !regex {
+        return None;
+    }
+    let pattern = if whole_word {
+        format!(r"\b(?:{query})\b")
+    } else {
+        query.to_string()
+    };
+    regex::RegexBuilder::new(&pattern)
+        .size_limit(2 * 1024 * 1024)
+        .build()
+        .err()
+        .map(|error| error.to_string())
 }
 
 fn scan_regex(
@@ -237,6 +264,34 @@ mod tests {
     }
 
     #[test]
+    fn case_folding_that_changes_length_keeps_char_boundaries() {
+        // `ẞ` lowercases to a shorter `ß` and `İ` to a longer `i̇`, so the total
+        // byte length stays the same while the boundaries move.
+        for text in ["ẞİ", "İẞ", "aẞİb", "İİẞẞ"] {
+            for query in ["i", "s", "ß", "ẞ", "İ", "a"] {
+                for range in find_matches(text, query, false, false, false) {
+                    assert!(
+                        text.is_char_boundary(range.start),
+                        "{text:?} {query:?} start {} is not a boundary",
+                        range.start
+                    );
+                    assert!(
+                        text.is_char_boundary(range.end),
+                        "{text:?} {query:?} end {} is not a boundary",
+                        range.end
+                    );
+                }
+            }
+        }
+        // The scan must still find ordinary matches in such text (both the
+        // upper-case and the lower-case spelling match case-insensitively).
+        assert_eq!(
+            find_matches("Œuvre œuvre", "œuvre", false, false, false),
+            vec![0..6, 7..13]
+        );
+    }
+
+    #[test]
     fn regex_and_whole_word_modes() {
         let text = "cat catalog 42 7";
         assert_eq!(
@@ -245,6 +300,16 @@ mod tests {
         );
         assert_eq!(find_matches(text, r"cat", true, true, true), vec![0..3]);
         assert!(find_matches(text, "(", true, false, true).is_empty());
+    }
+
+    #[test]
+    fn an_invalid_pattern_is_reported_not_swallowed() {
+        assert!(query_error("(", true, false).is_some());
+        assert!(query_error("(", true, true).is_some());
+        assert!(query_error("(", false, false).is_none());
+        assert!(query_error("ok(", false, false).is_none());
+        assert!(query_error(r"\d+", true, false).is_none());
+        assert!(query_error("", true, false).is_none());
     }
 
     #[test]

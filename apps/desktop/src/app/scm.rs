@@ -39,31 +39,9 @@ impl CobDeckApp {
                 section,
                 depth,
                 name,
-                path,
-            } => {
-                let file = self
-                    .git_status
-                    .as_ref()
-                    .and_then(|status| status.files.iter().find(|file| &file.path == path))
-                    .cloned();
-                let Some(file) = file else {
-                    return div().h(px(24.0)).into_any_element();
-                };
-                let ordered: Vec<String> = self
-                    .scm
-                    .snapshot
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.section(*section))
-                    .map(|section| {
-                        section
-                            .resources
-                            .iter()
-                            .map(|resource| resource.path.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                self.git_file_row(&file, *section, *depth, name, &ordered, cx)
-            }
+                file,
+                ordered,
+            } => self.git_file_row(file.as_ref(), *section, *depth, name, ordered.clone(), cx),
         }
     }
 
@@ -135,7 +113,7 @@ impl CobDeckApp {
         kind: ScmSectionKind,
         depth: usize,
         name: &str,
-        ordered: &[String],
+        ordered: Rc<Vec<String>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let path = file.path.clone();
@@ -145,7 +123,8 @@ impl CobDeckApp {
         let context_path = file.path.clone();
         let hunk_path = file.path.clone();
         let discard_path = file.path.clone();
-        let ordered_for_click = ordered.to_vec();
+        // Shared with the whole section instead of copied per row.
+        let ordered_for_click = ordered;
         let label = file.label.clone();
         let display = name.to_string();
         let staged = kind == ScmSectionKind::Staged;
@@ -494,12 +473,6 @@ impl CobDeckApp {
                 &fallback
             }
         };
-        let sections = snapshot.visible_sections(&options);
-        let file_by_path: HashMap<&str, &GitFile> = status
-            .files
-            .iter()
-            .map(|file| (file.path.as_str(), file))
-            .collect();
         let tree_view = self.git_tree_view;
         let graph_open = self.git_graph_open;
 
@@ -563,56 +536,30 @@ impl CobDeckApp {
                         format!("☰ {}", self.tr("list", "列表"))
                     }),
             )
+            // Fetch / pull / push / stash live in a labelled dropdown: four
+            // single-letter buttons in the header were cryptic and noisy.
             .child(
                 div()
-                    .id("git-fetch")
+                    .id("git-actions")
                     .px_1()
                     .text_xs()
                     .text_color(rgba(theme::muted()))
                     .cursor_pointer()
                     .hover(|style| style.text_color(rgba(theme::text())))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.git_remote(GitRemote::Fetch, cx);
-                    }))
-                    .child("F"),
-            )
-            .child(
-                div()
-                    .id("git-pull")
-                    .px_1()
-                    .text_xs()
-                    .text_color(rgba(theme::muted()))
-                    .cursor_pointer()
-                    .hover(|style| style.text_color(rgba(theme::text())))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.git_remote(GitRemote::Pull, cx);
-                    }))
-                    .child("P"),
-            )
-            .child(
-                div()
-                    .id("git-push")
-                    .px_1()
-                    .text_xs()
-                    .text_color(rgba(theme::muted()))
-                    .cursor_pointer()
-                    .hover(|style| style.text_color(rgba(theme::text())))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.git_remote(GitRemote::Push, cx);
-                    }))
-                    .child("↑"),
-            )
-            .child(
-                div()
-                    .id("git-stash")
-                    .px_1()
-                    .text_xs()
-                    .text_color(rgba(theme::muted()))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.stash_changes(cx);
-                    }))
-                    .child("St"),
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_context_menu(
+                                ContextMenuTarget::GitActions,
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child("⋯"),
             )
             .child(
                 div()
@@ -805,6 +752,14 @@ impl CobDeckApp {
         let rows = match cached {
             Some(rows) => rows,
             None => {
+                // Both of these are O(files); they only matter when the row
+                // model is rebuilt, never on a plain repaint.
+                let sections = snapshot.visible_sections(&options);
+                let file_by_path: HashMap<&str, &GitFile> = status
+                    .files
+                    .iter()
+                    .map(|file| (file.path.as_str(), file))
+                    .collect();
                 let mut rows: Vec<GitPanelRow> = Vec::new();
                 for section in &sections {
                     let kind = section.kind;
@@ -827,6 +782,16 @@ impl CobDeckApp {
                         rows.push(GitPanelRow::Empty);
                         continue;
                     }
+                    // Built once per section and shared by every row: shift-click
+                    // used to clone the whole path list for each visible row on
+                    // every frame.
+                    let ordered: Rc<Vec<String>> = Rc::new(
+                        section
+                            .resources
+                            .iter()
+                            .map(|resource| resource.path.clone())
+                            .collect(),
+                    );
                     if tree_view {
                         for row in git_tree_rows(&files, kind.id(), &self.git_tree_collapsed) {
                             match row {
@@ -848,7 +813,8 @@ impl CobDeckApp {
                                         section: kind,
                                         depth,
                                         name,
-                                        path: file.path.clone(),
+                                        file: Rc::new(file.clone()),
+                                        ordered: ordered.clone(),
                                     })
                                 }
                             }
@@ -859,7 +825,8 @@ impl CobDeckApp {
                                 section: kind,
                                 depth: 0,
                                 name: file.path.clone(),
-                                path: file.path.clone(),
+                                file: Rc::new(file.clone()),
+                                ordered: ordered.clone(),
                             });
                         }
                     }
@@ -1282,6 +1249,10 @@ impl CobDeckApp {
     pub(super) fn sync_git(&mut self) {
         // A workspace/pane switch invalidates any in-flight save refresh.
         self.git_async_generation = self.git_async_generation.wrapping_add(1);
+        // Remote status loads run asynchronously; bumping this makes results
+        // started for the previous workspace/pane land nowhere instead of
+        // repainting the new panel with another repository's files.
+        self.remote_git_generation = self.remote_git_generation.wrapping_add(1);
         if let Some(remote) = self.active_remote_git() {
             self.remote_git = Some(remote);
             self.git = None;
@@ -1830,7 +1801,10 @@ impl CobDeckApp {
                 .map(|path| shq(path))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let command = format!("git -C {} add -- {}", shq(&remote.root), list);
+            // `-A` mirrors the local `GitRepo::stage`: a plain `git add` fails
+            // with "pathspec did not match" for a section that contains a
+            // deletion and takes the whole section down with it.
+            let command = format!("git -C {} add -A -- {}", shq(&remote.root), list);
             self.remote_git_run(command, cx);
             return;
         }
@@ -1997,102 +1971,47 @@ impl CobDeckApp {
         };
         let path = pending.path.clone();
         let staged = pending.staged;
-        div()
-            .absolute()
-            .occlude()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(theme::overlay())
-            .child(
+        self.confirm_dialog(
+            cx,
+            420.0,
+            vec![
                 div()
-                    .w(px(420.0))
-                    .rounded_lg()
-                    .bg(rgba(theme::panel()))
-                    .border_1()
-                    .border_color(rgba(theme::border_strong()))
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child(self.tr("Discard changes?", "丢弃修改？")),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgba(theme::danger()))
-                            .child(path),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(theme::muted()))
-                            .child(if staged {
-                                self.tr(
-                                    "The file is unstaged and restored to HEAD. These changes cannot be recovered.",
-                                    "会取消暂存并把文件恢复到 HEAD，这些改动无法恢复。",
-                                )
-                            } else {
-                                self.tr(
-                                    "The file is restored to HEAD. These changes cannot be recovered.",
-                                    "会把文件恢复到 HEAD，这些改动无法恢复。",
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("discard-cancel")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgba(theme::input_bg()))
-                                    .border_1()
-                                    .border_color(rgba(theme::border_soft()))
-                                    .text_sm()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(theme::hover_strong())))
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.pending_discard = None;
-                                        cx.notify();
-                                    }))
-                                    .child(self.tr("Cancel", "取消")),
-                            )
-                            .child(
-                                div()
-                                    .id("discard-confirm")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgba(theme::danger_bg()))
-                                    .border_1()
-                                    .border_color(rgba(theme::danger_border()))
-                                    .text_sm()
-                                    .text_color(rgba(theme::danger_text()))
-                                    .cursor_pointer()
-                                    .hover(|style| {
-                                        style
-                                            .bg(rgba(theme::danger()))
-                                            .text_color(rgba(theme::bg()))
-                                    })
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.confirm_discard(cx);
-                                    }))
-                                    .child(self.tr("Discard", "丢弃")),
-                            ),
-                    ),
-            )
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(self.tr("Discard changes?", "丢弃修改？"))
+                    .into_any_element(),
+                div()
+                    .text_sm()
+                    .text_color(rgba(theme::danger()))
+                    .child(path)
+                    .into_any_element(),
+                div()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(if staged {
+                        self.tr(
+                            "The file is unstaged and restored to HEAD. These changes cannot be recovered.",
+                            "会取消暂存并把文件恢复到 HEAD，这些改动无法恢复。",
+                        )
+                    } else {
+                        self.tr(
+                            "The file is restored to HEAD. These changes cannot be recovered.",
+                            "会把文件恢复到 HEAD，这些改动无法恢复。",
+                        )
+                    })
+                    .into_any_element(),
+            ],
+            "discard-cancel",
+            self.tr("Cancel", "取消"),
+            |this, _event, _window, cx| {
+                this.pending_discard = None;
+                cx.notify();
+            },
+            "discard-confirm",
+            self.tr("Discard", "丢弃"),
+            true,
+            |this, _event, _window, cx| this.confirm_discard(cx),
+        )
             .into_any_element()
     }
     /// Refresh an already-open side-by-side tab for `path` after a Git action
@@ -2211,9 +2130,11 @@ impl CobDeckApp {
         };
         let options = self.commit_options();
         if let Some(remote) = self.remote_git.clone() {
-            let stage = match self.smart_commit_decision().0 {
-                SmartCommitPlan::StageAll => "git add -A && ",
-                SmartCommitPlan::StageTracked => "git add -u && ",
+            // The remote branch has to mirror the local one: stage exactly the
+            // filtered paths (a bare `git add -u` would also stage resolved
+            // conflicts) and run the post-commit action once the commit lands.
+            let (plan, paths) = self.smart_commit_decision();
+            match plan {
                 SmartCommitPlan::NoStagedChanges => {
                     self.git_error = Some(
                         "no staged changes; enable smart commit or stage files first".to_string(),
@@ -2226,30 +2147,22 @@ impl CobDeckApp {
                     cx.notify();
                     return;
                 }
-                _ => "",
-            };
-            let mut flags = String::new();
-            if options.amend {
-                flags.push_str(" --amend");
+                _ => {}
             }
-            if options.sign_off {
-                flags.push_str(" --signoff");
-            }
-            if message.is_empty() {
-                flags.push_str(" --no-edit");
-            }
-            let command = if message.is_empty() {
-                format!("{stage}git -C {} commit{flags}", shq(&remote.root))
-            } else {
-                format!(
-                    "{stage}git -C {} commit{flags} -m {}",
-                    shq(&remote.root),
-                    shq(&message)
-                )
-            };
-            self.git_message.update(cx, |field, cx| field.clear(cx));
-            self.git_amend = false;
-            self.remote_git_run(command, cx);
+            let command = remote_commit_command(&remote.root, plan, &paths, &options, &message);
+            let post = self.settings.scm.post_commit_command;
+            // Clear the message only after git accepted the commit: clearing
+            // it up front lost the user's text on every failure.
+            self.remote_git_run_with(command, cx, move |this, cx| {
+                this.git_message.update(cx, |field, cx| field.clear(cx));
+                this.git_amend = false;
+                match post {
+                    PostCommitCommand::Push | PostCommitCommand::Sync => {
+                        this.git_remote(GitRemote::Push, cx);
+                    }
+                    PostCommitCommand::None => {}
+                }
+            });
             return;
         }
         let (plan, paths) = self.smart_commit_decision();
@@ -2578,6 +2491,17 @@ impl CobDeckApp {
     }
 
     pub(super) fn remote_git_run(&mut self, command: String, cx: &mut Context<Self>) {
+        self.remote_git_run_with(command, cx, |_, _| {});
+    }
+
+    /// Run a remote git command and, only when it succeeds, apply a follow-up
+    /// action (clearing the commit message, pushing after a commit).
+    pub(super) fn remote_git_run_with(
+        &mut self,
+        command: String,
+        cx: &mut Context<Self>,
+        on_success: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
         let Some(remote) = self.remote_git.clone() else {
             return;
         };
@@ -2612,6 +2536,7 @@ impl CobDeckApp {
                             });
                         } else {
                             this.git_error = None;
+                            on_success(this, cx);
                         }
                     }
                     Err(error) => this.git_error = Some(format!("{error:#}")),
@@ -2620,5 +2545,117 @@ impl CobDeckApp {
             });
         })
         .detach();
+    }
+}
+
+/// Build the remote commit command line.
+///
+/// Remote and local commits must agree: staging uses `add -A` (so a deletion
+/// survives) and `StageTracked` stages exactly the filtered paths instead of a
+/// blanket `git add -u`, which would also mark unresolved conflicts resolved.
+fn remote_commit_command(
+    root: &str,
+    plan: SmartCommitPlan,
+    paths: &[String],
+    options: &cob_git::CommitOptions,
+    message: &str,
+) -> String {
+    let mut commands: Vec<String> = Vec::new();
+    match plan {
+        SmartCommitPlan::StageAll => commands.push(format!("git -C {} add -A", shq(root))),
+        SmartCommitPlan::StageTracked if !paths.is_empty() => {
+            let list = paths
+                .iter()
+                .map(|path| shq(path))
+                .collect::<Vec<_>>()
+                .join(" ");
+            commands.push(format!("git -C {} add -A -- {}", shq(root), list));
+        }
+        _ => {}
+    }
+    let mut flags = String::new();
+    if options.amend {
+        flags.push_str(" --amend");
+    }
+    if options.sign_off {
+        flags.push_str(" --signoff");
+    }
+    if message.is_empty() {
+        flags.push_str(" --no-edit");
+    }
+    commands.push(if message.is_empty() {
+        format!("git -C {} commit{flags}", shq(root))
+    } else {
+        format!("git -C {} commit{flags} -m {}", shq(root), shq(message))
+    });
+    commands.join(" && ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options() -> cob_git::CommitOptions {
+        cob_git::CommitOptions::default()
+    }
+
+    #[test]
+    fn a_tracked_smart_commit_stages_only_the_filtered_paths() {
+        let command = remote_commit_command(
+            "/srv/app",
+            SmartCommitPlan::StageTracked,
+            &["src/a.rs".to_string(), "old name.rs".to_string()],
+            &options(),
+            "msg",
+        );
+        assert!(
+            command.starts_with("git -C '/srv/app' add -A -- 'src/a.rs' 'old name.rs' && "),
+            "{command}"
+        );
+        assert!(!command.contains("add -u"), "{command}");
+    }
+
+    #[test]
+    fn a_stage_all_smart_commit_stages_deletions_too() {
+        let command = remote_commit_command(
+            "/srv/app",
+            SmartCommitPlan::StageAll,
+            &[],
+            &options(),
+            "msg",
+        );
+        assert_eq!(
+            command,
+            "git -C '/srv/app' add -A && git -C '/srv/app' commit -m 'msg'"
+        );
+    }
+
+    #[test]
+    fn commit_flags_and_quoting() {
+        let mut flags = options();
+        flags.amend = true;
+        flags.sign_off = true;
+        let command = remote_commit_command(
+            "/srv/app",
+            SmartCommitPlan::CommitIndex,
+            &[],
+            &flags,
+            "it's done",
+        );
+        // `shq` escapes a quote as `'\''` so the shell still sees one argument.
+        assert_eq!(
+            command,
+            "git -C '/srv/app' commit --amend --signoff -m 'it'\\''s done'"
+        );
+
+        // An empty message means "amend without editing the message".
+        let command = remote_commit_command(
+            "/srv/app",
+            SmartCommitPlan::CommitIndex,
+            &[],
+            &options(),
+            "",
+        );
+        assert!(command.ends_with(" commit --no-edit"), "{command}");
     }
 }

@@ -343,6 +343,45 @@ impl WorkspaceSet {
         fs::rename(&temp, path).map_err(|error| WorkspaceError::Io(error.to_string()))?;
         Ok(())
     }
+
+    /// Save this window's changes over a fresh read of `path`.
+    ///
+    /// `baseline` is the state this window last loaded or wrote. Only entries
+    /// added, removed or changed since then are applied, so a second window's
+    /// concurrent edits survive instead of being erased by a whole-file write.
+    pub fn save_merging(&self, path: &Path, baseline: &Self) -> Result<(), WorkspaceError> {
+        let disk = Self::load(path).unwrap_or_else(|| baseline.clone());
+        self.merge_onto(disk, baseline).save(path)
+    }
+
+    /// Apply the changes between `baseline` and `self` onto `disk`.
+    fn merge_onto(&self, mut disk: Self, baseline: &Self) -> Self {
+        for previous in &baseline.workspaces {
+            match self.workspaces.iter().find(|w| w.id == previous.id) {
+                None => disk.workspaces.retain(|w| w.id != previous.id),
+                Some(current) if current != previous => {
+                    match disk.workspaces.iter_mut().find(|w| w.id == previous.id) {
+                        Some(slot) => *slot = current.clone(),
+                        None => disk.workspaces.push(current.clone()),
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        for current in &self.workspaces {
+            let known = baseline.workspaces.iter().any(|w| w.id == current.id);
+            let present = disk.workspaces.iter().any(|w| w.id == current.id);
+            if !known && !present {
+                disk.workspaces.push(current.clone());
+            }
+        }
+        if self.active_workspace != baseline.active_workspace {
+            disk.active_workspace = self.active_workspace.clone();
+        }
+        disk.next_id = disk.next_id.max(self.next_id);
+        disk.validate_active();
+        disk
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -598,6 +637,63 @@ mod tests {
                 .any(|entry| entry.file_name().to_string_lossy().contains("broken"))
         );
         let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn save_merging_keeps_the_other_windows_edits() {
+        let state_dir = temp_dir("merge");
+        let path = state_dir.join("state.json");
+
+        let mut window_a = WorkspaceSet::default();
+        let a = window_a.add_remote("/srv/a").unwrap().id;
+        let b = window_a.add_remote("/srv/b").unwrap().id;
+        window_a.save(&path).unwrap();
+
+        // Both windows start from the same file.
+        let mut window_b = WorkspaceSet::load(&path).unwrap();
+        let baseline_b = window_b.clone();
+        let baseline_a = window_a.clone();
+
+        // A adds a workspace and renames one; B only renames its own.
+        let c = window_a.add_remote("/srv/c").unwrap().id;
+        window_a.rename(&a, "renamed-a");
+        window_a.save_merging(&path, &baseline_a).unwrap();
+        window_b.rename(&b, "renamed-b");
+        window_b.save_merging(&path, &baseline_b).unwrap();
+
+        let merged = WorkspaceSet::load(&path).unwrap();
+        assert_eq!(merged.get(&a).unwrap().name, "renamed-a");
+        assert_eq!(merged.get(&b).unwrap().name, "renamed-b");
+        assert_eq!(merged.get(&c).unwrap().root.to_string_lossy(), "/srv/c");
+
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn save_merging_removes_only_what_this_window_removed() {
+        let state_dir = temp_dir("merge-remove");
+        let path = state_dir.join("state.json");
+
+        let mut window_a = WorkspaceSet::default();
+        let a = window_a.add_remote("/srv/a").unwrap().id;
+        let b = window_a.add_remote("/srv/b").unwrap().id;
+        window_a.save(&path).unwrap();
+
+        let mut window_b = WorkspaceSet::load(&path).unwrap();
+        let baseline_b = window_b.clone();
+        let baseline_a = window_a.clone();
+
+        let c = window_a.add_remote("/srv/c").unwrap().id;
+        window_a.save_merging(&path, &baseline_a).unwrap();
+        window_b.remove(&b);
+        window_b.save_merging(&path, &baseline_b).unwrap();
+
+        let merged = WorkspaceSet::load(&path).unwrap();
+        assert!(merged.get(&a).is_some());
+        assert!(merged.get(&b).is_none());
+        assert!(merged.get(&c).is_some());
+
         let _ = fs::remove_dir_all(state_dir);
     }
 
