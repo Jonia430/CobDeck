@@ -19,6 +19,8 @@ powershell -ExecutionPolicy Bypass -File ./scripts/build.ps1          # debug bu
 powershell -ExecutionPolicy Bypass -File ./scripts/build.ps1 -Release # release build
 powershell -ExecutionPolicy Bypass -File ./scripts/build.ps1 -Release -Sign # release + sign
 powershell -ExecutionPolicy Bypass -File ./scripts/run.ps1            # build + launch
+powershell -ExecutionPolicy Bypass -File ./scripts/dev.ps1            # incremental cargo run (debug)
+powershell -ExecutionPolicy Bypass -File ./scripts/dev.ps1 -NoBuild   # relaunch the last binary
 powershell -ExecutionPolicy Bypass -File ./scripts/sign.ps1 -SelfSigned # sign an existing exe
 ```
 

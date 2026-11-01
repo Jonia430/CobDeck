@@ -112,6 +112,15 @@ CobDeck/
 
    运行日志默认写到 `%LOCALAPPDATA%\cobdeck\cobdeck.log`。
 
+   **改代码后快速看效果**：用 `dev.ps1`，它复用同一套环境，直接 `cargo run`（只重编改动过的 crate，不会整包重来）：
+   ```powershell
+   .\scripts\dev.ps1               # 编译变化的部分并启动
+   .\scripts\dev.ps1 -NoBuild      # 不编译，直接启动上一次生成的 exe（改的是配置/数据时用）
+   .\scripts\dev.ps1 -Watch        # 保存即重编重启动（需要 cargo install cargo-watch）
+   .\scripts\dev.ps1 -Release      # 用 release 构建
+   ```
+   Rust 是提前编译的，没有“解释执行”模式，所以改源码必然要重新编译；但增量编译只重编改动的 crate 再链接，不需要单独“先构建 exe、再手动运行”。
+
    或者手动（PowerShell）：
    ```powershell
    $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
