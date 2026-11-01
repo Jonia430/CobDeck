@@ -960,15 +960,16 @@ impl CobDeckApp {
         let explorer = self.explorer_for(remote);
         let paths: Vec<String> = drag
             .paths
-            .into_iter()
+            .iter()
             .filter(|path| {
                 if !copy && parent_path(path) == target_dir {
                     return false;
                 }
                 let is_dir = explorer.find(path).is_some_and(ExplorerNode::is_dir);
                 let prefix = format!("{path}/");
-                !is_dir || (target_dir != *path && !target_dir.starts_with(&prefix))
+                !is_dir || (target_dir != **path && !target_dir.starts_with(&prefix))
             })
+            .cloned()
             .collect();
         if paths.is_empty() {
             return;
@@ -2184,7 +2185,12 @@ impl CobDeckApp {
         let ssh = pane.kind == SessionKind::Ssh;
         let session = pane.session.clone();
 
-        let line = dropped_path_line(&drag.paths, &drag.root, drag.remote, shell_kind_for(ssh));
+        let line = dropped_path_line(
+            drag.paths.as_slice(),
+            drag.root.as_str(),
+            drag.remote,
+            shell_kind_for(ssh),
+        );
         if line.is_empty() {
             return;
         }
@@ -2206,6 +2212,18 @@ impl CobDeckApp {
                 .map(|row| row.path.clone())
                 .collect::<Vec<_>>(),
         );
+        // One drag payload per frame, shared by every row that carries it.
+        let drag_root = Rc::new(if remote {
+            self.remote_tree.root.clone().unwrap_or_default()
+        } else {
+            self.fs
+                .as_ref()
+                .map(|fs| fs.root().to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
+        let selected_paths: Rc<Vec<String>> = Rc::new(self.explorer_for(remote).selected_paths());
+        let selection_label = (selected_paths.len() > 1)
+            .then(|| format!("{} {}", selected_paths.len(), self.tr("items", "项")));
         let inline = self
             .inline_file_edit
             .as_ref()
@@ -2244,10 +2262,26 @@ impl CobDeckApp {
                         color: color.unwrap_or(theme::accent()),
                         tooltip: None,
                     });
+            let drag = if row.selected && !selected_paths.is_empty() {
+                FileDrag {
+                    remote,
+                    root: drag_root.clone(),
+                    paths: selected_paths.clone(),
+                    label: selection_label.clone().unwrap_or_else(|| row.name.clone()),
+                }
+            } else {
+                FileDrag {
+                    remote,
+                    root: drag_root.clone(),
+                    paths: Rc::new(vec![row.path.clone()]),
+                    label: row.name.clone(),
+                }
+            };
             rows.push(FileListRow::Tree {
                 badge: custom_badge.or_else(|| self.git_badge(&row.path, row.kind.is_dir())),
                 path: row.path.clone(),
                 name: row.name,
+                drag: Rc::new(drag),
                 depth: row.depth,
                 kind: row.kind,
                 expanded: row.expanded,
@@ -2338,6 +2372,7 @@ impl CobDeckApp {
                 badge,
                 editing,
                 ordered,
+                drag,
             } => self.tree_row_element(
                 path,
                 name,
@@ -2350,6 +2385,7 @@ impl CobDeckApp {
                 badge.clone(),
                 *editing,
                 ordered.clone(),
+                drag.clone(),
                 remote,
                 cx,
             ),
@@ -2400,6 +2436,7 @@ impl CobDeckApp {
         badge: Option<FileBadge>,
         editing: bool,
         ordered: Rc<Vec<String>>,
+        drag: Rc<FileDrag>,
         remote: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2432,30 +2469,6 @@ impl CobDeckApp {
                 .text_color(rgba(theme::text_secondary()))
                 .child(name)
                 .into_any_element(),
-        };
-        let drag_paths = if selected {
-            self.explorer_for(remote).selected_paths()
-        } else {
-            vec![path.clone()]
-        };
-        let drag_label = if drag_paths.len() == 1 {
-            path.rsplit('/').next().unwrap_or(&path).to_string()
-        } else {
-            format!("{} {}", drag_paths.len(), self.tr("items", "项"))
-        };
-        let drag_root = if remote {
-            self.remote_tree.root.clone().unwrap_or_default()
-        } else {
-            self.fs
-                .as_ref()
-                .map(|fs| fs.root().to_string_lossy().into_owned())
-                .unwrap_or_default()
-        };
-        let file_drag = FileDrag {
-            remote,
-            root: drag_root,
-            paths: drag_paths,
-            label: drag_label,
         };
         let drop_view = cx.entity().downgrade();
         let drop_target = path.clone();
@@ -2501,7 +2514,7 @@ impl CobDeckApp {
             .when(selected, |this| this.bg(rgba(theme::selected())))
             .hover(|style| style.bg(rgba(theme::hover())))
             .when(!editing, |this| {
-                this.on_drag(file_drag, |drag, _, _, cx| {
+                this.on_drag((*drag).clone(), |drag, _, _, cx| {
                     cx.new(|_| FileDragGhost {
                         label: drag.label.clone(),
                     })
@@ -2719,7 +2732,7 @@ impl CobDeckApp {
     }
 
     pub(super) fn render_remote_files(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(fs) = self.active_remote() else {
+        let Some(fs) = self.active_remote_ref() else {
             return div()
                 .flex_1()
                 .p_3()

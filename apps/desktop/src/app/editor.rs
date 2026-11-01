@@ -83,6 +83,24 @@ impl EditorLineIndex {
                 .last()
                 .is_none_or(|range| range.end <= text.len())
     }
+
+    /// Byte range of line `index`, past the end when the buffer is shorter.
+    fn range(&self, index: usize) -> Option<Range<usize>> {
+        self.ranges.get(index).cloned()
+    }
+}
+
+/// One line of the working-tree text, as `working_lines` would have split it.
+///
+/// `working_lines` strips one trailing newline, so the empty range an index
+/// reports after the final `\n` is not a line of the file.
+fn diff_working_line<'a>(text: &'a str, lines: &EditorLineIndex, line: usize) -> Option<&'a str> {
+    let index = line.checked_sub(1)?;
+    let range = lines.range(index)?;
+    if range.is_empty() && range.start == text.len() {
+        return None;
+    }
+    text.get(range)
 }
 
 /// Indices to close for `scope`, relative to `target`. Ascending, so callers
@@ -167,7 +185,7 @@ fn selection_highlight() -> HighlightStyle {
 /// per expanded context line, so every entry is the same height and
 /// `uniform_list` can lay them out without measuring each row.
 #[derive(Clone, Copy)]
-enum DiffListRow {
+pub(super) enum DiffListRow {
     GapToggle {
         gap_index: usize,
         count: usize,
@@ -1515,6 +1533,7 @@ impl CobDeckApp {
             borrowed.working_text = text.clone();
             borrowed.diff.update_working_text(&text);
             borrowed.expanded_gaps.clear();
+            borrowed.rows_revision = borrowed.rows_revision.wrapping_add(1);
             borrowed.current_hunk = if borrowed.diff.hunks.is_empty() {
                 None
             } else {
@@ -1619,19 +1638,52 @@ impl CobDeckApp {
         if previewing {
             self.preview_scroll.scroll_to_item(0);
         } else {
+            self.markdown_cache.clear();
             self.focus_editor_pending = true;
         }
         cx.notify();
     }
 
+    /// Line ranges for `file`, rebuilt only when the buffer changes.
+    ///
+    /// The editor and the diff's working-tree column both address lines by
+    /// index, so they share one index per (path, version).
+    fn editor_line_index(&self, file: &OpenFile) -> Rc<EditorLineIndex> {
+        let cached = {
+            let cache = self.editor_lines_cache.borrow();
+            cache.as_ref().and_then(|(path, version, lines)| {
+                (path == &file.path && *version == file.version && lines.fits(&file.text))
+                    .then(|| lines.clone())
+            })
+        };
+        match cached {
+            Some(lines) => lines,
+            None => {
+                let lines = Rc::new(EditorLineIndex::new(&file.text, EDITOR_MAX_LINES));
+                *self.editor_lines_cache.borrow_mut() =
+                    Some((file.path.clone(), file.version, lines.clone()));
+                lines
+            }
+        }
+    }
+
     pub(super) fn render_markdown_preview(&self, file: &OpenFile, width: f32) -> AnyElement {
+        // The parse is cached per (tab, version, length); the element tree is
+        // still rebuilt because every frame paints a fresh tree.
+        let body = match self
+            .markdown_cache
+            .blocks(file.id, file.version, &file.text)
+        {
+            Some(blocks) => markdown::render_blocks(&blocks, width),
+            None => markdown::render_too_large(),
+        };
         div()
             .id("markdown-preview")
             .flex_1()
             .min_h(px(0.0))
             .overflow_scroll()
             .track_scroll(&self.preview_scroll)
-            .child(markdown::render(&file.text, width))
+            .child(body)
             .into_any_element()
     }
 
@@ -2608,8 +2660,18 @@ impl CobDeckApp {
         });
         let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
         if self.find.open {
-            for found in &self.find.matches {
-                if found.start >= range.start && found.end <= range.end {
+            // Matches are sorted by start, so only the runs that can touch
+            // this line are visited. Scanning every match per painted line
+            // made a highlighted buffer O(visible lines × matches).
+            let from = self
+                .find
+                .matches
+                .partition_point(|found| found.start < range.start);
+            for found in &self.find.matches[from..] {
+                if found.start >= range.end {
+                    break;
+                }
+                if found.end <= range.end {
                     // `StyledText` requires sorted, disjoint runs. A find match
                     // under the selection would overlap it, so the selection
                     // background wins there.
@@ -2637,11 +2699,14 @@ impl CobDeckApp {
         }
         highlights.retain(|(highlight, _)| !highlight.is_empty());
         highlights.sort_by_key(|(range, _)| range.start);
-        let quick_diff = self
-            .quick_diff_marks
-            .get(&file.path)
-            .and_then(|marks| marks.iter().find(|mark| mark.line == index + 1))
-            .map(|mark| mark.kind);
+        // Marks are stored sorted and deduped by line.
+        let quick_diff = self.quick_diff_marks.get(&file.path).and_then(|marks| {
+            let at = marks.partition_point(|mark| mark.line < index + 1);
+            marks
+                .get(at)
+                .filter(|mark| mark.line == index + 1)
+                .map(|mark| mark.kind)
+        });
         let gutter = div()
             .w(px(EDITOR_GUTTER))
             .flex_shrink_0()
@@ -2841,7 +2906,10 @@ impl CobDeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(file) = self.active_file().cloned() else {
+        // Borrow, never clone: an `OpenFile` owns the buffer and up to 100
+        // undo snapshots of it, so cloning one per frame copies the whole
+        // editing history.
+        let Some(file) = self.active_file() else {
             return div()
                 .flex_1()
                 .flex()
@@ -3010,7 +3078,7 @@ impl CobDeckApp {
         // Side-by-side Git diffs get their own header and body. The working
         // tree side is editable; the header and the index side stay read-only.
         if let Some(view) = file.diff.clone() {
-            let body = self.render_diff_body(&view, &file, window, cx);
+            let body = self.render_diff_body(&view, file, window, cx);
             return div()
                 .relative()
                 .flex_1()
@@ -3038,7 +3106,7 @@ impl CobDeckApp {
                     .size_full(),
                 )
                 .child(tabs)
-                .child(self.render_diff_header(&file, &view, cx))
+                .child(self.render_diff_header(file, &view, cx))
                 .child(body)
                 .into_any_element();
         }
@@ -3148,7 +3216,7 @@ impl CobDeckApp {
             if file.image {
                 match file.image_limit {
                     Some(limit) => self.render_image_limit(limit),
-                    None => self.render_image_viewer(&file, &image_metrics, cx),
+                    None => self.render_image_viewer(file, &image_metrics, cx),
                 }
             } else {
                 div()
@@ -3166,24 +3234,9 @@ impl CobDeckApp {
                     .into_any_element()
             }
         } else if file.preview {
-            self.render_markdown_preview(&file, width)
+            self.render_markdown_preview(file, width)
         } else {
-            let cached = {
-                let cache = self.editor_lines_cache.borrow();
-                cache.as_ref().and_then(|(path, version, lines)| {
-                    (path == &file.path && *version == file.version && lines.fits(&file.text))
-                        .then(|| lines.clone())
-                })
-            };
-            let lines = match cached {
-                Some(lines) => lines,
-                None => {
-                    let lines = Rc::new(EditorLineIndex::new(&file.text, EDITOR_MAX_LINES));
-                    *self.editor_lines_cache.borrow_mut() =
-                        Some((file.path.clone(), file.version, lines.clone()));
-                    lines
-                }
-            };
+            let lines = self.editor_line_index(file);
             let line_count = lines.len();
             let hidden_lines = lines.hidden_lines;
             let total_lines = line_count + hidden_lines;
@@ -3791,7 +3844,26 @@ impl CobDeckApp {
                     .child(new_label),
             );
 
-        let rows = Rc::new(diff_list_rows(diff, &borrowed.expanded_gaps));
+        // Flattening walks every hunk and pushes one row per diff line, so the
+        // list is reused until the diff or the expanded gaps change.
+        let revision = borrowed.rows_revision;
+        let cached = {
+            let cache = self.diff_rows_cache.borrow();
+            cache
+                .as_ref()
+                .filter(|(cached_view, cached_revision, _)| {
+                    Rc::ptr_eq(cached_view, view) && *cached_revision == revision
+                })
+                .map(|(_, _, rows)| rows.clone())
+        };
+        let rows = match cached {
+            Some(rows) => rows,
+            None => {
+                let rows = Rc::new(diff_list_rows(diff, &borrowed.expanded_gaps));
+                *self.diff_rows_cache.borrow_mut() = Some((view.clone(), revision, rows.clone()));
+                rows
+            }
+        };
         let row_count = rows.len();
         let view_for_rows = view.clone();
         let processor = cx.processor(move |this, range: Range<usize>, _window, cx| {
@@ -3799,7 +3871,10 @@ impl CobDeckApp {
             let Some(file) = this.active_file() else {
                 return items;
             };
-            let working = working_lines(&file.text);
+            // Cached per buffer version: splitting the whole file again for
+            // every painted slice was O(file lines) per frame.
+            let lines = this.editor_line_index(file);
+            let working = (file.text.as_str(), lines.as_ref());
             // The diff caret is shown for the active tab even while the OS
             // window focus is on another pane; clicking a right-side row sets
             // it.
@@ -3815,7 +3890,7 @@ impl CobDeckApp {
                         &view_for_rows,
                         *entry,
                         tab_index,
-                        &working,
+                        working,
                         cursor,
                         editable,
                         cx,
@@ -3864,7 +3939,7 @@ impl CobDeckApp {
         view: &Rc<RefCell<DiffView>>,
         entry: DiffListRow,
         tab_index: usize,
-        working_lines: &[&str],
+        working: (&str, &EditorLineIndex),
         cursor: Option<(usize, usize)>,
         editable: bool,
         cx: &mut Context<Self>,
@@ -3889,15 +3964,7 @@ impl CobDeckApp {
             } => {
                 let borrowed = view.borrow();
                 let row = &borrowed.diff.rows[row_index];
-                self.render_diff_row(
-                    row,
-                    tab_index,
-                    revert_hunk,
-                    working_lines,
-                    cursor,
-                    editable,
-                    cx,
-                )
+                self.render_diff_row(row, tab_index, revert_hunk, working, cursor, editable, cx)
             }
         }
     }
@@ -3937,6 +4004,7 @@ impl CobDeckApp {
                 if !borrowed.expanded_gaps.remove(&gap_index) {
                     borrowed.expanded_gaps.insert(gap_index);
                 }
+                borrowed.rows_revision = borrowed.rows_revision.wrapping_add(1);
                 drop(borrowed);
                 cx.notify();
             }))
@@ -3949,7 +4017,7 @@ impl CobDeckApp {
         row: &DiffRow,
         tab_index: usize,
         revert_hunk: Option<usize>,
-        working_lines: &[&str],
+        working: (&str, &EditorLineIndex),
         cursor: Option<(usize, usize)>,
         editable: bool,
         cx: &mut Context<Self>,
@@ -3973,7 +4041,7 @@ impl CobDeckApp {
         // last diff, so typing appears immediately.
         let right_text = row
             .new_line
-            .and_then(|line| working_lines.get(line.saturating_sub(1)).copied())
+            .and_then(|line| diff_working_line(working.0, working.1, line))
             .unwrap_or_else(|| row.new_text.as_deref().unwrap_or(""));
         // VS Code-style inline diff: the line keeps its light added/removed
         // tint, and only the changed span (including a single space) gets the
@@ -4878,6 +4946,14 @@ impl CobDeckApp {
             cx.notify();
             return;
         }
+        if self.editors[index].preview {
+            // Do not keep a parsed document alive for a closed tab.
+            self.markdown_cache.clear();
+        }
+        if self.editors[index].diff.is_some() {
+            // The cache holds the view alive, so drop it with the tab.
+            *self.diff_rows_cache.borrow_mut() = None;
+        }
         self.editors.remove(index);
         // Closing a tab before the active one shifts every later index down.
         // Clamping alone selected the wrong tab after that.
@@ -4941,6 +5017,28 @@ mod tests {
         let index = EditorLineIndex::new(capped, 2);
         assert_eq!(index.len(), 2);
         assert_eq!(&capped[index.ranges[1].clone()], "b");
+    }
+
+    #[test]
+    fn the_diff_right_column_matches_a_plain_split() {
+        // The diff's working-tree column used to split the whole file per
+        // painted slice. It now slices a cached index, which must address the
+        // same lines `str::split` produced: one trailing newline is not a line.
+        for text in ["", "a", "a\n", "a\nb", "a\nb\n", "a\n\n", "\n", "a\nb\nc\n"] {
+            let index = EditorLineIndex::new(text, 100);
+            let expected: Vec<&str> = if text.is_empty() {
+                Vec::new()
+            } else {
+                text.strip_suffix('\n')
+                    .unwrap_or(text)
+                    .split('\n')
+                    .collect()
+            };
+            let actual: Vec<&str> = (1..=index.len() + 1)
+                .filter_map(|line| diff_working_line(text, &index, line))
+                .collect();
+            assert_eq!(actual, expected, "text={text:?}");
+        }
     }
 
     #[test]

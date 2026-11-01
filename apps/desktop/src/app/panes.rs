@@ -61,9 +61,16 @@ impl CobDeckApp {
         Some((tab.id.clone(), pane))
     }
 
+    /// Borrow the active pane's remote filesystem.
+    ///
+    /// Render paths must use this: `active_remote()` hands out a clone, and a
+    /// clone per painted frame is pure waste on a remote window.
+    pub(super) fn active_remote_ref(&self) -> Option<&RemoteFs> {
+        self.active_pane()?.remote_fs.as_ref()
+    }
+
     pub(super) fn active_remote(&self) -> Option<RemoteFs> {
-        let (_, pane_id) = self.active_ids()?;
-        self.panes.get(&pane_id)?.remote_fs.clone()
+        self.active_remote_ref().cloned()
     }
 
     pub(super) fn active_remote_git(&self) -> Option<RemoteGit> {

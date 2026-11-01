@@ -198,7 +198,7 @@ struct RemoteGit {
 }
 
 /// Open side-by-side diff tab state. Shared behind an `Rc<RefCell<_>>` so the
-/// editor's per-frame `OpenFile::clone` stays cheap even for large files.
+/// row callbacks can reopen it and a rebuilt view replaces it wholesale.
 struct DiffView {
     diff: FileDiff,
     /// Original path for renames, used when reloading after a revert.
@@ -209,6 +209,10 @@ struct DiffView {
     repo_root: PathBuf,
     /// Gap indices (the unchanged region after hunk N) that the user expanded.
     expanded_gaps: HashSet<usize>,
+    /// Bumped whenever `diff` or `expanded_gaps` changes. The flattened row
+    /// list is cached against it, because walking every hunk on every frame
+    /// was O(diff rows) per repaint.
+    rows_revision: u64,
     current_hunk: Option<usize>,
     error: Option<String>,
     busy: bool,
@@ -216,6 +220,13 @@ struct DiffView {
     /// rows only after the autosave debounce.
     working_text: String,
 }
+
+/// Flattened rows of the diff being painted, keyed by the view and its
+/// `rows_revision`.
+///
+/// The view itself is kept so a freshly allocated `Rc` can never be mistaken
+/// for the cached one; closing the diff tab drops the whole entry.
+type DiffRowsCache = RefCell<Option<(Rc<RefCell<DiffView>>, u64, Rc<Vec<editor::DiffListRow>>)>>;
 
 /// The last hunk revert in a diff tab, kept so it can be undone. A revert
 /// reloads the diff and replaces its `DiffView`, so this record cannot live
@@ -321,6 +332,20 @@ impl FileSearchHit {
     }
 }
 
+/// Grouped rows of the SEARCH panel.
+///
+/// Grouping and flattening are O(results) with per-hit string work, so they are
+/// rebuilt only when the hits or the collapsed set change; a repaint reuses the
+/// previous model.
+#[derive(Default)]
+struct SearchRowsCache {
+    revision: u64,
+    valid: bool,
+    content_hits: usize,
+    groups: Rc<Vec<(String, Vec<usize>)>>,
+    rows: Rc<Vec<search::SearchListRow>>,
+}
+
 struct FileSearchState {
     input: Entity<TextField>,
     replace: Entity<TextField>,
@@ -344,6 +369,9 @@ struct FileSearchState {
     /// SSH pane cannot show stale hits from another tree.
     context: String,
     results: Vec<FileSearchHit>,
+    /// Bumped whenever `results` or `collapsed_files` change, so the render
+    /// path can reuse the grouped row model instead of rebuilding it.
+    view_revision: u64,
     index: usize,
     busy: bool,
     error: Option<String>,
@@ -769,7 +797,7 @@ impl OpenFile {
                 .and_then(|extension| extension.to_str())
                 .filter(|extension| extension.chars().all(|ch| ch.is_ascii_alphanumeric()))
                 .unwrap_or("img");
-            let cache = std::env::temp_dir().join(format!("{}-remote", cob_brand::SLUG));
+            let cache = crate::image_cache::dir();
             let _ = std::fs::create_dir_all(&cache);
             let cached = cache.join(format!("{}.{extension}", hasher.finish()));
             if std::fs::write(&cached, &content.bytes).is_ok() {
@@ -960,6 +988,7 @@ impl OpenFile {
                 remote,
                 repo_root,
                 expanded_gaps: HashSet::new(),
+                rows_revision: 0,
                 current_hunk,
                 error: None,
                 busy: false,
@@ -1469,6 +1498,9 @@ enum FileListRow {
         badge: Option<FileBadge>,
         editing: bool,
         ordered: Rc<Vec<String>>,
+        /// Prebuilt in `build_file_rows`: the whole selection shares one
+        /// payload instead of every selected row collecting it again.
+        drag: Rc<FileDrag>,
     },
 }
 
@@ -1516,6 +1548,9 @@ enum GitPanelRow {
         /// Every path of the row's section, shared with all its rows; only
         /// shift-click range selection needs it.
         ordered: Rc<Vec<String>>,
+        /// Drag payload, built with the row model so a selection of N paths
+        /// is collected once per section instead of once per painted row.
+        drag: Rc<FileDrag>,
     },
 }
 
@@ -1596,13 +1631,18 @@ struct DockResizeDrag;
 
 struct DragGhost;
 
+/// Drag payload for a file row.
+///
+/// Rows are rebuilt every frame, and a drop clones the payload again, so the
+/// root and the selected-path list are shared rather than copied: a selection
+/// of N paths stays one allocation no matter how many selected rows carry it.
 #[derive(Clone, Debug)]
 struct FileDrag {
     remote: bool,
     /// Absolute root the paths are relative to (workspace root or Git repo
     /// root), so a drop can build a path even outside the pane's workspace.
-    root: String,
-    paths: Vec<String>,
+    root: Rc<String>,
+    paths: Rc<Vec<String>>,
     label: String,
 }
 
@@ -1879,6 +1919,9 @@ pub struct CobDeckApp {
     /// Scroll state of the virtualized SEARCH result list.
     search_scroll: UniformListScrollHandle,
     preview_scroll: ScrollHandle,
+    /// Parsed Markdown of the previewed tab; re-parsed only when the buffer
+    /// changes, not on every painted frame.
+    markdown_cache: markdown::PreviewCache,
     /// Scroll position of the hunk staging dialog's list.
     hunk_scroll: ScrollHandle,
     find: FindState,
@@ -1897,6 +1940,10 @@ pub struct CobDeckApp {
     /// frame is what made resizing feel sluggish.
     git_rows_revision: u64,
     git_rows_cache: RefCell<(u64, Rc<Vec<GitPanelRow>>)>,
+    /// Cached grouped SEARCH rows, keyed by `FileSearchState::view_revision`.
+    search_rows_cache: RefCell<SearchRowsCache>,
+    /// Flattened rows of the diff being painted; see [`DiffRowsCache`].
+    diff_rows_cache: DiffRowsCache,
     quick_diff_marks: HashMap<String, Vec<QuickDiffMark>>,
     git_error: Option<String>,
     git_message: Entity<TextField>,
@@ -2154,6 +2201,7 @@ impl CobDeckApp {
                 signature: String::new(),
                 context: String::new(),
                 results: Vec::new(),
+                view_revision: 0,
                 index: 0,
                 busy: false,
                 error: None,
@@ -2184,6 +2232,7 @@ impl CobDeckApp {
             editor_lines_scroll,
             search_scroll,
             preview_scroll,
+            markdown_cache: markdown::PreviewCache::default(),
             editor_lines_cache: RefCell::new(None),
             frame_budget: FrameBudget::default(),
             hunk_scroll,
@@ -2211,6 +2260,8 @@ impl CobDeckApp {
             git_scroll: UniformListScrollHandle::new(),
             git_rows_revision: 1,
             git_rows_cache: RefCell::new((0, Rc::new(Vec::new()))),
+            search_rows_cache: RefCell::new(SearchRowsCache::default()),
+            diff_rows_cache: RefCell::new(None),
             quick_diff_marks: HashMap::new(),
             git_error: None,
             git_message,
@@ -2621,7 +2672,11 @@ impl Render for CobDeckApp {
                 .into_any_element()
         };
 
-        let sidebar = self.sidebar(window, cx).into_any_element();
+        // Only build the sidebar's session list when it is on screen: it walks
+        // every workspace, tab and pane and allocates per session.
+        let sidebar = self
+            .sidebar_open
+            .then(|| self.sidebar(window, cx).into_any_element());
         let sidebar_gutter = self.sidebar_gutter(cx);
         let tab_bar = self.tab_bar(window, cx).into_any_element();
         let status = self.status_bar(cx).into_any_element();
@@ -2739,7 +2794,7 @@ impl Render for CobDeckApp {
                     .flex()
                     .flex_row()
                     .overflow_hidden()
-                    .when(self.sidebar_open, |this| {
+                    .when_some(sidebar, |this, sidebar| {
                         this.child(sidebar).child(sidebar_gutter)
                     })
                     .child(
@@ -2894,17 +2949,6 @@ fn diff_span_text(
         )
         .when(!after.is_empty(), |this| this.child(after.to_string()))
         .into_any_element()
-}
-
-fn working_lines(text: &str) -> Vec<&str> {
-    if text.is_empty() {
-        Vec::new()
-    } else {
-        text.strip_suffix('\n')
-            .unwrap_or(text)
-            .split('\n')
-            .collect()
-    }
 }
 
 fn diff_cursor_text(text: &str, column: usize, color: u32) -> AnyElement {

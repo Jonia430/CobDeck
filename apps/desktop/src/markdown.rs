@@ -6,6 +6,7 @@
 //! is shown as literal text rather than dropped.
 
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
@@ -57,20 +58,62 @@ pub enum SpanStyle {
     Image,
 }
 
-/// Render `markdown` into a column of elements that wraps at `width`.
-pub fn render(markdown: &str, width: f32) -> AnyElement {
-    if markdown.len() > MAX_PREVIEW_BYTES {
-        return div()
-            .p_4()
-            .text_sm()
-            .text_color(rgba(theme::muted()))
-            .child(format!(
-                "Preview is disabled for files over {} KB.",
-                MAX_PREVIEW_BYTES / 1024
-            ))
-            .into_any_element();
+/// Parsed blocks for the preview pane.
+///
+/// GPUI rebuilds the element tree on every frame, but the parse result only
+/// depends on the document. Caching it turns a per-frame re-parse of up to
+/// 512 KB into a pointer clone; the elements themselves still have to be
+/// rebuilt because a `Frame` always paints a fresh tree.
+#[derive(Default)]
+pub struct PreviewCache {
+    cached: std::cell::RefCell<Option<(PreviewKey, Rc<Vec<Block>>)>>,
+}
+
+/// Identity of a parsed document: the tab it belongs to, its edit version and
+/// its byte length. File paths repeat across tabs, so the id is part of the
+/// key; the length catches a reload that kept the version.
+type PreviewKey = (u64, u64, usize);
+
+impl PreviewCache {
+    /// Parsed document, or `None` when the file is too large to preview.
+    pub fn blocks(&self, id: u64, version: u64, markdown: &str) -> Option<Rc<Vec<Block>>> {
+        if markdown.len() > MAX_PREVIEW_BYTES {
+            return None;
+        }
+        let key = (id, version, markdown.len());
+        let mut cached = self.cached.borrow_mut();
+        if let Some((cached_key, blocks)) = cached.as_ref()
+            && *cached_key == key
+        {
+            return Some(blocks.clone());
+        }
+        let blocks = Rc::new(parse(markdown));
+        *cached = Some((key, blocks.clone()));
+        Some(blocks)
     }
-    let blocks = parse(markdown);
+
+    /// Forget the cached document (the preview was closed).
+    pub fn clear(&self) {
+        *self.cached.borrow_mut() = None;
+    }
+}
+
+/// The notice shown instead of a document that is too large to parse.
+pub fn render_too_large() -> AnyElement {
+    div()
+        .p_4()
+        .text_sm()
+        .text_color(rgba(theme::muted()))
+        .child(format!(
+            "Preview is disabled for files over {} KB.",
+            MAX_PREVIEW_BYTES / 1024
+        ))
+        .into_any_element()
+}
+
+/// Render already parsed blocks into a column of elements that wraps at
+/// `width`.
+pub fn render_blocks(blocks: &[Block], width: f32) -> AnyElement {
     if blocks.is_empty() {
         return div()
             .p_4()
@@ -97,19 +140,19 @@ pub fn render(markdown: &str, width: f32) -> AnyElement {
         .into_any_element()
 }
 
-fn render_block(block: Block) -> AnyElement {
+fn render_block(block: &Block) -> AnyElement {
     match block {
-        Block::Heading { level, text } => heading(level, &text),
-        Block::Paragraph(text) => paragraph(&text),
-        Block::Quote(lines) => quote(&lines),
-        Block::List { ordered, items } => list(ordered, &items),
-        Block::Code(lines) => code(&lines),
+        Block::Heading { level, text } => heading(*level, text),
+        Block::Paragraph(text) => paragraph(text),
+        Block::Quote(lines) => quote(lines),
+        Block::List { ordered, items } => list(*ordered, items),
+        Block::Code(lines) => code(lines),
         Block::Rule => div()
             .h(px(1.0))
             .w_full()
             .bg(rgba(theme::border()))
             .into_any_element(),
-        Block::Table { header, rows } => table(&header, &rows),
+        Block::Table { header, rows } => table(header, rows),
     }
 }
 
@@ -771,5 +814,33 @@ mod tests {
         let (plain, spans) = inline("![overview](docs/overview.png)");
         assert_eq!(plain, "overview");
         assert_eq!(spans, vec![(0..8, SpanStyle::Image)]);
+    }
+
+    #[test]
+    fn the_preview_parses_once_per_version() {
+        let cache = PreviewCache::default();
+        let source = "# Title\n\nbody";
+        let first = cache.blocks(1, 0, source).unwrap();
+        let again = cache.blocks(1, 0, source).unwrap();
+        assert!(
+            Rc::ptr_eq(&first, &again),
+            "same version must reuse the parse"
+        );
+
+        let edited = cache.blocks(1, 1, source).unwrap();
+        assert!(!Rc::ptr_eq(&first, &edited), "a new version must re-parse");
+
+        // Tabs are keyed by id: a second file that happens to share the
+        // version and length must not reuse the first one's blocks.
+        let other = cache.blocks(2, 0, source).unwrap();
+        assert!(!Rc::ptr_eq(&first, &other));
+    }
+
+    #[test]
+    fn an_oversized_document_is_never_parsed() {
+        let cache = PreviewCache::default();
+        let huge = "a".repeat(MAX_PREVIEW_BYTES + 1);
+        assert!(cache.blocks(1, 0, &huge).is_none());
+        assert!(cache.blocks(1, 1, "small").is_some());
     }
 }

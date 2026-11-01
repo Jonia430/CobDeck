@@ -4,6 +4,7 @@ mod app;
 mod clipboard;
 mod find;
 mod fonts;
+mod image_cache;
 mod markdown;
 mod runtime;
 mod starship;
@@ -124,6 +125,9 @@ fn main() {
     enable_dpi_awareness();
     install_panic_hook();
     init_logging();
+    // Remote images are decoded from temp copies; drop the ones no tab can
+    // still be showing so the directory does not grow forever.
+    image_cache::prune(&image_cache::dir(), image_cache::MAX_AGE);
 
     gpui::Application::new().run(|cx| {
         fonts::install(cx);

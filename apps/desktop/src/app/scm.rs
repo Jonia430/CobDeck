@@ -41,7 +41,16 @@ impl CobDeckApp {
                 name,
                 file,
                 ordered,
-            } => self.git_file_row(file.as_ref(), *section, *depth, name, ordered.clone(), cx),
+                drag,
+            } => self.git_file_row(
+                file.as_ref(),
+                *section,
+                *depth,
+                name,
+                ordered.clone(),
+                drag.clone(),
+                cx,
+            ),
         }
     }
 
@@ -107,6 +116,7 @@ impl CobDeckApp {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn git_file_row(
         &self,
         file: &GitFile,
@@ -114,6 +124,7 @@ impl CobDeckApp {
         depth: usize,
         name: &str,
         ordered: Rc<Vec<String>>,
+        drag: Rc<FileDrag>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let path = file.path.clone();
@@ -129,30 +140,6 @@ impl CobDeckApp {
         let display = name.to_string();
         let staged = kind == ScmSectionKind::Staged;
         let section = kind.id();
-        let drag_paths = if self.scm.is_selected(kind, &file.path) {
-            self.scm.paths_in(kind)
-        } else {
-            vec![file.path.clone()]
-        };
-        let drag_root = if let Some(remote) = self.remote_git.as_ref() {
-            remote.root.clone()
-        } else {
-            self.git
-                .as_ref()
-                .map(|repo| repo.root().to_string_lossy().into_owned())
-                .unwrap_or_default()
-        };
-        let drag_label = if drag_paths.len() == 1 {
-            display.clone()
-        } else {
-            format!("{} {}", drag_paths.len(), self.tr("items", "项"))
-        };
-        let file_drag = FileDrag {
-            remote: self.remote_git.is_some(),
-            root: drag_root,
-            paths: drag_paths,
-            label: drag_label,
-        };
         let mut row = div()
             .id(SharedString::from(format!("git-{section}-{}", file.path)))
             .pl(px(8.0 + depth as f32 * 14.0))
@@ -162,7 +149,7 @@ impl CobDeckApp {
             .items_center()
             .gap_1()
             .cursor_pointer()
-            .on_drag(file_drag, |drag, _, _, cx| {
+            .on_drag((*drag).clone(), |drag, _, _, cx| {
                 cx.new(|_| FileDragGhost {
                     label: drag.label.clone(),
                 })
@@ -192,6 +179,9 @@ impl CobDeckApp {
                     this.scm.select_only(kind, &select_path);
                     this.open_diff(&open_path, open_orig.as_deref(), staged, cx);
                 }
+                // The drag payload is part of the row model, so a selection
+                // change has to rebuild it.
+                this.git_rows_revision = this.git_rows_revision.wrapping_add(1);
                 cx.notify();
             }))
             .on_mouse_down(
@@ -199,6 +189,7 @@ impl CobDeckApp {
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     if !this.scm.is_selected(kind, &context_path) {
                         this.scm.select_only(kind, &context_path);
+                        this.git_rows_revision = this.git_rows_revision.wrapping_add(1);
                     }
                     this.open_context_menu(
                         ContextMenuTarget::GitResource {
@@ -760,6 +751,18 @@ impl CobDeckApp {
                     .iter()
                     .map(|file| (file.path.as_str(), file))
                     .collect();
+                // Shared by every row of the model: the root a drop resolves
+                // against, and the selection of each section.
+                let drag_root: Rc<String> =
+                    Rc::new(if let Some(remote) = self.remote_git.as_ref() {
+                        remote.root.clone()
+                    } else {
+                        self.git
+                            .as_ref()
+                            .map(|repo| repo.root().to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    });
+                let drag_remote = self.remote_git.is_some();
                 let mut rows: Vec<GitPanelRow> = Vec::new();
                 for section in &sections {
                     let kind = section.kind;
@@ -792,6 +795,22 @@ impl CobDeckApp {
                             .map(|resource| resource.path.clone())
                             .collect(),
                     );
+                    let selected: Rc<Vec<String>> = Rc::new(self.scm.paths_in(kind));
+                    let selection_label = (selected.len() > 1)
+                        .then(|| format!("{} {}", selected.len(), self.tr("items", "项")));
+                    let file_drag = |path: &str, name: &str| {
+                        let (paths, label) = if self.scm.is_selected(kind, path) {
+                            (selected.clone(), selection_label.clone())
+                        } else {
+                            (Rc::new(vec![path.to_string()]), None)
+                        };
+                        Rc::new(FileDrag {
+                            remote: drag_remote,
+                            root: drag_root.clone(),
+                            paths,
+                            label: label.unwrap_or_else(|| name.to_string()),
+                        })
+                    };
                     if tree_view {
                         for row in git_tree_rows(&files, kind.id(), &self.git_tree_collapsed) {
                             match row {
@@ -809,24 +828,28 @@ impl CobDeckApp {
                                     collapsed,
                                 }),
                                 GitTreeRow::File { depth, name, file } => {
+                                    let drag = file_drag(&file.path, &name);
                                     rows.push(GitPanelRow::File {
                                         section: kind,
                                         depth,
                                         name,
                                         file: Rc::new(file.clone()),
                                         ordered: ordered.clone(),
+                                        drag,
                                     })
                                 }
                             }
                         }
                     } else {
                         for file in files {
+                            let drag = file_drag(&file.path, &file.path);
                             rows.push(GitPanelRow::File {
                                 section: kind,
                                 depth: 0,
                                 name: file.path.clone(),
                                 file: Rc::new(file.clone()),
                                 ordered: ordered.clone(),
+                                drag,
                             });
                         }
                     }

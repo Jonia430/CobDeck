@@ -735,7 +735,25 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | UI-07 | Dock 命令统一入口：`toggle_dock_tab` / `show_dock_tab` / `toggle_dock_visible`（`app/dock.rs`）；侧栏按钮、命令面板、快捷键共用，修复「命令面板 Toggle Files 只翻转显示、不切换 tab」 |
 | P0-14（延续） | 远程提交命令由纯函数 `remote_commit_command` 生成，便于断言 |
 
+### 第二轮（续）：逐帧开销（2026-11-02）
+
+这一批针对"每一帧都重做一遍"的路径，全部以 revision 缓存或借用消除。
+
+| 位置 | 问题 | 修复 |
+| --- | --- | --- |
+| `app/editor.rs` `render_editor` | 每帧 `active_file().cloned()`：`OpenFile` 自带缓冲区、`original` 和最多 100 份 undo 快照，等于每帧复制整段编辑历史 | 改为借用 `&OpenFile`；只有列表器需要修改时走 `this.editors` |
+| `app/files.rs` FILES 行 / `app/scm.rs` GIT 行 | 多选时每个选中行都 `selected_paths()` / `paths_in()` 一次，绘制是 O(可见行 × 选中数 × 路径长度) | `FileDrag` 的 `root` / `paths` 改为 `Rc`；FILES 行与 GIT 行模型都携带共享好的 `Rc<FileDrag>`（GIT 的每 section 只收集一次选择） |
+| `app/dock.rs` `render_dock` | dock 收起时仍构建整个 body（FILES 树逐节点遍历、GIT/SEARCH 行模型） | 收起时返回空 body |
+| `app.rs` `sidebar` | 侧栏收起时仍遍历所有 workspace/tab/pane 并逐会话分配字符串 | 仅在 `sidebar_open` 时构建 |
+| `app/search.rs` `render_search` | 每帧对每个命中做 `groups.iter_mut().find()`，是 O(命中 × 文件) 的字符串比较，且每个命中 `path().to_string()` | 新增 `view_revision`（结果或折叠集合变化时递增）与 `SearchRowsCache`；分组改为 `HashMap` 索引，O(命中) |
+| `markdown.rs` 预览 | 每帧重新解析整篇 Markdown（最大 512 KB） | `PreviewCache` 按 (标签 id, version, 长度) 缓存 `Rc<Vec<Block>>`，超限文档不解析；关闭预览/标签时清空 |
+| `app/editor.rs` diff | 每帧重建 `diff_list_rows`（遍历全部 hunk），且处理器内每片都 `working_lines(&file.text)` 切整个文件 | 行模型按 `DiffView::rows_revision` 缓存；右侧工作区文本改用缓存的 `EditorLineIndex`（`editor_line_index` 由普通编辑器与 diff 共用），语义与原 `split` 完全一致并有单测 |
+| `app/editor.rs` `editor_line_element` | 每条可见行线性扫描全部 find 命中与全部 quick-diff 标记 | 两者都已按位置排序，改用 `partition_point` 二分 |
+| `image_cache` | 远程图片的临时副本（`%TEMP%/<slug>-remote/`）永不清理，随打开的图片无限增长 | 新增 `image_cache` 模块：路径唯一来源 `dir()`，启动时 `prune` 删除 24 小时前的副本（运行中的标签副本总是新的） |
+
+其余已识别但未改动（代价大、需专门设计）：`ui/text_field.rs` 多行框每帧两次 shaping、hunk 暂存对话框每帧重建行、`render_diff_row` 元素重建（GPUI 每帧重建元素树的结构性成本）。
+
 ### 验证
 
-- `cargo test --workspace`：38 个测试套件全部通过（新增 flood 背压、快照子树、probe 排空、SFTP 关闭等用例）。
+- `cargo test --workspace`：全部测试套件通过（新增 flood 背压、快照子树、probe 排空、SFTP 关闭、预览缓存、diff 行缓存等用例）。
 - `cargo clippy --workspace --all-targets`：无 error；剩余为既有风格 warning。

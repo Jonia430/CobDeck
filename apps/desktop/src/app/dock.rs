@@ -53,11 +53,17 @@ impl CobDeckApp {
         let viewport_width = logical_window_size(window).0;
         let width = self.dock_panel_width(viewport_width);
 
-        let body = if git_tab_active {
+        // A collapsed dock still reaches this point (the rail is part of the
+        // same element), so skip building a body nobody will paint: the FILES
+        // tree walks every visible node and the SEARCH/GIT models are
+        // flattened per revision.
+        let body = if !self.show_dock {
+            div().into_any_element()
+        } else if git_tab_active {
             self.render_git(cx)
         } else if search_tab_active {
             self.render_search(cx)
-        } else if self.is_remote() || self.active_remote().is_some() {
+        } else if self.is_remote() || self.active_remote_ref().is_some() {
             self.render_remote_files(cx)
         } else {
             let root = self

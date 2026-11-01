@@ -14,12 +14,36 @@ const SEARCH_CONTROLS_WIDTH: f32 = 86.0;
 /// context lines all use the same 22px height, so `uniform_list` can render
 /// only the visible slice.
 #[derive(Clone, Copy)]
-enum SearchListRow {
+pub(super) enum SearchListRow {
     Group { group: usize },
     File { index: usize },
     Content { index: usize },
     ContextBefore { index: usize, offset: usize },
     ContextAfter { index: usize, offset: usize },
+}
+
+/// Group hits by file in the order the search produced them.
+///
+/// A `find` over the groups for every hit made this O(hits × files) per
+/// frame; the index keeps it linear.
+fn group_search_hits(results: &[FileSearchHit]) -> (usize, Vec<(String, Vec<usize>)>) {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut index_of: HashMap<String, usize> = HashMap::new();
+    let mut content_hits = 0usize;
+    for (index, hit) in results.iter().enumerate() {
+        if matches!(hit, FileSearchHit::Content { .. }) {
+            content_hits += 1;
+        }
+        let path = hit.path();
+        match index_of.get(path) {
+            Some(&group) => groups[group].1.push(index),
+            None => {
+                index_of.insert(path.to_string(), groups.len());
+                groups.push((path.to_string(), vec![index]));
+            }
+        }
+    }
+    (content_hits, groups)
 }
 
 fn search_list_rows(
@@ -127,6 +151,7 @@ impl CobDeckApp {
         self.file_search.query.clear();
         self.file_search.signature.clear();
         self.file_search.results.clear();
+        self.file_search.view_revision += 1;
         self.file_search.index = 0;
         self.file_search.busy = false;
         self.file_search.error = None;
@@ -166,6 +191,7 @@ impl CobDeckApp {
         self.file_search.query = query.clone();
         self.file_search.index = 0;
         self.file_search.results.clear();
+        self.file_search.view_revision += 1;
         self.file_search.error = None;
         self.file_search.notice = None;
         self.file_search.truncated = false;
@@ -367,6 +393,7 @@ impl CobDeckApp {
             return;
         }
         self.file_search.results = results;
+        self.file_search.view_revision += 1;
         self.file_search.index = 0;
         self.file_search.busy = false;
         self.file_search.truncated = truncated;
@@ -999,25 +1026,33 @@ impl CobDeckApp {
                 .child(label)
         };
 
-        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-        let mut content_hits = 0usize;
-        for (index, hit) in self.file_search.results.iter().enumerate() {
-            if matches!(hit, FileSearchHit::Content { .. }) {
-                content_hits += 1;
+        // Grouping and flattening are O(results) with per-hit string work, so
+        // the model is reused until the hits or the collapsed set change.
+        let revision = self.file_search.view_revision;
+        let cached = {
+            let cache = self.search_rows_cache.borrow();
+            (cache.valid && cache.revision == revision)
+                .then(|| (cache.content_hits, cache.groups.clone(), cache.rows.clone()))
+        };
+        let (content_hits, groups, rows) = match cached {
+            Some(cached) => cached,
+            None => {
+                let (content_hits, groups) = group_search_hits(&self.file_search.results);
+                let groups = Rc::new(groups);
+                let rows = Rc::new(search_list_rows(
+                    &groups,
+                    &self.file_search.results,
+                    &self.file_search.collapsed_files,
+                ));
+                let mut cache = self.search_rows_cache.borrow_mut();
+                cache.revision = revision;
+                cache.valid = true;
+                cache.content_hits = content_hits;
+                cache.groups = groups.clone();
+                cache.rows = rows.clone();
+                (content_hits, groups, rows)
             }
-            let path = hit.path().to_string();
-            match groups.iter_mut().find(|(group, _)| *group == path) {
-                Some((_, indices)) => indices.push(index),
-                None => groups.push((path, vec![index])),
-            }
-        }
-
-        let groups = Rc::new(groups);
-        let rows = Rc::new(search_list_rows(
-            &groups,
-            &self.file_search.results,
-            &self.file_search.collapsed_files,
-        ));
+        };
         let row_count = rows.len();
         let groups_for_rows = groups.clone();
         let processor = cx.processor(move |this, range: Range<usize>, _window, cx| {
@@ -1471,6 +1506,7 @@ impl CobDeckApp {
                         .collapsed_files
                         .insert(path_for_click.clone());
                 }
+                this.file_search.view_revision += 1;
                 cx.notify();
             }))
             .child(
@@ -1704,5 +1740,33 @@ mod tests {
 
         let collapsed = search_list_rows(&groups, &results, &HashSet::from(["a.rs".to_string()]));
         assert_eq!(collapsed.len(), 3); // group a, group b, file b
+    }
+
+    #[test]
+    fn hits_are_grouped_by_file_in_search_order() {
+        let results = vec![
+            content("b.rs", 1, &[], &[]),
+            content("a.rs", 2, &[], &[]),
+            content("b.rs", 3, &[], &[]),
+            FileSearchHit::File {
+                path: "c.rs".into(),
+                name: "c.rs".into(),
+            },
+        ];
+        let (content_hits, groups) = group_search_hits(&results);
+        assert_eq!(content_hits, 3);
+        let summary: Vec<(&str, &[usize])> = groups
+            .iter()
+            .map(|(path, indices)| (path.as_str(), indices.as_slice()))
+            .collect();
+        // First-seen order, and a repeated file keeps every hit.
+        assert_eq!(
+            summary,
+            vec![
+                ("b.rs", &[0usize, 2][..]),
+                ("a.rs", &[1][..]),
+                ("c.rs", &[3][..])
+            ]
+        );
     }
 }
