@@ -422,6 +422,25 @@ impl CobDeckApp {
         false
     }
 
+    /// Open the local workspace for a normal local window, or after a remote
+    /// restore is cancelled/fails. Kept in one place so the startup overlay
+    /// and the ordinary constructor cannot drift apart.
+    pub(super) fn initialize_local_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.restore_active_layout(window, cx) {
+            self.spawn_local_tab(window, cx);
+        }
+        self.apply_font_size(cx);
+        self.sync_workspace_fs(cx);
+        if let Some(id) = self.workspaces.active_id().map(str::to_string) {
+            self.restore_workspace_editors(&id);
+        }
+        self.seed_connections();
+        self.persist_state();
+        self.persist_layouts();
+        self.scan_agents(cx);
+        self.record_last_session();
+    }
+
     pub(super) fn switch_workspace(
         &mut self,
         id: &str,

@@ -385,6 +385,7 @@ async fn sftp_list_read_write_rename_delete() {
         scrollback: 1000,
         accept_unknown_host_key: true,
         known_hosts_path: Some(dir.path().join("known_hosts")),
+        known_hosts_fallback_path: None,
         start_dir: None,
     })
     .await

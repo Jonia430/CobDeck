@@ -25,6 +25,15 @@ impl CobDeckApp {
             .and_then(|text| text.chars().next())
             .or_else(|| keystroke.key.chars().next());
 
+        if self.startup_remote.is_some() {
+            if key == "escape" {
+                self.cancel_remote_restore(window, cx);
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         if let Some(action) = self.recording_shortcut.clone() {
             if key == "escape" {
                 self.recording_shortcut = None;
@@ -83,6 +92,15 @@ impl CobDeckApp {
             } else if key == "enter" {
                 self.commit_new_tab(window, cx);
                 cx.stop_propagation();
+            }
+            return;
+        }
+
+        if self.pending_ssh_delete.is_some() {
+            if key == "escape" {
+                self.cancel_delete_saved_ssh(cx);
+                cx.stop_propagation();
+                cx.notify();
             }
             return;
         }

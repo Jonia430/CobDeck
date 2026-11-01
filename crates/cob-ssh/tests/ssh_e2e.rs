@@ -134,6 +134,7 @@ async fn connects_authenticates_and_echoes() {
         scrollback: 1000,
         accept_unknown_host_key: true,
         known_hosts_path: Some(dir.path().join("known_hosts")),
+        known_hosts_fallback_path: None,
         start_dir: None,
     })
     .await
@@ -190,6 +191,7 @@ async fn start_directory_is_written_to_the_shell() {
         scrollback: 1000,
         accept_unknown_host_key: true,
         known_hosts_path: Some(dir.path().join("known_hosts")),
+        known_hosts_fallback_path: None,
         start_dir: Some("/srv/my app".to_string()),
     })
     .await
@@ -247,6 +249,7 @@ async fn control_exec_shares_the_connection() {
         scrollback: 1000,
         accept_unknown_host_key: true,
         known_hosts_path: Some(dir.path().join("known_hosts")),
+        known_hosts_fallback_path: None,
         start_dir: None,
     })
     .await

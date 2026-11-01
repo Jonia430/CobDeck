@@ -66,7 +66,6 @@ impl CobDeckApp {
         };
         let mut exclude = self.settings.search.exclude.clone();
         exclude.extend(split(self.file_search.exclude.read(cx).value().to_string()));
-        exclude.extend(self.settings.exclude.clone());
         let mut include = self.settings.search.include.clone();
         include.extend(split(self.file_search.include.read(cx).value().to_string()));
         SearchOptions {
@@ -193,7 +192,7 @@ impl CobDeckApp {
         let root = fs.root().to_path_buf();
         let query = query.to_string();
         let generation = self.file_search.generation;
-        let excludes = self.settings.exclude.clone();
+        let excludes = self.settings.search.exclude.clone();
         self.file_search.busy = true;
         let mut options = self.search_options(cx);
         if !(self.show_dock && self.dock_tab == DockTab::Search) {

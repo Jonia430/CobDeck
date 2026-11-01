@@ -10,7 +10,7 @@
 
 use super::*;
 
-use cob_connections::RecentEntry;
+use cob_connections::{RecentEntry, SavedAuth, SavedSession};
 use cob_remote::{canonical_remote_dir, list_remote_dirs};
 use gpui::{TitlebarOptions, WindowBounds, WindowOptions, size};
 
@@ -50,6 +50,20 @@ pub(super) fn remote_state_path(global_state_path: &Path, config: &SshConfig) ->
 impl CobDeckApp {
     pub(super) fn is_remote(&self) -> bool {
         self.remote.is_some()
+    }
+
+    /// Remember which mode this window had, so the next launch can reopen the
+    /// remote host instead of falling back to a local window.
+    pub(super) fn record_last_session(&self) {
+        let session = match &self.remote {
+            Some(remote) => LastSession::Remote {
+                user: remote.user.clone(),
+                host: remote.host.clone(),
+                port: remote.port,
+            },
+            None => LastSession::Local,
+        };
+        save_last_session(&self.settings_path, &session);
     }
 
     pub(super) fn remote_label(&self) -> Option<String> {
@@ -113,6 +127,7 @@ impl CobDeckApp {
         session: SshSession,
         config: SshConfig,
         home: String,
+        restore: bool,
     ) -> Result<(), String> {
         let title = format!("{} — {}@{}", cob_brand::NAME, config.user, config.host);
         let remote = RemoteWindow {
@@ -145,13 +160,221 @@ impl CobDeckApp {
                     window_min_size: Some(size(px(fitted.min_width), px(fitted.min_height))),
                     ..Default::default()
                 },
-                move |window, cx| cx.new(|cx| CobDeckApp::new_remote(window, cx, remote, session)),
+                move |window, cx| {
+                    cx.new(|cx| CobDeckApp::new_remote(window, cx, remote, session, restore))
+                },
             )
             .map_err(|error| format!("cannot open the SSH window: {error}"))?;
         // Connecting should feel like VS Code: the new remote window comes to
         // the front instead of leaving focus on the local window.
         let _ = handle.update(cx, |_, window, _| window.activate_window());
         Ok(())
+    }
+
+    /// Reopen the last active workspace in a restored remote window. The
+    /// window's initial shell becomes the first tab; no folder picker is
+    /// shown. A host that has no saved workspace still gets the picker.
+    pub(super) fn restore_remote_startup_workspace(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.workspaces.active_id().map(str::to_string);
+        let root = self
+            .workspaces
+            .active_root()
+            .map(|root| display_path(&root));
+        if let (Some(id), Some(root)) = (active, root) {
+            self.install_pending_remote_session(&id, &root, cx);
+            self.switch_workspace(&id, window, cx);
+            // The same-workspace branch of `switch_workspace` loads a space
+            // without running the usual focus path.
+            self.focus_active(window, cx);
+            self.persist_state();
+            self.persist_layouts();
+            self.scan_agents(cx);
+        } else {
+            self.sync_workspace_fs(cx);
+            self.persist_state();
+            self.persist_layouts();
+            self.scan_agents(cx);
+            self.open_remote_workspace_modal(window, cx);
+        }
+    }
+
+    /// Startup: reconnect the saved host with its stored credentials. The
+    /// local window is only a loading screen; on success a remote window opens
+    /// and the loading window is removed, on failure local content and a
+    /// prefilled SSH form replace the overlay.
+    pub(super) fn start_remote_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(startup) = self.startup_remote.clone() else {
+            return;
+        };
+        let Some(saved) = self
+            .connections
+            .find_saved(&startup.host, startup.port, &startup.user)
+            .cloned()
+        else {
+            self.finish_remote_restore_failure(
+                None,
+                self.tr(
+                    "No saved SSH profile for this host. Enter the password and connect again.",
+                    "没有此主机的已保存会话。请输入密码后重新连接。",
+                )
+                .to_string(),
+                window,
+                cx,
+            );
+            return;
+        };
+        let secret = match self.connections.secret(&saved.id) {
+            Ok(secret) => secret,
+            Err(error) => {
+                self.finish_remote_restore_failure(Some(saved), error, window, cx);
+                return;
+            }
+        };
+        let auth = match &saved.auth {
+            SavedAuth::Key { path, .. } => SshAuth::Key {
+                path: path.clone(),
+                passphrase: secret.filter(|secret| !secret.is_empty()),
+            },
+            SavedAuth::Password { .. } => {
+                let Some(secret) = secret.filter(|secret| !secret.is_empty()) else {
+                    self.finish_remote_restore_failure(
+                        Some(saved),
+                        self.tr(
+                            "The saved password is not available. Enter it and connect again.",
+                            "已保存的密码不可用。请输入密码后重新连接。",
+                        )
+                        .to_string(),
+                        window,
+                        cx,
+                    );
+                    return;
+                };
+                SshAuth::Password(secret)
+            }
+        };
+        let config = SshConfig {
+            host: saved.host.clone(),
+            port: saved.port,
+            user: saved.user.clone(),
+            auth,
+            cols: 110,
+            rows: 32,
+            scrollback: 10_000,
+            accept_unknown_host_key: saved.accept_unknown_host_key,
+            known_hosts_path: None,
+            known_hosts_fallback_path: Some(self.known_hosts_fallback.clone()),
+            start_dir: None,
+        };
+
+        self.startup_generation = self.startup_generation.wrapping_add(1);
+        let generation = self.startup_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        let connect_config = config.clone();
+        runtime::runtime().spawn(async move {
+            let result = async {
+                let session = tokio::time::timeout(
+                    Duration::from_secs(20),
+                    cob_ssh::connect_session(connect_config),
+                )
+                .await
+                .map_err(|_| "SSH connection timed out.".to_string())?
+                .map_err(|error| format!("{error:#}"))?;
+                let control = session.control.clone();
+                let pwd = match tokio::time::timeout(
+                    Duration::from_secs(6),
+                    control.exec("pwd", Duration::from_secs(6), 4096),
+                )
+                .await
+                {
+                    Ok(Ok(output)) => output.stdout_text().trim().to_string(),
+                    Ok(Err(error)) => return Err(format!("{error:#}")),
+                    Err(_) => return Err("remote pwd timed out".to_string()),
+                };
+                if !pwd.starts_with('/') {
+                    return Err("remote pwd did not return an absolute path".to_string());
+                }
+                Ok((session, pwd))
+            }
+            .await;
+            let _ = tx.send(result).await;
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let current =
+                    this.startup_generation == generation && this.startup_remote.is_some();
+                match result {
+                    Ok((session, pwd)) => {
+                        if !current {
+                            session.terminal.kill();
+                            return;
+                        }
+                        match this.open_remote_window(cx, session, config, pwd, true) {
+                            Ok(()) => {
+                                // The remote window is already open; removing
+                                // this loading window cannot quit the app.
+                                window.remove_window();
+                            }
+                            Err(error) => {
+                                this.finish_remote_restore_failure(Some(saved), error, window, cx);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if current {
+                            this.finish_remote_restore_failure(Some(saved), error, window, cx);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Fall back to a normal local window after a failed automatic reconnect,
+    /// with the SSH form prefilled and focused on the secret field.
+    pub(super) fn finish_remote_restore_failure(
+        &mut self,
+        saved: Option<SavedSession>,
+        error: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(startup) = self.startup_remote.take() else {
+            return;
+        };
+        self.startup_generation = self.startup_generation.wrapping_add(1);
+        self.initialize_local_session(window, cx);
+        if let Some(saved) = &saved {
+            self.apply_saved_ssh(saved, cx);
+        } else {
+            self.fill_ssh_account(&startup.user, &startup.host, startup.port, cx);
+        }
+        self.show_ssh_picker = false;
+        self.show_ssh = true;
+        self.ssh.error = Some(error);
+        self.error = None;
+        self.focus_ssh_secret(window, cx);
+        cx.notify();
+    }
+
+    /// Keep using a local window when the user declines the automatic remote
+    /// restore. The in-flight connection is discarded by its generation.
+    pub(super) fn cancel_remote_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.startup_remote.take().is_none() {
+            return;
+        }
+        self.startup_generation = self.startup_generation.wrapping_add(1);
+        self.initialize_local_session(window, cx);
+        cx.notify();
     }
 
     /// Turn the connection that opened the window into the first tab of the
@@ -445,7 +668,6 @@ impl CobDeckApp {
             .remote_root
             .clone()
             .or_else(|| self.remote_root_string());
-        let excludes = self.settings.exclude.clone();
         self.remote_fs_pending = Some(pane_id.clone());
         let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
@@ -482,8 +704,7 @@ impl CobDeckApp {
                     this.remote_fs_pending = None;
                 }
                 match result {
-                    Ok((_, Ok(mut fs))) => {
-                        fs.set_excludes(excludes);
+                    Ok((_, Ok(fs))) => {
                         // Store the server's canonical root so Git, search
                         // and drag-to-terminal paths agree with SFTP even
                         // when the workspace was a symlink.
@@ -777,6 +998,86 @@ impl CobDeckApp {
         self.persist_layouts();
     }
 
+    /// Full-screen loading state for the launch-time remote reconnect.
+    pub(super) fn startup_remote_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(startup) = &self.startup_remote else {
+            return div().into_any_element();
+        };
+        let label = if startup.port == 22 {
+            format!("{}@{}", startup.user, startup.host)
+        } else {
+            format!("{}@{}:{}", startup.user, startup.host, startup.port)
+        };
+        let panel = div()
+            .w(px(480.0))
+            .rounded_lg()
+            .bg(rgba(theme::panel()))
+            .border_1()
+            .border_color(rgba(theme::border_strong()))
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgba(theme::text()))
+                    .child(self.tr("Restoring remote session", "正在恢复远程会话")),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgba(theme::text_secondary()))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(self.tr(
+                        "Reconnecting with the saved credentials and reopening the last remote workspace.",
+                        "正在使用已保存的凭据重新连接，并打开上次的远程工作区。",
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .pt_1()
+                    .child(
+                        div()
+                            .id("cancel-remote-restore")
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .bg(rgba(theme::input_bg()))
+                            .border_1()
+                            .border_color(rgba(theme::border_soft()))
+                            .text_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgba(theme::hover_strong())))
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.cancel_remote_restore(window, cx);
+                            }))
+                            .child(self.tr("Stay local", "留在本地")),
+                    ),
+            );
+
+        div()
+            .absolute()
+            .occlude()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::overlay())
+            .child(panel)
+            .into_any_element()
+    }
+
     pub(super) fn remote_picker_section(&self, cx: &mut Context<Self>) -> AnyElement {
         if !self.is_remote() {
             return div().into_any_element();
@@ -1022,6 +1323,7 @@ mod tests {
             scrollback: 1000,
             accept_unknown_host_key: false,
             known_hosts_path: None,
+            known_hosts_fallback_path: None,
             start_dir: None,
         };
         let path = remote_state_path(&base, &config);

@@ -35,37 +35,42 @@ SSH exec 探测 2s ─────────┘
 
 ## Agent 归属（进程树，P1 已完成）
 
-Windows ConPTY 没有 Unix 的“前台进程组”（Herdr 的 Windows beta 也把它列为不支持），所以本地 pane 采用与 Herdr 相同的替代方案：**扫描 pane shell 的后代进程**，而不是查询前台进程组。归属优先级是“进程优先、命令兜底”：
+Windows ConPTY 没有 Unix 的“前台进程组”（Herdr 的 Windows beta 也把它列为不支持），所以本地 pane 采用与 Herdr 相同的替代方案：**扫描 pane shell 的后代进程**，而不是查询前台进程组。**进程是唯一的 Agent 归属来源，输入的命令不参与归属**：
 
 1. **进程树**（`cob-session` 的监听线程，每 `PROCESS_POLL = 750ms`）：枚举 shell 的后代，交给 `cob-agent::identify_agent`。匹配顺序是：可执行文件本身是已注册 agent → 脚本宿主（`node`/`bun`/`python`）的命令行指向 agent 包或脚本 → shell（`sh -c`/`cmd /c`/`powershell -Command`）的命令行是 agent 命令。最深的匹配胜出（最接近当前实际运行的进程），同深度取创建顺序更晚者。shell 根进程本身也参与匹配，覆盖 `exec` 替换 shell 或以 agent 作为 pane 程序的场景。
-2. **用户输入的启动命令**（Enter 时 `recognize_command`）：立即生效，作为进程树尚未可见时的兜底。
-3. 进程树确认 agent 后若该进程消失，状态栏的 agent 徽标会被清除；由命令识别得到、但进程树从未确认的 agent 不会被误清（避免刚输入 `claude` 时进程还没起来就被抹掉）。
-4. 每次扫描都会重新上报匹配结果（actor 对相同 id 无操作）。这样用户把另一个 agent 的名字当作输入发进正在运行的 agent 时，命令识别的误判会被下一次进程扫描纠正。
+2. **用户输入的启动命令不产生 Agent**：终端里输入 `claude` 不会显示徽标，只有扫描到真实的 `claude` 进程才会。没装 CLI 的服务器、拼错命令或手动 `ssh` 到另一台机器后再启动 Agent，都不会留下假会话。因此 `cob-agent` 不再解析输入行，`LineEditor` / `is_agent_exit` 已删除；`recognize_command` 只用于识别**进程命令行**里的 shell 包装（`sh -c claude` 等）。
+3. 进程确认后来源为 `process`；进程消失（扫描/探测明确看到没有 agent）时徽标立即清除。远端探测的 `Snapshot(None)` 同样清除；`Unavailable`（缺 `sh`/`ps`、超时、布局异常）不改变现有徽标，但**也不再回退到输入命令**——该 pane 暂时没有 Agent 归属，等探测恢复后由下一个真实进程结果决定。
+4. 每次扫描都会重新上报匹配结果（actor 对相同 id 无操作）。这样同 shell 下另一个 agent 进程的归属变化会在下一次扫描纠正。
 
 平台实现：
 
 - Windows：`CreateToolhelp32Snapshot` 枚举 PID/PPID/可执行名，对脚本宿主和 shell 用 `NtQueryInformationProcess(ProcessCommandLineInformation)` 读取完整命令行（只对需要分类的进程调用）。
 - Linux：读取 `/proc/<pid>/stat` 与 `/proc/<pid>/cmdline`。
-- macOS：暂不枚举，退化为命令识别（`platform::SUPPORTED = false`）。
-- 监听线程独立于 actor，扫描失败不会阻塞终端输出或 resize；首个快照可能看不到刚创建的 shell，因此连续 3 次（约 2.25s）缺失才停止监听。
+- macOS：暂不枚举本地进程（`platform::SUPPORTED = false`）。本地 pane 因此不显示 Agent 徽标（不会退回输入命令识别）；SSH pane 仍由远端探测归属。
+- 监听线程独立于 actor，扫描失败不会阻塞终端输出或 resize；首个快照可能看不到刚创建的 shell，因此连续 3 次（约 2.25s）缺失才停止监听。每次扫描都会发布结果（包括“没有 agent”），供 actor 判断输入提示是否应当过期。
 
 验证：
 
 - `cob-agent::process` 纯逻辑单测覆盖直接匹配、npm/Node 包路径、`cmd /c`、`sh -lc`、`echo claude` 误报、最深匹配、树外进程、根进程即 agent。
 - `cob-session` 集成测试用改名为 `claude.exe` 的 `cmd.exe` 验证 Toolhelp/命令行枚举、监听线程的启动与退出上报；actor 测试验证本地 PowerShell 会话中按路径启动的 agent 能被归属、进程退出后徽标清除。
+- actor 测试 `a_typed_agent_command_does_not_create_an_agent`（输入 `claude` 不产生徽标）与 `the_process_probe_is_the_only_attribution_source`（SSH 探测结果设置/清除 Agent，来源必须是 `process`）。
 
 ## SSH 远端归属（P2 已完成）
 
 远端没有本地进程表，但 SSH 通道的父子关系足够定位 pane：sshd 为每条会话通道（交互 shell 和 exec 命令）各 fork 一个子进程，因此**交互 shell 与 exec shell 是兄弟进程**。探测命令在 exec 通道执行：
 
 ```sh
-echo $$; ps -axo pid,ppid,args 2>/dev/null || ps -eo pid,ppid,args || ps -A -o pid,ppid,args
+sh -c 'echo $$; ps -axo pid,ppid,args 2>/dev/null || ps -eo pid,ppid,args || ps -A -o pid,ppid,args'
 ```
 
-- `$$` 给出 exec shell 的 PID，它的父进程就是本次连接的 sshd；该 sshd 的其余子进程里包含交互 shell，所以根节点的后代恰好是当前 pane 的进程。其他登录会话挂在别的 sshd 下，不会混入。
+- 命令体放在 `sh -c` 里执行，**不依赖登录 shell 的语法**：fish 没有 `$$`（它用 `$fish_pid`），但 `sh -c '…'` 在 fish / bash / zsh / csh 下都成立；Unix 主机只要运行 Agent CLI，就一定有 `sh`。
+- `$$` 给出探测 shell（通常是内层 `sh`）的 PID。解析时从它向上最多走 4 层，找到第一个“除探测分支外还有交互 shell 子进程”的祖先，也就是本次连接的 sshd。这样同时覆盖：
+  - login shell 把命令 `exec` 成 `sh`（探测 shell 直接挂在 sshd 下）；
+  - fish/bash 保留一层 login shell，再 fork `sh`（探测 shell 挂在 login shell 下）。
+- 根节点识别有两条路：优先看祖先进程名是否为 `sshd` / `sshd-session` / `dropbear`，并要求它还有其他子进程（防止截断快照误报“没有 agent”）；名称被改（容器/自定义服务端）时，退回“除探测分支外还有交互 shell 子进程”的判断。交互 shell 用进程名识别（`-bash`、`-fish`、`-zsh`、`dash`、`ksh` 等），所以登录 shell 是 `tmux`/`screen` 这类非 shell 程序时也能找到根；`sftp-server` 之类的非 shell 兄弟不会被误当成交互会话。
 - `ps` 依次尝试 procps/BSD（`-axo`）、procps（`-eo`）、BusyBox（`-A -o`）；解析在 `cob-agent::identify_agent_from_ps`，与本地共用 `identify_agent` 的匹配规则（直接可执行名、node/bun/python 包装、`sh -c` 包装、最深匹配）。
-- 结果包装成 `ProcessProbe`：`Snapshot(Some)` / `Snapshot(None)` / `Unavailable`。以下情况都是 `Unavailable`，**不会清除**现有徽标：`ps` 缺失、超时、输出截断、找不到 exec shell 或其父进程、根节点下没有兄弟会话（说明不是预期的 sshd 布局）。
-- `apps/desktop/src/app.rs` 每 2 秒探测一次，每次都重新上报匹配结果（actor 对相同 id 无操作），以纠正输入命令造成的误判；只清除本探测器发布过的 agent。任务持有 `Weak<SessionHandle>` 并在每轮检查，pane 关闭后自动停止，不会拖住 SSH 连接。
+- 结果包装成 `ProcessProbe`：`Snapshot(Some)` / `Snapshot(None)` / `Unavailable`。以下情况都是 `Unavailable`，**不会清除**现有徽标：`ps` 缺失、`sh` 缺失、超时、输出截断、找不到探测 shell 或祖先、没有可识别的交互 shell 兄弟（说明不是预期的 sshd 布局）。
+- `apps/desktop/src/app.rs` 每 2 秒探测一次，每次都重新上报匹配结果（actor 对相同 id 无操作）。`Snapshot(None)` 也会上报并立即清除现有徽标；`Unavailable` 不清除，也不回退到输入命令。任务持有 `Weak<SessionHandle>` 并在每轮检查，pane 关闭后自动停止，不会拖住 SSH 连接。
 - `SshControl::probe_agent` 复用现有 exec 通道；每次探测是一次独立 channel，受连接上 6 个通道的信号量约束。
 
 真实主机验证（2026-10-29）：
@@ -74,12 +79,13 @@ echo $$; ps -axo pid,ppid,args 2>/dev/null || ps -eo pid,ppid,args || ps -A -o p
 - 无 agent 时返回 `Snapshot(None)`，证实“exec shell 的父进程即连接 sshd、交互 shell 是其兄弟”的布局在真实 sshd 上成立。
 - 把一个改名的 `sleep` 放到 `/tmp/cobdeck-probe/claude` 并后台启动后，探测返回 `Direct` 归属（pid 正确）；`pkill` 后回到 `Snapshot(None)`。
 - 该流程固化为 opt-in 测试 `crates/cob-ssh/tests/remote_probe_e2e.rs`，缺少 `COBDECK_TEST_SSH_*` 环境变量时自动忽略；凭据只从环境变量读取，不写入仓库或日志，测试结束会清理临时文件。
+- 2026-11-01 起探测命令改为 `sh -c` 包装并向上寻找 sshd 根；上面的真实主机验证是旧命令的结果。包装后的路径由合成快照覆盖（含 fish、exec 优化、非 shell 兄弟），尚未在真实主机重跑；可用同一 opt-in 测试复核。
 
 已知限制：
 
-- 远端登录 shell 必须是支持 `$$` 的 POSIX 家族（sh/bash/dash/zsh/ksh/csh）；**fish** 会探测失败并退化为命令识别。
+- 远端登录 shell 本身不再要求 POSIX 语法（fish 通过 `sh -c` 正常工作）；但主机必须提供 `sh` 和可用的 `ps`。两者都缺失时该 pane 暂时没有 Agent 归属（不回退到输入命令）。
 - 依赖 OpenSSH/Dropbear 的“每通道 fork 子进程、父进程是连接 sshd”布局；容器或异常的 sshd 包装会让兄弟检查失败，从而返回 `Unavailable`（安全退化，但不归属）。
-- 真实主机只验证了 procps-ng 分支；BusyBox `ps`、容器内 sshd、fish 登录 shell 仍未实测。合成 `ps` 快照的单测覆盖了典型布局、无匹配、缺 `ps`、缺兄弟会话和其他登录会话隔离。
+- 真实主机只验证了 procps-ng 分支；BusyBox `ps`、容器内 sshd 仍未实测。fish 登录 shell 用合成的 `fish -c sh -c …` 快照覆盖（2026-11-01），未在真实 fish 主机上实测；非 shell 登录程序（如 tmux）也有合成覆盖。其他合成测试覆盖典型布局、exec 优化、无匹配、缺 `ps`、缺兄弟会话和其他登录会话隔离。
 
 ## 判定顺序
 
@@ -116,7 +122,7 @@ echo $$; ps -axo pid,ppid,args 2>/dev/null || ps -eo pid,ppid,args || ps -A -o p
 | `integration` / `integration_age_ms` | 8 秒 TTL 内的 OSC 7501 状态与年龄 |
 | `reason` | 当前状态的判定层：`starting` / `integration` / `visible_blocker` / `screen_manifest` / `idle_fallback` / `pending_idle` / `heuristic` / `exited` |
 
-命令面板（`Ctrl+K` / `Ctrl+Shift+P`）新增 **Explain agent state**：只读弹窗展示 agent（含来源 `builtin`/`user`/`process`）、状态、判定层、屏幕清单与否、命中规则、可见证据和集成上报。Esc 或 Close 关闭，不改变终端或编辑器状态。这对应 Herdr 的 `agent explain`，但只暴露证据，不暴露规则表。
+命令面板（`Ctrl+K` / `Ctrl+Shift+P`）新增 **Explain agent state**：只读弹窗展示 agent（来源只可能是 `process`）、状态、判定层、屏幕清单与否、命中规则、可见证据和集成上报。Esc 或 Close 关闭，不改变终端或编辑器状态。这对应 Herdr 的 `agent explain`，但只暴露证据，不暴露规则表。
 
 测试：`diagnostics_explain_a_screen_rule`、`diagnostics_explain_the_visible_blocker_override`、`diagnostics_explain_the_generic_heuristic`。
 
@@ -153,12 +159,12 @@ COBDECK_AGENT_UI_CAPTURE=1 cargo test -p cob-session --test agent_ui_capture -- 
 
 ## 已知缺口（按优先级）
 
-1. **真实 Agent UI 验证**：Claude Code 2.1.316 已实测（见上）；Codex / Gemini / OpenCode / Cursor / Amp 仍未实测。远端 `ps` 探测已在真实主机上验证（见 P2），BusyBox `ps`、容器内 sshd、fish 登录 shell 仍未实测。
+1. **真实 Agent UI 验证**：Claude Code 2.1.316 已实测（见上）；Codex / Gemini / OpenCode / Cursor / Amp 仍未实测。远端 `ps` 探测已在真实主机上验证（见 P2）；fish 登录 shell 已用合成快照覆盖（`sh -c` 包装），BusyBox `ps`、容器内 sshd 仍未实测。
 2. **缺失区域**：`osc_progress`（OSC 9;4）、`prompt_box_body`、`after_last_prompt_marker` / `before_current_prompt_marker`、`last_non_empty_above_prompt_box` 未实现；相关规则目前用 `whole_recent` / `bottom_non_empty_lines` 近似。
 3. **清单加载**：规则内置在 Rust 中，没有 Herdr 的本地覆盖 / 远程清单更新 / `min_engine_version` 校验。需要时再实现 TOML 加载。
-4. **非 Windows 本地归属**：Linux 已按 `/proc` 实现；macOS 暂不枚举进程，退化为命令识别。
-5. **进程树归属的固有限制**：没有前台进程组时，后代扫描无法区分“当前前台”和“同 shell 下仍在运行的旧 agent 进程”。Herdr 的 Windows 版有同样限制。
-6. **远端 shell 覆盖**：SSH 探测要求登录 shell 支持 `$$`（fish 不支持）且 sshd 采用每通道 fork 的常见布局；不满足时安全退化为命令识别。
+4. **非 Windows 本地归属**：Linux 已按 `/proc` 实现；macOS 暂不枚举本地进程，本地 pane 没有 Agent 归属（SSH pane 不受影响）。
+5. **进程树归属的固有限制**：没有前台进程组时，后代扫描无法区分“当前前台”和“同 shell 下仍在运行的旧 agent 进程”。Herdr 的 Windows 版有同样限制。另外，在本地 pane 里手动 `ssh` / `wsl` / `docker exec` 进入另一层环境后启动的 Agent 不在宿主进程树里，输入命令也不再兜底，因此不会显示 Agent；远程场景应使用 CobDeck 的 SSH pane（远端 `ps` 探测）。
+6. **远端 shell 覆盖**：探测命令包在 `sh -c` 里，因此 fish 等非 POSIX 登录 shell 已可用；仍需主机提供 `sh`/`ps`，且 sshd 采用每通道 fork 的常见布局。不满足时该 pane 暂时没有 Agent 归属。
 
 ## 下一步计划
 
@@ -167,7 +173,7 @@ COBDECK_AGENT_UI_CAPTURE=1 cargo test -p cob-session --test agent_ui_capture -- 
 ### P1 本地 ConPTY 进程归属（已完成，2026-10-29）
 
 - 已从 `portable-pty` 取得 shell 子进程 PID，由独立监听线程每 750ms 扫描后代；Windows 用 Toolhelp + `ProcessCommandLineInformation`，Linux 用 `/proc`。
-- 匹配规则在 `cob-agent::process`：直接可执行名、`node`/`bun`/`python` 脚本宿主（包路径/脚本名）、`sh -c`/`cmd /c`/`powershell -Command` 包装；与 `recognize_command` 形成“进程优先、命令兜底”。
+- 匹配规则在 `cob-agent::process`：直接可执行名、`node`/`bun`/`python` 脚本宿主（包路径/脚本名）、`sh -c`/`cmd /c`/`powershell -Command` 包装；`recognize_command` 只用于解析这些进程命令行，不再解析用户输入。
 - 验收证据见上文“验证”：改名 `claude.exe` 集成测试、本地 PowerShell 按路径启动 agent 的 actor 测试。
 
 ### P2 SSH 远端归属（已完成，2026-10-29）
@@ -182,7 +188,7 @@ COBDECK_AGENT_UI_CAPTURE=1 cargo test -p cob-session --test agent_ui_capture -- 
 - [x] `SessionMeta.diagnostics`（`AgentDiagnostics` / `StatusReason`）+ 命令面板 **Explain agent state** 只读弹窗，见上文“状态诊断”。
 - [x] 用真实 Claude Code 2.1.316 核对审批框、transcript viewer、窄窗口换行、`/btw`、启动与退出清徽标（2026-10-31，见上）。采集器直接读取 `SessionMeta` 的判定层与命中规则，等价于诊断弹窗的证据。
 - [ ] Codex / Gemini / OpenCode / Cursor / Amp 的同类核对；这些 CLI 在当前开发机上未安装。
-- [x] 在真实 SSH 主机上核对 P2 的 `ps` 探测（Alibaba Cloud Linux 8 + procps-ng，见 P2 的“真实主机验证”）；BusyBox `ps`、容器、fish 登录 shell 仍待测。
+- [x] 在真实 SSH 主机上核对 P2 的 `ps` 探测（Alibaba Cloud Linux 8 + procps-ng，见 P2 的“真实主机验证”）；fish 登录 shell 已通过 `sh -c` 包装与合成快照覆盖，BusyBox `ps`、容器仍待测。
 - [x] 把 Claude Code 的误报/漏报固化为合成屏幕测试（`detect.rs` 的 4 个新测试）。
 
 ### P4 清单扩展

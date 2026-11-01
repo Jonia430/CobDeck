@@ -540,6 +540,22 @@ pub fn builtin_catalog() -> Vec<AgentDefinition> {
             "#7aa2f7",
         ),
         catalog_entry(
+            "copilot",
+            "GitHub Copilot CLI",
+            "copilot",
+            &["copilot", "github-copilot-cli", "@github/copilot"],
+            "GitHub 官方命令行 Agent",
+            "#a5b4fc",
+        ),
+        catalog_entry(
+            "openhands",
+            "OpenHands",
+            "openhands",
+            &["openhands"],
+            "开源自主编程 Agent",
+            "#fca5a5",
+        ),
+        catalog_entry(
             cob_brand::DEMO_AGENT,
             &demo_name,
             cob_brand::DEMO_AGENT,
@@ -709,7 +725,7 @@ mod tests {
 
     #[test]
     fn catalog_has_expected_agents() {
-        assert_eq!(builtin_catalog().len(), 11);
+        assert_eq!(builtin_catalog().len(), 13);
         let argv = resolve_argv(
             &AgentDefinition::new("claude", "Claude", "claude")
                 .with_aliases(&["claude"])

@@ -92,9 +92,6 @@ impl CobDeckApp {
             .workspaces
             .active_root()
             .and_then(|root| LocalFs::new(root).ok());
-        if let Some(fs) = self.fs.as_mut() {
-            fs.set_excludes(self.settings.exclude.clone());
-        }
         // A workspace switch must not merge the previous workspace's tree.
         self.file_tree.explorer.set_nodes(Vec::new());
         self.file_tree_scroll

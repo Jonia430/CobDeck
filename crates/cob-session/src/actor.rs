@@ -14,8 +14,8 @@ use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_s
 use cob_term::{Frame, Terminal, TerminalOutput, encode_paste};
 
 use cob_agent::{
-    AgentRef, AgentSource, LineEditor, MetaChange, ProcessMatch, RegistryAgent, Screen,
-    SessionMeta, StatusTracker, is_agent_exit, recognize_command, resolve_registry,
+    AgentRef, AgentSource, MetaChange, ProcessMatch, Screen, SessionMeta, StatusTracker,
+    resolve_registry,
 };
 
 use crate::SessionConfig;
@@ -138,8 +138,8 @@ impl SessionHandle {
     }
 
     /// Apply an agent attributed outside the actor (the SSH process probe).
-    /// Only process-confirmed agents are cleared this way; see
-    /// [`Actor::handle_process_agent`] for the local equivalent.
+    /// `None` reports a positive "no agent in the process tree" result and
+    /// clears the process-confirmed agent. See `Actor::observe_no_agent`.
     pub fn set_agent_from_process(&self, agent: Option<AgentRef>) {
         let _ = self.cmd.send(Command::SetAgent {
             agent,
@@ -345,7 +345,6 @@ pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
             scrollback: config.scrollback,
             label: spec.label,
             kind: SessionKind::Local,
-            agent_registry: registry,
         },
         backend,
         feed_rx,
@@ -375,7 +374,6 @@ pub fn spawn_stream(
             scrollback,
             label,
             kind: SessionKind::Ssh,
-            agent_registry: resolve_registry(&[], &[]),
         },
         backend,
         feed_rx,
@@ -395,7 +393,6 @@ struct ActorConfig {
     scrollback: usize,
     label: String,
     kind: SessionKind,
-    agent_registry: Vec<RegistryAgent>,
 }
 
 fn spawn_actor(
@@ -426,10 +423,6 @@ fn spawn_actor(
         started,
         last_meta: Instant::now() - Duration::from_secs(1),
         last_screen: Instant::now() - Duration::from_secs(1),
-        line_editor: LineEditor::new(),
-        agent_registry: config.agent_registry,
-        process_agent: None,
-        auto_name: true,
     };
     actor.publish_now();
 
@@ -503,13 +496,6 @@ struct Actor {
     last_meta: Instant,
     /// Last time the live screen was handed to the agent detector.
     last_screen: Instant,
-    line_editor: LineEditor,
-    agent_registry: Vec<RegistryAgent>,
-    /// Agent last attributed by the process watcher: `(pid, agent id)`. Used to
-    /// clear the badge only when the process that produced it has exited, not
-    /// when a typed command has merely not spawned yet.
-    process_agent: Option<(u32, String)>,
-    auto_name: bool,
 }
 
 impl Actor {
@@ -578,9 +564,6 @@ impl Actor {
                 let change = self.tracker.input(self.now_ms());
                 self.sync_meta(change, false);
                 self.write_pty(&bytes);
-                for line in self.line_editor.feed(&bytes) {
-                    self.handle_enter(&line);
-                }
                 true
             }
             Command::Paste(text) => {
@@ -645,6 +628,11 @@ impl Actor {
                 true
             }
             Command::SetAgent { agent, source } => {
+                if agent.is_none() && source == Some(AgentSource::Process) {
+                    // A remote probe positively found no agent.
+                    self.observe_no_agent();
+                    return true;
+                }
                 // A periodic remote probe repeats the same agent; re-setting
                 // it would reset the screen detector and pending-idle state.
                 let same = match (&agent, self.tracker.agent()) {
@@ -690,9 +678,9 @@ impl Actor {
 
     /// Apply the process watcher's view of the pane.
     ///
-    /// The live process tree is the more reliable signal (it survives restored
-    /// sessions, wrappers and renamed launchers); a typed command is the
-    /// fallback and stays in place until a process confirms or replaces it.
+    /// The live process tree is the only attribution source (it survives
+    /// restored sessions, wrappers and renamed launchers). Typed commands do
+    /// not create agents.
     fn handle_process_agent(&mut self, found: Option<ProcessMatch>) {
         match found {
             Some(found) => {
@@ -700,7 +688,6 @@ impl Actor {
                     .tracker
                     .agent()
                     .is_some_and(|agent| agent.id == found.agent.id);
-                self.process_agent = Some((found.pid, found.agent.id.clone()));
                 if same {
                     return;
                 }
@@ -719,34 +706,21 @@ impl Actor {
                 // of waiting for the next poll.
                 self.observe_screen();
             }
-            None => {
-                let Some((_, id)) = self.process_agent.take() else {
-                    return;
-                };
-                if self.tracker.agent().is_some_and(|agent| agent.id == id) {
-                    let change = self.tracker.set_agent(None, None);
-                    self.sync_meta(change, true);
-                }
-            }
+            None => self.observe_no_agent(),
         }
     }
 
-    fn handle_enter(&mut self, line: &str) {
-        let mut change = MetaChange::default();
-        if is_agent_exit(line) {
-            change = self.tracker.set_agent(None, None);
-        } else if let Some(agent) = recognize_command(line, &self.agent_registry) {
-            change = self
-                .tracker
-                .set_agent(Some(agent.clone()), Some(AgentSource::Builtin));
-            if self.auto_name {
-                let renamed = self.tracker.rename(agent.name);
-                change.title |= renamed.title;
-            }
+    /// A process scan or remote probe positively found no agent. Only an agent
+    /// attributed by a process can be cleared here; a typed command never
+    /// produced one.
+    fn observe_no_agent(&mut self) {
+        if self.tracker.agent().is_none()
+            || self.tracker.agent_source() != Some(AgentSource::Process)
+        {
+            return;
         }
-        if change.changed() {
-            self.sync_meta(change, true);
-        }
+        let change = self.tracker.set_agent(None, None);
+        self.sync_meta(change, true);
     }
 
     fn absorb(&mut self, bytes: &[u8]) {
@@ -923,6 +897,44 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_agent_command_does_not_create_an_agent() {
+        let (handle, _peer) =
+            spawn_stream(80, 10, 500, "typed-agent".to_string()).expect("spawn stream");
+        handle.write(b"claude\r");
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            handle.meta.lock().agent.is_none(),
+            "a typed command must not create an agent by itself"
+        );
+    }
+
+    #[test]
+    fn the_process_probe_is_the_only_attribution_source() {
+        let (handle, _peer) =
+            spawn_stream(80, 10, 500, "probe-agent".to_string()).expect("spawn stream");
+        handle.set_agent_from_process(Some(AgentRef::new(
+            "claude",
+            "Claude Code",
+            "claude",
+            "#d97757",
+        )));
+        assert!(wait_for_agent(
+            &handle,
+            Some("claude"),
+            Duration::from_secs(2)
+        ));
+        assert_eq!(
+            handle.meta.lock().agent_source,
+            Some(AgentSource::Process),
+            "the process must be the attributed source"
+        );
+
+        // A positive "no agent" probe clears the badge.
+        handle.set_agent_from_process(None);
+        assert!(wait_for_agent(&handle, None, Duration::from_secs(2)));
+    }
+
+    #[test]
     fn stream_resize_keeps_output_ordered_and_updates_dimensions() {
         let (handle, peer) =
             spawn_stream(20, 6, 1000, "resize-test".to_string()).expect("spawn stream");
@@ -1081,7 +1093,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     fn wait_for_agent(handle: &SessionHandle, id: Option<&str>, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {

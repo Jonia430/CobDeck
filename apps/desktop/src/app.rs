@@ -17,6 +17,7 @@ use cob_config::{
     AppSettings, AutoSaveMode, ExplorerSortOrder, Language, PostCommitCommand, ShellPrompt,
     SmartCommitChanges, Theme, UntrackedChanges,
 };
+use cob_connections::SavedSession;
 use cob_explorer::{
     BadgeRule, ExplorerEntry, ExplorerKind, ExplorerNode, ExplorerState, FileUndo, NestingConfig,
     SortOrder, UndoStack,
@@ -519,18 +520,7 @@ enum SettingsTab {
 enum SettingsToggle {
     ConfirmDelete,
     AutoReveal,
-    FileNesting,
-    FileNestingExpand,
     PreviewTabs,
-    DetectEncoding,
-    HotExit,
-    RestoreEditors,
-    AlwaysShowStaged,
-    OpenDiffOnClick,
-    SmartCommit,
-    InputValidation,
-    AlwaysSignOff,
-    DiscardTrash,
     UseGitignore,
 }
 
@@ -1268,6 +1258,29 @@ struct RemotePickerState {
     error: Option<String>,
 }
 
+/// The mode of the last active window, written to `last-session.json` and
+/// replayed on the next launch. Remote restore reconnects with the saved
+/// session credentials and opens the host's last active workspace.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum LastSession {
+    Local,
+    Remote {
+        user: String,
+        host: String,
+        port: u16,
+    },
+}
+
+/// A remote window that is being restored at startup. While this is present
+/// the window shows a full-screen "restoring" overlay instead of local tabs.
+#[derive(Clone)]
+struct StartupRemote {
+    user: String,
+    host: String,
+    port: u16,
+}
+
 #[derive(Clone, Debug)]
 enum RenameTarget {
     Tab(String),
@@ -1721,9 +1734,22 @@ pub struct CobDeckApp {
     show_ssh: bool,
     /// VS Code-style remote quick pick: saved hosts plus "Connect to Host…".
     show_ssh_picker: bool,
+    /// A saved SSH profile waiting for the delete confirmation dialog.
+    pending_ssh_delete: Option<SavedSession>,
+    /// Id of the saved profile being edited in the SSH form. A successful
+    /// connection updates that profile in place (and moves it if the host,
+    /// user or port changed) instead of creating a duplicate.
+    editing_saved_ssh: Option<String>,
     /// `Some` when this window is bound to one SSH host. All panes in the
     /// window are remote and the workspace roots are POSIX paths.
     remote: Option<RemoteWindow>,
+    /// Startup-only: the local window is a loading screen while this remote
+    /// host is reconnected and its last workspace restored.
+    startup_remote: Option<StartupRemote>,
+    startup_generation: u64,
+    /// The reconnect starts on the first frame, when the window is fully
+    /// attached (opening windows from inside `build_root_view` is too early).
+    startup_started: bool,
     /// The connection that opened this remote window. Its shell becomes the
     /// first tab of the first remote folder the user opens, so connecting does
     /// not create a workspace or a second SSH connection.
@@ -1752,9 +1778,13 @@ pub struct CobDeckApp {
     collapsed_workspaces: HashSet<String>,
     spaces: HashMap<String, SpaceRuntime>,
     state_path: PathBuf,
+    /// App-owned known_hosts used when `~/.ssh/known_hosts` is not writable
+    /// (antivirus, a managed profile, a locked file). Keeping it beside the
+    /// other state files means trust survives even though the standard file
+    /// cannot be appended to.
+    known_hosts_fallback: PathBuf,
     workspace_input: Option<Entity<TextField>>,
     workspace_error: Option<String>,
-    exclude_input: Entity<TextField>,
     pending_workspace_close: Option<String>,
     /// A discard click waiting for confirmation in the modal.
     pending_discard: Option<PendingDiscard>,
@@ -1881,18 +1911,39 @@ struct FrameBudget {
 
 impl CobDeckApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build(window, cx, None, None)
+        Self::build(window, cx, None, None, false, None)
+    }
+
+    /// Startup root view: the window is local until the saved SSH host is
+    /// reconnected, then it is replaced by the remote window.
+    pub(crate) fn new_restoring_remote(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        user: String,
+        host: String,
+        port: u16,
+    ) -> Self {
+        Self::build(
+            window,
+            cx,
+            None,
+            None,
+            false,
+            Some(StartupRemote { user, host, port }),
+        )
     }
 
     /// Root view of a remote window. The connection is already authenticated;
-    /// `install_remote_session` puts its shell into the first tab.
+    /// `install_pending_remote_session` puts its shell into the first tab.
+    /// `restore` skips the folder picker and reopens the last active workspace.
     pub(super) fn new_remote(
         window: &mut Window,
         cx: &mut Context<Self>,
         remote: RemoteWindow,
         session: SshSession,
+        restore: bool,
     ) -> Self {
-        Self::build(window, cx, Some(remote), Some(session))
+        Self::build(window, cx, Some(remote), Some(session), restore, None)
     }
 
     fn build(
@@ -1900,6 +1951,8 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
         remote: Option<RemoteWindow>,
         session: Option<SshSession>,
+        restore_remote: bool,
+        startup_remote: Option<StartupRemote>,
     ) -> Self {
         // Settings, recents and saved sessions stay global. Only workspace and
         // layout state is scoped to the remote connection.
@@ -1920,6 +1973,7 @@ impl CobDeckApp {
         let workspace_state_path = state_path.with_file_name("workspace-state.json");
         let workspace_states = load_workspace_states(&workspace_state_path);
         let settings_path = cob_config::settings_path(&global_state_path);
+        let known_hosts_fallback = global_state_path.with_file_name("known_hosts");
         let settings = AppSettings::load_or_default(&settings_path);
         theme::set_theme(settings.theme);
         // Starship is injected into local PTYs only.
@@ -1979,8 +2033,6 @@ impl CobDeckApp {
         });
         let find_query = cx.new(|cx| TextField::new("", "find", false, cx));
         let find_replacement = cx.new(|cx| TextField::new("", "replace with", false, cx));
-        let exclude_input =
-            cx.new(|cx| TextField::new(settings.exclude.join(", "), "*.log, dist/", false, cx));
         let mut app = Self {
             layout: Layout::new(),
             panes: HashMap::new(),
@@ -1988,7 +2040,12 @@ impl CobDeckApp {
             ssh,
             show_ssh: false,
             show_ssh_picker: false,
+            pending_ssh_delete: None,
+            editing_saved_ssh: None,
             remote,
+            startup_remote,
+            startup_generation: 0,
+            startup_started: false,
             pending_remote_session: session,
             remote_picker: RemotePickerState::default(),
             remote_fs_pending: None,
@@ -2009,9 +2066,9 @@ impl CobDeckApp {
             collapsed_workspaces: HashSet::new(),
             spaces: HashMap::new(),
             state_path,
+            known_hosts_fallback,
             workspace_input: None,
             workspace_error: None,
-            exclude_input,
             pending_workspace_close: None,
             pending_discard: None,
             pending_move_conflict: None,
@@ -2153,26 +2210,27 @@ impl CobDeckApp {
                 .as_ref()
                 .and_then(|session| session.warning.clone());
             app.apply_font_size(cx);
-            app.sync_workspace_fs(cx);
-            app.persist_state();
-            app.persist_layouts();
-            app.scan_agents(cx);
-            // VS Code opens the remote folder picker in the new window. The
-            // initial shell stays pending until a folder is chosen.
-            app.open_remote_workspace_modal(window, cx);
-        } else {
-            if !app.restore_active_layout(window, cx) {
-                app.spawn_local_tab(window, cx);
+            app.record_last_session();
+            if restore_remote {
+                app.restore_remote_startup_workspace(window, cx);
+            } else {
+                app.sync_workspace_fs(cx);
+                app.persist_state();
+                app.persist_layouts();
+                app.scan_agents(cx);
+                // VS Code opens the remote folder picker in the new window.
+                // The initial shell stays pending until a folder is chosen.
+                app.open_remote_workspace_modal(window, cx);
             }
+        } else if app.startup_remote.is_some() {
+            // The local window is only a loading screen. Keep local layouts,
+            // editors and recents untouched until the remote attempt either
+            // succeeds (this window is removed) or fails (local content is
+            // initialized by `finish_remote_restore_failure`). The attempt
+            // starts on the first render, not inside `build_root_view`.
             app.apply_font_size(cx);
-            app.sync_workspace_fs(cx);
-            if let Some(id) = app.workspaces.active_id().map(str::to_string) {
-                app.restore_workspace_editors(&id);
-            }
-            app.seed_connections();
-            app.persist_state();
-            app.persist_layouts();
-            app.scan_agents(cx);
+        } else {
+            app.initialize_local_session(window, cx);
         }
         app
     }
@@ -2274,6 +2332,11 @@ fn editor_byte_to_utf16(text: &str, offset: usize) -> usize {
 
 impl Drop for CobDeckApp {
     fn drop(&mut self) {
+        // A startup loading window never initialized local sessions; writing
+        // its empty editor list would erase the real local workspace state.
+        if self.startup_remote.is_some() {
+            return;
+        }
         // Hot exit: keep dirty buffers in `backups/` for the next launch.
         if self.settings.editor.hot_exit {
             self.write_hot_exit_backups();
@@ -2444,6 +2507,10 @@ impl Render for CobDeckApp {
         let frame_started = Instant::now();
         self.remember_window_size(window);
         self.handle_window_autosave(window, cx);
+        if self.startup_remote.is_some() && !self.startup_started {
+            self.startup_started = true;
+            self.start_remote_restore(window, cx);
+        }
         self.sync_palette(cx);
         self.sync_file_search(cx);
         self.sync_find(cx);
@@ -2531,6 +2598,10 @@ impl Render for CobDeckApp {
         let dock = self.render_dock(window, cx);
         let ssh_modal = self.show_ssh.then(|| self.ssh_modal(cx).into_any_element());
         let ssh_picker_modal = self.show_ssh_picker.then(|| self.ssh_picker_modal(cx));
+        let ssh_delete_modal = self
+            .pending_ssh_delete
+            .as_ref()
+            .map(|_| self.ssh_delete_modal(cx));
         let rename_modal = self.rename.is_some().then(|| self.rename_modal(cx));
         let workspace_modal = self
             .workspace_input
@@ -2567,6 +2638,10 @@ impl Render for CobDeckApp {
             .context_menu
             .as_ref()
             .map(|_| self.render_context_menu(window, cx));
+        let startup_overlay = self
+            .startup_remote
+            .as_ref()
+            .map(|_| self.startup_remote_overlay(cx));
 
         let root = div()
             .id("cobdeck-root")
@@ -2659,6 +2734,7 @@ impl Render for CobDeckApp {
             .children(editor_overlay)
             .children(ssh_modal)
             .children(ssh_picker_modal)
+            .children(ssh_delete_modal)
             .children(rename_modal)
             .children(workspace_modal)
             .children(new_tab_modal)
@@ -2671,7 +2747,8 @@ impl Render for CobDeckApp {
             .children(explain_modal)
             .children(custom_agent_modal)
             .children(palette_modal)
-            .children(context_menu);
+            .children(context_menu)
+            .children(startup_overlay);
         self.record_frame_time(frame_started.elapsed());
         root
     }
@@ -3044,6 +3121,33 @@ fn save_workspace_states(path: &Path, store: &WorkspaceStateStore) -> Result<(),
 
 pub(crate) fn default_state_path() -> PathBuf {
     app_state_path()
+}
+
+/// Last window mode, read by the launch path before any window exists.
+pub(crate) fn load_last_session(state_path: &Path) -> Option<LastSession> {
+    let path = state_path.with_file_name("last-session.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn save_last_session(state_path: &Path, session: &LastSession) {
+    let path = state_path.with_file_name("last-session.json");
+    let Ok(text) = serde_json::to_string_pretty(session) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let temp = path.with_extension("json.tmp");
+    if std::fs::write(&temp, text).is_err() {
+        return;
+    }
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Err(error) = std::fs::rename(&temp, &path) {
+        log::warn!("could not save the last session: {error}");
+    }
 }
 
 /// Resolve `state.json`, preferring the per-user config directory and falling
@@ -3808,6 +3912,31 @@ fn dropped_path_line(paths: &[String], root: &str, remote: bool, shell: ShellKin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_session_roundtrips_and_bad_files_fall_back_to_local() {
+        let dir = std::env::temp_dir().join(format!("cobdeck-last-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("state.json");
+
+        assert_eq!(load_last_session(&state_path), None);
+        save_last_session(&state_path, &LastSession::Local);
+        assert_eq!(load_last_session(&state_path), Some(LastSession::Local));
+
+        let remote = LastSession::Remote {
+            user: "root".into(),
+            host: "example.com".into(),
+            port: 2222,
+        };
+        save_last_session(&state_path, &remote);
+        assert_eq!(load_last_session(&state_path), Some(remote));
+
+        std::fs::write(state_path.with_file_name("last-session.json"), b"{not json").unwrap();
+        assert_eq!(load_last_session(&state_path), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn ssh_form_starts_with_the_root_user() {

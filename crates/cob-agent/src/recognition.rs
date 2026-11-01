@@ -1,101 +1,13 @@
-//! Tiny line editor and command recognition for agent auto-detection.
+//! Command-line recognition for process-tree detection.
 //!
-//! Recognition runs on Enter only, on a bounded buffer of typed input. Parsing
-//! is deliberately conservative: it strips env assignments and common wrappers,
-//! then matches the executable against the registry.
+//! A shell wrapper such as `sh -c 'claude'` or `cmd /c claude.exe` carries the
+//! agent name in its command line. Parsing is deliberately conservative: it
+//! strips env assignments and common wrappers, then matches the executable
+//! against the registry.
 
 use std::path::Path;
 
 use crate::definition::{AgentRef, RegistryAgent, tokenize_args};
-
-const MAX_LINE: usize = 2048;
-
-#[derive(Default)]
-pub struct LineEditor {
-    buffer: String,
-    state: EscapeState,
-}
-
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum EscapeState {
-    #[default]
-    Normal,
-    Esc,
-    Csi,
-    Osc,
-}
-
-impl LineEditor {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Feed raw keyboard bytes. Returns lines completed by Enter.
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<String> {
-        let mut lines = Vec::new();
-        for &byte in bytes {
-            match self.state {
-                EscapeState::Esc => match byte {
-                    b'[' => self.state = EscapeState::Csi,
-                    b']' => self.state = EscapeState::Osc,
-                    _ => self.state = EscapeState::Normal,
-                },
-                EscapeState::Csi => {
-                    if (0x40..=0x7e).contains(&byte) {
-                        self.state = EscapeState::Normal;
-                    }
-                }
-                EscapeState::Osc => {
-                    if byte == 0x07 {
-                        self.state = EscapeState::Normal;
-                    } else if byte == 0x1b {
-                        self.state = EscapeState::Esc;
-                    }
-                }
-                EscapeState::Normal => match byte {
-                    0x1b => self.state = EscapeState::Esc,
-                    b'\r' | b'\n' => {
-                        let line = std::mem::take(&mut self.buffer);
-                        if !line.trim().is_empty() {
-                            lines.push(line);
-                        }
-                    }
-                    0x7f | 0x08 => {
-                        self.buffer.pop();
-                    }
-                    0x03 | 0x15 => {
-                        self.buffer.clear();
-                    }
-                    byte if byte.is_ascii_graphic() || byte == b' ' => {
-                        if self.buffer.len() < MAX_LINE {
-                            self.buffer.push(byte as char);
-                        }
-                    }
-                    _ => {}
-                },
-            }
-        }
-        lines
-    }
-
-    pub fn buffer(&self) -> &str {
-        &self.buffer
-    }
-
-    pub fn clear(&mut self) {
-        self.buffer.clear();
-        self.state = EscapeState::Normal;
-    }
-}
-
-/// Returns true for commands that should clear the recognized agent.
-pub fn is_agent_exit(line: &str) -> bool {
-    let tokens = tokenize_args(line);
-    matches!(
-        tokens.first().map(String::as_str),
-        Some("exit" | "logout" | "quit")
-    )
-}
 
 /// Match the command at the end of a shell line (including `cd x && agent`).
 pub fn recognize_command(line: &str, registry: &[RegistryAgent]) -> Option<AgentRef> {
@@ -241,22 +153,6 @@ mod tests {
     }
 
     #[test]
-    fn editor_handles_backspace_and_arrows() {
-        let mut editor = LineEditor::new();
-        let lines = editor.feed(b"clau\x1b[Dde\r");
-        assert_eq!(lines, vec!["claude"]);
-        assert_eq!(editor.buffer(), "");
-    }
-
-    #[test]
-    fn editor_ignores_control_chords() {
-        let mut editor = LineEditor::new();
-        let lines = editor.feed(b"abc\x03\r");
-        assert!(lines.is_empty());
-        assert_eq!(editor.buffer(), "");
-    }
-
-    #[test]
     fn recognizes_direct_and_wrapped_commands() {
         let registry = registry();
         assert_eq!(
@@ -290,7 +186,5 @@ mod tests {
         let registry = registry();
         assert!(recognize_command("echo claude", &registry).is_none());
         assert!(recognize_command("git status", &registry).is_none());
-        assert!(is_agent_exit("exit"));
-        assert!(is_agent_exit("logout now"));
     }
 }

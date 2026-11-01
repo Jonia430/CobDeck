@@ -81,7 +81,8 @@ Ghostty 本身也没有会话服务端。远程用法是本机模拟器里跑 `s
 
 SSH 连接不再往当前本地工作区插入 tab。连接成功后打开一个**独立的远程窗口**，窗口绑定一个 `user@host:port`：
 
-- 一个窗口不可能同时是本地和远程，与 VS Code 的 Remote 窗口一致；想留在本地就继续用原来的本地窗口；
+- **启动恢复上次场景**（`last-session.json`）：上次最后激活的是本地窗口就恢复本地工作区；上次是远程窗口就用该主机的已保存凭据自动重连，并直接打开它上次 active 的远程 workspace，不再先显示 local。重连期间是一个可取消的加载层；没有保存凭据或连接失败时回退到本地窗口并打开预填的 SSH 表单；
+- 一个窗口不可能同时是本地和远程，与 VS Code 的 Remote 窗口一致；想留在本地就取消启动恢复或继续用原来的本地窗口；
 - 状态栏 SSH 按钮先打开**远程主机快速选择**（已保存主机、`Connect to Host…`；远程窗口内还有 `Open Remote Folder…`）。有已保存凭据的主机点击即重连，否则打开表单补密码/口令；
 - SSH 用户名默认 `root`，用户仍可改成任意账号或从已保存会话带入；
 - 连接成功后不自动创建 workspace：新远程窗口先显示**远程文件夹选择器**，默认预填该主机上次的 workspace 根，没有记录时预填登录 shell 的 `pwd`；取消后窗口保留在 “未打开远程文件夹” 状态，侧栏 `+` 或状态栏菜单可再次打开；
@@ -89,7 +90,7 @@ SSH 连接不再往当前本地工作区插入 tab。连接成功后打开一个
 - 远程窗口的侧栏工作区是远程绝对路径，按连接持久化到 `remote/<user>@<host>-<port>/state.json`（`layouts.json` 同目录）；
 - 在远程窗口点 `+` 新建工作区时，输入路径会异步列出服务器上的子目录，点击补全/下钻；`打开` 先用 SFTP `canonicalize` + 目录校验，再把规范路径加为 workspace；
 - 远程 tab/分屏各自建立一条 SSH 连接（复用窗口的连接凭据），新 shell 启动后 `cd -- '<workspace root>'`；不共用一条连接承载多个交互 shell，因为 agent 进程探测依赖“一个连接只有一个登录 shell”的 sshd 进程树；
-- 远程布局不跨启动恢复：每次打开远程窗口都必须先成功连接，随后当前 `pwd` 工作区自动打开一个 tab，其他 workspace 按需连接；
+- 启动恢复远程场景时，用已保存凭据重连并打开该主机上次 active 的 workspace；远程 tab/分屏布局不逐 pane 恢复（每个 workspace 打开一个新的 Shell tab），其他 workspace 按需连接；
 - 本地 `layouts.json` 中遗留的 SSH pane 不再在本地窗口恢复，避免重新引入本地/远程混用。
 
 ## 4. PRD 映射
@@ -114,7 +115,7 @@ SSH 连接不再往当前本地工作区插入 tab。连接成功后打开一个
 ## 5. 仍待确认 / 待办
 
 - **文件路径拖拽到终端/Agent 输入区**：已实现（FILES/GIT → 任意终端 pane，本地/远程分别解析为绝对路径并按目标 shell 引用；拖拽只传路径，不移动/复制文件）。终端 pane 就是 PRD 所说的“输入区”，不另做拖拽目标。
-- **Agent 状态粒度**（已确认 2026-10-29）：**不做 token 消耗、工具调用历史**。状态来源参考 Herdr：前台进程识别（CobDeck 目前用启动命令识别，见待办）、屏幕清单（`cob-agent::detect`，内置 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 规则）、集成上报（OSC 7501）三层；屏幕上的可见审批 UI 可覆盖非 blocked 的集成状态。实现与缺口见 [AGENT-STATUS.md](AGENT-STATUS.md)。
+- **Agent 状态粒度**（已确认 2026-10-29；2026-11-01 补充）：**不做 token 消耗、工具调用历史**。**Agent 归属只认进程**：本地 pane 的后代进程树、SSH pane 的远端 `ps` 探测；用户在终端输入的命令不产生 Agent 徽标。状态来源参考 Herdr：进程归属 + 屏幕清单（`cob-agent::detect`，内置 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 规则）+ 集成上报（OSC 7501）；屏幕上的可见审批 UI 可覆盖非 blocked 的集成状态。实现与缺口见 [AGENT-STATUS.md](AGENT-STATUS.md)。
 - **独立 Agent 对话/输入 pane**（已确认 2026-10-29）：**不需要**。产品目的是执行系统命令或运行 Agent CLI，终端 tab/分屏 + 每 pane 独立 PTY 就是对话交互区；不再做专用 composer/chat pane。
 - **侧栏是 Agent 监控面板**（已确认 2026-10-31）：工作区展开后默认只列出带 Agent 的会话，普通终端 pane 不显示（与 Herdr 的监控视图一致）；Agent 行的标题优先使用 Agent 发布的会话主题（去掉 `✳` / `◐` / `⠋` 等状态符号），没有主题时显示 Agent 名称（如 `Claude Code`），绝不退回 shell 名（`Windows PowerShell` 等）。在工作区标题右键可切换 **显示终端**，开关按工作区写入 `state.json`，默认关闭。终端本身仍通过 tab/分屏正常使用，不因侧栏隐藏而失去入口。
 - **Tab 默认标题是数字**（已确认 2026-10-31）：新建本地/SSH tab 的默认标题取当前工作区最小的空闲正整数（`1`、`2`、`3`…），与 Herdr 一致；用户重命名后保留自定义标题。shell 名/SSH 主机名只作为 pane 自身标题，不再占用 tab 名。

@@ -49,7 +49,6 @@ pub(crate) fn spawn_watcher(
 }
 
 fn watch(shell_pid: u32, registry: Vec<RegistryAgent>, feed: CbSender<Feed>) {
-    let mut last: Option<(u32, String)> = None;
     let mut missing = 0u32;
     loop {
         match scan(shell_pid, &registry) {
@@ -59,16 +58,17 @@ fn watch(shell_pid: u32, registry: Vec<RegistryAgent>, feed: CbSender<Feed>) {
                 // agent's name inside a running agent reaches the line editor
                 // and can misattribute the pane, so the process tree must
                 // reassert itself. The actor ignores a same-id update.
-                last = Some((found.pid, found.agent.id.clone()));
                 if feed.send(Feed::Agent(Some(found))).is_err() {
                     return;
                 }
             }
             Ok(None) => {
-                // The shell may not be visible in the very first snapshot (or
-                // it is exiting). Publish the empty result once so a stale
-                // badge clears, but keep polling briefly before giving up.
-                if last.take().is_some() && feed.send(Feed::Agent(None)).is_err() {
+                // Publish every empty result, not only the first one: the
+                // actor uses "no agent in the tree" to expire a typed command
+                // that never started (for example a CLI the user did not
+                // install). The shell may also be invisible in the very first
+                // snapshot or while exiting, so keep polling briefly.
+                if feed.send(Feed::Agent(None)).is_err() {
                     return;
                 }
                 missing += 1;

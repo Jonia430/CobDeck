@@ -18,7 +18,7 @@
 - 文件路径拖拽到终端：FILES/GIT 行可拖到任意终端 pane，插入按目标 shell 引用的绝对路径；拖拽不移动/复制文件。
 - P8 回归：soft-wrap 连续列宽、同步状态栏 + CUP、DECSTBM 滚动区、SSH/ConPTY resize 均有测试。
 - Agent 状态：按 Herdr 的屏幕清单模型实现 `cob-agent::detect`（Claude Code / Codex），actor 每 100ms 读取可见屏幕；确认不做 token/工具历史，终端即交互区。
-- 本地 pane 的 Agent 归属：`cob-agent::process` 进程树匹配 + `cob-session` 监听线程（Windows Toolhelp/命令行，Linux `/proc`），进程优先、输入命令兜底，agent 退出后清除徽标；详见 [AGENT-STATUS.md](AGENT-STATUS.md)。
+- 本地 pane 的 Agent 归属：`cob-agent::process` 进程树匹配 + `cob-session` 监听线程（Windows Toolhelp/命令行，Linux `/proc`）；进程是唯一归属来源，输入命令不参与，agent 进程退出后清除徽标；详见 [AGENT-STATUS.md](AGENT-STATUS.md)。
 - SSH pane 的 Agent 归属：`SshControl::probe_agent` 用 exec 通道的 `echo $$` + `ps` 定位连接 sshd 的整棵进程树，复用同一套匹配规则；探测失败保持现有徽标，pane 关闭后监听自动停止。
 - 状态诊断：`SessionMeta.diagnostics`（命中规则、`visible_*`、集成上报年龄、判定层）+ 命令面板 **Explain agent state** 只读弹窗，对应 Herdr 的 `agent explain`。
 
@@ -49,6 +49,14 @@
 - S5 决定（2026-10-31）：ConPTY 与 SSH 继续共用同一 VT 语义，接受与 Ghostty 的已知偏差（`alacritty_terminal 0.26` 无 `resize_pull_scrollback` 开关），不 patch/vendor 依赖；原因与 resize 测试契约见 [RESIZE.md](RESIZE.md)。S2 经 S1 结论确认暂不需要新增 `prompt_box_body` / prompt marker / `osc_progress` 区域（S1 只发现 `/btw` 的区域近似问题，已用整屏规则修正）。
 - `cargo test --workspace`：350 通过、0 失败、3 ignored（2026-10-31，含 S1 新增的 4 个屏幕规则单测与 1 个 opt-in 采集器）。
 - 阶段一收口（2026-10-31）：A1 已验收；A2 的多仓库/多根 workspace、A3 的 Search Editor、A4 的 Entity 级渲染隔离均决定不做；A3 的 diff 撤销与大文件/长行/图片边界已完成；阶段一只剩真实窗口 60fps 基准。
+
+## 2026-11-01 已完成
+
+- 侧栏 Agent 监控与按工作区显示终端（产品决定）：默认只列出 `meta.agent` 有值的会话；工作区标题右键 **显示终端** 开关按工作区持久化到 `state.json`（`show_terminals`，旧文件缺字段按 `false`）。Agent 行标题优先使用 Agent 发布的会话主题（去掉 `✳` / `◐` / `⠋` 等状态符号），没有主题时显示 Agent 名称，不再显示 `Windows PowerShell`；标题是主题时行尾附带 Agent 徽标。
+- Tab 默认标题编号：本地/SSH 新 tab 统一取当前工作区最小的空闲正整数（`1`、`2`、`3`…），不再使用 pane 的 shell 名；新 tab 对话框输入的名字仍优先。纯函数 `next_numbered_title` 带单测。
+- Agent 归属改为**只认进程**（用户反馈：空服务器输入 `claude` 出现假会话）：删除输入行解析（`LineEditor`、`is_agent_exit`）和“命令兜底”；`recognize_command` 只用于解析进程命令行里的 shell 包装。本地监听线程和 SSH 探测都会在“没有 agent”时上报并清除现有徽标；探测 `Unavailable` 时不回退到输入命令，该 pane 暂时没有 Agent 归属。新增 `a_typed_agent_command_does_not_create_an_agent` 与 `the_process_probe_is_the_only_attribution_source` 两个 actor 测试；macOS 本地没有进程枚举，因此本地 pane 不再显示 Agent（SSH pane 不受影响）。
+- SSH 探测支持 fish 登录 shell：`PS_COMMAND` 改为 `sh -c '…'`，`identify_agent_from_ps` 从探测 shell 向上最多 4 层找根：优先按进程名识别 `sshd` / `sshd-session` / `dropbear` 且要求有其他子进程，名称不可用时退回“除探测分支外还有交互 shell 兄弟”的判断；交互 shell 用 `-fish` / `-bash` / `-zsh` 等名称识别，`sftp-server` 等非 shell 兄弟会被忽略，登录程序是 tmux/screen 时也能找到根。新增合成测试 `remote_probe_supports_a_fish_login_shell_through_the_sh_wrapper`、`remote_probe_finds_the_sshd_root_without_a_shell_sibling`。主机仍需 `sh` 与可用的 `ps`。
+- `cargo test --workspace`：369 通过、0 失败、3 ignored。
 
 ## 执行顺序（2026-10-30）
 
@@ -86,6 +94,7 @@
    - 2026-10-31：S1 只发现 `/btw` 的 `bottom_non_empty_lines` 近似问题，已改用整屏匹配修正；暂无证据表明需要新增这些区域，保持不实现。
 3. **S3 更多 agent 清单（P4）**：aider / crush / goose。先在真实 UI 采集屏幕，再新增清单与合成测试；禁止直接照搬 Herdr 的 TOML 而不验证。
 4. **S4 远端边缘环境**：BusyBox `ps`（字段/列差异）、容器内 sshd（进程树布局不同）、fish 登录 shell（`$$` 不可用）。产物是 `identify_agent_from_ps` 的合成输入测试、`probe_agent` 的安全降级，以及可选的真实主机 e2e。
+   - 2026-11-01 完成 fish：探测命令改为 `sh -c '…'`，从探测 shell 向上走最多 4 层找到同时拥有交互 shell 兄弟的 sshd 根；合成测试覆盖 `fish -c sh -c …` 与非 shell 兄弟。BusyBox/容器仍待测。
 5. **S5 ConPTY vs SSH 语义（P8，决策项）**：默认按“接受与 Ghostty 的已知偏差”收口并写清文档；只有出现明确用户影响时才 patch/vendor `alacritty_terminal` 暴露 `resize_pull_scrollback`。
    - 2026-10-31 决定：接受已知偏差，不 fork/patch 依赖；原因、现状与 resize 测试契约见 [RESIZE.md](RESIZE.md)。出现明确用户影响时再评估。
 6. **S6 支撑：FilesService 统一 Local/Remote（P0）**：统一 list/stat/read/write 与 create/rename/delete/copy，迁移 FILES、搜索、编辑器保存，删除分散的 `LocalFs`/`RemoteFs` 分支。它是 S7 的前置。
@@ -185,12 +194,12 @@
 > 阶段二再排：本条目的剩余项不阻塞阶段一；已完成项保持不动。
 
 - [x] **文件路径拖拽到终端/Agent 输入区**（PRD P2，参考产品缺失、需自研）：FILES/GIT 拖拽到任意终端 pane 即把绝对路径插入该 shell 的输入行，多选按空格分隔并带尾部空格；SSH pane 用 POSIX 引号、远程路径拼远程根，本地 pane 用绝对路径和平台引号；拖拽只传路径，不移动/复制文件。`insert_dropped_paths` + `dropped_path_line` 有单测。
-- [x] **Agent 状态粒度**（已确认 2026-10-29）：**不做 token/工具调用历史**。状态来源参考 Herdr 的三层结构：启动命令识别 agent、`cob-agent::detect` 屏幕清单（Claude Code / Codex / Gemini / OpenCode / Cursor / Amp，规则含 working/blocked/idle 与 `visible_*` 证据）、OSC 7501 集成上报；可见审批 UI 覆盖非 blocked 的集成状态，Working→普通 idle 有 3 次观察的防抖。测试覆盖规则匹配、优先级、可见阻塞覆盖集成上报。
+- [x] **Agent 状态粒度**（已确认 2026-10-29；2026-11-01 改为只认进程）：**不做 token/工具调用历史**。归属只来自本地进程树或 SSH 远端 `ps` 探测，输入命令不产生 Agent；`cob-agent::detect` 屏幕清单（Claude Code / Codex / Gemini / OpenCode / Cursor / Amp，规则含 working/blocked/idle 与 `visible_*` 证据）和 OSC 7501 集成上报负责状态；可见审批 UI 覆盖非 blocked 的集成状态，Working→普通 idle 有 3 次观察的防抖。测试覆盖规则匹配、优先级、可见阻塞覆盖集成上报。
 - [x] **独立 Agent 对话/输入 pane**（已确认 2026-10-29）：**不需要**。终端 tab/分屏 + 每 pane 独立 PTY 即 PRD 的“对话交互区”；P7 的路径拖拽落点就是终端 pane。
-- [x] **本地 pane 的进程归属**（P1，2026-10-29）：Windows ConPTY 没有 Unix 前台进程组（Herdr 的 Windows beta 也明确不支持），改为扫描 pane shell 的后代进程：直接可执行名、`node`/`bun`/python 脚本宿主（包路径/脚本名）、`sh -c`/`cmd /c`/`powershell -Command` 包装；最深的匹配胜出。独立监听线程每 750ms 扫描，进程识别优先、输入命令兜底；agent 进程退出后徽标清除。Windows 用 Toolhelp + `ProcessCommandLineInformation`，Linux 用 `/proc`，macOS 暂退化为命令识别。纯规则在 `cob-agent::process`，平台枚举在 `cob-session::process`；测试覆盖包装链、误报、监听线程与 actor 端到端。
+- [x] **本地 pane 的进程归属**（P1，2026-10-29；2026-11-01 收口）：Windows ConPTY 没有 Unix 前台进程组（Herdr 的 Windows beta 也明确不支持），改为扫描 pane shell 的后代进程：直接可执行名、`node`/`bun`/python 脚本宿主（包路径/脚本名）、`sh -c`/`cmd /c`/`powershell -Command` 包装；最深的匹配胜出。独立监听线程每 750ms 扫描，**进程是唯一归属来源，输入命令不参与**；agent 进程退出后徽标清除。Windows 用 Toolhelp + `ProcessCommandLineInformation`，Linux 用 `/proc`；macOS 暂未枚举本地进程，本地 pane 不显示 Agent（SSH pane 仍由远端探测归属）。纯规则在 `cob-agent::process`，平台枚举在 `cob-session::process`；测试覆盖包装链、误报、监听线程与 actor 端到端。
 - [x] **SSH 远端进程归属**（P2，2026-10-29）：`SshControl::probe_agent` 在 exec 通道执行 `echo $$; ps -axo/-eo/-A -o …`，用 exec shell 的父进程（连接 sshd）作为根，交互 shell 是它的另一个子进程；`cob-agent::identify_agent_from_ps` 复用本地匹配规则，`Unavailable` 不清除徽标。桌面每 2 秒探测一次，pane 关闭后由 `Weak` 自动停止。详见 [AGENT-STATUS.md](AGENT-STATUS.md) P2。
 - [x] **状态诊断入口**（P3，2026-10-29）：`SessionMeta.diagnostics` 暴露屏幕清单与否、命中规则、`visible_*`、集成上报状态/年龄和判定层；命令面板新增 **Explain agent state** 只读弹窗，展示 agent 来源（builtin/user/process）与上述证据。
-- [x] **真实 SSH 主机验证**（P3，2026-10-29）：Alibaba Cloud Linux 8 + OpenSSH + procps-ng 3.3.15 上验证了 `Snapshot(None)` 基线、改名 `claude` 进程的 `Direct` 归属和退出后清除；固化为 `crates/cob-ssh/tests/remote_probe_e2e.rs`（opt-in，凭据只从环境变量读取）。BusyBox/容器/fish 仍待测。
+- [x] **真实 SSH 主机验证**（P3，2026-10-29）：Alibaba Cloud Linux 8 + OpenSSH + procps-ng 3.3.15 上验证了 `Snapshot(None)` 基线、改名 `claude` 进程的 `Direct` 归属和退出后清除；固化为 `crates/cob-ssh/tests/remote_probe_e2e.rs`（opt-in，凭据只从环境变量读取）。fish 已由 `sh -c` 包装 + 合成快照覆盖（2026-11-01）；BusyBox/容器仍待测。
 - [x] **真实 Agent UI 验证（Claude Code 部分）**（P3，2026-10-31）：Claude Code 2.1.316 逐条核对审批框、transcript viewer、窄窗口换行、`/btw`、启动与退出清徽标；修正 `permission_prompt`、新增 `workspace_trust`、把 `/btw` 改为 `Skip`，并固化 4 个合成屏幕测试。证据见 [AGENT-STATUS.md](AGENT-STATUS.md)。
 - [ ] **真实 Agent UI 验证（其余 agent）**：Codex / Gemini / OpenCode / Cursor / Amp 仍未实测（当前开发机未安装），沿用 `agent_ui_capture.rs` 的采集流程。
 - [ ] **更多 agent 的屏幕清单**：当前内置 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp；`aider`/`crush`/`goose` 等仍用通用启发式。继续移植 Herdr 的对应 TOML 前需按真实 UI 验证，避免误报 blocked。`osc_progress` 区域和 `prompt_box_body`/prompt marker 区域尚未实现。

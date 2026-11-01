@@ -78,8 +78,13 @@ impl Connections {
     }
 
     /// Persist a successful connection. Passwords and key passphrases are
-    /// encrypted by `cob-secret` before the file is written.
-    pub(crate) fn remember(&mut self, config: &SshConfig, ip: Option<&str>) -> Result<(), String> {
+    /// encrypted by `cob-secret` before the file is written. Returns the id of
+    /// the profile that was inserted or updated.
+    pub(crate) fn remember(
+        &mut self,
+        config: &SshConfig,
+        ip: Option<&str>,
+    ) -> Result<String, String> {
         let auth = match &config.auth {
             SshAuth::Password(_) => SavedAuth::password(),
             SshAuth::Key { path, .. } => SavedAuth::key(path.clone()),
@@ -114,7 +119,7 @@ impl Connections {
             .map_err(|error| error.to_string())?;
         match secret_error {
             Some(error) => Err(error),
-            None => Ok(()),
+            None => Ok(id),
         }
     }
 
@@ -287,6 +292,7 @@ impl CobDeckApp {
 
     pub(crate) fn close_ssh(&mut self, cx: &mut Context<Self>) {
         self.show_ssh = false;
+        self.editing_saved_ssh = None;
         self.ssh.error = None;
         // Keep the password out of the form after the dialog is gone.
         self.ssh.password.update(cx, |field, cx| field.clear(cx));
@@ -314,11 +320,24 @@ impl CobDeckApp {
     pub(crate) fn remember_connected_ssh(&mut self, config: &SshConfig, ip: Option<&str>) {
         self.connections
             .update_ip(&config.host, config.port, &config.user, ip);
-        if !self.settings.remember_ssh_sessions {
+        // Editing an existing profile is an explicit "save": it must update
+        // that entry even when automatic saving is switched off.
+        let editing = self.editing_saved_ssh.take();
+        if !self.settings.remember_ssh_sessions && editing.is_none() {
             return;
         }
-        if let Err(error) = self.connections.remember(config, ip) {
-            log::warn!("could not save SSH session: {error}");
+        match self.connections.remember(config, ip) {
+            Ok(id) => {
+                // Changing host/user/port makes `upsert` create a new profile;
+                // remove the old identity so editing does not leave a stale
+                // duplicate behind.
+                if let Some(old_id) = editing
+                    && old_id != id
+                {
+                    self.connections.remove_saved(&old_id);
+                }
+            }
+            Err(error) => log::warn!("could not save SSH session: {error}"),
         }
     }
 
@@ -450,8 +469,9 @@ impl CobDeckApp {
         for session in &sessions {
             let session = session.clone();
             let session_for_click = session.clone();
+            let session_for_edit = session.clone();
+            let session_for_delete = session.clone();
             let row_id = session.id.clone();
-            let delete_id = session.id.clone();
             let auth_label = if session.is_key() {
                 self.tr("private key", "私钥").to_string()
             } else if session.has_secret() {
@@ -497,7 +517,26 @@ impl CobDeckApp {
                     )
                     .child(
                         div()
-                            .id(SharedString::from(format!("delete-saved-ssh-{delete_id}")))
+                            .id(SharedString::from(format!("edit-saved-ssh-{row_id}")))
+                            .px_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .cursor_pointer()
+                            .hover(|style| {
+                                style
+                                    .bg(rgba(theme::hover()))
+                                    .text_color(rgba(theme::text()))
+                            })
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                cx.stop_propagation();
+                                this.edit_saved_ssh(session_for_edit.clone(), window, cx);
+                            }))
+                            .child("✎"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("delete-saved-ssh-{row_id}")))
                             .px_1()
                             .rounded_sm()
                             .text_xs()
@@ -510,9 +549,7 @@ impl CobDeckApp {
                             })
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
-                                if this.connections.remove_saved(&delete_id) {
-                                    cx.notify();
-                                }
+                                this.request_delete_saved_ssh(session_for_delete.clone(), cx);
                             }))
                             .child("×"),
                     )

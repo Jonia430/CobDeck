@@ -537,9 +537,6 @@ pub struct AppSettings {
     pub font_size: f32,
     #[serde(default)]
     pub disabled_agents: Vec<String>,
-    /// Extra gitignore-style patterns hidden from FILES and file search.
-    #[serde(default)]
-    pub exclude: Vec<String>,
     #[serde(default)]
     pub agents: Vec<AgentDefinition>,
     #[serde(default)]
@@ -596,7 +593,6 @@ impl Default for AppSettings {
             shell_prompt: ShellPrompt::StarshipClassic,
             font_size: default_font_size(),
             disabled_agents: Vec::new(),
-            exclude: Vec::new(),
             agents: Vec::new(),
             shortcuts: default_shortcuts(),
             window_width: None,
@@ -624,14 +620,6 @@ impl AppSettings {
         self.agents = normalize_list(self.agents);
         self.disabled_agents.sort();
         self.disabled_agents.dedup();
-        self.exclude = self
-            .exclude
-            .drain(..)
-            .map(|pattern| pattern.trim().to_string())
-            .filter(|pattern| !pattern.is_empty())
-            .collect();
-        self.exclude.sort();
-        self.exclude.dedup();
         if self.shortcuts.is_empty() {
             self.shortcuts = default_shortcuts();
         } else {

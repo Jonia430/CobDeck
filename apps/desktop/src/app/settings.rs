@@ -37,6 +37,9 @@ impl CobDeckApp {
         // Returning to the window is the fallback refresh for sources without
         // a watcher (SFTP) and for dropped local notifications.
         if !self.last_window_active && active {
+            if self.startup_remote.is_none() {
+                self.record_last_session();
+            }
             self.reload_tree();
             if self.active_remote().is_some() {
                 self.reload_remote_tree(cx);
@@ -131,36 +134,6 @@ impl CobDeckApp {
         if let Err(error) = self.settings.save(&self.settings_path) {
             self.error = Some(format!("cannot save settings: {error}"));
         }
-    }
-
-    pub(super) fn apply_excludes(&mut self, cx: &mut Context<Self>) {
-        self.settings.exclude = self
-            .exclude_input
-            .read(cx)
-            .value()
-            .split(',')
-            .map(str::trim)
-            .filter(|pattern| !pattern.is_empty())
-            .map(str::to_string)
-            .collect();
-        if let Some(fs) = self.fs.as_mut() {
-            fs.set_excludes(self.settings.exclude.clone());
-        }
-        for pane in self.panes.values_mut() {
-            if let Some(fs) = pane.remote_fs.as_mut() {
-                fs.set_excludes(self.settings.exclude.clone());
-            }
-        }
-        self.save_settings();
-        self.file_tree.explorer.set_nodes(Vec::new());
-        self.reload_tree();
-        if self.active_remote().is_some() {
-            self.reload_remote_tree(cx);
-        }
-        self.file_search.results.clear();
-        self.file_search.index = 0;
-        self.file_search.error = None;
-        cx.notify();
     }
 
     pub(super) fn editor_width_max(&self, viewport_width: f32) -> f32 {
@@ -264,48 +237,8 @@ impl CobDeckApp {
             SettingsToggle::AutoReveal => {
                 self.settings.explorer.auto_reveal = !self.settings.explorer.auto_reveal;
             }
-            SettingsToggle::FileNesting => {
-                self.settings.explorer.file_nesting = !self.settings.explorer.file_nesting;
-                self.apply_explorer_settings();
-            }
-            SettingsToggle::FileNestingExpand => {
-                self.settings.explorer.file_nesting_expand =
-                    !self.settings.explorer.file_nesting_expand;
-                self.apply_explorer_settings();
-            }
             SettingsToggle::PreviewTabs => {
                 self.settings.editor.preview_tabs = !self.settings.editor.preview_tabs;
-            }
-            SettingsToggle::DetectEncoding => {
-                self.settings.editor.detect_encoding = !self.settings.editor.detect_encoding;
-            }
-            SettingsToggle::HotExit => {
-                self.settings.editor.hot_exit = !self.settings.editor.hot_exit;
-            }
-            SettingsToggle::RestoreEditors => {
-                self.settings.editor.restore_open_editors =
-                    !self.settings.editor.restore_open_editors;
-            }
-            SettingsToggle::AlwaysShowStaged => {
-                self.settings.scm.always_show_staged = !self.settings.scm.always_show_staged;
-                self.sync_scm_snapshot();
-            }
-            SettingsToggle::OpenDiffOnClick => {
-                self.settings.scm.open_diff_on_click = !self.settings.scm.open_diff_on_click;
-                self.sync_scm_snapshot();
-            }
-            SettingsToggle::SmartCommit => {
-                self.settings.scm.enable_smart_commit = !self.settings.scm.enable_smart_commit;
-            }
-            SettingsToggle::InputValidation => {
-                self.settings.scm.input_validation = !self.settings.scm.input_validation;
-            }
-            SettingsToggle::AlwaysSignOff => {
-                self.settings.scm.always_sign_off = !self.settings.scm.always_sign_off;
-            }
-            SettingsToggle::DiscardTrash => {
-                self.settings.scm.discard_untracked_to_trash =
-                    !self.settings.scm.discard_untracked_to_trash;
             }
             SettingsToggle::UseGitignore => {
                 self.settings.search.use_gitignore = !self.settings.search.use_gitignore;
@@ -327,14 +260,26 @@ impl CobDeckApp {
         cx.notify();
     }
 
-    pub(super) fn cycle_untracked_changes(&mut self, cx: &mut Context<Self>) {
-        self.settings.scm.untracked_changes = match self.settings.scm.untracked_changes {
-            UntrackedChanges::Mixed => UntrackedChanges::Separate,
-            UntrackedChanges::Separate => UntrackedChanges::Hidden,
-            UntrackedChanges::Hidden => UntrackedChanges::Mixed,
-        };
+    /// The settings page exposes only the day-to-day editor/SCM switches. This
+    /// puts every one of them (including values edited by hand in
+    /// `settings.json`) back to the shipped default in one click.
+    pub(super) fn restore_editor_scm_defaults(&mut self, cx: &mut Context<Self>) {
+        self.settings.editor = cob_config::EditorSettings::default();
+        self.settings.scm = cob_config::ScmSettings::default();
+        let explorer = cob_config::ExplorerSettings::default();
+        self.settings.explorer.confirm_delete = explorer.confirm_delete;
+        self.settings.explorer.auto_reveal = explorer.auto_reveal;
+        self.settings.search.use_gitignore = cob_config::SearchSettings::default().use_gitignore;
         self.save_settings();
         self.sync_scm_snapshot();
+        self.rerun_file_search(cx);
+        cx.notify();
+    }
+
+    pub(super) fn restore_default_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.settings.shortcuts = cob_config::default_shortcuts();
+        self.recording_shortcut = None;
+        self.save_settings();
         cx.notify();
     }
 
@@ -440,6 +385,11 @@ impl CobDeckApp {
                     this.settings_tab = value;
                     this.theme_menu_open = false;
                     this.prompt_menu_open = false;
+                    if value == SettingsTab::Agents {
+                        // Pick up agents installed since launch when the tab is
+                        // opened; the Refresh button forces it again.
+                        this.scan_agents(cx);
+                    }
                     cx.notify();
                 }))
                 .child(label)
@@ -675,6 +625,102 @@ impl CobDeckApp {
                     )
                     .child(
                         div()
+                            .w(px(320.0))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(field_label_string(self.tr("SHELL THEME", "Shell 主题")))
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .id("prompt-select")
+                                            .w_full()
+                                            .h(px(32.0))
+                                            .px_3()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .rounded_md()
+                                            .bg(rgba(theme::input_bg()))
+                                            .border_1()
+                                            .border_color(rgba(if prompt_open {
+                                                theme::accent_border()
+                                            } else {
+                                                theme::border_strong()
+                                            }))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgba(theme::hover())))
+                                            .on_click(cx.listener(
+                                                |this, _event, _window, cx| {
+                                                    this.prompt_menu_open =
+                                                        !this.prompt_menu_open;
+                                                    this.theme_menu_open = false;
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_sm()
+                                                    .text_color(rgba(theme::text()))
+                                                    .child(self.prompt_label(shell_prompt)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgba(theme::muted()))
+                                                    .child(if prompt_open { "▴" } else { "▾" }),
+                                            ),
+                                    )
+                                    .when(prompt_open, |this| {
+                                        this.child(deferred(
+                                            div()
+                                                .id("prompt-menu")
+                                                .occlude()
+                                                .absolute()
+                                                .top(px(36.0))
+                                                .left_0()
+                                                .w_full()
+                                                .max_h(px(300.0))
+                                                .overflow_y_scroll()
+                                                .rounded_md()
+                                                .border_1()
+                                                .border_color(rgba(theme::border_strong()))
+                                                .bg(rgba(theme::panel()))
+                                                .p_1()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .children(prompt_options),
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(if starship_ready {
+                                        theme::faint()
+                                    } else {
+                                        theme::danger()
+                                    }))
+                                    .child(if starship_ready {
+                                        self.tr(
+                                            "Starship 1.27.0 · official presets · bundled Nerd Font · refreshes the current local terminal",
+                                            "Starship 1.27.0 · 官方预设 · 内置 Nerd Font · 切换后立即刷新当前本地终端",
+                                        )
+                                    } else {
+                                        self.tr(
+                                            "Starship is unavailable; using the system prompt.",
+                                            "Starship 组件不可用，当前回退系统提示符。",
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
                             .flex()
                             .flex_col()
                             .gap_1()
@@ -730,52 +776,6 @@ impl CobDeckApp {
                                             .text_color(rgba(theme::text_secondary()))
                                             .child(format!("Aa {}", cob_brand::NAME)),
                                     ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(320.0))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(field_label_string(self.tr(
-                                "FILES EXCLUDE",
-                                "文件排除",
-                            )))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().flex_1().child(self.exclude_input.clone()))
-                                    .child(
-                                        div()
-                                            .id("apply-excludes")
-                                            .px_3()
-                                            .py_2()
-                                            .rounded_md()
-                                            .bg(rgba(theme::accent_bg()))
-                                            .border_1()
-                                            .border_color(rgba(theme::accent_border()))
-                                            .text_sm()
-                                            .text_color(rgba(theme::accent()))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(
-                                                |this, _event, _window, cx| {
-                                                    this.apply_excludes(cx);
-                                                },
-                                            ))
-                                            .child(self.tr("Apply", "应用")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgba(theme::faint()))
-                                    .child(self.tr(
-                                        "Comma-separated gitignore patterns; hides matches from FILES and filename search.",
-                                        "逗号分隔的 gitignore 模式；FILES 与文件名搜索会隐藏匹配项。",
-                                    )),
                             ),
                     )
                     .child(
@@ -841,87 +841,10 @@ impl CobDeckApp {
                                 cx,
                             ))
                             .child(self.settings_toggle_row(
-                                "setting-file-nesting",
-                                self.tr("group related files (file nesting)", "文件嵌套分组"),
-                                self.settings.explorer.file_nesting,
-                                SettingsToggle::FileNesting,
-                                cx,
-                            ))
-                            .child(self.settings_toggle_row(
-                                "setting-file-nesting-expand",
-                                self.tr("expand nested files", "展开嵌套文件"),
-                                self.settings.explorer.file_nesting_expand,
-                                SettingsToggle::FileNestingExpand,
-                                cx,
-                            ))
-                            .child(self.settings_toggle_row(
                                 "setting-preview-tabs",
                                 self.tr("preview tabs on single click", "单击打开预览标签"),
                                 self.settings.editor.preview_tabs,
                                 SettingsToggle::PreviewTabs,
-                                cx,
-                            ))
-                            .child(self.settings_toggle_row(
-                                "setting-detect-encoding",
-                                self.tr("detect BOM / UTF-16 on open", "打开时检测 BOM / UTF-16"),
-                                self.settings.editor.detect_encoding,
-                                SettingsToggle::DetectEncoding,
-                                cx,
-                            ))
-                            .child(self.settings_toggle_row(
-                                "setting-hot-exit",
-                                self.tr("hot exit (restore dirty buffers)", "热退出（恢复未保存内容）"),
-                                self.settings.editor.hot_exit,
-                                SettingsToggle::HotExit,
-                                cx,
-                            ))
-                            .child(self.settings_toggle_row(
-                                "setting-restore-editors",
-                                self.tr("restore open editors per workspace", "按工作区恢复打开的文件"),
-                                self.settings.editor.restore_open_editors,
-                                SettingsToggle::RestoreEditors,
-                                cx,
-                            ))
-                            .child(self.settings_toggle_row(
-                                "setting-open-diff",
-                                self.tr("open diff on resource click", "单击资源打开差异"),
-                                self.settings.scm.open_diff_on_click,
-                                SettingsToggle::OpenDiffOnClick,
-                                cx,
-                            ))
-                            .child(self.settings_toggle_row(
-                                "setting-always-staged",
-                                self.tr("always show staged changes", "始终显示已暂存的更改"),
-                                self.settings.scm.always_show_staged,
-                                SettingsToggle::AlwaysShowStaged,
-                                cx,
-                            ))
-                            .child(self.settings_toggle_row(
-                                "setting-smart-commit",
-                                self.tr("smart commit", "智能提交"),
-                                self.settings.scm.enable_smart_commit,
-                                SettingsToggle::SmartCommit,
-                                cx,
-                            ))
-                            .child(self.settings_toggle_row(
-                                "setting-input-validation",
-                                self.tr("commit message hints", "提交信息提示"),
-                                self.settings.scm.input_validation,
-                                SettingsToggle::InputValidation,
-                                cx,
-                            ))
-                            .child(self.settings_toggle_row(
-                                "setting-sign-off",
-                                self.tr("always sign off", "始终添加 sign-off"),
-                                self.settings.scm.always_sign_off,
-                                SettingsToggle::AlwaysSignOff,
-                                cx,
-                            ))
-                            .child(self.settings_toggle_row(
-                                "setting-discard-trash",
-                                self.tr("discard untracked to trash", "未跟踪文件丢弃到回收站"),
-                                self.settings.scm.discard_untracked_to_trash,
-                                SettingsToggle::DiscardTrash,
                                 cx,
                             ))
                             .child(self.settings_toggle_row(
@@ -933,133 +856,38 @@ impl CobDeckApp {
                             ))
                             .child(
                                 div()
-                                    .id("setting-untracked")
-                                    .py_0p5()
+                                    .pt_2()
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(theme::hover())))
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.cycle_untracked_changes(cx);
-                                    }))
                                     .child(
                                         div()
-                                            .w(px(24.0))
+                                            .flex_1()
+                                            .text_xs()
+                                            .text_color(rgba(theme::faint()))
+                                            .child(self.tr(
+                                                "Less common options are not exposed; they use the shipped defaults.",
+                                                "不常用的选项不开放，使用内置默认值。",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("restore-editor-scm")
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(rgba(theme::accent_bg()))
+                                            .border_1()
+                                            .border_color(rgba(theme::accent_border()))
                                             .text_xs()
                                             .text_color(rgba(theme::accent()))
-                                            .child("↻"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgba(theme::text_secondary()))
-                                            .child(format!(
-                                                "{}: {}",
-                                                self.tr("untracked files", "未跟踪文件"),
-                                                match self.settings.scm.untracked_changes {
-                                                    UntrackedChanges::Mixed => "mixed",
-                                                    UntrackedChanges::Separate => "separate",
-                                                    UntrackedChanges::Hidden => "hidden",
-                                                }
-                                            )),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(320.0))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(field_label_string(self.tr("SHELL THEME", "Shell 主题")))
-                            .child(
-                                div()
-                                    .relative()
-                                    .w_full()
-                                    .child(
-                                        div()
-                                            .id("prompt-select")
-                                            .w_full()
-                                            .h(px(32.0))
-                                            .px_3()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .rounded_md()
-                                            .bg(rgba(theme::input_bg()))
-                                            .border_1()
-                                            .border_color(rgba(if prompt_open {
-                                                theme::accent_border()
-                                            } else {
-                                                theme::border_strong()
-                                            }))
                                             .cursor_pointer()
                                             .hover(|style| style.bg(rgba(theme::hover())))
-                                            .on_click(cx.listener(
-                                                |this, _event, _window, cx| {
-                                                    this.prompt_menu_open =
-                                                        !this.prompt_menu_open;
-                                                    this.theme_menu_open = false;
-                                                    cx.notify();
-                                                },
-                                            ))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .text_sm()
-                                                    .text_color(rgba(theme::text()))
-                                                    .child(self.prompt_label(shell_prompt)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgba(theme::muted()))
-                                                    .child(if prompt_open { "▴" } else { "▾" }),
-                                            ),
-                                    )
-                                    .when(prompt_open, |this| {
-                                        this.child(deferred(
-                                            div()
-                                                .id("prompt-menu")
-                                                .occlude()
-                                                .absolute()
-                                                .bottom(px(36.0))
-                                                .left_0()
-                                                .w_full()
-                                                .max_h(px(300.0))
-                                                .overflow_y_scroll()
-                                                .rounded_md()
-                                                .border_1()
-                                                .border_color(rgba(theme::border_strong()))
-                                                .bg(rgba(theme::panel()))
-                                                .p_1()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_0p5()
-                                                .children(prompt_options),
-                                        ))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgba(if starship_ready {
-                                        theme::faint()
-                                    } else {
-                                        theme::danger()
-                                    }))
-                                    .child(if starship_ready {
-                                        self.tr(
-                                            "Starship 1.27.0 · official presets · bundled Nerd Font · refreshes the current local terminal",
-                                            "Starship 1.27.0 · 官方预设 · 内置 Nerd Font · 切换后立即刷新当前本地终端",
-                                        )
-                                    } else {
-                                        self.tr(
-                                            "Starship is unavailable; using the system prompt.",
-                                            "Starship 组件不可用，当前回退系统提示符。",
-                                        )
-                                    }),
+                                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                                this.restore_editor_scm_defaults(cx);
+                                            }))
+                                            .child(self.tr("Restore defaults", "恢复默认")),
+                                    ),
                             ),
                     )
                     .child(
@@ -1073,8 +901,22 @@ impl CobDeckApp {
                     .into_any_element()
             }
             SettingsTab::Agents => {
+                // A remote window monitors the SSH host, a local window the
+                // machine running CobDeck. Show the list the active scan fills
+                // instead of the (empty) local list in remote windows.
+                let remote = self.is_remote();
+                let views = if remote {
+                    &self.remote_agents
+                } else {
+                    &self.agents
+                };
+                let scanning = if remote {
+                    self.remote_agents_scanning
+                } else {
+                    self.agents_scanning
+                };
                 let mut rows = Vec::new();
-                for view in &self.agents {
+                for view in views {
                     let definition = &view.agent.definition;
                     let id = definition.id.clone();
                     let disabled = self.settings.disabled(&id);
@@ -1128,11 +970,11 @@ impl CobDeckApp {
                                         theme::danger()
                                     }))
                                     .child(if installed {
-                                        view.version
-                                            .clone()
-                                            .unwrap_or_else(|| "installed".to_string())
+                                        view.version.clone().unwrap_or_else(|| {
+                                            self.tr("installed", "已安装").to_string()
+                                        })
                                     } else {
-                                        "not installed".to_string()
+                                        self.tr("not installed", "未安装").to_string()
                                     }),
                             )
                             .into_any_element(),
@@ -1142,6 +984,52 @@ impl CobDeckApp {
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(rgba(theme::faint()))
+                                    .child(if scanning {
+                                        self.tr(
+                                            "Scanning installed agents…",
+                                            "正在扫描已安装的 Agent…",
+                                        )
+                                    } else if remote {
+                                        self.tr(
+                                            "Agents on the connected SSH host.",
+                                            "当前 SSH 主机上的 Agent。",
+                                        )
+                                    } else {
+                                        self.tr(
+                                            "Agents installed on this machine.",
+                                            "本机已安装的 Agent。",
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("refresh-agents")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgba(theme::accent_bg()))
+                                    .border_1()
+                                    .border_color(rgba(theme::accent_border()))
+                                    .text_xs()
+                                    .text_color(rgba(theme::accent()))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgba(theme::hover())))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.rescan_agents(cx);
+                                    }))
+                                    .child(self.tr("Refresh", "刷新")),
+                            ),
+                    )
                     .children(rows)
                     .child(
                         div()
@@ -1157,12 +1045,15 @@ impl CobDeckApp {
                             }))
                             .child(self.tr("+ Register custom agent", "+ 注册自定义 Agent")),
                     )
-                    .when(self.agents.is_empty(), |this| {
+                    .when(views.is_empty(), |this| {
                         this.child(
                             div()
                                 .text_xs()
                                 .text_color(rgba(theme::muted()))
-                                .child(self.tr("No agents discovered yet.", "还没有发现 Agent。")),
+                                .child(self.tr(
+                                    "No agents discovered yet; press Refresh to scan.",
+                                    "还没有发现 Agent，点击“刷新”重新扫描。",
+                                )),
                         )
                     })
                     .into_any_element()
@@ -1219,12 +1110,37 @@ impl CobDeckApp {
                     .child(
                         div()
                             .pt_2()
-                            .text_xs()
-                            .text_color(rgba(theme::faint()))
-                            .child(self.tr(
-                            "Click a shortcut, then press the new key combination. Esc cancels.",
-                            "点击一个快捷键，然后按下新的组合键；Esc 取消。",
-                        )),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(rgba(theme::faint()))
+                                    .child(self.tr(
+                                        "Click a shortcut, then press the new key combination. Esc cancels.",
+                                        "点击一个快捷键，然后按下新的组合键；Esc 取消。",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("restore-shortcuts")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgba(theme::accent_bg()))
+                                    .border_1()
+                                    .border_color(rgba(theme::accent_border()))
+                                    .text_xs()
+                                    .text_color(rgba(theme::accent()))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgba(theme::hover())))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.restore_default_shortcuts(cx);
+                                    }))
+                                    .child(self.tr("Restore defaults", "恢复默认")),
+                            ),
                     )
                     .into_any_element()
             }

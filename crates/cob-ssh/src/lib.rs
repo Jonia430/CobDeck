@@ -58,6 +58,11 @@ pub struct SshConfig {
     pub accept_unknown_host_key: bool,
     /// Override the known_hosts file (tests / portable installs).
     pub known_hosts_path: Option<PathBuf>,
+    /// Where to persist a newly trusted key when the standard file cannot be
+    /// written. Read-only `~/.ssh/known_hosts` is common when antivirus or a
+    /// managed profile blocks writes; the app-owned file keeps the trust so
+    /// the host does not need to be accepted again on every connection.
+    pub known_hosts_fallback_path: Option<PathBuf>,
     /// Directory the interactive shell should enter after it starts. Used by
     /// remote workspace tabs so a new pane opens at the workspace root. The
     /// shell still starts as a normal login shell; the `cd` is a single
@@ -77,6 +82,7 @@ impl fmt::Debug for SshConfig {
             .field("scrollback", &self.scrollback)
             .field("accept_unknown_host_key", &self.accept_unknown_host_key)
             .field("known_hosts_path", &self.known_hosts_path)
+            .field("known_hosts_fallback_path", &self.known_hosts_fallback_path)
             .field("start_dir", &self.start_dir)
             .finish()
     }
@@ -91,12 +97,52 @@ impl SshConfig {
 struct ClientHandler {
     host: String,
     port: u16,
-    known_hosts_path: PathBuf,
+    /// Files checked for the host key, most authoritative first. The standard
+    /// `~/.ssh/known_hosts` comes first; an app-owned fallback may follow so a
+    /// key written there survives restarts when the standard file is locked.
+    known_hosts_paths: Vec<PathBuf>,
     accept_unknown: bool,
     error: Arc<Mutex<Option<String>>>,
     /// Non-fatal problem that the UI should show once connected, e.g. a host
     /// key that was trusted for the session but could not be persisted.
     warning: Arc<Mutex<Option<String>>>,
+}
+
+/// Accept only if one of the candidate files already records this key. A key
+/// mismatch anywhere is fatal: a fallback must never mask a changed host key.
+fn check_known_hosts_paths(
+    paths: &[PathBuf],
+    host: &str,
+    port: u16,
+    public_key: &ssh_key::PublicKey,
+) -> Result<bool, russh::keys::Error> {
+    for path in paths {
+        match known_hosts::check_known_hosts_path(host, port, public_key, path) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+/// Try every candidate until one accepts the key. Returns the path that was
+/// written, or the last error with the path it belongs to.
+fn learn_known_hosts_paths(
+    paths: &[PathBuf],
+    host: &str,
+    port: u16,
+    public_key: &ssh_key::PublicKey,
+) -> Result<PathBuf, (PathBuf, russh::keys::Error)> {
+    let mut last_error = None;
+    for path in paths {
+        match known_hosts::learn_known_hosts_path(host, port, public_key, path) {
+            Ok(()) => return Ok(path.clone()),
+            Err(error) => last_error = Some((path.clone(), error)),
+        }
+    }
+    // `paths` is never empty (the caller always adds the standard file).
+    Err(last_error.expect("known_hosts candidates are never empty"))
 }
 
 impl client::Handler for ClientHandler {
@@ -115,12 +161,7 @@ impl client::Handler for ClientHandler {
             }
         };
 
-        match known_hosts::check_known_hosts_path(
-            &self.host,
-            self.port,
-            public_key,
-            &self.known_hosts_path,
-        ) {
+        match check_known_hosts_paths(&self.known_hosts_paths, &self.host, self.port, public_key) {
             Ok(true) => Ok(true),
             Ok(false) if self.accept_unknown => {
                 // The user already accepted this key. Persisting it can fail
@@ -128,20 +169,38 @@ impl client::Handler for ClientHandler {
                 // must not turn an explicit trust decision into a connection
                 // failure. The session proceeds and the next connection asks
                 // again.
-                if let Err(error) = known_hosts::learn_known_hosts_path(
+                match learn_known_hosts_paths(
+                    &self.known_hosts_paths,
                     &self.host,
                     self.port,
                     public_key,
-                    &self.known_hosts_path,
                 ) {
-                    let message = format!(
-                        "Trusted {}:{} for this session, but could not save the key to {}: {error}",
-                        self.host,
-                        self.port,
-                        self.known_hosts_path.display()
-                    );
-                    log::warn!("{message}");
-                    *self.warning.lock().await = Some(message);
+                    Ok(path) => {
+                        // The standard file is preferred; a fallback write is
+                        // worth a log line so a locked profile can be fixed.
+                        if self.known_hosts_paths.first() != Some(&path) {
+                            log::info!(
+                                "saved the {}:{} host key to the fallback known_hosts {}",
+                                self.host,
+                                self.port,
+                                path.display()
+                            );
+                        }
+                    }
+                    Err((_path, error)) => {
+                        let candidates = self
+                            .known_hosts_paths
+                            .iter()
+                            .map(|path| path.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(" or ");
+                        let message = format!(
+                            "Trusted {}:{} for this session, but could not save the key to {candidates}: {error}",
+                            self.host, self.port
+                        );
+                        log::warn!("{message}");
+                        *self.warning.lock().await = Some(message);
+                    }
                 }
                 Ok(true)
             }
@@ -453,17 +512,26 @@ pub async fn connect(config: SshConfig) -> anyhow::Result<SessionHandle> {
 /// Connect and return both the terminal and the shared control channel.
 pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
     let home = dirs::home_dir().context("cannot locate home directory")?;
-    let known_hosts_path = config
-        .known_hosts_path
-        .clone()
-        .unwrap_or_else(|| home.join(".ssh").join("known_hosts"));
+    let known_hosts_paths = match config.known_hosts_path.clone() {
+        // An explicit override (tests / portable installs) is authoritative.
+        Some(path) => vec![path],
+        None => {
+            let mut paths = vec![home.join(".ssh").join("known_hosts")];
+            if let Some(fallback) = config.known_hosts_fallback_path.clone()
+                && !paths.contains(&fallback)
+            {
+                paths.push(fallback);
+            }
+            paths
+        }
+    };
     let error = Arc::new(Mutex::new(None));
     let warning = Arc::new(Mutex::new(None));
 
     let handler = ClientHandler {
         host: config.host.clone(),
         port: config.port,
-        known_hosts_path,
+        known_hosts_paths,
         accept_unknown: config.accept_unknown_host_key,
         error: error.clone(),
         warning: warning.clone(),
@@ -671,6 +739,7 @@ mod tests {
             scrollback: 1000,
             accept_unknown_host_key: false,
             known_hosts_path: None,
+            known_hosts_fallback_path: None,
             start_dir: None,
         };
         assert_eq!(config.label(), "dev@example.com");
@@ -724,7 +793,7 @@ mod tests {
         let mut handler = ClientHandler {
             host: "example.test".into(),
             port: 22,
-            known_hosts_path: path.clone(),
+            known_hosts_paths: vec![path.clone()],
             accept_unknown: true,
             error: error.clone(),
             warning: warning.clone(),
@@ -742,5 +811,62 @@ mod tests {
         let mut permissions = std::fs::metadata(&path).expect("metadata").permissions();
         permissions.set_readonly(false);
         let _ = std::fs::set_permissions(&path, permissions);
+    }
+
+    /// When the standard file cannot be written, the key goes to the
+    /// app-owned fallback so the next connection does not ask again.
+    #[tokio::test]
+    async fn trusted_key_is_saved_to_the_fallback_when_the_standard_file_fails() {
+        use russh::client::Handler as _;
+        use russh::keys::ssh_key;
+        use russh::keys::ssh_key::rand_core::UnwrapErr;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        // A regular file where the primary expects a directory makes both the
+        // read and the append fail on every platform, without depending on
+        // file permissions.
+        let not_a_dir = dir.path().join("not-a-dir");
+        std::fs::write(&not_a_dir, b"x").expect("blocking file");
+        let blocked = not_a_dir.join("known_hosts");
+        let fallback = dir.path().join("cobdeck-known_hosts");
+
+        let mut rng = UnwrapErr(getrandom::SysRng);
+        let private =
+            ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).expect("test key");
+        let key = russh::keys::PublicKeyOrCertificate::PublicKey {
+            key: private.public_key().clone(),
+            hash_alg: None,
+        };
+
+        let error = Arc::new(Mutex::new(None));
+        let warning = Arc::new(Mutex::new(None));
+        let mut handler = ClientHandler {
+            host: "fallback.test".into(),
+            port: 22,
+            known_hosts_paths: vec![blocked, fallback.clone()],
+            accept_unknown: true,
+            error: error.clone(),
+            warning: warning.clone(),
+        };
+
+        assert!(handler.check_server_key(&key).await.expect("trusted"));
+        assert!(
+            warning.lock().await.is_none(),
+            "a successful fallback write is not a warning"
+        );
+        let saved = std::fs::read_to_string(&fallback).expect("fallback file");
+        assert!(saved.contains("fallback.test"));
+
+        // The same key is accepted from the fallback on the next connection.
+        let mut again = ClientHandler {
+            host: "fallback.test".into(),
+            port: 22,
+            known_hosts_paths: vec![dir.path().join("known_hosts"), fallback],
+            accept_unknown: false,
+            error: error.clone(),
+            warning: warning.clone(),
+        };
+        assert!(again.check_server_key(&key).await.expect("known host"));
+        assert!(error.lock().await.is_none());
     }
 }

@@ -24,7 +24,7 @@ pub use process::{
     PS_COMMAND, ProcessEntry, ProcessMatch, ProcessMatchKind, ProcessProbe, descendant_pids,
     identify_agent, identify_agent_from_ps, needs_command_line,
 };
-pub use recognition::{LineEditor, is_agent_exit, recognize_command};
+pub use recognition::recognize_command;
 pub use status::{
     ACTIVITY_BUCKETS, AgentDiagnostics, BLOCKED_AFTER_MS, MetaChange, OSC_STATE_TTL_MS,
     SessionMeta, SessionStatus, StatusReason, StatusTracker, WAIT_WINDOW_MS, strip_ansi,

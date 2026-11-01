@@ -30,6 +30,8 @@ impl CobDeckApp {
             || self.show_settings
             || self.show_ssh
             || self.show_ssh_picker
+            || self.pending_ssh_delete.is_some()
+            || self.startup_remote.is_some()
             || self.rename.is_some()
             || self.workspace_input.is_some()
             || self.file_dialog.is_some()

@@ -470,6 +470,10 @@ impl StatusTracker {
         self.agent.as_ref()
     }
 
+    pub fn agent_source(&self) -> Option<AgentSource> {
+        self.agent_source
+    }
+
     /// True when this agent has a screen manifest, so the actor should keep
     /// sampling the live screen. Plain shells and agents without a profile
     /// never pay for viewport reads.

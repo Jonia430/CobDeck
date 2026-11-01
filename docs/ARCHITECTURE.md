@@ -132,10 +132,10 @@ UI 不做增量 patch，也不假设两帧之间的差异。这样即使 UI 掉�
 
 `cob-ssh::connect`：
 
-1. `russh::client::connect`，`ClientHandler::check_server_key` 读 `~/.ssh/known_hosts`；
-   - 已知且匹配 → 接受；
-   - 已知但变化 → 拒绝（`KeyChanged`）；
-   - 未知 + `accept_unknown_host_key` → 追加后接受；追加失败（只读 profile、沙箱、文件被占用）不阻断本次连接，而是记录 warning 并通过 `SshSession::warning` 显示，下次连接重新询问；
+1. `russh::client::connect`，`ClientHandler::check_server_key` 依次读取 `~/.ssh/known_hosts` 和可选的 app 状态目录 `known_hosts`（`SshConfig::known_hosts_fallback_path`）；
+   - 任一文件已知且匹配 → 接受；
+   - 任一文件已知但变化 → 拒绝（`KeyChanged`，fallback 不能掩盖 key 变化）；
+   - 未知 + `accept_unknown_host_key` → 优先追加到 `~/.ssh/known_hosts`；该文件不可写（只读 profile、杀毒软件/受控文件夹访问、沙箱、文件被占用）时改写 app 状态目录下的 fallback，下次连接直接命中；两个位置都失败时不阻断本次连接，而是记录 warning 并通过 `SshSession::warning` 显示；
    - 未知且未授权 → 拒绝，并给出 SHA256 指纹。
 2. 认证：password 或 private key（支持 passphrase；RSA 自动协商 hash）。
 3. `channel_open_session` → `request_pty("xterm-256color", cols, rows)` → `request_shell`。若 `SshConfig.start_dir` 非空，在 shell 启动后写入一行 `cd -- '<绝对路径>'`，让远程工作区的新 tab 从 workspace 根目录开始。
@@ -158,6 +158,17 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 - 新 tab 用 `start_dir` 进入 workspace 根；
 - `ensure_remote_workspace` 为活动 pane 建立 `RemoteFs` 并同步 FILES/GIT/Agent；窗口级 `control` 只用于远程目录选择器的 `list_remote_dirs` / `canonical_remote_dir`，避免新工作区首个 tab 尚未连上时选择器不可用；
 - 本地窗口恢复旧 `layouts.json` 时拒绝 `ssh` pane，防止重新出现本地/远程混用。
+
+### 启动恢复
+
+`last-session.json` 记录最后激活的窗口模式（`local` 或 `remote{user,host,port}`）。窗口在构造时和每次重新获得激活时写入；`Drop` 之外的激活事件保证多窗口时以最后聚焦的窗口为准。
+
+启动时 `main` 读取该文件。remote 模式先打开一个本地加载窗口（不初始化本地 session），从 `ssh-sessions.json` 取回该主机的 profile 并解密 `cob-secret` 凭据，在 Tokio runtime 中连接并读取 `pwd`：
+
+- 成功：打开远程窗口（`restore = true`），跳过文件夹选择器，用 `remote/<host>/state.json` 的 active workspace 作为目标；初始连接成为该 workspace 的第一个 tab，必要时 `cd`，随后移除本地加载窗口；
+- 取消或失败：加载窗口转为普通本地窗口（恢复本地布局/编辑器），SSH 表单预填主机信息；没有保存密码时直接要求补密码。
+
+加载窗口的 `Drop` 在恢复未完成时跳过本地状态写入，避免空 editor 列表覆盖真实的本地状态。
 
 ## 测试策略
 

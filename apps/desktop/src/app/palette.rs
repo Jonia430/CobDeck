@@ -119,7 +119,7 @@ impl CobDeckApp {
             self.palette_busy = true;
             let options = SearchOptions {
                 hidden: self.file_tree.explorer.show_hidden,
-                exclude: self.settings.exclude.clone(),
+                exclude: self.settings.search.exclude.clone(),
                 ..SearchOptions::default()
             };
             let (tx, rx) = async_channel::bounded(1);

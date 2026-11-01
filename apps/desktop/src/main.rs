@@ -147,6 +147,10 @@ fn main() {
         })
         .detach();
 
+        // Reopen the previous mode. A remote session first shows a loading
+        // window, reconnects with the saved credentials, then replaces itself
+        // with the remote window for that host.
+        let last_session = app::load_last_session(&state_path);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -158,7 +162,20 @@ fn main() {
                 window_min_size: Some(size(px(fitted.min_width), px(fitted.min_height))),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| app::CobDeckApp::new(window, cx)),
+            move |window, cx| {
+                cx.new(|cx| match &last_session {
+                    Some(app::LastSession::Remote { user, host, port }) => {
+                        app::CobDeckApp::new_restoring_remote(
+                            window,
+                            cx,
+                            user.clone(),
+                            host.clone(),
+                            *port,
+                        )
+                    }
+                    _ => app::CobDeckApp::new(window, cx),
+                })
+            },
         )
         .unwrap_or_else(|error| panic!("failed to open the {} window: {error}", cob_brand::NAME));
 

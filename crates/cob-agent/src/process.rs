@@ -47,8 +47,14 @@ const SCRIPT_EXTENSIONS: &[&str] = &[
 /// connection's sshd, which also parents the interactive shell, so the
 /// descendants of that root are exactly this pane's processes. `ps` is tried in
 /// procps, BSD and BusyBox forms.
-pub const PS_COMMAND: &str = "echo $$; ps -axo pid,ppid,args 2>/dev/null || \
-ps -eo pid,ppid,args 2>/dev/null || ps -A -o pid,ppid,args 2>/dev/null";
+///
+/// The probe body runs under `sh -c` so it does not depend on the login
+/// shell's syntax: fish has no `$$` and is common as an SSH login shell.
+/// `sh` is present on any host that runs a POSIX agent CLI; the extra process
+/// level is handled by walking up to the sshd root in
+/// [`identify_agent_from_ps`].
+pub const PS_COMMAND: &str = "sh -c 'echo $$; ps -axo pid,ppid,args 2>/dev/null || \
+ps -eo pid,ppid,args 2>/dev/null || ps -A -o pid,ppid,args 2>/dev/null'";
 
 /// Result of reading a remote process snapshot. `Unavailable` must not clear an
 /// existing badge: a missing or unparsable `ps` says nothing about the agent.
@@ -160,11 +166,13 @@ pub fn identify_agent(
 
 /// Attribute an agent from the output of [`PS_COMMAND`].
 ///
-/// The snapshot is anchored at the exec shell's parent (the connection's
-/// sshd), so a stale agent under a different login session cannot leak in.
-/// Anything unexpected (no `ps` output, a missing shell or parent, no sibling
-/// session) is `Unavailable` rather than "no agent", which keeps a remote
-/// probe failure from clearing a badge.
+/// The snapshot is anchored at the connection's sshd, so a stale agent under a
+/// different login session cannot leak in. The probe may run through one or
+/// more wrapper shells (`sh -c` inside fish/bash, an exec-optimized login
+/// shell); walk up from the reported shell until an ancestor owns a sibling
+/// interactive shell. Anything unexpected (no `ps` output, a missing shell or
+/// parent, no sibling session) is `Unavailable` rather than "no agent", which
+/// keeps a remote probe failure from clearing a badge.
 pub fn identify_agent_from_ps(output: &str, registry: &[RegistryAgent]) -> ProcessProbe {
     let mut shell_pid = None;
     let mut processes = Vec::new();
@@ -189,26 +197,70 @@ pub fn identify_agent_from_ps(output: &str, registry: &[RegistryAgent]) -> Proce
     let Some(shell_pid) = shell_pid else {
         return ProcessProbe::Unavailable;
     };
-    if processes.is_empty() {
+    if processes.is_empty() || !processes.iter().any(|entry| entry.pid == shell_pid) {
         return ProcessProbe::Unavailable;
     }
-    let Some(shell) = processes.iter().find(|entry| entry.pid == shell_pid) else {
+    let Some(root) = probe_root(shell_pid, &processes) else {
         return ProcessProbe::Unavailable;
     };
-    let root = shell.parent;
-    if root == 0 || !processes.iter().any(|entry| entry.pid == root) {
-        return ProcessProbe::Unavailable;
-    }
-    // The interactive shell is a sibling of the exec shell. Without one the
-    // tree layout is not the one this probe assumes (another server or a
-    // container namespace), so do not report "no agent".
-    if !processes
-        .iter()
-        .any(|entry| entry.parent == root && entry.pid != shell_pid)
-    {
-        return ProcessProbe::Unavailable;
-    }
     ProcessProbe::Snapshot(identify_agent(root, &processes, registry))
+}
+
+/// How many wrapper shells may sit between the probe and the connection's
+/// sshd. A fish/bash login shell invoking `sh -c` adds one level; an
+/// exec-optimized shell adds none.
+const MAX_PROBE_DEPTH: usize = 4;
+
+/// Walk up from the probe shell and return the first ancestor that has an
+/// interactive shell as a child other than the branch the probe came from.
+fn probe_root(shell_pid: u32, processes: &[ProcessEntry]) -> Option<u32> {
+    let mut child = shell_pid;
+    for _ in 0..MAX_PROBE_DEPTH {
+        let entry = processes.iter().find(|entry| entry.pid == child)?;
+        let parent = entry.parent;
+        if parent == 0 {
+            return None;
+        }
+        let parent_entry = processes.iter().find(|entry| entry.pid == parent)?;
+        let other_children = processes
+            .iter()
+            .any(|entry| entry.parent == parent && entry.pid != child);
+        // The connection sshd is usually identifiable by name; requiring
+        // another child keeps a truncated or exec-only snapshot Unavailable.
+        if is_sshd_process(parent_entry) && other_children {
+            return Some(parent);
+        }
+        // Fallback for renamed/containerised servers: the interactive shell
+        // sibling identifies the root without relying on the sshd name.
+        let has_interactive_sibling = processes
+            .iter()
+            .any(|entry| entry.parent == parent && entry.pid != child && is_shell_process(entry));
+        if has_interactive_sibling {
+            return Some(parent);
+        }
+        child = parent;
+    }
+    None
+}
+
+fn is_sshd_process(entry: &ProcessEntry) -> bool {
+    let name = entry.name.to_ascii_lowercase();
+    let name = name.trim_end_matches(':');
+    name == "sshd" || name == "sshd-session" || name == "dropbear"
+}
+
+/// A shell executable, optionally invoked as a login shell (`-bash`,
+/// `-fish`). Used only to recognise the interactive sibling of the probe.
+fn is_shell_process(entry: &ProcessEntry) -> bool {
+    let name = entry.name.trim_start_matches('-').to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "ksh93" | "mksh" | "ash" | "csh" | "tcsh" | "fish"
+    ) || (name == "busybox"
+        && entry
+            .command
+            .as_deref()
+            .is_some_and(|command| command.split_whitespace().nth(1) == Some("sh")))
 }
 
 fn parse_ps_line(line: &str) -> Option<ProcessEntry> {
@@ -686,6 +738,50 @@ mod tests {
             identify_agent_from_ps(&output, &registry()),
             ProcessProbe::Unavailable
         );
+    }
+
+    #[test]
+    fn remote_probe_supports_a_fish_login_shell_through_the_sh_wrapper() {
+        // fish -c sh -c '...' adds one level before the probe shell, and a
+        // non-shell child of the login shell must not be mistaken for the
+        // interactive session. The -fish sibling is the real anchor.
+        let output = format!(
+            "911\n{REMOTE_HEADER}\n\
+             900 700 sshd: me@pts/2\n\
+             901 900 -fish\n\
+             910 900 fish -c sh -c 'echo $$; ps'\n\
+             911 910 sh -c echo $$; ps\n\
+             912 910 /usr/lib/openssh/sftp-server\n\
+             920 911 ps -eo pid,ppid,args\n\
+             930 901 node /home/me/lib/node_modules/@anthropic-ai/claude-code/cli.js\n"
+        );
+        let probe = identify_agent_from_ps(&output, &registry());
+        let ProcessProbe::Snapshot(Some(found)) = probe else {
+            panic!("expected an agent, got {probe:?}");
+        };
+        assert_eq!(found.agent.id, "claude");
+        assert_eq!(found.pid, 930);
+    }
+
+    #[test]
+    fn remote_probe_finds_the_sshd_root_without_a_shell_sibling() {
+        // A login shell can be a non-shell program (tmux/screen). The sshd
+        // name anchors the root even when the sibling is not a shell.
+        let output = format!(
+            "911\n{REMOTE_HEADER}\n\
+             900 700 sshd: me@pts/3\n\
+             901 900 tmux new -A -s main\n\
+             910 900 fish -c sh -c 'echo $$; ps'\n\
+             911 910 sh -c echo $$; ps\n\
+             920 911 ps -eo pid,ppid,args\n\
+             930 901 claude\n"
+        );
+        let probe = identify_agent_from_ps(&output, &registry());
+        let ProcessProbe::Snapshot(Some(found)) = probe else {
+            panic!("expected an agent, got {probe:?}");
+        };
+        assert_eq!(found.agent.id, "claude");
+        assert_eq!(found.pid, 930);
     }
 
     #[test]

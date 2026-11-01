@@ -387,35 +387,6 @@ impl CobDeckApp {
                         .child(self.error.clone().unwrap_or_default()),
                 )
             })
-            .child(
-                div()
-                    .px_4()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(rgba(theme::border()))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("open-settings")
-                            .text_xs()
-                            .text_color(rgba(theme::muted()))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(theme::text())))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.open_settings(cx);
-                            }))
-                            .child("⚙ Settings"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(rgba(theme::dim()))
-                            .child("v0.1 · gpui"),
-                    ),
-            )
     }
 
     pub(super) fn sidebar_gutter(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1045,6 +1016,7 @@ impl CobDeckApp {
                     }
                 )
             });
+        let settings_tooltip = vec![self.tr("Settings", "设置"), "Ctrl+,".to_string()];
 
         div()
             .h(px(26.0))
@@ -1061,37 +1033,75 @@ impl CobDeckApp {
             .text_color(rgba(theme::muted()))
             .child(
                 div()
-                    .id("status-ssh")
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(theme::hover())))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.open_ssh_picker(cx);
-                    }))
                     .child(
                         div()
-                            .text_color(rgba(if ssh_label.is_some() {
-                                theme::accent()
-                            } else {
-                                theme::muted()
+                            .id("status-settings")
+                            .w(px(22.0))
+                            .h(px(18.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .text_color(rgba(theme::muted()))
+                            .cursor_pointer()
+                            .hover(|style| {
+                                style
+                                    .bg(rgba(theme::hover()))
+                                    .text_color(rgba(theme::text()))
+                            })
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.open_settings(cx);
                             }))
-                            .child("⇄"),
+                            .tooltip(move |_window, cx| {
+                                let lines = settings_tooltip.clone();
+                                cx.new(|_| TextTooltip { lines }).into()
+                            })
+                            .child("⚙"),
                     )
                     .child(
                         div()
-                            .max_w(px(190.0))
-                            .overflow_hidden()
-                            .text_color(rgba(if ssh_label.is_some() {
-                                theme::text()
-                            } else {
-                                theme::muted()
+                            .w(px(1.0))
+                            .h(px(13.0))
+                            .mx_1()
+                            .bg(rgba(theme::border())),
+                    )
+                    .child(
+                        div()
+                            .id("status-ssh")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgba(theme::hover())))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.open_ssh_picker(cx);
                             }))
-                            .child(ssh_label.unwrap_or_else(|| "SSH".to_string())),
+                            .child(
+                                div()
+                                    .text_color(rgba(if ssh_label.is_some() {
+                                        theme::accent()
+                                    } else {
+                                        theme::muted()
+                                    }))
+                                    .child("⇄"),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(190.0))
+                                    .overflow_hidden()
+                                    .text_color(rgba(if ssh_label.is_some() {
+                                        theme::text()
+                                    } else {
+                                        theme::muted()
+                                    }))
+                                    .child(ssh_label.unwrap_or_else(|| "SSH".to_string())),
+                            ),
                     ),
             )
             .child(div().text_color(rgba(status_color(status))).child("●"))
@@ -1107,6 +1117,11 @@ impl CobDeckApp {
                         .child("PREFIX  % split · \" split down · x close · c tab"),
                 )
             })
+            .child(
+                div()
+                    .text_color(rgba(theme::dim()))
+                    .child(format!("v{} · gpui", cob_brand::VERSION)),
+            )
     }
 
     /// Back / forward buttons that float in the middle of the title bar. The
