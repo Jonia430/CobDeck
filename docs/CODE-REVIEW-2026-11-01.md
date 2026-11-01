@@ -757,3 +757,61 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 
 - `cargo test --workspace`：全部测试套件通过（新增 flood 背压、快照子树、probe 排空、SFTP 关闭、预览缓存、diff 行缓存等用例）。
 - `cargo clippy --workspace --all-targets`：无 error；剩余为既有风格 warning。
+
+## 9.7 总览：已办 / 待办（2026-11-02）
+
+> 每完成一项，回到 §9.2–§9.6 对应小节补一行「落地修复 + 回归测试名」，并在下面勾掉。
+
+### 已办
+
+| 提交 | 范围 | 结果 |
+| --- | --- | --- |
+| `7d3f169` | 评审 P0 全部 25 条、顺带 P1（§9.3）、文档 | 数据安全（符号链接、原子写、远程保存/新建/上传）、会话生命周期、SSH 通道许可、远程 etag、快捷键与模态、热退出备份 |
+| `c84e1b7` | 第二轮（内存 / 执行效率 / 封装，§9.6）与第三轮（逐帧开销，§9.6 续） | 有界输出队列、进程快照共享、SFTP 缓存、Git/搜索/markdown/diff 行模型缓存、`FileDrag` 共享、远程图片临时目录清理 |
+
+- P0：25 / 25 已修，全部有触发路径复核（P0-13 的报告描述已更正，见 §9.1）。
+- P1：已修 30 余条（§9.3、§9.6 两节相加），均有回归测试或说明为何只能靠行为评审。
+- 基线：`cargo test --workspace` 全绿，`cargo fmt --all -- --check` 通过，clippy 无新增 warning。
+
+### 待办
+
+按建议顺序排列。
+
+**1. 封装重构 Phase 3（评审 ENC-01，最高风险，未开始）**
+
+- [ ] `GitCommand`：本地 `cob-git` 与远程 `scm.rs` 共用命令字符串构建 + 修订/路径校验（当前远程分支绕过 `check_rel`，hunk patch 生成器有两份）
+- [ ] `SearchPlan`：把搜索选项编译成「本地 walker 参数 / 远程 grep 参数」两种后端，解析器只留一份（现在 `search.rs`、`app.rs`、`palette.rs` 三处各有一套 grep）
+- [ ] `FsOps`：写 / 拷贝 / 删除的语义与冲突策略收敛成 trait，本地与 SFTP 各实现一次（P0-04~07 已各自修过，抽层用来锁住不变量）
+- [ ] `ENC-02`：先建「键盘所有者」枚举与 `SpaceRuntime` 全量状态，再把 editor / diff / image / navigation 从 `app.rs` 移入 `app/` 子模块
+- [ ] `ENC-03`：消除剩余多源真相——会话标题（vte title / `OscScanner` / `Frame.title`）、会话状态（tracker / meta / 事件）、持久化文件名（connections / workspaces / app）
+- [ ] `ENC-04`：收紧公开可变状态（`ExplorerState` 的 `nodes` / `selection` / `find_mut`，`Frame` 字段长度校验）
+
+**2. 性能（已识别、未做）**
+
+- [ ] `ui/text_field.rs::render_multiline` 每帧两次 shaping 且逐行 `to_string()`；Git 提交信息框常驻时最明显 → 缓存 `visual_lines`，paint 复用
+- [ ] `app/modals.rs::hunk_modal` 每帧重建全部 hunk 预览 → 按 hunks revision 缓存
+- [ ] `app/ssh.rs::ssh_picker_modal` 每帧克隆并排序全部 `SavedSession`；`connections.rs::ssh_saved_section` 每行克隆配置
+- [ ] `app/context_menu.rs` 的 Files / GitResource 菜单每帧再克隆 `selected_paths()`
+- [ ] `render_diff_row` / `render_editor` 的元素树每帧重建（GPUI 结构性成本，需要子实体或元素复用，单独设计）
+
+**3. 评审未修的 P1（§3、§5）**
+
+- [ ] `EDT-02~07 / 09~14 / 16~27`（优先其中的数据丢失与崩溃类）
+- [ ] `GIT-01~06 / 08~20`
+- [ ] `REM-12~50`（含 REM-29：keyboard-interactive / ssh-agent / ssh_config 缺口）
+- [ ] `TERM-08 / 09 / 12 / 13 / 15 / 18 / 19`
+- [ ] `AGT-01 / 03~08 / 10~18`
+- [ ] `UI-02~17 / 20~23`
+- [ ] `CFG-01~03 / 05~09 / 11 / 12`
+- [ ] `TEST-01~25` 中尚未覆盖的部分
+- [ ] `MAYBE-01 / 03 / 04 / 05`（MAYBE-02 已随 UI-19 修复）
+
+**4. 并行工作（不在本会话、未提交）**
+
+- [ ] `apps/desktop/src/ui/terminal_view.rs`（滚动条拖拽、历史区方向键）、`crates/cob-session/src/actor.rs`（`Command::ScrollTo`）、`crates/cob-term/src/terminal.rs`（`Terminal::scroll_to`）：与已提交的两批分开合并，合并后跑全量测试再提交
+
+### 建议顺序
+
+1. `FsOps`：本地/远程文件语义刚各自修过，抽层能一次性锁住 P0-04~07 的不变量，也为后续 EDT/REM 条目减少双份修复。
+2. 性能待办前两项（多行输入框、hunk 对话框）：改动小、在常驻 UI 上直接可见。
+3. 剩余 P1 中「数据丢失 / 崩溃」类优先，其后是行为漂移类。

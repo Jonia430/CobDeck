@@ -142,4 +142,5 @@ Agent attribution is **process-only** — typed commands never create an agent. 
 - `docs/AGENT-STATUS.md` — process attribution, SSH remote probing, screen manifests, status judgment order and coverage matrix.
 - `docs/VSCODE-PARITY.md` — Explorer / editor / search / SCM alignment design, phase plan and REA evidence.
 - `docs/VSCODE-PARITY-TODO.md` — remaining Explorer / SCM / search / editor work plus terminal quality (P8), prioritized.
+- `docs/CODE-REVIEW-2026-11-01.md` — the 2026-11-01 review, the per-finding verdicts and fix status, and §9.7's done/todo overview (encapsulation Phase 3, performance backlog, remaining P1 IDs). Update it when picking up one of those items.
 - VS Code parity is a means, not the product goal: when a parity refactor would change the agent-centric remote workflow in `docs/PRODUCT.md`, stop and preserve the product intent.
