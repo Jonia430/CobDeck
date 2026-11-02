@@ -777,6 +777,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | `3182ca1` | 第九轮：ENC-02 / ENC-03 / ENC-04（§9.13） | 会话标题与状态各只剩一份；键盘所有者枚举；`SpaceRuntime` 整体搬移；editor/diff/image/navigation 模型移入子模块；`ExplorerState` 私有化；`Frame::row_text` 长度校验；`Layout` 反序列化强制归一化 |
 | （未提交） | 第十轮：ENC-04 收口（§9.14） | `Ciphertext` newtype 区分明文/密文；`GitHunk` 绑定来源路径与侧；`DiffHunk` 私有字段 + 索引 API；`TerminalElement` 只画 `Frame`，resize 回到 `TerminalView` |
 | （未提交） | 第十一轮：高危 P1（§9.15） | 远程丢弃失败不再触发 clean、stash 按 commit、首次提交前取消暂存/丢弃、Git 编辑器与超时、无 final newline 的 patch、宽字符光标、鼠标修饰符与模式、等待锁存、热退出标签顺序、设置合并写、远程复制流式与清理、截断文件只读、上传下载移出 UI 线程 |
+| （未提交） | 第十一轮续：第二批高危（§9.15） | 子目录工作区路径、Git 测试不再静默跳过、index hunk 新鲜度、本地 pane 使用用户 Agent 注册表、图片头 fail-closed、远程 grep 不跟随链接、`exec_with_stdin` 并发写、GIT-08 CRLF、TERM-12 悬停 |
 
 - P0：25 / 25 已修，全部有触发路径复核（P0-13 的报告描述已更正，见 §9.1）。
 - P1：已修 60 余条、部分修复 40 余条（§9.3–§9.15 相加）；2026-11-02 已按当前代码逐条复核，§9.7 第 3 项改为精确清单。
@@ -809,26 +810,26 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 完全未修：
 
 - [ ] `TERM-04 / 09 / 13 / 15`
-- [ ] `AGT-01 / 08 / 15 / 16 / 18`
+- [ ] `AGT-08 / 15 / 16 / 18`
 - [ ] `EDT-04 / 10 / 12 / 14 / 18 / 19 / 20 / 22 / 24 / 25 / 26`
-- [ ] `REM-02 / 10 / 13 / 14 / 16 / 18 / 20 / 21 / 22 / 28 / 29 / 30 / 32 / 33 / 36 / 37 / 39 / 40 / 42 / 43 / 44 / 45 / 46 / 47 / 48 / 50`
+- [ ] `REM-02 / 10 / 13 / 14 / 16 / 18 / 20 / 21 / 22 / 29 / 30 / 32 / 33 / 36 / 37 / 39 / 40 / 42 / 43 / 44 / 45 / 46 / 47 / 48 / 50`
 - [ ] `CFG-03 / 07 / 12`
-- [ ] `GIT-04 / 06 / 12 / 14 / 15 / 17 / 20`
-- [ ] `UI-02 / 03 / 04 / 06 / 10 / 12 / 13 / 14 / 15 / 16 / 20 / 22 / 25`
+- [ ] `GIT-04 / 06 / 14 / 15 / 17`
+- [ ] `UI-02 / 03 / 04 / 06 / 10 / 13 / 14 / 15 / 16 / 20 / 22 / 25`
 - [ ] `TEST-02 / 14 / 15 / 17 / 18 / 23 / 24`；`TEST-03 / 04 / 09 / 10 / 11 / 16 / 19 / 20 / 22 / 25` 只有部分覆盖
 - [ ] `MAYBE-03 / 04 / 05`
 
 部分修复（仍有确定缺陷）：
 
-- [ ] `TERM-01 / 02 / 06 / 10 / 12 / 19`（TERM-12 的修饰符、1000 drag 抑制与坐标上限已修，1003 无按键悬停未上报）
+- [ ] `TERM-01 / 02 / 06 / 10 / 19`
 - [ ] `AGT-03 / 04 / 11 / 12 / 14 / 17`
 - [ ] `EDT-13 / 15 / 16 / 17 / 23 / 27`
 - [ ] `REM-01 / 03 / 04 / 06 / 07 / 15 / 17 / 27 / 49`
 - [ ] `CFG-02 / 05 / 06`
-- [ ] `GIT-02 / 05 / 08 / 19`
-- [ ] `UI-05 / 11 / 19 / 21 / 26 / 27`
+- [ ] `GIT-02 / 08 / 19`（GIT-08 只剩 file mode 固定 100644）
+- [ ] `UI-05 / 11 / 12 / 19 / 21 / 26 / 27`（UI-12 已 fail-closed，仍不限帧数）
 
-已由 §9.15 关闭：`REM-05 / 12 / 19 / 34 / 35 / 38`、`GIT-13 / 16 / 18`、`TERM-08 / 18`、`AGT-07`、`CFG-11`、`EDT-11`。
+已由 §9.15 关闭：`REM-05 / 12 / 19 / 28 / 34 / 35 / 38`、`GIT-05 / 12 / 13 / 16 / 18 / 20`、`TERM-08 / 12 / 18`、`AGT-01 / 07`、`CFG-11`、`EDT-11`。
 
 **4. 并行工作（已随 `3a46e0d` 合入）**
 
@@ -1046,20 +1047,34 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | REM-19 | 新增 `AppSettings::merge_foreign_changes` + `load_for_merge`；`save_settings` 先读盘合并再写，窗口尺寸等局部改动不再抹掉另一窗口刚改的设置 | `cob-config::tests::a_settings_save_keeps_another_windows_changes` |
 | REM-34 / 35 | 远程复制改为 64 KiB 分块流式读写，不再整文件进内存；复制失败时递归清理半写目标，允许重试 | 既有 `sftp_e2e` 复制用例 |
 | REM-38 | 读取后再校验 `READ_LIMIT`（TOCTOU）；截断缓冲区一律 `read_only`，保存路径也拒绝 `truncated`，避免把前 5 MB 写回覆盖整个文件 | —（模型 + UI 路径） |
-| GIT-08 | `patch_for_hunk` 补 `\ No newline at end of file` 标记，路径按 Git 的 C 风格规则加引号；mode 与 CRLF 仍需后续处理 | `a_patch_keeps_the_missing_final_newline_markers` / `patch_headers_quote_paths_git_would_misparse` |
+| GIT-08 | `patch_for_hunk` 补 `\ No newline at end of file` 标记、按 Git 的 C 风格规则引用路径、按各侧保留 CRLF；文件 mode 仍是固定 100644 | `a_patch_keeps_the_missing_final_newline_markers` / `patch_headers_quote_paths_git_would_misparse` / `a_crlf_patch_keeps_carriage_returns` |
 | GIT-13 | 无 HEAD 时 `unstage` / `discard_staged` 改用 `git rm --cached -r`，首次提交前也能取消暂存和丢弃 | `unstage_works_before_the_first_commit` / `discard_staged_works_before_the_first_commit` |
 | GIT-16 | `GitStash` 记录 commit id；apply / pop / drop / show 在操作时把 commit 解析成当前 `stash@{n}`，位置变化不会再操作错条目 | `a_stash_is_applied_by_commit_after_its_position_shifts` |
 | GIT-18 | 所有 Git 子进程固定 `GIT_EDITOR=true`；`run_bytes` / `run_stdin` 统一超时（120 s），超时 kill 并报错 | `git_editor_is_pinned_so_a_command_never_opens_one` / `a_hung_command_is_killed_at_its_deadline` |
 | TERM-08 | 光标落在宽字符 spacer 时左移到字形列 | `a_cursor_on_a_wide_character_spacer_uses_the_glyph_column` |
-| TERM-12 | `encode_mouse` 接收 Shift/Alt/Ctrl 修饰位；`Modes` 新增 `MouseMode`（Click/Drag/Motion），1000 模式不再收到 drag；经典协议坐标上限改为 223。1003 的“无按键悬停”仍未上报 | `mouse_modifiers_and_motion_modes` / `classic_mouse_coordinates_are_capped_at_223` |
+| TERM-12 | `encode_mouse` 接收 Shift/Alt/Ctrl 修饰位；`Modes` 新增 `MouseMode`（Click/Drag/Motion），1000 模式不再收到 drag；1003 上报无按键悬停（code 35）；经典协议坐标上限改为 223 | `mouse_modifiers_and_motion_modes` / `classic_mouse_coordinates_are_capped_at_223` |
 | TERM-18 | 模块文档不再声称支持 Kitty 键盘协议 | —（文档） |
 | AGT-07 | 只有命中等待规则的输出才刷新 `waiting` 锁存；无关输出不再提前清除 5 分钟窗口 | `unrelated_output_does_not_clear_a_pending_wait` |
 | CFG-11 | 热退出恢复按原位置替换标签，不再把脏标签移到末尾；活动标签按路径恢复，索引不会因跳过条目而错位 | —（UI 路径） |
 | EDT-11 | 远程上传用 `tokio::fs::read`；下载的本地写入移到运行时任务，UI 回调只更新状态 | —（行为路径） |
 
-仍未处理的高危项：`EDT-12`（远程复制/移动/删除无撤销、无回收站、无冲突确认，属于功能设计）、`REM-29`（keyboard-interactive / ssh-agent / ssh_config，属于连接能力缺口）、`GIT-08` 的 mode/CRLF 部分、`GIT-18` 的超时只能兜底不能取消。
+### 第二批（同日）
+
+逐条复核 §3 与 §5 后补上第二批高危项：
+
+| ID | 落地修复 | 回归测试 |
+| --- | --- | --- |
+| GIT-12 | `status` 固定 `status.relativePaths=true`；工作区在仓库子目录时状态、`diff -- path`、`root.join(path)` 现在共用工作区相对路径；`show` 改用 `HEAD:./path` / `:./path`，子目录工作区能读取自己的 index/HEAD；状态里 `../` 开头的仓库外条目被丢弃 | `a_subdirectory_workspace_keeps_paths_relative_to_the_workspace` |
+| GIT-20 | `temp_repo` / `temp_repo_unborn` 改为创建或 git 命令失败时 panic，不再静默跳过（此前 TEMP 不可写时所有相关测试假装通过） | 全部 `cob-git` 用例现在真正执行 |
+| GIT-05 | `revert_index_hunk` 先读当前 index blob 与 diff 的 new 侧比较，index 在 diff 加载后被重新暂存时直接报“重新打开”，不再把过期 hunk 交给 `git apply` | `reverting_a_stale_index_hunk_is_refused` |
+| AGT-01 | `SessionConfig.agents: Option<Vec<RegistryAgent>>`；本地 pane 使用 UI 解析出的注册表（含自定义与禁用），`None` 才回退内置默认 | —（actor 装配，类型保证） |
+| UI-12 | 已知图片格式但头部无法解析时返回 `ImageLimit::Unreadable` 并拒绝预览（不再 fail-open）；本地文件读/打开失败同样拒绝；JPEG 填充字节 `0xFF` 正确跳过 | `a_malformed_known_format_is_refused_instead_of_decoded` / `jpeg_fill_bytes_before_a_marker_are_skipped` / `a_missing_local_file_is_refused` |
+| REM-02 | 远程 grep 从 `-R` 改为 `-r`，不再跟随工作区内的符号链接读到根外文件（stderr 仍被丢弃，排除目录仍是固定列表 → 条目保持部分修复） | `remote_grep_does_not_follow_symlinks` |
+| REM-28 | `exec_with_stdin` 把 stdin 写入放到独立任务，与 stdout/stderr 排空并行；大 patch + 大量输出不再互等死锁，退出时 abort 写任务 | —（并发路径，靠行为评审） |
+
+仍未处理的高危项：`EDT-12`（远程复制/移动/删除无撤销、无回收站、无冲突确认，属于功能设计）、`REM-29`（keyboard-interactive / ssh-agent / ssh_config，属于连接能力缺口）、`GIT-14`（重命名只操作新路径）、`GIT-08` 的 file mode、`GIT-18` 的超时只能兜底不能取消。
 
 ### 验证
 
-- `cargo test --workspace`：全绿（`cobdeck` 133、`cob-git` 39、`cob-agent` 74、`cob-term` 23、`cob-config` 19）。
+- `cargo test --workspace`：全绿（480 通过、0 失败、3 ignored；新增 7 条回归测试）。
 - `cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets` 无新增 warning。

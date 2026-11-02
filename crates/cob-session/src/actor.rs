@@ -412,9 +412,14 @@ pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
     spawn_reader(id, reader, feed_tx.clone());
     spawn_waiter(id, child, feed_tx.clone());
 
-    let registry = resolve_registry(&[], &[]);
+    // The registry comes from the caller's settings; resolving an empty one
+    // here used to drop custom agents and re-enable disabled ones.
+    let registry = config
+        .agents
+        .clone()
+        .unwrap_or_else(|| resolve_registry(&[], &[]));
     if let Some(shell_pid) = shell_pid {
-        crate::process::spawn_watcher(id, shell_pid, registry.clone(), feed_tx);
+        crate::process::spawn_watcher(id, shell_pid, registry, feed_tx);
     }
 
     let backend: Box<dyn Backend> = Box::new(LocalBackend {

@@ -260,6 +260,8 @@ pub enum MouseKind {
     Press,
     Release,
     Drag,
+    /// Motion with no button held (DECSET 1003 only).
+    Motion,
 }
 
 /// Encode a mouse event. `col`/`row` are zero-based cell coordinates.
@@ -278,7 +280,10 @@ pub fn encode_mouse(
     if modes.mouse_mode == MouseMode::Off {
         return None;
     }
-    if kind == MouseKind::Drag && !modes.mouse_mode.reports_motion() {
+    if matches!(kind, MouseKind::Drag | MouseKind::Motion) && !modes.mouse_mode.reports_motion() {
+        return None;
+    }
+    if kind == MouseKind::Motion && modes.mouse_mode != MouseMode::Motion {
         return None;
     }
 
@@ -299,7 +304,12 @@ pub fn encode_mouse(
         MouseButton::WheelUp => 64,
         MouseButton::WheelDown => 65,
     };
-    let code = button_code + modifier_bits + if kind == MouseKind::Drag { 32 } else { 0 };
+    // Button 3 (no button) + the motion bit is how xterm reports a hover.
+    let code = if kind == MouseKind::Motion {
+        3 + modifier_bits + 32
+    } else {
+        button_code + modifier_bits + if kind == MouseKind::Drag { 32 } else { 0 }
+    };
 
     if modes.sgr_mouse {
         let final_byte = if kind == MouseKind::Release { 'm' } else { 'M' };
@@ -496,6 +506,36 @@ mod tests {
             )
             .unwrap(),
             b"\x1b[<4;1;1M"
+        );
+
+        // DECSET 1003 reports motion with no button held (button code 3 + 32).
+        let motion = Modes {
+            mouse_mode: MouseMode::Motion,
+            sgr_mouse: true,
+            ..Modes::default()
+        };
+        assert_eq!(
+            encode_mouse(
+                MouseButton::Left,
+                MouseKind::Motion,
+                0,
+                0,
+                Modifiers::NONE,
+                motion
+            )
+            .unwrap(),
+            b"\x1b[<35;1;1M"
+        );
+        assert_eq!(
+            encode_mouse(
+                MouseButton::Left,
+                MouseKind::Motion,
+                0,
+                0,
+                Modifiers::NONE,
+                click
+            ),
+            None
         );
 
         let drag = Modes {

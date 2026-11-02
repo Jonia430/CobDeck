@@ -358,6 +358,10 @@ impl CobDeckApp {
                 label: pane.title.clone(),
                 starship: self.starship_launch(),
                 palette: theme::terminal_palette(),
+                agents: Some(resolve_registry(
+                    &self.settings.agents,
+                    &self.settings.disabled_agents,
+                )),
                 ..SessionConfig::default()
             };
             match spawn_local(config) {

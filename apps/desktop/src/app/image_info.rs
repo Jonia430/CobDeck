@@ -20,38 +20,74 @@ const PROBE_BYTES: usize = 64 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ImageLimit {
     Bytes(u64),
-    Pixels { width: u32, height: u32 },
+    Pixels {
+        width: u32,
+        height: u32,
+    },
+    /// The format is known but its header could not be read or parsed, so the
+    /// canvas size cannot be bounded. Refuse instead of passing it to the
+    /// decoder on trust.
+    Unreadable,
 }
 
 /// Why `bytes` may not be previewed, or `None` when the viewer may decode it.
 /// Unknown formats are allowed: the probe only refuses what it can prove is
-/// too large.
+/// too large, and known formats whose header is malformed.
 pub(super) fn limit_for_bytes(bytes: &[u8]) -> Option<ImageLimit> {
     if bytes.len() as u64 > IMAGE_BYTE_LIMIT {
         return Some(ImageLimit::Bytes(bytes.len() as u64));
     }
-    dimension_limit(probe_dimensions(bytes))
+    match probe_dimensions(bytes) {
+        Some((width, height)) => pixel_limit(width, height),
+        None if is_known_image(bytes) => Some(ImageLimit::Unreadable),
+        None => None,
+    }
 }
 
 /// File-backed variant used for local images, which the asset loader reads
 /// directly from disk instead of from a buffer.
 pub(super) fn limit_for_path(path: &Path) -> Option<ImageLimit> {
-    let metadata = std::fs::metadata(path).ok()?;
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        // The file may have vanished; the viewer should show a refusal, not
+        // hand the path to the decoder.
+        Err(_) => return Some(ImageLimit::Unreadable),
+    };
     if metadata.len() > IMAGE_BYTE_LIMIT {
         return Some(ImageLimit::Bytes(metadata.len()));
     }
     use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return Some(ImageLimit::Unreadable),
+    };
     let length = PROBE_BYTES.min(metadata.len() as usize);
     let mut head = vec![0u8; length];
-    file.read_exact(&mut head).ok()?;
-    dimension_limit(probe_dimensions(&head))
+    if file.read_exact(&mut head).is_err() {
+        return Some(ImageLimit::Unreadable);
+    }
+    match probe_dimensions(&head) {
+        Some((width, height)) => pixel_limit(width, height),
+        None if is_known_image(&head) => Some(ImageLimit::Unreadable),
+        None => None,
+    }
 }
 
-fn dimension_limit(dimensions: Option<(u32, u32)>) -> Option<ImageLimit> {
-    let (width, height) = dimensions?;
+fn pixel_limit(width: u32, height: u32) -> Option<ImageLimit> {
     (width as u64 * height as u64 > IMAGE_PIXEL_LIMIT)
         .then_some(ImageLimit::Pixels { width, height })
+}
+
+/// Whether the magic bytes name a format whose dimensions we are supposed to
+/// be able to read. A known format that `probe_dimensions` cannot parse is
+/// malformed or truncated, not "unknown and therefore safe".
+fn is_known_image(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || bytes.starts_with(b"BM")
+        || bytes.starts_with(&[0xFF, 0xD8])
+        || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
 }
 
 /// Width and height from the image header, for the formats the viewer
@@ -111,6 +147,11 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             continue;
         }
         let marker = bytes[index + 1];
+        // Any number of 0xFF fill bytes may precede a marker.
+        if marker == 0xFF {
+            index += 1;
+            continue;
+        }
         // Standalone markers carry no length field.
         if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
             index += 2;
@@ -238,5 +279,33 @@ mod tests {
     fn unknown_headers_are_not_refused() {
         assert_eq!(limit_for_bytes(b"not an image"), None);
         assert_eq!(probe_dimensions(b""), None);
+    }
+
+    #[test]
+    fn a_malformed_known_format_is_refused_instead_of_decoded() {
+        // Recognised magic but no complete IHDR: the canvas size is unknown,
+        // so the probe must not fail open.
+        assert_eq!(
+            limit_for_bytes(b"\x89PNG\r\n\x1a\n"),
+            Some(ImageLimit::Unreadable)
+        );
+        assert_eq!(limit_for_bytes(&[0xFF, 0xD8]), Some(ImageLimit::Unreadable));
+    }
+
+    #[test]
+    fn jpeg_fill_bytes_before_a_marker_are_skipped() {
+        let (width, height) = (320u32, 200u32);
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+        bytes.extend_from_slice(&(height as u16).to_be_bytes());
+        bytes.extend_from_slice(&(width as u16).to_be_bytes());
+        bytes.extend_from_slice(&[0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
+        assert_eq!(probe_dimensions(&bytes), Some((width, height)));
+    }
+
+    #[test]
+    fn a_missing_local_file_is_refused() {
+        let path = std::env::temp_dir().join("cobdeck-image-that-does-not-exist.png");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(limit_for_path(&path), Some(ImageLimit::Unreadable));
     }
 }

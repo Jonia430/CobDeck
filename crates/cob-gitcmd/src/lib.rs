@@ -246,7 +246,13 @@ impl CommitFlags {
 }
 
 pub fn status(root: &str) -> GitCommand {
+    // Pin the path base: the UI, `diff -- <path>` and `root.join(path)` all
+    // assume paths relative to the workspace root. A user config with
+    // `status.relativePaths=false` would otherwise report repository-root
+    // paths, which `diff` cannot match from a subdirectory workspace.
     GitCommand::new(root)
+        .literal("-c")
+        .literal("status.relativePaths=true")
         .literal("status")
         .literal("--porcelain=v2")
         .literal("--branch")
@@ -315,12 +321,15 @@ pub fn show_file(
     platform: PathPlatform,
 ) -> Result<GitCommand, GitCommandError> {
     check_path(path, platform)?;
+    // `./` makes the path relative to the current directory (the workspace
+    // root) instead of the repository root. Without it, a workspace that is a
+    // subdirectory of the repository cannot read its own index or HEAD blobs.
     let spec = match revision {
         Some(revision) => {
             check_revision(revision)?;
-            format!("{revision}:{path}")
+            format!("{revision}:./{path}")
         }
-        None => format!(":{path}"),
+        None => format!(":./{path}"),
     };
     Ok(GitCommand::new(root).literal("show").data(spec))
 }
@@ -534,6 +543,8 @@ mod tests {
         assert_eq!(
             command.args(),
             vec![
+                "-c",
+                "status.relativePaths=true",
                 "status",
                 "--porcelain=v2",
                 "--branch",
@@ -542,7 +553,7 @@ mod tests {
         );
         assert_eq!(
             command.shell(quote),
-            "git -C '/srv/app' status --porcelain=v2 --branch --untracked-files=all"
+            "git -C '/srv/app' -c status.relativePaths=true status --porcelain=v2 --branch --untracked-files=all"
         );
     }
 
@@ -609,13 +620,13 @@ mod tests {
             show_file("/srv/app", Some("HEAD"), "src/a.rs", PathPlatform::Posix)
                 .unwrap()
                 .args(),
-            vec!["show", "HEAD:src/a.rs"]
+            vec!["show", "HEAD:./src/a.rs"]
         );
         assert_eq!(
             show_file("/srv/app", None, "src/a.rs", PathPlatform::Posix)
                 .unwrap()
                 .args(),
-            vec!["show", ":src/a.rs"]
+            vec!["show", ":./src/a.rs"]
         );
         assert!(show_file("/srv/app", Some("-x"), "src/a.rs", PathPlatform::Posix).is_err());
     }

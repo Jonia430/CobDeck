@@ -74,7 +74,9 @@ impl SearchPlan {
 
     fn grep_command(&self, query: &str, quote: &impl Fn(&str) -> String) -> String {
         let options = &self.options;
-        let mut flags = vec!["-R", "-I"];
+        // `-r` (not `-R`): symlinks inside the tree must not be followed, or a
+        // link can expose files outside the remote workspace root.
+        let mut flags = vec!["-r", "-I"];
         match self.mode {
             SearchMode::Files { .. } => flags.push("-l"),
             SearchMode::Matches { .. } | SearchMode::Content { .. } => flags.push("-n"),
@@ -375,6 +377,14 @@ mod tests {
             .remote_command("/srv/app", "x", quote);
         assert!(command.contains(" -l "), "{command}");
         assert!(!command.contains(MARKER), "{command}");
+    }
+
+    #[test]
+    fn remote_grep_does_not_follow_symlinks() {
+        let command = plan(SearchOptions::default(), SearchMode::Content { limit: 5 })
+            .remote_command("/srv/app", "x", quote);
+        assert!(command.contains("grep -r -I"), "{command}");
+        assert!(!command.contains("grep -R "), "{command}");
     }
 
     #[test]

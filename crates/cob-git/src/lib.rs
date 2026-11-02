@@ -405,9 +405,12 @@ fn quote_patch_path(path: &str) -> String {
 /// Append one unified-diff line. `no_newline` emits Git's marker, which is
 /// required when the content line is the file's last line and lacks a final
 /// newline; without it `git apply` rejects the patch.
-fn push_patch_line(patch: &mut String, prefix: char, text: &str, no_newline: bool) {
+fn push_patch_line(patch: &mut String, prefix: char, text: &str, no_newline: bool, crlf: bool) {
     patch.push(prefix);
     patch.push_str(text);
+    if crlf {
+        patch.push('\r');
+    }
     patch.push('\n');
     if no_newline {
         patch.push_str("\\ No newline at end of file\n");
@@ -622,7 +625,7 @@ impl FileDiff {
                     // marker, not one per side.
                     let no_newline = (old_is_last && !self.old_ends_with_newline)
                         || (new_is_last && !self.new_ends_with_newline);
-                    push_patch_line(&mut patch, ' ', text, no_newline);
+                    push_patch_line(&mut patch, ' ', text, no_newline, self.new_crlf);
                 }
                 DiffRowKind::Removed => {
                     push_patch_line(
@@ -630,6 +633,7 @@ impl FileDiff {
                         '-',
                         row.old_text.as_deref().unwrap_or(""),
                         old_is_last && !self.old_ends_with_newline,
+                        self.old_crlf,
                     );
                 }
                 DiffRowKind::Added => {
@@ -638,6 +642,7 @@ impl FileDiff {
                         '+',
                         row.new_text.as_deref().unwrap_or(""),
                         new_is_last && !self.new_ends_with_newline,
+                        self.new_crlf,
                     );
                 }
                 DiffRowKind::Modified => {
@@ -646,12 +651,14 @@ impl FileDiff {
                         '-',
                         row.old_text.as_deref().unwrap_or(""),
                         old_is_last && !self.old_ends_with_newline,
+                        self.old_crlf,
                     );
                     push_patch_line(
                         &mut patch,
                         '+',
                         row.new_text.as_deref().unwrap_or(""),
                         new_is_last && !self.new_ends_with_newline,
+                        self.new_crlf,
                     );
                 }
             }
@@ -1408,6 +1415,20 @@ impl GitRepo {
 
     /// Revert one hunk in the index, used for staged changes.
     pub fn revert_index_hunk(&self, diff: &FileDiff, hunk_index: usize) -> Result<(), GitError> {
+        // The index may have been staged again after the diff was loaded.
+        // `git apply` would reject a mismatched context, but checking here
+        // gives the user a reload message instead of a raw apply failure.
+        let current = self.read_blob(None, &diff.path)?;
+        let stale = match (&current, diff.new_exists) {
+            (RawSide::Missing, false) => false,
+            (RawSide::Data(bytes), true) => !diff.worktree_matches(bytes),
+            _ => true,
+        };
+        if stale {
+            return Err(GitError(
+                "staged content changed since the diff was loaded; reopen it".into(),
+            ));
+        }
         let patch = diff.patch_for_hunk(hunk_index)?;
         let root = self.root.to_string_lossy();
         self.run_stdin_command(&cob_gitcmd::apply(&root, true, true), &patch)
@@ -2093,7 +2114,19 @@ pub fn parse_status(output: &str, root: PathBuf) -> GitStatus {
             });
         }
     }
+    // A workspace below the repository root also sees changes above it; those
+    // paths start with `../`. They are outside this API's workspace scope and
+    // must never reach `root.join(path)`.
     status
+        .files
+        .retain(|file| is_workspace_relative(&file.path));
+    status
+}
+
+fn is_workspace_relative(path: &str) -> bool {
+    !path.is_empty()
+        && !Path::new(path).is_absolute()
+        && !path.split(['/', '\\']).any(|component| component == "..")
 }
 
 /// `git status` quotes paths with C-style escapes when they contain
@@ -2312,24 +2345,32 @@ mod tests {
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::create_dir_all(&dir).unwrap_or_else(|error| {
+            panic!("cannot create {}: {error}", dir.display());
+        });
         let run = |args: &[&str]| {
-            git_command()
+            let output = git_command()
                 .arg("-C")
                 .arg(&dir)
                 .args(args)
                 .output()
-                .ok()
-                .filter(|output| output.status.success())
+                .unwrap_or_else(|error| panic!("cannot run git {args:?}: {error}"));
+            output.status.success()
         };
-        run(&["init"]).or_else(|| run(&["init", "-b", "main"]))?;
-        run(&["config", "user.email", "test@example.com"])?;
-        run(&["config", "user.name", "Test"])?;
-        run(&["config", "core.autocrlf", "false"])?;
-        std::fs::write(dir.join("a.txt"), "one\n").ok()?;
-        run(&["add", "a.txt"])?;
-        run(&["commit", "-m", "initial"])?;
-        let repo = GitRepo::new(&dir).ok()?;
+        assert!(
+            run(&["init"]) || run(&["init", "-b", "main"]),
+            "git init failed in {}",
+            dir.display()
+        );
+        assert!(run(&["config", "user.email", "test@example.com"]));
+        assert!(run(&["config", "user.name", "Test"]));
+        assert!(run(&["config", "core.autocrlf", "false"]));
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        assert!(run(&["add", "a.txt"]));
+        assert!(run(&["commit", "-m", "initial"]));
+        let repo = GitRepo::new(&dir).unwrap_or_else(|error| {
+            panic!("cannot open {}: {error}", dir.display());
+        });
         Some((dir, repo))
     }
 
@@ -2341,20 +2382,28 @@ mod tests {
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::create_dir_all(&dir).unwrap_or_else(|error| {
+            panic!("cannot create {}: {error}", dir.display());
+        });
         let run = |args: &[&str]| {
-            git_command()
+            let output = git_command()
                 .arg("-C")
                 .arg(&dir)
                 .args(args)
                 .output()
-                .ok()
-                .filter(|output| output.status.success())
+                .unwrap_or_else(|error| panic!("cannot run git {args:?}: {error}"));
+            output.status.success()
         };
-        run(&["init"]).or_else(|| run(&["init", "-b", "main"]))?;
-        run(&["config", "user.email", "test@example.com"])?;
-        run(&["config", "user.name", "Test"])?;
-        let repo = GitRepo::new(&dir).ok()?;
+        assert!(
+            run(&["init"]) || run(&["init", "-b", "main"]),
+            "git init failed in {}",
+            dir.display()
+        );
+        assert!(run(&["config", "user.email", "test@example.com"]));
+        assert!(run(&["config", "user.name", "Test"]));
+        let repo = GitRepo::new(&dir).unwrap_or_else(|error| {
+            panic!("cannot open {}: {error}", dir.display());
+        });
         Some((dir, repo))
     }
 
@@ -3168,6 +3217,22 @@ mod tests {
     }
 
     #[test]
+    fn a_crlf_patch_keeps_carriage_returns() {
+        let diff = FileDiff::build(
+            "a.txt",
+            "a.txt",
+            false,
+            Some(b"one\r\nold\r\n"),
+            Some(b"one\r\nnew\r\n"),
+            false,
+        );
+        let patch = diff.patch_for_hunk(0).unwrap();
+        assert!(patch.contains(" one\r\n"), "{patch}");
+        assert!(patch.contains("-old\r\n"), "{patch}");
+        assert!(patch.contains("+new\r\n"), "{patch}");
+    }
+
+    #[test]
     fn patch_headers_quote_paths_git_would_misparse() {
         let diff = FileDiff::build(
             "a\"b.txt",
@@ -3273,6 +3338,64 @@ mod tests {
         let result = wait_with_timeout(child, None, Duration::from_millis(200));
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_subdirectory_workspace_keeps_paths_relative_to_the_workspace() {
+        let dir = std::env::temp_dir().join(format!(
+            "cob-git-subdir-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("crates/pkg")).unwrap();
+        let run = |args: &[&str]| {
+            git_command()
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+        };
+        run(&["init"])
+            .or_else(|| run(&["init", "-b", "main"]))
+            .unwrap();
+        run(&["config", "user.email", "test@example.com"]).unwrap();
+        run(&["config", "user.name", "Test"]).unwrap();
+        run(&["config", "core.autocrlf", "false"]).unwrap();
+        // The setting that used to make status report repository-root paths.
+        run(&["config", "status.relativePaths", "false"]).unwrap();
+        std::fs::write(dir.join("crates/pkg/a.txt"), "one\n").unwrap();
+        std::fs::write(dir.join("root.txt"), "root\n").unwrap();
+        run(&["add", "-A"]).unwrap();
+        run(&["commit", "-m", "initial"]).unwrap();
+        std::fs::write(dir.join("crates/pkg/a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("root.txt"), "root changed\n").unwrap();
+
+        let repo = GitRepo::new(dir.join("crates/pkg")).unwrap();
+        let status = repo.status().unwrap();
+        let paths: Vec<&str> = status.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, vec!["a.txt"]);
+        let diff = repo.file_diff("a.txt", None, false).unwrap();
+        assert_eq!(diff.new_lines, vec!["one".to_string(), "two".to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reverting_a_stale_index_hunk_is_refused() {
+        let Some((dir, repo)) = temp_repo("stale-index") else {
+            return;
+        };
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        let diff = repo.file_diff("a.txt", None, true).unwrap();
+        // Stage a second edit after the diff was loaded.
+        std::fs::write(dir.join("a.txt"), "one\nthree\n").unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        let error = repo.revert_index_hunk(&diff, 0).unwrap_err();
+        assert!(error.0.contains("staged content changed"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

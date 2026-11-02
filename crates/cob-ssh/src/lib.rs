@@ -20,6 +20,7 @@ use russh::keys::known_hosts;
 use russh::keys::{PrivateKeyWithHashAlg, load_secret_key, ssh_key};
 use russh::{Channel, ChannelMsg};
 use russh_sftp::client::SftpSession;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -362,16 +363,17 @@ impl SshControl {
             .exec(true, command)
             .await
             .context("failed to request remote exec")?;
-        if !input.is_empty() {
-            channel
-                .data_bytes(input.to_vec())
-                .await
-                .context("failed to write remote stdin")?;
-        }
-        channel
-            .eof()
-            .await
-            .context("failed to close remote stdin")?;
+        // Write stdin concurrently with draining the output. Writing the whole
+        // payload first deadlocks when the remote program starts emitting more
+        // than one channel window before consuming its input.
+        let mut writer = channel.make_writer();
+        let payload = input.to_vec();
+        let (write_tx, mut write_rx) = tokio::sync::oneshot::channel();
+        let write_task = tokio::spawn(async move {
+            let result = writer.write_all(&payload).await;
+            let _ = write_tx.send(result);
+        });
+        let mut stdin_closed = false;
         let mut output = ExecOutput::default();
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
@@ -380,6 +382,16 @@ impl SshControl {
                 _ = &mut deadline => {
                     output.timed_out = true;
                     break;
+                }
+                result = &mut write_rx, if !stdin_closed => {
+                    if let Ok(Err(error)) = result {
+                        return Err(anyhow::Error::new(error)).context("failed to write remote stdin");
+                    }
+                    channel
+                        .eof()
+                        .await
+                        .context("failed to close remote stdin")?;
+                    stdin_closed = true;
                 }
                 message = channel.wait() => {
                     match message {
@@ -405,6 +417,7 @@ impl SshControl {
                 }
             }
         }
+        write_task.abort();
         let _ = channel.close().await;
         Ok(output)
     }

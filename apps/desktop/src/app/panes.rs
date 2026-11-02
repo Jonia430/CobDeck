@@ -225,6 +225,10 @@ impl CobDeckApp {
             rows: 28,
             label: String::new(),
             starship: self.starship_launch(),
+            agents: Some(resolve_registry(
+                &self.settings.agents,
+                &self.settings.disabled_agents,
+            )),
             ..SessionConfig::default()
         };
         self.spawn_pane_config(window, cx, config)

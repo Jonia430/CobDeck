@@ -4485,6 +4485,12 @@ impl CobDeckApp {
                     "图片超过 3200 万像素的预览上限："
                 )
             ),
+            ImageLimit::Unreadable => self
+                .tr(
+                    "The image header could not be read, so it will not be previewed. Open it in an external program.",
+                    "无法读取图片头，已拒绝预览；请用外部程序打开。",
+                )
+                .to_string(),
         };
         div()
             .flex_1()

@@ -48,6 +48,11 @@ pub struct SessionConfig {
     /// Colours every cell is resolved with. The UI pushes theme changes later
     /// with [`SessionHandle::set_palette`].
     pub palette: cob_term::Palette,
+    /// Agent definitions already resolved from the user's settings (built-in,
+    /// custom and disabled). `None` keeps the built-in defaults; the process
+    /// watcher must see the same list as the UI or a custom agent is never
+    /// attributed and a disabled one still is.
+    pub agents: Option<Vec<cob_agent::RegistryAgent>>,
 }
 
 impl Default for SessionConfig {
@@ -63,6 +68,7 @@ impl Default for SessionConfig {
             scrollback: 10_000,
             label: String::new(),
             palette: cob_term::Palette::default(),
+            agents: None,
         }
     }
 }

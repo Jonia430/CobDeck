@@ -662,11 +662,20 @@ impl TerminalView {
             .map(|frame| frame.modes)
             .unwrap_or_default();
         if modes.mouse_reporting() {
-            if let Some(button) = event.pressed_button.and_then(translate_mouse_button) {
+            let motion = match event.pressed_button.and_then(translate_mouse_button) {
+                Some(button) => Some((button, MouseKind::Drag)),
+                // DECSET 1003 also reports motion with no button held; the
+                // encoder ignores the button for `Motion`.
+                None if modes.mouse_mode == cob_term::MouseMode::Motion => {
+                    Some((cob_term::MouseButton::Left, MouseKind::Motion))
+                }
+                None => None,
+            };
+            if let Some((button, kind)) = motion {
                 if let Some((row, col)) = self.cell_at(event.position, window) {
                     if let Some(bytes) = encode_mouse(
                         button,
-                        MouseKind::Drag,
+                        kind,
                         col as u16,
                         row as u16,
                         translate_modifiers(event.modifiers),
