@@ -724,25 +724,7 @@ impl CobDeckApp {
                         div()
                             .text_xs()
                             .text_color(rgba(theme::muted()))
-                            .child(self.tr(
-                                "Trust a new host key (appended to ~/.ssh/known_hosts)",
-                                "信任新主机密钥（追加到 ~/.ssh/known_hosts）",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(theme::faint()))
-                            .child(match self.settings.language {
-                                Language::En => format!(
-                                    "If ~/.ssh/known_hosts is read-only or blocked, the key is saved in {}'s state folder instead.",
-                                    cob_brand::NAME
-                                ),
-                                Language::Zh => format!(
-                                    "如果 ~/.ssh/known_hosts 只读或被拦截，密钥会改存到 {} 的状态目录。",
-                                    cob_brand::NAME
-                                ),
-                            }),
+                            .child(self.tr("Trust a new host key", "信任新主机密钥")),
                     ),
             )
             .when(error.is_some(), |this| {
