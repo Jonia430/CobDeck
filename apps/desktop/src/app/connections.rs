@@ -526,118 +526,10 @@ impl CobDeckApp {
             .into_any_element()
     }
 
-    /// Saved sessions, the encrypted-password hint and the remember toggle.
-    pub(crate) fn ssh_saved_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        // Sorted and cached by `Connections`: this section is rebuilt on every
-        // frame while it is open.
-        let sessions = self.connections.sorted_sessions();
-        let mut rows = Vec::with_capacity(sessions.len());
-        for (index, row) in sessions.iter().enumerate() {
-            let session = &row.session;
-            let sessions_for_click = sessions.clone();
-            let sessions_for_edit = sessions.clone();
-            let sessions_for_delete = sessions.clone();
-            let row_id = session.id.clone();
-            let auth_label = if session.is_key() {
-                self.tr("private key", "私钥").to_string()
-            } else if session.has_secret() {
-                self.tr("password saved", "已保存密码").to_string()
-            } else {
-                self.tr("no saved password", "未保存密码").to_string()
-            };
-            rows.push(
-                div()
-                    .id(SharedString::from(format!("saved-ssh-{row_id}")))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(theme::hover())))
-                    // A plain click on the row is "use this profile now".
-                    // Only the pencil opens the form for editing.
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.connect_saved_session(
-                            sessions_for_click[index].session.clone(),
-                            window,
-                            cx,
-                        );
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(rgba(theme::text_secondary()))
-                                    .child(row.label.clone()),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(rgba(theme::dim()))
-                                    .child(auth_label),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("edit-saved-ssh-{row_id}")))
-                            .px_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(rgba(theme::muted()))
-                            .cursor_pointer()
-                            .hover(|style| {
-                                style
-                                    .bg(rgba(theme::hover()))
-                                    .text_color(rgba(theme::text()))
-                            })
-                            .on_click(cx.listener(move |this, _event, window, cx| {
-                                cx.stop_propagation();
-                                this.edit_saved_ssh(
-                                    sessions_for_edit[index].session.clone(),
-                                    window,
-                                    cx,
-                                );
-                            }))
-                            // Mirrored pencil (tip to the lower left), the
-                            // conventional edit icon; U+270E points the other
-                            // way and reads as reversed.
-                            .child("🖉"),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("delete-saved-ssh-{row_id}")))
-                            .px_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(rgba(theme::muted()))
-                            .cursor_pointer()
-                            .hover(|style| {
-                                style
-                                    .bg(rgba(theme::danger_bg()))
-                                    .text_color(rgba(theme::danger()))
-                            })
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.request_delete_saved_ssh(
-                                    sessions_for_delete[index].session.clone(),
-                                    cx,
-                                );
-                            }))
-                            .child("×"),
-                    )
-                    .into_any_element(),
-            );
-        }
-
+    /// "Save this session" toggle shown in the SSH form. Saved profiles are
+    /// listed by the host picker before the form opens, so the form itself
+    /// stays a pure connect form.
+    pub(crate) fn ssh_remember_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
         let can_remember = cob_secret::is_available();
         let remember = self.settings.remember_ssh_sessions;
         let remember_label = if can_remember {
@@ -651,51 +543,32 @@ impl CobDeckApp {
                 "保存此会话（此平台无法加密密码）",
             )
         };
-
-        let mut section = div().flex().flex_col().gap_2();
-        if !rows.is_empty() {
-            section = section
-                .child(field_label_string(self.tr("SAVED SESSIONS", "已保存会话")))
-                .child(
-                    div()
-                        .id("saved-ssh-list")
-                        .max_h(px(126.0))
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .children(rows),
-                );
-        }
-        section
+        div()
+            .id("remember-ssh")
+            .flex()
+            .items_center()
+            .gap_2()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.settings.remember_ssh_sessions = !this.settings.remember_ssh_sessions;
+                this.save_settings();
+                cx.notify();
+            }))
             .child(
                 div()
-                    .id("remember-ssh")
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.settings.remember_ssh_sessions = !this.settings.remember_ssh_sessions;
-                        this.save_settings();
-                        cx.notify();
+                    .text_sm()
+                    .text_color(rgba(if remember {
+                        theme::accent()
+                    } else {
+                        theme::muted()
                     }))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgba(if remember {
-                                theme::accent()
-                            } else {
-                                theme::muted()
-                            }))
-                            .child(if remember { "[x]" } else { "[ ]" }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(theme::muted()))
-                            .child(remember_label),
-                    ),
+                    .child(if remember { "[x]" } else { "[ ]" }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(remember_label),
             )
             .into_any_element()
     }

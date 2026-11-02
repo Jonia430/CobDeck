@@ -196,6 +196,10 @@ impl CobDeckApp {
             known_hosts_fallback_path: Some(self.known_hosts_fallback.clone()),
         };
         let config_for_save = config.clone();
+        let log_target = format!(
+            "{}@{}:{}",
+            config_for_save.user, config_for_save.host, config_for_save.port
+        );
         self.ssh.busy = true;
         self.ssh.error = None;
         let generation = self.ssh.generation;
@@ -237,8 +241,12 @@ impl CobDeckApp {
                 return;
             }
             let session = match result {
-                Ok(session) => session,
+                Ok(session) => {
+                    log::info!("SSH connection to {log_target} established");
+                    session
+                }
                 Err(error) => {
+                    log::warn!("SSH connection to {log_target} failed: {error}");
                     let _ = this.update(cx, |this, cx| {
                         this.ssh.busy = false;
                         this.ssh.error = Some(error);
@@ -535,7 +543,6 @@ impl CobDeckApp {
         let trust_new = self.ssh.trust_new;
         let busy = self.ssh.busy;
         let error = self.ssh.error.clone();
-        let saved_section = self.ssh_saved_section(cx);
         let password_hint = self.ssh_password_hint(cx);
 
         let auth_field = if use_agent {
@@ -615,7 +622,7 @@ impl CobDeckApp {
                         "连接后会为该主机打开独立的远程窗口，本地与远程窗格不会混在一起。",
                     )),
             )
-            .child(saved_section)
+            .child(self.ssh_remember_toggle(cx))
             .child(
                 div()
                     .flex()
