@@ -16,6 +16,9 @@ use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px,
 
 const DEFAULT_WINDOW_WIDTH: f32 = 1600.0;
 const DEFAULT_WINDOW_HEIGHT: f32 = 900.0;
+/// First-run window: 70% of the display in each direction is about half the
+/// screen area, close to what WindTerm opens with.
+const DEFAULT_WINDOW_FRACTION: f32 = 0.7;
 const MIN_WINDOW_WIDTH: f32 = 760.0;
 const MIN_WINDOW_HEIGHT: f32 = 480.0;
 /// Keep the window clear of the taskbar and the screen edges. Both are
@@ -52,6 +55,15 @@ fn initial_window_size(
         min_width,
         min_height,
     }
+}
+
+/// Preferred window size when there is no saved one: large enough to be a
+/// workbench without filling the screen.
+pub(crate) fn default_window_size(display_width: f32, display_height: f32) -> (f32, f32) {
+    (
+        DEFAULT_WINDOW_WIDTH.max(display_width * DEFAULT_WINDOW_FRACTION),
+        DEFAULT_WINDOW_HEIGHT.max(display_height * DEFAULT_WINDOW_FRACTION),
+    )
 }
 
 /// First writable location for a runtime file. Prefers the per-user data
@@ -133,17 +145,24 @@ fn main() {
     gpui::Application::new().run(|cx| {
         fonts::install(cx);
         let state_path = app::default_state_path();
-        let settings =
-            cob_config::AppSettings::load_or_default(&cob_config::settings_path(&state_path));
-        let width = settings.window_width.unwrap_or(DEFAULT_WINDOW_WIDTH);
-        let height = settings.window_height.unwrap_or(DEFAULT_WINDOW_HEIGHT);
+        let settings_path = cob_config::settings_path(&state_path);
+        let mut settings = cob_config::AppSettings::load_or_default(&settings_path);
         let display = Bounds::maximized(None, cx);
-        let fitted = initial_window_size(
-            width,
-            height,
-            f32::from(display.size.width),
-            f32::from(display.size.height),
-        );
+        let display_width = f32::from(display.size.width);
+        let display_height = f32::from(display.size.height);
+        // The previous build saved the size of a much smaller window. Drop it
+        // once so this default change is visible without deleting settings.
+        if !settings.window_size_seeded {
+            settings.window_size_seeded = true;
+            settings.window_width = None;
+            settings.window_height = None;
+            let _ = settings.save(&settings_path);
+        }
+        let (width, height) = match (settings.window_width, settings.window_height) {
+            (Some(width), Some(height)) => (width, height),
+            _ => default_window_size(display_width, display_height),
+        };
+        let fitted = initial_window_size(width, height, display_width, display_height);
         let bounds = Bounds::centered(None, size(px(fitted.width), px(fitted.height)), cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
@@ -208,6 +227,14 @@ fn enable_dpi_awareness() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_window_is_about_half_the_screen_area() {
+        // 70% of each dimension is ~49% of the area.
+        assert_eq!(default_window_size(3840.0, 2160.0), (2688.0, 1512.0));
+        // Small displays keep the old minimum instead of shrinking further.
+        assert_eq!(default_window_size(1280.0, 720.0), (1600.0, 900.0));
+    }
 
     #[test]
     fn default_window_fits_1080p_at_125_percent_scaling() {

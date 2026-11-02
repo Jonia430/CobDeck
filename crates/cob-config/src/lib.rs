@@ -542,6 +542,11 @@ pub struct AppSettings {
     pub window_width: Option<f32>,
     #[serde(default)]
     pub window_height: Option<f32>,
+    /// One-time migration: the first run after the default window was made
+    /// larger ignores the size saved by the previous build, so that change is
+    /// visible without deleting `settings.json`.
+    #[serde(default)]
+    pub window_size_seeded: bool,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
     #[serde(default = "default_editor_width")]
@@ -594,6 +599,7 @@ impl Default for AppSettings {
             shortcuts: default_shortcuts(),
             window_width: None,
             window_height: None,
+            window_size_seeded: false,
             sidebar_width: default_sidebar_width(),
             editor_width: default_editor_width(),
             dock_width: default_dock_width(),
