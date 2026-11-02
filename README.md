@@ -197,12 +197,12 @@ cargo run -p cobdeck
 - 标签/窗格标题双击或右键菜单重命名；右键菜单还提供关闭标签、分屏和关闭窗格；
 - 前缀键 `Ctrl+B`：`%` 左右分屏、`"` 上下分屏、`x` 关闭窗格、`c` 新 tab、`n`/`p` 切换 tab、方向键切换窗格；终端聚焦时前缀改为 `Ctrl+Alt+B`（`Ctrl+B` 留给 shell 的光标左移）；`Ctrl+Shift+B` 折叠侧栏；前缀会显示在底部状态栏，1.8 秒后自动取消；
 - 点击底部状态栏左侧 **⇄ SSH** 先打开远程主机快速选择（已保存主机 / `Connect to Host…`；远程窗口内还有 **打开本地窗口…**）。选择已保存且凭据可用的主机会直接重连，否则进入表单补密码：
-  - 用户名默认 **`root`**（可改成任意用户，或从已保存会话带入）；Password 或 Private key（支持 `~/.SSH/id_ed25519` 等路径，可带 passphrase）；
+  - 用户名默认 **`root`**（可改成任意用户，或从已保存会话带入）；认证方式为 Password、Private key（支持 `~/.SSH/id_ed25519` 等路径，可带 passphrase）或 SSH Agent（使用 OpenSSH agent 中已加载的密钥，Windows 上可回退 Pageant；不保存密码）；
   - `known_hosts` 里的 host key 会正常校验；
   - 第一次连接未知主机时，需要勾选 **Trust a new host key**，才会追加到 `~/.SSH/known_hosts`；key 变化永远拒绝；如果 `known_hosts` 不可写（只读配置、杀毒软件/受控文件夹访问、文件被占用），密钥会改写到应用状态目录下的 `known_hosts`（与 `settings.json` 同级），下次连接直接命中，不再反复询问；两个位置都不可写时本次会话仍按已信任的 key 连接，并在界面上提示"未能保存"；
   - 表单顶部和远程主机快速选择里列出 **已保存会话**（`ssh-sessions.json`），点击会话行即用保存的配置直接连接（不会先弹出配置表单；连接失败时才打开表单显示错误；没有保存密码/私钥的会话会打开表单定位到密码框）；会话行末尾的 `(ip)` 是最近一次连接解析到的对端地址；`🖉` 打开表单编辑该会话（密码/口令留空保留原值，输入新值则替换；改主机/用户/端口会把配置移到新身份），`×` 删除该已保存会话，点击后还有一次确认（密码/口令密文会一并删除，私钥文件本身不动）；
   - 勾选 **保存此会话（密码加密）** 后，连接成功才会写入；密码 / 私钥 passphrase 用 Windows DPAPI 按当前用户和机器加密，文件里只有密文，界面也不会回显已保存的密码；密码输入框留空时自动使用已保存的密码；取消勾选后新连接不再保存密码，但已有会话仍可从列表删除；
-  - SSH Agent 认证暂未接入。
+  - SSH Agent 认证已接入：Unix 读取 `SSH_AUTH_SOCK`，Windows 先连 OpenSSH 的 `\\.\pipe\openssh-ssh-agent`，不可用时回退 Pageant；依次尝试 agent 里的全部身份。密码服务器如果只提供 keyboard-interactive（PAM 常见），会用同一密码自动应答；需要一次性验证码的交互仍没有独立输入界面。`~/.ssh/config` 的 Host 别名暂不解析。
 - 终端支持滚轮回看 scrollback、鼠标拖选后松开自动复制到剪贴板（复制后自动取消高亮）、右键单击直接粘贴（TUI 声明鼠标模式时右键/拖动会转成 xterm 鼠标序列发送给程序）；无选区时 `Ctrl+Shift+C` 复制整个可见区域；粘贴在 Windows/Linux 上用 `Ctrl+V`，macOS 用 `Cmd+V`（`Ctrl+Shift+V` / `Shift+Insert` 在所有平台都始终粘贴）；`Ctrl+V` 采用保守规则：shell 提示符下和 claude/codex 等行内 TUI 里直接粘贴，进入全屏程序（vim、less、nano、emacs、tmux 等切换了备用屏幕）时 `Ctrl+V` 交还给程序自己（vim 的块选择等），要粘贴仍用 `Ctrl+Shift+V` / `Shift+Insert` 或右键；`Ctrl+F` 打开可见区域搜索，Enter/Shift+Enter 跳转；`Ctrl+点击` 打开输出中的 http(s) 链接；
 - 终端聚焦时把裸 `Ctrl+字母` 交给 shell（Windows/Linux 上 shell 提示符下的 `Ctrl+V` 例外，用作粘贴；全屏程序里仍原样交给程序），Linux/readline 键位可用：`Ctrl+A` 行首、`Ctrl+E` 行尾、`Ctrl+U` 清空到行首、`Ctrl+K` 清空到行尾、`Ctrl+W` 删除前一个词、`Ctrl+Y` 粘贴（yank）、`Ctrl+P/N` 历史、`Ctrl+R` 反向搜索等；本地 PowerShell 会自动启用 PSReadLine 的 Emacs 模式（默认历史文件不可写时自动改存到应用状态目录/TEMP，避免受限启动下每个命令都报历史文件错误）。命令面板默认就是 `Ctrl+Shift+P`（不用裸 `Ctrl+字母`，因此终端聚焦时也能打开；快捷键可在设置里改，这组组合键始终可用）；
 - shell 输入行支持鼠标定位与连续按键：在光标所在行单击（不拖动）会把 shell 自己的光标移到点击处，字符左半格落在字符前、右半格落在字符后，中文/emoji 等宽字符按一个字计算，点击输入行右侧空白则到行尾；焦点不在该窗格时的第一次点击只负责聚焦，全屏程序、声明了鼠标上报的 TUI、向上翻看 scrollback 时不会发送光标移动。按住 `Backspace`、`Delete`、方向键等会按系统键重复率连续生效（文本编辑器同理）。`Ctrl+←` / `Ctrl+→` 按词移动光标，空格和标点都是分词边界（和 cmd / Emacs 一致），按住可连续跳词：本地 PowerShell 由 PSReadLine 绑定，bash/zsh 使用标准 xterm 序列，SSH 到 Linux 时同样可用；中文/emoji 按单元格网格绘制，宽字符不会再把光标和文字挤开；
@@ -244,7 +244,7 @@ cargo test --workspace
 - IME 预编辑在当前 GPUI 版本不可用；编辑器鼠标选择/Shift 选择仍较基础；
 - 远程窗口会在启动时自动重连上次的主机并打开上次 active 的 workspace，但远程 tab/分屏布局不会逐窗格恢复：每个远程 workspace 启动时打开一个新的 Shell tab，其余 tab 需手动新建；远程编辑器也不跨启动恢复；
 - 密码加密目前只在 Windows 上使用 DPAPI；其他平台会保存会话但不会保存密码/passphrase，需要重新输入；
-- SSH Agent 认证、ProxyJump、known_hosts 可视化管理还没有；
+- ProxyJump、known_hosts 可视化管理、`~/.ssh/config` 解析还没有；SSH Agent 已支持（OpenSSH agent / Pageant），keyboard-interactive 目前用同一密码自动应答，一次性验证码仍需单独输入界面；
 - Agent 状态屏幕清单目前覆盖 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp，其他 agent 使用通用启发式；不做 token 消耗/工具调用历史（已确认的产品取舍）；
 - Agent 归属：本地 pane 按 shell 的后代进程识别（Windows ConPTY 没有 Unix 前台进程组，采用与 Herdr Windows 版相同的后代扫描，无法区分同 shell 下的旧 agent 进程）；SSH pane 每 2 秒通过 exec 通道在 `sh -c` 中执行 `echo $$` + `ps`，向上找到连接 sshd 作为根枚举进程（fish 登录 shell 同样可用），探测失败时保持现有状态且不回退到输入命令；主机需提供 `sh` 与可用的 `ps`，且依赖 sshd 每通道 fork 的常见布局，不满足时该 pane 暂时没有 Agent 归属；macOS 本地暂未做进程枚举，本地 pane 不显示 Agent（SSH pane 不受影响）；在本地 pane 里手动 `ssh` / `wsl` / `docker exec` 进入另一层环境后启动的 Agent 不在宿主进程树里，也不会显示（远程场景请用 CobDeck 的 SSH pane）；
 - 终端搜索只覆盖可见屏幕，不跨 scrollback；

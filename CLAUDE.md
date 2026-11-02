@@ -101,7 +101,7 @@ When adding a feature, put testable logic in the relevant crate and keep `apps/d
 
 ### SSH and remote windows
 
-`cob-ssh::connect` verifies `~/.ssh/known_hosts` (unknown hosts require explicit `accept_unknown_host_key`; changed keys are always rejected), authenticates by password or private key, then requests a PTY + shell on one channel. `SshControl` opens independent exec/SFTP channels on the same connection for remote files, Git, search and agent discovery. All channels must be drained: russh's per-channel queue is bounded.
+`cob-ssh::connect` verifies `~/.ssh/known_hosts` (unknown hosts require explicit `accept_unknown_host_key`; changed keys are always rejected), authenticates by password, private key or the platform SSH agent (OpenSSH agent / Pageant), with a keyboard-interactive fallback that reuses the password, then requests a PTY + shell on one channel. `SshControl` opens independent exec/SFTP channels on the same connection for remote files, Git, search and agent discovery. All channels must be drained: russh's per-channel queue is bounded.
 
 A successful connection does **not** add an SSH pane to the current local workspace. `app/remote.rs` calls `App::open_window` and creates a `RemoteWindow`:
 

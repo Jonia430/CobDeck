@@ -16,6 +16,8 @@ use cob_agent::{
 };
 use cob_session::{SessionHandle, spawn_stream};
 use russh::client::{self, Handle};
+use russh::keys::agent::AgentIdentity;
+use russh::keys::agent::client::{AgentClient, AgentStream};
 use russh::keys::known_hosts;
 use russh::keys::{PrivateKeyWithHashAlg, load_secret_key, ssh_key};
 use russh::{Channel, ChannelMsg};
@@ -32,6 +34,9 @@ pub enum SshAuth {
         path: PathBuf,
         passphrase: Option<String>,
     },
+    /// Delegate signing to a running OpenSSH agent (Pageant is used as a
+    /// Windows fallback when the OpenSSH named pipe is absent).
+    Agent,
 }
 
 impl fmt::Debug for SshAuth {
@@ -43,6 +48,7 @@ impl fmt::Debug for SshAuth {
                 .field("path", path)
                 .field("passphrase", &passphrase.as_ref().map(|_| "***"))
                 .finish(),
+            Self::Agent => f.write_str("Agent"),
         }
     }
 }
@@ -683,7 +689,13 @@ async fn authenticate(
                 .await
                 .context("password authentication failed")?;
             if !result.success() {
-                bail!("Authentication failed for {}@{}", config.user, config.host);
+                // PAM-backed servers commonly advertise keyboard-interactive
+                // instead of the plain password method. The same secret is the
+                // only input this flow can supply without another UI round.
+                match keyboard_interactive(session, &config.user, password).await {
+                    Ok(true) => return Ok(()),
+                    _ => bail!("Authentication failed for {}@{}", config.user, config.host),
+                }
             }
         }
         SshAuth::Key { path, passphrase } => {
@@ -709,8 +721,120 @@ async fn authenticate(
                 );
             }
         }
+        SshAuth::Agent => {
+            let mut agent = connect_agent().await?;
+            authenticate_with_agent(session, config, &mut agent).await?;
+        }
     }
     Ok(())
+}
+
+/// Connect to the platform's OpenSSH agent.
+#[cfg(unix)]
+async fn connect_agent() -> anyhow::Result<AgentClient<impl AgentStream + Send + Unpin>> {
+    AgentClient::connect_env()
+        .await
+        .context("no SSH agent: SSH_AUTH_SOCK is unset or unreachable")
+}
+
+/// Connect to OpenSSH's Windows named pipe, falling back to Pageant.
+#[cfg(windows)]
+async fn connect_agent() -> anyhow::Result<AgentClient<Box<dyn AgentStream + Send + Unpin>>> {
+    const OPENSSH_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
+    match AgentClient::connect_named_pipe(OPENSSH_PIPE).await {
+        Ok(client) => Ok(client.dynamic()),
+        Err(pipe_error) => AgentClient::connect_pageant()
+            .await
+            .map(|client| client.dynamic())
+            .with_context(|| {
+                format!(
+                    "no SSH agent: {OPENSSH_PIPE} unavailable ({pipe_error}) and Pageant is not running"
+                )
+            }),
+    }
+}
+
+/// Try every identity the agent holds. Identity order is the agent's, and the
+/// first accepted key wins, matching OpenSSH's behaviour.
+async fn authenticate_with_agent<S: AgentStream + Send + Unpin>(
+    session: &mut Handle<ClientHandler>,
+    config: &SshConfig,
+    agent: &mut AgentClient<S>,
+) -> anyhow::Result<()> {
+    let identities = agent
+        .request_identities()
+        .await
+        .context("SSH agent did not return its identities")?;
+    if identities.is_empty() {
+        bail!(
+            "SSH agent has no identities for {}@{}",
+            config.user,
+            config.host
+        );
+    }
+    let hash = session
+        .best_supported_rsa_hash()
+        .await
+        .context("failed to query RSA hash support")?
+        .flatten();
+    for identity in identities {
+        let result = match &identity {
+            AgentIdentity::PublicKey { key, .. } => {
+                session
+                    .authenticate_publickey_with(&config.user, key.clone(), hash, agent)
+                    .await
+            }
+            AgentIdentity::Certificate { certificate, .. } => {
+                session
+                    .authenticate_certificate_with(&config.user, certificate.clone(), hash, agent)
+                    .await
+            }
+        };
+        match result {
+            Ok(result) if result.success() => return Ok(()),
+            Ok(_) => continue,
+            Err(error) => return Err(error).context("SSH agent authentication failed"),
+        }
+    }
+    bail!(
+        "SSH agent identities were rejected for {}@{}",
+        config.user,
+        config.host
+    )
+}
+
+/// Respond to keyboard-interactive prompts with `password`. Servers that ask
+/// for a one-time code still need a dedicated prompt UI; this covers the much
+/// more common PAM password flow.
+async fn keyboard_interactive(
+    session: &mut Handle<ClientHandler>,
+    user: &str,
+    password: &str,
+) -> anyhow::Result<bool> {
+    use russh::client::KeyboardInteractiveAuthResponse as Response;
+    let mut response = session
+        .authenticate_keyboard_interactive_start(user, None::<String>)
+        .await
+        .context("keyboard-interactive authentication failed")?;
+    // A server may send several info requests; cap the exchange so a broken
+    // peer cannot loop forever.
+    for _ in 0..8 {
+        match response {
+            Response::Success => return Ok(true),
+            Response::Failure { .. } => return Ok(false),
+            Response::InfoRequest { prompts, .. } => {
+                let replies = prompts
+                    .iter()
+                    .map(|_| password.to_string())
+                    .collect::<Vec<_>>();
+                response = session
+                    .authenticate_keyboard_interactive_respond(replies)
+                    .await
+                    .context("keyboard-interactive response failed")?;
+            }
+        }
+    }
+    Ok(false)
 }
 
 async fn run_channel(
@@ -798,6 +922,18 @@ fn parse_shell_cwd_output(output: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_missing_agent_is_reported_as_such() {
+        // If the developer machine happens to have an agent, there is nothing
+        // to assert; the error path is what this test covers.
+        if let Err(error) = connect_agent().await {
+            assert!(
+                format!("{error:#}").to_lowercase().contains("agent"),
+                "{error:#}"
+            );
+        }
+    }
 
     #[test]
     fn shell_cwd_accepts_readlink_lsof_and_pwdx() {

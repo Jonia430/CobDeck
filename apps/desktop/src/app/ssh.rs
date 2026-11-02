@@ -133,9 +133,12 @@ impl CobDeckApp {
             return;
         }
 
+        let use_agent = self.ssh.use_agent;
         let typed_secret = self.ssh.password.read(cx).value().to_string();
-        let saved_secret = if typed_secret.is_empty() {
-            match self.saved_secret_for_form(&host, port, &user, self.ssh.use_key) {
+        let saved_secret = if use_agent || !typed_secret.is_empty() {
+            None
+        } else {
+            match self.saved_secret_for_form(&host, port, &user, self.ssh.use_key, use_agent) {
                 Ok(secret) => secret,
                 Err(error) => {
                     self.ssh.error = Some(format!("{error}. Enter the password again."));
@@ -143,8 +146,6 @@ impl CobDeckApp {
                     return;
                 }
             }
-        } else {
-            None
         };
         let secret = if typed_secret.is_empty() {
             saved_secret.unwrap_or_default()
@@ -155,8 +156,8 @@ impl CobDeckApp {
         // editing host/user/port away from the saved identity: the lookup no
         // longer matches, and connecting anyway either fails obscurely or
         // stores a profile with no secret. Key auth keeps allowing an empty
-        // passphrase for unencrypted keys.
-        if !self.ssh.use_key && secret.is_empty() {
+        // passphrase for unencrypted keys, and the agent supplies its own.
+        if !self.ssh.use_key && !use_agent && secret.is_empty() {
             self.ssh.error = Some(
                 self.tr("Enter the password for this host.", "请输入该主机的密码。")
                     .to_string(),
@@ -165,7 +166,9 @@ impl CobDeckApp {
             return;
         }
 
-        let auth = if self.ssh.use_key {
+        let auth = if use_agent {
+            SshAuth::Agent
+        } else if self.ssh.use_key {
             let raw = self.ssh.key_path.read(cx).value().trim().to_string();
             let path = if raw.is_empty() {
                 default_key_path()
@@ -528,13 +531,30 @@ impl CobDeckApp {
         let password = self.ssh.password.clone();
         let key_path = self.ssh.key_path.clone();
         let use_key = self.ssh.use_key;
+        let use_agent = self.ssh.use_agent;
         let trust_new = self.ssh.trust_new;
         let busy = self.ssh.busy;
         let error = self.ssh.error.clone();
         let saved_section = self.ssh_saved_section(cx);
         let password_hint = self.ssh_password_hint(cx);
 
-        let auth_field = if use_key {
+        let auth_field = if use_agent {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(field_label_string(self.tr("SSH AGENT", "SSH AGENT")))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(theme::faint()))
+                        .child(self.tr(
+                            "Uses the keys already loaded in OpenSSH's agent (or Pageant on Windows). No password is stored.",
+                            "使用 OpenSSH agent（Windows 上可回退 Pageant）中已加载的密钥；不会保存密码。",
+                        )),
+                )
+                .into_any_element()
+        } else if use_key {
             div()
                 .flex()
                 .flex_col()
@@ -633,9 +653,10 @@ impl CobDeckApp {
                     .gap_1()
                     .child(seg_button(
                         self.tr("Password", "密码"),
-                        !use_key,
+                        !use_key && !use_agent,
                         cx.listener(|this, _event, _window, cx| {
                             this.ssh.use_key = false;
+                            this.ssh.use_agent = false;
                             cx.notify();
                         }),
                     ))
@@ -644,6 +665,16 @@ impl CobDeckApp {
                         use_key,
                         cx.listener(|this, _event, _window, cx| {
                             this.ssh.use_key = true;
+                            this.ssh.use_agent = false;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(seg_button(
+                        self.tr("SSH agent", "SSH Agent"),
+                        use_agent,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.ssh.use_key = false;
+                            this.ssh.use_agent = true;
                             cx.notify();
                         }),
                     )),

@@ -296,6 +296,7 @@ impl CobDeckApp {
                 };
                 SshAuth::Password(secret)
             }
+            SavedAuth::Agent => SshAuth::Agent,
         };
         let config = SshConfig {
             host: saved.host.clone(),

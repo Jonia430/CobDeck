@@ -268,10 +268,14 @@ impl SavedSession {
         matches!(self.auth, SavedAuth::Key { .. })
     }
 
+    pub fn is_agent(&self) -> bool {
+        matches!(self.auth, SavedAuth::Agent)
+    }
+
     pub fn key_path(&self) -> Option<&Path> {
         match &self.auth {
             SavedAuth::Key { path, .. } => Some(path),
-            SavedAuth::Password { .. } => None,
+            SavedAuth::Password { .. } | SavedAuth::Agent => None,
         }
     }
 
@@ -280,6 +284,7 @@ impl SavedSession {
         match &self.auth {
             SavedAuth::Password { secret } => secret.is_some(),
             SavedAuth::Key { passphrase, .. } => passphrase.is_some(),
+            SavedAuth::Agent => false,
         }
     }
 
@@ -318,6 +323,8 @@ pub enum SavedAuth {
         #[serde(default)]
         passphrase: Option<cob_secret::Ciphertext>,
     },
+    /// Signing is delegated to the platform's running SSH agent.
+    Agent,
 }
 
 impl SavedAuth {
@@ -330,6 +337,10 @@ impl SavedAuth {
             path,
             passphrase: None,
         }
+    }
+
+    pub fn agent() -> Self {
+        Self::Agent
     }
 }
 
@@ -345,6 +356,7 @@ impl fmt::Debug for SavedAuth {
                 .field("path", path)
                 .field("passphrase", &passphrase.as_ref().map(|_| "***"))
                 .finish(),
+            Self::Agent => f.write_str("Agent"),
         }
     }
 }
@@ -437,6 +449,7 @@ impl SavedSessions {
                 (&existing.auth, &auth),
                 (SavedAuth::Password { .. }, SavedAuth::Password { .. })
                     | (SavedAuth::Key { .. }, SavedAuth::Key { .. })
+                    | (SavedAuth::Agent, SavedAuth::Agent)
             );
             if same_method {
                 if let (
@@ -495,6 +508,7 @@ impl SavedSessions {
         match &mut session.auth {
             SavedAuth::Password { secret } => *secret = Some(encrypted),
             SavedAuth::Key { passphrase, .. } => *passphrase = Some(encrypted),
+            SavedAuth::Agent => return Ok(()),
         }
         session.updated_at = now_secs();
         Ok(())
@@ -509,6 +523,7 @@ impl SavedSessions {
         match &mut session.auth {
             SavedAuth::Password { secret } => *secret = None,
             SavedAuth::Key { passphrase, .. } => *passphrase = None,
+            SavedAuth::Agent => {}
         }
         Ok(())
     }
@@ -519,6 +534,7 @@ impl SavedSessions {
         let encrypted = match &session.auth {
             SavedAuth::Password { secret } => secret.as_ref(),
             SavedAuth::Key { passphrase, .. } => passphrase.as_ref(),
+            SavedAuth::Agent => None,
         };
         match encrypted {
             Some(value) => Ok(Some(cob_secret::unprotect(value)?)),
@@ -804,6 +820,22 @@ mod tests {
         assert_eq!(session.display_label(), "dev@example.com");
         session.port = 2200;
         assert_eq!(session.display_label(), "dev@example.com:2200");
+    }
+
+    #[test]
+    fn agent_auth_round_trips_without_a_secret() {
+        let json = serde_json::to_value(SavedAuth::agent()).unwrap();
+        assert_eq!(json["kind"], "agent");
+        let restored: SavedAuth = serde_json::from_value(json).unwrap();
+        assert!(matches!(restored, SavedAuth::Agent));
+
+        let mut store = SavedSessions::default();
+        let id = store.upsert("host", 22, "user", false, None, SavedAuth::agent());
+        let session = store.get(&id).unwrap();
+        assert!(session.is_agent());
+        assert!(!session.is_key());
+        assert!(!session.has_secret());
+        assert!(store.secret(&id).unwrap().is_none());
     }
 
     #[test]

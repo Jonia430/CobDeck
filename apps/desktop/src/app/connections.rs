@@ -142,6 +142,7 @@ impl Connections {
         let auth = match &config.auth {
             SshAuth::Password(_) => SavedAuth::password(),
             SshAuth::Key { path, .. } => SavedAuth::key(path.clone()),
+            SshAuth::Agent => SavedAuth::agent(),
         };
         let id = self.saved.upsert(
             &config.host,
@@ -271,6 +272,7 @@ impl CobDeckApp {
                     None => {
                         self.fill_ssh_account(&user, &host, port, cx);
                         self.ssh.use_key = false;
+                        self.ssh.use_agent = false;
                         self.ssh.trust_new = false;
                     }
                 }
@@ -282,7 +284,7 @@ impl CobDeckApp {
 
                 let can_reconnect = saved
                     .as_ref()
-                    .is_some_and(|saved| saved.is_key() || saved.has_secret());
+                    .is_some_and(|saved| saved.is_key() || saved.is_agent() || saved.has_secret());
                 if can_reconnect {
                     self.connect_ssh(cx);
                 } else {
@@ -306,12 +308,18 @@ impl CobDeckApp {
         match &saved.auth {
             SavedAuth::Key { path, .. } => {
                 self.ssh.use_key = true;
+                self.ssh.use_agent = false;
                 self.ssh.key_path.update(cx, |field, cx| {
                     field.set_value(display_path(path), cx);
                 });
             }
             SavedAuth::Password { .. } => {
                 self.ssh.use_key = false;
+                self.ssh.use_agent = false;
+            }
+            SavedAuth::Agent => {
+                self.ssh.use_key = false;
+                self.ssh.use_agent = true;
             }
         }
         self.ssh.trust_new = saved.accept_unknown_host_key;
@@ -338,7 +346,10 @@ impl CobDeckApp {
     }
 
     pub(crate) fn focus_ssh_secret(&self, window: &mut Window, cx: &Context<Self>) {
-        let field = if self.ssh.use_key {
+        // The agent supplies its own key; there is no secret field to focus.
+        let field = if self.ssh.use_agent {
+            self.ssh.host.clone()
+        } else if self.ssh.use_key {
             self.ssh.key_path.clone()
         } else {
             self.ssh.password.clone()
@@ -367,11 +378,12 @@ impl CobDeckApp {
         port: u16,
         user: &str,
         use_key: bool,
+        use_agent: bool,
     ) -> Result<Option<String>, String> {
         let Some(saved) = self.connections.find_saved(host, port, user) else {
             return Ok(None);
         };
-        if saved.is_key() != use_key {
+        if saved.is_key() != use_key || saved.is_agent() != use_agent {
             return Ok(None);
         }
         self.connections.secret(&saved.id)
@@ -707,7 +719,11 @@ impl CobDeckApp {
         let Some(saved) = saved else {
             return div().into_any_element();
         };
-        if saved.is_key() != self.ssh.use_key || !password_empty || !saved.has_secret() {
+        if saved.is_key() != self.ssh.use_key
+            || saved.is_agent() != self.ssh.use_agent
+            || !password_empty
+            || !saved.has_secret()
+        {
             return div().into_any_element();
         }
         div()
