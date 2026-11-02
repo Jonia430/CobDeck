@@ -583,13 +583,25 @@ impl CobDeckApp {
             return;
         };
         // A split starts where this pane's shell is now, including a manual
-        // `cd`. Ask the source connection; the new connection is opened only
-        // after the probe answers or fails.
+        // `cd`. The probe is best-effort and capped at one second: a slow
+        // server (or a busy shell) must not make the split look unresponsive.
+        // Falling back to the workspace root is the same result a failed probe
+        // already produced.
         let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
-            let cwd = control
-                .probe_shell_cwd(Duration::from_secs(4), 512 * 1024)
-                .await;
+            let started = std::time::Instant::now();
+            let cwd = tokio::time::timeout(
+                Duration::from_secs(1),
+                control.probe_shell_cwd(Duration::from_secs(4), 512 * 1024),
+            )
+            .await
+            .ok()
+            .flatten();
+            log::info!(
+                "remote split: cwd probe {:?} in {:?}",
+                cwd,
+                started.elapsed()
+            );
             let _ = tx.send(cwd).await;
         });
         cx.spawn(async move |this, cx| {
@@ -623,6 +635,7 @@ impl CobDeckApp {
         };
         let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
+            let started = std::time::Instant::now();
             let result =
                 tokio::time::timeout(Duration::from_secs(20), cob_ssh::connect_session(config))
                     .await;
@@ -631,6 +644,13 @@ impl CobDeckApp {
                 Ok(Err(error)) => Err(format!("{error:#}")),
                 Err(_) => Err("SSH connection timed out.".to_string()),
             };
+            match &result {
+                Ok(_) => log::info!("remote connection opened in {:?}", started.elapsed()),
+                Err(error) => log::warn!(
+                    "remote connection failed in {:?}: {error}",
+                    started.elapsed()
+                ),
+            }
             let _ = tx.send(result).await;
         });
         cx.spawn(async move |this, cx| {

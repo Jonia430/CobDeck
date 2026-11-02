@@ -311,9 +311,11 @@ impl SshControl {
         max_output: usize,
     ) -> anyhow::Result<ExecOutput> {
         let (mut channel, _permit) = self.open_session().await?;
-        channel
-            .exec(true, command)
+        // Bound the exec request itself. A server that never answers it used
+        // to leave callers (agent probes, split-cwd probes) waiting forever.
+        tokio::time::timeout(timeout, channel.exec(true, command))
             .await
+            .context("timed out requesting remote exec")?
             .context("failed to request remote exec")?;
         let mut output = ExecOutput::default();
         let deadline = tokio::time::sleep(timeout);
@@ -365,9 +367,9 @@ impl SshControl {
         max_output: usize,
     ) -> anyhow::Result<ExecOutput> {
         let (mut channel, _permit) = self.open_session().await?;
-        channel
-            .exec(true, command)
+        tokio::time::timeout(timeout, channel.exec(true, command))
             .await
+            .context("timed out requesting remote exec")?
             .context("failed to request remote exec")?;
         // Write stdin concurrently with draining the output. Writing the whole
         // payload first deadlocks when the remote program starts emitting more
