@@ -728,11 +728,51 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(pane) = self.panes.get(pane_id) else {
+            if self.pending_panes.contains(pane_id) {
+                // Keep the split's header height so the neighbouring live
+                // pane does not jump when the session lands.
+                let message = self.tr("connecting…", "连接中…");
+                return div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h(px(27.0))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .bg(rgba(theme::tab_active_bg()))
+                            .border_b_1()
+                            .border_color(rgba(theme::border()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(theme::muted()))
+                                    .child(message.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_grow()
+                            .flex_shrink()
+                            .flex_basis(px(0.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .child(message),
+                    )
+                    .into_any_element();
+            }
             return div()
                 .size_full()
                 .flex()
                 .items_center()
                 .justify_center()
+                .text_xs()
                 .text_color(rgba(theme::muted()))
                 .child(self.tr("pane unavailable", "窗格不可用"))
                 .into_any_element();
@@ -742,12 +782,13 @@ impl CobDeckApp {
             .tab(tab_id)
             .and_then(|tab| tab.active_pane.as_deref())
             == Some(pane_id);
-        let title = pane.title.clone();
         // The header stays a shell label: agent names/status live in the
         // sidebar, and the host is already in the status bar. A user rename
-        // still wins so double-click rename remains visible.
+        // still wins so double-click rename remains visible. Rename starts
+        // from the label that is on screen (`bash`), not from the generated
+        // `user@host` title behind it.
         let title_for_label = self.pane_header_label(pane);
-        let title_for_rename = title.clone();
+        let title_for_rename = title_for_label.clone();
         let view = pane.view.clone();
         let tab_id_owned = tab_id.to_string();
         let pane_id_owned = pane_id.to_string();

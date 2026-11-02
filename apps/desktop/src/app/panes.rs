@@ -33,7 +33,9 @@ impl CobDeckApp {
     /// dialog, menu and popup must be listed here and nowhere else.
     pub(super) fn keyboard_owner(&self) -> KeyboardOwner {
         use KeyboardOwner::*;
-        if self.new_tab_input.is_some() {
+        if self.pending_app_close {
+            AppCloseConfirm
+        } else if self.new_tab_input.is_some() {
             NewTabInput
         } else if self.pending_ssh_delete.is_some() {
             SshDeleteConfirm
@@ -217,8 +219,16 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
         cwd: Option<PathBuf>,
     ) -> Result<String, String> {
+        let config = self.local_session_config(cwd);
+        self.spawn_pane_config(window, cx, config)
+    }
+
+    /// Build the config for a local session. Split keeps this on the UI thread
+    /// but starts the PTY elsewhere; keeping the config construction pure makes
+    /// the two paths use the same environment, prompt and agent registry.
+    pub(super) fn local_session_config(&self, cwd: Option<PathBuf>) -> SessionConfig {
         let cwd = cwd.or_else(|| self.shell_cwd(None));
-        let config = SessionConfig {
+        SessionConfig {
             cwd,
             env: self.shell_env(),
             cols: 100,
@@ -230,8 +240,7 @@ impl CobDeckApp {
                 &self.settings.disabled_agents,
             )),
             ..SessionConfig::default()
-        };
-        self.spawn_pane_config(window, cx, config)
+        }
     }
 
     pub(super) fn spawn_pane_config(
@@ -245,16 +254,33 @@ impl CobDeckApp {
         let cwd = config.cwd.clone();
         config.palette = theme::terminal_palette();
         let handle = Arc::new(spawn_local(config).map_err(|error| format!("{error:#}"))?);
+        let pane_id = self.install_local_pane(cx, handle, cwd, program, args);
+        if let Some(pane) = self.panes.get(&pane_id) {
+            pane.view.read(cx).focus(window);
+        }
+        Ok(pane_id)
+    }
+
+    /// Insert an already-started local session as a pane. The caller decides
+    /// where it goes and what has focus; the async split path focuses it via
+    /// `focus_pending` on the next frame.
+    fn install_local_pane(
+        &mut self,
+        cx: &mut Context<Self>,
+        handle: Arc<SessionHandle>,
+        cwd: Option<PathBuf>,
+        program: Option<String>,
+        args: Vec<String>,
+    ) -> String {
         let title = self.unique_title(&handle.label);
         let kind = handle.kind;
         let search_placeholder = self.tr("search…", "搜索…");
-        let view = cx.new(|cx| TerminalView::new(handle.clone(), search_placeholder.clone(), cx));
+        let view = cx.new(|cx| TerminalView::new(handle.clone(), search_placeholder, cx));
         let font_size = self.settings.font_size;
         view.update(cx, |view, cx| {
             view.font_size = font_size;
             cx.notify();
         });
-        view.read(cx).focus(window);
         let pane_id = self.next_id("p");
         self.panes.insert(
             pane_id.clone(),
@@ -272,7 +298,7 @@ impl CobDeckApp {
                 remote_root: None,
             },
         );
-        Ok(pane_id)
+        pane_id
     }
 
     pub(super) fn split_pane(
@@ -280,7 +306,7 @@ impl CobDeckApp {
         tab_id: String,
         pane_id: String,
         direction: SplitDirection,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(pane) = self.panes.get(&pane_id) else {
@@ -304,32 +330,66 @@ impl CobDeckApp {
             .current_dir()
             .or_else(|| pane.cwd.clone())
             .or_else(|| self.shell_cwd(None));
-        match self.spawn_local_pane(window, cx, cwd) {
-            Ok(new_pane_id) => {
-                let split_id = self.next_id("s");
-                if self.layout.split_pane(
-                    &tab_id,
-                    &pane_id,
-                    direction,
-                    split_id,
-                    new_pane_id.clone(),
-                    0.5,
-                ) {
-                    self.layout.set_active_pane(&tab_id, &new_pane_id);
-                    self.focus_pending = Some(new_pane_id);
-                } else {
-                    self.close_pane(&new_pane_id, cx);
+        let mut config = self.local_session_config(cwd);
+        config.palette = theme::terminal_palette();
+        let program = config.program.clone();
+        let args = config.args.clone();
+        let spawn_cwd = config.cwd.clone();
+        // A ConPTY spawn takes long enough to hitch the UI when it runs on the
+        // frame thread. Start it in the background and insert the split when
+        // the shell exists; the pane appears a few milliseconds later but the
+        // window keeps painting and accepting input.
+        let split_started = Instant::now();
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result = spawn_local(config);
+            log::info!("local split: pty ready in {:?}", split_started.elapsed());
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(handle) => {
+                        let new_pane_id =
+                            this.install_local_pane(cx, Arc::new(handle), spawn_cwd, program, args);
+                        let split_id = this.next_id("s");
+                        if this.layout.split_pane(
+                            &tab_id,
+                            &pane_id,
+                            direction,
+                            split_id,
+                            new_pane_id.clone(),
+                            0.5,
+                        ) {
+                            this.layout.set_active_pane(&tab_id, &new_pane_id);
+                            this.focus_pending = Some(new_pane_id);
+                            this.error = None;
+                        } else if let Some(pane) = this.panes.remove(&new_pane_id) {
+                            // The tab or source pane closed while the shell
+                            // was starting; do not leak a hidden session.
+                            pane.session.kill();
+                        }
+                    }
+                    Err(error) => this.error = Some(format!("{error:#}")),
                 }
-                self.error = None;
-            }
-            Err(error) => self.error = Some(error),
-        }
-        self.persist_layouts();
-        cx.notify();
+                log::info!("local split: ready in {:?}", split_started.elapsed());
+                this.persist_layouts();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn close_pane(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        self.pending_panes.remove(pane_id);
         let Some(tab) = self.layout.pane_tab(pane_id).cloned() else {
+            // A pane that never made it into the layout still owns a session.
+            if let Some(pane) = self.panes.remove(pane_id) {
+                pane.session.kill();
+            }
             return;
         };
         if let Some(pane) = self.panes.remove(pane_id) {
@@ -351,6 +411,7 @@ impl CobDeckApp {
             .map(|tab| tab.leaves().into_iter().map(str::to_string).collect())
             .unwrap_or_default();
         for pane_id in leaves {
+            self.pending_panes.remove(&pane_id);
             if let Some(pane) = self.panes.remove(&pane_id) {
                 pane.session.kill();
             }

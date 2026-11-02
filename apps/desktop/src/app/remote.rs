@@ -23,8 +23,9 @@ enum RemoteInsert {
     },
     Split {
         tab_id: String,
-        pane_id: String,
-        direction: SplitDirection,
+        /// Id reserved for the half that is still connecting. The split node
+        /// is in the layout already; this becomes its `PaneRuntime` key.
+        new_pane_id: String,
     },
 }
 
@@ -143,15 +144,14 @@ impl CobDeckApp {
             control: session.control.clone(),
             config,
         };
-        let width = self.settings.window_width.unwrap_or(1500.0);
-        let height = self.settings.window_height.unwrap_or(900.0);
         let display = Bounds::maximized(None, cx);
-        let fitted = crate::initial_window_size(
-            width,
-            height,
-            f32::from(display.size.width),
-            f32::from(display.size.height),
-        );
+        let display_width = f32::from(display.size.width);
+        let display_height = f32::from(display.size.height);
+        let (default_width, default_height) =
+            crate::default_window_size(display_width, display_height);
+        let width = self.settings.window_width.unwrap_or(default_width);
+        let height = self.settings.window_height.unwrap_or(default_height);
+        let fitted = crate::initial_window_size(width, height, display_width, display_height);
         let bounds = Bounds::centered(None, size(px(fitted.width), px(fitted.height)), cx);
         let handle = cx
             .open_window(
@@ -177,15 +177,14 @@ impl CobDeckApp {
     /// Open a separate local window. A remote window never hosts local panes,
     /// so this is the way back to a local shell while staying connected.
     pub(super) fn open_local_window(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        let width = self.settings.window_width.unwrap_or(1500.0);
-        let height = self.settings.window_height.unwrap_or(900.0);
         let display = Bounds::maximized(None, cx);
-        let fitted = crate::initial_window_size(
-            width,
-            height,
-            f32::from(display.size.width),
-            f32::from(display.size.height),
-        );
+        let display_width = f32::from(display.size.width);
+        let display_height = f32::from(display.size.height);
+        let (default_width, default_height) =
+            crate::default_window_size(display_width, display_height);
+        let width = self.settings.window_width.unwrap_or(default_width);
+        let height = self.settings.window_height.unwrap_or(default_height);
+        let fitted = crate::initial_window_size(width, height, display_width, display_height);
         let bounds = Bounds::centered(None, size(px(fitted.width), px(fitted.height)), cx);
         let handle = cx
             .open_window(
@@ -436,7 +435,8 @@ impl CobDeckApp {
         let Some(session) = self.pending_remote_session.take() else {
             return;
         };
-        let (pane_id, pane) = self.build_remote_pane(cx, session, Some(root.to_string()));
+        let pane_id = self.next_id("p");
+        let (pane_id, pane) = self.build_remote_pane(pane_id, cx, session, Some(root.to_string()));
         // A restored or picked workspace may differ from the login directory.
         // Move the shell into its workspace root; a new home workspace needs
         // no command at all.
@@ -490,6 +490,7 @@ impl CobDeckApp {
 
     fn build_remote_pane(
         &mut self,
+        pane_id: String,
         cx: &mut Context<Self>,
         session: SshSession,
         root: Option<String>,
@@ -513,7 +514,6 @@ impl CobDeckApp {
             view.font_size = font_size;
             cx.notify();
         });
-        let pane_id = self.next_id("p");
         let registry = resolve_registry(&self.settings.agents, &self.settings.disabled_agents);
         Self::spawn_remote_agent_watch(handle.clone(), control.clone(), registry);
         let pane = PaneRuntime {
@@ -569,27 +569,60 @@ impl CobDeckApp {
             return;
         };
         let root = self.remote_root_string();
-        let target = RemoteInsert::Split {
-            tab_id,
-            pane_id: pane_id.clone(),
+        // Reserve the new half of the split now so the layout change is
+        // immediate; the pane shows "connecting…" until the session lands.
+        // Opening the connection used to leave the window unchanged for as
+        // long as the probe and handshake took, which read as a freeze.
+        let new_pane_id = self.next_id("p");
+        let split_id = self.next_id("s");
+        if !self.layout.split_pane(
+            &tab_id,
+            &pane_id,
             direction,
-        };
+            split_id,
+            new_pane_id.clone(),
+            0.5,
+        ) {
+            return;
+        }
+        self.layout.set_active_pane(&tab_id, &new_pane_id);
+        self.pending_panes.insert(new_pane_id.clone());
+        // Do not persist the half-open split: if the app exits before the
+        // connection lands, the previous layout must survive intact.
+        cx.notify();
         let control = self
             .panes
             .get(&pane_id)
             .and_then(|pane| pane.ssh_control.clone());
+        let target = RemoteInsert::Split {
+            tab_id,
+            new_pane_id: new_pane_id.clone(),
+        };
         let Some(control) = control else {
             self.start_remote_connection(workspace_id, root.clone(), root, target, cx);
             return;
         };
+        let Some(config) = self.remote_config() else {
+            self.cancel_pending_split(&workspace_id, &new_pane_id, cx);
+            self.error = Some(
+                self.tr(
+                    "This window is not connected to SSH.",
+                    "此窗口没有 SSH 连接。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
         // A split starts where this pane's shell is now, including a manual
-        // `cd`. The probe is best-effort and capped at one second: a slow
-        // server (or a busy shell) must not make the split look unresponsive.
-        // Falling back to the workspace root is the same result a failed probe
-        // already produced.
-        let (tx, rx) = async_channel::bounded(1);
+        // `cd`. The probe is best-effort and capped at one second. It runs at
+        // the same time as the new connection, so a slow shell delays neither
+        // the connection nor the frame: the split appears as soon as both are
+        // ready instead of waiting for probe + connect one after the other.
+        let split_started = Instant::now();
+        let (probe_tx, probe_rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
-            let started = std::time::Instant::now();
+            let started = Instant::now();
             let cwd = tokio::time::timeout(
                 Duration::from_secs(1),
                 control.probe_shell_cwd(Duration::from_secs(4), 512 * 1024),
@@ -602,16 +635,59 @@ impl CobDeckApp {
                 cwd,
                 started.elapsed()
             );
-            let _ = tx.send(cwd).await;
+            let _ = probe_tx.send(cwd).await;
         });
+        let connect_rx = connect_remote_session(config);
         cx.spawn(async move |this, cx| {
-            let probed = rx.recv().await.ok().flatten();
-            let _ = this.update(cx, |this, cx| {
-                let start = probed.or_else(|| root.clone());
-                this.start_remote_connection(workspace_id, root, start, target, cx);
+            let Ok(result) = connect_rx.recv().await else {
+                return;
+            };
+            let result = match result {
+                Ok(session) => {
+                    // The probe has been running alongside the connection;
+                    // on success its answer (or its absence) is the start dir.
+                    let probed = probe_rx.recv().await.ok().flatten();
+                    Ok((session, probed))
+                }
+                Err(error) => Err(error),
+            };
+            let _ = this.update(cx, |this, cx| match result {
+                Ok((session, probed)) => {
+                    let start = probed.or_else(|| root.clone());
+                    this.finish_remote_connection(&workspace_id, root, start, session, target, cx);
+                    log::info!("remote split: ready in {:?}", split_started.elapsed());
+                }
+                Err(error) => {
+                    if let RemoteInsert::Split { new_pane_id, .. } = &target {
+                        this.cancel_pending_split(&workspace_id, new_pane_id, cx);
+                    }
+                    if this.workspaces.active_id() == Some(workspace_id.as_str()) {
+                        this.error = Some(error);
+                    }
+                    cx.notify();
+                }
             });
         })
         .detach();
+    }
+
+    /// Remove the half of a split that was reserved before connecting, when
+    /// the connection or authentication fails or the target disappears.
+    fn cancel_pending_split(&mut self, workspace_id: &str, pane_id: &str, cx: &mut Context<Self>) {
+        self.pending_panes.remove(pane_id);
+        if self.workspaces.active_id() == Some(workspace_id) {
+            self.close_pane(pane_id, cx);
+            return;
+        }
+        if let Some(space) = self.spaces.get_mut(workspace_id)
+            && let Some(tab_id) = space.layout.pane_tab(pane_id).map(|tab| tab.id.clone())
+        {
+            space.layout.remove_pane(&tab_id, pane_id);
+            if space.layout.tab(&tab_id).is_some_and(|tab| tab.is_empty()) {
+                space.layout.remove_tab(&tab_id);
+            }
+        }
+        cx.notify();
     }
 
     fn start_remote_connection(
@@ -623,6 +699,9 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         let Some(config) = self.remote_config() else {
+            if let RemoteInsert::Split { new_pane_id, .. } = &target {
+                self.cancel_pending_split(&workspace_id, new_pane_id, cx);
+            }
             self.error = Some(
                 self.tr(
                     "This window is not connected to SSH.",
@@ -633,26 +712,7 @@ impl CobDeckApp {
             cx.notify();
             return;
         };
-        let (tx, rx) = async_channel::bounded(1);
-        runtime::runtime().spawn(async move {
-            let started = std::time::Instant::now();
-            let result =
-                tokio::time::timeout(Duration::from_secs(20), cob_ssh::connect_session(config))
-                    .await;
-            let result = match result {
-                Ok(Ok(session)) => Ok(session),
-                Ok(Err(error)) => Err(format!("{error:#}")),
-                Err(_) => Err("SSH connection timed out.".to_string()),
-            };
-            match &result {
-                Ok(_) => log::info!("remote connection opened in {:?}", started.elapsed()),
-                Err(error) => log::warn!(
-                    "remote connection failed in {:?}: {error}",
-                    started.elapsed()
-                ),
-            }
-            let _ = tx.send(result).await;
-        });
+        let rx = connect_remote_session(config);
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.recv().await else {
                 return;
@@ -669,6 +729,9 @@ impl CobDeckApp {
                     );
                 }
                 Err(error) => {
+                    if let RemoteInsert::Split { new_pane_id, .. } = &target {
+                        this.cancel_pending_split(&workspace_id, new_pane_id, cx);
+                    }
                     if this.workspaces.active_id() == Some(workspace_id.as_str()) {
                         this.error = Some(error);
                     }
@@ -692,9 +755,16 @@ impl CobDeckApp {
         if !active && !self.spaces.contains_key(workspace_id) {
             // The workspace was closed while the connection was opening.
             session.terminal.kill();
+            if let RemoteInsert::Split { new_pane_id, .. } = &target {
+                self.pending_panes.remove(new_pane_id);
+            }
             return;
         }
-        let (pane_id, pane) = self.build_remote_pane(cx, session, root);
+        let pane_id = match &target {
+            RemoteInsert::Tab { .. } => self.next_id("p"),
+            RemoteInsert::Split { new_pane_id, .. } => new_pane_id.clone(),
+        };
+        let (pane_id, pane) = self.build_remote_pane(pane_id, cx, session, root);
         self.write_remote_start_dir(&pane, start_dir.as_deref());
 
         match target {
@@ -724,37 +794,34 @@ impl CobDeckApp {
             }
             RemoteInsert::Split {
                 tab_id,
-                pane_id: target_pane,
-                direction,
+                new_pane_id,
             } => {
-                let split_id = self.next_id("s");
+                // The split node was inserted when the connection started;
+                // this only fills it with the live pane.
+                self.pending_panes.remove(&new_pane_id);
                 if active {
-                    if self.layout.split_pane(
-                        &tab_id,
-                        &target_pane,
-                        direction,
-                        split_id,
-                        pane_id.clone(),
-                        0.5,
-                    ) {
-                        self.panes.insert(pane_id.clone(), pane);
-                        self.layout.set_active_pane(&tab_id, &pane_id);
-                        self.focus_pending = Some(pane_id);
-                        self.ensure_remote_workspace(cx);
+                    if self.layout.pane_tab(&new_pane_id).is_some() {
+                        self.panes.insert(new_pane_id.clone(), pane);
+                        // Only take focus if the user is still looking at this
+                        // tab; switching tabs while connecting must not pull
+                        // the focus into a hidden one.
+                        if self.layout.active_tab.as_deref() == Some(tab_id.as_str()) {
+                            self.layout.set_active_pane(&tab_id, &new_pane_id);
+                            self.focus_pending = Some(new_pane_id);
+                            self.ensure_remote_workspace(cx);
+                        }
+                        self.persist_layouts();
                     } else {
+                        // The user closed the reserved half while it was
+                        // connecting.
                         pane.session.kill();
                     }
                 } else if let Some(space) = self.spaces.get_mut(workspace_id) {
-                    if space.layout.split_pane(
-                        &tab_id,
-                        &target_pane,
-                        direction,
-                        split_id,
-                        pane_id.clone(),
-                        0.5,
-                    ) {
-                        space.panes.insert(pane_id.clone(), pane);
-                        space.layout.set_active_pane(&tab_id, &pane_id);
+                    if space.layout.pane_tab(&new_pane_id).is_some() {
+                        space.panes.insert(new_pane_id.clone(), pane);
+                        if space.layout.active_tab.as_deref() == Some(tab_id.as_str()) {
+                            space.layout.set_active_pane(&tab_id, &new_pane_id);
+                        }
                     } else {
                         pane.session.kill();
                     }
@@ -1455,6 +1522,34 @@ fn expand_remote_tilde(query: &str, home: &str) -> String {
     } else {
         query.to_string()
     }
+}
+
+/// Open one SSH session off the frame thread and hand the result back through
+/// a bounded channel. Callers that need extra work (a split's cwd probe) can
+/// run it concurrently and await both.
+fn connect_remote_session(
+    config: SshConfig,
+) -> async_channel::Receiver<Result<SshSession, String>> {
+    let (tx, rx) = async_channel::bounded(1);
+    runtime::runtime().spawn(async move {
+        let started = Instant::now();
+        let result =
+            tokio::time::timeout(Duration::from_secs(20), cob_ssh::connect_session(config)).await;
+        let result = match result {
+            Ok(Ok(session)) => Ok(session),
+            Ok(Err(error)) => Err(format!("{error:#}")),
+            Err(_) => Err("SSH connection timed out.".to_string()),
+        };
+        match &result {
+            Ok(_) => log::info!("remote connection opened in {:?}", started.elapsed()),
+            Err(error) => log::warn!(
+                "remote connection failed in {:?}: {error}",
+                started.elapsed()
+            ),
+        }
+        let _ = tx.send(result).await;
+    });
+    rx
 }
 
 #[cfg(test)]

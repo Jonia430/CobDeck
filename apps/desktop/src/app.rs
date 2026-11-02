@@ -184,6 +184,7 @@ impl SpaceRuntime {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum KeyboardOwner {
     Layout,
+    AppCloseConfirm,
     NewTabInput,
     SshDeleteConfirm,
     SshPicker,
@@ -1256,6 +1257,9 @@ fn collect_sidebar_sessions(
 pub struct CobDeckApp {
     layout: Layout,
     panes: HashMap<String, PaneRuntime>,
+    /// Layout leaves whose session is still opening (an SSH split reserves its
+    /// half of the split immediately and fills it when the connection lands).
+    pending_panes: HashSet<String>,
     next_id: u64,
     ssh: SshForm,
     show_ssh: bool,
@@ -1431,6 +1435,9 @@ pub struct CobDeckApp {
     settings_tab: SettingsTab,
     /// A restore-defaults click waiting for confirmation.
     pending_settings_reset: Option<SettingsReset>,
+    /// The window's close button was pressed and the app is waiting for the
+    /// quit confirmation.
+    pending_app_close: bool,
     theme_menu_open: bool,
     prompt_menu_open: bool,
     new_tab_input: Option<Entity<TextField>>,
@@ -1587,6 +1594,7 @@ impl CobDeckApp {
         let mut app = Self {
             layout: Layout::new(),
             panes: HashMap::new(),
+            pending_panes: HashSet::new(),
             next_id: 0,
             ssh,
             show_ssh: false,
@@ -1754,6 +1762,7 @@ impl CobDeckApp {
             show_settings: false,
             settings_tab: SettingsTab::General,
             pending_settings_reset: None,
+            pending_app_close: false,
             theme_menu_open: false,
             prompt_menu_open: false,
             new_tab_input: None,
@@ -1784,6 +1793,22 @@ impl CobDeckApp {
         } else {
             app.initialize_local_session(window, cx);
         }
+        // The window's close button asks before dropping every session. A
+        // second close while the dialog is open means "yes".
+        let view = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            view.update(cx, |this, cx| {
+                // The startup window is a loading screen that replaces itself;
+                // do not put a confirmation in front of it.
+                if this.startup_remote.is_some() || this.pending_app_close {
+                    return true;
+                }
+                this.pending_app_close = true;
+                cx.notify();
+                false
+            })
+            .unwrap_or(true)
+        });
         app
     }
 
@@ -2187,6 +2212,7 @@ impl Render for CobDeckApp {
             .startup_remote
             .as_ref()
             .map(|_| self.startup_remote_overlay(cx));
+        let app_close_modal = self.pending_app_close.then(|| self.app_close_modal(cx));
 
         let root = div()
             .id("cobdeck-root")
@@ -2294,7 +2320,8 @@ impl Render for CobDeckApp {
             .children(custom_agent_modal)
             .children(palette_modal)
             .children(context_menu)
-            .children(startup_overlay);
+            .children(startup_overlay)
+            .children(app_close_modal);
         self.record_frame_time(frame_started.elapsed());
         root
     }

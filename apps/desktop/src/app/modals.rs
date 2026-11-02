@@ -1128,4 +1128,37 @@ impl CobDeckApp {
             |this, _event, window, cx| this.confirm_remove_workspace(window, cx),
         )
     }
+
+    /// Confirmation shown when the window's close button is pressed.
+    pub(super) fn app_close_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.confirm_dialog(
+            cx,
+            420.0,
+            vec![
+                div()
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(self.tr("Quit?", "退出？"))
+                    .into_any_element(),
+                div()
+                    .text_sm()
+                    .text_color(rgba(theme::text_secondary()))
+                    .child(self.tr(
+                        "All terminal sessions in this window will end.",
+                        "此窗口的所有终端会话都会结束。",
+                    ))
+                    .into_any_element(),
+            ],
+            "app-close-cancel",
+            self.tr("Cancel", "取消"),
+            |this, _event, _window, cx| {
+                this.pending_app_close = false;
+                cx.notify();
+            },
+            "app-close-confirm",
+            self.tr("Quit", "退出"),
+            true,
+            |_this, _event, window, _cx| window.remove_window(),
+        )
+    }
 }

@@ -34,6 +34,17 @@ impl CobDeckApp {
             return;
         }
 
+        if self.pending_app_close {
+            if key == "escape" {
+                self.pending_app_close = false;
+                cx.notify();
+            } else if key == "enter" {
+                window.remove_window();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         // The reset confirmation can be opened from the shortcut row that is
         // currently recording, so it has to win over the recorder: otherwise
         // the first Esc only cancels recording and a keystroke rebinds behind
