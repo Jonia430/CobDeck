@@ -200,6 +200,15 @@ impl CobDeckApp {
             "{}@{}:{}",
             config_for_save.user, config_for_save.host, config_for_save.port
         );
+        // Never log the credential itself; the method tells a failed login
+        // apart from a server that refused that kind of auth.
+        let auth_label = if use_agent {
+            "agent"
+        } else if self.ssh.use_key {
+            "key"
+        } else {
+            "password"
+        };
         self.ssh.busy = true;
         self.ssh.error = None;
         let generation = self.ssh.generation;
@@ -242,11 +251,11 @@ impl CobDeckApp {
             }
             let session = match result {
                 Ok(session) => {
-                    log::info!("SSH connection to {log_target} established");
+                    log::info!("SSH connection to {log_target} established ({auth_label})");
                     session
                 }
                 Err(error) => {
-                    log::warn!("SSH connection to {log_target} failed: {error}");
+                    log::warn!("SSH connection to {log_target} failed ({auth_label}): {error}");
                     let _ = this.update(cx, |this, cx| {
                         this.ssh.busy = false;
                         this.ssh.error = Some(error);
