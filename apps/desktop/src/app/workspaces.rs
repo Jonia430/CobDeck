@@ -144,6 +144,9 @@ impl CobDeckApp {
         let Some(fs) = self.fs.as_ref() else {
             return;
         };
+        // The stored active index refers to `state.open`; entries that fail to
+        // load are skipped, so an index alone can point at the wrong file.
+        let active_path = state.open.get(state.active).map(|entry| entry.path.clone());
         for entry in state.open.iter().take(24) {
             if entry.remote {
                 continue;
@@ -159,10 +162,9 @@ impl CobDeckApp {
             self.editors.push(file);
         }
         if !self.editors.is_empty() {
-            self.active_editor = self
-                .active_editor
-                .min(state.active)
-                .min(self.editors.len() - 1);
+            self.active_editor = active_path
+                .and_then(|path| self.editors.iter().position(|file| file.path == path))
+                .unwrap_or_else(|| state.active.min(self.editors.len() - 1));
         }
         self.load_hot_exit_backups(id);
     }
@@ -190,11 +192,15 @@ impl CobDeckApp {
             if entry.text == entry.original {
                 continue;
             }
-            let mut file = if let Some(index) = self
+            // Replace a restored tab in place; appending dirty tabs at the end
+            // reorders the tab bar and leaves `active_editor` pointing at a
+            // different file than the one that was active before the restart.
+            let existing = self
                 .editors
                 .iter()
-                .position(|file| file.path == entry.path && file.remote.is_none())
-            {
+                .position(|file| file.path == entry.path && file.remote.is_none());
+            let insert_at = existing.unwrap_or(self.editors.len());
+            let mut file = if let Some(index) = existing {
                 self.editors.remove(index)
             } else {
                 let Ok(content) = self
@@ -250,7 +256,8 @@ impl CobDeckApp {
                         close_after_save: false,
                     };
                     orphan.tab_preview = false;
-                    self.editors.push(orphan);
+                    self.editors
+                        .insert(insert_at.min(self.editors.len()), orphan);
                     continue;
                 };
                 OpenFile::from_content(content)
@@ -268,7 +275,7 @@ impl CobDeckApp {
                 .as_ref()
                 .is_some_and(|fs| fs.stat(&file.path).is_ok());
             file.tab_preview = false;
-            self.editors.push(file);
+            self.editors.insert(insert_at.min(self.editors.len()), file);
         }
         if !self.editors.is_empty() {
             self.active_editor = self.active_editor.min(self.editors.len() - 1);

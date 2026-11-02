@@ -714,6 +714,46 @@ impl AppSettings {
             .map_err(|error| error.to_string())?;
         cob_persist::write_atomic(path, text.as_bytes()).map_err(|error| error.to_string())
     }
+
+    /// Parse the current file for a merge, without the startup repair path.
+    /// `None` means the file is missing or invalid; saving then must not treat
+    /// the defaults as another window's settings.
+    pub fn load_for_merge(path: &Path) -> Option<Self> {
+        let text = fs::read_to_string(path).ok()?;
+        serde_json::from_str::<Self>(&text)
+            .ok()
+            .map(Self::normalize)
+    }
+
+    /// Keep fields another window changed while this window was open.
+    ///
+    /// `baseline` is the snapshot this window loaded (or last saved). A field
+    /// that still equals the baseline was not touched here, so the value on
+    /// disk wins; a field that differs is a local edit and is written.
+    pub fn merge_foreign_changes(&mut self, disk: &Self, baseline: &Self) {
+        let (Ok(disk), Ok(baseline), Ok(current)) = (
+            serde_json::to_value(disk),
+            serde_json::to_value(baseline),
+            serde_json::to_value(&*self),
+        ) else {
+            return;
+        };
+        let (Some(mut merged), Some(baseline), Some(current)) = (
+            disk.as_object().cloned(),
+            baseline.as_object(),
+            current.as_object(),
+        ) else {
+            return;
+        };
+        for (key, value) in current {
+            if baseline.get(key) != Some(value) {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+        if let Ok(settings) = serde_json::from_value::<Self>(serde_json::Value::Object(merged)) {
+            *self = settings.normalize();
+        }
+    }
 }
 
 /// Trim, drop empty and deduplicate a glob list while preserving order.
@@ -1134,6 +1174,24 @@ mod tests {
         assert_eq!(settings.scm.input_validation_length, 10);
         assert_eq!(settings.scm.input_validation_subject_length, 10);
         assert_eq!(settings.scm.commit_history_limit, 1);
+    }
+
+    #[test]
+    fn a_settings_save_keeps_another_windows_changes() {
+        let baseline = AppSettings::default();
+        let mut local = baseline.clone();
+        local.theme = Theme::Nord;
+        let mut disk = baseline.clone();
+        disk.font_size = 18.0;
+        disk.language = Language::Zh;
+
+        local.merge_foreign_changes(&disk, &baseline);
+
+        // The local change wins; untouched fields take what the other window
+        // wrote instead of being reset to this window's stale snapshot.
+        assert_eq!(local.theme, Theme::Nord);
+        assert_eq!(local.font_size, 18.0);
+        assert_eq!(local.language, Language::Zh);
     }
 
     #[test]

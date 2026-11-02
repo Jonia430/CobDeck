@@ -16,6 +16,6 @@ mod input;
 mod terminal;
 
 pub use color::{Palette, Rgb};
-pub use frame::{Cursor, CursorShape, Frame, FrameCell, Modes, Style};
+pub use frame::{Cursor, CursorShape, Frame, FrameCell, Modes, MouseMode, Style};
 pub use input::{Key, Modifiers, MouseButton, MouseKind, encode_key, encode_mouse, encode_paste};
 pub use terminal::{Terminal, TerminalOutput};

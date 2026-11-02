@@ -769,30 +769,32 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | `7d3f169` | 评审 P0 全部 25 条、顺带 P1（§9.3）、文档 | 数据安全（符号链接、原子写、远程保存/新建/上传）、会话生命周期、SSH 通道许可、远程 etag、快捷键与模态、热退出备份 |
 | `c84e1b7` | 第二轮（内存 / 执行效率 / 封装，§9.6）与第三轮（逐帧开销，§9.6 续） | 有界输出队列、进程快照共享、SFTP 缓存、Git/搜索/markdown/diff 行模型缓存、`FileDrag` 共享、远程图片临时目录清理 |
 | `55181fc` | 逐帧性能（§9.7 性能待办前四项） | 多行输入框按修订缓存换行与 `ShapedLine`、hunk 预览随 `HunkView` 缓存、SSH 已保存会话排序缓存、上下文菜单选择用 `Rc` 共享 |
-| （未提交） | 第四轮：P1 数据丢失 / 崩溃（§9.8） | 脏标签保护、diff 标签身份与仓库归属、Git 换行/BOM/索引安全、状态文件版本与重复 id、非 Unicode 剪贴板路径、退出尾部输出 |
-| （未提交） | 第五轮：ENC-01 / FsOps（§9.9） | 新增 `cob-fsops`，本地与 SFTP 共用变更 / 保存决策 |
-| （未提交） | 第六轮：ENC-01 / GitCommand（§9.10） | 新增 `cob-gitcmd`，本地 argv 与远程 SSH 共用命令构建、路径 / 分支 / 修订校验与 hunk patch |
-| （未提交） | 第七轮：ENC-01 / SearchPlan（§9.11） | `cob-search::plan` 编译本地 / 远程两种搜索后端，远程解析只剩一份 |
-| （未提交） | 第八轮：ENC-03（部分）/ CFG-09（§9.12） | `storage.rs` 统一状态目录下所有文件名与 sanitize 规则 |
-| （未提交） | 第九轮：ENC-02 / ENC-03 / ENC-04（§9.13） | 会话标题与状态各只剩一份；键盘所有者枚举；`SpaceRuntime` 整体搬移；editor/diff/image/navigation 模型移入子模块；`ExplorerState` 私有化；`Frame::row_text` 长度校验；`Layout` 反序列化强制归一化 |
+| `3a46e0d` | 第四轮：P1 数据丢失 / 崩溃（§9.8） | 脏标签保护、diff 标签身份与仓库归属、Git 换行/BOM/索引安全、状态文件版本与重复 id、非 Unicode 剪贴板路径、退出尾部输出 |
+| `7e96585` | 第五轮：ENC-01 / FsOps（§9.9） | 新增 `cob-fsops`，本地与 SFTP 共用变更 / 保存决策 |
+| `7e96585` | 第六轮：ENC-01 / GitCommand（§9.10） | 新增 `cob-gitcmd`，本地 argv 与远程 SSH 共用命令构建、路径 / 分支 / 修订校验与 hunk patch |
+| `7e96585` | 第七轮：ENC-01 / SearchPlan（§9.11） | `cob-search::plan` 编译本地 / 远程两种搜索后端，远程解析只剩一份 |
+| `3182ca1` | 第八轮：ENC-03（部分）/ CFG-09（§9.12） | `storage.rs` 统一状态目录下所有文件名与 sanitize 规则 |
+| `3182ca1` | 第九轮：ENC-02 / ENC-03 / ENC-04（§9.13） | 会话标题与状态各只剩一份；键盘所有者枚举；`SpaceRuntime` 整体搬移；editor/diff/image/navigation 模型移入子模块；`ExplorerState` 私有化；`Frame::row_text` 长度校验；`Layout` 反序列化强制归一化 |
+| （未提交） | 第十轮：ENC-04 收口（§9.14） | `Ciphertext` newtype 区分明文/密文；`GitHunk` 绑定来源路径与侧；`DiffHunk` 私有字段 + 索引 API；`TerminalElement` 只画 `Frame`，resize 回到 `TerminalView` |
+| （未提交） | 第十一轮：高危 P1（§9.15） | 远程丢弃失败不再触发 clean、stash 按 commit、首次提交前取消暂存/丢弃、Git 编辑器与超时、无 final newline 的 patch、宽字符光标、鼠标修饰符与模式、等待锁存、热退出标签顺序、设置合并写、远程复制流式与清理、截断文件只读、上传下载移出 UI 线程 |
 
 - P0：25 / 25 已修，全部有触发路径复核（P0-13 的报告描述已更正，见 §9.1）。
-- P1：已修 40 余条（§9.3、§9.6、§9.8 三节相加），均有回归测试或说明为何只能靠行为评审。
-- 第四轮（§9.8，未提交）：EDT-05 / 06 / 07 / 09 / 13 / 21、GIT-09 / 10 / 11、CFG-01 / 02、UI-17、TERM-03 / REM-26。
+- P1：已修 60 余条、部分修复 40 余条（§9.3–§9.15 相加）；2026-11-02 已按当前代码逐条复核，§9.7 第 3 项改为精确清单。
+- 第四轮（§9.8，`3a46e0d`）：EDT-05 / 06 / 07 / 09 / 13 / 21、GIT-09 / 10 / 11、CFG-01 / 02、UI-17、TERM-03 / REM-26。
 - 基线：`cargo test --workspace` 全绿，`cargo fmt --all -- --check` 通过，clippy 无新增 warning。
 
 ### 待办
 
 按建议顺序排列。
 
-**1. 封装重构 Phase 3（评审 ENC-01；FsOps 已完成，其余未开始）**
+**1. 封装重构 Phase 3（ENC-01 ~ ENC-04 已完成）**
 
 - [x] `GitCommand`：本地 `cob-git` 与远程 `scm.rs` 共用命令字符串构建 + 修订/路径校验（当前远程分支绕过 `check_rel`，hunk patch 生成器有两份）→ 见 §9.10：`cob-gitcmd`
 - [x] `SearchPlan`：把搜索选项编译成「本地 walker 参数 / 远程 grep 参数」两种后端，解析器只留一份（现在 `search.rs`、`app.rs`、`palette.rs` 三处各有一套 grep）→ 见 §9.11：`cob-search::plan`
 - [x] `FsOps`：写 / 拷贝 / 删除的语义与冲突策略收敛成 trait，本地与 SFTP 各实现一次（P0-04~07 已各自修过，抽层用来锁住不变量）→ 见 §9.9：`cob-fsops`，`cob-fs` / `cob-remote` 共用 `FsOps`
 - [x] `ENC-02`：键盘所有者枚举、`SpaceRuntime` 整体搬移，以及 editor / diff / image / navigation 模型移入 `app/editor_model.rs`、`app/image_model.rs`、`app/nav.rs`（§9.13）
 - [x] `ENC-03`：会话标题只剩 `SessionMeta.title`（§9.13），会话状态只剩 `SessionHandle::meta()` 一份；持久化文件名见 §9.12
-- [ ] `ENC-04`：`ExplorerState` 已私有化、`Frame::row_text` 已做长度校验、`Layout` 反序列化强制 `normalize`（§9.13）；hunk 归属（`DiffHunk` / `GitHunk`）、`TerminalElement` 的 prepaint resize、`SavedAuth` 明文/密文仍未处理
+- [x] `ENC-04`：`ExplorerState` 私有化、`Frame::row_text` 长度校验、`Layout` 反序列化强制 `normalize`（§9.13）；本轮补完 hunk 归属（`GitHunk` 绑定来源、`DiffHunk` 索引 API）、`TerminalElement` 只画 `Frame`、`cob-secret::Ciphertext` 区分明文/密文（§9.14）
 
 **2. 性能（仅剩元素树复用）**
 
@@ -802,25 +804,39 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 - [x] `app/context_menu.rs` 的 Files / GitResource 菜单每帧再克隆 `selected_paths()` → 用 `Rc` 在菜单项间共享，点击时才克隆
 - [ ] `render_diff_row` / `render_editor` 的元素树每帧重建（GPUI 结构性成本，需要子实体或元素复用，单独设计）
 
-**3. 评审未修的 P1（§3、§5）**
+**3. 评审未修的 P1（§3、§5；2026-11-02 逐条复核）**
 
-- [ ] `EDT-02~04 / 08 / 10~12 / 14 / 16~27`（EDT-05 / 06 / 07 / 09 / 13 / 21 已修，见 §9.8）
-- [ ] `GIT-01~06 / 08 / 12~20`（GIT-09 / 10 / 11 已修，见 §9.8）
-- [ ] `REM-12~50`（REM-26 已随 TERM-03 修复；含 REM-29：keyboard-interactive / ssh-agent / ssh_config 缺口）
-- [ ] `TERM-08 / 09 / 12 / 13 / 15 / 18 / 19`
-- [ ] `AGT-01 / 03~08 / 10~18`
-- [ ] `UI-02~16 / 18~23`（UI-17 已修，见 §9.8）
-- [ ] `CFG-03 / 05~08 / 11 / 12`（CFG-01 / 02 见 §9.8；CFG-09 见 §9.12）
-- [ ] `TEST-01~25` 中尚未覆盖的部分
-- [ ] `MAYBE-01 / 03 / 04 / 05`（MAYBE-02 已随 UI-19 修复）
+完全未修：
 
-**4. 并行工作（不在本会话、未提交）**
+- [ ] `TERM-04 / 09 / 13 / 15`
+- [ ] `AGT-01 / 08 / 15 / 16 / 18`
+- [ ] `EDT-04 / 10 / 12 / 14 / 18 / 19 / 20 / 22 / 24 / 25 / 26`
+- [ ] `REM-02 / 10 / 13 / 14 / 16 / 18 / 20 / 21 / 22 / 28 / 29 / 30 / 32 / 33 / 36 / 37 / 39 / 40 / 42 / 43 / 44 / 45 / 46 / 47 / 48 / 50`
+- [ ] `CFG-03 / 07 / 12`
+- [ ] `GIT-04 / 06 / 12 / 14 / 15 / 17 / 20`
+- [ ] `UI-02 / 03 / 04 / 06 / 10 / 12 / 13 / 14 / 15 / 16 / 20 / 22 / 25`
+- [ ] `TEST-02 / 14 / 15 / 17 / 18 / 23 / 24`；`TEST-03 / 04 / 09 / 10 / 11 / 16 / 19 / 20 / 22 / 25` 只有部分覆盖
+- [ ] `MAYBE-03 / 04 / 05`
 
-- [ ] `apps/desktop/src/ui/terminal_view.rs`（滚动条拖拽、历史区方向键）、`crates/cob-session/src/actor.rs`（`Command::ScrollTo`）、`crates/cob-term/src/terminal.rs`（`Terminal::scroll_to`）：与已提交的两批分开合并，合并后跑全量测试再提交
+部分修复（仍有确定缺陷）：
+
+- [ ] `TERM-01 / 02 / 06 / 10 / 12 / 19`（TERM-12 的修饰符、1000 drag 抑制与坐标上限已修，1003 无按键悬停未上报）
+- [ ] `AGT-03 / 04 / 11 / 12 / 14 / 17`
+- [ ] `EDT-13 / 15 / 16 / 17 / 23 / 27`
+- [ ] `REM-01 / 03 / 04 / 06 / 07 / 15 / 17 / 27 / 49`
+- [ ] `CFG-02 / 05 / 06`
+- [ ] `GIT-02 / 05 / 08 / 19`
+- [ ] `UI-05 / 11 / 19 / 21 / 26 / 27`
+
+已由 §9.15 关闭：`REM-05 / 12 / 19 / 34 / 35 / 38`、`GIT-13 / 16 / 18`、`TERM-08 / 18`、`AGT-07`、`CFG-11`、`EDT-11`。
+
+**4. 并行工作（已随 `3a46e0d` 合入）**
+
+- [x] `apps/desktop/src/ui/terminal_view.rs`（滚动条拖拽、历史区方向键）、`crates/cob-session/src/actor.rs`（`Command::ScrollTo`）、`crates/cob-term/src/terminal.rs`（`Terminal::scroll_to`）：已随 `3a46e0d` 合入并跑过全量测试
 
 ### 建议顺序
 
-1. ~~`FsOps`~~、~~`GitCommand`~~、~~`SearchPlan`~~：ENC-01 的三个纯层已完成（§9.9–§9.11）；下一步 ENC-02/03/04。
+1. ~~`FsOps`~~、~~`GitCommand`~~、~~`SearchPlan`~~、~~ENC-02 / ENC-03 / ENC-04~~：Phase 3 已完成（§9.9–§9.14）。
 2. ~~剩余 P1 中「数据丢失 / 崩溃」类~~：已完成一轮（§9.8），剩余行为漂移类按 §9.7 待办继续。
 3. `render_diff_row` / `render_editor` 的元素树复用（需要子实体或增量 diff，单独设计）。
 
@@ -999,3 +1015,51 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 - `cargo test -p cob-session`：33 通过（新增标题来源测试）。
 - `cargo test -p cobdeck`：131 通过。
 - `cargo fmt --all -- --check` 通过；clippy 仅剩既有风格 warning。
+
+## 9.14 第十轮：ENC-04 收口（2026-11-02）
+
+§9.13 已把 `ExplorerState`、`Frame::row_text` 和 `Layout` 反序列化收紧；本轮把 ENC-04 剩下的三项从不变量约定改成类型或 API 强制。
+
+| 位置 | 改动 |
+| --- | --- |
+| `cob-secret::Ciphertext` | 新增 newtype：`protect` 返回它，`unprotect` 只接受它，字段私有、`Debug` 输出 `Ciphertext(***)`。`SavedAuth` 的 `secret` / `passphrase` 改为 `Option<Ciphertext>`，明文与密文不再同型；`#[serde(transparent)]` 保证 `ssh-sessions.json` 的格式不变 |
+| `cob-git::GitHunk` | 字段私有，新增 `path()` / `staged()` / `header()` / `body()` 等访问器；`parse_hunks(path, staged, text)` 在解析时记录来源，`patch()` 与 `GitRepo::stage_hunk(hunk)` 直接使用绑定值，hunk 不能再被应用到另一个文件或另一侧 |
+| `cob-git::DiffHunk` / `FileDiff` | 字段私有、只读访问器；`reverted_worktree_bytes` / `patch_for_hunk` / `revert_worktree_hunk` / `revert_index_hunk` 改为接收 `hunk_index`，越界返回错误，调用方无法构造或传入“不属于此 diff”的 hunk |
+| `apps/desktop/src/ui/terminal.rs` | `TerminalElement` 不再持有 `SessionHandle`，也不再在 `prepaint` 中 resize，只按 `Frame` 绘制；新增纯函数 `grid_size`，绘制与 resize 共用同一套网格计算 |
+| `apps/desktop/src/ui/terminal_view.rs` | 绘制期的尺寸探针把 bounds 与单元格网格交给 `TerminalView::apply_bounds`，由视图发起有序的 `SessionHandle::resize`；`bounds` / `last_size` 不再需要共享 `Mutex` |
+
+### 验证
+
+- `cargo test --workspace`：全绿（新增 `parsed_hunks_are_bound_to_their_path_and_side`、`diff_hunk_operations_require_an_existing_hunk`、`grid_size_fits_the_bounds_and_stays_usable`、`ciphertext_debug_redacts_the_blob`、`ciphertext_newtype_keeps_the_stored_json_shape`）。
+- `stage_single_hunk` 改为从 staged 侧重新解析 hunk 来验证“取消暂存”，与新 API 的来源绑定一致。
+- `cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets` 无新增 warning。
+
+## 9.15 第十一轮：高危 P1 修复（2026-11-02）
+
+按 §9.7 待办第 3 项，先处理会造成数据破坏、错误操作或 UI 卡死的条目。每项都尽量抽成纯函数并附回归测试。
+
+| ID | 落地修复 | 回归测试 |
+| --- | --- | --- |
+| REM-05 | 远程 `discard_staged` 组合改为 `reset && (restore \|\| clean)`：reset 失败时不再执行破坏性的 `clean -f`。组合抽成 `remote_discard_staged_command` | `scm::tests::a_failed_remote_reset_never_reaches_the_destructive_clean` |
+| REM-06 | 丢弃确认框按“远程未跟踪 / 本地回收站 / 永久删除 / 跟踪文件”分别说明后果，不再对未跟踪文件谎称“恢复到 HEAD” | —（UI 文案，行为不变） |
+| REM-12 | 密码认证下，身份改到没有已存密钥的主机且密码为空时直接报错，不再以空密码连接并保存无密钥档案；密钥认证仍允许空口令 | —（UI 路径） |
+| REM-19 | 新增 `AppSettings::merge_foreign_changes` + `load_for_merge`；`save_settings` 先读盘合并再写，窗口尺寸等局部改动不再抹掉另一窗口刚改的设置 | `cob-config::tests::a_settings_save_keeps_another_windows_changes` |
+| REM-34 / 35 | 远程复制改为 64 KiB 分块流式读写，不再整文件进内存；复制失败时递归清理半写目标，允许重试 | 既有 `sftp_e2e` 复制用例 |
+| REM-38 | 读取后再校验 `READ_LIMIT`（TOCTOU）；截断缓冲区一律 `read_only`，保存路径也拒绝 `truncated`，避免把前 5 MB 写回覆盖整个文件 | —（模型 + UI 路径） |
+| GIT-08 | `patch_for_hunk` 补 `\ No newline at end of file` 标记，路径按 Git 的 C 风格规则加引号；mode 与 CRLF 仍需后续处理 | `a_patch_keeps_the_missing_final_newline_markers` / `patch_headers_quote_paths_git_would_misparse` |
+| GIT-13 | 无 HEAD 时 `unstage` / `discard_staged` 改用 `git rm --cached -r`，首次提交前也能取消暂存和丢弃 | `unstage_works_before_the_first_commit` / `discard_staged_works_before_the_first_commit` |
+| GIT-16 | `GitStash` 记录 commit id；apply / pop / drop / show 在操作时把 commit 解析成当前 `stash@{n}`，位置变化不会再操作错条目 | `a_stash_is_applied_by_commit_after_its_position_shifts` |
+| GIT-18 | 所有 Git 子进程固定 `GIT_EDITOR=true`；`run_bytes` / `run_stdin` 统一超时（120 s），超时 kill 并报错 | `git_editor_is_pinned_so_a_command_never_opens_one` / `a_hung_command_is_killed_at_its_deadline` |
+| TERM-08 | 光标落在宽字符 spacer 时左移到字形列 | `a_cursor_on_a_wide_character_spacer_uses_the_glyph_column` |
+| TERM-12 | `encode_mouse` 接收 Shift/Alt/Ctrl 修饰位；`Modes` 新增 `MouseMode`（Click/Drag/Motion），1000 模式不再收到 drag；经典协议坐标上限改为 223。1003 的“无按键悬停”仍未上报 | `mouse_modifiers_and_motion_modes` / `classic_mouse_coordinates_are_capped_at_223` |
+| TERM-18 | 模块文档不再声称支持 Kitty 键盘协议 | —（文档） |
+| AGT-07 | 只有命中等待规则的输出才刷新 `waiting` 锁存；无关输出不再提前清除 5 分钟窗口 | `unrelated_output_does_not_clear_a_pending_wait` |
+| CFG-11 | 热退出恢复按原位置替换标签，不再把脏标签移到末尾；活动标签按路径恢复，索引不会因跳过条目而错位 | —（UI 路径） |
+| EDT-11 | 远程上传用 `tokio::fs::read`；下载的本地写入移到运行时任务，UI 回调只更新状态 | —（行为路径） |
+
+仍未处理的高危项：`EDT-12`（远程复制/移动/删除无撤销、无回收站、无冲突确认，属于功能设计）、`REM-29`（keyboard-interactive / ssh-agent / ssh_config，属于连接能力缺口）、`GIT-08` 的 mode/CRLF 部分、`GIT-18` 的超时只能兜底不能取消。
+
+### 验证
+
+- `cargo test --workspace`：全绿（`cobdeck` 133、`cob-git` 39、`cob-agent` 74、`cob-term` 23、`cob-config` 19）。
+- `cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets` 无新增 warning。

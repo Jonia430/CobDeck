@@ -6,7 +6,8 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use cob_gitcmd::{GitCommand, PathPlatform};
 
@@ -19,6 +20,8 @@ const CONTEXT_LINES: usize = 3;
 /// disables per-change reversions instead.
 const MAX_DIFF_LINES: usize = 50_000;
 const UTF8_BOM: &[u8] = &[0xef, 0xbb, 0xbf];
+/// A hook, editor or network operation must never block the UI forever.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Spawn Git without flashing a console window behind the GUI app on Windows.
 fn git_command() -> Command {
@@ -30,6 +33,93 @@ fn git_command() -> Command {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     command
+}
+
+/// A Git invocation with the environment pinned: no pager, no terminal
+/// prompt, no editor, and literal pathspecs. Every command goes through this
+/// so a hook or `git commit --amend` can never wait for an editor.
+fn pinned_command(root: &Path) -> Command {
+    let mut command = git_command();
+    command
+        .arg("-C")
+        .arg(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("LANG", "C")
+        .env("LC_ALL", "C")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("GIT_PAGER", "cat")
+        .env("GIT_MERGE_AUTOEDIT", "no")
+        .env("GIT_EDITOR", "true")
+        .env("GIT_LITERAL_PATHSPECS", "1");
+    command
+}
+
+/// Wait for `child` while draining both pipes, killing it at `timeout`.
+/// Draining on separate threads keeps a large diff from filling a pipe and
+/// deadlocking before the deadline.
+fn wait_with_timeout(
+    mut child: std::process::Child,
+    input: Option<String>,
+    timeout: Duration,
+) -> Result<Output, GitError> {
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(pipe) = stdout.as_mut() {
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        buffer
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(pipe) = stderr.as_mut() {
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        buffer
+    });
+    let writer = input.map(|data| {
+        let mut stdin = child.stdin.take();
+        std::thread::spawn(move || {
+            if let Some(pipe) = stdin.as_mut() {
+                let _ = pipe.write_all(data.as_bytes());
+            }
+        })
+    });
+    if writer.is_none() {
+        // `Stdio::null()` already gives the child EOF; dropping is a no-op.
+        drop(child.stdin.take());
+    }
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(GitError(format!(
+                    "git command timed out after {} seconds",
+                    timeout.as_secs()
+                )));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => return Err(GitError(error.to_string())),
+        }
+    };
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -115,14 +205,60 @@ pub struct GitDiff {
     pub truncated: bool,
 }
 
+/// One hunk parsed from `git diff`. The path and side are captured when the
+/// text is parsed, so a hunk can only be applied to the file and index side it
+/// came from.
 #[derive(Clone, Debug)]
 pub struct GitHunk {
-    pub header: String,
-    pub old_start: usize,
-    pub old_lines: usize,
-    pub new_start: usize,
-    pub new_lines: usize,
-    pub body: String,
+    path: String,
+    staged: bool,
+    header: String,
+    old_start: usize,
+    old_lines: usize,
+    new_start: usize,
+    new_lines: usize,
+    body: String,
+}
+
+impl GitHunk {
+    /// File path the hunk was parsed for.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Whether the hunk came from a staged (`--cached`) diff.
+    pub fn staged(&self) -> bool {
+        self.staged
+    }
+
+    pub fn header(&self) -> &str {
+        &self.header
+    }
+
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+
+    pub fn old_start(&self) -> usize {
+        self.old_start
+    }
+
+    pub fn old_lines(&self) -> usize {
+        self.old_lines
+    }
+
+    pub fn new_start(&self) -> usize {
+        self.new_start
+    }
+
+    pub fn new_lines(&self) -> usize {
+        self.new_lines
+    }
+
+    /// Unified patch for this hunk, bound to the path it was parsed from.
+    pub fn patch(&self) -> String {
+        cob_gitcmd::hunk_patch(&self.path, &self.header, &self.body)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,19 +293,55 @@ impl DiffRow {
     }
 }
 
+/// One hunk of a [`FileDiff`]. Fields are private so a hunk can only be read
+/// through its diff and never built by a caller.
 #[derive(Clone, Debug)]
 pub struct DiffHunk {
     /// Zero-based first line on each side, including leading context.
-    pub old_start: usize,
-    pub old_len: usize,
-    pub new_start: usize,
-    pub new_len: usize,
+    old_start: usize,
+    old_len: usize,
+    new_start: usize,
+    new_len: usize,
     /// Row range in [`FileDiff::rows`], end exclusive.
-    pub first_row: usize,
-    pub last_row: usize,
+    first_row: usize,
+    last_row: usize,
     /// Absolute row index of the first added/removed/modified row.
-    pub first_change_row: usize,
-    pub change_rows: usize,
+    first_change_row: usize,
+    change_rows: usize,
+}
+
+impl DiffHunk {
+    pub fn old_start(&self) -> usize {
+        self.old_start
+    }
+
+    pub fn old_len(&self) -> usize {
+        self.old_len
+    }
+
+    pub fn new_start(&self) -> usize {
+        self.new_start
+    }
+
+    pub fn new_len(&self) -> usize {
+        self.new_len
+    }
+
+    pub fn first_row(&self) -> usize {
+        self.first_row
+    }
+
+    pub fn last_row(&self) -> usize {
+        self.last_row
+    }
+
+    pub fn first_change_row(&self) -> usize {
+        self.first_change_row
+    }
+
+    pub fn change_rows(&self) -> usize {
+        self.change_rows
+    }
 }
 
 /// A whole-file, two-sided diff suitable for a VS Code-style diff editor.
@@ -197,6 +369,49 @@ pub struct FileDiff {
     pub hunks: Vec<DiffHunk>,
     pub additions: usize,
     pub deletions: usize,
+}
+
+/// Quote a path for a patch header the way `git diff` does: C-style quoting
+/// only when the path contains characters Git would otherwise misparse.
+fn quote_patch_path(path: &str) -> String {
+    let needs_quotes = path
+        .bytes()
+        .any(|byte| byte == b'"' || byte == b'\\' || byte < 0x20 || byte >= 0x7f);
+    if !needs_quotes {
+        return path.to_string();
+    }
+    let mut quoted = String::from("\"");
+    for &byte in path.as_bytes() {
+        match byte {
+            b'"' | b'\\' => {
+                quoted.push('\\');
+                quoted.push(byte as char);
+            }
+            0x07 => quoted.push_str("\\a"),
+            0x08 => quoted.push_str("\\b"),
+            0x0c => quoted.push_str("\\f"),
+            b'\n' => quoted.push_str("\\n"),
+            b'\r' => quoted.push_str("\\r"),
+            b'\t' => quoted.push_str("\\t"),
+            0x0b => quoted.push_str("\\v"),
+            0x20..=0x7e => quoted.push(byte as char),
+            _ => quoted.push_str(&format!("\\{byte:03o}")),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// Append one unified-diff line. `no_newline` emits Git's marker, which is
+/// required when the content line is the file's last line and lacks a final
+/// newline; without it `git apply` rejects the patch.
+fn push_patch_line(patch: &mut String, prefix: char, text: &str, no_newline: bool) {
+    patch.push(prefix);
+    patch.push_str(text);
+    patch.push('\n');
+    if no_newline {
+        patch.push_str("\\ No newline at end of file\n");
+    }
 }
 
 impl FileDiff {
@@ -300,10 +515,16 @@ impl FileDiff {
         self.hunks = hunks;
     }
 
+    fn hunk(&self, index: usize) -> Result<&DiffHunk, GitError> {
+        self.hunks
+            .get(index)
+            .ok_or_else(|| GitError("hunk is out of range".into()))
+    }
+
     /// The working-tree bytes that result from reverting exactly one hunk.
     /// The boolean is true when the file should be removed because reverting
     /// leaves a newly added file empty.
-    pub fn reverted_worktree_bytes(&self, hunk: &DiffHunk) -> Result<(Vec<u8>, bool), GitError> {
+    pub fn reverted_worktree_bytes(&self, hunk_index: usize) -> Result<(Vec<u8>, bool), GitError> {
         if self.binary {
             return Err(GitError(
                 "binary file cannot be reverted hunk by hunk".into(),
@@ -314,6 +535,7 @@ impl FileDiff {
                 "diff is truncated; discard the whole file instead".into(),
             ));
         }
+        let hunk = self.hunk(hunk_index)?;
         let new_end = hunk.new_start + hunk.new_len;
         if hunk.old_start + hunk.old_len > self.old_lines.len() || new_end > self.new_lines.len() {
             return Err(GitError("hunk is out of range".into()));
@@ -343,12 +565,13 @@ impl FileDiff {
     }
 
     /// Unified patch for one hunk, used to revert a staged change in the index.
-    pub fn patch_for_hunk(&self, hunk: &DiffHunk) -> Result<String, GitError> {
+    pub fn patch_for_hunk(&self, hunk_index: usize) -> Result<String, GitError> {
         if self.binary || self.truncated {
             return Err(GitError(
                 "binary or truncated diff cannot be reverted by hunk".into(),
             ));
         }
+        let hunk = self.hunk(hunk_index)?;
         let old_start = if self.old_exists {
             hunk.old_start + 1
         } else {
@@ -363,19 +586,23 @@ impl FileDiff {
         let new_lines = if self.new_exists { hunk.new_len } else { 0 };
 
         let mut patch = String::new();
-        patch.push_str(&format!("diff --git a/{} b/{}\n", self.old_path, self.path));
+        patch.push_str(&format!(
+            "diff --git {} {}\n",
+            quote_patch_path(&format!("a/{}", self.old_path)),
+            quote_patch_path(&format!("b/{}", self.path))
+        ));
         if !self.old_exists && self.new_exists {
             patch.push_str("new file mode 100644\n");
         } else if self.old_exists && !self.new_exists {
             patch.push_str("deleted file mode 100644\n");
         }
         let old_name = if self.old_exists {
-            format!("a/{}", self.old_path)
+            quote_patch_path(&format!("a/{}", self.old_path))
         } else {
             "/dev/null".to_string()
         };
         let new_name = if self.new_exists {
-            format!("b/{}", self.path)
+            quote_patch_path(&format!("b/{}", self.path))
         } else {
             "/dev/null".to_string()
         };
@@ -383,31 +610,49 @@ impl FileDiff {
         patch.push_str(&format!(
             "@@ -{old_start},{old_lines} +{new_start},{new_lines} @@\n"
         ));
+        let old_last = self.old_lines.len();
+        let new_last = self.new_lines.len();
         for row in &self.rows[hunk.first_row..hunk.last_row] {
+            let old_is_last = row.old_line == Some(old_last);
+            let new_is_last = row.new_line == Some(new_last);
             match row.kind {
                 DiffRowKind::Context => {
                     let text = row.old_text.as_deref().unwrap_or("");
-                    patch.push(' ');
-                    patch.push_str(text);
-                    patch.push('\n');
+                    // A shared last line lacking a final newline needs one
+                    // marker, not one per side.
+                    let no_newline = (old_is_last && !self.old_ends_with_newline)
+                        || (new_is_last && !self.new_ends_with_newline);
+                    push_patch_line(&mut patch, ' ', text, no_newline);
                 }
                 DiffRowKind::Removed => {
-                    patch.push('-');
-                    patch.push_str(row.old_text.as_deref().unwrap_or(""));
-                    patch.push('\n');
+                    push_patch_line(
+                        &mut patch,
+                        '-',
+                        row.old_text.as_deref().unwrap_or(""),
+                        old_is_last && !self.old_ends_with_newline,
+                    );
                 }
                 DiffRowKind::Added => {
-                    patch.push('+');
-                    patch.push_str(row.new_text.as_deref().unwrap_or(""));
-                    patch.push('\n');
+                    push_patch_line(
+                        &mut patch,
+                        '+',
+                        row.new_text.as_deref().unwrap_or(""),
+                        new_is_last && !self.new_ends_with_newline,
+                    );
                 }
                 DiffRowKind::Modified => {
-                    patch.push('-');
-                    patch.push_str(row.old_text.as_deref().unwrap_or(""));
-                    patch.push('\n');
-                    patch.push('+');
-                    patch.push_str(row.new_text.as_deref().unwrap_or(""));
-                    patch.push('\n');
+                    push_patch_line(
+                        &mut patch,
+                        '-',
+                        row.old_text.as_deref().unwrap_or(""),
+                        old_is_last && !self.old_ends_with_newline,
+                    );
+                    push_patch_line(
+                        &mut patch,
+                        '+',
+                        row.new_text.as_deref().unwrap_or(""),
+                        new_is_last && !self.new_ends_with_newline,
+                    );
                 }
             }
         }
@@ -989,7 +1234,12 @@ pub enum ConflictSide {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitStash {
+    /// Position in the list at the time it was read, for display only.
     pub index: usize,
+    /// Commit id of the stash entry. Operations resolve the current
+    /// `stash@{n}` from this id, so another stash being added or dropped
+    /// between rendering and clicking cannot select the wrong entry.
+    pub commit: String,
     pub name: String,
     pub date: String,
 }
@@ -1082,7 +1332,7 @@ impl GitRepo {
         let command = cob_gitcmd::diff(&root, path, staged, PathPlatform::host())
             .map_err(|error| GitError(error.to_string()))?;
         let output = self.run_command(&command)?;
-        Ok(parse_hunks(&output))
+        Ok(parse_hunks(path, staged, &output))
     }
 
     /// Whole-file, two-sided diff. Unstaged changes compare the index against
@@ -1126,7 +1376,7 @@ impl GitRepo {
     /// Revert one hunk in the working tree by rewriting the file from the new
     /// side and the hunk's old side. The write is refused if the file changed
     /// since the diff was loaded.
-    pub fn revert_worktree_hunk(&self, diff: &FileDiff, hunk: &DiffHunk) -> Result<(), GitError> {
+    pub fn revert_worktree_hunk(&self, diff: &FileDiff, hunk_index: usize) -> Result<(), GitError> {
         check_rel(&diff.path)?;
         self.check_escape(&diff.path)?;
         let current = self.read_worktree(&diff.path)?;
@@ -1140,7 +1390,7 @@ impl GitRepo {
                 "file changed on disk since the diff was loaded; reopen it".into(),
             ));
         }
-        let (bytes, delete) = diff.reverted_worktree_bytes(hunk)?;
+        let (bytes, delete) = diff.reverted_worktree_bytes(hunk_index)?;
         let target = self.root.join(&diff.path);
         if delete {
             match fs::remove_file(&target) {
@@ -1157,8 +1407,8 @@ impl GitRepo {
     }
 
     /// Revert one hunk in the index, used for staged changes.
-    pub fn revert_index_hunk(&self, diff: &FileDiff, hunk: &DiffHunk) -> Result<(), GitError> {
-        let patch = diff.patch_for_hunk(hunk)?;
+    pub fn revert_index_hunk(&self, diff: &FileDiff, hunk_index: usize) -> Result<(), GitError> {
+        let patch = diff.patch_for_hunk(hunk_index)?;
         let root = self.root.to_string_lossy();
         self.run_stdin_command(&cob_gitcmd::apply(&root, true, true), &patch)
             .map(|_| ())
@@ -1253,17 +1503,38 @@ impl GitRepo {
         Ok(RawSide::Data(bytes))
     }
 
-    pub fn stage_hunk(&self, path: &str, hunk: &GitHunk, reverse: bool) -> Result<(), GitError> {
-        check_rel(path)?;
-        let patch = cob_gitcmd::hunk_patch(path, &hunk.header, &hunk.body);
+    /// Stage (or unstage, for a hunk parsed from a staged diff) one hunk. The
+    /// path and side come from the hunk itself, so a hunk cannot be applied to
+    /// a different file than the one it was parsed for.
+    pub fn stage_hunk(&self, hunk: &GitHunk) -> Result<(), GitError> {
+        check_rel(hunk.path())?;
+        let patch = hunk.patch();
         let root = self.root.to_string_lossy();
-        self.run_stdin_command(&cob_gitcmd::apply(&root, true, reverse), &patch)
+        self.run_stdin_command(&cob_gitcmd::apply(&root, true, hunk.staged()), &patch)
             .map(|_| ())
+    }
+
+    /// `git reset -- <paths>` needs a HEAD to reset to; before the first
+    /// commit, removing the index entries is the equivalent operation.
+    fn has_head(&self) -> bool {
+        self.run(&["rev-parse", "--verify", "-q", "HEAD"]).is_ok()
+    }
+
+    fn unstage_without_head(&self, paths: &[String]) -> Result<(), GitError> {
+        for path in paths {
+            check_rel(path)?;
+        }
+        let mut args = vec!["rm", "--cached", "-r", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        self.run(&args).map(|_| ())
     }
 
     pub fn unstage(&self, paths: &[String]) -> Result<(), GitError> {
         if paths.is_empty() {
             return Ok(());
+        }
+        if !self.has_head() {
+            return self.unstage_without_head(paths);
         }
         let root = self.root.to_string_lossy();
         let command = cob_gitcmd::unstage_paths(&root, paths, PathPlatform::host())
@@ -1368,6 +1639,12 @@ impl GitRepo {
         }
         if paths.is_empty() {
             return Ok(());
+        }
+        if !self.has_head() {
+            // No HEAD to discard towards: drop the index entries, then the
+            // existing `discard` removes the now-untracked files.
+            self.unstage_without_head(paths)?;
+            return self.discard(paths);
         }
         let mut args = vec!["reset", "--"];
         args.extend(paths.iter().map(String::as_str));
@@ -1484,8 +1761,24 @@ impl GitRepo {
     }
 
     pub fn stash_list(&self) -> Result<Vec<GitStash>, GitError> {
-        let output = self.run(&["stash", "list", "--format=%gd%x09%ci%x09%gs"])?;
+        let output = self.run(&["stash", "list", "--format=%H%x09%gd%x09%ci%x09%gs"])?;
         Ok(parse_stash_list(&output))
+    }
+
+    /// The current `stash@{n}` for `commit`. Stash positions shift whenever an
+    /// entry is added or dropped, so the commit is the only stable identity.
+    fn stash_reference(&self, commit: &str) -> Result<String, GitError> {
+        if commit.is_empty() || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(GitError("invalid stash id".to_string()));
+        }
+        let output = self.run(&["stash", "list", "--format=%H%x09%gd"])?;
+        output
+            .lines()
+            .find_map(|line| {
+                let (hash, reference) = line.split_once('\t')?;
+                (hash == commit).then(|| reference.to_string())
+            })
+            .ok_or_else(|| GitError("the stash entry no longer exists".to_string()))
     }
 
     pub fn stash(&self, message: &str, include_untracked: bool) -> Result<String, GitError> {
@@ -1500,8 +1793,8 @@ impl GitRepo {
         self.run(&args)
     }
 
-    pub fn stash_apply(&self, index: usize, pop: bool) -> Result<String, GitError> {
-        let reference = format!("stash@{{{index}}}");
+    pub fn stash_apply(&self, commit: &str, pop: bool) -> Result<String, GitError> {
+        let reference = self.stash_reference(commit)?;
         self.run(&[
             "stash",
             if pop { "pop" } else { "apply" },
@@ -1509,16 +1802,18 @@ impl GitRepo {
         ])
     }
 
-    pub fn stash_drop(&self, index: usize) -> Result<(), GitError> {
-        let reference = format!("stash@{{{index}}}");
+    pub fn stash_drop(&self, commit: &str) -> Result<(), GitError> {
+        let reference = self.stash_reference(commit)?;
         self.run(&["stash", "drop", &reference]).map(|_| ())
     }
 
     /// Unified diff of one stash entry. CobDeck stashes with
     /// `--include-untracked`, so the diff asks for those files too; Git older
     /// than 2.32 does not know the flag and gets the tracked-only diff.
-    pub fn stash_diff(&self, index: usize) -> Result<String, GitError> {
-        let reference = format!("stash@{{{index}}}");
+    pub fn stash_diff(&self, commit: &str) -> Result<String, GitError> {
+        // `git stash show <commit>` accepts the stash commit itself, so this
+        // works even when another stash shifts `stash@{n}` in the meantime.
+        let reference = self.stash_reference(commit)?;
         match self.run(&[
             "stash",
             "show",
@@ -1617,25 +1912,12 @@ impl GitRepo {
     }
 
     fn run_bytes(&self, args: &[&str]) -> Result<Vec<u8>, GitError> {
-        let mut command = git_command();
-        command
-            .arg("-C")
-            .arg(&self.root)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env("LANG", "C")
-            .env("LC_ALL", "C")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ASKPASS", "")
-            .env("GIT_PAGER", "cat")
-            .env("GIT_MERGE_AUTOEDIT", "no")
-            .env("GIT_LITERAL_PATHSPECS", "1");
-        let output = command
-            .output()
+        let mut command = pinned_command(&self.root);
+        command.args(args);
+        let child = command
+            .spawn()
             .map_err(|error| GitError(format!("git not available: {error}")))?;
+        let output = wait_with_timeout(child, None, COMMAND_TIMEOUT)?;
         if output.status.success() {
             Ok(output.stdout)
         } else {
@@ -1646,33 +1928,12 @@ impl GitRepo {
     }
 
     fn run_stdin(&self, args: &[&str], input: &str) -> Result<String, GitError> {
-        let mut command = git_command();
-        command
-            .arg("-C")
-            .arg(&self.root)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env("LANG", "C")
-            .env("LC_ALL", "C")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ASKPASS", "")
-            .env("GIT_PAGER", "cat")
-            .env("GIT_MERGE_AUTOEDIT", "no")
-            .env("GIT_LITERAL_PATHSPECS", "1");
-        let mut child = command
+        let mut command = pinned_command(&self.root);
+        command.args(args).stdin(Stdio::piped());
+        let child = command
             .spawn()
             .map_err(|error| GitError(format!("git not available: {error}")))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(input.as_bytes())
-                .map_err(|error| GitError(error.to_string()))?;
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|error| GitError(error.to_string()))?;
+        let output = wait_with_timeout(child, Some(input.to_string()), COMMAND_TIMEOUT)?;
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).to_string())
         } else {
@@ -1686,7 +1947,8 @@ impl GitRepo {
     }
 }
 
-pub fn parse_hunks(text: &str) -> Vec<GitHunk> {
+/// Parse `git diff` output into hunks bound to `path` and `staged`.
+pub fn parse_hunks(path: &str, staged: bool, text: &str) -> Vec<GitHunk> {
     let mut hunks = Vec::new();
     let mut current: Option<GitHunk> = None;
     for line in text.lines() {
@@ -1696,6 +1958,8 @@ pub fn parse_hunks(text: &str) -> Vec<GitHunk> {
             }
             let (old_start, old_lines, new_start, new_lines) = parse_hunk_range(line);
             current = Some(GitHunk {
+                path: path.to_string(),
+                staged,
                 header: line.to_string(),
                 old_start,
                 old_lines,
@@ -1938,7 +2202,8 @@ pub fn parse_stash_list(output: &str) -> Vec<GitStash> {
     output
         .lines()
         .filter_map(|line| {
-            let mut parts = line.splitn(3, '\t');
+            let mut parts = line.splitn(4, '\t');
+            let commit = parts.next()?.trim();
             let reference = parts.next()?.trim();
             let date = parts.next().unwrap_or("").trim().to_string();
             let name = parts.next().unwrap_or("").trim().to_string();
@@ -1946,7 +2211,15 @@ pub fn parse_stash_list(output: &str) -> Vec<GitStash> {
                 .strip_prefix("stash@{")?
                 .strip_suffix('}')
                 .and_then(|index| index.parse().ok())?;
-            Some(GitStash { index, name, date })
+            if commit.is_empty() {
+                return None;
+            }
+            Some(GitStash {
+                index,
+                commit: commit.to_string(),
+                name,
+                date,
+            })
         })
         .collect()
 }
@@ -2351,11 +2624,15 @@ mod tests {
         std::fs::write(dir.join("a.txt"), changed).unwrap();
         let hunks = repo.diff_hunks("a.txt", false).unwrap();
         assert_eq!(hunks.len(), 2);
-        repo.stage_hunk("a.txt", &hunks[0], false).unwrap();
+        repo.stage_hunk(&hunks[0]).unwrap();
         let cached = repo.run(&["diff", "--cached"]).unwrap();
         assert!(cached.contains("+line two"));
         assert!(!cached.contains("+line eighteen"));
-        repo.stage_hunk("a.txt", &hunks[0], true).unwrap();
+        // Unstaging uses a hunk parsed from the staged side, so the patch and
+        // the side it applies to stay bound together.
+        let staged = repo.diff_hunks("a.txt", true).unwrap();
+        assert_eq!(staged.len(), 1);
+        repo.stage_hunk(&staged[0]).unwrap();
         let cached = repo.run(&["diff", "--cached"]).unwrap();
         assert!(!cached.contains("+line two"));
         let _ = std::fs::remove_dir_all(dir);
@@ -2616,7 +2893,7 @@ mod tests {
 
         let diff = repo.file_diff("a.txt", None, false).unwrap();
         assert_eq!(diff.hunks.len(), 2);
-        repo.revert_worktree_hunk(&diff, &diff.hunks[0]).unwrap();
+        repo.revert_worktree_hunk(&diff, 0).unwrap();
 
         let after = std::fs::read_to_string(dir.join("a.txt")).unwrap();
         assert!(after.contains("line 2\n"));
@@ -2649,12 +2926,8 @@ mod tests {
 
         let diff = repo.file_diff("a.txt", None, true).unwrap();
         assert_eq!(diff.hunks.len(), 2);
-        assert!(
-            diff.patch_for_hunk(&diff.hunks[0])
-                .unwrap()
-                .contains("+line two")
-        );
-        repo.revert_index_hunk(&diff, &diff.hunks[0]).unwrap();
+        assert!(diff.patch_for_hunk(0).unwrap().contains("+line two"));
+        repo.revert_index_hunk(&diff, 0).unwrap();
 
         let cached = repo.run(&["diff", "--cached"]).unwrap();
         assert!(!cached.contains("+line two"));
@@ -2676,8 +2949,8 @@ mod tests {
 
         // Working tree: revert, then apply the same hunk forward to undo it.
         let diff = repo.file_diff("a.txt", None, false).unwrap();
-        let patch = diff.patch_for_hunk(&diff.hunks[0]).unwrap();
-        repo.revert_worktree_hunk(&diff, &diff.hunks[0]).unwrap();
+        let patch = diff.patch_for_hunk(0).unwrap();
+        repo.revert_worktree_hunk(&diff, 0).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), base);
         repo.apply_worktree_patch(&patch).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), changed);
@@ -2685,8 +2958,8 @@ mod tests {
         // Index: same round trip against the staged side.
         repo.stage(&["a.txt".to_string()]).unwrap();
         let diff = repo.file_diff("a.txt", None, true).unwrap();
-        let patch = diff.patch_for_hunk(&diff.hunks[0]).unwrap();
-        repo.revert_index_hunk(&diff, &diff.hunks[0]).unwrap();
+        let patch = diff.patch_for_hunk(0).unwrap();
+        repo.revert_index_hunk(&diff, 0).unwrap();
         assert!(
             !repo
                 .run(&["diff", "--cached"])
@@ -2715,7 +2988,7 @@ mod tests {
         assert_eq!(stashes.len(), 1);
         assert!(stashes[0].name.contains("view me"));
 
-        let diff = repo.stash_diff(0).unwrap();
+        let diff = repo.stash_diff(&stashes[0].commit).unwrap();
         assert!(diff.contains("a.txt"));
         assert!(diff.contains("+two changed"));
         assert!(diff.contains("fresh.txt"));
@@ -2734,7 +3007,7 @@ mod tests {
         let added = repo.file_diff("new.txt", None, true).unwrap();
         assert!(!added.old_exists);
         assert_eq!(added.hunks.len(), 1);
-        repo.revert_index_hunk(&added, &added.hunks[0]).unwrap();
+        repo.revert_index_hunk(&added, 0).unwrap();
         assert!(repo.run(&["show", ":new.txt"]).is_err());
         let status = repo.status().unwrap();
         assert!(
@@ -2747,8 +3020,7 @@ mod tests {
         // Unstaged untracked file: reverting its only hunk deletes the file.
         let untracked = repo.file_diff("new.txt", None, false).unwrap();
         assert_eq!(untracked.hunks.len(), 1);
-        repo.revert_worktree_hunk(&untracked, &untracked.hunks[0])
-            .unwrap();
+        repo.revert_worktree_hunk(&untracked, 0).unwrap();
         assert!(!dir.join("new.txt").exists());
 
         // Staged deletion: reverting the hunk restores the index entry.
@@ -2757,7 +3029,7 @@ mod tests {
         let deleted = repo.file_diff("a.txt", None, true).unwrap();
         assert!(!deleted.new_exists);
         assert_eq!(deleted.hunks.len(), 1);
-        repo.revert_index_hunk(&deleted, &deleted.hunks[0]).unwrap();
+        repo.revert_index_hunk(&deleted, 0).unwrap();
         assert!(repo.run(&["show", ":a.txt"]).is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2778,7 +3050,7 @@ mod tests {
         repo.stage(&["a.txt".to_string()]).unwrap();
         let diff = repo.file_diff("a.txt", None, true).unwrap();
         assert_eq!(diff.hunks.len(), 1);
-        repo.revert_index_hunk(&diff, &diff.hunks[0]).unwrap();
+        repo.revert_index_hunk(&diff, 0).unwrap();
         assert_eq!(repo.run(&["show", ":a.txt"]).unwrap(), base);
         assert!(!repo.run(&["diff", "--cached"]).unwrap().contains("b1"));
 
@@ -2787,7 +3059,7 @@ mod tests {
         std::fs::write(dir.join("a.txt"), fewer).unwrap();
         repo.stage(&["a.txt".to_string()]).unwrap();
         let diff = repo.file_diff("a.txt", None, true).unwrap();
-        repo.revert_index_hunk(&diff, &diff.hunks[0]).unwrap();
+        repo.revert_index_hunk(&diff, 0).unwrap();
         assert_eq!(repo.run(&["show", ":a.txt"]).unwrap(), base);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2829,7 +3101,7 @@ mod tests {
         assert_eq!(diff.additions, 1);
         assert_eq!(diff.deletions, 1);
         assert_eq!(diff.rows[0].new_text.as_deref(), Some("one"));
-        repo.revert_worktree_hunk(&diff, &diff.hunks[0]).unwrap();
+        repo.revert_worktree_hunk(&diff, 0).unwrap();
         let bytes = std::fs::read(dir.join("a.txt")).unwrap();
         assert_eq!(bytes, base.as_bytes());
         let _ = std::fs::remove_dir_all(dir);
@@ -2843,7 +3115,7 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "two\n").unwrap();
         let diff = repo.file_diff("a.txt", None, false).unwrap();
         std::fs::write(dir.join("a.txt"), "three\n").unwrap();
-        assert!(repo.revert_worktree_hunk(&diff, &diff.hunks[0]).is_err());
+        assert!(repo.revert_worktree_hunk(&diff, 0).is_err());
         assert_eq!(
             std::fs::read_to_string(dir.join("a.txt")).unwrap(),
             "three\n"
@@ -2862,5 +3134,158 @@ mod tests {
         assert!(diff.binary);
         assert!(diff.hunks.is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parsed_hunks_are_bound_to_their_path_and_side() {
+        let text = "@@ -1,3 +1,3 @@\n line one\n-line two\n+line two changed\n line three\n";
+        let hunks = parse_hunks("dir/a.txt", true, text);
+        assert_eq!(hunks.len(), 1);
+        let hunk = &hunks[0];
+        assert_eq!(hunk.path(), "dir/a.txt");
+        assert!(hunk.staged());
+        assert_eq!(hunk.old_start(), 1);
+        assert_eq!(hunk.old_lines(), 3);
+
+        // The patch always names the path the hunk was parsed for.
+        let patch = hunk.patch();
+        assert!(patch.starts_with("diff --git a/dir/a.txt b/dir/a.txt\n"));
+        assert!(patch.contains("@@ -1,3 +1,3 @@"));
+    }
+
+    #[test]
+    fn a_patch_keeps_the_missing_final_newline_markers() {
+        let diff = FileDiff::build("a.txt", "a.txt", false, Some(b"one"), Some(b"two"), false);
+        let patch = diff.patch_for_hunk(0).unwrap();
+        assert!(
+            patch.contains("-one\n\\ No newline at end of file\n"),
+            "{patch}"
+        );
+        assert!(
+            patch.contains("+two\n\\ No newline at end of file\n"),
+            "{patch}"
+        );
+    }
+
+    #[test]
+    fn patch_headers_quote_paths_git_would_misparse() {
+        let diff = FileDiff::build(
+            "a\"b.txt",
+            "a\"b.txt",
+            false,
+            Some(b"one\n"),
+            Some(b"two\n"),
+            false,
+        );
+        let patch = diff.patch_for_hunk(0).unwrap();
+        assert!(
+            patch.starts_with("diff --git \"a/a\\\"b.txt\" \"b/a\\\"b.txt\"\n"),
+            "{patch}"
+        );
+        assert!(patch.contains("--- \"a/a\\\"b.txt\"\n"), "{patch}");
+    }
+
+    #[test]
+    fn a_stash_is_applied_by_commit_after_its_position_shifts() {
+        let Some((dir, repo)) = temp_repo("stash-shift") else {
+            return;
+        };
+        std::fs::write(dir.join("a.txt"), "one\nfirst\n").unwrap();
+        repo.stash("first", false).unwrap();
+        let first = repo.stash_list().unwrap()[0].commit.clone();
+        std::fs::write(dir.join("a.txt"), "one\nsecond\n").unwrap();
+        repo.stash("second", false).unwrap();
+
+        // The first entry is now stash@{1}; applying its old position would
+        // apply "second" instead.
+        repo.stash_apply(&first, false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "one\nfirst\n"
+        );
+
+        repo.stash_drop(&first).unwrap();
+        let remaining = repo.stash_list().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining[0].name.contains("second"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unstage_works_before_the_first_commit() {
+        let Some((dir, repo)) = temp_repo_unborn("unstage-unborn") else {
+            return;
+        };
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.unstage(&["a.txt".to_string()]).unwrap();
+        let status = repo.status().unwrap();
+        assert!(
+            status
+                .files
+                .iter()
+                .any(|file| file.path == "a.txt" && file.unstaged && !file.staged),
+            "the file should be untracked again"
+        );
+        assert!(dir.join("a.txt").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn discard_staged_works_before_the_first_commit() {
+        let Some((dir, repo)) = temp_repo_unborn("discard-unborn") else {
+            return;
+        };
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.discard_staged(&["a.txt".to_string()]).unwrap();
+        assert!(!dir.join("a.txt").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn git_editor_is_pinned_so_a_command_never_opens_one() {
+        let Some((dir, repo)) = temp_repo("editor-env") else {
+            return;
+        };
+        let editor = repo.run(&["var", "GIT_EDITOR"]).unwrap();
+        assert_eq!(editor.trim(), "true");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hung_command_is_killed_at_its_deadline() {
+        let mut command = if cfg!(windows) {
+            let mut command = Command::new("ping");
+            command.args(["-n", "30", "127.0.0.1"]);
+            command
+        } else {
+            let mut command = Command::new("sleep");
+            command.arg("30");
+            command
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = command.spawn().unwrap();
+        let started = Instant::now();
+        let result = wait_with_timeout(child, None, Duration::from_millis(200));
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn diff_hunk_operations_require_an_existing_hunk() {
+        let diff = FileDiff::build(
+            "a.txt",
+            "a.txt",
+            false,
+            Some(b"one\n"),
+            Some(b"two\n"),
+            false,
+        );
+        assert!(diff.reverted_worktree_bytes(9).is_err());
+        assert!(diff.patch_for_hunk(9).is_err());
     }
 }

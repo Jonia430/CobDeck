@@ -340,8 +340,10 @@ pub fn show_commit(root: &str, revision: &str) -> Result<GitCommand, GitCommandE
 
 /// One stash entry as a patch. The reference is built here, so the caller never
 /// needs to spell `stash@{n}` (which revision validation rejects).
-pub fn stash_show(root: &str, index: usize, include_untracked: bool) -> GitCommand {
-    let reference = format!("stash@{{{index}}}");
+/// `git stash show` for one stash commit. The commit id is used instead of a
+/// positional `stash@{n}`: positions shift when another stash is added or
+/// dropped between listing and clicking.
+pub fn stash_show(root: &str, commit: &str, include_untracked: bool) -> GitCommand {
     let mut command = GitCommand::new(root).literal("stash").literal("show");
     if include_untracked {
         command = command.literal("--include-untracked");
@@ -349,7 +351,7 @@ pub fn stash_show(root: &str, index: usize, include_untracked: bool) -> GitComma
     command
         .literal("--patch")
         .literal("--no-color")
-        .data(reference)
+        .data(commit)
 }
 
 pub fn stage_all(root: &str) -> GitCommand {

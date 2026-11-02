@@ -18,7 +18,7 @@ static LINK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://[^\s<>()\[\]{}"']+"#).expect("url regex"));
 
 use crate::theme;
-use crate::ui::terminal::{Selection, TerminalElement, metrics};
+use crate::ui::terminal::{Selection, TerminalElement, grid_size, metrics};
 use crate::ui::text_field::TextField;
 
 pub struct TerminalView {
@@ -26,7 +26,8 @@ pub struct TerminalView {
     pub frame: Option<Arc<Frame>>,
     pub focus_handle: FocusHandle,
     pub font_size: f32,
-    last_size: Arc<Mutex<(u16, u16)>>,
+    /// Cell grid last sent to the session actor.
+    last_size: (u16, u16),
     pub exit: Option<Option<i32>>,
     pub error: Option<String>,
     pub selection: Option<Selection>,
@@ -34,7 +35,9 @@ pub struct TerminalView {
     /// The click only focused an inactive pane; it must not also move the
     /// shell caret (the first click in a window only focuses).
     suppress_click_move: bool,
-    bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    /// Bounds the pane was last painted at. The view writes this while
+    /// painting, so it is one frame behind `render`.
+    bounds: Option<Bounds<Pixels>>,
     search_open: bool,
     search_query: String,
     search_matches: Vec<Selection>,
@@ -110,13 +113,13 @@ impl TerminalView {
             frame: None,
             focus_handle,
             font_size: 14.0,
-            last_size: Arc::new(Mutex::new((0, 0))),
+            last_size: (0, 0),
             exit: None,
             error: None,
             selection: None,
             selecting: false,
             suppress_click_move: false,
-            bounds: Arc::new(Mutex::new(None)),
+            bounds: None,
             search_open: false,
             search_query: String::new(),
             search_matches: Vec::new(),
@@ -132,6 +135,19 @@ impl TerminalView {
 
     pub fn focus(&self, window: &mut Window) {
         window.focus(&self.focus_handle);
+    }
+
+    /// Record the painted bounds and hand a changed cell grid to the session
+    /// actor. This runs from the paint-time sizing probe, not from the frame
+    /// painter: `TerminalElement` never sees the session.
+    fn apply_bounds(&mut self, bounds: Bounds<Pixels>, cols: u16, rows: u16) {
+        self.bounds = Some(bounds);
+        if self.last_size != (cols, rows) {
+            self.last_size = (cols, rows);
+            // Ordered command: the actor applies this after draining output
+            // that arrived before the resize.
+            self.session.resize(cols, rows);
+        }
     }
 
     /// Whether this pane owns the keyboard. The terminal search box is a real
@@ -491,7 +507,7 @@ impl TerminalView {
         position: gpui::Point<Pixels>,
         window: &Window,
     ) -> Option<(usize, usize, bool)> {
-        let bounds = (*self.bounds.lock().unwrap())?;
+        let bounds = self.bounds?;
         let (cell_width, line_height) = metrics(
             window,
             &gpui::font(terminal_font_family()),
@@ -610,11 +626,16 @@ impl TerminalView {
                 return;
             }
         }
-        if modes.mouse_reporting {
+        if modes.mouse_reporting() {
             if let Some(button) = translate_mouse_button(event.button) {
-                if let Some(bytes) =
-                    encode_mouse(button, MouseKind::Press, col as u16, row as u16, modes)
-                {
+                if let Some(bytes) = encode_mouse(
+                    button,
+                    MouseKind::Press,
+                    col as u16,
+                    row as u16,
+                    translate_modifiers(event.modifiers),
+                    modes,
+                ) {
                     self.session.write(bytes);
                 }
             }
@@ -640,12 +661,17 @@ impl TerminalView {
             .as_ref()
             .map(|frame| frame.modes)
             .unwrap_or_default();
-        if modes.mouse_reporting {
+        if modes.mouse_reporting() {
             if let Some(button) = event.pressed_button.and_then(translate_mouse_button) {
                 if let Some((row, col)) = self.cell_at(event.position, window) {
-                    if let Some(bytes) =
-                        encode_mouse(button, MouseKind::Drag, col as u16, row as u16, modes)
-                    {
+                    if let Some(bytes) = encode_mouse(
+                        button,
+                        MouseKind::Drag,
+                        col as u16,
+                        row as u16,
+                        translate_modifiers(event.modifiers),
+                        modes,
+                    ) {
                         self.session.write(bytes);
                     }
                 }
@@ -684,12 +710,17 @@ impl TerminalView {
         let single_cell = self
             .selection
             .is_some_and(|selection| selection.start == selection.end);
-        if modes.mouse_reporting {
+        if modes.mouse_reporting() {
             if let Some(button) = translate_mouse_button(event.button) {
                 if let Some((row, col)) = self.cell_at(event.position, window) {
-                    if let Some(bytes) =
-                        encode_mouse(button, MouseKind::Release, col as u16, row as u16, modes)
-                    {
+                    if let Some(bytes) = encode_mouse(
+                        button,
+                        MouseKind::Release,
+                        col as u16,
+                        row as u16,
+                        translate_modifiers(event.modifiers),
+                        modes,
+                    ) {
                         self.session.write(bytes);
                     }
                 }
@@ -774,13 +805,14 @@ impl TerminalView {
             .as_ref()
             .map(|frame| frame.modes)
             .unwrap_or_default();
-        if modes.mouse_reporting {
+        if modes.mouse_reporting() {
             if let Some((row, col)) = self.cell_at(event.position, window) {
                 if let Some(bytes) = encode_mouse(
                     cob_term::MouseButton::Right,
                     MouseKind::Press,
                     col as u16,
                     row as u16,
+                    translate_modifiers(event.modifiers),
                     modes,
                 ) {
                     self.session.write(bytes);
@@ -816,13 +848,14 @@ impl TerminalView {
             .as_ref()
             .map(|frame| frame.modes)
             .unwrap_or_default();
-        if modes.mouse_reporting {
+        if modes.mouse_reporting() {
             if let Some((row, col)) = self.cell_at(event.position, window) {
                 if let Some(bytes) = encode_mouse(
                     cob_term::MouseButton::Right,
                     MouseKind::Release,
                     col as u16,
                     row as u16,
+                    translate_modifiers(event.modifiers),
                     modes,
                 ) {
                     self.session.write(bytes);
@@ -842,7 +875,7 @@ impl TerminalView {
             .as_ref()
             .map(|frame| frame.modes)
             .unwrap_or_default();
-        if modes.mouse_reporting {
+        if modes.mouse_reporting() {
             if let Some((row, col)) = self.cell_at(event.position, window) {
                 let button = match event.delta {
                     ScrollDelta::Lines(delta) if delta.y > 0.0 => {
@@ -854,9 +887,14 @@ impl TerminalView {
                     _ => Some(cob_term::MouseButton::WheelDown),
                 };
                 if let Some(button) = button {
-                    if let Some(bytes) =
-                        encode_mouse(button, MouseKind::Press, col as u16, row as u16, modes)
-                    {
+                    if let Some(bytes) = encode_mouse(
+                        button,
+                        MouseKind::Press,
+                        col as u16,
+                        row as u16,
+                        translate_modifiers(event.modifiers),
+                        modes,
+                    ) {
                         self.session.write(bytes);
                     }
                 }
@@ -888,17 +926,13 @@ impl TerminalView {
     }
 
     fn pointer_inside(&self, position: Point<Pixels>) -> bool {
-        self.bounds
-            .lock()
-            .ok()
-            .and_then(|bounds| *bounds)
-            .is_some_and(|bounds| bounds.contains(&position))
+        self.bounds.is_some_and(|bounds| bounds.contains(&position))
     }
 
     fn scrollbar_geometry(&self) -> Option<(Bounds<Pixels>, f32, f32, usize)> {
-        let bounds = (*self.bounds.lock().ok()?)?;
+        let bounds = self.bounds?;
         let frame = self.frame.as_ref()?;
-        if frame.modes.mouse_reporting || frame.modes.alternate_screen {
+        if frame.modes.mouse_reporting() || frame.modes.alternate_screen {
             return None;
         }
         let (top, height) = scrollbar_thumb(frame.history_size, frame.display_offset, frame.rows)?;
@@ -1043,9 +1077,6 @@ impl Render for TerminalView {
             cell_width,
             line_height,
             palette: palette.clone(),
-            session: self.session.clone(),
-            last_size: self.last_size.clone(),
-            bounds: self.bounds.clone(),
             selection: self.selection,
         };
 
@@ -1060,7 +1091,7 @@ impl Render for TerminalView {
         } else {
             gpui::rgb(theme::faint())
         };
-        let scrollbar = (!frame.modes.mouse_reporting && !frame.modes.alternate_screen)
+        let scrollbar = (!frame.modes.mouse_reporting() && !frame.modes.alternate_screen)
             .then(|| scrollbar_thumb(frame.history_size, frame.display_offset, frame.rows))
             .flatten()
             .map(|(top, height)| {
@@ -1111,6 +1142,11 @@ impl Render for TerminalView {
                             ElementInputHandler::new(bounds, entity.clone()),
                             cx,
                         );
+                        // The sizing probe: the painted element only draws the
+                        // frame, while the view owns the session and turns the
+                        // measured grid into an ordered resize command.
+                        let (cols, rows) = grid_size(bounds, cell_width, line_height);
+                        entity.update(cx, |this, _cx| this.apply_bounds(bounds, cols, rows));
                         // Window-wide listeners keep an active scrollbar drag
                         // following the pointer after it leaves the pane (or
                         // the window): GPUI's per-element move events stop at
@@ -1425,7 +1461,7 @@ fn selected_text(frame: &Frame, selection: Selection) -> Option<String> {
 /// selection, and the pane refuses to edit while a full-screen or
 /// mouse-reporting program owns the terminal.
 fn caret_move(frame: &Frame, row: usize, col: usize, right_half: bool) -> Option<(bool, usize)> {
-    if frame.modes.mouse_reporting || frame.modes.alternate_screen || frame.display_offset != 0 {
+    if frame.modes.mouse_reporting() || frame.modes.alternate_screen || frame.display_offset != 0 {
         return None;
     }
     if !frame.cursor.visible || row != frame.cursor.row as usize || col >= frame.cols as usize {
@@ -1489,6 +1525,16 @@ fn is_paste_chord(key: &str, mods: Modifiers, macos: bool) -> bool {
 /// expects pasted text, so it keeps paste even if its UI does switch screens.
 fn ctrl_v_is_paste(alternate_screen: bool, agent_running: bool) -> bool {
     !alternate_screen || agent_running
+}
+
+/// GPUI's modifier set to the terminal encoder's copy.
+fn translate_modifiers(modifiers: gpui::Modifiers) -> Modifiers {
+    Modifiers {
+        shift: modifiers.shift,
+        ctrl: modifiers.control,
+        alt: modifiers.alt,
+        meta: modifiers.platform,
+    }
 }
 
 fn translate_key(keystroke: &gpui::Keystroke) -> Option<(Key, Modifiers)> {
@@ -1888,9 +1934,9 @@ mod tests {
         assert_eq!(caret_move(&frame, 0, 3, false), None);
         frame.modes.alternate_screen = false;
 
-        frame.modes.mouse_reporting = true;
+        frame.modes.mouse_mode = cob_term::MouseMode::Click;
         assert_eq!(caret_move(&frame, 0, 3, false), None);
-        frame.modes.mouse_reporting = false;
+        frame.modes.mouse_mode = cob_term::MouseMode::Off;
 
         frame.display_offset = 3;
         assert_eq!(caret_move(&frame, 0, 3, false), None);

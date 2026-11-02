@@ -277,7 +277,7 @@ impl CobDeckApp {
             let target_for_task = target.clone();
             let (tx, rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {
-                let result = match std::fs::read(&source) {
+                let result = match tokio::fs::read(&source).await {
                     Ok(bytes) => match fs.exists(&target_for_task).await {
                         // Same rule as a local drop: never replace an existing
                         // file without telling the user.
@@ -445,12 +445,17 @@ impl CobDeckApp {
             return;
         }
         let path_for_task = path.clone();
+        let target_for_task = target.clone();
         let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
-            let result = fs
-                .read_file(&path_for_task)
-                .await
-                .map_err(|error| error.to_string());
+            // Read over SFTP and write the local copy on the runtime, never on
+            // the UI thread: a large download used to freeze the window.
+            let result = match fs.read_file(&path_for_task).await {
+                Ok(file) => tokio::fs::write(&target_for_task, &file.bytes)
+                    .await
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
             let _ = tx.send(result).await;
         });
         cx.spawn(async move |this, cx| {
@@ -459,13 +464,10 @@ impl CobDeckApp {
             };
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(file) => match std::fs::write(&target, &file.bytes) {
-                        Ok(()) => {
-                            this.remote_tree.explorer.select_only(&path);
-                            this.remote_tree.error = None;
-                        }
-                        Err(error) => this.remote_tree.error = Some(error.to_string()),
-                    },
+                    Ok(()) => {
+                        this.remote_tree.explorer.select_only(&path);
+                        this.remote_tree.error = None;
+                    }
                     Err(error) => this.remote_tree.error = Some(error),
                 }
                 cx.notify();

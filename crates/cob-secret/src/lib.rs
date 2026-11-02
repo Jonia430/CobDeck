@@ -2,7 +2,7 @@
 //!
 //! On Windows this uses DPAPI with user scope, so the blob can only be
 //! decrypted by the same Windows account on the same machine. Callers persist
-//! the encoded string, never the plaintext.
+//! the [`Ciphertext`] returned by [`protect`], never the plaintext.
 //!
 //! Other platforms currently report [`SecretError::Unsupported`] instead of
 //! falling back to a key stored next to the data (which would only obfuscate
@@ -10,6 +10,8 @@
 //! profile usable and ask for the password again.
 
 use std::fmt;
+
+use serde::{Deserialize, Serialize};
 
 /// Marks the encoding version. A future scheme can be added without guessing
 /// what an old blob means.
@@ -60,17 +62,32 @@ impl fmt::Display for SecretError {
 
 impl std::error::Error for SecretError {}
 
+/// An encrypted secret produced by [`protect`].
+///
+/// The inner string is the printable ciphertext. Keeping it in its own type
+/// means plaintext and ciphertext cannot be mixed up: the only ways to build
+/// one are [`protect`] and deserializing a value that was previously stored.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Ciphertext(String);
+
+impl fmt::Debug for Ciphertext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Ciphertext(***)")
+    }
+}
+
 /// Whether [`protect`] can store a secret on this platform.
 pub fn is_available() -> bool {
     cfg!(windows)
 }
 
 /// Encrypt `plaintext` and return a self-describing, printable value.
-pub fn protect(plaintext: &str) -> Result<String, SecretError> {
+pub fn protect(plaintext: &str) -> Result<Ciphertext, SecretError> {
     #[cfg(windows)]
     {
         let blob = windows_dpapi::protect(plaintext.as_bytes())?;
-        Ok(format!("{PREFIX}{}", hex_encode(&blob)))
+        Ok(Ciphertext(format!("{PREFIX}{}", hex_encode(&blob))))
     }
     #[cfg(not(windows))]
     {
@@ -80,8 +97,9 @@ pub fn protect(plaintext: &str) -> Result<String, SecretError> {
 }
 
 /// Decrypt a value produced by [`protect`].
-pub fn unprotect(encoded: &str) -> Result<String, SecretError> {
+pub fn unprotect(encoded: &Ciphertext) -> Result<String, SecretError> {
     let hex = encoded
+        .0
         .strip_prefix(PREFIX)
         .ok_or(SecretError::InvalidFormat)?;
     let blob = hex_decode(hex).ok_or(SecretError::InvalidFormat)?;
@@ -293,8 +311,20 @@ mod tests {
 
     #[test]
     fn unknown_prefix_is_rejected() {
-        assert_eq!(unprotect("not-a-secret"), Err(SecretError::InvalidFormat));
-        assert_eq!(unprotect("dpapi:v1:xyz"), Err(SecretError::InvalidFormat));
+        assert_eq!(
+            unprotect(&Ciphertext("not-a-secret".into())),
+            Err(SecretError::InvalidFormat)
+        );
+        assert_eq!(
+            unprotect(&Ciphertext("dpapi:v1:xyz".into())),
+            Err(SecretError::InvalidFormat)
+        );
+    }
+
+    #[test]
+    fn ciphertext_debug_redacts_the_blob() {
+        let ciphertext = Ciphertext("dpapi:v1:deadbeef".into());
+        assert_eq!(format!("{ciphertext:?}"), "Ciphertext(***)");
     }
 
     #[cfg(windows)]
@@ -302,15 +332,15 @@ mod tests {
     fn dpapi_round_trip_and_tampering() {
         assert!(is_available());
         let encoded = protect("correct horse battery staple").unwrap();
-        assert!(encoded.starts_with(PREFIX));
-        assert!(!encoded.contains("correct horse"));
+        assert!(encoded.0.starts_with(PREFIX));
+        assert!(!encoded.0.contains("correct horse"));
         assert_eq!(unprotect(&encoded).unwrap(), "correct horse battery staple");
 
-        let mut tampered = encoded.clone();
+        let mut tampered = encoded.0.clone();
         let last = tampered.pop().unwrap();
         tampered.push(if last == '0' { '1' } else { '0' });
         assert!(matches!(
-            unprotect(&tampered),
+            unprotect(&Ciphertext(tampered)),
             Err(SecretError::Unprotect(_))
         ));
     }

@@ -151,6 +151,19 @@ impl CobDeckApp {
         } else {
             typed_secret
         };
+        // Password auth with an empty secret is almost always the result of
+        // editing host/user/port away from the saved identity: the lookup no
+        // longer matches, and connecting anyway either fails obscurely or
+        // stores a profile with no secret. Key auth keeps allowing an empty
+        // passphrase for unencrypted keys.
+        if !self.ssh.use_key && secret.is_empty() {
+            self.ssh.error = Some(
+                self.tr("Enter the password for this host.", "请输入该主机的密码。")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
 
         let auth = if self.ssh.use_key {
             let raw = self.ssh.key_path.read(cx).value().trim().to_string();

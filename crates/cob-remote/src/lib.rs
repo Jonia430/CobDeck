@@ -11,9 +11,26 @@ use cob_fsops::{
 use cob_ssh::SshControl;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileType, OpenFlags};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Best-effort removal of a destination left half-written by a failed copy.
+async fn remove_remote_tree(sftp: &SftpSession, path: &str) -> Result<(), RemoteFsError> {
+    let Ok(metadata) = sftp.symlink_metadata(path).await else {
+        return Ok(());
+    };
+    if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
+        for entry in sftp.read_dir(path).await? {
+            let child = format!("{path}/{}", entry.file_name());
+            Box::pin(remove_remote_tree(sftp, &child)).await?;
+        }
+        sftp.remove_dir(path).await?;
+    } else {
+        sftp.remove_file(path).await?;
+    }
+    Ok(())
+}
 
 pub const READ_LIMIT: u64 = 50 * 1024 * 1024;
 pub const TEXT_LIMIT: usize = 5 * 1024 * 1024;
@@ -345,6 +362,11 @@ impl RemoteFs {
             return Err(RemoteFsError::TooLarge(path));
         }
         let bytes = sftp.read(&abs).await?;
+        // The file can grow between `metadata` and `read`; never hand a
+        // buffer larger than the documented read limit to the editor.
+        if bytes.len() as u64 > READ_LIMIT {
+            return Err(RemoteFsError::TooLarge(path));
+        }
         let size = metadata.len();
         let mtime = metadata.modified().ok().and_then(to_secs).unwrap_or(0);
         let extension = abs
@@ -584,7 +606,14 @@ impl RemoteFs {
         if check.no_op {
             return Ok(());
         }
-        self.copy_inner(&sftp, &source, &target, &metadata).await
+        if let Err(error) = self.copy_inner(&sftp, &source, &target, &metadata).await {
+            // The destination did not exist before this call, so removing the
+            // partially written tree is safe and lets the user retry instead of
+            // being blocked by an "already exists" error.
+            let _ = remove_remote_tree(&sftp, &target).await;
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn copy_inner(
@@ -613,18 +642,27 @@ impl RemoteFs {
             }
             return Ok(());
         }
-        let bytes = sftp.read(source).await?;
+        let mut source_file = sftp.open(source).await?;
         // EXCLUDE refuses an existing entry. `try_exists` above follows
         // symlinks, so a dangling link reports "missing": a plain create would
         // then write through the link, outside the workspace.
-        let mut file = sftp
+        let mut target_file = sftp
             .open_with_flags(
                 target,
                 OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
             )
             .await?;
-        file.write_all(&bytes).await?;
-        file.flush().await?;
+        // Stream in bounded chunks: a directory copy must not hold every file
+        // (or one large file) in memory.
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = source_file.read(&mut buffer).await?;
+            if read == 0 {
+                break;
+            }
+            target_file.write_all(&buffer[..read]).await?;
+        }
+        target_file.flush().await?;
         Ok(())
     }
 

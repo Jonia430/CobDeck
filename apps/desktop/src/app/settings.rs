@@ -131,8 +131,16 @@ impl CobDeckApp {
     }
 
     pub(super) fn save_settings(&mut self) {
-        if let Err(error) = self.settings.save(&self.settings_path) {
-            self.error = Some(format!("cannot save settings: {error}"));
+        // Another window may have changed settings after this one loaded them.
+        // Merge before writing so a window resize does not erase them.
+        if let Some(disk) = AppSettings::load_for_merge(&self.settings_path) {
+            self.settings
+                .merge_foreign_changes(&disk, &self.settings_baseline);
+        }
+        self.settings = self.settings.clone().normalize();
+        match self.settings.save(&self.settings_path) {
+            Ok(()) => self.settings_baseline = self.settings.clone(),
+            Err(error) => self.error = Some(format!("cannot save settings: {error}")),
         }
     }
 

@@ -971,6 +971,10 @@ impl CobDeckApp {
             let index = stash.index;
             let name = stash.name.clone();
             let date = stash.date.clone();
+            let open_commit = stash.commit.clone();
+            let apply_commit = stash.commit.clone();
+            let pop_commit = stash.commit.clone();
+            let drop_commit = stash.commit.clone();
             stash_rows.push(
                 div()
                     .id(SharedString::from(format!("git-stash-{index}")))
@@ -983,7 +987,7 @@ impl CobDeckApp {
                     .cursor_pointer()
                     .hover(|style| style.bg(rgba(theme::hover())))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.open_stash(index, cx);
+                        this.open_stash(open_commit.clone(), cx);
                     }))
                     .child(
                         div()
@@ -1001,7 +1005,7 @@ impl CobDeckApp {
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
-                                this.apply_stash(index, false, cx);
+                                this.apply_stash(apply_commit.clone(), false, cx);
                             }))
                             .child("apply"),
                     )
@@ -1013,7 +1017,7 @@ impl CobDeckApp {
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
-                                this.apply_stash(index, true, cx);
+                                this.apply_stash(pop_commit.clone(), true, cx);
                             }))
                             .child("pop"),
                     )
@@ -1025,7 +1029,7 @@ impl CobDeckApp {
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
-                                this.drop_stash(index, cx);
+                                this.drop_stash(drop_commit.clone(), cx);
                             }))
                             .child("drop"),
                     )
@@ -1541,7 +1545,7 @@ impl CobDeckApp {
         let mut marks = Vec::new();
         for hunk in hunks {
             let Some((old_start, old_count, new_start, new_count)) =
-                parse_hunk_header(&hunk.header)
+                parse_hunk_header(hunk.header())
             else {
                 continue;
             };
@@ -1691,10 +1695,12 @@ impl CobDeckApp {
                 let _ = this.update(cx, |this, cx| {
                     match result {
                         Ok(output) => {
+                            let hunks =
+                                parse_hunks(&path_for_update, staged, &output.stdout_text());
                             this.hunks = Some(HunkView::new(
                                 path_for_update,
                                 staged,
-                                parse_hunks(&output.stdout_text()),
+                                hunks,
                                 PathBuf::from(&remote_for_view.root),
                                 Some(remote_for_view),
                             ));
@@ -1731,12 +1737,12 @@ impl CobDeckApp {
         let Some(hunk) = view.hunks.get(index).cloned() else {
             return;
         };
-        let path = view.path.clone();
-        let staged = view.staged;
         let remote = view.remote.clone();
         if let Some(remote) = remote {
-            let patch = hunk_patch(&path, &hunk);
-            let command = remote_shell(&cob_gitcmd::apply(&remote.root, true, staged));
+            // The patch and the index side come from the hunk, which was
+            // parsed for this file and this diff.
+            let patch = hunk.patch();
+            let command = remote_shell(&cob_gitcmd::apply(&remote.root, true, hunk.staged()));
             let generation = self.remote_git_generation;
             let (tx, rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {
@@ -1784,7 +1790,7 @@ impl CobDeckApp {
         let Some(repo) = self.git.as_ref() else {
             return;
         };
-        match repo.stage_hunk(&path, &hunk, staged) {
+        match repo.stage_hunk(&hunk) {
             Ok(()) => {
                 self.hunks = None;
                 self.git_error = None;
@@ -1940,11 +1946,7 @@ impl CobDeckApp {
                 let restore =
                     cob_gitcmd::restore_worktree(&remote.root, &path, PathPlatform::Posix)?;
                 let clean = cob_gitcmd::clean(&remote.root, &path, PathPlatform::Posix)?;
-                Ok(format!(
-                    "{} || {}",
-                    cob_gitcmd::shell_and(&[reset, restore], shq),
-                    remote_shell(&clean)
-                ))
+                Ok(remote_discard_staged_command(&reset, &restore, &clean))
             })();
             match command {
                 Ok(command) => self.remote_git_run(command, cx),
@@ -1985,6 +1987,40 @@ impl CobDeckApp {
         };
         let path = pending.path.clone();
         let staged = pending.staged;
+        let file = self
+            .git_status
+            .as_ref()
+            .and_then(|status| status.files.iter().find(|file| file.path == path));
+        let untracked = file.is_some_and(|file| file.index == '?' || file.kind == "untracked");
+        let added = file.is_some_and(|file| file.index == 'A');
+        let remote = self.remote_git.is_some();
+        let trash = !remote && untracked && self.settings.scm.discard_untracked_to_trash;
+        let detail = if remote && (untracked || (staged && added)) {
+            self.tr(
+                "The file is permanently deleted from the remote host. This cannot be recovered.",
+                "会从远程主机永久删除该文件，无法恢复。",
+            )
+        } else if staged && !added {
+            self.tr(
+                "The file is unstaged and restored to HEAD. These changes cannot be recovered.",
+                "会取消暂存并把文件恢复到 HEAD，这些改动无法恢复。",
+            )
+        } else if untracked && trash {
+            self.tr(
+                "The file is moved to the Recycle Bin when available; otherwise it is permanently deleted. Ctrl+Z restores a recycled file.",
+                "文件会移到回收站（不可用时永久删除）；已移到回收站的文件可用 Ctrl+Z 还原。",
+            )
+        } else if untracked || added {
+            self.tr(
+                "The file is permanently deleted. This cannot be recovered.",
+                "文件会被永久删除，无法恢复。",
+            )
+        } else {
+            self.tr(
+                "The file is restored to HEAD. These changes cannot be recovered.",
+                "会把文件恢复到 HEAD，这些改动无法恢复。",
+            )
+        };
         self.confirm_dialog(
             cx,
             420.0,
@@ -2002,17 +2038,7 @@ impl CobDeckApp {
                 div()
                     .text_xs()
                     .text_color(rgba(theme::muted()))
-                    .child(if staged {
-                        self.tr(
-                            "The file is unstaged and restored to HEAD. These changes cannot be recovered.",
-                            "会取消暂存并把文件恢复到 HEAD，这些改动无法恢复。",
-                        )
-                    } else {
-                        self.tr(
-                            "The file is restored to HEAD. These changes cannot be recovered.",
-                            "会把文件恢复到 HEAD，这些改动无法恢复。",
-                        )
-                    })
+                    .child(detail)
                     .into_any_element(),
             ],
             "discard-cancel",
@@ -2026,7 +2052,7 @@ impl CobDeckApp {
             true,
             |this, _event, _window, cx| this.confirm_discard(cx),
         )
-            .into_any_element()
+        .into_any_element()
     }
     /// Refresh an already-open side-by-side tab for `path` after a Git action
     /// changes its underlying content.
@@ -2468,9 +2494,9 @@ impl CobDeckApp {
         self.refresh_git(cx);
     }
 
-    pub(super) fn apply_stash(&mut self, index: usize, pop: bool, cx: &mut Context<Self>) {
+    pub(super) fn apply_stash(&mut self, commit: String, pop: bool, cx: &mut Context<Self>) {
         if let Some(repo) = self.git.as_ref() {
-            match repo.stash_apply(index, pop) {
+            match repo.stash_apply(&commit, pop) {
                 Ok(_) => self.git_error = None,
                 Err(error) => self.git_error = Some(error.to_string()),
             }
@@ -2478,9 +2504,9 @@ impl CobDeckApp {
         self.refresh_git(cx);
     }
 
-    pub(super) fn drop_stash(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn drop_stash(&mut self, commit: String, cx: &mut Context<Self>) {
         if let Some(repo) = self.git.as_ref() {
-            match repo.stash_drop(index) {
+            match repo.stash_drop(&commit) {
                 Ok(()) => self.git_error = None,
                 Err(error) => self.git_error = Some(error.to_string()),
             }
@@ -2595,6 +2621,26 @@ fn remote_shell(command: &GitCommand) -> String {
     command.shell(shq)
 }
 
+/// Build the remote "discard the staged side too" command.
+///
+/// The reset must succeed before the destructive clean may run: if it fails,
+/// the index state is unknown and cleaning the working tree could delete a
+/// file the user did not ask to discard. After a successful reset a newly
+/// added file is untracked, so `restore` fails and `clean` removes it; for a
+/// tracked file `restore` succeeds and `clean` is never needed.
+fn remote_discard_staged_command(
+    reset: &GitCommand,
+    restore: &GitCommand,
+    clean: &GitCommand,
+) -> String {
+    format!(
+        "{} && ({} || {})",
+        remote_shell(reset),
+        remote_shell(restore),
+        remote_shell(clean)
+    )
+}
+
 /// Build the remote commit command line.
 ///
 /// Remote and local commits must agree: staging uses `add -A` (so a deletion
@@ -2632,6 +2678,28 @@ mod tests {
 
     fn options() -> cob_git::CommitOptions {
         cob_git::CommitOptions::default()
+    }
+
+    #[test]
+    fn a_failed_remote_reset_never_reaches_the_destructive_clean() {
+        let reset =
+            cob_gitcmd::unstage_paths("/srv/app", &["a.txt".into()], PathPlatform::Posix).unwrap();
+        let restore =
+            cob_gitcmd::restore_worktree("/srv/app", "a.txt", PathPlatform::Posix).unwrap();
+        let clean = cob_gitcmd::clean("/srv/app", "a.txt", PathPlatform::Posix).unwrap();
+        let command = remote_discard_staged_command(&reset, &restore, &clean);
+        assert!(
+            command.starts_with(&format!("{} && (", remote_shell(&reset))),
+            "{command}"
+        );
+        assert!(
+            command.ends_with(&format!(" || {})", remote_shell(&clean))),
+            "{command}"
+        );
+        assert!(
+            !command.contains(") || git -C '/srv/app' clean"),
+            "{command}"
+        );
     }
 
     #[test]

@@ -358,9 +358,9 @@ fn diff_list_rows(diff: &FileDiff, expanded: &HashSet<usize>) -> Vec<DiffListRow
         if hunk_index > 0 {
             let previous = &diff.hunks[hunk_index - 1];
             let gap_index = hunk_index - 1;
-            let old_start = previous.old_start + previous.old_len;
-            let new_start = previous.new_start + previous.new_len;
-            let count = hunk.old_start.saturating_sub(old_start);
+            let old_start = previous.old_start() + previous.old_len();
+            let new_start = previous.new_start() + previous.new_len();
+            let count = hunk.old_start().saturating_sub(old_start);
             if count > 0 {
                 rows.push(DiffListRow::GapToggle { gap_index, count });
                 if expanded.contains(&gap_index) {
@@ -373,10 +373,10 @@ fn diff_list_rows(diff: &FileDiff, expanded: &HashSet<usize>) -> Vec<DiffListRow
                 }
             }
         }
-        for row_index in hunk.first_row..hunk.last_row {
+        for row_index in hunk.first_row()..hunk.last_row() {
             rows.push(DiffListRow::Line {
                 row_index,
-                revert_hunk: (row_index == hunk.first_change_row).then_some(hunk_index),
+                revert_hunk: (row_index == hunk.first_change_row()).then_some(hunk_index),
             });
         }
     }
@@ -391,8 +391,8 @@ fn diff_hunk_flat_index(diff: &FileDiff, expanded: &HashSet<usize>, hunk_index: 
             let previous = &diff.hunks[position - 1];
             let gap_index = position - 1;
             let count = hunk
-                .old_start
-                .saturating_sub(previous.old_start + previous.old_len);
+                .old_start()
+                .saturating_sub(previous.old_start() + previous.old_len());
             if count > 0 {
                 index += 1;
                 if expanded.contains(&gap_index) {
@@ -403,7 +403,7 @@ fn diff_hunk_flat_index(diff: &FileDiff, expanded: &HashSet<usize>, hunk_index: 
         if position == hunk_index {
             return index;
         }
-        index += hunk.last_row - hunk.first_row;
+        index += hunk.last_row() - hunk.first_row();
     }
     index
 }
@@ -954,16 +954,15 @@ impl CobDeckApp {
             return;
         }
         let view = view.clone();
-        let (hunk, path, orig_path, staged, remote, repo_root) = {
+        let (path, orig_path, staged, remote, repo_root) = {
             let borrowed = view.borrow();
             if borrowed.busy {
                 return;
             }
-            let Some(hunk) = borrowed.diff.hunks.get(hunk_index).cloned() else {
+            if borrowed.diff.hunks.get(hunk_index).is_none() {
                 return;
-            };
+            }
             (
-                hunk,
                 borrowed.diff.path.clone(),
                 borrowed.orig_path.clone(),
                 borrowed.diff.staged,
@@ -986,7 +985,7 @@ impl CobDeckApp {
         }
         // Capture the forward patch before reverting: applying it again is the
         // undo for both the index and the working-tree paths.
-        let undo_patch = view.borrow().diff.patch_for_hunk(&hunk).ok();
+        let undo_patch = view.borrow().diff.patch_for_hunk(hunk_index).ok();
         {
             let mut borrowed = view.borrow_mut();
             borrowed.busy = true;
@@ -1003,9 +1002,9 @@ impl CobDeckApp {
                 // modify the wrong file.
                 match GitRepo::new(&repo_root) {
                     Ok(repo) => if staged {
-                        repo.revert_index_hunk(&borrowed.diff, &hunk)
+                        repo.revert_index_hunk(&borrowed.diff, hunk_index)
                     } else {
-                        repo.revert_worktree_hunk(&borrowed.diff, &hunk)
+                        repo.revert_worktree_hunk(&borrowed.diff, hunk_index)
                     }
                     .map_err(|error| error.to_string()),
                     Err(error) => Err(error.to_string()),
@@ -1029,7 +1028,7 @@ impl CobDeckApp {
         };
 
         if staged {
-            let patch = match view.borrow().diff.patch_for_hunk(&hunk) {
+            let patch = match view.borrow().diff.patch_for_hunk(hunk_index) {
                 Ok(patch) => patch,
                 Err(error) => {
                     let mut borrowed = view.borrow_mut();
@@ -1098,7 +1097,7 @@ impl CobDeckApp {
             return;
         }
 
-        let (bytes, delete) = match view.borrow().diff.reverted_worktree_bytes(&hunk) {
+        let (bytes, delete) = match view.borrow().diff.reverted_worktree_bytes(hunk_index) {
             Ok(result) => result,
             Err(error) => {
                 let mut borrowed = view.borrow_mut();
@@ -1284,26 +1283,23 @@ impl CobDeckApp {
 
     /// Open a read-only unified diff of one stash entry, the same way the
     /// commit history renders `git show`.
-    pub(super) fn open_stash(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn open_stash(&mut self, commit: String, cx: &mut Context<Self>) {
         self.remember_position(&NavPosition {
-            path: format!("stash: {index}"),
+            path: format!("stash: {commit}"),
             line: 0,
             column: 0,
         });
-        let name = self
-            .git_stashes
-            .iter()
-            .find(|stash| stash.index == index)
-            .map(|stash| stash.name.clone())
-            .unwrap_or_default();
+        let stash = self.git_stashes.iter().find(|stash| stash.commit == commit);
+        let index = stash.map(|stash| stash.index).unwrap_or(0);
+        let name = stash.map(|stash| stash.name.clone()).unwrap_or_default();
         let label = if name.is_empty() {
             format!("stash@{{{index}}}")
         } else {
             format!("stash@{{{index}}}: {name}")
         };
         if let Some(remote) = self.remote_git.clone() {
-            let command = cob_gitcmd::stash_show(&remote.root, index, true).shell(shq);
-            let fallback = cob_gitcmd::stash_show(&remote.root, index, false).shell(shq);
+            let command = cob_gitcmd::stash_show(&remote.root, &commit, true).shell(shq);
+            let fallback = cob_gitcmd::stash_show(&remote.root, &commit, false).shell(shq);
             let label_for_task = label.clone();
             let (tx, rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {
@@ -1366,7 +1362,7 @@ impl CobDeckApp {
             cx.notify();
             return;
         };
-        match repo.stash_diff(index) {
+        match repo.stash_diff(&commit) {
             Ok(text) => {
                 let binary = text.as_bytes().contains(&0);
                 self.set_active_file(
@@ -1518,7 +1514,7 @@ impl CobDeckApp {
         let Some(file) = self.editors.get(index) else {
             return false;
         };
-        if file.binary || file.read_only {
+        if file.binary || file.read_only || file.truncated {
             return true;
         }
         // A remote write is already in flight; starting a second one would let
@@ -5405,7 +5401,7 @@ mod tests {
         for (hunk, entry) in diff.hunks.iter().enumerate() {
             let index = diff_hunk_flat_index(&diff, &HashSet::new(), hunk);
             match collapsed[index] {
-                DiffListRow::Line { row_index, .. } => assert_eq!(row_index, entry.first_row),
+                DiffListRow::Line { row_index, .. } => assert_eq!(row_index, entry.first_row()),
                 _ => panic!("hunk {hunk} should start on a line row"),
             }
         }

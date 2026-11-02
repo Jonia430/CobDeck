@@ -182,7 +182,7 @@ impl CobDeckApp {
                                     .flex_1()
                                     .text_xs()
                                     .text_color(rgba(theme::text()))
-                                    .child(hunk.header.clone()),
+                                    .child(hunk.header().to_string()),
                             )
                             .child(
                                 div()

@@ -311,6 +311,16 @@ impl Terminal {
         }
 
         let cursor_point = grid.cursor.point;
+        // A CUP can land the cursor on the spacer cell of a wide character;
+        // paint it on the glyph itself, like alacritty's RenderableCursor.
+        let mut cursor_column = cursor_point.column.0;
+        if cursor_column > 0
+            && grid[cursor_point]
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            cursor_column -= 1;
+        }
         let cursor_row = cursor_point.line.0 + display_offset as i32;
         let cursor_visible = self.term.mode().contains(TermMode::SHOW_CURSOR)
             && cursor_row >= 0
@@ -329,7 +339,7 @@ impl Terminal {
             rows: rows as u16,
             cells,
             cursor: Cursor {
-                col: cursor_point.column.0 as u16,
+                col: cursor_column as u16,
                 row: cursor_row.max(0) as u16,
                 shape,
                 blinking: cursor_style.blinking,
@@ -460,6 +470,17 @@ mod tests {
         assert_eq!(frame.row_text(1).trim_end(), "world");
         assert_eq!(frame.cursor.row, 1);
         assert_eq!(frame.cursor.col, 5);
+    }
+
+    #[test]
+    fn a_cursor_on_a_wide_character_spacer_uses_the_glyph_column() {
+        let mut term = Terminal::new(10, 3, 10);
+        term.feed("中".as_bytes());
+        // CUP can land on the spacer half of a double-width glyph.
+        term.feed(b"\x1b[1;2H");
+        let frame = term.frame();
+        assert!(frame.cells[0].wide, "{:?}", frame.cells[0]);
+        assert_eq!(frame.cursor.col, 0);
     }
 
     #[test]

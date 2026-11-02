@@ -215,7 +215,9 @@ impl OpenFile {
             image: content.image,
             image_limit,
             truncated: content.truncated,
-            read_only: false,
+            // The buffer only holds the first chunk of a truncated file;
+            // saving it back would delete the rest of the file.
+            read_only: content.truncated,
             cursor: 0,
             selection_anchor: None,
             error: None,
@@ -287,7 +289,8 @@ impl OpenFile {
             image,
             image_limit,
             truncated: content.truncated,
-            read_only: false,
+            // A truncated remote read must never be written back.
+            read_only: content.truncated,
             cursor: 0,
             selection_anchor: None,
             error: None,

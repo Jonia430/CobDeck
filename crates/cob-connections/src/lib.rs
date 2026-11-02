@@ -308,15 +308,15 @@ impl SavedSession {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SavedAuth {
     Password {
-        /// [`cob_secret`] ciphertext. `None` means no password was saved yet.
+        /// [`cob_secret::Ciphertext`]. `None` means no password was saved yet.
         #[serde(default)]
-        secret: Option<String>,
+        secret: Option<cob_secret::Ciphertext>,
     },
     Key {
         path: PathBuf,
-        /// [`cob_secret`] ciphertext for the key passphrase.
+        /// [`cob_secret::Ciphertext`] for the key passphrase.
         #[serde(default)]
-        passphrase: Option<String>,
+        passphrase: Option<cob_secret::Ciphertext>,
     },
 }
 
@@ -517,8 +517,8 @@ impl SavedSessions {
     pub fn secret(&self, id: &str) -> Result<Option<String>, StoreError> {
         let session = self.get(id).ok_or(StoreError::MissingSession)?;
         let encrypted = match &session.auth {
-            SavedAuth::Password { secret } => secret.as_deref(),
-            SavedAuth::Key { passphrase, .. } => passphrase.as_deref(),
+            SavedAuth::Password { secret } => secret.as_ref(),
+            SavedAuth::Key { passphrase, .. } => passphrase.as_ref(),
         };
         match encrypted {
             Some(value) => Ok(Some(cob_secret::unprotect(value)?)),
@@ -642,6 +642,11 @@ mod tests {
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+    /// Build a ciphertext the way loading `ssh-sessions.json` does.
+    fn stored(value: &str) -> cob_secret::Ciphertext {
+        serde_json::from_str(&serde_json::to_string(value).unwrap()).unwrap()
+    }
+
     fn temp_dir(name: &str) -> PathBuf {
         let unique = format!(
             "cob-connections-{name}-{}-{}",
@@ -741,7 +746,7 @@ mod tests {
     #[test]
     fn saved_auth_debug_redacts_ciphertext() {
         let auth = SavedAuth::Password {
-            secret: Some("dpapi:v1:deadbeef".into()),
+            secret: Some(stored("dpapi:v1:deadbeef")),
         };
         let debug = format!("{auth:?}");
         assert!(debug.contains("***"));
@@ -749,11 +754,22 @@ mod tests {
 
         let auth = SavedAuth::Key {
             path: PathBuf::from("C:\\keys\\id_ed25519"),
-            passphrase: Some("dpapi:v1:cafe".into()),
+            passphrase: Some(stored("dpapi:v1:cafe")),
         };
         let debug = format!("{auth:?}");
         assert!(debug.contains("***"));
         assert!(!debug.contains("cafe"));
+    }
+
+    #[test]
+    fn ciphertext_newtype_keeps_the_stored_json_shape() {
+        // `ssh-sessions.json` written by older builds must keep loading.
+        let auth = SavedAuth::Password {
+            secret: Some(stored("dpapi:v1:deadbeef")),
+        };
+        let json = serde_json::to_value(&auth).unwrap();
+        assert_eq!(json["kind"], "password");
+        assert_eq!(json["secret"], "dpapi:v1:deadbeef");
     }
 
     #[test]
@@ -785,7 +801,7 @@ mod tests {
             false,
             None,
             SavedAuth::Password {
-                secret: Some("old-ciphertext".into()),
+                secret: Some(stored("old-ciphertext")),
             },
         );
         store.upsert(

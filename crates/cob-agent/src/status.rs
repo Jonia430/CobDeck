@@ -275,11 +275,14 @@ impl StatusTracker {
         }
 
         let clean = strip_ansi(&String::from_utf8_lossy(data));
-        if !clean.trim().is_empty() {
-            self.waiting = WAIT_PATTERNS.iter().any(|pattern| pattern.is_match(&clean));
-            if self.waiting {
-                self.last_waiting_ms = Some(now_ms);
-            }
+        if !clean.trim().is_empty() && WAIT_PATTERNS.iter().any(|pattern| pattern.is_match(&clean))
+        {
+            // Only a matching question refreshes the latch. Unrelated output
+            // must not clear it: the wait window is what keeps a prompt that
+            // scrolled out of the feed visible, and `ShellEvent::Prompt`, an
+            // exit or the window expiry clear it explicitly.
+            self.waiting = true;
+            self.last_waiting_ms = Some(now_ms);
         }
 
         let before_diagnostics = self.diagnostics.clone();
@@ -1189,6 +1192,21 @@ mod tests {
         let mut tracker = StatusTracker::new("shell", 0);
         tracker.feed(b"\x1b]0;bad\x01 title\x07", 10);
         assert_eq!(tracker.snapshot().title.as_deref(), Some("bad title"));
+    }
+
+    #[test]
+    fn unrelated_output_does_not_clear_a_pending_wait() {
+        let mut tracker = StatusTracker::new("agent", 0);
+        tracker.feed(b"[y/N]\n", 1000);
+        tracker.tick(4000);
+        assert_eq!(tracker.snapshot().status, SessionStatus::Waiting);
+
+        // A progress line without a question must not cancel the latch; before
+        // the fix any non-empty chunk recomputed `waiting` and effectively
+        // shrank the five-minute window to one chunk.
+        tracker.feed(b"still compiling...\n", 4100);
+        tracker.tick(7000);
+        assert_eq!(tracker.snapshot().status, SessionStatus::Waiting);
     }
 
     #[test]

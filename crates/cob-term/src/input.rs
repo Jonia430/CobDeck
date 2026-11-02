@@ -2,10 +2,11 @@
 //! terminal program expects.
 //!
 //! This intentionally covers the common xterm protocol (including application
-//! cursor keys and bracketed paste). Kitty's keyboard protocol is recognised
-//! by the terminal state but full encoding is a later milestone.
+//! cursor keys and bracketed paste). Kitty's keyboard protocol is not
+//! implemented: the emulator's `kitty_keyboard` option is off, so the
+//! sequences are consumed but never reported.
 
-use crate::frame::Modes;
+use crate::frame::{Modes, MouseMode};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -262,35 +263,56 @@ pub enum MouseKind {
 }
 
 /// Encode a mouse event. `col`/`row` are zero-based cell coordinates.
+///
+/// Shift/Alt/Ctrl are added to the button code as xterm expects; a click-only
+/// application (DECSET 1000) never receives a drag. The classic protocol
+/// bottoms out at 223, because its coordinates are offset by 32 and capped.
 pub fn encode_mouse(
     button: MouseButton,
     kind: MouseKind,
     col: u16,
     row: u16,
+    modifiers: Modifiers,
     modes: Modes,
 ) -> Option<Vec<u8>> {
-    if !modes.mouse_reporting {
+    if modes.mouse_mode == MouseMode::Off {
+        return None;
+    }
+    if kind == MouseKind::Drag && !modes.mouse_mode.reports_motion() {
         return None;
     }
 
-    let mut code = match button {
+    let mut modifier_bits = 0u16;
+    if modifiers.shift {
+        modifier_bits += 4;
+    }
+    if modifiers.alt {
+        modifier_bits += 8;
+    }
+    if modifiers.ctrl {
+        modifier_bits += 16;
+    }
+    let button_code = match button {
         MouseButton::Left => 0,
         MouseButton::Middle => 1,
         MouseButton::Right => 2,
         MouseButton::WheelUp => 64,
         MouseButton::WheelDown => 65,
     };
-    if kind == MouseKind::Drag {
-        code += 32;
-    }
+    let code = button_code + modifier_bits + if kind == MouseKind::Drag { 32 } else { 0 };
 
     if modes.sgr_mouse {
         let final_byte = if kind == MouseKind::Release { 'm' } else { 'M' };
         Some(format!("\x1b[<{code};{};{}{final_byte}", col + 1, row + 1).into_bytes())
     } else {
-        let release = if kind == MouseKind::Release { 3 } else { code };
-        let x = (col as u32 + 1 + 32).min(255) as u8;
-        let y = (row as u32 + 1 + 32).min(255) as u8;
+        let release = if kind == MouseKind::Release {
+            3 + modifier_bits
+        } else {
+            code
+        };
+        // X10/X11 coordinates cap at 223 (255 - 32 offset).
+        let x = (col as u32 + 1 + 32).min(223) as u8;
+        let y = (row as u32 + 1 + 32).min(223) as u8;
         Some(vec![0x1b, b'[', b'M', 32 + release as u8, x, y])
     }
 }
@@ -411,17 +433,109 @@ mod tests {
     #[test]
     fn sgr_mouse() {
         let modes = Modes {
-            mouse_reporting: true,
+            mouse_mode: MouseMode::Click,
             sgr_mouse: true,
             ..Modes::default()
         };
         assert_eq!(
-            encode_mouse(MouseButton::Left, MouseKind::Press, 0, 0, modes).unwrap(),
+            encode_mouse(
+                MouseButton::Left,
+                MouseKind::Press,
+                0,
+                0,
+                Modifiers::NONE,
+                modes
+            )
+            .unwrap(),
             b"\x1b[<0;1;1M"
         );
         assert_eq!(
-            encode_mouse(MouseButton::Left, MouseKind::Release, 4, 2, modes).unwrap(),
+            encode_mouse(
+                MouseButton::Left,
+                MouseKind::Release,
+                4,
+                2,
+                Modifiers::NONE,
+                modes
+            )
+            .unwrap(),
             b"\x1b[<0;5;3m"
         );
+    }
+
+    #[test]
+    fn mouse_modifiers_and_motion_modes() {
+        let click = Modes {
+            mouse_mode: MouseMode::Click,
+            sgr_mouse: true,
+            ..Modes::default()
+        };
+        // DECSET 1000 never receives a drag.
+        assert_eq!(
+            encode_mouse(
+                MouseButton::Left,
+                MouseKind::Drag,
+                1,
+                1,
+                Modifiers::NONE,
+                click
+            ),
+            None
+        );
+        assert_eq!(
+            encode_mouse(
+                MouseButton::Left,
+                MouseKind::Press,
+                0,
+                0,
+                Modifiers {
+                    shift: true,
+                    ..Modifiers::NONE
+                },
+                click
+            )
+            .unwrap(),
+            b"\x1b[<4;1;1M"
+        );
+
+        let drag = Modes {
+            mouse_mode: MouseMode::Drag,
+            sgr_mouse: true,
+            ..Modes::default()
+        };
+        assert_eq!(
+            encode_mouse(
+                MouseButton::Left,
+                MouseKind::Drag,
+                0,
+                0,
+                Modifiers {
+                    ctrl: true,
+                    ..Modifiers::NONE
+                },
+                drag
+            )
+            .unwrap(),
+            b"\x1b[<48;1;1M"
+        );
+    }
+
+    #[test]
+    fn classic_mouse_coordinates_are_capped_at_223() {
+        let modes = Modes {
+            mouse_mode: MouseMode::Click,
+            ..Modes::default()
+        };
+        let bytes = encode_mouse(
+            MouseButton::Left,
+            MouseKind::Press,
+            500,
+            500,
+            Modifiers::NONE,
+            modes,
+        )
+        .unwrap();
+        assert_eq!(bytes[4], 223);
+        assert_eq!(bytes[5], 223);
     }
 }

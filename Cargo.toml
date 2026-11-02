@@ -43,7 +43,7 @@ log = "0.4"
 env_logger = "0.11"
 alacritty_terminal = "0.26"
 portable-pty = "0.9"
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync", "fs"] }
 russh = { version = "0.64", default-features = false, features = ["ring", "rsa", "flate2"] }
 dirs = "6.0"
 notify = "8"

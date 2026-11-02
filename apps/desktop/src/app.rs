@@ -330,7 +330,7 @@ impl HunkPreview {
     fn new(hunk: &GitHunk) -> Self {
         let mut lines = Vec::new();
         let mut hidden = 0;
-        for (index, line) in hunk.body.lines().enumerate() {
+        for (index, line) in hunk.body().lines().enumerate() {
             if index >= HUNK_PREVIEW_LINES {
                 hidden += 1;
                 continue;
@@ -1418,6 +1418,9 @@ pub struct CobDeckApp {
     workspace_states_saved: WorkspaceStateStore,
     workspace_state_path: PathBuf,
     settings: AppSettings,
+    /// Settings as this window last loaded or saved them; a save merges
+    /// changes other windows made in the meantime.
+    settings_baseline: AppSettings,
     settings_path: PathBuf,
     starship: Option<starship::Tools>,
     show_settings: bool,
@@ -1739,6 +1742,7 @@ impl CobDeckApp {
             workspace_states_saved: workspace_states.clone(),
             workspace_states,
             workspace_state_path,
+            settings_baseline: settings.clone(),
             settings,
             settings_path,
             starship,
@@ -2700,11 +2704,6 @@ fn chord_matches(chord: &str, keystroke: &gpui::Keystroke) -> bool {
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     key == typed || key == character
-}
-
-fn hunk_patch(path: &str, hunk: &GitHunk) -> String {
-    // One generator for the local hunk buttons and the remote SSH path.
-    cob_gitcmd::hunk_patch(path, &hunk.header, &hunk.body)
 }
 
 fn parent_path(path: &str) -> String {

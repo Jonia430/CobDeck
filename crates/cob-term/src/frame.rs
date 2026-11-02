@@ -86,12 +86,33 @@ pub struct Cursor {
     pub visible: bool,
 }
 
+/// Which mouse events the application asked for. Collapsing these to one
+/// boolean loses the drag distinction: a click-only application (DECSET 1000)
+/// must not receive drag events, while 1002/1003 must.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MouseMode {
+    #[default]
+    Off,
+    /// DECSET 1000: presses and releases only.
+    Click,
+    /// DECSET 1002: presses, releases and drags while a button is held.
+    Drag,
+    /// DECSET 1003: every motion event.
+    Motion,
+}
+
+impl MouseMode {
+    pub fn reports_motion(self) -> bool {
+        matches!(self, Self::Drag | Self::Motion)
+    }
+}
+
 /// The subset of terminal modes the renderer and input encoder need.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Modes {
     pub app_cursor: bool,
     pub bracketed_paste: bool,
-    pub mouse_reporting: bool,
+    pub mouse_mode: MouseMode,
     pub sgr_mouse: bool,
     pub alternate_screen: bool,
     pub show_cursor: bool,
@@ -100,15 +121,28 @@ pub struct Modes {
 
 impl Modes {
     pub fn from_term_mode(mode: TermMode) -> Self {
+        let mouse_mode = if mode.contains(TermMode::MOUSE_MOTION) {
+            MouseMode::Motion
+        } else if mode.contains(TermMode::MOUSE_DRAG) {
+            MouseMode::Drag
+        } else if mode.contains(TermMode::MOUSE_REPORT_CLICK) {
+            MouseMode::Click
+        } else {
+            MouseMode::Off
+        };
         Self {
             app_cursor: mode.contains(TermMode::APP_CURSOR),
             bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
-            mouse_reporting: mode.intersects(TermMode::MOUSE_MODE),
+            mouse_mode,
             sgr_mouse: mode.contains(TermMode::SGR_MOUSE),
             alternate_screen: mode.contains(TermMode::ALT_SCREEN),
             show_cursor: mode.contains(TermMode::SHOW_CURSOR),
             focus_events: mode.contains(TermMode::FOCUS_IN_OUT),
         }
+    }
+
+    pub fn mouse_reporting(self) -> bool {
+        self.mouse_mode != MouseMode::Off
     }
 }
 

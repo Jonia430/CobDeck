@@ -1,8 +1,7 @@
 //! The terminal renderer. It paints immutable frames; it never parses bytes.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use cob_session::SessionHandle;
 use cob_term::{Frame, FrameCell, Palette, Rgb};
 use gpui::{
     Bounds, Element, Font, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, Point,
@@ -34,6 +33,16 @@ impl Selection {
     }
 }
 
+/// The cell grid a pane of `bounds` fits. The view uses the same helper to
+/// issue the resize, so the painted grid and the session size cannot drift.
+pub fn grid_size(bounds: Bounds<Pixels>, cell_width: Pixels, line_height: Pixels) -> (u16, u16) {
+    let cols = ((bounds.size.width / cell_width).floor() as i64).clamp(2, 500) as u16;
+    let rows = ((bounds.size.height / line_height).floor() as i64).clamp(1, 300) as u16;
+    (cols, rows)
+}
+
+/// Paints an immutable [`Frame`]. It never touches the session: measuring the
+/// pane and issuing a resize belongs to `TerminalView`.
 pub struct TerminalElement {
     pub frame: Arc<Frame>,
     pub font: Font,
@@ -41,9 +50,6 @@ pub struct TerminalElement {
     pub cell_width: Pixels,
     pub line_height: Pixels,
     pub palette: Palette,
-    pub session: Arc<SessionHandle>,
-    pub last_size: Arc<Mutex<(u16, u16)>>,
-    pub bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub selection: Option<Selection>,
 }
 
@@ -99,16 +105,7 @@ impl Element for TerminalElement {
         _window: &mut Window,
         _cx: &mut gpui::App,
     ) -> Self::PrepaintState {
-        let cols = ((bounds.size.width / self.cell_width).floor() as i64).clamp(2, 500) as u16;
-        let rows = ((bounds.size.height / self.line_height).floor() as i64).clamp(1, 300) as u16;
-        *self.bounds.lock().unwrap() = Some(bounds);
-        let mut last = self.last_size.lock().unwrap();
-        if *last != (cols, rows) {
-            *last = (cols, rows);
-            // Ordered command: the session actor applies this after draining
-            // output that arrived before the resize.
-            self.session.resize(cols, rows);
-        }
+        let (cols, rows) = grid_size(bounds, self.cell_width, self.line_height);
         Prepaint { cols, rows }
     }
 
@@ -374,6 +371,15 @@ mod tests {
             .into_iter()
             .map(|segment| (segment.col, segment.text.trim_end().to_string()))
             .collect()
+    }
+
+    #[test]
+    fn grid_size_fits_the_bounds_and_stays_usable() {
+        let empty = Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(0.0)));
+        assert_eq!(grid_size(empty, px(8.0), px(16.0)), (2, 1));
+
+        let pane = Bounds::new(point(px(4.0), px(8.0)), size(px(800.0), px(480.0)));
+        assert_eq!(grid_size(pane, px(8.0), px(16.0)), (100, 30));
     }
 
     #[test]
