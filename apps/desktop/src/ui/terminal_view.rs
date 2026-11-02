@@ -931,7 +931,7 @@ impl TerminalView {
         let right = f32::from(bounds.origin.x + bounds.size.width);
         let x = f32::from(position.x);
         let y = f32::from(position.y);
-        x >= right - SCROLLBAR_HIT_WIDTH && y >= thumb_top && y <= thumb_top + thumb_height
+        scrollbar_hit(x, right) && y >= thumb_top && y <= thumb_top + thumb_height
     }
 
     fn pointer_inside(&self, position: Point<Pixels>) -> bool {
@@ -1657,6 +1657,14 @@ const SCROLLBAR_HIT_WIDTH: f32 = 6.0;
 /// scrollback still leaves something to grab.
 const MIN_SCROLLBAR_THUMB: f32 = 0.06;
 
+/// Whether `x` is inside the scrollbar's hover/click band of a pane whose
+/// right edge is `right`. The band must stop at the pane edge: a lower bound
+/// alone kept the thumb widened after the pointer crossed into the pane to
+/// the right.
+fn scrollbar_hit(x: f32, right: f32) -> bool {
+    x >= right - SCROLLBAR_HIT_WIDTH && x <= right
+}
+
 /// `(top, height)` of the scrollback thumb, both as fractions of the terminal
 /// height. `display_offset` counts lines scrolled up from the live screen.
 fn scrollbar_thumb(history_size: usize, display_offset: usize, rows: u16) -> Option<(f32, f32)> {
@@ -1980,6 +1988,17 @@ mod tests {
 
         let (top, height) = scrollbar_thumb(100, 50, 24).unwrap();
         assert!(top > 0.0 && top + height < 1.0);
+    }
+
+    #[test]
+    fn scrollbar_hover_stops_at_the_pane_edge() {
+        // The band covers the six pixels inside the right edge...
+        assert!(super::scrollbar_hit(94.0, 100.0));
+        assert!(super::scrollbar_hit(100.0, 100.0));
+        assert!(!super::scrollbar_hit(93.0, 100.0));
+        // ...and ends there: the pane to the right must not keep it widened.
+        assert!(!super::scrollbar_hit(100.5, 100.0));
+        assert!(!super::scrollbar_hit(140.0, 100.0));
     }
 
     #[test]
