@@ -782,6 +782,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | （未提交） | 第十一轮续：第四批高危（§9.15） | Paste/Focus 前排空 feed、Agent 颜色/icon 校验、POSIX 参数反斜杠引用、颜色正则与解析器一致 |
 | （未提交） | REM-29（§9.15） | `SshAuth::Agent`（OpenSSH agent / Pageant）、`SavedAuth::Agent` 持久化、SSH 表单第三种认证方式、keyboard-interactive 密码应答 |
 | （未提交） | EDT-12（§9.15） | 远程移动同名冲突弹窗、覆盖前备份并失败回滚、远程确认文案明确永久删除 |
+| （未提交） | GIT-14（§9.15） | 丢弃重命名时同时处理新路径与旧路径，本地/远程一致 |
 
 - P0：25 / 25 已修，全部有触发路径复核（P0-13 的报告描述已更正，见 §9.1）。
 - P1：已修 60 余条、部分修复 40 余条（§9.3–§9.15 相加）；2026-11-02 已按当前代码逐条复核，§9.7 第 3 项改为精确清单。
@@ -831,10 +832,10 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 - [ ] `EDT-12`（远程移动冲突提示与安全覆盖已做；远程删除仍无回收站/撤销）
 - [ ] `REM-01 / 03 / 04 / 06 / 07 / 15 / 17 / 27 / 29 / 49`（REM-29 已接入 ssh-agent 与 keyboard-interactive 密码应答；`~/.ssh/config`、一次性验证码 UI 仍缺）
 - [ ] `CFG-02 / 05 / 06`
-- [ ] `GIT-02 / 08 / 14 / 19`（GIT-08 只剩 file mode；GIT-14 的丢弃仍只带新路径）
+- [ ] `GIT-02 / 08 / 19`（GIT-08 只剩 file mode）
 - [ ] `UI-05 / 11 / 12 / 21 / 26 / 27`（UI-12 已 fail-closed，仍不限帧数）
 
-已由 §9.15 关闭：`REM-05 / 12 / 19 / 28 / 33 / 34 / 35 / 38 / 43`、`GIT-05 / 12 / 13 / 16 / 17 / 18 / 20`、`TERM-04 / 08 / 12 / 18`、`AGT-01 / 07 / 08 / 15`、`CFG-11`、`EDT-11`、`UI-10 / 19`。
+已由 §9.15 关闭：`REM-05 / 12 / 19 / 28 / 33 / 34 / 35 / 38 / 43`、`GIT-05 / 12 / 13 / 14 / 16 / 17 / 18 / 20`、`TERM-04 / 08 / 12 / 18`、`AGT-01 / 07 / 08 / 15`、`CFG-11`、`EDT-11`、`UI-10 / 19`。
 
 **4. 并行工作（已随 `3a46e0d` 合入）**
 
@@ -1082,7 +1083,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | ID | 落地修复 | 回归测试 |
 | --- | --- | --- |
 | GIT-17 | `GitOperation` 增加 `Revert`，`operation()` 检测 `REVERT_HEAD`，Continue 按钮执行 `git revert --continue`（本地与远程同一构建器） | `an_in_progress_revert_is_detected` |
-| GIT-14 | 暂存/取消暂存一个重命名时同时带上 `orig_path`，旧路径的索引项不再残留 | `scm::tests::staging_a_rename_includes_the_old_path` |
+| GIT-14 | 暂存/取消暂存/丢弃一个重命名时同时带上 `orig_path`：本地 `discard` 同时恢复旧路径、清理新路径；远程按路径组合 `(restore \|\| clean)`，暂存侧再前置 `reset &&` | `staging_a_rename_includes_the_old_path` / `a_failed_remote_reset_never_reaches_the_destructive_clean` |
 | AGT-08 | OSC 7501 的 task/status 文本过滤全部控制字符并截断 160 字符，终端输出不能向侧栏注入换行或转义 | `osc7501_task_drops_control_characters` |
 | REM-33 | `normalize_rel` 不再把 `\` 改写为 `/`；POSIX 服务器上含反斜杠的合法文件名恢复可访问 | `normalize_rel` 既有单测已改 |
 | REM-43 | `next_id` 与 `max(id)+1` 改为饱和加法，损坏文件里的 `s18446744073709551615` 不再导致 panic | `an_exhausted_id_counter_does_not_panic` |

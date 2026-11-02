@@ -1805,17 +1805,21 @@ impl CobDeckApp {
         self.git_stage_many(vec![path], cx);
     }
 
+    /// Expand a selection with rename sources. A rename has two paths: the new
+    /// one in the worktree and the deleted old one in the index; operating on
+    /// the new path alone leaves the old index entry behind.
+    fn rename_aware_paths(&self, paths: &[String]) -> Vec<String> {
+        match self.git_status.as_ref() {
+            Some(status) => with_rename_sources(status, paths),
+            None => paths.to_vec(),
+        }
+    }
+
     pub(super) fn git_stage_many(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
         if paths.is_empty() {
             return;
         }
-        // A rename has two paths: the new one in the worktree and the deleted
-        // old one in the index. `git add -- new` alone leaves the old side
-        // unstaged, so both must travel together.
-        let paths = match self.git_status.as_ref() {
-            Some(status) => with_rename_sources(status, &paths),
-            None => paths,
-        };
+        let paths = self.rename_aware_paths(&paths);
         if let Some(remote) = self.remote_git.clone() {
             // `-A` mirrors the local `GitRepo::stage`: a plain `git add` fails
             // with "pathspec did not match" for a section that contains a
@@ -1851,10 +1855,7 @@ impl CobDeckApp {
         if paths.is_empty() {
             return;
         }
-        let paths = match self.git_status.as_ref() {
-            Some(status) => with_rename_sources(status, &paths),
-            None => paths,
-        };
+        let paths = self.rename_aware_paths(&paths);
         if let Some(remote) = self.remote_git.clone() {
             self.run_remote_git(
                 cob_gitcmd::unstage_paths(&remote.root, &paths, PathPlatform::Posix),
@@ -1899,21 +1900,27 @@ impl CobDeckApp {
     }
 
     pub(super) fn git_discard(&mut self, path: String, cx: &mut Context<Self>) {
+        let paths = self.rename_aware_paths(&[path.clone()]);
+        let has_rename_source = paths.len() > 1;
         let untracked = self
             .git_status
             .as_ref()
             .and_then(|status| status.files.iter().find(|file| file.path == path))
             .is_some_and(|file| file.index == '?' || file.kind == "untracked");
         if let Some(remote) = self.remote_git.clone() {
-            let command = if untracked {
-                cob_gitcmd::clean(&remote.root, &path, PathPlatform::Posix)
-            } else {
-                cob_gitcmd::restore_worktree(&remote.root, &path, PathPlatform::Posix)
-            };
-            self.run_remote_git(command, cx);
+            let command = remote_discard_command(&remote.root, &paths);
+            match command {
+                Ok(command) => self.remote_git_run(command, cx),
+                Err(error) => {
+                    self.git_error = Some(error.to_string());
+                    cx.notify();
+                }
+            }
             return;
         }
-        if untracked && self.settings.scm.discard_untracked_to_trash {
+        // Trashing only the new side of a rename would leave the old side
+        // deleted; let `repo.discard` restore both sides instead.
+        if untracked && !has_rename_source && self.settings.scm.discard_untracked_to_trash {
             if let Some(fs) = self.fs.as_ref() {
                 match fs.delete_to_trash(&path) {
                     Ok(DeleteOutcome::Recycled) => self
@@ -1936,28 +1943,25 @@ impl CobDeckApp {
             return;
         }
         if let Some(repo) = self.git.as_ref() {
-            if let Err(error) = repo.discard(&[path.clone()]) {
+            if let Err(error) = repo.discard(&paths) {
                 self.git_error = Some(error.to_string());
             }
         }
         self.refresh_git(cx);
-        self.reload_open_diff(&path, cx);
+        for path in &paths {
+            self.reload_open_diff(path, cx);
+        }
     }
 
     /// Discard a staged entry completely: unstage it and throw away the
     /// working-tree content as well, so the file returns to HEAD.
     pub(super) fn git_discard_staged(&mut self, path: String, cx: &mut Context<Self>) {
+        let paths = self.rename_aware_paths(&[path.clone()]);
         if let Some(remote) = self.remote_git.clone() {
             let command = (|| -> Result<String, cob_gitcmd::GitCommandError> {
-                let reset = cob_gitcmd::unstage_paths(
-                    &remote.root,
-                    std::slice::from_ref(&path),
-                    PathPlatform::Posix,
-                )?;
-                let restore =
-                    cob_gitcmd::restore_worktree(&remote.root, &path, PathPlatform::Posix)?;
-                let clean = cob_gitcmd::clean(&remote.root, &path, PathPlatform::Posix)?;
-                Ok(remote_discard_staged_command(&reset, &restore, &clean))
+                let reset = cob_gitcmd::unstage_paths(&remote.root, &paths, PathPlatform::Posix)?;
+                let discard = remote_discard_command(&remote.root, &paths)?;
+                Ok(format!("{} && {}", remote_shell(&reset), discard))
             })();
             match command {
                 Ok(command) => self.remote_git_run(command, cx),
@@ -1969,12 +1973,14 @@ impl CobDeckApp {
             return;
         }
         if let Some(repo) = self.git.as_ref() {
-            if let Err(error) = repo.discard_staged(&[path.clone()]) {
+            if let Err(error) = repo.discard_staged(&paths) {
                 self.git_error = Some(error.to_string());
             }
         }
         self.refresh_git(cx);
-        self.reload_open_diff(&path, cx);
+        for path in &paths {
+            self.reload_open_diff(path, cx);
+        }
     }
 
     /// Run the discard that the confirmation dialog is asking about.
@@ -2663,17 +2669,25 @@ fn remote_shell(command: &GitCommand) -> String {
 /// file the user did not ask to discard. After a successful reset a newly
 /// added file is untracked, so `restore` fails and `clean` removes it; for a
 /// tracked file `restore` succeeds and `clean` is never needed.
-fn remote_discard_staged_command(
-    reset: &GitCommand,
-    restore: &GitCommand,
-    clean: &GitCommand,
-) -> String {
-    format!(
-        "{} && ({} || {})",
-        remote_shell(reset),
-        remote_shell(restore),
-        remote_shell(clean)
-    )
+/// Restore every selected path, falling back to `clean -f` for paths that are
+/// untracked (the new side of a rename, or a file that a reset just unstaged).
+/// A tracked path restores; `clean` is a no-op for it. The caller puts
+/// `unstage_paths` in front with `&&`, so a failed reset aborts the discard.
+fn remote_discard_command(
+    root: &str,
+    paths: &[String],
+) -> Result<String, cob_gitcmd::GitCommandError> {
+    let mut groups = Vec::with_capacity(paths.len());
+    for path in paths {
+        let restore = cob_gitcmd::restore_worktree(root, path, PathPlatform::Posix)?;
+        let clean = cob_gitcmd::clean(root, path, PathPlatform::Posix)?;
+        groups.push(format!(
+            "({} || {})",
+            remote_shell(&restore),
+            remote_shell(&clean)
+        ));
+    }
+    Ok(groups.join(" && "))
 }
 
 /// Build the remote commit command line.
@@ -2745,23 +2759,23 @@ mod tests {
 
     #[test]
     fn a_failed_remote_reset_never_reaches_the_destructive_clean() {
-        let reset =
-            cob_gitcmd::unstage_paths("/srv/app", &["a.txt".into()], PathPlatform::Posix).unwrap();
-        let restore =
-            cob_gitcmd::restore_worktree("/srv/app", "a.txt", PathPlatform::Posix).unwrap();
-        let clean = cob_gitcmd::clean("/srv/app", "a.txt", PathPlatform::Posix).unwrap();
-        let command = remote_discard_staged_command(&reset, &restore, &clean);
+        let paths = vec!["new.txt".to_string(), "old.txt".to_string()];
+        let reset = cob_gitcmd::unstage_paths("/srv/app", &paths, PathPlatform::Posix).unwrap();
+        let discard = remote_discard_command("/srv/app", &paths).unwrap();
+        let staged = format!("{} && {}", remote_shell(&reset), discard);
         assert!(
-            command.starts_with(&format!("{} && (", remote_shell(&reset))),
-            "{command}"
+            staged.starts_with("git -C '/srv/app' reset -- 'new.txt' 'old.txt' && "),
+            "{staged}"
+        );
+        // Each path is restored, with clean only as the `||` fallback.
+        assert_eq!(discard.matches(" || ").count(), 2, "{discard}");
+        assert!(
+            !discard.contains(") || git -C '/srv/app' reset"),
+            "{discard}"
         );
         assert!(
-            command.ends_with(&format!(" || {})", remote_shell(&clean))),
-            "{command}"
-        );
-        assert!(
-            !command.contains(") || git -C '/srv/app' clean"),
-            "{command}"
+            discard.contains("restore --worktree -- 'old.txt'"),
+            "{discard}"
         );
     }
 
