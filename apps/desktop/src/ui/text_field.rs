@@ -13,8 +13,8 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler,
-    EntityInputHandler, FocusHandle, Hsla, KeyDownEvent, MouseButton, Pixels, Point, Render,
-    SharedString, TextRun, UTF16Selection, Window, canvas, div, fill, point, px, size,
+    EntityInputHandler, FocusHandle, Font, Hsla, KeyDownEvent, MouseButton, Pixels, Point, Render,
+    ShapedLine, SharedString, TextRun, UTF16Selection, Window, canvas, div, fill, point, px, size,
 };
 
 use crate::theme;
@@ -77,6 +77,43 @@ impl EditHistory {
 
 const MAX_HISTORY: usize = 100;
 
+/// One visual (wrapped) line of the value, shaped and ready to paint.
+struct VisualLine {
+    /// Byte range of this line in the value.
+    start: usize,
+    end: usize,
+    /// `None` for an empty line, which has nothing to shape.
+    shaped: Option<ShapedLine>,
+}
+
+/// Everything that changes the wrapped lines. Comparing it avoids re-shaping a
+/// field that merely repaints, which is the common case.
+#[derive(Clone, PartialEq, Eq)]
+struct LineCacheKey {
+    /// `TextField::value_revision` — bumped on every edit.
+    revision: u64,
+    /// Wrap width in logical pixels, as bits so the key can be `Eq`.
+    width: u32,
+    font_size: u32,
+    /// The text colour is part of the shaped run.
+    color: u32,
+    font: Font,
+}
+
+/// Wrapped lines for one value/font/width state.
+///
+/// The multi-line renderer used to shape every line twice per frame: once to
+/// compute the wrap breaks and once to paint. Wrapping and shaping now happen
+/// only when the value, the font or the width changes; a repaint reuses the
+/// shaped runs.
+struct LineCache {
+    key: LineCacheKey,
+    /// The value the line ranges index into. Shared with the paint and click
+    /// closures so a frame never clones the buffer.
+    text: SharedString,
+    lines: Rc<Vec<VisualLine>>,
+}
+
 pub struct TextField {
     value: String,
     placeholder: SharedString,
@@ -103,6 +140,9 @@ pub struct TextField {
     width_hint: Rc<Cell<f32>>,
     /// Last painted bounds, used to map a click back to a character.
     bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Bumped on every value change, invalidating `line_cache`.
+    value_revision: u64,
+    line_cache: Option<LineCache>,
 }
 
 impl TextField {
@@ -133,6 +173,8 @@ impl TextField {
                 point(px(0.0), px(0.0)),
                 size(px(0.0), px(0.0)),
             ))),
+            value_revision: 0,
+            line_cache: None,
         }
     }
 
@@ -187,6 +229,7 @@ impl TextField {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.value.clear();
+        self.touch();
         self.caret = 0;
         self.anchor = None;
         self.marked_range = None;
@@ -199,6 +242,7 @@ impl TextField {
     /// The caret goes to the end and the undo history starts clean.
     pub fn set_value(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
         self.value = value.into();
+        self.touch();
         self.caret = self.value.len();
         self.anchor = None;
         self.marked_range = None;
@@ -231,6 +275,7 @@ impl TextField {
 
     fn restore(&mut self, snapshot: EditSnapshot) {
         self.value = snapshot.value;
+        self.touch();
         self.caret = snapshot.caret.min(self.value.len());
         self.anchor = snapshot.anchor.map(|anchor| anchor.min(self.value.len()));
         self.marked_range = None;
@@ -307,9 +352,15 @@ impl TextField {
         let start = range.start.min(self.value.len());
         let end = range.end.min(self.value.len()).max(start);
         self.value.replace_range(start..end, text);
+        self.touch();
         self.anchor = None;
         self.caret = start + text.len();
         self.caret
+    }
+
+    /// Invalidate the wrapped-line cache after a value change.
+    fn touch(&mut self) {
+        self.value_revision = self.value_revision.wrapping_add(1);
     }
 
     /// Insert text over the selection. `typed` marks a single typed character,
@@ -365,57 +416,60 @@ impl TextField {
         }
     }
 
-    /// Split the value into visual lines, honouring both explicit newlines and
-    /// the current width. Returns byte ranges into `value`.
-    fn visual_lines(&self, window: &Window) -> Vec<(usize, usize)> {
+    fn lines_height(count: usize) -> f32 {
+        (count as f32 * MULTILINE_LINE_HEIGHT + 2.0 * MULTILINE_PADDING_Y).max(31.0)
+    }
+
+    /// Wrapped, shaped lines for the current value, plus the height they need.
+    ///
+    /// The renderer is called every frame, but the wrapping only changes when
+    /// the value, the font, the colour or the field width does. Everything
+    /// else reuses the cached shaping, and the returned `SharedString` lets
+    /// the paint and click closures share the buffer instead of cloning it.
+    fn shaped_lines(
+        &mut self,
+        window: &Window,
+        focused: bool,
+    ) -> (SharedString, Rc<Vec<VisualLine>>, f32) {
         let width = (self.effective_wrap_width() - 2.0 * MULTILINE_PADDING_X).max(40.0);
         let (font, font_size) = Self::text_metrics(window);
-        let color = Hsla::from(gpui::rgb(theme::text()));
-        let text = &self.value;
-        let mut lines = Vec::new();
-        let mut logical_start = 0;
-        loop {
-            let logical_end = text[logical_start..]
-                .find('\n')
-                .map(|offset| logical_start + offset)
-                .unwrap_or(text.len());
-            let logical = &text[logical_start..logical_end];
-            if logical.is_empty() {
-                lines.push((logical_start, logical_start));
-            } else {
-                let shaped = window.text_system().shape_line(
-                    logical.to_string().into(),
-                    font_size,
-                    &[Self::run_for(logical, font.clone(), color)],
-                    None,
-                );
-                let mut segment_start = 0;
-                let mut last_break = 0;
-                for (offset, ch) in logical.char_indices() {
-                    let end = offset + ch.len_utf8();
-                    let used = shaped.x_for_index(end) - shaped.x_for_index(segment_start);
-                    if used > px(width) && offset > segment_start {
-                        let cut = if last_break > segment_start {
-                            last_break
-                        } else {
-                            offset
-                        };
-                        lines.push((logical_start + segment_start, logical_start + cut));
-                        segment_start = cut;
-                        last_break = cut;
-                    }
-                    if ch == ' ' || ch == '\t' {
-                        last_break = end;
-                    }
-                }
-                lines.push((logical_start + segment_start, logical_end));
-            }
-            if logical_end == text.len() {
-                break;
-            }
-            logical_start = logical_end + 1;
+        let color = if self.value.is_empty() && !focused {
+            theme::faint()
+        } else {
+            theme::text()
+        };
+        let key = LineCacheKey {
+            revision: self.value_revision,
+            width: width.to_bits(),
+            font_size: f32::from(font_size).to_bits(),
+            color,
+            font: font.clone(),
+        };
+        if let Some(cache) = self.line_cache.as_ref()
+            && cache.key == key
+        {
+            return (
+                cache.text.clone(),
+                cache.lines.clone(),
+                Self::lines_height(cache.lines.len()),
+            );
         }
-        lines
+        let text: SharedString = self.value.clone().into();
+        let lines = Rc::new(build_visual_lines(
+            &text,
+            &font,
+            font_size,
+            Hsla::from(gpui::rgb(color)),
+            width,
+            window,
+        ));
+        let height = Self::lines_height(lines.len());
+        self.line_cache = Some(LineCache {
+            key,
+            text: text.clone(),
+            lines: lines.clone(),
+        });
+        (text, lines, height)
     }
 
     /// Move the caret one logical line up or down, keeping the character column.
@@ -595,6 +649,100 @@ impl TextField {
     }
 }
 
+/// Break `text` at explicit newlines and at `width`, shaping each visual line.
+///
+/// A logical line that needs no wrapping reuses the layout it was measured
+/// with, so unbroken lines are shaped once.
+fn build_visual_lines(
+    text: &str,
+    font: &Font,
+    font_size: Pixels,
+    color: Hsla,
+    width: f32,
+    window: &Window,
+) -> Vec<VisualLine> {
+    let mut lines = Vec::new();
+    let mut logical_start = 0;
+    loop {
+        let logical_end = text[logical_start..]
+            .find('\n')
+            .map(|offset| logical_start + offset)
+            .unwrap_or(text.len());
+        let logical = &text[logical_start..logical_end];
+        if logical.is_empty() {
+            lines.push(VisualLine {
+                start: logical_start,
+                end: logical_start,
+                shaped: None,
+            });
+        } else {
+            let shaped = shape_segment(logical, font, font_size, color, window);
+            let mut segments = Vec::new();
+            let mut segment_start = 0;
+            let mut last_break = 0;
+            for (offset, ch) in logical.char_indices() {
+                let end = offset + ch.len_utf8();
+                let used = shaped.x_for_index(end) - shaped.x_for_index(segment_start);
+                if used > px(width) && offset > segment_start {
+                    let cut = if last_break > segment_start {
+                        last_break
+                    } else {
+                        offset
+                    };
+                    segments.push((segment_start, cut));
+                    segment_start = cut;
+                    last_break = cut;
+                }
+                if ch == ' ' || ch == '\t' {
+                    last_break = end;
+                }
+            }
+            segments.push((segment_start, logical.len()));
+            if segments.len() == 1 {
+                lines.push(VisualLine {
+                    start: logical_start,
+                    end: logical_end,
+                    shaped: Some(shaped),
+                });
+            } else {
+                for (start, end) in segments {
+                    lines.push(VisualLine {
+                        start: logical_start + start,
+                        end: logical_start + end,
+                        shaped: Some(shape_segment(
+                            &logical[start..end],
+                            font,
+                            font_size,
+                            color,
+                            window,
+                        )),
+                    });
+                }
+            }
+        }
+        if logical_end == text.len() {
+            break;
+        }
+        logical_start = logical_end + 1;
+    }
+    lines
+}
+
+fn shape_segment(
+    text: &str,
+    font: &Font,
+    font_size: Pixels,
+    color: Hsla,
+    window: &Window,
+) -> ShapedLine {
+    window.text_system().shape_line(
+        text.to_string().into(),
+        font_size,
+        &[TextField::run_for(text, font.clone(), color)],
+        None,
+    )
+}
+
 fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
@@ -636,10 +784,7 @@ impl TextField {
     fn render_multiline(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let focused = self.focus.is_focused(window);
         let empty = self.value.is_empty();
-        let lines = self.visual_lines(window);
-        let height =
-            (lines.len() as f32 * MULTILINE_LINE_HEIGHT + 2.0 * MULTILINE_PADDING_Y).max(31.0);
-        let value = self.value.clone();
+        let (value, lines, height) = self.shaped_lines(window, focused);
         let placeholder = self.placeholder.clone();
         let selection = self.selection();
         let caret = self.caret;
@@ -657,6 +802,7 @@ impl TextField {
         let caret_color = Hsla::from(gpui::rgb(theme::accent()));
         let lines_for_click = lines.clone();
         let value_for_click = value.clone();
+        let lines_for_paint = lines;
 
         div()
             .relative()
@@ -686,7 +832,8 @@ impl TextField {
                         f32::from(event.position.y - bounds.origin.y) - MULTILINE_PADDING_Y;
                     let index = ((relative_y / MULTILINE_LINE_HEIGHT).floor().max(0.0) as usize)
                         .min(lines_for_click.len() - 1);
-                    let (start, end) = lines_for_click[index];
+                    let line = &lines_for_click[index];
+                    let (start, end) = (line.start, line.end);
                     let text = &value_for_click[start..end];
                     let offset = if text.is_empty() {
                         0
@@ -731,29 +878,18 @@ impl TextField {
                         );
                         let mut y = origin.y;
                         let mut caret_drawn = false;
-                        for (start, end) in &lines {
-                            let text = &value[*start..*end];
-                            let shaped = if text.is_empty() {
-                                None
-                            } else {
-                                Some(window.text_system().shape_line(
-                                    text.to_string().into(),
-                                    font_size,
-                                    &[Self::run_for(text, font.clone(), text_color)],
-                                    None,
-                                ))
-                            };
+                        for line in lines_for_paint.iter() {
+                            let (start, end) = (line.start, line.end);
+                            let shaped = line.shaped.as_ref();
                             if let Some(selection) = selection.as_ref() {
-                                let from = selection.start.max(*start);
-                                let to = selection.end.min(*end);
+                                let from = selection.start.max(start);
+                                let to = selection.end.min(end);
                                 if from < to {
                                     let x0 = shaped
-                                        .as_ref()
-                                        .map(|line| line.x_for_index(from - *start))
+                                        .map(|line| line.x_for_index(from - start))
                                         .unwrap_or(px(0.0));
                                     let x1 = shaped
-                                        .as_ref()
-                                        .map(|line| line.x_for_index(to - *start))
+                                        .map(|line| line.x_for_index(to - start))
                                         .unwrap_or(px(0.0));
                                     window.paint_quad(fill(
                                         Bounds::new(
@@ -764,7 +900,7 @@ impl TextField {
                                     ));
                                 }
                             }
-                            if let Some(shaped) = &shaped {
+                            if let Some(shaped) = shaped {
                                 let _ = shaped.paint(
                                     point(origin.x, y),
                                     px(MULTILINE_LINE_HEIGHT),
@@ -773,15 +909,14 @@ impl TextField {
                                 );
                             }
                             let ends_at_line_break =
-                                *end == value.len() || value[*end..].starts_with('\n');
+                                end == value.len() || value[end..].starts_with('\n');
                             if focused
                                 && !caret_drawn
-                                && caret >= *start
-                                && (caret < *end || (caret == *end && ends_at_line_break))
+                                && caret >= start
+                                && (caret < end || (caret == end && ends_at_line_break))
                             {
                                 let x = shaped
-                                    .as_ref()
-                                    .map(|line| line.x_for_index(caret - *start))
+                                    .map(|line| line.x_for_index(caret - start))
                                     .unwrap_or(px(0.0));
                                 window.paint_quad(fill(
                                     Bounds::new(

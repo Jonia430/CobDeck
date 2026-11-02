@@ -128,26 +128,29 @@ impl CobDeckApp {
         };
         let mut rows = Vec::new();
         for (index, hunk) in view.hunks.iter().enumerate() {
-            let lines: Vec<&str> = hunk.body.lines().collect();
-            let mut body = lines
-                .iter()
-                .take(12)
-                .map(|line| {
-                    let color = if line.starts_with('+') {
-                        theme::accent()
-                    } else if line.starts_with('-') {
-                        theme::danger()
-                    } else {
-                        theme::muted()
-                    };
-                    div()
-                        .text_xs()
-                        .text_color(rgba(color))
-                        .child(line.to_string())
+            // The modal repaints every frame; the preview lines were split,
+            // classified and copied once when the view was created.
+            let preview = view.previews.get(index);
+            let mut body = preview
+                .map(|preview| {
+                    preview
+                        .lines
+                        .iter()
+                        .map(|(kind, line)| {
+                            let color = match kind {
+                                HunkPreviewKind::Added => theme::accent(),
+                                HunkPreviewKind::Removed => theme::danger(),
+                                HunkPreviewKind::Context => theme::muted(),
+                            };
+                            div().text_xs().text_color(rgba(color)).child(line.clone())
+                        })
+                        .collect::<Vec<_>>()
                 })
-                .collect::<Vec<_>>();
-            if lines.len() > 12 {
-                let more = lines.len() - 12;
+                .unwrap_or_default();
+            if let Some(more) = preview
+                .map(|preview| preview.hidden)
+                .filter(|&more| more > 0)
+            {
                 body.push(div().text_xs().text_color(rgba(theme::muted())).child(
                     match self.settings.language {
                         Language::En => format!("… {more} more lines (open the diff for the rest)"),

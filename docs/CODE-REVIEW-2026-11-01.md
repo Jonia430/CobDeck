@@ -768,6 +768,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | --- | --- | --- |
 | `7d3f169` | 评审 P0 全部 25 条、顺带 P1（§9.3）、文档 | 数据安全（符号链接、原子写、远程保存/新建/上传）、会话生命周期、SSH 通道许可、远程 etag、快捷键与模态、热退出备份 |
 | `c84e1b7` | 第二轮（内存 / 执行效率 / 封装，§9.6）与第三轮（逐帧开销，§9.6 续） | 有界输出队列、进程快照共享、SFTP 缓存、Git/搜索/markdown/diff 行模型缓存、`FileDrag` 共享、远程图片临时目录清理 |
+| 本次提交 | 逐帧性能（§9.7 性能待办前四项） | 多行输入框按修订缓存换行与 `ShapedLine`、hunk 预览随 `HunkView` 缓存、SSH 已保存会话排序缓存、上下文菜单选择用 `Rc` 共享 |
 
 - P0：25 / 25 已修，全部有触发路径复核（P0-13 的报告描述已更正，见 §9.1）。
 - P1：已修 30 余条（§9.3、§9.6 两节相加），均有回归测试或说明为何只能靠行为评审。
@@ -786,12 +787,12 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 - [ ] `ENC-03`：消除剩余多源真相——会话标题（vte title / `OscScanner` / `Frame.title`）、会话状态（tracker / meta / 事件）、持久化文件名（connections / workspaces / app）
 - [ ] `ENC-04`：收紧公开可变状态（`ExplorerState` 的 `nodes` / `selection` / `find_mut`，`Frame` 字段长度校验）
 
-**2. 性能（已识别、未做）**
+**2. 性能（仅剩元素树复用）**
 
-- [ ] `ui/text_field.rs::render_multiline` 每帧两次 shaping 且逐行 `to_string()`；Git 提交信息框常驻时最明显 → 缓存 `visual_lines`，paint 复用
-- [ ] `app/modals.rs::hunk_modal` 每帧重建全部 hunk 预览 → 按 hunks revision 缓存
-- [ ] `app/ssh.rs::ssh_picker_modal` 每帧克隆并排序全部 `SavedSession`；`connections.rs::ssh_saved_section` 每行克隆配置
-- [ ] `app/context_menu.rs` 的 Files / GitResource 菜单每帧再克隆 `selected_paths()`
+- [x] `ui/text_field.rs::render_multiline` 每帧两次 shaping 且逐行 `to_string()`；Git 提交信息框常驻时最明显 → 按 `(value revision, 宽度, 字体, 颜色)` 缓存换行与 `ShapedLine`，paint/点击复用；值与字形文本用 `SharedString` 共享，不再每帧复制整个缓冲区
+- [x] `app/modals.rs::hunk_modal` 每帧重建全部 hunk 预览 → `HunkView::new` 时一次性拆分、分类并缓存（`HunkPreview`），行文本为 `SharedString`
+- [x] `app/ssh.rs::ssh_picker_modal` 每帧克隆并排序全部 `SavedSession`；`connections.rs::ssh_saved_section` 每行克隆配置 → `Connections::sorted_sessions()` 缓存 `Rc<Vec<SavedSessionRow>>`（含预格式化标签），点击时才克隆单个会话
+- [x] `app/context_menu.rs` 的 Files / GitResource 菜单每帧再克隆 `selected_paths()` → 用 `Rc` 在菜单项间共享，点击时才克隆
 - [ ] `render_diff_row` / `render_editor` 的元素树每帧重建（GPUI 结构性成本，需要子实体或元素复用，单独设计）
 
 **3. 评审未修的 P1（§3、§5）**
@@ -813,5 +814,5 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 ### 建议顺序
 
 1. `FsOps`：本地/远程文件语义刚各自修过，抽层能一次性锁住 P0-04~07 的不变量，也为后续 EDT/REM 条目减少双份修复。
-2. 性能待办前两项（多行输入框、hunk 对话框）：改动小、在常驻 UI 上直接可见。
-3. 剩余 P1 中「数据丢失 / 崩溃」类优先，其后是行为漂移类。
+2. 剩余 P1 中「数据丢失 / 崩溃」类优先，其后是行为漂移类。
+3. `render_diff_row` / `render_editor` 的元素树复用（需要子实体或增量 diff，单独设计）。

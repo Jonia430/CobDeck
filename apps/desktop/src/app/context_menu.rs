@@ -431,11 +431,14 @@ impl CobDeckApp {
                     },
                     cx,
                 ));
-                let selected_paths = if remote {
+                // The menu is rebuilt on every frame while it is open; share
+                // the selection between the copy and cut actions instead of
+                // cloning it for each.
+                let selected_paths = Rc::new(if remote {
                     self.remote_tree.explorer.selected_paths()
                 } else {
                     self.file_tree.explorer.selected_paths()
-                };
+                });
                 let can_copy = !selected_paths.is_empty();
                 let can_paste = self
                     .file_clipboard
@@ -452,7 +455,7 @@ impl CobDeckApp {
                     move |this, _window, cx| {
                         this.copy_local_files_to_system_clipboard(&copy_paths, remote);
                         this.file_clipboard = Some(FileClipboard {
-                            paths: copy_paths.clone(),
+                            paths: (*copy_paths).clone(),
                             cut: false,
                             remote,
                         });
@@ -468,7 +471,7 @@ impl CobDeckApp {
                     can_copy,
                     move |this, _window, cx| {
                         this.file_clipboard = Some(FileClipboard {
-                            paths: cut_paths.clone(),
+                            paths: (*cut_paths).clone(),
                             cut: true,
                             remote,
                         });
@@ -683,11 +686,11 @@ impl CobDeckApp {
                 });
                 let orig = file.and_then(|file| file.orig_path.clone());
                 let selected = self.scm.paths_in(kind);
-                let paths = if selected.iter().any(|selected| selected == path) {
+                let paths = Rc::new(if selected.iter().any(|selected| selected == path) {
                     selected
                 } else {
                     vec![target_path.clone()]
-                };
+                });
                 let count = paths.len();
 
                 let open_change_path = target_path.clone();
@@ -721,7 +724,7 @@ impl CobDeckApp {
                         "ctx-git-unstage-selected",
                         format!("{} ({})", self.tr("Unstage", "取消暂存"), count),
                         false,
-                        move |this, _window, cx| this.git_unstage_many(paths.clone(), cx),
+                        move |this, _window, cx| this.git_unstage_many((*paths).clone(), cx),
                         cx,
                     ));
                 } else {
@@ -735,7 +738,7 @@ impl CobDeckApp {
                         "ctx-git-stage-selected",
                         format!("{} ({})", label, count),
                         false,
-                        move |this, _window, cx| this.git_stage_many(paths.clone(), cx),
+                        move |this, _window, cx| this.git_stage_many((*paths).clone(), cx),
                         cx,
                     ));
                 }

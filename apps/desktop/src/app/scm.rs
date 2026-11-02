@@ -1696,13 +1696,13 @@ impl CobDeckApp {
                 let _ = this.update(cx, |this, cx| {
                     match result {
                         Ok(output) => {
-                            this.hunks = Some(HunkView {
-                                path: path_for_update,
+                            this.hunks = Some(HunkView::new(
+                                path_for_update,
                                 staged,
-                                hunks: parse_hunks(&output.stdout_text()),
-                                repo_root: PathBuf::from(&remote_for_view.root),
-                                remote: Some(remote_for_view),
-                            });
+                                parse_hunks(&output.stdout_text()),
+                                PathBuf::from(&remote_for_view.root),
+                                Some(remote_for_view),
+                            ));
                             this.hunk_scroll.scroll_to_item(0);
                             this.git_error = None;
                         }
@@ -1720,13 +1720,7 @@ impl CobDeckApp {
         let repo_root = repo.root().to_path_buf();
         match repo.diff_hunks(&path, staged) {
             Ok(hunks) => {
-                self.hunks = Some(HunkView {
-                    path,
-                    staged,
-                    hunks,
-                    repo_root,
-                    remote: None,
-                });
+                self.hunks = Some(HunkView::new(path, staged, hunks, repo_root, None));
                 self.hunk_scroll.scroll_to_item(0);
                 self.git_error = None;
             }

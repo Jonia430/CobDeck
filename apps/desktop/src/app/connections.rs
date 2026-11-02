@@ -9,10 +9,22 @@ use super::*;
 
 use cob_connections::{RecentEntry, RecentStore, SavedAuth, SavedSession, SavedSessions};
 
+/// One saved session as the SSH picker and the connect form show it.
+pub(crate) struct SavedSessionRow {
+    pub(crate) session: SavedSession,
+    /// `user@host` label. Stored once so painting a row does not format it
+    /// again on every frame.
+    pub(crate) label: SharedString,
+}
+
 /// Durable state owned by [`CobDeckApp`].
 pub(crate) struct Connections {
     recent: RecentStore,
     saved: SavedSessions,
+    /// Most recently used first. Both the SSH picker and the connect form are
+    /// rebuilt on every frame, so sorting (and cloning) every profile per
+    /// frame was pure waste; this is rebuilt only when the store changes.
+    sorted: RefCell<Option<Rc<Vec<SavedSessionRow>>>>,
     recent_path: PathBuf,
     saved_path: PathBuf,
 }
@@ -22,6 +34,7 @@ impl Connections {
         Self {
             recent: RecentStore::load_or_default(&state_path.with_file_name("recents.json")),
             saved: SavedSessions::load_or_default(&state_path.with_file_name("ssh-sessions.json")),
+            sorted: RefCell::new(None),
             recent_path: state_path.with_file_name("recents.json"),
             saved_path: state_path.with_file_name("ssh-sessions.json"),
         }
@@ -50,6 +63,33 @@ impl Connections {
         self.saved.sessions()
     }
 
+    /// Saved sessions ordered by most recent use, ready to paint.
+    pub(crate) fn sorted_sessions(&self) -> Rc<Vec<SavedSessionRow>> {
+        if let Some(rows) = self.sorted.borrow().as_ref() {
+            return rows.clone();
+        }
+        let mut sessions: Vec<&SavedSession> = self.saved_sessions().iter().collect();
+        // Most recently used first; insertion order alone would hide the
+        // session the user just reconnected to below older profiles.
+        sessions.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| left.host.cmp(&right.host))
+        });
+        let rows: Rc<Vec<SavedSessionRow>> = Rc::new(
+            sessions
+                .into_iter()
+                .map(|session| SavedSessionRow {
+                    label: session.display_label().into(),
+                    session: session.clone(),
+                })
+                .collect(),
+        );
+        *self.sorted.borrow_mut() = Some(rows.clone());
+        rows
+    }
+
     pub(crate) fn find_saved(&self, host: &str, port: u16, user: &str) -> Option<&SavedSession> {
         self.saved.find(host, port, user)
     }
@@ -66,6 +106,7 @@ impl Connections {
 
     fn reload_saved(&mut self) {
         self.saved = SavedSessions::load_or_default(&self.saved_path);
+        *self.sorted.borrow_mut() = None;
     }
 
     pub(crate) fn record_local(&mut self, root: &Path) {
@@ -475,24 +516,15 @@ impl CobDeckApp {
 
     /// Saved sessions, the encrypted-password hint and the remember toggle.
     pub(crate) fn ssh_saved_section(&self, cx: &mut Context<Self>) -> AnyElement {
-        // Sort a vector of references: this section is rebuilt on every frame
-        // while it is open, and cloning every profile just to order them was
-        // pure waste.
-        let mut sessions: Vec<&SavedSession> = self.connections.saved_sessions().iter().collect();
-        // Most recently used first; insertion order alone would hide the
-        // session the user just reconnected to below older profiles.
-        sessions.sort_by(|left, right| {
-            right
-                .updated_at
-                .cmp(&left.updated_at)
-                .then_with(|| left.host.cmp(&right.host))
-        });
+        // Sorted and cached by `Connections`: this section is rebuilt on every
+        // frame while it is open.
+        let sessions = self.connections.sorted_sessions();
         let mut rows = Vec::with_capacity(sessions.len());
-        for session in sessions {
-            let session = session.clone();
-            let session_for_click = session.clone();
-            let session_for_edit = session.clone();
-            let session_for_delete = session.clone();
+        for (index, row) in sessions.iter().enumerate() {
+            let session = &row.session;
+            let sessions_for_click = sessions.clone();
+            let sessions_for_edit = sessions.clone();
+            let sessions_for_delete = sessions.clone();
             let row_id = session.id.clone();
             let auth_label = if session.is_key() {
                 self.tr("private key", "私钥").to_string()
@@ -513,7 +545,7 @@ impl CobDeckApp {
                     .cursor_pointer()
                     .hover(|style| style.bg(rgba(theme::hover())))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.apply_saved_ssh(&session_for_click, cx);
+                        this.apply_saved_ssh(&sessions_for_click[index].session, cx);
                         cx.notify();
                     }))
                     .child(
@@ -527,7 +559,7 @@ impl CobDeckApp {
                                     .truncate()
                                     .text_sm()
                                     .text_color(rgba(theme::text_secondary()))
-                                    .child(session.display_label()),
+                                    .child(row.label.clone()),
                             )
                             .child(
                                 div()
@@ -552,7 +584,11 @@ impl CobDeckApp {
                             })
                             .on_click(cx.listener(move |this, _event, window, cx| {
                                 cx.stop_propagation();
-                                this.edit_saved_ssh(session_for_edit.clone(), window, cx);
+                                this.edit_saved_ssh(
+                                    sessions_for_edit[index].session.clone(),
+                                    window,
+                                    cx,
+                                );
                             }))
                             .child("✎"),
                     )
@@ -571,7 +607,10 @@ impl CobDeckApp {
                             })
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
-                                this.request_delete_saved_ssh(session_for_delete.clone(), cx);
+                                this.request_delete_saved_ssh(
+                                    sessions_for_delete[index].session.clone(),
+                                    cx,
+                                );
                             }))
                             .child("×"),
                     )

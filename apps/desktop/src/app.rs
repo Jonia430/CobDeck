@@ -265,8 +265,72 @@ struct HunkView {
     path: String,
     staged: bool,
     hunks: Vec<GitHunk>,
+    /// Split, classified previews for the hunks modal. The dialog paints every
+    /// frame while it is open; splitting and copying every body line each time
+    /// was pure waste, so the preview is built once with the view.
+    previews: Vec<HunkPreview>,
     remote: Option<RemoteGit>,
     repo_root: PathBuf,
+}
+
+impl HunkView {
+    fn new(
+        path: String,
+        staged: bool,
+        hunks: Vec<GitHunk>,
+        repo_root: PathBuf,
+        remote: Option<RemoteGit>,
+    ) -> Self {
+        let previews = hunks.iter().map(HunkPreview::new).collect();
+        Self {
+            path,
+            staged,
+            hunks,
+            previews,
+            remote,
+            repo_root,
+        }
+    }
+}
+
+/// Body lines of one hunk as the hunks modal shows them.
+struct HunkPreview {
+    /// Shared strings so a repaint does not copy the body text again.
+    lines: Vec<(HunkPreviewKind, SharedString)>,
+    /// Body lines the preview leaves out.
+    hidden: usize,
+}
+
+/// Body lines shown per hunk before the modal collapses the rest.
+const HUNK_PREVIEW_LINES: usize = 12;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HunkPreviewKind {
+    Added,
+    Removed,
+    Context,
+}
+
+impl HunkPreview {
+    fn new(hunk: &GitHunk) -> Self {
+        let mut lines = Vec::new();
+        let mut hidden = 0;
+        for (index, line) in hunk.body.lines().enumerate() {
+            if index >= HUNK_PREVIEW_LINES {
+                hidden += 1;
+                continue;
+            }
+            let kind = if line.starts_with('+') {
+                HunkPreviewKind::Added
+            } else if line.starts_with('-') {
+                HunkPreviewKind::Removed
+            } else {
+                HunkPreviewKind::Context
+            };
+            lines.push((kind, line.to_string().into()));
+        }
+        Self { lines, hidden }
+    }
 }
 
 #[derive(Default)]

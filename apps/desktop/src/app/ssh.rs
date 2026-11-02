@@ -757,13 +757,8 @@ impl CobDeckApp {
     /// VS Code's remote host picker: saved hosts first, then "Connect to
     /// Host…". In a remote window it also offers a separate local window.
     pub(super) fn ssh_picker_modal(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut sessions = self.connections.saved_sessions().to_vec();
-        sessions.sort_by(|left, right| {
-            right
-                .updated_at
-                .cmp(&left.updated_at)
-                .then_with(|| left.host.cmp(&right.host))
-        });
+        // Sorted and cached by `Connections`; this modal repaints every frame.
+        let sessions = self.connections.sorted_sessions();
 
         let mut rows = Vec::new();
         if self.is_remote() {
@@ -861,11 +856,12 @@ impl CobDeckApp {
                 .into_any_element(),
         );
 
-        for session in &sessions {
-            let saved = session.clone();
-            let saved_for_edit = saved.clone();
-            let saved_for_delete = saved.clone();
-            let label = session.display_label();
+        for (index, row) in sessions.iter().enumerate() {
+            let session = &row.session;
+            let sessions_for_connect = sessions.clone();
+            let sessions_for_edit = sessions.clone();
+            let sessions_for_delete = sessions.clone();
+            let label = row.label.clone();
             let auth_label = if session.is_key() {
                 self.tr("private key", "私钥").to_string()
             } else if session.has_secret() {
@@ -887,7 +883,11 @@ impl CobDeckApp {
                     .cursor_pointer()
                     .hover(|style| style.bg(rgba(theme::hover())))
                     .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.connect_saved_session(saved.clone(), window, cx);
+                        this.connect_saved_session(
+                            sessions_for_connect[index].session.clone(),
+                            window,
+                            cx,
+                        );
                     }))
                     .child(
                         div()
@@ -942,7 +942,11 @@ impl CobDeckApp {
                             })
                             .on_click(cx.listener(move |this, _event, window, cx| {
                                 cx.stop_propagation();
-                                this.edit_saved_ssh(saved_for_edit.clone(), window, cx);
+                                this.edit_saved_ssh(
+                                    sessions_for_edit[index].session.clone(),
+                                    window,
+                                    cx,
+                                );
                             }))
                             .child("✎"),
                     )
@@ -968,7 +972,10 @@ impl CobDeckApp {
                             })
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
-                                this.request_delete_saved_ssh(saved_for_delete.clone(), cx);
+                                this.request_delete_saved_ssh(
+                                    sessions_for_delete[index].session.clone(),
+                                    cx,
+                                );
                             }))
                             .child("×"),
                     )
