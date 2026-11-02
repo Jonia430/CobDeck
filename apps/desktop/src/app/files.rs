@@ -2937,7 +2937,119 @@ impl CobDeckApp {
         }
     }
 
-    pub(super) fn render_remote_files(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Header row shared by the local and remote FILES panels: the workspace
+    /// root (elided in the middle when the dock is narrow) and a refresh
+    /// button, so refreshing does not need the context menu.
+    pub(super) fn files_header(
+        &self,
+        remote: bool,
+        root: &str,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let prefix = if remote { "REMOTE " } else { "" };
+        let budget = path_char_budget(width).saturating_sub(prefix.chars().count());
+        let label = format!("{prefix}{}", elide_path(root, budget));
+        let tooltip_text = root.to_string();
+        let refresh_label = self.tr("Refresh", "刷新");
+        div()
+            .px_2()
+            .py_1()
+            .flex()
+            .items_center()
+            .gap_2()
+            .border_b_1()
+            .border_color(rgba(theme::border()))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    if !this.finish_inline_file_edit(window, cx) {
+                        return;
+                    }
+                    this.open_context_menu(
+                        ContextMenuTarget::Files {
+                            remote,
+                            target: None,
+                        },
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_drop::<FileDrag>({
+                let view = cx.entity().downgrade();
+                move |drag, window, cx| {
+                    let copy = window.modifiers().control || window.modifiers().platform;
+                    let _ = view.update(cx, |this, cx| {
+                        this.handle_file_drop(drag.clone(), None, remote, copy, cx)
+                    });
+                }
+            })
+            .child(
+                div()
+                    .id("files-header-path")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgba(if remote {
+                        theme::info()
+                    } else {
+                        theme::faint()
+                    }))
+                    .tooltip(move |_window, cx| {
+                        let lines = vec![tooltip_text.clone()];
+                        cx.new(|_| TextTooltip { lines }).into()
+                    })
+                    .child(label),
+            )
+            .child(
+                div()
+                    .id(if remote {
+                        "remote-files-refresh"
+                    } else {
+                        "files-refresh"
+                    })
+                    .flex_shrink_0()
+                    .w(px(20.0))
+                    .h(px(18.0))
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(rgba(theme::faint()))
+                    .hover(|style| {
+                        style
+                            .bg(rgba(theme::hover()))
+                            .text_color(rgba(theme::text()))
+                    })
+                    .tooltip(move |_window, cx| {
+                        let lines = vec![refresh_label.clone()];
+                        cx.new(|_| TextTooltip { lines }).into()
+                    })
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        if !this.finish_inline_file_edit(window, cx) {
+                            return;
+                        }
+                        if remote {
+                            this.reload_remote_tree(cx);
+                        } else {
+                            this.reload_tree();
+                            cx.notify();
+                        }
+                    }))
+                    .child("↻"),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_remote_files(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let Some(fs) = self.active_remote_ref() else {
             return div()
                 .flex_1()
@@ -2953,52 +3065,7 @@ impl CobDeckApp {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(rgba(theme::border()))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            if !this.finish_inline_file_edit(window, cx) {
-                                return;
-                            }
-                            this.open_context_menu(
-                                ContextMenuTarget::Files {
-                                    remote: true,
-                                    target: None,
-                                },
-                                f32::from(event.position.x),
-                                f32::from(event.position.y),
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                    .on_drop::<FileDrag>({
-                        let view = cx.entity().downgrade();
-                        move |drag, window, cx| {
-                            let copy = window.modifiers().control || window.modifiers().platform;
-                            let _ = view.update(cx, |this, cx| {
-                                this.handle_file_drop(drag.clone(), None, true, copy, cx)
-                            });
-                        }
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .text_xs()
-                            .text_color(rgba(theme::info()))
-                            .child(format!("REMOTE {root}")),
-                    ),
-            )
+            .child(self.files_header(true, &root, width, cx))
             .child(
                 div()
                     .flex_1()
@@ -3184,6 +3251,60 @@ impl CobDeckApp {
     }
 }
 
+/// Rough character budget for the FILES header path at `width` logical px.
+/// `text_xs` averages about 6.5 px per glyph; the header element also
+/// truncates, so an overestimate only costs one more visible segment.
+fn path_char_budget(width: f32) -> usize {
+    // px_2 padding on both sides, the gap and the 20 px refresh button.
+    let text_width = (width - 52.0).max(64.0);
+    (text_width / 6.5).floor() as usize
+}
+
+/// Fit `path` into `max_chars` by dropping leading segments and marking the
+/// cut with an ellipsis. The trailing segments name the workspace, so they
+/// are the ones worth showing in a narrow dock; the full path stays in the
+/// header tooltip.
+fn elide_path(path: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if path.chars().count() <= max_chars {
+        return path.to_string();
+    }
+    let sep = if path.rfind('\\') > path.rfind('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let mut kept = String::new();
+    for part in path.split(sep).filter(|part| !part.is_empty()).rev() {
+        let candidate = if kept.is_empty() {
+            part.to_string()
+        } else {
+            format!("{part}{sep}{kept}")
+        };
+        // Two extra characters for the leading "…" and its separator.
+        if !kept.is_empty() && candidate.chars().count() + 2 > max_chars {
+            break;
+        }
+        kept = candidate;
+    }
+    if kept.is_empty() {
+        kept = path.rsplit(sep).next().unwrap_or(path).to_string();
+    }
+    let result = format!("…{sep}{kept}");
+    if result.chars().count() <= max_chars {
+        return result;
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    // Even the last segment does not fit: keep the tail of that segment so
+    // the most specific part of the path remains readable.
+    let skip = result.chars().count() + 1 - max_chars;
+    format!("…{}", result.chars().skip(skip).collect::<String>())
+}
+
 /// Whether an SFTP move would replace an entry with the same name. A move
 /// inside the same directory is a no-op and never a conflict.
 fn remote_move_has_conflict(
@@ -3201,6 +3322,47 @@ fn remote_move_has_conflict(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_path_is_shown_unchanged() {
+        assert_eq!(elide_path("/home/dev/project", 40), "/home/dev/project");
+        assert_eq!(elide_path(r"C:\work\cob-deck", 40), r"C:\work\cob-deck");
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_trailing_segments() {
+        let path = "/home/dev/projects/cob-deck/crates/cob-session/src";
+        let elided = elide_path(path, 24);
+        assert!(elided.chars().count() <= 24, "{elided}");
+        assert!(elided.starts_with('…'));
+        assert!(elided.ends_with("cob-session/src"), "{elided}");
+        assert!(!elided.contains("/home/"), "{elided}");
+    }
+
+    #[test]
+    fn a_windows_path_elides_on_backslashes_and_keeps_the_drive_out() {
+        let path = r"C:\Users\dev\workspace\cob-deck\apps\desktop\src";
+        let elided = elide_path(path, 28);
+        assert!(elided.chars().count() <= 28, "{elided}");
+        assert!(elided.starts_with(r"…\"), "{elided}");
+        assert!(elided.ends_with(r"desktop\src"), "{elided}");
+        assert!(!elided.contains("Users"), "{elided}");
+    }
+
+    #[test]
+    fn a_single_long_segment_is_trimmed_from_the_front() {
+        let name = format!("/{}", "a".repeat(200));
+        let elided = elide_path(&name, 20);
+        assert_eq!(elided.chars().count(), 20, "{elided}");
+        assert!(elided.starts_with('…'));
+        assert!(elided.ends_with('a'));
+    }
+
+    #[test]
+    fn elision_handles_a_zero_budget() {
+        assert_eq!(elide_path("/home/dev", 0), "");
+        assert_eq!(elide_path("/home/dev", 1), "…");
+    }
 
     #[test]
     fn a_remote_move_conflicts_only_with_a_different_existing_name() {

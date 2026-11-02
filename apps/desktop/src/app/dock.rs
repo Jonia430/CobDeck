@@ -67,7 +67,7 @@ impl CobDeckApp {
         } else if search_tab_active {
             self.render_search(cx)
         } else if self.is_remote() || self.active_remote_ref().is_some() {
-            self.render_remote_files(cx)
+            self.render_remote_files(width, cx)
         } else {
             let root = self
                 .workspaces
@@ -79,53 +79,7 @@ impl CobDeckApp {
                 .overflow_hidden()
                 .flex()
                 .flex_col()
-                .child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .border_b_1()
-                        .border_color(rgba(theme::border()))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                if !this.finish_inline_file_edit(window, cx) {
-                                    return;
-                                }
-                                this.open_context_menu(
-                                    ContextMenuTarget::Files {
-                                        remote: false,
-                                        target: None,
-                                    },
-                                    f32::from(event.position.x),
-                                    f32::from(event.position.y),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        )
-                        .on_drop::<FileDrag>({
-                            let view = cx.entity().downgrade();
-                            move |drag, window, cx| {
-                                let copy =
-                                    window.modifiers().control || window.modifiers().platform;
-                                let _ = view.update(cx, |this, cx| {
-                                    this.handle_file_drop(drag.clone(), None, false, copy, cx)
-                                });
-                            }
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .text_xs()
-                                .text_color(rgba(theme::faint()))
-                                .child(root),
-                        ),
-                )
+                .child(self.files_header(false, &root, width, cx))
                 .child(
                     div()
                         .id("file-tree-scroll")
