@@ -27,6 +27,10 @@ crates/cob-term  (pure)
 - `cob-ssh` 不依赖窗口，只把 SSH 通道桥成 `StreamPeer`。
 - `apps/desktop` 不解析 ANSI，只消费 `Frame` 并编码按键。
 - `cob-brand` 只放常量：产品名、slug、状态目录/环境变量/日志名；所有 crate 与 UI 从这一处取名。
+- `cob-fsops` 只放本地 / SFTP 共用的文件语义：同路径 no-op、目录移入自身、目标已存在、etag 冲突判定、临时文件名；真正的 IO 仍留在 `cob-fs` / `cob-remote`，两边通过同一个 `FsOps` trait 决定。
+- `cob-persist` 只放 JSON 状态的原子写（同目录临时文件 + fsync + rename），避免各存储各写一套。
+- `cob-gitcmd` 只放 Git 命令构建与校验：同一个 `GitCommand` 渲染本地 argv 和远程 POSIX shell，路径 / 分支 / 修订在进入 shell 前校验；IO 与解析仍留在 `cob-git` / `scm.rs`。
+- `cob-search::plan` 把同一组 `SearchOptions` 编译成本地 walker 参数与远程 grep 命令，远程输出也只在 `parse_remote` / `parse_grep_lines` 中解析。
 
 ## 一个会话的数据流
 

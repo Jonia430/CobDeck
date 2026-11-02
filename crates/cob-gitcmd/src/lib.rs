@@ -1,0 +1,665 @@
+//! Git command construction and path/revision validation shared by the local
+//! argv runner (`cob-git`) and the remote `git -C` shell commands (`scm.rs`).
+//!
+//! A [`GitCommand`] keeps its arguments as literals (subcommands and flags,
+//! emitted verbatim) and data (roots, paths, revisions, messages, quoted for
+//! the shell). The same value renders either as an argv list for
+//! `Command::arg` or as a POSIX shell string through a caller-supplied quoting
+//! function, so the two backends cannot drift.
+//!
+//! Validation happens while the command is built: a path that could escape the
+//! work tree, start with `-` or carry an NTFS stream, and a revision/branch
+//! that could be parsed as an option, are rejected before any process runs.
+
+use std::fmt;
+
+/// Which path rules a command must follow. A remote workspace is always POSIX,
+/// even when the app runs on Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathPlatform {
+    Windows,
+    Posix,
+}
+
+impl PathPlatform {
+    /// Rules for the machine running the local backend.
+    pub const fn host() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Posix
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitCommandError {
+    InvalidPath(String),
+    InvalidRevision(String),
+    InvalidBranch(String),
+}
+
+impl fmt::Display for GitCommandError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPath(path) => write!(formatter, "unsafe git path: {path}"),
+            Self::InvalidRevision(revision) => write!(formatter, "invalid revision: {revision}"),
+            Self::InvalidBranch(branch) => write!(formatter, "invalid branch name: {branch}"),
+        }
+    }
+}
+
+impl std::error::Error for GitCommandError {}
+
+/// Reject a workspace-relative path before it reaches Git.
+///
+/// Both platforms reject an empty path, a leading `-` (an option in disguise),
+/// a leading `/`, a NUL and any `..` component. Windows additionally rejects a
+/// leading `\` and any `:` (drive-absolute paths and NTFS alternate data
+/// streams); POSIX keeps `:` and `\` because they are legal file name bytes.
+pub fn check_path(path: &str, platform: PathPlatform) -> Result<(), GitCommandError> {
+    let unsafe_path = path.is_empty()
+        || path.starts_with('-')
+        || path.starts_with('/')
+        || path.contains('\0')
+        // A newline or other control character cannot be represented safely
+        // in a patch header; refuse it instead of letting it inject structure.
+        || path.chars().any(char::is_control)
+        || match platform {
+            PathPlatform::Windows => {
+                path.starts_with('\\')
+                    || path.contains(':')
+                    || path.split(['/', '\\']).any(|part| part == "..")
+            }
+            PathPlatform::Posix => path.split('/').any(|part| part == ".."),
+        };
+    if unsafe_path {
+        return Err(GitCommandError::InvalidPath(path.to_string()));
+    }
+    Ok(())
+}
+
+/// Validate a revision expression (`HEAD`, `HEAD~1`, `main`, ...). `~` and `^`
+/// stay allowed because they are normal revision syntax.
+pub fn check_revision(revision: &str) -> Result<(), GitCommandError> {
+    let invalid = revision.is_empty()
+        || revision.starts_with('-')
+        || revision.contains("..")
+        || revision.contains("@{")
+        || revision.chars().any(|ch| {
+            ch.is_control() || ch.is_whitespace() || matches!(ch, ':' | '\\' | '*' | '?' | '[')
+        });
+    if invalid {
+        return Err(GitCommandError::InvalidRevision(revision.to_string()));
+    }
+    Ok(())
+}
+
+/// Validate a branch name with the same rules `git check-ref-format` applies.
+pub fn check_branch(branch: &str) -> Result<(), GitCommandError> {
+    let invalid = branch.is_empty()
+        || branch == "@"
+        || branch.starts_with('-')
+        || branch.starts_with('.')
+        || branch.starts_with('/')
+        || branch.ends_with('.')
+        || branch.ends_with('/')
+        || branch.ends_with(".lock")
+        || branch.contains("..")
+        || branch.contains("@{")
+        || branch.contains("//")
+        || branch
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || " ~^:?*[\\".contains(ch));
+    if invalid {
+        return Err(GitCommandError::InvalidBranch(branch.to_string()));
+    }
+    Ok(())
+}
+
+/// Literals are emitted verbatim; data is quoted for the shell and passed as
+/// one argument for argv.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Part {
+    Literal(&'static str),
+    Data(String),
+}
+
+/// One `git -C <root> ...` invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitCommand {
+    root: String,
+    parts: Vec<Part>,
+}
+
+impl GitCommand {
+    pub fn new(root: impl Into<String>) -> Self {
+        Self {
+            root: root.into(),
+            parts: Vec::new(),
+        }
+    }
+
+    /// A subcommand or flag. The caller is responsible for it being a
+    /// constant, never user input.
+    pub fn literal(mut self, value: &'static str) -> Self {
+        self.parts.push(Part::Literal(value));
+        self
+    }
+
+    /// A value that came from the user, the repository or the filesystem.
+    pub fn data(mut self, value: impl Into<String>) -> Self {
+        self.parts.push(Part::Data(value.into()));
+        self
+    }
+
+    /// Arguments after `git -C <root>`, for the local argv backend.
+    pub fn args(&self) -> Vec<String> {
+        self.parts
+            .iter()
+            .map(|part| match part {
+                Part::Literal(value) => (*value).to_string(),
+                Part::Data(value) => value.clone(),
+            })
+            .collect()
+    }
+
+    /// POSIX shell form. `quote` is the app's single quoting rule
+    /// (`cob_session::posix_quote`).
+    pub fn shell(&self, quote: impl Fn(&str) -> String) -> String {
+        let mut out = format!("git -C {}", quote(&self.root));
+        for part in &self.parts {
+            out.push(' ');
+            match part {
+                Part::Literal(value) => out.push_str(value),
+                Part::Data(value) => out.push_str(&quote(value)),
+            }
+        }
+        out
+    }
+}
+
+/// Join commands with `&&`, as the remote runner expects one shell string.
+pub fn shell_and(commands: &[GitCommand], quote: impl Fn(&str) -> String) -> String {
+    commands
+        .iter()
+        .map(|command| command.shell(&quote))
+        .collect::<Vec<_>>()
+        .join(" && ")
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommitFlags {
+    pub amend: bool,
+    pub all: bool,
+    pub sign_off: bool,
+    pub no_verify: bool,
+    pub allow_empty: bool,
+}
+
+impl CommitFlags {
+    /// Flags shared by the local and remote renderings.
+    fn push(&self, command: GitCommand) -> GitCommand {
+        let mut command = command;
+        if self.amend {
+            command = command.literal("--amend");
+        }
+        if self.all {
+            command = command.literal("--all");
+        }
+        if self.sign_off {
+            command = command.literal("--signoff");
+        }
+        if self.no_verify {
+            command = command.literal("--no-verify");
+        }
+        if self.allow_empty {
+            command = command.literal("--allow-empty");
+        }
+        command
+    }
+
+    /// The remote form, which carries the message on the command line.
+    pub fn message(self, root: &str, message: &str) -> GitCommand {
+        if message.is_empty() {
+            return self
+                .push(GitCommand::new(root).literal("commit"))
+                .literal("--no-edit");
+        }
+        self.push(GitCommand::new(root).literal("commit"))
+            .literal("-m")
+            .data(message)
+    }
+
+    /// The local form: `--quiet` keeps the progress output off the UI thread,
+    /// and the message goes over stdin so it can contain anything.
+    pub fn file_stdin(self, root: &str) -> GitCommand {
+        self.push(GitCommand::new(root).literal("commit").literal("--quiet"))
+            .literal("--file")
+            .literal("-")
+    }
+
+    pub fn no_edit(self, root: &str) -> GitCommand {
+        self.push(GitCommand::new(root).literal("commit"))
+            .literal("--no-edit")
+    }
+}
+
+pub fn status(root: &str) -> GitCommand {
+    GitCommand::new(root)
+        .literal("status")
+        .literal("--porcelain=v2")
+        .literal("--branch")
+        .literal("--untracked-files=all")
+}
+
+pub fn branch_list(root: &str) -> GitCommand {
+    GitCommand::new(root)
+        .literal("branch")
+        .literal("--format=%(refname:short)")
+}
+
+pub fn log(root: &str, limit: usize) -> GitCommand {
+    GitCommand::new(root)
+        .literal("log")
+        .literal("-n")
+        .data(limit.to_string())
+        .literal("--format=%h%x09%an%x09%ad%x09%s")
+        .literal("--date=short")
+}
+
+pub fn diff(
+    root: &str,
+    path: &str,
+    staged: bool,
+    platform: PathPlatform,
+) -> Result<GitCommand, GitCommandError> {
+    check_path(path, platform)?;
+    let mut command = GitCommand::new(root)
+        .literal("diff")
+        .literal("--no-color")
+        .literal("--no-ext-diff")
+        .literal("--unified=3")
+        .literal("--relative");
+    if staged {
+        command = command.literal("--cached");
+    }
+    Ok(command.literal("--").data(path))
+}
+
+/// A one-hunk patch for `git apply`, used by both the local hunk buttons and
+/// the remote SSH path. `header` and `body` come from `git diff` itself, so
+/// only the path needs validation (done by the caller before this point).
+pub fn hunk_patch(path: &str, header: &str, body: &str) -> String {
+    format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{header}\n{body}")
+}
+
+/// `git apply` reading a patch from stdin.
+pub fn apply(root: &str, cached: bool, reverse: bool) -> GitCommand {
+    let mut command = GitCommand::new(root).literal("apply");
+    if cached {
+        command = command.literal("--cached");
+    }
+    command = command.literal("--whitespace=nowarn");
+    if reverse {
+        command = command.literal("--reverse");
+    }
+    command.literal("-")
+}
+
+/// `git show <revision:path>` or, with no revision, the index copy `:<path>`.
+pub fn show_file(
+    root: &str,
+    revision: Option<&str>,
+    path: &str,
+    platform: PathPlatform,
+) -> Result<GitCommand, GitCommandError> {
+    check_path(path, platform)?;
+    let spec = match revision {
+        Some(revision) => {
+            check_revision(revision)?;
+            format!("{revision}:{path}")
+        }
+        None => format!(":{path}"),
+    };
+    Ok(GitCommand::new(root).literal("show").data(spec))
+}
+
+/// Full commit view: message, stat and patch for one revision.
+pub fn show_commit(root: &str, revision: &str) -> Result<GitCommand, GitCommandError> {
+    check_revision(revision)?;
+    Ok(GitCommand::new(root)
+        .literal("show")
+        .literal("--no-color")
+        .literal("--no-ext-diff")
+        .literal("--format=fuller")
+        .literal("--stat")
+        .literal("--patch")
+        .data(revision))
+}
+
+/// One stash entry as a patch. The reference is built here, so the caller never
+/// needs to spell `stash@{n}` (which revision validation rejects).
+pub fn stash_show(root: &str, index: usize, include_untracked: bool) -> GitCommand {
+    let reference = format!("stash@{{{index}}}");
+    let mut command = GitCommand::new(root).literal("stash").literal("show");
+    if include_untracked {
+        command = command.literal("--include-untracked");
+    }
+    command
+        .literal("--patch")
+        .literal("--no-color")
+        .data(reference)
+}
+
+pub fn stage_all(root: &str) -> GitCommand {
+    GitCommand::new(root).literal("add").literal("-A")
+}
+
+/// `add -A` over the given paths. `-A` is what makes a staging section that
+/// contains a deletion work; a plain `add` would fail its pathspec.
+pub fn stage_paths(
+    root: &str,
+    paths: &[String],
+    platform: PathPlatform,
+) -> Result<GitCommand, GitCommandError> {
+    for path in paths {
+        check_path(path, platform)?;
+    }
+    let mut command = GitCommand::new(root)
+        .literal("add")
+        .literal("-A")
+        .literal("--");
+    for path in paths {
+        command = command.data(path.clone());
+    }
+    Ok(command)
+}
+
+pub fn add_path(
+    root: &str,
+    path: &str,
+    platform: PathPlatform,
+) -> Result<GitCommand, GitCommandError> {
+    check_path(path, platform)?;
+    Ok(GitCommand::new(root)
+        .literal("add")
+        .literal("--")
+        .data(path))
+}
+
+pub fn unstage_paths(
+    root: &str,
+    paths: &[String],
+    platform: PathPlatform,
+) -> Result<GitCommand, GitCommandError> {
+    for path in paths {
+        check_path(path, platform)?;
+    }
+    let mut command = GitCommand::new(root).literal("reset").literal("--");
+    for path in paths {
+        command = command.data(path.clone());
+    }
+    Ok(command)
+}
+
+pub fn restore_worktree(
+    root: &str,
+    path: &str,
+    platform: PathPlatform,
+) -> Result<GitCommand, GitCommandError> {
+    check_path(path, platform)?;
+    Ok(GitCommand::new(root)
+        .literal("restore")
+        .literal("--worktree")
+        .literal("--")
+        .data(path))
+}
+
+pub fn clean(
+    root: &str,
+    path: &str,
+    platform: PathPlatform,
+) -> Result<GitCommand, GitCommandError> {
+    check_path(path, platform)?;
+    Ok(GitCommand::new(root)
+        .literal("clean")
+        .literal("-f")
+        .literal("--")
+        .data(path))
+}
+
+/// Resolve a conflict on one side (`git checkout --ours/--theirs -- <path>`).
+pub fn checkout_side(
+    root: &str,
+    side: &str,
+    path: &str,
+    platform: PathPlatform,
+) -> Result<GitCommand, GitCommandError> {
+    check_path(path, platform)?;
+    let flag = match side {
+        "ours" => "--ours",
+        "theirs" => "--theirs",
+        _ => return Err(GitCommandError::InvalidRevision(side.to_string())),
+    };
+    Ok(GitCommand::new(root)
+        .literal("checkout")
+        .literal(flag)
+        .literal("--")
+        .data(path))
+}
+
+pub fn switch(root: &str, branch: &str) -> Result<GitCommand, GitCommandError> {
+    check_branch(branch)?;
+    Ok(GitCommand::new(root)
+        .literal("switch")
+        .literal("--")
+        .data(branch))
+}
+
+pub fn switch_create(root: &str, branch: &str) -> Result<GitCommand, GitCommandError> {
+    check_branch(branch)?;
+    Ok(GitCommand::new(root)
+        .literal("switch")
+        .literal("-c")
+        .data(branch))
+}
+
+pub fn branch_delete(root: &str, branch: &str) -> Result<GitCommand, GitCommandError> {
+    check_branch(branch)?;
+    Ok(GitCommand::new(root)
+        .literal("branch")
+        .literal("-d")
+        .literal("--")
+        .data(branch))
+}
+
+pub fn push(root: &str) -> GitCommand {
+    GitCommand::new(root).literal("push")
+}
+
+pub fn push_upstream(root: &str, branch: &str) -> Result<GitCommand, GitCommandError> {
+    check_branch(branch)?;
+    Ok(GitCommand::new(root)
+        .literal("push")
+        .literal("-u")
+        .literal("origin")
+        .data(branch))
+}
+
+pub fn pull(root: &str) -> GitCommand {
+    GitCommand::new(root)
+        .literal("pull")
+        .literal("--ff-only")
+        .literal("--no-rebase")
+        .literal("--no-edit")
+}
+
+pub fn fetch(root: &str) -> GitCommand {
+    GitCommand::new(root)
+        .literal("fetch")
+        .literal("--prune")
+        .literal("--no-recurse-submodules")
+}
+
+pub fn merge_continue(root: &str) -> GitCommand {
+    GitCommand::new(root).literal("commit").literal("--no-edit")
+}
+
+pub fn rebase_continue(root: &str) -> GitCommand {
+    GitCommand::new(root)
+        .literal("rebase")
+        .literal("--continue")
+}
+
+pub fn cherry_pick_continue(root: &str) -> GitCommand {
+    GitCommand::new(root)
+        .literal("cherry-pick")
+        .literal("--continue")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quote(value: &str) -> String {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+
+    #[test]
+    fn the_two_renderings_come_from_the_same_parts() {
+        let command = status("/srv/app");
+        assert_eq!(
+            command.args(),
+            vec![
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "--untracked-files=all"
+            ]
+        );
+        assert_eq!(
+            command.shell(quote),
+            "git -C '/srv/app' status --porcelain=v2 --branch --untracked-files=all"
+        );
+    }
+
+    #[test]
+    fn windows_and_posix_disagree_only_where_they_must() {
+        assert!(check_path("src/a.rs", PathPlatform::Windows).is_ok());
+        assert!(check_path("src/a.rs", PathPlatform::Posix).is_ok());
+
+        // Drive-absolute, ADS and traversal are refused on Windows.
+        for path in ["C:/x", "file:stream", "../x", "src/../x", "\\root"] {
+            assert!(
+                check_path(path, PathPlatform::Windows).is_err(),
+                "{path} should be refused"
+            );
+        }
+        // POSIX file names may contain a colon or a backslash.
+        assert!(check_path("notes: draft.txt", PathPlatform::Posix).is_ok());
+        assert!(check_path(r"dir\name.txt", PathPlatform::Posix).is_ok());
+        assert!(check_path("../x", PathPlatform::Posix).is_err());
+        // An option in disguise is refused everywhere.
+        assert!(check_path("--upload-pack=x", PathPlatform::Posix).is_err());
+        assert!(check_path("", PathPlatform::Posix).is_err());
+    }
+
+    #[test]
+    fn branch_and_revision_validation_rejects_options_and_bad_refs() {
+        assert!(check_branch("feature/login").is_ok());
+        for branch in ["-x", "a..b", "a~b", "a:b", "a b", "@", "x.lock", "/x", "x/"] {
+            assert!(check_branch(branch).is_err(), "{branch} should be refused");
+        }
+        assert!(check_revision("HEAD").is_ok());
+        assert!(check_revision("HEAD~1").is_ok());
+        assert!(check_revision("origin/main").is_ok());
+        for revision in ["", "-x", "a..b", "a:b", "a b", "a@{1}"] {
+            assert!(
+                check_revision(revision).is_err(),
+                "{revision} should be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn staging_commands_validate_and_quote_each_path() {
+        let command = stage_paths(
+            "/srv/app",
+            &["src/a.rs".to_string(), "old name.rs".to_string()],
+            PathPlatform::Posix,
+        )
+        .unwrap();
+        assert_eq!(
+            command.shell(quote),
+            "git -C '/srv/app' add -A -- 'src/a.rs' 'old name.rs'"
+        );
+        assert!(stage_paths("/srv/app", &["-oops".to_string()], PathPlatform::Posix).is_err());
+        assert_eq!(
+            stage_all("/srv/app").shell(quote),
+            "git -C '/srv/app' add -A"
+        );
+    }
+
+    #[test]
+    fn show_builds_a_validated_revision_path_spec() {
+        assert_eq!(
+            show_file("/srv/app", Some("HEAD"), "src/a.rs", PathPlatform::Posix)
+                .unwrap()
+                .args(),
+            vec!["show", "HEAD:src/a.rs"]
+        );
+        assert_eq!(
+            show_file("/srv/app", None, "src/a.rs", PathPlatform::Posix)
+                .unwrap()
+                .args(),
+            vec!["show", ":src/a.rs"]
+        );
+        assert!(show_file("/srv/app", Some("-x"), "src/a.rs", PathPlatform::Posix).is_err());
+    }
+
+    #[test]
+    fn commit_flags_and_messages_match_both_backends() {
+        let flags = CommitFlags {
+            amend: true,
+            sign_off: true,
+            ..CommitFlags::default()
+        };
+        assert_eq!(
+            flags.message("/srv/app", "it's done").shell(quote),
+            "git -C '/srv/app' commit --amend --signoff -m 'it'\\''s done'"
+        );
+        assert_eq!(
+            flags.message("/srv/app", "").shell(quote),
+            "git -C '/srv/app' commit --amend --signoff --no-edit"
+        );
+        assert_eq!(
+            flags.file_stdin("/repo").args(),
+            vec!["commit", "--quiet", "--amend", "--signoff", "--file", "-"]
+        );
+    }
+
+    #[test]
+    fn chained_commands_keep_the_remote_semantics() {
+        let command = shell_and(&[pull("/srv/app"), push("/srv/app")], quote);
+        assert_eq!(
+            command,
+            "git -C '/srv/app' pull --ff-only --no-rebase --no-edit && git -C '/srv/app' push"
+        );
+        assert_eq!(
+            apply("/srv/app", true, true).shell(quote),
+            "git -C '/srv/app' apply --cached --whitespace=nowarn --reverse -"
+        );
+    }
+
+    #[test]
+    fn a_conflict_side_must_be_ours_or_theirs() {
+        assert_eq!(
+            checkout_side("/srv/app", "ours", "a.txt", PathPlatform::Posix)
+                .unwrap()
+                .args(),
+            vec!["checkout", "--ours", "--", "a.txt"]
+        );
+        assert!(checkout_side("/srv/app", "--evil", "a.txt", PathPlatform::Posix).is_err());
+    }
+}

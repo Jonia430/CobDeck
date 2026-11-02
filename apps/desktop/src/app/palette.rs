@@ -5,6 +5,8 @@
 
 use super::*;
 
+use cob_search::plan::{SearchMode, SearchPlan, parse_grep_lines};
+
 /// The palette paints a fixed window of rows and scrolls that window to keep
 /// the selection visible. All results stay in memory, so Enter can never run a
 /// hidden entry and the 13th+ match is reachable with the arrow keys.
@@ -56,11 +58,13 @@ impl CobDeckApp {
                 self.palette_generation += 1;
                 let generation = self.palette_generation;
                 self.palette_busy = true;
-                let command = format!(
-                    "cd {} && grep -RInF --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=dist --binary-files=without-match -e {} . | head -100",
-                    shq(&remote.root),
-                    shq(&term)
-                );
+                let options = SearchOptions {
+                    hidden: self.remote_tree.explorer.show_hidden,
+                    exclude: self.settings.search.exclude.clone(),
+                    ..SearchOptions::default()
+                };
+                let command = SearchPlan::new(options, SearchMode::Content { limit: 100 })
+                    .remote_command(&remote.root, &term, shq);
                 let (tx, rx) = async_channel::bounded(1);
                 runtime::runtime().spawn(async move {
                     let result = remote
@@ -80,27 +84,14 @@ impl CobDeckApp {
                         this.palette_busy = false;
                         match result {
                             Ok(output) if !output.timed_out => {
-                                let mut hits = Vec::new();
-                                for line in output.stdout_text().lines().take(100) {
-                                    let mut parts = line.splitn(3, ':');
-                                    let Some(path) = parts.next() else {
-                                        continue;
-                                    };
-                                    let Some(line_number) = parts.next() else {
-                                        continue;
-                                    };
-                                    let preview = parts.next().unwrap_or("").trim();
-                                    let path = path.strip_prefix("./").unwrap_or(path);
-                                    if path.is_empty() {
-                                        continue;
-                                    }
-                                    hits.push(PaletteItem::Content {
-                                        path: path.to_string(),
-                                        line: line_number.parse().unwrap_or(1),
+                                let hits = parse_grep_lines(&output.stdout_text(), 100)
+                                    .into_iter()
+                                    .map(|hit| PaletteItem::Content {
+                                        path: hit.path,
+                                        line: hit.line,
                                         column: 1,
-                                        preview: preview.chars().take(160).collect(),
+                                        preview: hit.preview.chars().take(160).collect(),
                                     });
-                                }
                                 this.palette_results.extend(hits);
                             }
                             Ok(_) => {

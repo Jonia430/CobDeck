@@ -5,6 +5,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
+use cob_fsops::{
+    DestinationPolicy, FsOps, MutationKind, MutationProblem, MutationRequest, WriteDecision,
+};
 use cob_ssh::SshControl;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileType, OpenFlags};
@@ -440,12 +443,7 @@ impl RemoteFs {
             .rsplit_once('/')
             .map(|(parent, _)| parent.to_string())
             .ok_or_else(|| RemoteFsError::BadPath(rel.clone()))?;
-        let temp = format!(
-            "{parent}/.{}-tmp-{}-{}",
-            cob_brand::SLUG,
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
+        let temp = format!("{parent}/{}", self.temp_file_name("tmp"));
         let sftp = self.sftp().await?;
         // A failed stat must never be read as "the file is absent": that is how
         // a stale editor would silently overwrite a remote change.
@@ -459,24 +457,44 @@ impl RemoteFs {
         } else {
             None
         };
-        if let Some(expected) = expected_etag.filter(|_| !force) {
-            let Some(metadata) = existing.as_ref() else {
-                return Err(RemoteFsError::NotFound(rel));
-            };
+        let current = if force || expected_etag.is_none() {
+            None
+        } else if let Some(metadata) = existing.as_ref() {
             // Read the target to hash it: `mtime-size` alone misses an edit
             // that lands in the same second and keeps the length. A read
             // failure is reported, never treated as "no conflict".
-            let current = if metadata.len() <= ETAG_HASH_LIMIT {
+            let current_etag = if metadata.len() <= ETAG_HASH_LIMIT {
                 let current_bytes = sftp.read(&target).await?;
                 remote_etag(metadata, Some(&current_bytes))
             } else {
                 remote_etag(metadata, None)
             };
-            if current != expected {
+            Some((
+                current_etag,
+                metadata.modified().ok().and_then(to_secs).unwrap_or(0),
+                metadata.len(),
+            ))
+        } else {
+            None
+        };
+        match self.evaluate_write(
+            expected_etag,
+            force,
+            current
+                .as_ref()
+                .map(|(etag, mtime, size)| (etag.as_str(), *mtime, *size)),
+        ) {
+            WriteDecision::Proceed => {}
+            WriteDecision::Missing => return Err(RemoteFsError::NotFound(rel)),
+            WriteDecision::Conflict {
+                current_etag,
+                mtime,
+                size,
+            } => {
                 return Err(RemoteFsError::Conflict {
-                    current_etag: current,
-                    mtime: metadata.modified().ok().and_then(to_secs).unwrap_or(0),
-                    size: metadata.len(),
+                    current_etag,
+                    mtime,
+                    size,
                 });
             }
         }
@@ -543,23 +561,28 @@ impl RemoteFs {
         // rather than as the entry it points at.
         let (from_rel, source) = self.resolve_parent(from).await?;
         let (to_rel, target) = self.resolve_parent(to).await?;
-        if source == target {
-            return Ok(());
-        }
         let sftp = self.sftp().await?;
         let metadata = sftp.symlink_metadata(&source).await?;
-        if metadata.file_type().is_symlink() {
-            // Links inside a copied directory are skipped; a link as the source
-            // itself would copy nothing, so report it instead.
-            return Err(RemoteFsError::Sftp(format!(
-                "cannot copy symlink {from_rel}"
-            )));
-        }
-        if metadata.file_type().is_dir() && target.starts_with(&format!("{source}/")) {
-            return Err(RemoteFsError::BadPath(to_rel));
-        }
-        if sftp.try_exists(&target).await? {
-            return Err(RemoteFsError::Exists(to_rel));
+        let check = self
+            .check_mutation(&MutationRequest {
+                kind: MutationKind::Copy,
+                from: &from_rel,
+                to: &to_rel,
+                source_is_dir: metadata.file_type().is_dir(),
+                source_is_symlink: metadata.file_type().is_symlink(),
+                destination_exists: sftp.try_exists(&target).await?,
+                policy: DestinationPolicy::MustNotExist,
+            })
+            .map_err(|problem| match problem {
+                // Links inside a copied directory are skipped; a link as the
+                // source itself would copy nothing, so report it instead.
+                MutationProblem::SymlinkCopySource => {
+                    RemoteFsError::Sftp(format!("cannot copy symlink {from_rel}"))
+                }
+                other => remote_mutation_error(other, &to_rel),
+            })?;
+        if check.no_op {
+            return Ok(());
         }
         self.copy_inner(&sftp, &source, &target, &metadata).await
     }
@@ -606,18 +629,23 @@ impl RemoteFs {
     }
 
     pub async fn rename(&self, from: &str, to: &str) -> Result<(), RemoteFsError> {
-        let (_from_rel, source) = self.resolve_parent(from).await?;
+        let (from_rel, source) = self.resolve_parent(from).await?;
         let (to_rel, target) = self.resolve_parent(to).await?;
-        if source == target {
-            return Ok(());
-        }
         let sftp = self.sftp().await?;
         let metadata = sftp.symlink_metadata(&source).await?;
-        if metadata.file_type().is_dir() && target.starts_with(&format!("{source}/")) {
-            return Err(RemoteFsError::BadPath(to_rel));
-        }
-        if sftp.try_exists(&target).await? {
-            return Err(RemoteFsError::Exists(to_rel));
+        let check = self
+            .check_mutation(&MutationRequest {
+                kind: MutationKind::Rename,
+                from: &from_rel,
+                to: &to_rel,
+                source_is_dir: metadata.file_type().is_dir(),
+                source_is_symlink: metadata.file_type().is_symlink(),
+                destination_exists: sftp.try_exists(&target).await?,
+                policy: DestinationPolicy::MustNotExist,
+            })
+            .map_err(|problem| remote_mutation_error(problem, &to_rel))?;
+        if check.no_op {
+            return Ok(());
         }
         sftp.rename(source, target).await?;
         Ok(())
@@ -731,6 +759,23 @@ impl RemoteFs {
             self.root.clone()
         } else {
             format!("{}/{}", self.root.trim_end_matches('/'), relative)
+        }
+    }
+}
+
+impl FsOps for RemoteFs {
+    fn case_insensitive_paths(&self) -> bool {
+        // A POSIX SFTP server treats `a.txt` and `A.txt` as different files.
+        false
+    }
+}
+
+fn remote_mutation_error(problem: MutationProblem, to_rel: &str) -> RemoteFsError {
+    match problem {
+        MutationProblem::DestinationExists => RemoteFsError::Exists(to_rel.to_string()),
+        MutationProblem::DestinationInsideSource => RemoteFsError::BadPath(to_rel.to_string()),
+        MutationProblem::SymlinkCopySource => {
+            RemoteFsError::Sftp(format!("cannot copy symlink {to_rel}"))
         }
     }
 }

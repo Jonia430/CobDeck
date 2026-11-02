@@ -9,9 +9,11 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use cob_fsops::{
+    DestinationPolicy, FsOps, MutationKind, MutationProblem, MutationRequest, WriteDecision,
+};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
@@ -32,8 +34,6 @@ const IGNORE_DIRS: &[&str] = &[
     ".idea",
     ".vscode",
 ];
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -519,34 +519,49 @@ impl LocalFs {
     ) -> Result<WriteResult, FsError> {
         let (path, target) = self.resolve_parent(relative)?;
         let existing = fs::symlink_metadata(&target).ok();
-        if let Some(metadata) = existing.as_ref() {
-            if metadata.is_dir() {
-                return Err(FsError::IsDirectory(path));
+        if let Some(metadata) = existing.as_ref()
+            && metadata.is_dir()
+        {
+            return Err(FsError::IsDirectory(path));
+        }
+        let current = if force || expected_etag.is_none() {
+            None
+        } else if let Some(metadata) = existing.as_ref() {
+            let bytes = fs::read(&target)?;
+            Some((
+                make_etag(metadata, &bytes),
+                metadata.modified().ok().and_then(to_secs).unwrap_or(0),
+                metadata.len(),
+            ))
+        } else {
+            None
+        };
+        match self.evaluate_write(
+            expected_etag,
+            force,
+            current
+                .as_ref()
+                .map(|(etag, mtime, size)| (etag.as_str(), *mtime, *size)),
+        ) {
+            WriteDecision::Proceed => {}
+            WriteDecision::Missing => return Err(FsError::NotFound(path)),
+            WriteDecision::Conflict {
+                current_etag,
+                mtime,
+                size,
+            } => {
+                return Err(FsError::Conflict {
+                    current_etag,
+                    mtime,
+                    size,
+                });
             }
-            if !force {
-                let bytes = fs::read(&target)?;
-                let current = make_etag(metadata, &bytes);
-                if expected_etag != Some(current.as_str()) {
-                    return Err(FsError::Conflict {
-                        current_etag: current,
-                        mtime: metadata.modified().ok().and_then(to_secs).unwrap_or(0),
-                        size: metadata.len(),
-                    });
-                }
-            }
-        } else if expected_etag.is_some() && !force {
-            return Err(FsError::NotFound(path));
         }
 
         let parent = target
             .parent()
             .ok_or_else(|| FsError::BadPath(path.clone()))?;
-        let temp = parent.join(format!(
-            ".{}-tmp-{}-{}",
-            cob_brand::SLUG,
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        let temp = parent.join(self.temp_file_name("tmp"));
         let bytes = encode_text(text, encoding, eol);
         let result = (|| -> Result<(), FsError> {
             let mut file = OpenOptions::new()
@@ -680,25 +695,22 @@ impl LocalFs {
         // link, it never moves the file or directory it points at.
         let (from_path, source) = self.resolve_parent(from)?;
         let (to_path, target) = self.resolve_parent(to)?;
-        if from_path == to_path {
+        let source_meta = fs::symlink_metadata(&source)?;
+        let check = self
+            .check_mutation(&MutationRequest {
+                kind: MutationKind::Rename,
+                from: &from_path,
+                to: &to_path,
+                source_is_dir: source_meta.is_dir(),
+                source_is_symlink: source_meta.file_type().is_symlink(),
+                destination_exists: fs::symlink_metadata(&target).is_ok(),
+                policy: DestinationPolicy::MustNotExist,
+            })
+            .map_err(|problem| mutation_error(problem, &to_path))?;
+        if check.no_op {
             return Ok(());
         }
-        let source_meta = fs::symlink_metadata(&source)?;
-        if source_meta.is_dir() && target.starts_with(&source) {
-            return Err(FsError::BadPath(to_path));
-        }
-        if fs::symlink_metadata(&target).is_ok() {
-            let same = cfg!(windows)
-                && source
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&target.to_string_lossy());
-            if !same {
-                return Err(FsError::Exists(to_path));
-            }
-            return fs::rename(&source, &target).map_err(FsError::from);
-        }
-        fs::rename(&source, &target)?;
-        Ok(())
+        fs::rename(&source, &target).map_err(FsError::from)
     }
 
     /// Copy a file or directory tree to a new workspace-relative path. The
@@ -706,20 +718,27 @@ impl LocalFs {
     pub fn copy(&self, from: &str, to: &str) -> Result<(), FsError> {
         let (from_path, source) = self.resolve_parent(from)?;
         let (to_path, target) = self.resolve_parent(to)?;
-        if from_path == to_path {
-            return Ok(());
-        }
         let source_meta = fs::symlink_metadata(&source)?;
-        if source_meta.file_type().is_symlink() {
-            // Links inside a copied directory are skipped; a link as the
-            // source itself would silently copy nothing, so say so instead.
-            return Err(FsError::Unsupported(format!("copying symlink {from_path}")));
-        }
-        if source_meta.is_dir() && target.starts_with(&source) {
-            return Err(FsError::BadPath(to_path));
-        }
-        if fs::symlink_metadata(&target).is_ok() {
-            return Err(FsError::Exists(to_path));
+        let check = self
+            .check_mutation(&MutationRequest {
+                kind: MutationKind::Copy,
+                from: &from_path,
+                to: &to_path,
+                source_is_dir: source_meta.is_dir(),
+                source_is_symlink: source_meta.file_type().is_symlink(),
+                destination_exists: fs::symlink_metadata(&target).is_ok(),
+                policy: DestinationPolicy::MustNotExist,
+            })
+            .map_err(|problem| match problem {
+                // Links inside a copied directory are skipped; a link as the
+                // source itself would silently copy nothing, so say so.
+                MutationProblem::SymlinkCopySource => {
+                    FsError::Unsupported(format!("copying symlink {from_path}"))
+                }
+                other => mutation_error(other, &to_path),
+            })?;
+        if check.no_op {
+            return Ok(());
         }
         copy_tree(&source, &target).map_err(FsError::from)?;
         Ok(())
@@ -955,6 +974,23 @@ impl LocalFs {
             return Err(FsError::BadPath(normalized));
         }
         Ok((normalized, parent.join(&name)))
+    }
+}
+
+impl FsOps for LocalFs {
+    fn case_insensitive_paths(&self) -> bool {
+        // NTFS compares path names case-insensitively; a case-only rename
+        // targets the same file rather than an existing destination.
+        cfg!(windows)
+    }
+}
+
+fn mutation_error(problem: MutationProblem, to_path: &str) -> FsError {
+    match problem {
+        MutationProblem::DestinationExists => FsError::Exists(to_path.to_string()),
+        MutationProblem::DestinationInsideSource => FsError::BadPath(to_path.to_string()),
+        // Only a copy can produce this; `copy` maps it with the source path.
+        MutationProblem::SymlinkCopySource => FsError::Unsupported("copying a symlink".to_string()),
     }
 }
 

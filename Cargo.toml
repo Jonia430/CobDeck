@@ -6,7 +6,9 @@ members = [
     "crates/cob-agent",
     "crates/cob-config",
     "crates/cob-fs",
+    "crates/cob-fsops",
     "crates/cob-git",
+    "crates/cob-gitcmd",
     "crates/cob-scm",
     "crates/cob-explorer",
     "crates/cob-layout",
@@ -65,7 +67,9 @@ cob-agent = { path = "crates/cob-agent" }
 cob-config = { path = "crates/cob-config" }
 cob-workspace = { path = "crates/cob-workspace" }
 cob-fs = { path = "crates/cob-fs" }
+cob-fsops = { path = "crates/cob-fsops" }
 cob-git = { path = "crates/cob-git" }
+cob-gitcmd = { path = "crates/cob-gitcmd" }
 cob-scm = { path = "crates/cob-scm" }
 cob-explorer = { path = "crates/cob-explorer" }
 cob-search = { path = "crates/cob-search" }

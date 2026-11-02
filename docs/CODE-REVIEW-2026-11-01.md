@@ -770,6 +770,9 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | `c84e1b7` | 第二轮（内存 / 执行效率 / 封装，§9.6）与第三轮（逐帧开销，§9.6 续） | 有界输出队列、进程快照共享、SFTP 缓存、Git/搜索/markdown/diff 行模型缓存、`FileDrag` 共享、远程图片临时目录清理 |
 | `55181fc` | 逐帧性能（§9.7 性能待办前四项） | 多行输入框按修订缓存换行与 `ShapedLine`、hunk 预览随 `HunkView` 缓存、SSH 已保存会话排序缓存、上下文菜单选择用 `Rc` 共享 |
 | （未提交） | 第四轮：P1 数据丢失 / 崩溃（§9.8） | 脏标签保护、diff 标签身份与仓库归属、Git 换行/BOM/索引安全、状态文件版本与重复 id、非 Unicode 剪贴板路径、退出尾部输出 |
+| （未提交） | 第五轮：ENC-01 / FsOps（§9.9） | 新增 `cob-fsops`，本地与 SFTP 共用变更 / 保存决策 |
+| （未提交） | 第六轮：ENC-01 / GitCommand（§9.10） | 新增 `cob-gitcmd`，本地 argv 与远程 SSH 共用命令构建、路径 / 分支 / 修订校验与 hunk patch |
+| （未提交） | 第七轮：ENC-01 / SearchPlan（§9.11） | `cob-search::plan` 编译本地 / 远程两种搜索后端，远程解析只剩一份 |
 
 - P0：25 / 25 已修，全部有触发路径复核（P0-13 的报告描述已更正，见 §9.1）。
 - P1：已修 40 余条（§9.3、§9.6、§9.8 三节相加），均有回归测试或说明为何只能靠行为评审。
@@ -780,11 +783,11 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 
 按建议顺序排列。
 
-**1. 封装重构 Phase 3（评审 ENC-01，最高风险，未开始）**
+**1. 封装重构 Phase 3（评审 ENC-01；FsOps 已完成，其余未开始）**
 
-- [ ] `GitCommand`：本地 `cob-git` 与远程 `scm.rs` 共用命令字符串构建 + 修订/路径校验（当前远程分支绕过 `check_rel`，hunk patch 生成器有两份）
-- [ ] `SearchPlan`：把搜索选项编译成「本地 walker 参数 / 远程 grep 参数」两种后端，解析器只留一份（现在 `search.rs`、`app.rs`、`palette.rs` 三处各有一套 grep）
-- [ ] `FsOps`：写 / 拷贝 / 删除的语义与冲突策略收敛成 trait，本地与 SFTP 各实现一次（P0-04~07 已各自修过，抽层用来锁住不变量）
+- [x] `GitCommand`：本地 `cob-git` 与远程 `scm.rs` 共用命令字符串构建 + 修订/路径校验（当前远程分支绕过 `check_rel`，hunk patch 生成器有两份）→ 见 §9.10：`cob-gitcmd`
+- [x] `SearchPlan`：把搜索选项编译成「本地 walker 参数 / 远程 grep 参数」两种后端，解析器只留一份（现在 `search.rs`、`app.rs`、`palette.rs` 三处各有一套 grep）→ 见 §9.11：`cob-search::plan`
+- [x] `FsOps`：写 / 拷贝 / 删除的语义与冲突策略收敛成 trait，本地与 SFTP 各实现一次（P0-04~07 已各自修过，抽层用来锁住不变量）→ 见 §9.9：`cob-fsops`，`cob-fs` / `cob-remote` 共用 `FsOps`
 - [ ] `ENC-02`：先建「键盘所有者」枚举与 `SpaceRuntime` 全量状态，再把 editor / diff / image / navigation 从 `app.rs` 移入 `app/` 子模块
 - [ ] `ENC-03`：消除剩余多源真相——会话标题（vte title / `OscScanner` / `Frame.title`）、会话状态（tracker / meta / 事件）、持久化文件名（connections / workspaces / app）
 - [ ] `ENC-04`：收紧公开可变状态（`ExplorerState` 的 `nodes` / `selection` / `find_mut`，`Frame` 字段长度校验）
@@ -815,8 +818,8 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 
 ### 建议顺序
 
-1. `FsOps`：本地/远程文件语义刚各自修过，抽层能一次性锁住 P0-04~07 的不变量，也为后续 EDT/REM 条目减少双份修复。
-2. 剩余 P1 中「数据丢失 / 崩溃」类优先，其后是行为漂移类。
+1. ~~`FsOps`~~、~~`GitCommand`~~、~~`SearchPlan`~~：ENC-01 的三个纯层已完成（§9.9–§9.11）；下一步 ENC-02/03/04。
+2. ~~剩余 P1 中「数据丢失 / 崩溃」类~~：已完成一轮（§9.8），剩余行为漂移类按 §9.7 待办继续。
 3. `render_diff_row` / `render_editor` 的元素树复用（需要子实体或增量 diff，单独设计）。
 
 ## 9.8 第四轮：P1 数据丢失 / 崩溃类（2026-11-02）
@@ -843,3 +846,87 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 
 - `cargo test --workspace`：全部测试套件通过（新增 11 条回归测试；`cobdeck` 130 条、`cob-session` 32 条）。
 - `cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets` 无 error、无新增 warning（剩余为既有的 `collapsible_if` 等风格类）。
+
+## 9.9 第五轮：ENC-01 / FsOps（2026-11-02）
+
+把本地与 SFTP 的文件「变更 / 保存」语义收敛到新 crate `crates/cob-fsops`。IO 仍分别留在 `cob-fs` 与 `cob-remote`，两边只实现同一个 `FsOps` trait 的路径大小写规则，其余决策全部是默认方法，避免再次各写一套。
+
+| 决策 | 收敛前 | 收敛后 |
+| --- | --- | --- |
+| 同路径 / 大小写 | 本地 `from_path == to_path`；远程 `source == target` | `MutationCheck { no_op }`；Windows 仅允许大小写改名，POSIX 不允许 |
+| 目录移入自身 | 本地 `Path::starts_with`；远程字符串 `starts_with("{source}/")` | 统一的组件级 `is_under`（`src` 与 `src-old` 不误判） |
+| 目标已存在 | 本地 / 远程各一段 `Exists` 判断 | `DestinationPolicy::MustNotExist / Replace` |
+| 复制符号链接源 | 本地 `Unsupported`；远程 `Sftp` | 统一 `SymlinkCopySource`，由各后端映射错误 |
+| 保存 etag | 本地 / 远程各一段 `expected != current` | `WriteDecision::Proceed / Missing / Conflict` |
+| 临时文件名 | 两处 `.{slug}-tmp-{pid}-{counter}` | `FsOps::temp_file_name`（同一计数器） |
+
+落地改动：
+
+- 新增 `crates/cob-fsops`：`FsOps` trait、`MutationKind` / `DestinationPolicy` / `MutationProblem` / `WriteDecision`、7 条纯单元测试。
+- `cob-fs::LocalFs`：`rename` / `copy` / `write_file_encoded` 改走 trait；`case_insensitive_paths` 在 Windows 为 true。
+- `cob-remote::RemoteFs`：`copy` / `rename` / `write_bytes` 改走 trait；`case_insensitive_paths` 恒为 false。
+- `docs/ARCHITECTURE.md`、`CLAUDE.md` 的 crate 清单补上 `cob-fsops` 与 `cob-persist`。
+- 删除语义本地 / 远程已经一致（都只解析父目录、对最终项 `symlink_metadata`），没有可抽的决策，故意不再套一层空 trait 方法。
+
+### 验证
+
+- `cargo test -p cob-fsops`：7 通过。
+- `cargo test -p cob-fs`：20 通过（符号链接变更、失败保存保留原文件等既有回归仍绿）。
+- `cargo test -p cob-remote`：5 + `sftp_e2e` 1 通过。
+- `cargo test --workspace` 全绿；`cargo fmt --all -- --check` 通过；clippy 无新增 warning。
+- 后续：`GitCommand` 见 §9.10；`SearchPlan` 尚未开始。
+
+## 9.10 第六轮：ENC-01 / GitCommand（2026-11-02）
+
+本地 `cob-git` 与远程 `scm.rs` 原先各自拼 Git 命令；远程路径完全不经过 `check_rel`，hunk patch 生成器也有两份。现在统一到新 crate `crates/cob-gitcmd`。
+
+| 能力 | 收敛前 | 收敛后 |
+| --- | --- | --- |
+| 路径校验 | `cob-git::check_rel` 私有；远程直接拼接 | `check_path(path, PathPlatform)`：Windows 拒绝盘符 / ADS / `..`，POSIX 保留 `:` 与 `\`，两边都拒绝 `-` 开头与控制字符 |
+| 分支 / 修订 | 本地私有校验；远程不校验 | `check_branch` / `check_revision`（`git check-ref-format` 规则），远程 `switch` / `branch -d` / `push -u` 也走这里 |
+| 命令构建 | 本地 argv + 远程格式化字符串 | `GitCommand` 同时渲染 argv 与 POSIX shell；字面量原样输出，数据经唯一引用规则 `shq` 转义 |
+| 远程命令 | `scm.rs` 16 处手写 `git -C ...` | `status` / `branch_list` / `log` / `diff` / `apply` / `stage_paths` / `unstage_paths` / `restore_worktree` / `clean` / `checkout_side` / `switch` / `switch_create` / `branch_delete` / `push` / `push_upstream` / `pull` / `fetch` / `continue` / `show_file` / `show_commit` / `stash_show` / `commit` |
+| hunk patch | `app.rs::hunk_patch` 与 `cob-git::stage_hunk` 内联格式各一份 | `cob_gitcmd::hunk_patch`，本地按钮与远程 SSH 共用；行模型版 `FileDiff::patch_for_hunk` 保留（带 `new file mode` 等额外头） |
+| 本地接入 | 全部手写 argv | `GitRepo::run_command` / `run_stdin_command` / `run_bytes_command` 使用同一构建器；status / diff / hunk / stage / unstage / commit / branches / switch / continue / fetch / pull / push 已迁移 |
+
+落地改动：
+
+- 新增 `crates/cob-gitcmd`：`PathPlatform`、`GitCommand`、`CommitFlags`、路径 / 分支 / 修订校验、命令构造器与 8 条单元测试。
+- `cob-git`：`check_rel` / `check_branch_name` 委托给共享层；关键命令改用 `run_command`；`stage_hunk` 复用 `hunk_patch`。
+- `scm.rs` / `editor.rs`：所有 `git -C` 字符串改由 `cob-gitcmd` 生成，验证失败在 SCM 面板报错而不是发给 shell。
+- `CLAUDE.md`、`docs/ARCHITECTURE.md` 的 crate 清单补上 `cob-gitcmd`。
+
+### 验证
+
+- `cargo test -p cob-gitcmd`：8 通过；`-p cob-git`：30 通过；`-p cobdeck`：130 通过（含 smart commit 的三条既有断言）。
+- `cargo test --workspace` 全绿；clippy 无新增 warning。
+- 剩余：`SearchPlan` 尚未开始。
+
+## 9.11 第七轮：ENC-01 / SearchPlan（2026-11-02）
+
+把搜索选项编译成「本地 walker / 远程 grep」两种后端，并把远程输出的解析收敛到 `cob-search::plan`。
+
+| 能力 | 收敛前 | 收敛后 |
+| --- | --- | --- |
+| 选项编译 | `search.rs` 手拼 `grep` 参数；palette 另拼一套 | `SearchPlan::remote_command`：同一 `SearchOptions` 同时服务本地 walker 与远程 grep |
+| 大小写 | 远程只看 `case_sensitive`，忽略 `smart_case` | 用 `effective_case_sensitive(query)`，大小写折叠规则与本地一致 |
+| 隐藏文件 | 远程不过滤隐藏文件（名称列表除外） | `hidden=false` 时加 `--exclude='.*'`，与本地 walker 一致 |
+| 解析器 | `app.rs::parse_remote_file_search` + `palette.rs` 内联解析两份 | `parse_remote` / `parse_grep_lines` / `parse_file_list` 一份 |
+| 命令面板 | 自建 `grep -RInF`、固定排除、区分大小写、100 行上限 | 复用 `SearchPlan`（Content 模式），共享 include/exclude/隐藏规则 |
+| Replace All | 自行按行切分 `grep -l` 输出 | `parse_file_list` |
+
+落地改动：
+
+- `crates/cob-search/src/plan.rs`：`SearchMode`（Matches / Content / Files）、`SearchPlan`、`ParseCaps`、远程命令构造与 6 条解析/命令测试。
+- `apps/desktop/src/app/search.rs`：远程搜索、Replace All 改用 plan；删除 `RemoteSearchMode`、`remote_search_command` 与私有常量和解析。
+- `apps/desktop/src/app/palette.rs`：命令面板的 `?` 搜索改用 `Content` 模式与 `parse_grep_lines`。
+- `apps/desktop/src/app.rs`：删除 `parse_remote_file_search` / `path_is_hidden` 及其测试（测试迁入 `cob-search::plan`）。
+- `docs/ARCHITECTURE.md` 的 `cob-search` 说明补上 plan 模块。
+
+仍然存在的远程差异（记录，不在本轮范围）：`grep` 无法表达 `multiline` 的跨行语义，也不读取 `.gitignore`；路径形 include/exclude glob（含 `/`）仍被跳过，`grep --include` 只匹配 basename。这些属于 REM-01/REM-02 的后续条目。
+
+### 验证
+
+- `cargo test -p cob-search`：22 通过（新增 6 条 plan 测试）。
+- `cargo test -p cobdeck`：129 通过（原远程解析测试已迁走）。
+- `cargo test --workspace` 全绿；clippy 无新增 warning。

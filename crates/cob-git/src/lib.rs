@@ -8,6 +8,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use cob_gitcmd::{GitCommand, PathPlatform};
+
 const DIFF_LIMIT: usize = 2 * 1024 * 1024;
 /// Files larger than this are not presented in the side-by-side viewer.
 const SIDE_LIMIT: usize = 2 * 1024 * 1024;
@@ -985,15 +987,6 @@ pub enum ConflictSide {
     Theirs,
 }
 
-impl ConflictSide {
-    fn flag(self) -> &'static str {
-        match self {
-            Self::Ours => "--ours",
-            Self::Theirs => "--theirs",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitStash {
     pub index: usize,
@@ -1028,12 +1021,8 @@ impl GitRepo {
         // directories (for example node_modules/.hunk). Without it Git
         // collapses the directory to a trailing-slash path, which the view
         // cannot name.
-        let output = self.run(&[
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            "--untracked-files=all",
-        ])?;
+        let root = self.root.to_string_lossy();
+        let output = self.run_command(&cob_gitcmd::status(&root))?;
         let mut status = parse_status(&output, self.root.clone());
         status.operation = self.operation();
         Ok(status)
@@ -1058,20 +1047,10 @@ impl GitRepo {
     }
 
     pub fn diff(&self, path: &str, staged: bool) -> Result<GitDiff, GitError> {
-        check_rel(path)?;
-        let mut args = vec![
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--unified=3",
-            "--relative",
-        ];
-        if staged {
-            args.push("--cached");
-        }
-        args.push("--");
-        args.push(path);
-        let output = self.run(&args)?;
+        let root = self.root.to_string_lossy();
+        let command = cob_gitcmd::diff(&root, path, staged, PathPlatform::host())
+            .map_err(|error| GitError(error.to_string()))?;
+        let output = self.run_command(&command)?;
         let bytes = output.as_bytes();
         let binary = bytes.iter().any(|byte| *byte == 0);
         let truncated = bytes.len() > DIFF_LIMIT;
@@ -1089,24 +1068,20 @@ impl GitRepo {
         // `-A` is required for deletions: `git add -- deleted.txt` fails with
         // "pathspec did not match" and, for a section-wide stage, takes every
         // other path down with it. VS Code stages through the same flag.
-        self.mutate_paths_with("add", paths, &["-A"])
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let root = self.root.to_string_lossy();
+        let command = cob_gitcmd::stage_paths(&root, paths, PathPlatform::host())
+            .map_err(|error| GitError(error.to_string()))?;
+        self.run_command(&command).map(|_| ())
     }
 
     pub fn diff_hunks(&self, path: &str, staged: bool) -> Result<Vec<GitHunk>, GitError> {
-        check_rel(path)?;
-        let mut args = vec![
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--unified=3",
-            "--relative",
-        ];
-        if staged {
-            args.push("--cached");
-        }
-        args.push("--");
-        args.push(path);
-        let output = self.run(&args)?;
+        let root = self.root.to_string_lossy();
+        let command = cob_gitcmd::diff(&root, path, staged, PathPlatform::host())
+            .map_err(|error| GitError(error.to_string()))?;
+        let output = self.run_command(&command)?;
         Ok(parse_hunks(&output))
     }
 
@@ -1123,14 +1098,11 @@ impl GitRepo {
         check_rel(old_path)?;
         let (old, new) = if staged {
             (
-                self.read_blob(&format!("HEAD:{old_path}"))?,
-                self.read_blob(&format!(":{path}"))?,
+                self.read_blob(Some("HEAD"), old_path)?,
+                self.read_blob(None, path)?,
             )
         } else {
-            (
-                self.read_blob(&format!(":{old_path}"))?,
-                self.read_worktree(path)?,
-            )
+            (self.read_blob(None, old_path)?, self.read_worktree(path)?)
         };
         let truncated = matches!(old, RawSide::TooLarge) || matches!(new, RawSide::TooLarge);
         let old_bytes = match old {
@@ -1187,29 +1159,32 @@ impl GitRepo {
     /// Revert one hunk in the index, used for staged changes.
     pub fn revert_index_hunk(&self, diff: &FileDiff, hunk: &DiffHunk) -> Result<(), GitError> {
         let patch = diff.patch_for_hunk(hunk)?;
-        self.run_stdin(
-            &["apply", "--cached", "--reverse", "--whitespace=nowarn", "-"],
-            &patch,
-        )
-        .map(|_| ())
+        let root = self.root.to_string_lossy();
+        self.run_stdin_command(&cob_gitcmd::apply(&root, true, true), &patch)
+            .map(|_| ())
     }
 
     /// Re-apply a hunk patch to the working tree. This is how the editor undoes
     /// a working-tree hunk revert: the revert wrote the old side directly, so
     /// the forward patch restores the new side.
     pub fn apply_worktree_patch(&self, patch: &str) -> Result<(), GitError> {
-        self.run_stdin(&["apply", "--whitespace=nowarn", "-"], patch)
+        let root = self.root.to_string_lossy();
+        self.run_stdin_command(&cob_gitcmd::apply(&root, false, false), patch)
             .map(|_| ())
     }
 
     /// Re-apply a hunk patch to the index, undoing a staged hunk revert.
     pub fn apply_index_patch(&self, patch: &str) -> Result<(), GitError> {
-        self.run_stdin(&["apply", "--cached", "--whitespace=nowarn", "-"], patch)
+        let root = self.root.to_string_lossy();
+        self.run_stdin_command(&cob_gitcmd::apply(&root, true, false), patch)
             .map(|_| ())
     }
 
-    fn read_blob(&self, spec: &str) -> Result<RawSide, GitError> {
-        match self.run_bytes(&["show", spec]) {
+    fn read_blob(&self, revision: Option<&str>, path: &str) -> Result<RawSide, GitError> {
+        let root = self.root.to_string_lossy();
+        let command = cob_gitcmd::show_file(&root, revision, path, PathPlatform::host())
+            .map_err(|error| GitError(error.to_string()))?;
+        match self.run_bytes_command(&command) {
             Ok(bytes) if bytes.len() > SIDE_LIMIT => Ok(RawSide::TooLarge),
             Ok(bytes) => Ok(RawSide::Data(bytes)),
             Err(error)
@@ -1280,28 +1255,32 @@ impl GitRepo {
 
     pub fn stage_hunk(&self, path: &str, hunk: &GitHunk, reverse: bool) -> Result<(), GitError> {
         check_rel(path)?;
-        let patch = format!(
-            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{}\n{}",
-            hunk.header, hunk.body
-        );
-        let mut args = vec!["apply", "--cached", "--whitespace=nowarn"];
-        if reverse {
-            args.push("--reverse");
-        }
-        args.push("-");
-        self.run_stdin(&args, &patch).map(|_| ())
+        let patch = cob_gitcmd::hunk_patch(path, &hunk.header, &hunk.body);
+        let root = self.root.to_string_lossy();
+        self.run_stdin_command(&cob_gitcmd::apply(&root, true, reverse), &patch)
+            .map(|_| ())
     }
 
     pub fn unstage(&self, paths: &[String]) -> Result<(), GitError> {
-        self.mutate_paths("reset", paths)
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let root = self.root.to_string_lossy();
+        let command = cob_gitcmd::unstage_paths(&root, paths, PathPlatform::host())
+            .map_err(|error| GitError(error.to_string()))?;
+        self.run_command(&command).map(|_| ())
     }
 
     pub fn stage_all(&self) -> Result<(), GitError> {
-        self.run(&["add", "-A", "--", "."]).map(|_| ())
+        let root = self.root.to_string_lossy();
+        self.run_command(&cob_gitcmd::stage_all(&root)).map(|_| ())
     }
 
     pub fn unstage_all(&self) -> Result<(), GitError> {
-        match self.run(&["reset", "--", "."]) {
+        let root = self.root.to_string_lossy();
+        let reset_all = cob_gitcmd::unstage_paths(&root, &[".".to_string()], PathPlatform::host())
+            .map_err(|error| GitError(error.to_string()))?;
+        match self.run_command(&reset_all) {
             Ok(_) => Ok(()),
             Err(error) => {
                 // Removing every index entry is only equivalent to unstaging
@@ -1331,30 +1310,20 @@ impl GitRepo {
             return Err(GitError("commit message is too long".to_string()));
         }
 
-        let mut args = vec!["commit", "--quiet"];
-        if options.amend {
-            args.push("--amend");
-        }
-        if options.all {
-            args.push("--all");
-        }
-        if options.sign_off {
-            args.push("--signoff");
-        }
-        if options.no_verify {
-            args.push("--no-verify");
-        }
-        if options.allow_empty {
-            args.push("--allow-empty");
-        }
+        let flags = cob_gitcmd::CommitFlags {
+            amend: options.amend,
+            all: options.all,
+            sign_off: options.sign_off,
+            no_verify: options.no_verify,
+            allow_empty: options.allow_empty,
+        };
+        let root = self.root.to_string_lossy();
         if message.is_empty() {
             // `--amend` with no message is the "Continue" path: keep the
             // existing message instead of opening an editor.
-            args.push("--no-edit");
-            self.run(&args)
+            self.run_command(&flags.no_edit(&root))
         } else {
-            args.extend_from_slice(&["--file", "-"]);
-            self.run_stdin(&args, message)
+            self.run_stdin_command(&flags.file_stdin(&root), message)
         }
     }
 
@@ -1407,13 +1376,16 @@ impl GitRepo {
     }
 
     pub fn branches(&self) -> Result<Vec<String>, GitError> {
-        let output = self.run(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])?;
+        let root = self.root.to_string_lossy();
+        let output = self.run_command(&cob_gitcmd::branch_list(&root))?;
         Ok(parse_branches(&output))
     }
 
     pub fn switch_branch(&self, branch: &str) -> Result<(), GitError> {
-        check_branch_name(branch)?;
-        self.run(&["switch", "--", branch]).map(|_| ())
+        let root = self.root.to_string_lossy();
+        let command =
+            cob_gitcmd::switch(&root, branch).map_err(|error| GitError(error.to_string()))?;
+        self.run_command(&command).map(|_| ())
     }
 
     /// Local, remote and tracking branches with their divergence from the
@@ -1429,20 +1401,31 @@ impl GitRepo {
     }
 
     pub fn create_branch(&self, name: &str) -> Result<(), GitError> {
-        check_branch_name(name)?;
-        self.run(&["switch", "-c", name]).map(|_| ())
+        let root = self.root.to_string_lossy();
+        let command =
+            cob_gitcmd::switch_create(&root, name).map_err(|error| GitError(error.to_string()))?;
+        self.run_command(&command).map(|_| ())
     }
 
     pub fn delete_branch(&self, name: &str, force: bool) -> Result<(), GitError> {
-        check_branch_name(name)?;
-        let flag = if force { "-D" } else { "-d" };
-        self.run(&["branch", flag, "--", name]).map(|_| ())
+        if force {
+            // `-D` is only used by the explicit force flow; the shared builder
+            // covers the normal `-d` case used by both backends.
+            check_branch_name(name)?;
+            return self.run(&["branch", "-D", "--", name]).map(|_| ());
+        }
+        let root = self.root.to_string_lossy();
+        let command =
+            cob_gitcmd::branch_delete(&root, name).map_err(|error| GitError(error.to_string()))?;
+        self.run_command(&command).map(|_| ())
     }
 
     /// Set the upstream of the current branch and publish it.
     pub fn publish_branch(&self, branch: &str) -> Result<String, GitError> {
-        check_branch_name(branch)?;
-        self.run(&["push", "-u", "origin", branch])
+        let root = self.root.to_string_lossy();
+        let command = cob_gitcmd::push_upstream(&root, branch)
+            .map_err(|error| GitError(error.to_string()))?;
+        self.run_command(&command)
     }
 
     pub fn set_upstream(&self, branch: &str, upstream: &str) -> Result<(), GitError> {
@@ -1456,21 +1439,30 @@ impl GitRepo {
 
     /// Resolve a conflicted file by taking one side, then stage it.
     pub fn resolve_conflict(&self, path: &str, side: ConflictSide) -> Result<(), GitError> {
-        check_rel(path)?;
-        self.run(&["checkout", side.flag(), "--", path])?;
-        self.run(&["add", "--", path]).map(|_| ())
+        let root = self.root.to_string_lossy();
+        let side = match side {
+            ConflictSide::Ours => "ours",
+            ConflictSide::Theirs => "theirs",
+        };
+        let checkout = cob_gitcmd::checkout_side(&root, side, path, PathPlatform::host())
+            .map_err(|error| GitError(error.to_string()))?;
+        self.run_command(&checkout)?;
+        self.mark_resolved(path)
     }
 
     /// Mark a conflict as resolved without changing its content.
     pub fn mark_resolved(&self, path: &str) -> Result<(), GitError> {
-        check_rel(path)?;
-        self.run(&["add", "--", path]).map(|_| ())
+        let root = self.root.to_string_lossy();
+        let command = cob_gitcmd::add_path(&root, path, PathPlatform::host())
+            .map_err(|error| GitError(error.to_string()))?;
+        self.run_command(&command).map(|_| ())
     }
 
     pub fn merge_continue(&self) -> Result<String, GitError> {
         // A merge commit already has a prepared message; `--no-edit` keeps it
         // without opening an editor.
-        self.run(&["commit", "--no-edit"])
+        let root = self.root.to_string_lossy();
+        self.run_command(&cob_gitcmd::merge_continue(&root))
     }
 
     pub fn merge_abort(&self) -> Result<(), GitError> {
@@ -1478,7 +1470,8 @@ impl GitRepo {
     }
 
     pub fn rebase_continue(&self) -> Result<String, GitError> {
-        self.run(&["rebase", "--continue"])
+        let root = self.root.to_string_lossy();
+        self.run_command(&cob_gitcmd::rebase_continue(&root))
     }
 
     pub fn rebase_abort(&self) -> Result<(), GitError> {
@@ -1486,7 +1479,8 @@ impl GitRepo {
     }
 
     pub fn cherry_pick_continue(&self) -> Result<String, GitError> {
-        self.run(&["cherry-pick", "--continue"])
+        let root = self.root.to_string_lossy();
+        self.run_command(&cob_gitcmd::cherry_pick_continue(&root))
     }
 
     pub fn stash_list(&self) -> Result<Vec<GitStash>, GitError> {
@@ -1542,15 +1536,18 @@ impl GitRepo {
     }
 
     pub fn fetch(&self) -> Result<String, GitError> {
-        self.run(&["fetch", "--prune", "--no-recurse-submodules"])
+        let root = self.root.to_string_lossy();
+        self.run_command(&cob_gitcmd::fetch(&root))
     }
 
     pub fn pull(&self) -> Result<String, GitError> {
-        self.run(&["pull", "--ff-only", "--no-rebase", "--no-edit"])
+        let root = self.root.to_string_lossy();
+        self.run_command(&cob_gitcmd::pull(&root))
     }
 
     pub fn push(&self) -> Result<String, GitError> {
-        match self.run(&["push"]) {
+        let root = self.root.to_string_lossy();
+        match self.run_command(&cob_gitcmd::push(&root)) {
             Ok(output) => Ok(output),
             Err(error) => {
                 let branch = self
@@ -1561,20 +1558,17 @@ impl GitRepo {
                 if branch.is_empty() || branch == "HEAD" {
                     return Err(error);
                 }
-                self.run(&["push", "-u", "origin", &branch])
+                match cob_gitcmd::push_upstream(&root, &branch) {
+                    Ok(command) => self.run_command(&command),
+                    Err(_) => Err(error),
+                }
             }
         }
     }
 
     pub fn log(&self, limit: usize) -> Result<Vec<GitCommit>, GitError> {
-        let count = limit.clamp(1, 100).to_string();
-        let output = self.run(&[
-            "log",
-            "-n",
-            &count,
-            "--format=%h%x09%an%x09%ad%x09%s",
-            "--date=short",
-        ])?;
+        let root = self.root.to_string_lossy();
+        let output = self.run_command(&cob_gitcmd::log(&root, limit.clamp(1, 100)))?;
         Ok(parse_log(&output))
     }
 
@@ -1597,27 +1591,24 @@ impl GitRepo {
         ])
     }
 
-    fn mutate_paths(&self, command: &str, paths: &[String]) -> Result<(), GitError> {
-        self.mutate_paths_with(command, paths, &[])
+    /// Run a command built by the shared `cob-gitcmd` layer. The same value
+    /// renders the remote shell form, so local and SSH stay in step.
+    fn run_command(&self, command: &GitCommand) -> Result<String, GitError> {
+        let args = command.args();
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.run(&refs)
     }
 
-    fn mutate_paths_with(
-        &self,
-        command: &str,
-        paths: &[String],
-        flags: &[&str],
-    ) -> Result<(), GitError> {
-        if paths.is_empty() {
-            return Ok(());
-        }
-        for path in paths {
-            check_rel(path)?;
-        }
-        let mut args = vec![command];
-        args.extend_from_slice(flags);
-        args.push("--");
-        args.extend(paths.iter().map(String::as_str));
-        self.run(&args).map(|_| ())
+    fn run_bytes_command(&self, command: &GitCommand) -> Result<Vec<u8>, GitError> {
+        let args = command.args();
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.run_bytes(&refs)
+    }
+
+    fn run_stdin_command(&self, command: &GitCommand, input: &str) -> Result<String, GitError> {
+        let args = command.args();
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.run_stdin(&refs, input)
     }
 
     fn run(&self, args: &[&str]) -> Result<String, GitError> {
@@ -1961,17 +1952,7 @@ pub fn parse_stash_list(output: &str) -> Vec<GitStash> {
 }
 
 fn check_branch_name(branch: &str) -> Result<(), GitError> {
-    if branch.is_empty()
-        || branch.starts_with('-')
-        || branch.contains("..")
-        || branch.contains("@{")
-        || branch
-            .chars()
-            .any(|ch| ch.is_control() || " ~^:?*[\\".contains(ch))
-    {
-        return Err(GitError("invalid branch name".to_string()));
-    }
-    Ok(())
+    cob_gitcmd::check_branch(branch).map_err(|error| GitError(error.to_string()))
 }
 
 pub fn parse_log(output: &str) -> Vec<GitCommit> {
@@ -2039,20 +2020,9 @@ fn parse_file(xy: &str, path: &str, orig_path: Option<String>) -> Option<GitFile
 }
 
 fn check_rel(path: &str) -> Result<(), GitError> {
-    if path.is_empty()
-        || path.starts_with('-')
-        || path.starts_with('/')
-        || path.starts_with('\\')
-        || path.contains('\0')
-        // A colon covers both Windows drive-absolute paths (`C:/x`), which
-        // `Path::join` treats as a new root, and NTFS alternate data streams
-        // (`file:stream`). Workspace names already reject it.
-        || path.contains(':')
-        || path.split(['/', '\\']).any(|part| part == "..")
-    {
-        return Err(GitError(format!("unsafe git path: {path}")));
-    }
-    Ok(())
+    // One authority with the remote backend; Windows rejects drive paths and
+    // alternate data streams, POSIX keeps `:` and `\` as legal file bytes.
+    cob_gitcmd::check_path(path, PathPlatform::host()).map_err(|error| GitError(error.to_string()))
 }
 
 #[cfg(test)]

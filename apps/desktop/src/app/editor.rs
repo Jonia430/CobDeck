@@ -6,6 +6,8 @@
 use super::image_info::ImageLimit;
 use super::*;
 
+use cob_gitcmd::PathPlatform;
+
 /// Upper bound on rendered lines for the plain-text editor. The viewport only
 /// builds the visible slice, but the index is rebuilt from the whole buffer
 /// after every edit, so a pathological file needs a ceiling. Buffers above it
@@ -350,12 +352,18 @@ impl CobDeckApp {
                 let orig = orig_for_task;
                 let remote = remote_for_task;
                 let old_path = orig.clone().unwrap_or_else(|| path.clone());
-                let old_spec = if staged {
-                    format!("HEAD:{old_path}")
-                } else {
-                    format!(":{old_path}")
+                let old_command = match cob_gitcmd::show_file(
+                    &remote.root,
+                    staged.then_some("HEAD"),
+                    &old_path,
+                    PathPlatform::Posix,
+                ) {
+                    Ok(command) => command.shell(shq),
+                    Err(error) => {
+                        let _ = tx.send(Err(error.to_string())).await;
+                        return;
+                    }
                 };
-                let old_command = format!("git -C {} show {}", shq(&remote.root), shq(&old_spec));
                 let old = match remote
                     .control
                     .exec(&old_command, Duration::from_secs(15), 2 * 1024 * 1024)
@@ -391,9 +399,15 @@ impl CobDeckApp {
                 };
                 let mut working_meta = None;
                 let new = if staged {
-                    let new_spec = format!(":{path}");
                     let new_command =
-                        format!("git -C {} show {}", shq(&remote.root), shq(&new_spec));
+                        match cob_gitcmd::show_file(&remote.root, None, &path, PathPlatform::Posix)
+                        {
+                            Ok(command) => command.shell(shq),
+                            Err(error) => {
+                                let _ = tx.send(Err(error.to_string())).await;
+                                return;
+                            }
+                        };
                     match remote
                         .control
                         .exec(&new_command, Duration::from_secs(15), 2 * 1024 * 1024)
@@ -713,15 +727,7 @@ impl CobDeckApp {
 
         let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
-            let mut target = String::new();
-            if staged {
-                target.push_str(" --cached");
-            }
-            let command = format!(
-                "git -C {} apply{} --whitespace=nowarn -",
-                shq(&remote.root),
-                target
-            );
+            let command = cob_gitcmd::apply(&remote.root, staged, false).shell(shq);
             let result = remote
                 .control
                 .exec_with_stdin(
@@ -902,10 +908,7 @@ impl CobDeckApp {
             let undo_patch_for_undo = undo_patch.clone();
             let (tx, rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {
-                let command = format!(
-                    "git -C {} apply --cached --reverse --whitespace=nowarn -",
-                    shq(&remote.root)
-                );
+                let command = cob_gitcmd::apply(&remote.root, true, true).shell(shq);
                 let result = remote
                     .control
                     .exec_with_stdin(
@@ -1067,11 +1070,14 @@ impl CobDeckApp {
             column: 0,
         });
         if let Some(remote) = self.remote_git.clone() {
-            let command = format!(
-                "git -C {} show --no-color --no-ext-diff --format=fuller --stat --patch {}",
-                shq(&remote.root),
-                shq(&hash)
-            );
+            let command = match cob_gitcmd::show_commit(&remote.root, &hash) {
+                Ok(command) => command.shell(shq),
+                Err(error) => {
+                    self.git_error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            };
             let label = format!("commit {hash}");
             let (tx, rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {
@@ -1161,17 +1167,8 @@ impl CobDeckApp {
             format!("stash@{{{index}}}: {name}")
         };
         if let Some(remote) = self.remote_git.clone() {
-            let reference = format!("stash@{{{index}}}");
-            let command = format!(
-                "git -C {} stash show --patch --include-untracked --no-color {}",
-                shq(&remote.root),
-                shq(&reference)
-            );
-            let fallback = format!(
-                "git -C {} stash show --patch --no-color {}",
-                shq(&remote.root),
-                shq(&reference)
-            );
+            let command = cob_gitcmd::stash_show(&remote.root, index, true).shell(shq);
+            let fallback = cob_gitcmd::stash_show(&remote.root, index, false).shell(shq);
             let label_for_task = label.clone();
             let (tx, rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {

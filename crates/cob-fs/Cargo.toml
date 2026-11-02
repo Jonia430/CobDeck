@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 cob-brand.workspace = true
+cob-fsops.workspace = true
 serde.workspace = true
 sha1.workspace = true
 trash.workspace = true

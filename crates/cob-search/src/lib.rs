@@ -1,5 +1,7 @@
 //! Workspace-scoped content search with literal/regex modes and hard caps.
 
+pub mod plan;
+
 use std::fs;
 use std::path::Path;
 use std::time::Instant;

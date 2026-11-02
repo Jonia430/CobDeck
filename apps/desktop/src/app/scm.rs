@@ -7,6 +7,8 @@
 
 use super::*;
 
+use cob_gitcmd::{GitCommand, PathPlatform};
+
 impl CobDeckApp {
     /// Render one row of the virtualized SCM list. Only the visible slice is
     /// built each frame, which keeps dragging/resizing smooth even when the
@@ -1448,18 +1450,9 @@ impl CobDeckApp {
         let root_for_update = root.clone();
         let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
-            let status_command = format!(
-                "git -C {} status --porcelain=v2 --branch --untracked-files=all",
-                shq(&root_for_task)
-            );
-            let branch_command = format!(
-                "git -C {} branch --format=%(refname:short)",
-                shq(&root_for_task)
-            );
-            let log_command = format!(
-                "git -C {} log -n 15 --format=%h%x09%an%x09%ad%x09%s --date=short",
-                shq(&root_for_task)
-            );
+            let status_command = remote_shell(&cob_gitcmd::status(&root_for_task));
+            let branch_command = remote_shell(&cob_gitcmd::branch_list(&root_for_task));
+            let log_command = remote_shell(&cob_gitcmd::log(&root_for_task, 15));
             let status = remote
                 .control
                 .exec(&status_command, Duration::from_secs(8), 2 * 1024 * 1024)
@@ -1674,12 +1667,14 @@ impl CobDeckApp {
     pub(super) fn open_hunks(&mut self, path: String, staged: bool, cx: &mut Context<Self>) {
         if let Some(remote) = self.remote_git.clone() {
             let remote_for_view = remote.clone();
-            let command = format!(
-                "git -C {} diff --no-color --no-ext-diff --unified=3{} -- {}",
-                shq(&remote.root),
-                if staged { " --cached" } else { "" },
-                shq(&path)
-            );
+            let command = match cob_gitcmd::diff(&remote.root, &path, staged, PathPlatform::Posix) {
+                Ok(command) => remote_shell(&command),
+                Err(error) => {
+                    self.git_error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            };
             let path_for_update = path.clone();
             let (tx, rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {
@@ -1741,11 +1736,7 @@ impl CobDeckApp {
         let remote = view.remote.clone();
         if let Some(remote) = remote {
             let patch = hunk_patch(&path, &hunk);
-            let command = format!(
-                "git -C {} apply --cached --whitespace=nowarn{} -",
-                shq(&remote.root),
-                if staged { " --reverse" } else { "" }
-            );
+            let command = remote_shell(&cob_gitcmd::apply(&remote.root, true, staged));
             let generation = self.remote_git_generation;
             let (tx, rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {
@@ -1813,16 +1804,13 @@ impl CobDeckApp {
             return;
         }
         if let Some(remote) = self.remote_git.clone() {
-            let list = paths
-                .iter()
-                .map(|path| shq(path))
-                .collect::<Vec<_>>()
-                .join(" ");
             // `-A` mirrors the local `GitRepo::stage`: a plain `git add` fails
             // with "pathspec did not match" for a section that contains a
             // deletion and takes the whole section down with it.
-            let command = format!("git -C {} add -A -- {}", shq(&remote.root), list);
-            self.remote_git_run(command, cx);
+            self.run_remote_git(
+                cob_gitcmd::stage_paths(&remote.root, &paths, PathPlatform::Posix),
+                cx,
+            );
             return;
         }
         let error = if let Some(repo) = self.git.as_ref() {
@@ -1851,13 +1839,10 @@ impl CobDeckApp {
             return;
         }
         if let Some(remote) = self.remote_git.clone() {
-            let list = paths
-                .iter()
-                .map(|path| shq(path))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let command = format!("git -C {} reset -- {}", shq(&remote.root), list);
-            self.remote_git_run(command, cx);
+            self.run_remote_git(
+                cob_gitcmd::unstage_paths(&remote.root, &paths, PathPlatform::Posix),
+                cx,
+            );
             return;
         }
         if let Some(repo) = self.git.as_ref() {
@@ -1904,15 +1889,11 @@ impl CobDeckApp {
             .is_some_and(|file| file.index == '?' || file.kind == "untracked");
         if let Some(remote) = self.remote_git.clone() {
             let command = if untracked {
-                format!("git -C {} clean -f -- {}", shq(&remote.root), shq(&path))
+                cob_gitcmd::clean(&remote.root, &path, PathPlatform::Posix)
             } else {
-                format!(
-                    "git -C {} restore --worktree -- {}",
-                    shq(&remote.root),
-                    shq(&path)
-                )
+                cob_gitcmd::restore_worktree(&remote.root, &path, PathPlatform::Posix)
             };
-            self.remote_git_run(command, cx);
+            self.run_remote_git(command, cx);
             return;
         }
         if untracked && self.settings.scm.discard_untracked_to_trash {
@@ -1950,12 +1931,28 @@ impl CobDeckApp {
     /// working-tree content as well, so the file returns to HEAD.
     pub(super) fn git_discard_staged(&mut self, path: String, cx: &mut Context<Self>) {
         if let Some(remote) = self.remote_git.clone() {
-            let directory = shq(&remote.root);
-            let file = shq(&path);
-            let command = format!(
-                "git -C {directory} reset -- {file} && git -C {directory} restore --worktree -- {file} || git -C {directory} clean -f -- {file}"
-            );
-            self.remote_git_run(command, cx);
+            let command = (|| -> Result<String, cob_gitcmd::GitCommandError> {
+                let reset = cob_gitcmd::unstage_paths(
+                    &remote.root,
+                    std::slice::from_ref(&path),
+                    PathPlatform::Posix,
+                )?;
+                let restore =
+                    cob_gitcmd::restore_worktree(&remote.root, &path, PathPlatform::Posix)?;
+                let clean = cob_gitcmd::clean(&remote.root, &path, PathPlatform::Posix)?;
+                Ok(format!(
+                    "{} || {}",
+                    cob_gitcmd::shell_and(&[reset, restore], shq),
+                    remote_shell(&clean)
+                ))
+            })();
+            match command {
+                Ok(command) => self.remote_git_run(command, cx),
+                Err(error) => {
+                    self.git_error = Some(error.to_string());
+                    cx.notify();
+                }
+            }
             return;
         }
         if let Some(repo) = self.git.as_ref() {
@@ -2166,7 +2163,15 @@ impl CobDeckApp {
                 }
                 _ => {}
             }
-            let command = remote_commit_command(&remote.root, plan, &paths, &options, &message);
+            let command =
+                match remote_commit_command(&remote.root, plan, &paths, &options, &message) {
+                    Ok(command) => command,
+                    Err(error) => {
+                        self.git_error = Some(error.to_string());
+                        cx.notify();
+                        return;
+                    }
+                };
             let post = self.settings.scm.post_commit_command;
             // Clear the message only after git accepted the commit: clearing
             // it up front lost the user's text on every failure.
@@ -2251,9 +2256,8 @@ impl CobDeckApp {
 
     pub(super) fn switch_git_branch(&mut self, branch: String, cx: &mut Context<Self>) {
         if let Some(remote) = self.remote_git.clone() {
-            let command = format!("git -C {} switch -- {}", shq(&remote.root), shq(&branch));
             self.show_branches = false;
-            self.remote_git_run(command, cx);
+            self.run_remote_git(cob_gitcmd::switch(&remote.root, &branch), cx);
             return;
         }
         if let Some(repo) = self.git.as_ref() {
@@ -2279,12 +2283,7 @@ impl CobDeckApp {
             return;
         }
         if let Some(remote) = self.remote_git.clone() {
-            let command = format!(
-                "git -C {} push -u origin {}",
-                shq(&remote.root),
-                shq(&branch)
-            );
-            self.remote_git_run(command, cx);
+            self.run_remote_git(cob_gitcmd::push_upstream(&remote.root, &branch), cx);
         } else if let Some(repo) = self.git.as_ref() {
             match repo.publish_branch(&branch) {
                 Ok(output) => {
@@ -2299,10 +2298,12 @@ impl CobDeckApp {
 
     pub(super) fn git_sync(&mut self, cx: &mut Context<Self>) {
         if let Some(remote) = self.remote_git.clone() {
-            let command = format!(
-                "git -C {} pull --ff-only --no-rebase --no-edit && git -C {} push",
-                shq(&remote.root),
-                shq(&remote.root)
+            let command = cob_gitcmd::shell_and(
+                &[
+                    cob_gitcmd::pull(&remote.root),
+                    cob_gitcmd::push(&remote.root),
+                ],
+                shq,
             );
             self.remote_git_run(command, cx);
             return;
@@ -2328,14 +2329,15 @@ impl CobDeckApp {
                 .as_ref()
                 .map(|status| status.operation)
                 .unwrap_or(GitOperation::None);
-            let verb = match operation {
-                GitOperation::Merge | GitOperation::None => "commit --no-edit",
-                GitOperation::Rebase => "rebase --continue",
-                GitOperation::CherryPick => "cherry-pick --continue",
-            };
             if let Some(remote) = self.remote_git.clone() {
-                let command = format!("git -C {} {verb}", shq(&remote.root));
-                self.remote_git_run(command, cx);
+                let command = match operation {
+                    GitOperation::Merge | GitOperation::None => {
+                        cob_gitcmd::merge_continue(&remote.root)
+                    }
+                    GitOperation::Rebase => cob_gitcmd::rebase_continue(&remote.root),
+                    GitOperation::CherryPick => cob_gitcmd::cherry_pick_continue(&remote.root),
+                };
+                self.remote_git_run(remote_shell(&command), cx);
             }
             return;
         }
@@ -2362,23 +2364,33 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(remote) = self.remote_git.clone() {
-            let flag = match side {
-                Some(ConflictSide::Ours) => "checkout --ours -- ",
-                Some(ConflictSide::Theirs) => "checkout --theirs -- ",
-                None => "",
-            };
-            let command = if flag.is_empty() {
-                format!("git -C {} add -- {}", shq(&remote.root), shq(&path))
-            } else {
-                format!(
-                    "git -C {} {flag}{} && git -C {} add -- {}",
-                    shq(&remote.root),
-                    shq(&path),
-                    shq(&remote.root),
-                    shq(&path)
-                )
-            };
-            self.remote_git_run(command, cx);
+            let command = (|| -> Result<String, cob_gitcmd::GitCommandError> {
+                let add = cob_gitcmd::add_path(&remote.root, &path, PathPlatform::Posix)?;
+                let side = match side {
+                    Some(ConflictSide::Ours) => Some("ours"),
+                    Some(ConflictSide::Theirs) => Some("theirs"),
+                    None => None,
+                };
+                match side {
+                    Some(side) => {
+                        let checkout = cob_gitcmd::checkout_side(
+                            &remote.root,
+                            side,
+                            &path,
+                            PathPlatform::Posix,
+                        )?;
+                        Ok(cob_gitcmd::shell_and(&[checkout, add], shq))
+                    }
+                    None => Ok(remote_shell(&add)),
+                }
+            })();
+            match command {
+                Ok(command) => self.remote_git_run(command, cx),
+                Err(error) => {
+                    self.git_error = Some(error.to_string());
+                    cx.notify();
+                }
+            }
             return;
         }
         if let Some(repo) = self.git.as_ref() {
@@ -2413,9 +2425,8 @@ impl CobDeckApp {
             return;
         }
         if let Some(remote) = self.remote_git.clone() {
-            let command = format!("git -C {} switch -c {}", shq(&remote.root), shq(&name));
             self.branch_input = None;
-            self.remote_git_run(command, cx);
+            self.run_remote_git(cob_gitcmd::switch_create(&remote.root, &name), cx);
             return;
         }
         if let Some(repo) = self.git.as_ref() {
@@ -2434,8 +2445,7 @@ impl CobDeckApp {
 
     pub(super) fn delete_git_branch(&mut self, name: String, cx: &mut Context<Self>) {
         if let Some(remote) = self.remote_git.clone() {
-            let command = format!("git -C {} branch -d -- {}", shq(&remote.root), shq(&name));
-            self.remote_git_run(command, cx);
+            self.run_remote_git(cob_gitcmd::branch_delete(&remote.root, &name), cx);
             return;
         }
         if let Some(repo) = self.git.as_ref() {
@@ -2480,13 +2490,12 @@ impl CobDeckApp {
 
     pub(super) fn git_remote(&mut self, action: GitRemote, cx: &mut Context<Self>) {
         if let Some(remote) = self.remote_git.clone() {
-            let verb = match action {
-                GitRemote::Fetch => "fetch --prune --no-recurse-submodules",
-                GitRemote::Pull => "pull --ff-only --no-rebase --no-edit",
-                GitRemote::Push => "push",
+            let command = match action {
+                GitRemote::Fetch => cob_gitcmd::fetch(&remote.root),
+                GitRemote::Pull => cob_gitcmd::pull(&remote.root),
+                GitRemote::Push => cob_gitcmd::push(&remote.root),
             };
-            let command = format!("git -C {} {verb}", shq(&remote.root));
-            self.remote_git_run(command, cx);
+            self.remote_git_run(remote_shell(&command), cx);
             return;
         }
         let Some(repo) = self.git.as_ref() else {
@@ -2505,6 +2514,22 @@ impl CobDeckApp {
             Err(error) => self.git_error = Some(error.to_string()),
         }
         self.refresh_git(cx);
+    }
+
+    /// Run a command built and validated by `cob-gitcmd`, surfacing a refused
+    /// path or branch in the SCM panel instead of sending it to the shell.
+    fn run_remote_git(
+        &mut self,
+        command: Result<GitCommand, cob_gitcmd::GitCommandError>,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            Ok(command) => self.remote_git_run(remote_shell(&command), cx),
+            Err(error) => {
+                self.git_error = Some(error.to_string());
+                cx.notify();
+            }
+        }
     }
 
     pub(super) fn remote_git_run(&mut self, command: String, cx: &mut Context<Self>) {
@@ -2565,6 +2590,11 @@ impl CobDeckApp {
     }
 }
 
+/// Render a shared Git command for the remote POSIX shell.
+fn remote_shell(command: &GitCommand) -> String {
+    command.shell(shq)
+}
+
 /// Build the remote commit command line.
 ///
 /// Remote and local commits must agree: staging uses `add -A` (so a deletion
@@ -2576,36 +2606,24 @@ fn remote_commit_command(
     paths: &[String],
     options: &cob_git::CommitOptions,
     message: &str,
-) -> String {
-    let mut commands: Vec<String> = Vec::new();
+) -> Result<String, cob_gitcmd::GitCommandError> {
+    let mut commands: Vec<GitCommand> = Vec::new();
     match plan {
-        SmartCommitPlan::StageAll => commands.push(format!("git -C {} add -A", shq(root))),
+        SmartCommitPlan::StageAll => commands.push(cob_gitcmd::stage_all(root)),
         SmartCommitPlan::StageTracked if !paths.is_empty() => {
-            let list = paths
-                .iter()
-                .map(|path| shq(path))
-                .collect::<Vec<_>>()
-                .join(" ");
-            commands.push(format!("git -C {} add -A -- {}", shq(root), list));
+            commands.push(cob_gitcmd::stage_paths(root, paths, PathPlatform::Posix)?);
         }
         _ => {}
     }
-    let mut flags = String::new();
-    if options.amend {
-        flags.push_str(" --amend");
-    }
-    if options.sign_off {
-        flags.push_str(" --signoff");
-    }
-    if message.is_empty() {
-        flags.push_str(" --no-edit");
-    }
-    commands.push(if message.is_empty() {
-        format!("git -C {} commit{flags}", shq(root))
-    } else {
-        format!("git -C {} commit{flags} -m {}", shq(root), shq(message))
-    });
-    commands.join(" && ")
+    let flags = cob_gitcmd::CommitFlags {
+        amend: options.amend,
+        all: options.all,
+        sign_off: options.sign_off,
+        no_verify: options.no_verify,
+        allow_empty: options.allow_empty,
+    };
+    commands.push(flags.message(root, message));
+    Ok(cob_gitcmd::shell_and(&commands, shq))
 }
 
 #[cfg(test)]
@@ -2624,7 +2642,8 @@ mod tests {
             &["src/a.rs".to_string(), "old name.rs".to_string()],
             &options(),
             "msg",
-        );
+        )
+        .unwrap();
         assert!(
             command.starts_with("git -C '/srv/app' add -A -- 'src/a.rs' 'old name.rs' && "),
             "{command}"
@@ -2640,7 +2659,8 @@ mod tests {
             &[],
             &options(),
             "msg",
-        );
+        )
+        .unwrap();
         assert_eq!(
             command,
             "git -C '/srv/app' add -A && git -C '/srv/app' commit -m 'msg'"
@@ -2658,7 +2678,8 @@ mod tests {
             &[],
             &flags,
             "it's done",
-        );
+        )
+        .unwrap();
         // `shq` escapes a quote as `'\''` so the shell still sees one argument.
         assert_eq!(
             command,
@@ -2672,7 +2693,8 @@ mod tests {
             &[],
             &options(),
             "",
-        );
+        )
+        .unwrap();
         assert!(command.ends_with(" commit --no-edit"), "{command}");
     }
 }

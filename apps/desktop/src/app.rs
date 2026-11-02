@@ -25,7 +25,6 @@ use cob_explorer::{
 };
 use cob_fs::{
     DeleteOutcome, Entry, EntryKind, FileContent, FsError, LineEnding, LocalFs, TextEncoding,
-    fuzzy_file_score,
 };
 use cob_git::{
     CommitOptions, ConflictSide, DiffRow, DiffRowKind, FileDiff, GitBranch, GitCommit, GitDiff,
@@ -3466,76 +3465,6 @@ fn remote_show_missing(stderr: &str) -> bool {
         || stderr.contains("not in the working tree")
 }
 
-/// Parse the combined `find`/`grep` output from a remote search. Returns
-/// `None` when the command never reached the marker, which means the remote
-/// shell failed before running the searches.
-fn parse_remote_file_search(query: &str, output: &str) -> Option<(Vec<FileSearchHit>, bool)> {
-    let (names_text, content_text) = output.split_once("__COBDECK_FILE_SEARCH__")?;
-    let name_lines: Vec<&str> = names_text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let content_lines: Vec<&str> = content_text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-
-    let mut files = Vec::new();
-    for line in name_lines.iter().take(1500) {
-        let Some(path) = line.strip_prefix("./") else {
-            continue;
-        };
-        if path_is_hidden(path) {
-            continue;
-        }
-        let name = path.rsplit('/').next().unwrap_or(path);
-        if let Some(score) = fuzzy_file_score(query, name, path) {
-            files.push((score, path.to_string(), name.to_string()));
-        }
-    }
-    files.sort_by_key(|(score, _, _)| *score);
-
-    let mut hits: Vec<FileSearchHit> = files
-        .into_iter()
-        .take(40)
-        .map(|(_, path, name)| FileSearchHit::File { path, name })
-        .collect();
-    for line in content_lines.iter().take(60) {
-        let mut parts = line.splitn(3, ':');
-        let Some(path) = parts.next() else {
-            continue;
-        };
-        let Some(line_number) = parts.next() else {
-            continue;
-        };
-        let path = path.trim_start_matches("./");
-        let Ok(line_number) = line_number.parse::<usize>() else {
-            continue;
-        };
-        if path.is_empty() || path_is_hidden(path) {
-            continue;
-        }
-        hits.push(FileSearchHit::Content {
-            path: path.to_string(),
-            line: line_number,
-            preview: parts.next().unwrap_or("").trim_end().to_string(),
-            start: 0,
-            end: 0,
-            // Remote grep does not return context; the option is applied to
-            // the command but hits keep an empty context block.
-            context_before: Vec::new(),
-            context_after: Vec::new(),
-        });
-    }
-    Some((hits, name_lines.len() >= 1500 || content_lines.len() >= 60))
-}
-
-fn path_is_hidden(path: &str) -> bool {
-    path.split('/').any(|part| part.starts_with('.'))
-}
-
 fn format_shortcut(keystroke: &gpui::Keystroke) -> String {
     let mut parts = Vec::new();
     if keystroke.modifiers.control || keystroke.modifiers.platform {
@@ -3603,10 +3532,8 @@ fn chord_matches(chord: &str, keystroke: &gpui::Keystroke) -> bool {
 }
 
 fn hunk_patch(path: &str, hunk: &GitHunk) -> String {
-    format!(
-        "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{}\n{}",
-        hunk.header, hunk.body
-    )
+    // One generator for the local hunk buttons and the remote SSH path.
+    cob_gitcmd::hunk_patch(path, &hunk.header, &hunk.body)
 }
 
 fn parent_path(path: &str) -> String {
@@ -4518,37 +4445,6 @@ mod tests {
         assert!(toggle_workspace_fold(&mut collapsed, "one"));
         assert!(!collapsed.contains("one"));
         assert!(collapsed.contains("two"));
-    }
-
-    #[test]
-    fn remote_file_search_splits_names_from_content() {
-        let output =
-            "./src/main.rs\n./README.md\n__COBDECK_FILE_SEARCH__\n./src/main.rs:3:fn main() {}\n";
-        let (hits, truncated) = parse_remote_file_search("main", output).unwrap();
-        assert!(!truncated);
-        assert_eq!(hits.len(), 2);
-        match &hits[0] {
-            FileSearchHit::File { path, name } => {
-                assert_eq!(path, "src/main.rs");
-                assert_eq!(name, "main.rs");
-            }
-            other => panic!("expected a file hit, got {other:?}"),
-        }
-        match &hits[1] {
-            FileSearchHit::Content {
-                path,
-                line,
-                preview,
-                ..
-            } => {
-                assert_eq!(path, "src/main.rs");
-                assert_eq!(*line, 3);
-                assert_eq!(preview, "fn main() {}");
-            }
-            other => panic!("expected a content hit, got {other:?}"),
-        }
-
-        assert!(parse_remote_file_search("main", "find: not found").is_none());
     }
 
     #[test]

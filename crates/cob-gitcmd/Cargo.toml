@@ -1,0 +1,9 @@
+[package]
+name = "cob-gitcmd"
+description = "Git command construction and path/revision validation shared by local and SSH Git"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

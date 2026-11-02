@@ -5,6 +5,8 @@
 
 use super::*;
 
+use cob_search::plan::{ParseCaps, SearchMode, SearchPlan, parse_file_list};
+
 /// Width of the control column at the right of the query and replace rows.
 /// Both rows reserve the same space, so the two inputs share one width and
 /// line up exactly (VS Code's search layout does the same).
@@ -312,12 +314,8 @@ impl CobDeckApp {
                 configured.min(80)
             }
         };
-        let command = remote_search_command(
-            &remote.root,
-            &query,
-            &options,
-            RemoteSearchMode::Matches { limit },
-        );
+        let plan = SearchPlan::new(options, SearchMode::Matches { limit });
+        let command = plan.remote_command(&remote.root, &query, shq);
         let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
             let result = remote
@@ -349,15 +347,19 @@ impl CobDeckApp {
                     }
                 };
                 let stdout = output.stdout_text();
-                match parse_remote_file_search(&query, &stdout) {
-                    Some((hits, truncated)) => this.apply_file_search_results(
-                        generation,
-                        hits,
-                        truncated,
-                        output.timed_out,
-                        None,
-                        cx,
-                    ),
+                match plan.parse_remote(&stdout, &query, ParseCaps::default()) {
+                    Some(parsed) => {
+                        let truncated = parsed.truncated;
+                        let hits = file_search_hits(parsed);
+                        this.apply_file_search_results(
+                            generation,
+                            hits,
+                            truncated,
+                            output.timed_out,
+                            None,
+                            cx,
+                        )
+                    }
                     None => {
                         let error = output.stderr_text();
                         let error = if error.trim().is_empty() {
@@ -570,12 +572,8 @@ impl CobDeckApp {
             // that matches, then do the SFTP read-modify-write per file. Each
             // write keeps the etag check.
             let options = self.search_options(cx);
-            let command = remote_search_command(
-                remote.root(),
-                &query,
-                &options,
-                RemoteSearchMode::Files { limit: 20_000 },
-            );
+            let command = SearchPlan::new(options.clone(), SearchMode::Files { limit: 20_000 })
+                .remote_command(remote.root(), &query, shq);
             let generation = self.file_search.generation;
             self.file_search.notice = Some(self.tr("replacing…", "替换中…"));
             let timeout_message = self
@@ -644,12 +642,7 @@ impl CobDeckApp {
                     }
                     errors.push(truncated_message.clone());
                 }
-                let paths: Vec<String> = listing_text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
-                    .map(|line| line.trim_start_matches("./").to_string())
-                    .collect();
+                let paths = parse_file_list(&listing_text);
                 if paths.is_empty() && errors.is_empty() {
                     let _ = tx
                         .send((previous, replacements, errors, updated_files))
@@ -1672,63 +1665,33 @@ impl CobDeckApp {
     }
 }
 
-/// How a remote grep should report matches.
-enum RemoteSearchMode {
-    /// `grep -n` output, parsed into hits and capped at `limit` lines.
-    Matches { limit: usize },
-    /// `grep -l` output: one path per matching file, capped at `limit` files.
-    Files { limit: usize },
-}
-
-/// Directories the remote search always skips. The local walker has the same
-/// list; keeping it in one place here is what makes both backends agree.
-const REMOTE_EXCLUDE_RE: &str =
-    "(^|/)(\\.git|node_modules|target|dist|build|\\.next|\\.venv|venv|__pycache__)(/|$)";
-const REMOTE_EXCLUDE_DIRS: &str = "--exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target \
-     --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude-dir=.venv \
-     --exclude-dir=venv --exclude-dir=__pycache__";
-
-fn remote_search_command(
-    root: &str,
-    query: &str,
-    options: &SearchOptions,
-    mode: RemoteSearchMode,
-) -> String {
-    let case_flag = if options.case_sensitive { "" } else { " -i" };
-    let word_flag = if options.whole_word { " -w" } else { "" };
-    let mode_flag = if options.regex { "-E" } else { "-F" };
-    // grep's --include/--exclude match basenames; strip the leading `**/` that
-    // the local glob expansion adds.
-    let glob_flags = |patterns: &[String], flag: &str| -> String {
-        patterns
-            .iter()
-            .map(|pattern| pattern.trim_start_matches("**/"))
-            .filter(|pattern| !pattern.is_empty() && !pattern.contains('/'))
-            .map(|pattern| format!("{flag}={}", shq(pattern)))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let include_flags = glob_flags(&options.include, "--include");
-    let exclude_flags = glob_flags(&options.exclude, "--exclude");
-    match mode {
-        RemoteSearchMode::Matches { limit } => format!(
-            "cd {} || exit 1; find . -type f 2>/dev/null | grep -vE {} | head -1500; printf '\\n__COBDECK_FILE_SEARCH__\\n'; grep -RIn{}{}{} {include_flags} {exclude_flags} {REMOTE_EXCLUDE_DIRS} --binary-files=without-match -e {} . 2>/dev/null | head -{limit}",
-            shq(root),
-            shq(REMOTE_EXCLUDE_RE),
-            case_flag,
-            word_flag,
-            mode_flag,
-            shq(query),
-        ),
-        RemoteSearchMode::Files { limit } => format!(
-            "cd {} || exit 1; grep -RIl{}{}{} {include_flags} {exclude_flags} {REMOTE_EXCLUDE_DIRS} -e {} . 2>/dev/null | head -{limit}",
-            shq(root),
-            case_flag,
-            word_flag,
-            mode_flag,
-            shq(query),
-        ),
-    }
+/// Convert the shared remote parse into the panel's hit model.
+fn file_search_hits(output: cob_search::plan::RemoteSearchOutput) -> Vec<FileSearchHit> {
+    let mut hits: Vec<FileSearchHit> = output
+        .files
+        .into_iter()
+        .map(|hit| FileSearchHit::File {
+            path: hit.path,
+            name: hit.name,
+        })
+        .collect();
+    hits.extend(
+        output
+            .contents
+            .into_iter()
+            .map(|hit| FileSearchHit::Content {
+                path: hit.path,
+                line: hit.line,
+                preview: hit.preview,
+                // Remote grep reports line text only; byte offsets and context are
+                // filled by the local search backend.
+                start: 0,
+                end: 0,
+                context_before: Vec::new(),
+                context_after: Vec::new(),
+            }),
+    );
+    hits
 }
 
 #[cfg(test)]

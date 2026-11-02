@@ -969,6 +969,7 @@ name = "cob-fs"
 version = "0.1.0"
 dependencies = [
  "cob-brand",
+ "cob-fsops",
  "ignore",
  "serde",
  "sha1",
@@ -976,7 +977,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cob-fsops"
+version = "0.1.0"
+dependencies = [
+ "cob-brand",
+]
+
+[[package]]
 name = "cob-git"
+version = "0.1.0"
+dependencies = [
+ "cob-gitcmd",
+]
+
+[[package]]
+name = "cob-gitcmd"
 version = "0.1.0"
 
 [[package]]
@@ -998,6 +1013,7 @@ dependencies = [
  "anyhow",
  "cob-brand",
  "cob-fs",
+ "cob-fsops",
  "cob-ssh",
  "getrandom 0.4.3",
  "ignore",
@@ -1096,6 +1112,7 @@ dependencies = [
  "cob-explorer",
  "cob-fs",
  "cob-git",
+ "cob-gitcmd",
  "cob-layout",
  "cob-persist",
  "cob-remote",
