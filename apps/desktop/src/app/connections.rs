@@ -544,9 +544,14 @@ impl CobDeckApp {
                     .gap_2()
                     .cursor_pointer()
                     .hover(|style| style.bg(rgba(theme::hover())))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.apply_saved_ssh(&sessions_for_click[index].session, cx);
-                        cx.notify();
+                    // A plain click on the row is "use this profile now".
+                    // Only the pencil opens the form for editing.
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.connect_saved_session(
+                            sessions_for_click[index].session.clone(),
+                            window,
+                            cx,
+                        );
                     }))
                     .child(
                         div()
@@ -590,7 +595,10 @@ impl CobDeckApp {
                                     cx,
                                 );
                             }))
-                            .child("✎"),
+                            // Mirrored pencil (tip to the lower left), the
+                            // conventional edit icon; U+270E points the other
+                            // way and reads as reversed.
+                            .child("🖉"),
                     )
                     .child(
                         div()

@@ -92,9 +92,10 @@ impl CobDeckApp {
         self.editing_saved_ssh = None;
         self.apply_saved_ssh(&saved, cx);
         if saved.is_key() || saved.has_secret() {
-            // Keep the form visible while the connection is in flight so a
-            // refused password or host key error has somewhere to land.
-            self.show_ssh = true;
+            // The saved profile is the whole input: connect directly instead
+            // of flashing the config form on the way. A failed attempt reopens
+            // the form, so its error still has somewhere to land.
+            self.show_ssh = false;
             self.connect_ssh(cx);
         } else {
             self.show_ssh = true;
@@ -225,6 +226,9 @@ impl CobDeckApp {
                     let _ = this.update(cx, |this, cx| {
                         this.ssh.busy = false;
                         this.ssh.error = Some(error);
+                        // A direct connect from the saved-host picker keeps
+                        // the form hidden; a failure needs it to show why.
+                        this.show_ssh = true;
                         cx.notify();
                     });
                     return;
@@ -257,6 +261,7 @@ impl CobDeckApp {
                 let _ = this.update(cx, |this, cx| {
                     this.ssh.busy = false;
                     this.ssh.error = Some("remote pwd did not return an absolute path".to_string());
+                    this.show_ssh = true;
                     cx.notify();
                 });
                 return;
@@ -276,6 +281,7 @@ impl CobDeckApp {
                     }
                     Err(error) => {
                         this.ssh.error = Some(error);
+                        this.show_ssh = true;
                     }
                 }
                 cx.notify();
@@ -954,7 +960,8 @@ impl CobDeckApp {
                                     cx,
                                 );
                             }))
-                            .child("✎"),
+                            // Same mirrored pencil as the form's saved list.
+                            .child("🖉"),
                     )
                     .child(
                         div()
