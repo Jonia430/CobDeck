@@ -1007,6 +1007,10 @@ impl CobDeckApp {
         let Some(pending) = self.pending_move_conflict.take() else {
             return;
         };
+        if pending.remote {
+            self.resolve_remote_move_conflict(pending, overwrite, cx);
+            return;
+        }
         let (destinations, error, source_dirs, mut undo_operations) = {
             let Some(fs) = self.fs.as_ref() else {
                 return;
@@ -1093,6 +1097,138 @@ impl CobDeckApp {
         cx.notify();
     }
 
+    /// Finish an SFTP move after the user chose overwrite or keep-both.
+    ///
+    /// Overwrite renames the target aside first, then moves the source in and
+    /// removes the backup. If the source move fails, the backup is moved back:
+    /// the remote side has no recycle bin, so deleting the target up front
+    /// would lose it on a failed rename.
+    fn resolve_remote_move_conflict(
+        &mut self,
+        pending: PendingMoveConflict,
+        overwrite: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fs) = self.active_remote() else {
+            return;
+        };
+        let target_dir = pending.target_dir.clone();
+        let target_for_ui = target_dir.clone();
+        let clipboard = pending.clipboard.clone();
+        let clear_cut = pending.clear_cut;
+        let too_many = self
+            .tr(
+                "too many copies in the target folder",
+                "目标文件夹中的副本数量过多",
+            )
+            .to_string();
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let mut destinations = Vec::new();
+            let mut source_dirs = HashSet::new();
+            let mut error = None;
+            let mut existing: HashSet<String> = match fs.list(&target_dir, true).await {
+                Ok(listing) => listing
+                    .entries
+                    .into_iter()
+                    .map(|entry| entry.name)
+                    .collect(),
+                Err(error_value) => {
+                    let _ = tx
+                        .send((Vec::new(), Some(error_value.to_string()), HashSet::new()))
+                        .await;
+                    return;
+                }
+            };
+
+            for source in &clipboard.paths {
+                if source.is_empty() {
+                    continue;
+                }
+                let source_dir = parent_path(source);
+                source_dirs.insert(source_dir.clone());
+                if source_dir == target_dir {
+                    destinations.push(source.clone());
+                    continue;
+                }
+                let name = source.rsplit('/').next().unwrap_or(source);
+                let destination_name = if overwrite {
+                    name.to_string()
+                } else {
+                    let Some(unique) = unique_remote_destination(name, &existing) else {
+                        error = Some(format!("{too_many}: {name}"));
+                        break;
+                    };
+                    unique
+                };
+                existing.insert(destination_name.clone());
+                let destination = if target_dir.is_empty() {
+                    destination_name
+                } else {
+                    format!("{target_dir}/{destination_name}")
+                };
+
+                if overwrite && fs.exists(&destination).await.unwrap_or(false) {
+                    let backup = format!(
+                        "{destination}.cobdeck-old-{}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|elapsed| elapsed.as_millis())
+                            .unwrap_or(0)
+                    );
+                    if let Err(error_value) = fs.rename(&destination, &backup).await {
+                        error = Some(error_value.to_string());
+                        break;
+                    }
+                    match fs.rename(source, &destination).await {
+                        Ok(()) => {
+                            let _ = fs.delete(&backup, true).await;
+                            destinations.push(destination);
+                        }
+                        Err(error_value) => {
+                            // Put the original back; the move failed.
+                            let _ = fs.rename(&backup, &destination).await;
+                            error = Some(format!("{error_value}; the original entry was restored"));
+                            break;
+                        }
+                    }
+                } else {
+                    match fs.rename(source, &destination).await {
+                        Ok(()) => destinations.push(destination),
+                        Err(error_value) => {
+                            error = Some(error_value.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = tx.send((destinations, error, source_dirs)).await;
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok((destinations, error, source_dirs)) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_remote_dir(&target_for_ui, cx);
+                for dir in source_dirs {
+                    if !dir.is_empty() && dir != target_for_ui {
+                        this.refresh_remote_dir(&dir, cx);
+                    }
+                }
+                this.remote_tree.error = error.clone();
+                if clear_cut && clipboard.cut && error.is_none() {
+                    this.file_clipboard = None;
+                }
+                if let Some(first) = destinations.first() {
+                    this.remote_tree.explorer.select_only(first);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn paste_local_files(
         &mut self,
         clipboard: FileClipboard,
@@ -1122,6 +1258,7 @@ impl CobDeckApp {
                     clipboard,
                     target_dir,
                     clear_cut,
+                    remote: false,
                 });
                 cx.notify();
                 return;
@@ -1244,11 +1381,23 @@ impl CobDeckApp {
                     .collect(),
                 Err(error_value) => {
                     let _ = tx
-                        .send((Vec::new(), Some(error_value.to_string()), HashSet::new()))
+                        .send((
+                            Vec::new(),
+                            Some(error_value.to_string()),
+                            HashSet::new(),
+                            false,
+                        ))
                         .await;
                     return;
                 }
             };
+
+            // A move that would overwrite a different entry asks first, like
+            // the local flow. Copies keep the automatic `copy` naming.
+            if clipboard.cut && remote_move_has_conflict(&clipboard.paths, &target_dir, &existing) {
+                let _ = tx.send((Vec::new(), None, HashSet::new(), true)).await;
+                return;
+            }
 
             for source in &clipboard.paths {
                 if source.is_empty() {
@@ -1262,9 +1411,14 @@ impl CobDeckApp {
                 }
 
                 let name = source.rsplit('/').next().unwrap_or(source);
-                let Some(destination_name) = unique_remote_destination(name, &existing) else {
-                    error = Some(format!("{too_many}: {name}"));
-                    break;
+                let destination_name = if clipboard.cut {
+                    name.to_string()
+                } else {
+                    let Some(destination_name) = unique_remote_destination(name, &existing) else {
+                        error = Some(format!("{too_many}: {name}"));
+                        break;
+                    };
+                    destination_name
                 };
                 existing.insert(destination_name.clone());
                 let destination = if target_dir.is_empty() {
@@ -1287,13 +1441,25 @@ impl CobDeckApp {
                     }
                 }
             }
-            let _ = tx.send((destinations, error, source_dirs)).await;
+            let _ = tx.send((destinations, error, source_dirs, false)).await;
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok((destinations, error, source_dirs)) = rx.recv().await else {
+            let Ok((destinations, error, source_dirs, conflict)) = rx.recv().await else {
                 return;
             };
+            if conflict {
+                let _ = this.update(cx, |this, cx| {
+                    this.pending_move_conflict = Some(PendingMoveConflict {
+                        clipboard: clipboard_for_ui,
+                        target_dir: target_for_ui,
+                        clear_cut,
+                        remote: true,
+                    });
+                    cx.notify();
+                });
+                return;
+            }
             let _ = this.update(cx, |this, cx| {
                 this.refresh_remote_dir(&target_for_ui, cx);
                 for dir in source_dirs {
@@ -2944,10 +3110,17 @@ impl CobDeckApp {
                         div()
                             .text_xs()
                             .text_color(rgba(theme::muted()))
-                            .child(self.tr(
-                                "Overwrite replaces the existing entry (moved to the trash). Keep both adds a copy suffix.",
-                                "覆盖会把现有项目移入回收站；保留两者会自动添加 copy 后缀。",
-                            )),
+                            .child(if pending.remote {
+                                self.tr(
+                                    "Overwrite permanently deletes the existing remote entry. Keep both adds a copy suffix.",
+                                    "覆盖会永久删除远程目标；保留两者会自动添加 copy 后缀。",
+                                )
+                            } else {
+                                self.tr(
+                                    "Overwrite replaces the existing entry (moved to the trash). Keep both adds a copy suffix.",
+                                    "覆盖会把现有项目移入回收站；保留两者会自动添加 copy 后缀。",
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -3008,5 +3181,46 @@ impl CobDeckApp {
                     ),
             )
             .into_any_element()
+    }
+}
+
+/// Whether an SFTP move would replace an entry with the same name. A move
+/// inside the same directory is a no-op and never a conflict.
+fn remote_move_has_conflict(
+    paths: &[String],
+    target_dir: &str,
+    existing: &HashSet<String>,
+) -> bool {
+    paths.iter().any(|source| {
+        !source.is_empty()
+            && parent_path(source) != target_dir
+            && existing.contains(source.rsplit('/').next().unwrap_or(source))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_remote_move_conflicts_only_with_a_different_existing_name() {
+        let existing = ["notes.txt".to_string()].into_iter().collect();
+        assert!(remote_move_has_conflict(
+            &["docs/notes.txt".to_string()],
+            "",
+            &existing
+        ));
+        // Moving inside the same directory is a no-op, not a conflict.
+        assert!(!remote_move_has_conflict(
+            &["notes.txt".to_string()],
+            "",
+            &existing
+        ));
+        assert!(!remote_move_has_conflict(
+            &["docs/other.txt".to_string()],
+            "",
+            &existing
+        ));
+        assert!(!remote_move_has_conflict(&[String::new()], "", &existing));
     }
 }

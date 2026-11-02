@@ -781,6 +781,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | （未提交） | 第十一轮续：第三批高危（§9.15） | REVERT_HEAD / revert continue、重命名同时暂存旧路径、OSC 7501 控制字符过滤、POSIX 反斜杠文件名、连接 id 饱和、Dock 切换清理内联编辑 |
 | （未提交） | 第十一轮续：第四批高危（§9.15） | Paste/Focus 前排空 feed、Agent 颜色/icon 校验、POSIX 参数反斜杠引用、颜色正则与解析器一致 |
 | （未提交） | REM-29（§9.15） | `SshAuth::Agent`（OpenSSH agent / Pageant）、`SavedAuth::Agent` 持久化、SSH 表单第三种认证方式、keyboard-interactive 密码应答 |
+| （未提交） | EDT-12（§9.15） | 远程移动同名冲突弹窗、覆盖前备份并失败回滚、远程确认文案明确永久删除 |
 
 - P0：25 / 25 已修，全部有触发路径复核（P0-13 的报告描述已更正，见 §9.1）。
 - P1：已修 60 余条、部分修复 40 余条（§9.3–§9.15 相加）；2026-11-02 已按当前代码逐条复核，§9.7 第 3 项改为精确清单。
@@ -814,7 +815,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 
 - [ ] `TERM-09 / 13 / 15`
 - [ ] `AGT-18`
-- [ ] `EDT-04 / 10 / 12 / 14 / 18 / 19 / 20 / 22 / 24 / 25 / 26`
+- [ ] `EDT-04 / 10 / 14 / 18 / 19 / 20 / 22 / 24 / 25 / 26`
 - [ ] `REM-02 / 10 / 13 / 14 / 16 / 18 / 20 / 21 / 22 / 30 / 32 / 36 / 37 / 39 / 40 / 42 / 44 / 45 / 46 / 47 / 48 / 50`
 - [ ] `CFG-03 / 07 / 12`
 - [ ] `GIT-04 / 06 / 15`
@@ -827,6 +828,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 - [ ] `TERM-01 / 02 / 06 / 10 / 19`
 - [ ] `AGT-03 / 04 / 11 / 12 / 14 / 16 / 17`（AGT-16 的 POSIX 反斜杠已修，cmd 的 `%`/`!` 仍会展开）
 - [ ] `EDT-13 / 15 / 16 / 17 / 23 / 27`
+- [ ] `EDT-12`（远程移动冲突提示与安全覆盖已做；远程删除仍无回收站/撤销）
 - [ ] `REM-01 / 03 / 04 / 06 / 07 / 15 / 17 / 27 / 29 / 49`（REM-29 已接入 ssh-agent 与 keyboard-interactive 密码应答；`~/.ssh/config`、一次性验证码 UI 仍缺）
 - [ ] `CFG-02 / 05 / 06`
 - [ ] `GIT-02 / 08 / 14 / 19`（GIT-08 只剩 file mode；GIT-14 的丢弃仍只带新路径）
@@ -1090,6 +1092,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | AGT-16 | `SAFE_TOKEN_RE` 不再把反斜杠当作安全字符，POSIX 参数会正确单引号包裹；cmd 的 `%` / `!` 展开仍是残留 | `quoting_per_shell`（新增反斜杠断言） |
 | UI-19 | 颜色正则收紧为 3/6/8 位，与 `parse_hex_color` 完全一致，4/5/7 位不再通过校验后被静默替换 | `invalid_color_and_icon_are_reported` |
 | REM-29 | 新增 `SshAuth::Agent`：Unix 走 `SSH_AUTH_SOCK`，Windows 走 OpenSSH named pipe 并回退 Pageant；依次尝试 agent 身份（普通公钥与 OpenSSH 证书）。密码认证失败后自动尝试 keyboard-interactive 并用同一密码应答。`SavedAuth::Agent` 可持久化，SSH 表单新增第三种认证方式。`~/.ssh/config` 与一次性验证码输入仍缺 | `agent_auth_round_trips_without_a_secret` |
+| EDT-12 | 远程移动遇到同名目标时与本地一样弹出覆盖/取消/保留两者；覆盖先把目标改名为 `.cobdeck-old-<ts>` 备份，源移动失败时回滚，成功后删除备份；确认框对远程明确写“永久删除”。远程删除仍无回收站/撤销（SFTP 无回收站，未做本地暂存回收） | `a_remote_move_conflicts_only_with_a_different_existing_name` |
 
 仍未处理的高危项：`EDT-12`（远程复制/移动/删除无撤销、无回收站、无冲突确认，属于功能设计）、`REM-29`（keyboard-interactive / ssh-agent / ssh_config，属于连接能力缺口）、`GIT-08` 的 file mode、`GIT-18` 的超时只能兜底不能取消、`GIT-14` 的丢弃路径仍只带新路径。
 

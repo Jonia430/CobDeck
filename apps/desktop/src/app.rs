@@ -871,6 +871,9 @@ struct PendingMoveConflict {
     clipboard: FileClipboard,
     target_dir: String,
     clear_cut: bool,
+    /// The conflict came from an SFTP listing; overwrite deletes the remote
+    /// target permanently instead of moving it to a recycle bin.
+    remote: bool,
 }
 
 struct SidebarSession {
