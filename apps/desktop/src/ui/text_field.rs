@@ -22,6 +22,8 @@ use crate::theme;
 const MULTILINE_PADDING_X: f32 = 8.0;
 const MULTILINE_PADDING_Y: f32 = 6.0;
 const MULTILINE_LINE_HEIGHT: f32 = 20.0;
+/// Single-line fields use `px_2`; text hit-testing needs the same inset.
+const SINGLE_LINE_PADDING_X: f32 = 8.0;
 
 /// One step of the input's undo history.
 #[derive(Clone, Debug, PartialEq)]
@@ -143,6 +145,9 @@ pub struct TextField {
     /// Bumped on every value change, invalidating `line_cache`.
     value_revision: u64,
     line_cache: Option<LineCache>,
+    /// Left button went down in the field and has not come up yet, so pointer
+    /// moves extend the selection.
+    selecting: bool,
 }
 
 impl TextField {
@@ -175,6 +180,7 @@ impl TextField {
             ))),
             value_revision: 0,
             line_cache: None,
+            selecting: false,
         }
     }
 
@@ -414,6 +420,89 @@ impl TextField {
             underline: None,
             strikethrough: None,
         }
+    }
+
+    /// Selected text needs a stronger tint than `accent_bg` (a 10% mix):
+    /// otherwise `Ctrl+A` in a short field was nearly invisible.
+    fn selection_background() -> Hsla {
+        let mut color = Hsla::from(gpui::rgb(theme::accent()));
+        color.a = 0.35;
+        color
+    }
+
+    /// Map a pointer position inside a single-line field to a byte offset in
+    /// `value`. Masked fields hit-test the bullet string, which has one glyph
+    /// per character, and map the result back to the real string.
+    fn index_for_position(&self, position: Point<Pixels>, masked: bool, window: &Window) -> usize {
+        let bounds = self.bounds.get();
+        if bounds.size.width <= px(0.0) {
+            return self.caret;
+        }
+        let display: SharedString = if masked {
+            "•".repeat(self.value.chars().count()).into()
+        } else {
+            self.value.clone().into()
+        };
+        if display.is_empty() {
+            return 0;
+        }
+        let (font, font_size) = Self::text_metrics(window);
+        let color = Hsla::from(gpui::rgb(theme::text()));
+        let shaped = window.text_system().shape_line(
+            display.clone(),
+            font_size,
+            &[Self::run_for(&display, font, color)],
+            None,
+        );
+        let x = f32::from(position.x - bounds.origin.x) - SINGLE_LINE_PADDING_X;
+        let index = shaped
+            .closest_index_for_x(px(x.max(0.0)))
+            .min(display.len());
+        if masked {
+            let chars = display[..index].chars().count();
+            self.value
+                .char_indices()
+                .nth(chars)
+                .map(|(offset, _)| offset)
+                .unwrap_or(self.value.len())
+        } else {
+            index
+        }
+    }
+
+    /// Map a pointer position inside the multi-line field to a byte offset.
+    fn multiline_index_for_position(
+        position: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        lines: &[VisualLine],
+        value: &str,
+        window: &Window,
+    ) -> usize {
+        if bounds.size.width <= px(0.0) || lines.is_empty() {
+            return 0;
+        }
+        let relative_y = f32::from(position.y - bounds.origin.y) - MULTILINE_PADDING_Y;
+        let index =
+            ((relative_y / MULTILINE_LINE_HEIGHT).floor().max(0.0) as usize).min(lines.len() - 1);
+        let line = &lines[index];
+        let (start, end) = (line.start, line.end);
+        let text = &value[start..end];
+        if text.is_empty() {
+            return start;
+        }
+        let (font, font_size) = Self::text_metrics(window);
+        let shaped = window.text_system().shape_line(
+            text.to_string().into(),
+            font_size,
+            &[Self::run_for(
+                text,
+                font,
+                Hsla::from(gpui::rgb(theme::text())),
+            )],
+            None,
+        );
+        let x = f32::from(position.x - bounds.origin.x) - MULTILINE_PADDING_X;
+        start + shaped.closest_index_for_x(px(x.max(0.0))).min(text.len())
     }
 
     fn lines_height(count: usize) -> f32 {
@@ -798,10 +887,12 @@ impl TextField {
         } else {
             theme::text()
         }));
-        let selection_color = Hsla::from(gpui::rgb(theme::accent_bg()));
+        let selection_color = Self::selection_background();
         let caret_color = Hsla::from(gpui::rgb(theme::accent()));
         let lines_for_click = lines.clone();
         let value_for_click = value.clone();
+        let lines_for_drag = lines.clone();
+        let value_for_drag = value.clone();
         let lines_for_paint = lines;
 
         div()
@@ -823,37 +914,51 @@ impl TextField {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                    let bounds = this.bounds.get();
                     window.focus(&this.focus);
-                    if bounds.size.width <= px(0.0) || lines_for_click.is_empty() {
+                    let index = Self::multiline_index_for_position(
+                        event.position,
+                        this.bounds.get(),
+                        &lines_for_click,
+                        &value_for_click,
+                        window,
+                    );
+                    this.selecting = true;
+                    this.set_caret(index, event.modifiers.shift);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(
+                cx.listener(move |this, event: &gpui::MouseMoveEvent, window, cx| {
+                    if !this.selecting {
                         return;
                     }
-                    let relative_y =
-                        f32::from(event.position.y - bounds.origin.y) - MULTILINE_PADDING_Y;
-                    let index = ((relative_y / MULTILINE_LINE_HEIGHT).floor().max(0.0) as usize)
-                        .min(lines_for_click.len() - 1);
-                    let line = &lines_for_click[index];
-                    let (start, end) = (line.start, line.end);
-                    let text = &value_for_click[start..end];
-                    let offset = if text.is_empty() {
-                        0
-                    } else {
-                        let (font, font_size) = Self::text_metrics(window);
-                        let shaped = window.text_system().shape_line(
-                            text.to_string().into(),
-                            font_size,
-                            &[Self::run_for(
-                                text,
-                                font,
-                                Hsla::from(gpui::rgb(theme::text())),
-                            )],
-                            None,
-                        );
-                        let x = f32::from(event.position.x - bounds.origin.x) - MULTILINE_PADDING_X;
-                        shaped.closest_index_for_x(px(x.max(0.0))).min(text.len())
-                    };
-                    this.set_caret(start + offset, event.modifiers.shift);
+                    let index = Self::multiline_index_for_position(
+                        event.position,
+                        this.bounds.get(),
+                        &lines_for_drag,
+                        &value_for_drag,
+                        window,
+                    );
+                    this.set_caret(index, true);
                     cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    if this.selecting {
+                        this.selecting = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    if this.selecting {
+                        this.selecting = false;
+                        cx.notify();
+                    }
                 }),
             )
             .child(
@@ -1116,10 +1221,36 @@ impl Render for TextField {
 
         let mut content = div().flex().items_center().text_sm();
         if self.masked {
-            // Never reveal a password, even when it is selected.
-            content = content.child(text_span(color, &"•".repeat(self.value.chars().count())));
-            if focused {
-                content = content.child(caret());
+            // Never reveal a password, even when it is selected: the selection
+            // is painted on the bullets, not on the underlying characters.
+            let total = self.value.chars().count();
+            match (focused, self.selection()) {
+                (true, Some(selection)) => {
+                    let start = self.value[..selection.start].chars().count();
+                    let end = self.value[..selection.end].chars().count();
+                    let caret_at_start = self.caret <= selection.start;
+                    content = content.child(text_span(color, &"•".repeat(start)));
+                    if caret_at_start {
+                        content = content.child(caret());
+                    }
+                    content = content.child(
+                        div()
+                            .bg(Self::selection_background())
+                            .child(text_span(color, &"•".repeat(end - start))),
+                    );
+                    if !caret_at_start {
+                        content = content.child(caret());
+                    }
+                    content = content.child(text_span(color, &"•".repeat(total - end)));
+                }
+                (true, None) => {
+                    content = content
+                        .child(text_span(color, &"•".repeat(total)))
+                        .child(caret());
+                }
+                _ => {
+                    content = content.child(text_span(color, &"•".repeat(total)));
+                }
             }
         } else if self.value.is_empty() {
             if focused {
@@ -1137,8 +1268,8 @@ impl Render for TextField {
                     }
                     content = content.child(
                         div()
-                            .bg(gpui::rgb(theme::accent_bg()))
-                            .text_color(gpui::rgb(theme::accent()))
+                            .bg(Self::selection_background())
+                            .text_color(gpui::rgb(theme::text()))
                             .child(self.value[selection.clone()].to_string()),
                     );
                     if !caret_at_start {
@@ -1163,6 +1294,7 @@ impl Render for TextField {
         let empty_value = self.value.is_empty() && !focused;
         let focus = self.focus.clone();
         let entity = cx.entity();
+        let bounds_cell = self.bounds.clone();
 
         div()
             .relative()
@@ -1183,8 +1315,42 @@ impl Render for TextField {
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _event, window, _cx| {
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                     window.focus(&this.focus);
+                    let masked = this.masked;
+                    let index = this.index_for_position(event.position, masked, window);
+                    this.selecting = true;
+                    this.set_caret(index, event.modifiers.shift);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_move(
+                cx.listener(|this, event: &gpui::MouseMoveEvent, window, cx| {
+                    if !this.selecting {
+                        return;
+                    }
+                    let masked = this.masked;
+                    let index = this.index_for_position(event.position, masked, window);
+                    this.set_caret(index, true);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    if this.selecting {
+                        this.selecting = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    if this.selecting {
+                        this.selecting = false;
+                        cx.notify();
+                    }
                 }),
             )
             .child(
@@ -1198,7 +1364,7 @@ impl Render for TextField {
             )
             .child(
                 canvas(
-                    |_, _, _| (),
+                    move |bounds, _, _| bounds_cell.set(bounds),
                     move |bounds, (), window, cx| {
                         window.handle_input(
                             &focus,
