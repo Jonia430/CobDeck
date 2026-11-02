@@ -779,6 +779,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | （未提交） | 第十一轮：高危 P1（§9.15） | 远程丢弃失败不再触发 clean、stash 按 commit、首次提交前取消暂存/丢弃、Git 编辑器与超时、无 final newline 的 patch、宽字符光标、鼠标修饰符与模式、等待锁存、热退出标签顺序、设置合并写、远程复制流式与清理、截断文件只读、上传下载移出 UI 线程 |
 | （未提交） | 第十一轮续：第二批高危（§9.15） | 子目录工作区路径、Git 测试不再静默跳过、index hunk 新鲜度、本地 pane 使用用户 Agent 注册表、图片头 fail-closed、远程 grep 不跟随链接、`exec_with_stdin` 并发写、GIT-08 CRLF、TERM-12 悬停 |
 | （未提交） | 第十一轮续：第三批高危（§9.15） | REVERT_HEAD / revert continue、重命名同时暂存旧路径、OSC 7501 控制字符过滤、POSIX 反斜杠文件名、连接 id 饱和、Dock 切换清理内联编辑 |
+| （未提交） | 第十一轮续：第四批高危（§9.15） | Paste/Focus 前排空 feed、Agent 颜色/icon 校验、POSIX 参数反斜杠引用、颜色正则与解析器一致 |
 
 - P0：25 / 25 已修，全部有触发路径复核（P0-13 的报告描述已更正，见 §9.1）。
 - P1：已修 60 余条、部分修复 40 余条（§9.3–§9.15 相加）；2026-11-02 已按当前代码逐条复核，§9.7 第 3 项改为精确清单。
@@ -810,8 +811,8 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 
 完全未修：
 
-- [ ] `TERM-04 / 09 / 13 / 15`
-- [ ] `AGT-15 / 16 / 18`
+- [ ] `TERM-09 / 13 / 15`
+- [ ] `AGT-18`
 - [ ] `EDT-04 / 10 / 12 / 14 / 18 / 19 / 20 / 22 / 24 / 25 / 26`
 - [ ] `REM-02 / 10 / 13 / 14 / 16 / 18 / 20 / 21 / 22 / 29 / 30 / 32 / 36 / 37 / 39 / 40 / 42 / 44 / 45 / 46 / 47 / 48 / 50`
 - [ ] `CFG-03 / 07 / 12`
@@ -823,14 +824,14 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 部分修复（仍有确定缺陷）：
 
 - [ ] `TERM-01 / 02 / 06 / 10 / 19`
-- [ ] `AGT-03 / 04 / 11 / 12 / 14 / 17`
+- [ ] `AGT-03 / 04 / 11 / 12 / 14 / 16 / 17`（AGT-16 的 POSIX 反斜杠已修，cmd 的 `%`/`!` 仍会展开）
 - [ ] `EDT-13 / 15 / 16 / 17 / 23 / 27`
 - [ ] `REM-01 / 03 / 04 / 06 / 07 / 15 / 17 / 27 / 49`
 - [ ] `CFG-02 / 05 / 06`
 - [ ] `GIT-02 / 08 / 14 / 19`（GIT-08 只剩 file mode；GIT-14 的丢弃仍只带新路径）
-- [ ] `UI-05 / 11 / 12 / 19 / 21 / 26 / 27`（UI-12 已 fail-closed，仍不限帧数）
+- [ ] `UI-05 / 11 / 12 / 21 / 26 / 27`（UI-12 已 fail-closed，仍不限帧数）
 
-已由 §9.15 关闭：`REM-05 / 12 / 19 / 28 / 33 / 34 / 35 / 38 / 43`、`GIT-05 / 12 / 13 / 16 / 17 / 18 / 20`、`TERM-08 / 12 / 18`、`AGT-01 / 07 / 08`、`CFG-11`、`EDT-11`、`UI-10`。
+已由 §9.15 关闭：`REM-05 / 12 / 19 / 28 / 33 / 34 / 35 / 38 / 43`、`GIT-05 / 12 / 13 / 16 / 17 / 18 / 20`、`TERM-04 / 08 / 12 / 18`、`AGT-01 / 07 / 08 / 15`、`CFG-11`、`EDT-11`、`UI-10 / 19`。
 
 **4. 并行工作（已随 `3a46e0d` 合入）**
 
@@ -1083,6 +1084,10 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | REM-33 | `normalize_rel` 不再把 `\` 改写为 `/`；POSIX 服务器上含反斜杠的合法文件名恢复可访问 | `normalize_rel` 既有单测已改 |
 | REM-43 | `next_id` 与 `max(id)+1` 改为饱和加法，损坏文件里的 `s18446744073709551615` 不再导致 panic | `an_exhausted_id_counter_does_not_panic` |
 | UI-10 | 切到 SEARCH/GIT 或隐藏 dock 时清除 FILES 内联编辑；隐藏的输入框不再吞键（`show_dock_tab` 同样处理） | —（UI 路径） |
+| TERM-04 | `Paste` / `Focus` 处理前先排空已到达的 feed（64 KiB），括号粘贴与焦点上报使用程序刚设置的 modes；Resize 仍按 512 KiB 契约排空 | —（并发顺序，行为评审） |
+| AGT-15 | 非法颜色返回 `AgentField::Color`（不再静默替换默认色）；icon 过滤控制字符并返回 `AgentField::Icon` | `invalid_color_and_icon_are_reported` |
+| AGT-16 | `SAFE_TOKEN_RE` 不再把反斜杠当作安全字符，POSIX 参数会正确单引号包裹；cmd 的 `%` / `!` 展开仍是残留 | `quoting_per_shell`（新增反斜杠断言） |
+| UI-19 | 颜色正则收紧为 3/6/8 位，与 `parse_hex_color` 完全一致，4/5/7 位不再通过校验后被静默替换 | `invalid_color_and_icon_are_reported` |
 
 仍未处理的高危项：`EDT-12`（远程复制/移动/删除无撤销、无回收站、无冲突确认，属于功能设计）、`REM-29`（keyboard-interactive / ssh-agent / ssh_config，属于连接能力缺口）、`GIT-08` 的 file mode、`GIT-18` 的超时只能兜底不能取消、`GIT-14` 的丢弃路径仍只带新路径。
 

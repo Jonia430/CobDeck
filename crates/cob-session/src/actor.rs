@@ -727,6 +727,12 @@ impl Actor {
                 true
             }
             Command::Paste(text) => {
+                // Bracketed-paste mode may have been enabled by output that
+                // is already queued behind this command; parse it first so the
+                // paste encoding uses the mode the program actually set.
+                if let Some(code) = self.drain_before_command(feed_rx, 64 * 1024) {
+                    return self.finish(code, false);
+                }
                 let change = self.tracker.input(self.now_ms());
                 self.sync_meta(change, false);
                 let bytes = encode_paste(&text, self.terminal.modes());
@@ -796,6 +802,9 @@ impl Actor {
                 true
             }
             Command::Focus(focused) => {
+                if let Some(code) = self.drain_before_command(feed_rx, 64 * 1024) {
+                    return self.finish(code, false);
+                }
                 if self.terminal.modes().focus_events {
                     self.write_pty(if focused { b"\x1b[I" } else { b"\x1b[O" });
                 }
@@ -836,6 +845,34 @@ impl Actor {
                 self.finish(None, true)
             }
         }
+    }
+
+    /// Absorb output that is already queued before applying a command whose
+    /// result depends on terminal modes (paste, focus reporting). `Some(code)`
+    /// means the queued stream carried the exit and the actor should finish.
+    fn drain_before_command(
+        &mut self,
+        feed_rx: &CbReceiver<Feed>,
+        budget: usize,
+    ) -> Option<Option<i32>> {
+        let mut remaining = budget;
+        while remaining > 0 {
+            match feed_rx.try_recv() {
+                Ok(Feed::Bytes(bytes)) => {
+                    remaining = remaining.saturating_sub(bytes.len());
+                    self.absorb(&bytes);
+                }
+                Ok(Feed::Exit(code)) => return Some(code),
+                Ok(Feed::Eof) => self.output_closed = true,
+                Ok(Feed::Agent(found)) => self.handle_process_agent(found),
+                Ok(Feed::Error(message)) => {
+                    self.emit_error(message);
+                    return Some(None);
+                }
+                Err(_) => break,
+            }
+        }
+        None
     }
 
     fn handle_feed(&mut self, feed: Feed) -> bool {

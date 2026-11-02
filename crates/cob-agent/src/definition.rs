@@ -118,6 +118,8 @@ pub enum AgentField {
     Launch,
     Env,
     Description,
+    Color,
+    Icon,
 }
 
 impl AgentField {
@@ -132,6 +134,8 @@ impl AgentField {
             Self::Launch => "launch",
             Self::Env => "env",
             Self::Description => "description",
+            Self::Color => "color",
+            Self::Icon => "icon",
         }
     }
 }
@@ -146,10 +150,14 @@ static ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,39}$").expect("valid id regex"));
 static ENV_KEY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$").expect("valid env key regex"));
-static COLOR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^#[0-9a-fA-F]{3,8}$").expect("valid color regex"));
+/// Exactly the forms the renderer's `parse_hex_color` understands.
+static COLOR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$").expect("valid color regex")
+});
+// No backslash: POSIX shells treat it as an escape, so a token containing one
+// must be single-quoted. PowerShell/cmd are fine with the quoted form too.
 static SAFE_TOKEN_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_@%+=:,./\\-]+$").expect("valid safe token regex"));
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_@%+=:,./-]+$").expect("valid safe token regex"));
 
 fn has_control(value: &str) -> bool {
     value.chars().any(|ch| ch.is_control() || ch == '\u{7f}')
@@ -245,19 +253,30 @@ pub fn validate_definition(input: AgentDefinition) -> Result<AgentDefinition, Ag
         _ => None,
     };
 
-    let color = input
+    let color = match input
         .color
         .as_deref()
         .map(str::trim)
-        .filter(|value| COLOR_RE.is_match(value))
-        .unwrap_or(DEFAULT_AGENT_COLOR)
-        .to_string();
-    let icon = input
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) if COLOR_RE.is_match(value) => value.to_string(),
+        // Silently substituting the default hid a broken custom agent; the
+        // settings form needs to point at the invalid field.
+        Some(_) => return Err(AgentField::Color),
+        None => DEFAULT_AGENT_COLOR.to_string(),
+    };
+    let icon = match input
         .icon
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty() && value.chars().count() <= AGENT_LIMITS.icon)
-        .map(str::to_string);
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) if value.chars().count() <= AGENT_LIMITS.icon && !has_control(value) => {
+            Some(value.to_string())
+        }
+        Some(_) => return Err(AgentField::Icon),
+        None => None,
+    };
 
     Ok(AgentDefinition {
         id,
@@ -773,6 +792,28 @@ mod tests {
         assert_eq!(quote_shell_token("it's", ShellKind::Posix), "'it'\\''s'");
         assert_eq!(quote_shell_token("it's", ShellKind::PowerShell), "'it''s'");
         assert_eq!(quote_shell_token("a b", ShellKind::Cmd), "\"a b\"");
+        // A backslash is an escape in POSIX shells, so it must be quoted.
+        assert_eq!(
+            quote_shell_token(r"C:\tools\claude", ShellKind::Posix),
+            r"'C:\tools\claude'"
+        );
+    }
+
+    #[test]
+    fn invalid_color_and_icon_are_reported() {
+        let mut definition = AgentDefinition::new("test", "Test", "test");
+        definition.color = Some("not-a-color".into());
+        assert_eq!(
+            validate_definition(definition).unwrap_err(),
+            AgentField::Color
+        );
+
+        let mut definition = AgentDefinition::new("test", "Test", "test");
+        definition.icon = Some("a\u{7}b".into());
+        assert_eq!(
+            validate_definition(definition).unwrap_err(),
+            AgentField::Icon
+        );
     }
 
     #[test]
