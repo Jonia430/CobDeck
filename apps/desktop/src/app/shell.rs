@@ -910,10 +910,6 @@ impl CobDeckApp {
                     this.insert_dropped_paths(&drop_tab_id, &drop_pane_id, drag.clone(), window, cx)
                 });
             })
-            .when(active, |this| {
-                this.border_1()
-                    .border_color(rgba(theme::accent_border_strong()))
-            })
             .child(header)
             .child(
                 div()
