@@ -20,7 +20,7 @@ impl CobDeckApp {
                 self.refresh_git(cx);
             }
         }
-        if tab == DockTab::Git || !self.show_dock {
+        if tab != DockTab::Files || !self.show_dock {
             // Leaving FILES must not keep an invisible inline editor swallowing
             // keystrokes.
             self.inline_file_edit = None;
@@ -32,6 +32,9 @@ impl CobDeckApp {
     pub(super) fn show_dock_tab(&mut self, tab: DockTab, cx: &mut Context<Self>) {
         self.show_dock = true;
         self.dock_tab = tab;
+        if tab != DockTab::Files {
+            self.inline_file_edit = None;
+        }
         if tab == DockTab::Git {
             self.refresh_git(cx);
         }

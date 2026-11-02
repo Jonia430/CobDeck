@@ -1809,6 +1809,13 @@ impl CobDeckApp {
         if paths.is_empty() {
             return;
         }
+        // A rename has two paths: the new one in the worktree and the deleted
+        // old one in the index. `git add -- new` alone leaves the old side
+        // unstaged, so both must travel together.
+        let paths = match self.git_status.as_ref() {
+            Some(status) => with_rename_sources(status, &paths),
+            None => paths,
+        };
         if let Some(remote) = self.remote_git.clone() {
             // `-A` mirrors the local `GitRepo::stage`: a plain `git add` fails
             // with "pathspec did not match" for a section that contains a
@@ -1844,6 +1851,10 @@ impl CobDeckApp {
         if paths.is_empty() {
             return;
         }
+        let paths = match self.git_status.as_ref() {
+            Some(status) => with_rename_sources(status, &paths),
+            None => paths,
+        };
         if let Some(remote) = self.remote_git.clone() {
             self.run_remote_git(
                 cob_gitcmd::unstage_paths(&remote.root, &paths, PathPlatform::Posix),
@@ -2362,6 +2373,7 @@ impl CobDeckApp {
                     }
                     GitOperation::Rebase => cob_gitcmd::rebase_continue(&remote.root),
                     GitOperation::CherryPick => cob_gitcmd::cherry_pick_continue(&remote.root),
+                    GitOperation::Revert => cob_gitcmd::revert_continue(&remote.root),
                 };
                 self.remote_git_run(remote_shell(&command), cx);
             }
@@ -2374,6 +2386,7 @@ impl CobDeckApp {
             GitOperation::Merge => repo.merge_continue(),
             GitOperation::Rebase => repo.rebase_continue(),
             GitOperation::CherryPick => repo.cherry_pick_continue(),
+            GitOperation::Revert => repo.revert_continue(),
             GitOperation::None => repo.merge_continue(),
         };
         match result {
@@ -2616,6 +2629,28 @@ impl CobDeckApp {
     }
 }
 
+/// Expand a selection with the source path of every rename it contains.
+/// Staging or unstaging only the new path leaves the old index entry behind.
+fn with_rename_sources(status: &GitStatus, paths: &[String]) -> Vec<String> {
+    let mut expanded: Vec<String> = Vec::with_capacity(paths.len());
+    for path in paths {
+        if !expanded.iter().any(|existing| existing == path) {
+            expanded.push(path.clone());
+        }
+        if let Some(orig) = status
+            .files
+            .iter()
+            .find(|file| &file.path == path)
+            .and_then(|file| file.orig_path.as_ref())
+        {
+            if !expanded.iter().any(|existing| existing == orig) {
+                expanded.push(orig.clone());
+            }
+        }
+    }
+    expanded
+}
+
 /// Render a shared Git command for the remote POSIX shell.
 fn remote_shell(command: &GitCommand) -> String {
     command.shell(shq)
@@ -2678,6 +2713,34 @@ mod tests {
 
     fn options() -> cob_git::CommitOptions {
         cob_git::CommitOptions::default()
+    }
+
+    #[test]
+    fn staging_a_rename_includes_the_old_path() {
+        let status = GitStatus {
+            is_repo: true,
+            root: std::path::PathBuf::new(),
+            branch: "main".into(),
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            operation: GitOperation::None,
+            files: vec![GitFile {
+                path: "new.txt".into(),
+                orig_path: Some("old.txt".into()),
+                index: 'R',
+                worktree: '.',
+                staged: true,
+                unstaged: false,
+                kind: "renamed".into(),
+                label: "R".into(),
+            }],
+            error: None,
+        };
+        assert_eq!(
+            with_rename_sources(&status, &["new.txt".to_string()]),
+            vec!["new.txt".to_string(), "old.txt".to_string()]
+        );
     }
 
     #[test]

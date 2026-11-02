@@ -529,6 +529,12 @@ pub fn cherry_pick_continue(root: &str) -> GitCommand {
         .literal("--continue")
 }
 
+pub fn revert_continue(root: &str) -> GitCommand {
+    GitCommand::new(root)
+        .literal("revert")
+        .literal("--continue")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

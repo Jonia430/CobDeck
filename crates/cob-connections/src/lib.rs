@@ -467,7 +467,7 @@ impl SavedSessions {
         }
 
         let id = format!("s{}", self.next_id);
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         self.sessions.push(SavedSession {
             id: id.clone(),
             user: user.to_string(),
@@ -577,7 +577,7 @@ impl SavedSessions {
                     .filter_map(|suffix| suffix.parse::<u64>().ok())
                     .max()
                     .unwrap_or(0);
-                store.next_id = store.next_id.max(max_id + 1);
+                store.next_id = store.next_id.max(max_id.saturating_add(1));
                 store.version = SESSIONS_VERSION;
                 store
             }
@@ -741,6 +741,21 @@ mod tests {
         let loaded = RecentStore::load_or_default(&path);
         assert_eq!(loaded.entries(), store.entries());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_exhausted_id_counter_does_not_panic() {
+        let mut store = SavedSessions::default();
+        store.next_id = u64::MAX;
+        let id = store.upsert(
+            "host",
+            22,
+            "user",
+            true,
+            None,
+            SavedAuth::Password { secret: None },
+        );
+        assert_eq!(id, format!("s{}", u64::MAX));
     }
 
     #[test]

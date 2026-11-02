@@ -822,7 +822,9 @@ pub fn normalize_rel(path: &str) -> Result<String, RemoteFsError> {
     if path.contains('\0') {
         return Err(RemoteFsError::BadPath(path.to_string()));
     }
-    let text = path.replace('\\', "/");
+    // Remote paths are POSIX: a backslash is a legal file-name byte, not a
+    // separator. Rewriting it made such a file unreachable.
+    let text = path.to_string();
     if text.starts_with('/') {
         return Err(RemoteFsError::BadPath(path.to_string()));
     }
@@ -957,7 +959,8 @@ mod tests {
     #[test]
     fn normalizes_remote_paths() {
         assert_eq!(normalize_rel("src/main.rs").unwrap(), "src/main.rs");
-        assert_eq!(normalize_rel("src\\main.rs").unwrap(), "src/main.rs");
+        // A backslash is a legal POSIX file-name character and stays as is.
+        assert_eq!(normalize_rel("src\\main.rs").unwrap(), "src\\main.rs");
         assert_eq!(normalize_rel("./src//main.rs").unwrap(), "src/main.rs");
         assert!(normalize_rel("../etc").is_err());
         assert!(normalize_rel("/etc/passwd").is_err());

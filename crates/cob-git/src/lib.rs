@@ -155,6 +155,7 @@ pub enum GitOperation {
     Merge,
     Rebase,
     CherryPick,
+    Revert,
 }
 
 impl GitOperation {
@@ -168,6 +169,7 @@ impl GitOperation {
             Self::Merge => "merge",
             Self::Rebase => "rebase",
             Self::CherryPick => "cherry-pick",
+            Self::Revert => "revert",
         }
     }
 }
@@ -1298,6 +1300,8 @@ impl GitRepo {
             GitOperation::Rebase
         } else if git_dir.join("CHERRY_PICK_HEAD").is_file() {
             GitOperation::CherryPick
+        } else if git_dir.join("REVERT_HEAD").is_file() {
+            GitOperation::Revert
         } else {
             GitOperation::None
         }
@@ -1779,6 +1783,11 @@ impl GitRepo {
     pub fn cherry_pick_continue(&self) -> Result<String, GitError> {
         let root = self.root.to_string_lossy();
         self.run_command(&cob_gitcmd::cherry_pick_continue(&root))
+    }
+
+    pub fn revert_continue(&self) -> Result<String, GitError> {
+        let root = self.root.to_string_lossy();
+        self.run_command(&cob_gitcmd::revert_continue(&root))
     }
 
     pub fn stash_list(&self) -> Result<Vec<GitStash>, GitError> {
@@ -3379,6 +3388,17 @@ mod tests {
         assert_eq!(paths, vec!["a.txt"]);
         let diff = repo.file_diff("a.txt", None, false).unwrap();
         assert_eq!(diff.new_lines, vec!["one".to_string(), "two".to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_in_progress_revert_is_detected() {
+        let Some((dir, repo)) = temp_repo("revert-head") else {
+            return;
+        };
+        std::fs::write(dir.join(".git/REVERT_HEAD"), "0".repeat(40)).unwrap();
+        assert_eq!(repo.operation(), GitOperation::Revert);
+        assert_eq!(repo.operation().label(), "revert");
         let _ = std::fs::remove_dir_all(dir);
     }
 

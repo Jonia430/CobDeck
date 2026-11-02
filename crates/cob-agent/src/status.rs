@@ -802,6 +802,18 @@ impl OscScanner {
     }
 }
 
+/// Task text from an integration report. Control characters are stripped:
+/// terminal output must not be able to inject newlines or escape sequences
+/// into the sidebar or the status label.
+fn clean_task(value: &str) -> Option<String> {
+    let text: String = value
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(160)
+        .collect();
+    (!text.trim().is_empty()).then_some(text)
+}
+
 fn parse_osc(payload: &str) -> Option<OscEvent> {
     let (code, rest) = payload.split_once(';').unwrap_or((payload, ""));
     match code {
@@ -820,10 +832,9 @@ fn parse_osc(payload: &str) -> Option<OscEvent> {
             let value: serde_json::Value = match serde_json::from_str(rest) {
                 Ok(value) => value,
                 Err(_) => {
-                    let text = rest.trim();
-                    return (!text.is_empty()).then(|| OscEvent::State {
+                    return clean_task(rest).map(|task| OscEvent::State {
                         state: None,
-                        task: Some(text.chars().take(160).collect()),
+                        task: Some(task),
                     });
                 }
             };
@@ -836,8 +847,7 @@ fn parse_osc(payload: &str) -> Option<OscEvent> {
                 .get("task")
                 .or_else(|| value.get("label"))
                 .and_then(|value| value.as_str())
-                .filter(|value| !value.trim().is_empty())
-                .map(|value| value.chars().take(160).collect());
+                .and_then(clean_task);
             Some(OscEvent::State { state, task })
         }
         "133" => {
@@ -1185,6 +1195,16 @@ mod tests {
         let meta = tracker.snapshot();
         assert_eq!(meta.status, SessionStatus::Thinking);
         assert_eq!(meta.task.as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn osc7501_task_drops_control_characters() {
+        let mut tracker = StatusTracker::new("agent", 0);
+        tracker.feed(
+            b"\x1b]7501;{\"state\":\"working\",\"task\":\"a\\u0007b\\nc\"}\x1b\\",
+            100,
+        );
+        assert_eq!(tracker.snapshot().task.as_deref(), Some("abc"));
     }
 
     #[test]
