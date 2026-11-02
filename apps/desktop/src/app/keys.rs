@@ -395,16 +395,7 @@ impl CobDeckApp {
             return;
         }
 
-        if self.editor_fullscreen
-            && key == "escape"
-            && !self.palette_open
-            && !self.show_settings
-            && !self.show_ssh
-            && !self.show_ssh_picker
-            && self.rename.is_none()
-            && self.workspace_input.is_none()
-            && self.file_dialog.is_none()
-        {
+        if self.editor_fullscreen && key == "escape" && !self.modal_is_open() {
             self.editor_fullscreen = false;
             self.focus_editor_pending = true;
             cx.stop_propagation();

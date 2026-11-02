@@ -27,9 +27,9 @@ impl CobDeckApp {
             .collect();
         for explorer in [&mut self.file_tree.explorer, &mut self.remote_tree.explorer] {
             explorer.set_sort(sort);
-            explorer.show_hidden = show_hidden;
-            explorer.nesting = nesting.clone();
-            explorer.badges = badges.clone();
+            explorer.set_show_hidden(show_hidden);
+            explorer.set_nesting(nesting.clone());
+            explorer.set_badges(badges.clone());
         }
     }
 
@@ -116,7 +116,7 @@ impl CobDeckApp {
             };
             self.apply_explorer_settings();
             self.reload_remote_tree(cx);
-        } else if self.remote_tree.explorer.nodes.is_empty()
+        } else if self.remote_tree.explorer.is_empty()
             && !self.remote_tree.loading
             && self.remote_tree.error.is_none()
         {
@@ -128,7 +128,7 @@ impl CobDeckApp {
         let Some(fs) = self.active_remote() else {
             return;
         };
-        let show_hidden = self.remote_tree.explorer.show_hidden;
+        let show_hidden = self.remote_tree.explorer.show_hidden();
         self.remote_tree.generation += 1;
         let generation = self.remote_tree.generation;
         self.remote_tree.loading = true;
@@ -189,7 +189,7 @@ impl CobDeckApp {
         let Some(fs) = self.active_remote() else {
             return;
         };
-        let show_hidden = self.remote_tree.explorer.show_hidden;
+        let show_hidden = self.remote_tree.explorer.show_hidden();
         let generation = self.remote_tree.generation;
         let path_owned = path.to_string();
         let path_for_update = path.to_string();
@@ -556,7 +556,7 @@ impl CobDeckApp {
             self.file_tree.error = Some("No workspace root available.".to_string());
             return;
         };
-        let show_hidden = self.file_tree.explorer.show_hidden;
+        let show_hidden = self.file_tree.explorer.show_hidden();
         match fs.list("", show_hidden) {
             Ok(listing) => {
                 let nodes = listing.entries.into_iter().map(explorer_node).collect();
@@ -577,7 +577,7 @@ impl CobDeckApp {
         let Some(fs) = self.fs.as_ref() else {
             return;
         };
-        let show_hidden = self.file_tree.explorer.show_hidden;
+        let show_hidden = self.file_tree.explorer.show_hidden();
         let parts: Vec<&str> = path.split('/').collect();
         let mut parent = String::new();
         for part in parts.iter().take(parts.len().saturating_sub(1)) {
@@ -605,7 +605,7 @@ impl CobDeckApp {
         let Some(fs) = self.fs.as_ref() else {
             return;
         };
-        let show_hidden = self.file_tree.explorer.show_hidden;
+        let show_hidden = self.file_tree.explorer.show_hidden();
         let Some(node) = self.file_tree.explorer.find(path) else {
             return;
         };
@@ -839,7 +839,7 @@ impl CobDeckApp {
         let Some(fs) = self.fs.as_ref() else {
             return;
         };
-        let show_hidden = self.file_tree.explorer.show_hidden;
+        let show_hidden = self.file_tree.explorer.show_hidden();
         let loaded = self
             .file_tree
             .explorer
@@ -915,12 +915,9 @@ impl CobDeckApp {
     /// pastes at the workspace root.
     pub(super) fn paste_target_from_selection(&self, remote: bool) -> Option<String> {
         let explorer = self.explorer_for(remote);
-        if explorer.selection.len() != 1 {
-            return None;
-        }
-        let path = explorer.selection.iter().next()?;
+        let path = explorer.single_selection()?;
         if explorer.find(path).is_some_and(ExplorerNode::is_dir) {
-            Some(path.clone())
+            Some(path.to_string())
         } else {
             Some(parent_path(path))
         }
@@ -1844,7 +1841,7 @@ impl CobDeckApp {
         let Some(fs) = self.active_remote() else {
             return;
         };
-        let show_hidden = self.remote_tree.explorer.show_hidden;
+        let show_hidden = self.remote_tree.explorer.show_hidden();
         let generation = self.remote_tree.generation;
         let dir = dir.to_string();
         let dir_for_task = dir.clone();

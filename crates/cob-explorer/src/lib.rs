@@ -163,20 +163,20 @@ pub struct VisibleRow {
 
 #[derive(Clone, Debug)]
 pub struct ExplorerState {
-    pub nodes: Vec<ExplorerNode>,
-    pub selection: BTreeSet<String>,
+    nodes: Vec<ExplorerNode>,
+    selection: BTreeSet<String>,
     /// The path a shift-click range starts from.
-    pub anchor: Option<String>,
-    pub sort: SortOrder,
-    pub filter: String,
-    pub show_hidden: bool,
+    anchor: Option<String>,
+    sort: SortOrder,
+    filter: String,
+    show_hidden: bool,
     /// `explorer.fileNesting.*`, compiled once when settings change.
-    pub nesting: NestingConfig,
+    nesting: NestingConfig,
     /// Nested groups the user collapsed. Kept as an override so toggling
     /// `fileNesting.expand` re-opens the groups that were never touched.
-    pub nested_collapsed: BTreeSet<String>,
+    nested_collapsed: BTreeSet<String>,
     /// `explorer.badges`, compiled once when settings change.
-    pub badges: Vec<BadgeRule>,
+    badges: Vec<BadgeRule>,
 }
 
 impl Default for ExplorerState {
@@ -211,12 +211,38 @@ impl ExplorerState {
         sort_nodes(&mut self.nodes, sort);
     }
 
-    pub fn find(&self, path: &str) -> Option<&ExplorerNode> {
-        find_node(&self.nodes, path)
+    /// Root nodes, already sorted. Read-only: every mutation goes through the
+    /// methods below so sorting and selection pruning cannot be skipped.
+    pub fn nodes(&self) -> &[ExplorerNode] {
+        &self.nodes
     }
 
-    pub fn find_mut(&mut self, path: &str) -> Option<&mut ExplorerNode> {
-        find_node_mut(&mut self.nodes, path)
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn show_hidden(&self) -> bool {
+        self.show_hidden
+    }
+
+    pub fn set_show_hidden(&mut self, show_hidden: bool) {
+        self.show_hidden = show_hidden;
+    }
+
+    pub fn set_filter(&mut self, filter: impl Into<String>) {
+        self.filter = filter.into();
+    }
+
+    pub fn set_nesting(&mut self, nesting: NestingConfig) {
+        self.nesting = nesting;
+    }
+
+    pub fn set_badges(&mut self, badges: Vec<BadgeRule>) {
+        self.badges = badges;
+    }
+
+    pub fn find(&self, path: &str) -> Option<&ExplorerNode> {
+        find_node(&self.nodes, path)
     }
 
     /// Replace a directory's children after a successful listing. The directory
@@ -540,6 +566,15 @@ impl ExplorerState {
 
     pub fn selected_count(&self) -> usize {
         self.selection.len()
+    }
+
+    /// The selected path when exactly one row is selected. Rename/delete
+    /// dialogs require a single target; multi-selection is handled elsewhere.
+    pub fn single_selection(&self) -> Option<&str> {
+        if self.selection.len() != 1 {
+            return None;
+        }
+        self.selection.iter().next().map(String::as_str)
     }
 
     pub fn anchor_path(&self) -> Option<&str> {
@@ -1102,6 +1137,7 @@ mod tests {
         state.toggle_selection("a");
         assert!(!state.is_selected("a"));
         assert_eq!(state.selected_count(), 1);
+        assert_eq!(state.single_selection(), Some("b"));
 
         let ordered = vec![
             "a".to_string(),
@@ -1112,6 +1148,7 @@ mod tests {
         state.select_range(&ordered, "d", "b");
         assert_eq!(state.selected_paths(), vec!["b", "c", "d"]);
         assert_eq!(state.anchor_path(), Some("b"));
+        assert_eq!(state.single_selection(), None);
     }
 
     #[test]

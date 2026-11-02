@@ -1,0 +1,571 @@
+//! Editor tab, diff-view and quick-diff models.
+//!
+//! These types used to live in `app.rs`; the shell only wires them. They stay
+//! child-module items so `app/editor.rs` and the shell share one definition.
+
+use super::*;
+
+/// Open side-by-side diff tab state. Shared behind an `Rc<RefCell<_>>` so the
+/// row callbacks can reopen it and a rebuilt view replaces it wholesale.
+pub(super) struct DiffView {
+    pub(super) diff: FileDiff,
+    /// Original path for renames, used when reloading after a revert.
+    pub(super) orig_path: Option<String>,
+    pub(super) remote: Option<RemoteGit>,
+    /// Repository root this diff belongs to, so a status refresh for another
+    /// workspace cannot close an unrelated tab.
+    pub(super) repo_root: PathBuf,
+    /// Gap indices (the unchanged region after hunk N) that the user expanded.
+    pub(super) expanded_gaps: HashSet<usize>,
+    /// Bumped whenever `diff` or `expanded_gaps` changes. The flattened row
+    /// list is cached against it, because walking every hunk on every frame
+    /// was O(diff rows) per repaint.
+    pub(super) rows_revision: u64,
+    pub(super) current_hunk: Option<usize>,
+    pub(super) error: Option<String>,
+    pub(super) busy: bool,
+    /// Working-tree text the current rows were computed from. Edits update the
+    /// rows only after the autosave debounce.
+    pub(super) working_text: String,
+}
+
+/// Flattened rows of the diff being painted, keyed by the view and its
+/// `rows_revision`.
+///
+/// The view itself is kept so a freshly allocated `Rc` can never be mistaken
+/// for the cached one; closing the diff tab drops the whole entry.
+pub(super) type DiffRowsCache =
+    RefCell<Option<(Rc<RefCell<DiffView>>, u64, Rc<Vec<editor::DiffListRow>>)>>;
+
+/// The last hunk revert in a diff tab, kept so it can be undone. A revert
+/// reloads the diff and replaces its `DiffView`, so this record cannot live
+/// inside the view; it is matched by path and side instead.
+pub(super) struct DiffRevertUndo {
+    pub(super) path: String,
+    pub(super) staged: bool,
+    /// Forward patch for the reverted hunk: applying it restores the change.
+    pub(super) patch: String,
+    /// Remote repository when the revert ran over SSH.
+    pub(super) remote: Option<RemoteGit>,
+}
+
+impl DiffRevertUndo {
+    pub(super) fn matches(&self, path: &str, staged: bool) -> bool {
+        self.path == path && self.staged == staged
+    }
+}
+
+/// Editable working-tree side of an unstaged diff.
+pub(super) struct DiffWorkingFile {
+    pub(super) text: String,
+    pub(super) save_path: String,
+    pub(super) abs_path: PathBuf,
+    pub(super) etag: String,
+    pub(super) mtime: u64,
+    pub(super) size: u64,
+    /// The file's real encoding and line ending. A diff tab saves back into
+    /// the working tree, so it must not rewrite the whole file as UTF-8/LF.
+    pub(super) encoding: TextEncoding,
+    pub(super) eol: LineEnding,
+    pub(super) remote: Option<RemoteFs>,
+}
+
+/// An on-disk change that arrived while the buffer was dirty. The user decides
+/// whether to reload, keep the buffer, or compare.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum QuickDiffKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct QuickDiffMark {
+    pub(super) line: usize,
+    pub(super) kind: QuickDiffKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExternalChange {
+    pub(super) mtime: u64,
+    pub(super) size: u64,
+    pub(super) deleted: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct OpenFile {
+    /// Stable identity for this tab. A remote save completes after the tab may
+    /// have been closed or the same path reopened, so results are matched by
+    /// id instead of by path.
+    pub(super) id: u64,
+    pub(super) path: String,
+    pub(super) abs_path: PathBuf,
+    pub(super) text: String,
+    pub(super) original: String,
+    /// Dominant line ending of the file. The in-memory buffer always uses
+    /// `\n`; this is applied when saving.
+    pub(super) eol: LineEnding,
+    pub(super) encoding: TextEncoding,
+    pub(super) etag: String,
+    pub(super) mtime: u64,
+    pub(super) size: u64,
+    pub(super) language: String,
+    pub(super) binary: bool,
+    pub(super) image: bool,
+    /// Why the image viewer must not decode this tab (`image_info`). `None`
+    /// means previews are allowed.
+    pub(super) image_limit: Option<image_info::ImageLimit>,
+    pub(super) truncated: bool,
+    pub(super) read_only: bool,
+    pub(super) cursor: usize,
+    /// Byte offset where the current selection started. `None` means only a
+    /// caret is active; the selection is `min(anchor, cursor)..max(anchor, cursor)`.
+    pub(super) selection_anchor: Option<usize>,
+    pub(super) error: Option<String>,
+    pub(super) conflict: Option<ConflictState>,
+    pub(super) remote: Option<RemoteFs>,
+    pub(super) undo: Vec<(String, usize)>,
+    pub(super) redo: Vec<(String, usize)>,
+    /// Bumped on every buffer mutation so the find bar knows its cached matches
+    /// are stale.
+    pub(super) version: u64,
+    /// Markdown tabs can be shown as rendered prose instead of plain text.
+    pub(super) preview: bool,
+    /// A preview tab is replaced by the next single-click open and pinned on
+    /// double-click or when it becomes dirty.
+    pub(super) tab_preview: bool,
+    /// A clean file changed outside the editor. `None` means no conflict.
+    pub(super) external_change: Option<ExternalChange>,
+    /// The file no longer exists on disk.
+    pub(super) orphan: bool,
+    /// Image files only. `None` means "fit the image to the viewer", `Some`
+    /// keeps an absolute scale (1.0 = one image pixel per logical pixel) while
+    /// the window is resized. Kept per tab so switching files does not reset
+    /// an inspection zoom.
+    pub(super) image_zoom: Option<f32>,
+    /// Pan offset of the image centre from the viewer centre, in logical px.
+    pub(super) image_pan: Point<Pixels>,
+    /// Side-by-side Git diff. Present only for changed-file tabs, never for
+    /// regular files or the read-only unified commit view.
+    pub(super) diff: Option<Rc<RefCell<DiffView>>>,
+    /// Workspace-relative path used when saving a diff tab's editable right
+    /// side. `OpenFile::path` is a diff label, not a filesystem path.
+    pub(super) save_path: Option<String>,
+    /// A remote save is in flight; the new bytes are not on the server yet.
+    pub(super) saving: bool,
+    /// The user asked to close the tab while `saving`; the tab closes once the
+    /// write lands, and stays open (with the buffer intact) if it fails.
+    pub(super) close_after_save: bool,
+}
+
+/// Identity source for new editor tabs.
+static NEXT_OPEN_FILE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(super) fn next_open_file_id() -> u64 {
+    NEXT_OPEN_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Display label for an editor tab. Diff tabs carry a generated path prefix,
+/// so only the file name and a diff marker are shown.
+pub(super) fn editor_tab_label(file: &OpenFile) -> String {
+    if let Some(rest) = file.path.strip_prefix("diff (staged): ") {
+        format!(
+            "{} · staged diff",
+            rest.rsplit(['/', '\\']).next().unwrap_or(rest)
+        )
+    } else if let Some(rest) = file.path.strip_prefix("diff: ") {
+        format!("{} · diff", rest.rsplit(['/', '\\']).next().unwrap_or(rest))
+    } else {
+        file.path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&file.path)
+            .to_string()
+    }
+}
+
+impl OpenFile {
+    /// Ordered selection range, or `None` when only a caret is active.
+    pub(super) fn selection_range(&self) -> Option<Range<usize>> {
+        let anchor = self.selection_anchor?;
+        let start = anchor.min(self.cursor);
+        let end = anchor.max(self.cursor);
+        (start < end).then_some(start..end)
+    }
+
+    pub(super) fn from_content(content: FileContent) -> Self {
+        let image_limit = if content.image {
+            image_info::limit_for_path(&content.abs_path)
+        } else {
+            None
+        };
+        Self {
+            id: next_open_file_id(),
+            path: content.path,
+            abs_path: content.abs_path,
+            original: content.text.clone(),
+            text: content.text,
+            eol: content.eol,
+            encoding: content.encoding,
+            etag: content.etag,
+            mtime: content.mtime,
+            size: content.size,
+            language: content.language,
+            binary: content.binary,
+            image: content.image,
+            image_limit,
+            truncated: content.truncated,
+            read_only: false,
+            cursor: 0,
+            selection_anchor: None,
+            error: None,
+            conflict: None,
+            remote: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            version: 0,
+            preview: false,
+            tab_preview: false,
+            external_change: None,
+            orphan: false,
+            image_zoom: None,
+            image_pan: Point::default(),
+            diff: None,
+            save_path: None,
+            saving: false,
+            close_after_save: false,
+        }
+    }
+
+    pub(super) fn from_remote(content: RemoteFile, fs: RemoteFs) -> Self {
+        let language = cob_fs::language_for(
+            std::path::Path::new(&content.path)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or(""),
+        )
+        .to_string();
+        let mut abs_path = PathBuf::from(&content.abs_path);
+        let mut image = content.image;
+        if image && !content.bytes.is_empty() {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            content.path.hash(&mut hasher);
+            content.size.hash(&mut hasher);
+            let extension = std::path::Path::new(&content.path)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .filter(|extension| extension.chars().all(|ch| ch.is_ascii_alphanumeric()))
+                .unwrap_or("img");
+            let cache = crate::image_cache::dir();
+            let _ = std::fs::create_dir_all(&cache);
+            let cached = cache.join(format!("{}.{extension}", hasher.finish()));
+            if std::fs::write(&cached, &content.bytes).is_ok() {
+                abs_path = cached;
+            } else {
+                image = false;
+            }
+        }
+        let image_limit = if image {
+            image_info::limit_for_bytes(&content.bytes)
+        } else {
+            None
+        };
+        Self {
+            id: next_open_file_id(),
+            path: content.path,
+            abs_path,
+            original: content.text.clone(),
+            text: content.text,
+            eol: content.eol,
+            encoding: content.encoding,
+            etag: content.etag.clone(),
+            mtime: content.mtime,
+            size: content.size,
+            language,
+            binary: content.binary,
+            image,
+            image_limit,
+            truncated: content.truncated,
+            read_only: false,
+            cursor: 0,
+            selection_anchor: None,
+            error: None,
+            conflict: None,
+            remote: Some(fs),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            version: 0,
+            preview: false,
+            tab_preview: false,
+            external_change: None,
+            orphan: false,
+            image_zoom: None,
+            image_pan: Point::default(),
+            diff: None,
+            save_path: None,
+            saving: false,
+            close_after_save: false,
+        }
+    }
+
+    pub(super) fn from_diff(path: &str, diff: cob_git::GitDiff) -> Self {
+        Self {
+            id: next_open_file_id(),
+            path: if diff.staged {
+                format!("diff (staged): {path}")
+            } else {
+                format!("diff: {path}")
+            },
+            abs_path: PathBuf::new(),
+            original: diff.text.clone(),
+            text: diff.text,
+            eol: LineEnding::Lf,
+            encoding: TextEncoding::Utf8,
+            etag: String::new(),
+            mtime: 0,
+            size: 0,
+            language: "diff".to_string(),
+            binary: false,
+            image: false,
+            image_limit: None,
+            truncated: diff.truncated,
+            read_only: true,
+            cursor: 0,
+            selection_anchor: None,
+            error: None,
+            conflict: None,
+            remote: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            version: 0,
+            preview: false,
+            tab_preview: false,
+            external_change: None,
+            orphan: false,
+            image_zoom: None,
+            image_pan: Point::default(),
+            diff: None,
+            save_path: None,
+            saving: false,
+            close_after_save: false,
+        }
+    }
+
+    pub(super) fn from_file_diff(
+        diff: FileDiff,
+        orig_path: Option<String>,
+        remote: Option<RemoteGit>,
+        repo_root: PathBuf,
+        working: Option<DiffWorkingFile>,
+    ) -> Self {
+        let path = if diff.staged {
+            format!("diff (staged): {}", diff.path)
+        } else {
+            format!("diff: {}", diff.path)
+        };
+        let editable = working.is_some();
+        let current_hunk = (!diff.hunks.is_empty()).then_some(0);
+        let (
+            text,
+            original,
+            remote_fs,
+            save_path,
+            abs_path,
+            etag,
+            mtime,
+            size,
+            working_text,
+            encoding,
+            eol,
+        ) = match working {
+            Some(working) => {
+                let size = working.size.max(working.text.len() as u64);
+                let working_text = working.text.clone();
+                let original = working.text.clone();
+                (
+                    working.text,
+                    original,
+                    working.remote,
+                    Some(working.save_path),
+                    working.abs_path,
+                    working.etag,
+                    working.mtime,
+                    size,
+                    working_text,
+                    working.encoding,
+                    working.eol,
+                )
+            }
+            None => (
+                String::new(),
+                String::new(),
+                None,
+                None,
+                PathBuf::new(),
+                String::new(),
+                0,
+                0,
+                String::new(),
+                TextEncoding::Utf8,
+                LineEnding::Lf,
+            ),
+        };
+        Self {
+            id: next_open_file_id(),
+            path,
+            abs_path,
+            original,
+            text,
+            eol,
+            encoding,
+            etag,
+            mtime,
+            size,
+            language: "diff".to_string(),
+            binary: !editable && diff.binary,
+            image: false,
+            image_limit: None,
+            truncated: diff.truncated,
+            read_only: !editable,
+            cursor: 0,
+            selection_anchor: None,
+            error: None,
+            conflict: None,
+            remote: remote_fs,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            version: 0,
+            preview: false,
+            tab_preview: false,
+            external_change: None,
+            orphan: false,
+            image_zoom: None,
+            image_pan: Point::default(),
+            diff: Some(Rc::new(RefCell::new(DiffView {
+                diff,
+                orig_path,
+                remote,
+                repo_root,
+                expanded_gaps: HashSet::new(),
+                rows_revision: 0,
+                current_hunk,
+                error: None,
+                busy: false,
+                working_text,
+            }))),
+            save_path,
+            saving: false,
+            close_after_save: false,
+        }
+    }
+
+    pub(super) fn dirty(&self) -> bool {
+        self.text != self.original
+    }
+
+    pub(super) fn cursor_line_column(&self) -> (usize, usize) {
+        let clamped = editor_floor_char_boundary(&self.text, self.cursor);
+        let before = &self.text[..clamped];
+        let line = before.matches('\n').count();
+        let column = before
+            .rsplit('\n')
+            .next()
+            .map(str::chars)
+            .map(Iterator::count)
+            .unwrap_or(0);
+        (line, column)
+    }
+}
+
+/// Which editor tabs a close action removes, relative to the tab it was
+/// invoked from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EditorCloseScope {
+    This,
+    Others,
+    Right,
+    Left,
+    /// Every tab without unsaved changes.
+    Saved,
+    All,
+}
+
+/// Reconstruct the working-tree text represented by a diff. The editor works
+/// on LF text just like the normal file editor does.
+pub(super) fn diff_working_text(diff: &FileDiff) -> String {
+    let mut text = diff.new_lines.join("\n");
+    if diff.new_ends_with_newline {
+        text.push('\n');
+    }
+    text
+}
+
+pub(super) fn local_diff_working(diff: &FileDiff, fs: &LocalFs) -> Option<DiffWorkingFile> {
+    if diff.staged || !diff.new_exists || diff.binary || diff.truncated {
+        return None;
+    }
+    let text = diff_working_text(diff);
+    let content = fs.read_file(&diff.path).ok()?;
+    let size = content.size.max(text.len() as u64);
+    Some(DiffWorkingFile {
+        text,
+        save_path: diff.path.clone(),
+        abs_path: fs.root().join(&diff.path),
+        etag: content.etag,
+        mtime: content.mtime,
+        size,
+        encoding: content.encoding,
+        eol: content.eol,
+        remote: None,
+    })
+}
+
+/// What the diff loader learned about the remote file while reading it, so a
+/// save can use the same encoding, line ending and precondition the editor
+/// would.
+pub(super) struct RemoteWorkingMeta {
+    pub(super) encoding: TextEncoding,
+    pub(super) eol: LineEnding,
+    pub(super) etag: String,
+    pub(super) mtime: u64,
+    pub(super) size: u64,
+}
+
+pub(super) fn remote_diff_working(
+    diff: &FileDiff,
+    fs: &RemoteFs,
+    meta: RemoteWorkingMeta,
+) -> Option<DiffWorkingFile> {
+    if diff.staged || !diff.new_exists || diff.binary || diff.truncated {
+        return None;
+    }
+    let text = diff_working_text(diff);
+    let size = meta.size.max(text.len() as u64);
+    Some(DiffWorkingFile {
+        text,
+        save_path: diff.path.clone(),
+        abs_path: PathBuf::new(),
+        etag: meta.etag,
+        mtime: meta.mtime,
+        size,
+        encoding: meta.encoding,
+        eol: meta.eol,
+        remote: Some(fs.clone()),
+    })
+}
+
+/// Path an editor tab writes to. A diff tab's `path` is a display label
+/// ("diff: …"); the real file lives in `save_path`.
+pub(super) fn editor_file_path(editor: &OpenFile) -> &str {
+    editor.save_path.as_deref().unwrap_or(&editor.path)
+}
+
+/// Rebuild a diff tab's display label after its file path changed.
+pub(super) fn diff_tab_label(path: &str, staged: bool) -> String {
+    if staged {
+        format!("diff (staged): {path}")
+    } else {
+        format!("diff: {path}")
+    }
+}

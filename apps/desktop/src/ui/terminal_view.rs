@@ -4,7 +4,6 @@
 use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use cob_agent::SessionMeta;
 use cob_session::{SessionEvent, SessionHandle};
 use cob_term::{Frame, Key, Modifiers, MouseKind, Palette, encode_key, encode_mouse, encode_paste};
 use gpui::prelude::*;
@@ -30,7 +29,6 @@ pub struct TerminalView {
     last_size: Arc<Mutex<(u16, u16)>>,
     pub exit: Option<Option<i32>>,
     pub error: Option<String>,
-    pub meta: SessionMeta,
     pub selection: Option<Selection>,
     selecting: bool,
     /// The click only focused an inactive pane; it must not also move the
@@ -65,7 +63,6 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        let meta = session.meta();
 
         let frames = session.frames().clone();
         let wake = session.wake().clone();
@@ -95,8 +92,9 @@ impl TerminalView {
                         SessionEvent::Clipboard(text) => {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
                         }
-                        SessionEvent::Meta(meta) => this.meta = meta,
-                        SessionEvent::Title(_) | SessionEvent::Bell => {}
+                        // Metadata lives in the handle's mutex; the event only
+                        // wakes the view so it repaints with the new snapshot.
+                        SessionEvent::Meta | SessionEvent::Bell => {}
                     }
                     cx.notify();
                 });
@@ -115,7 +113,6 @@ impl TerminalView {
             last_size: Arc::new(Mutex::new((0, 0))),
             exit: None,
             error: None,
-            meta,
             selection: None,
             selecting: false,
             suppress_click_move: false,
@@ -362,7 +359,7 @@ impl TerminalView {
             .frame
             .as_ref()
             .is_some_and(|frame| frame.modes.alternate_screen);
-        ctrl_v_is_paste(alternate, self.meta.agent.is_some())
+        ctrl_v_is_paste(alternate, self.session.meta().agent.is_some())
     }
 
     fn paste_clipboard(&self, cx: &mut Context<Self>) {

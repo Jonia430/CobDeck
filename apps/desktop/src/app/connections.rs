@@ -32,11 +32,11 @@ pub(crate) struct Connections {
 impl Connections {
     pub(crate) fn load(state_path: &Path) -> Self {
         Self {
-            recent: RecentStore::load_or_default(&state_path.with_file_name("recents.json")),
-            saved: SavedSessions::load_or_default(&state_path.with_file_name("ssh-sessions.json")),
+            recent: RecentStore::load_or_default(&crate::storage::recents(state_path)),
+            saved: SavedSessions::load_or_default(&crate::storage::ssh_sessions(state_path)),
             sorted: RefCell::new(None),
-            recent_path: state_path.with_file_name("recents.json"),
-            saved_path: state_path.with_file_name("ssh-sessions.json"),
+            recent_path: crate::storage::recents(state_path),
+            saved_path: crate::storage::ssh_sessions(state_path),
         }
     }
 
@@ -734,7 +734,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir.join("state.json")
+        crate::storage::state(&dir)
     }
 
     fn config(host: &str) -> SshConfig {

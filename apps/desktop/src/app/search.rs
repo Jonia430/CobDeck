@@ -100,7 +100,7 @@ impl CobDeckApp {
         let mut include = self.settings.search.include.clone();
         include.extend(split(self.file_search.include.read(cx).value().to_string()));
         SearchOptions {
-            hidden: self.file_tree.explorer.show_hidden,
+            hidden: self.file_tree.explorer.show_hidden(),
             limit: self.file_search.max_results,
             timeout_ms: 4000,
             max_files: 20_000,

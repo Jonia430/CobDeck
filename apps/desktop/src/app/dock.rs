@@ -151,7 +151,7 @@ impl CobDeckApp {
                             }),
                         )
                         .child(self.file_list_view(false, cx))
-                        .when(self.file_tree.explorer.nodes.is_empty(), |this| {
+                        .when(self.file_tree.explorer.is_empty(), |this| {
                             this.child(
                                 div()
                                     .p_3()

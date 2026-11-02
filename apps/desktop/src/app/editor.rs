@@ -8,6 +8,141 @@ use super::*;
 
 use cob_gitcmd::PathPlatform;
 
+/// Render a line split around its changed span, with the real characters
+/// intact. A whitespace-only span gets a minimum width so an added or removed
+/// space is still a visible block of stronger colour.
+fn diff_span_text(
+    text: &str,
+    highlight: Option<(Range<usize>, u32)>,
+    text_color: u32,
+) -> AnyElement {
+    let Some((range, color)) = highlight else {
+        return text.to_string().into_any_element();
+    };
+    let start = range.start.min(text.len());
+    let end = range.end.min(text.len()).max(start);
+    if start >= end {
+        return text.to_string().into_any_element();
+    }
+    let before = &text[..start];
+    let changed = &text[start..end];
+    let after = &text[end..];
+    let whitespace = changed.chars().all(char::is_whitespace);
+    div()
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .text_color(rgba(text_color))
+        .when(!before.is_empty(), |this| this.child(before.to_string()))
+        .child(
+            div()
+                .flex_shrink_0()
+                .h(px(16.0))
+                .flex()
+                .items_center()
+                .bg(rgba(color))
+                .when(whitespace, |this| this.min_w(px(8.0)))
+                .child(changed.to_string()),
+        )
+        .when(!after.is_empty(), |this| this.child(after.to_string()))
+        .into_any_element()
+}
+
+fn diff_cursor_text(text: &str, column: usize, color: u32) -> AnyElement {
+    let caret = text
+        .char_indices()
+        .nth(column)
+        .map(|(offset, _)| offset)
+        .unwrap_or(text.len());
+    div()
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .text_color(rgba(color))
+        .child(text[..caret].to_string())
+        .child(
+            div()
+                .w(px(2.0))
+                .h(px(15.0))
+                .flex_shrink_0()
+                .bg(rgba(theme::accent())),
+        )
+        .child(text[caret..].to_string())
+        .into_any_element()
+}
+
+fn diff_gutter(line: Option<usize>, changed: bool) -> AnyElement {
+    div()
+        .w(px(38.0))
+        .flex_shrink_0()
+        .pr_1()
+        .text_right()
+        .text_xs()
+        .text_color(rgba(if changed {
+            theme::text_secondary()
+        } else {
+            theme::dim()
+        }))
+        .child(line.map(|line| line.to_string()).unwrap_or_default())
+        .into_any_element()
+}
+
+fn diff_cell_text(text: Option<&String>, color: u32) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_xs()
+        .text_color(rgba(color))
+        .child(text.cloned().unwrap_or_default())
+        .into_any_element()
+}
+
+fn diff_context_row(
+    old_line: usize,
+    new_line: usize,
+    old_text: Option<&String>,
+    new_text: Option<&String>,
+) -> AnyElement {
+    div()
+        .flex()
+        .h(px(18.0))
+        .flex_shrink_0()
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .overflow_hidden()
+                .child(diff_gutter(Some(old_line), false))
+                .child(diff_cell_text(old_text, theme::text_secondary())),
+        )
+        .child(
+            div()
+                .w(px(24.0))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().w(px(1.0)).h_full().bg(rgba(theme::border_soft()))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .overflow_hidden()
+                .child(diff_gutter(Some(new_line), false))
+                .child(diff_cell_text(new_text, theme::text_secondary())),
+        )
+        .into_any_element()
+}
+
 /// Upper bound on rendered lines for the plain-text editor. The viewport only
 /// builds the visible slice, but the index is rebuilt from the whole buffer
 /// after every edit, so a pathological file needs a ceiling. Buffers above it

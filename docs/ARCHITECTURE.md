@@ -53,6 +53,8 @@ SSH task   ─►│                              │                       │
 - 每 8 ms 最多发布一帧；快速输出时中间帧被覆盖，最新帧始终完整。滚动也走同一条节流路径，不额外分配快照。
 - 输出队列是**有界**的（`FEED_CAPACITY` = 128 个 ≤64 KiB 的块）：actor 落后时读取线程阻塞在入队，反压顺着 PTY/SSH 回到程序本身，内存不会无界增长；字节仍然一个不丢（只是生产端变慢）。
 - 会话结束发布最后一帧并发送 `SessionEvent::Exited`；`finish` 是幂等的，正常退出后再走到循环尾部也不会重复发布或被记成 killed。
+- 会话元数据（标题、任务、状态）只存一份：`SessionHandle.meta` 互斥量里的 `SessionMeta`。`SessionEvent::Meta` 只是“已变化”通知，不携带快照；UI 收到后重新读 `SessionHandle::meta()`，不会落后于事件队列。
+- 会话标题同样只有 `SessionMeta::title` 一个来源，由 `cob-agent::StatusTracker` 解析 OSC 0/2；`Frame` 与 `Terminal` 都不再保存标题副本。
 - 主题切换通过 `SessionHandle::set_palette`（即 `Command::SetPalette`）进入 actor：颜色在 `cob-term` 构建 Frame 时解析并写进 cell，UI 只画 Frame，不会自己改单元格颜色。
 
 ## resize 的顺序契约
@@ -95,8 +97,10 @@ Command::Resize { cols, rows } => {
 - `cols` / `rows`；
 - 每个 cell 的字符、组合字符、fg/bg、粗体/斜体/下划线/删除线/反显/隐藏、宽字符标记；
 - 光标位置、形状、可见性；
-- 标题、display offset、history size、模式位；
+- display offset、history size、模式位；
 - `generation` 单调递增。
+
+标题不在 `Frame` 里：它属于会话元数据，见 `SessionMeta::title`。`row_text` / `visible_text` 会校验 cell 缓冲区长度，畸形帧返回空串而不是越界。
 
 UI 不做增量 patch，也不假设两帧之间的差异。这样即使 UI 掉帧、窗口被遮挡、tab 切换，下一次绘制一定是正确画面。
 

@@ -59,7 +59,7 @@ impl CobDeckApp {
                 let generation = self.palette_generation;
                 self.palette_busy = true;
                 let options = SearchOptions {
-                    hidden: self.remote_tree.explorer.show_hidden,
+                    hidden: self.remote_tree.explorer.show_hidden(),
                     exclude: self.settings.search.exclude.clone(),
                     ..SearchOptions::default()
                 };
@@ -114,7 +114,7 @@ impl CobDeckApp {
             let generation = self.palette_generation;
             self.palette_busy = true;
             let options = SearchOptions {
-                hidden: self.file_tree.explorer.show_hidden,
+                hidden: self.file_tree.explorer.show_hidden(),
                 exclude: self.settings.search.exclude.clone(),
                 ..SearchOptions::default()
             };

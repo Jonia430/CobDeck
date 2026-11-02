@@ -119,7 +119,6 @@ pub struct Frame {
     pub rows: u16,
     pub cells: Vec<FrameCell>,
     pub cursor: Cursor,
-    pub title: String,
     pub display_offset: usize,
     pub history_size: usize,
     pub modes: Modes,
@@ -133,7 +132,6 @@ impl Frame {
             rows,
             cells: vec![FrameCell::default(); cols as usize * rows as usize],
             cursor: Cursor::default(),
-            title: String::new(),
             display_offset: 0,
             history_size: 0,
             modes: Modes::default(),
@@ -151,13 +149,23 @@ impl Frame {
 
     /// Plain text of one visible row. Useful for tests, search previews and
     /// accessibility.
+    ///
+    /// The cell buffer is validated per call instead of trusting
+    /// `cols * rows`: a malformed frame (a hand-built test frame, or a future
+    /// producer bug) must not slice out of bounds.
     pub fn row_text(&self, row: usize) -> String {
         if row >= self.rows as usize {
             return String::new();
         }
-        let start = row * self.cols as usize;
-        let mut text = String::with_capacity(self.cols as usize);
-        for cell in &self.cells[start..start + self.cols as usize] {
+        let cols = self.cols as usize;
+        let Some(start) = row.checked_mul(cols) else {
+            return String::new();
+        };
+        let Some(cells) = self.cells.get(start..start + cols) else {
+            return String::new();
+        };
+        let mut text = String::with_capacity(cols);
+        for cell in cells {
             if cell.spacer {
                 continue;
             }
@@ -178,5 +186,21 @@ impl Frame {
             }
         }
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_truncated_cell_buffer_reads_as_empty_instead_of_panicking() {
+        let mut frame = Frame::empty(4, 2);
+        frame.cells.truncate(5);
+        assert_eq!(frame.row_text(0), "    ");
+        // The second row starts at index 4 and needs four cells; only one is
+        // left in the buffer.
+        assert_eq!(frame.row_text(1), "");
+        assert_eq!(frame.visible_text(), "\n");
     }
 }

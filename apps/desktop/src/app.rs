@@ -57,10 +57,13 @@ mod connections;
 mod context_menu;
 mod dock;
 mod editor;
+mod editor_model;
 mod files;
 mod image_info;
+mod image_model;
 mod keys;
 mod modals;
+mod nav;
 mod palette;
 mod panes;
 mod remote;
@@ -73,13 +76,16 @@ mod workspaces;
 
 use self::connections::Connections;
 use self::editor::EditorLineIndex;
-use self::remote::remote_state_path;
+use self::editor_model::*;
+use self::image_model::*;
+use self::nav::*;
 
 use crate::find;
 use crate::fonts::TERMINAL_FONT_FAMILY;
 use crate::markdown;
 use crate::runtime;
 use crate::starship;
+use crate::storage;
 use crate::theme;
 use crate::ui::terminal_view::TerminalView;
 use crate::ui::text_field::TextField;
@@ -140,6 +146,75 @@ struct SpaceRuntime {
     /// user switches between spaces and mirrored to `workspace-state.json`.
     editors: Vec<OpenFile>,
     active_editor: usize,
+    /// Alt+Left/Right history. A jump recorded in one workspace must not try
+    /// to reopen that file under another workspace's root.
+    nav: NavigationHistory,
+}
+
+impl SpaceRuntime {
+    /// Move the active workspace's runtime out of the shell. Every field that
+    /// belongs to a workspace must be taken and installed together; a partial
+    /// swap is what let one workspace show another's panes or editors.
+    fn take_active(app: &mut CobDeckApp) -> Self {
+        Self {
+            layout: std::mem::take(&mut app.layout),
+            panes: std::mem::take(&mut app.panes),
+            editors: std::mem::take(&mut app.editors),
+            active_editor: std::mem::take(&mut app.active_editor),
+            nav: std::mem::take(&mut app.nav),
+        }
+    }
+
+    fn install(self, app: &mut CobDeckApp) {
+        app.layout = self.layout;
+        app.panes = self.panes;
+        app.editors = self.editors;
+        app.active_editor = self.active_editor;
+        app.nav = self.nav;
+    }
+}
+
+/// The surface that currently owns the keyboard, in the same priority order
+/// as the key handler.
+///
+/// This is the only list of dialogs, menus and popups. Both the FILES key
+/// handling and the global shortcut dispatch are gated on
+/// [`CobDeckApp::keyboard_owner`]; adding a surface here automatically keeps
+/// keys from reaching the layout underneath it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeyboardOwner {
+    Layout,
+    NewTabInput,
+    SshDeleteConfirm,
+    SshPicker,
+    SshForm,
+    WorkspaceInput,
+    InlineFileEdit,
+    FileDialog,
+    WorkspaceCloseConfirm,
+    DiscardConfirm,
+    SettingsResetConfirm,
+    MoveConflictConfirm,
+    ContextMenu,
+    Palette,
+    Rename,
+    AgentExplain,
+    Settings,
+    Hunks,
+    CustomAgentForm,
+    StartupRemote,
+    ThemeMenu,
+    PromptMenu,
+    BranchInput,
+    ShortcutRecording,
+}
+
+impl KeyboardOwner {
+    /// Whether a dialog, menu or popup owns the keyboard. `Layout` is the only
+    /// value that leaves global shortcuts and FILES keys active.
+    pub(super) fn is_modal(self) -> bool {
+        self != Self::Layout
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -199,70 +274,6 @@ struct BackupFile {
 struct RemoteGit {
     control: SshControl,
     root: String,
-}
-
-/// Open side-by-side diff tab state. Shared behind an `Rc<RefCell<_>>` so the
-/// row callbacks can reopen it and a rebuilt view replaces it wholesale.
-struct DiffView {
-    diff: FileDiff,
-    /// Original path for renames, used when reloading after a revert.
-    orig_path: Option<String>,
-    remote: Option<RemoteGit>,
-    /// Repository root this diff belongs to, so a status refresh for another
-    /// workspace cannot close an unrelated tab.
-    repo_root: PathBuf,
-    /// Gap indices (the unchanged region after hunk N) that the user expanded.
-    expanded_gaps: HashSet<usize>,
-    /// Bumped whenever `diff` or `expanded_gaps` changes. The flattened row
-    /// list is cached against it, because walking every hunk on every frame
-    /// was O(diff rows) per repaint.
-    rows_revision: u64,
-    current_hunk: Option<usize>,
-    error: Option<String>,
-    busy: bool,
-    /// Working-tree text the current rows were computed from. Edits update the
-    /// rows only after the autosave debounce.
-    working_text: String,
-}
-
-/// Flattened rows of the diff being painted, keyed by the view and its
-/// `rows_revision`.
-///
-/// The view itself is kept so a freshly allocated `Rc` can never be mistaken
-/// for the cached one; closing the diff tab drops the whole entry.
-type DiffRowsCache = RefCell<Option<(Rc<RefCell<DiffView>>, u64, Rc<Vec<editor::DiffListRow>>)>>;
-
-/// The last hunk revert in a diff tab, kept so it can be undone. A revert
-/// reloads the diff and replaces its `DiffView`, so this record cannot live
-/// inside the view; it is matched by path and side instead.
-struct DiffRevertUndo {
-    path: String,
-    staged: bool,
-    /// Forward patch for the reverted hunk: applying it restores the change.
-    patch: String,
-    /// Remote repository when the revert ran over SSH.
-    remote: Option<RemoteGit>,
-}
-
-impl DiffRevertUndo {
-    fn matches(&self, path: &str, staged: bool) -> bool {
-        self.path == path && self.staged == staged
-    }
-}
-
-/// Editable working-tree side of an unstaged diff.
-struct DiffWorkingFile {
-    text: String,
-    save_path: String,
-    abs_path: PathBuf,
-    etag: String,
-    mtime: u64,
-    size: u64,
-    /// The file's real encoding and line ending. A diff tab saves back into
-    /// the working tree, so it must not rewrite the whole file as UTF-8/LF.
-    encoding: TextEncoding,
-    eol: LineEnding,
-    remote: Option<RemoteFs>,
 }
 
 struct HunkView {
@@ -347,11 +358,7 @@ impl FileTreeState {
     /// The single selected path; multi-selection is handled by the explorer
     /// model, but rename/delete dialogs still require exactly one target.
     fn selected_path(&self) -> Option<&str> {
-        if self.explorer.selection.len() == 1 {
-            self.explorer.selection.iter().next().map(String::as_str)
-        } else {
-            None
-        }
+        self.explorer.single_selection()
     }
 }
 
@@ -529,11 +536,7 @@ struct RemoteTreeState {
 
 impl RemoteTreeState {
     fn selected_path(&self) -> Option<&str> {
-        if self.explorer.selection.len() == 1 {
-            self.explorer.selection.iter().next().map(String::as_str)
-        } else {
-            None
-        }
+        self.explorer.single_selection()
     }
 }
 
@@ -643,28 +646,6 @@ struct ConflictState {
     size: u64,
 }
 
-/// An on-disk change that arrived while the buffer was dirty. The user decides
-/// whether to reload, keep the buffer, or compare.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum QuickDiffKind {
-    Added,
-    Modified,
-    Deleted,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct QuickDiffMark {
-    line: usize,
-    kind: QuickDiffKind,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ExternalChange {
-    mtime: u64,
-    size: u64,
-    deleted: bool,
-}
-
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct StoredPane {
     title: String,
@@ -698,606 +679,6 @@ struct LayoutStore {
     version: u32,
     #[serde(default)]
     spaces: HashMap<String, StoredSpace>,
-}
-
-#[derive(Clone)]
-struct OpenFile {
-    /// Stable identity for this tab. A remote save completes after the tab may
-    /// have been closed or the same path reopened, so results are matched by
-    /// id instead of by path.
-    id: u64,
-    path: String,
-    abs_path: PathBuf,
-    text: String,
-    original: String,
-    /// Dominant line ending of the file. The in-memory buffer always uses
-    /// `\n`; this is applied when saving.
-    eol: LineEnding,
-    encoding: TextEncoding,
-    etag: String,
-    mtime: u64,
-    size: u64,
-    language: String,
-    binary: bool,
-    image: bool,
-    /// Why the image viewer must not decode this tab (`image_info`). `None`
-    /// means previews are allowed.
-    image_limit: Option<image_info::ImageLimit>,
-    truncated: bool,
-    read_only: bool,
-    cursor: usize,
-    /// Byte offset where the current selection started. `None` means only a
-    /// caret is active; the selection is `min(anchor, cursor)..max(anchor, cursor)`.
-    selection_anchor: Option<usize>,
-    error: Option<String>,
-    conflict: Option<ConflictState>,
-    remote: Option<RemoteFs>,
-    undo: Vec<(String, usize)>,
-    redo: Vec<(String, usize)>,
-    /// Bumped on every buffer mutation so the find bar knows its cached matches
-    /// are stale.
-    version: u64,
-    /// Markdown tabs can be shown as rendered prose instead of plain text.
-    preview: bool,
-    /// A preview tab is replaced by the next single-click open and pinned on
-    /// double-click or when it becomes dirty.
-    tab_preview: bool,
-    /// A clean file changed outside the editor. `None` means no conflict.
-    external_change: Option<ExternalChange>,
-    /// The file no longer exists on disk.
-    orphan: bool,
-    /// Image files only. `None` means "fit the image to the viewer", `Some`
-    /// keeps an absolute scale (1.0 = one image pixel per logical pixel) while
-    /// the window is resized. Kept per tab so switching files does not reset
-    /// an inspection zoom.
-    image_zoom: Option<f32>,
-    /// Pan offset of the image centre from the viewer centre, in logical px.
-    image_pan: Point<Pixels>,
-    /// Side-by-side Git diff. Present only for changed-file tabs, never for
-    /// regular files or the read-only unified commit view.
-    diff: Option<Rc<RefCell<DiffView>>>,
-    /// Workspace-relative path used when saving a diff tab's editable right
-    /// side. `OpenFile::path` is a diff label, not a filesystem path.
-    save_path: Option<String>,
-    /// A remote save is in flight; the new bytes are not on the server yet.
-    saving: bool,
-    /// The user asked to close the tab while `saving`; the tab closes once the
-    /// write lands, and stays open (with the buffer intact) if it fails.
-    close_after_save: bool,
-}
-
-/// Identity source for new editor tabs.
-static NEXT_OPEN_FILE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-fn next_open_file_id() -> u64 {
-    NEXT_OPEN_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Display label for an editor tab. Diff tabs carry a generated path prefix,
-/// so only the file name and a diff marker are shown.
-fn editor_tab_label(file: &OpenFile) -> String {
-    if let Some(rest) = file.path.strip_prefix("diff (staged): ") {
-        format!(
-            "{} · staged diff",
-            rest.rsplit(['/', '\\']).next().unwrap_or(rest)
-        )
-    } else if let Some(rest) = file.path.strip_prefix("diff: ") {
-        format!("{} · diff", rest.rsplit(['/', '\\']).next().unwrap_or(rest))
-    } else {
-        file.path
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(&file.path)
-            .to_string()
-    }
-}
-
-impl OpenFile {
-    /// Ordered selection range, or `None` when only a caret is active.
-    fn selection_range(&self) -> Option<Range<usize>> {
-        let anchor = self.selection_anchor?;
-        let start = anchor.min(self.cursor);
-        let end = anchor.max(self.cursor);
-        (start < end).then_some(start..end)
-    }
-
-    fn from_content(content: FileContent) -> Self {
-        let image_limit = if content.image {
-            image_info::limit_for_path(&content.abs_path)
-        } else {
-            None
-        };
-        Self {
-            id: next_open_file_id(),
-            path: content.path,
-            abs_path: content.abs_path,
-            original: content.text.clone(),
-            text: content.text,
-            eol: content.eol,
-            encoding: content.encoding,
-            etag: content.etag,
-            mtime: content.mtime,
-            size: content.size,
-            language: content.language,
-            binary: content.binary,
-            image: content.image,
-            image_limit,
-            truncated: content.truncated,
-            read_only: false,
-            cursor: 0,
-            selection_anchor: None,
-            error: None,
-            conflict: None,
-            remote: None,
-            undo: Vec::new(),
-            redo: Vec::new(),
-            version: 0,
-            preview: false,
-            tab_preview: false,
-            external_change: None,
-            orphan: false,
-            image_zoom: None,
-            image_pan: Point::default(),
-            diff: None,
-            save_path: None,
-            saving: false,
-            close_after_save: false,
-        }
-    }
-
-    fn from_remote(content: RemoteFile, fs: RemoteFs) -> Self {
-        let language = cob_fs::language_for(
-            std::path::Path::new(&content.path)
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .unwrap_or(""),
-        )
-        .to_string();
-        let mut abs_path = PathBuf::from(&content.abs_path);
-        let mut image = content.image;
-        if image && !content.bytes.is_empty() {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            content.path.hash(&mut hasher);
-            content.size.hash(&mut hasher);
-            let extension = std::path::Path::new(&content.path)
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .filter(|extension| extension.chars().all(|ch| ch.is_ascii_alphanumeric()))
-                .unwrap_or("img");
-            let cache = crate::image_cache::dir();
-            let _ = std::fs::create_dir_all(&cache);
-            let cached = cache.join(format!("{}.{extension}", hasher.finish()));
-            if std::fs::write(&cached, &content.bytes).is_ok() {
-                abs_path = cached;
-            } else {
-                image = false;
-            }
-        }
-        let image_limit = if image {
-            image_info::limit_for_bytes(&content.bytes)
-        } else {
-            None
-        };
-        Self {
-            id: next_open_file_id(),
-            path: content.path,
-            abs_path,
-            original: content.text.clone(),
-            text: content.text,
-            eol: content.eol,
-            encoding: content.encoding,
-            etag: content.etag.clone(),
-            mtime: content.mtime,
-            size: content.size,
-            language,
-            binary: content.binary,
-            image,
-            image_limit,
-            truncated: content.truncated,
-            read_only: false,
-            cursor: 0,
-            selection_anchor: None,
-            error: None,
-            conflict: None,
-            remote: Some(fs),
-            undo: Vec::new(),
-            redo: Vec::new(),
-            version: 0,
-            preview: false,
-            tab_preview: false,
-            external_change: None,
-            orphan: false,
-            image_zoom: None,
-            image_pan: Point::default(),
-            diff: None,
-            save_path: None,
-            saving: false,
-            close_after_save: false,
-        }
-    }
-
-    fn from_diff(path: &str, diff: cob_git::GitDiff) -> Self {
-        Self {
-            id: next_open_file_id(),
-            path: if diff.staged {
-                format!("diff (staged): {path}")
-            } else {
-                format!("diff: {path}")
-            },
-            abs_path: PathBuf::new(),
-            original: diff.text.clone(),
-            text: diff.text,
-            eol: LineEnding::Lf,
-            encoding: TextEncoding::Utf8,
-            etag: String::new(),
-            mtime: 0,
-            size: 0,
-            language: "diff".to_string(),
-            binary: false,
-            image: false,
-            image_limit: None,
-            truncated: diff.truncated,
-            read_only: true,
-            cursor: 0,
-            selection_anchor: None,
-            error: None,
-            conflict: None,
-            remote: None,
-            undo: Vec::new(),
-            redo: Vec::new(),
-            version: 0,
-            preview: false,
-            tab_preview: false,
-            external_change: None,
-            orphan: false,
-            image_zoom: None,
-            image_pan: Point::default(),
-            diff: None,
-            save_path: None,
-            saving: false,
-            close_after_save: false,
-        }
-    }
-
-    fn from_file_diff(
-        diff: FileDiff,
-        orig_path: Option<String>,
-        remote: Option<RemoteGit>,
-        repo_root: PathBuf,
-        working: Option<DiffWorkingFile>,
-    ) -> Self {
-        let path = if diff.staged {
-            format!("diff (staged): {}", diff.path)
-        } else {
-            format!("diff: {}", diff.path)
-        };
-        let editable = working.is_some();
-        let current_hunk = (!diff.hunks.is_empty()).then_some(0);
-        let (
-            text,
-            original,
-            remote_fs,
-            save_path,
-            abs_path,
-            etag,
-            mtime,
-            size,
-            working_text,
-            encoding,
-            eol,
-        ) = match working {
-            Some(working) => {
-                let size = working.size.max(working.text.len() as u64);
-                let working_text = working.text.clone();
-                let original = working.text.clone();
-                (
-                    working.text,
-                    original,
-                    working.remote,
-                    Some(working.save_path),
-                    working.abs_path,
-                    working.etag,
-                    working.mtime,
-                    size,
-                    working_text,
-                    working.encoding,
-                    working.eol,
-                )
-            }
-            None => (
-                String::new(),
-                String::new(),
-                None,
-                None,
-                PathBuf::new(),
-                String::new(),
-                0,
-                0,
-                String::new(),
-                TextEncoding::Utf8,
-                LineEnding::Lf,
-            ),
-        };
-        Self {
-            id: next_open_file_id(),
-            path,
-            abs_path,
-            original,
-            text,
-            eol,
-            encoding,
-            etag,
-            mtime,
-            size,
-            language: "diff".to_string(),
-            binary: !editable && diff.binary,
-            image: false,
-            image_limit: None,
-            truncated: diff.truncated,
-            read_only: !editable,
-            cursor: 0,
-            selection_anchor: None,
-            error: None,
-            conflict: None,
-            remote: remote_fs,
-            undo: Vec::new(),
-            redo: Vec::new(),
-            version: 0,
-            preview: false,
-            tab_preview: false,
-            external_change: None,
-            orphan: false,
-            image_zoom: None,
-            image_pan: Point::default(),
-            diff: Some(Rc::new(RefCell::new(DiffView {
-                diff,
-                orig_path,
-                remote,
-                repo_root,
-                expanded_gaps: HashSet::new(),
-                rows_revision: 0,
-                current_hunk,
-                error: None,
-                busy: false,
-                working_text,
-            }))),
-            save_path,
-            saving: false,
-            close_after_save: false,
-        }
-    }
-
-    fn dirty(&self) -> bool {
-        self.text != self.original
-    }
-
-    fn cursor_line_column(&self) -> (usize, usize) {
-        let clamped = editor_floor_char_boundary(&self.text, self.cursor);
-        let before = &self.text[..clamped];
-        let line = before.matches('\n').count();
-        let column = before
-            .rsplit('\n')
-            .next()
-            .map(str::chars)
-            .map(Iterator::count)
-            .unwrap_or(0);
-        (line, column)
-    }
-}
-
-// Image viewer geometry. GPUI lays an `img()` element out at the bitmap's own
-// size and `max_w_full`/`max_h_full` clamp each axis independently, which both
-// crops large bitmaps and distorts their aspect ratio. The viewer therefore
-// paints the bitmap itself into a rectangle computed from the space it
-// actually got: `contain` at rest, then scaled around the pointer by Ctrl+wheel.
-
-/// Smallest and largest absolute image scale the viewer allows. 1.0 is one
-/// image pixel per logical pixel.
-const IMAGE_MIN_SCALE: f32 = 0.01;
-const IMAGE_MAX_SCALE: f32 = 32.0;
-/// One Ctrl+wheel button step.
-const IMAGE_ZOOM_STEP: f32 = 1.2;
-/// Buttons are coarser than the wheel so a click is clearly visible.
-const IMAGE_ZOOM_BUTTON_STEP: f32 = 1.25;
-/// gpui rasterises SVGs into an image whose pixels are this many times the
-/// SVG's logical size (`SMOOTH_SVG_SCALE_FACTOR` in gpui).
-const IMAGE_SVG_SUPERSAMPLE: f32 = 2.0;
-
-/// Where the viewer painted last frame. Wheel and drag handlers run outside
-/// layout, so they take the bounds of the previous frame instead of measuring
-/// again. Only `Copy` numbers are stored so the whole value can live in a
-/// `Cell` shared between the render and its event listeners.
-#[derive(Clone, Copy)]
-struct ImageViewerMetrics {
-    /// Viewer bounds in window coordinates.
-    left: f32,
-    top: f32,
-    width: f32,
-    height: f32,
-    /// Logical size of the decoded bitmap.
-    natural_width: f32,
-    natural_height: f32,
-    /// Effective absolute scale used for the painted frame.
-    scale: f32,
-    /// Effective pan used for the painted frame.
-    pan_x: f32,
-    pan_y: f32,
-    loaded: bool,
-}
-
-impl Default for ImageViewerMetrics {
-    fn default() -> Self {
-        Self {
-            left: 0.0,
-            top: 0.0,
-            width: 0.0,
-            height: 0.0,
-            natural_width: 0.0,
-            natural_height: 0.0,
-            scale: 1.0,
-            pan_x: 0.0,
-            pan_y: 0.0,
-            loaded: false,
-        }
-    }
-}
-
-/// Scale that fits the whole image into `viewport` without cropping it. The
-/// tighter of the two axes wins; small images keep their native size instead of
-/// being blown up until they turn blurry.
-fn image_fit_scale(viewport: (f32, f32), natural: (f32, f32)) -> f32 {
-    if natural.0 <= 0.0 || natural.1 <= 0.0 || viewport.0 <= 0.0 || viewport.1 <= 0.0 {
-        return 1.0;
-    }
-    (viewport.0 / natural.0)
-        .min(viewport.1 / natural.1)
-        .min(1.0)
-}
-
-/// Keep the image centre close enough to the viewer centre that no empty gap
-/// opens up next to an edge that is already inside the viewport. `pan` is the
-/// image centre offset from the viewer centre, all in logical pixels.
-fn image_clamp_pan(pan: (f32, f32), content: (f32, f32), viewport: (f32, f32)) -> (f32, f32) {
-    let max_x = ((content.0 - viewport.0) * 0.5).max(0.0);
-    let max_y = ((content.1 - viewport.1) * 0.5).max(0.0);
-    (pan.0.clamp(-max_x, max_x), pan.1.clamp(-max_y, max_y))
-}
-
-/// Pan that keeps the image point under `cursor` pinned while the scale changes
-/// from `from_scale` to `to_scale`. `cursor` and `pan` are relative to the
-/// viewer centre.
-fn image_anchor_zoom(
-    cursor: (f32, f32),
-    pan: (f32, f32),
-    from_scale: f32,
-    to_scale: f32,
-) -> (f32, f32) {
-    if from_scale <= 0.0 || to_scale <= 0.0 || (from_scale - to_scale).abs() < f32::EPSILON {
-        return pan;
-    }
-    let image_x = (cursor.0 - pan.0) / from_scale;
-    let image_y = (cursor.1 - pan.1) / from_scale;
-    (cursor.0 - image_x * to_scale, cursor.1 - image_y * to_scale)
-}
-
-/// Playback position of an animated image. `gpui::img` advances frames from
-/// element state; a canvas has no element state, so the app owns the clock.
-#[derive(Default)]
-struct ImageAnimation {
-    path: String,
-    frame: usize,
-    last_frame: Option<Instant>,
-}
-
-/// Advance the frame of an animated image (and schedule the next repaint).
-/// Static images simply return frame 0.
-fn image_frame_index(
-    animation: &Rc<RefCell<ImageAnimation>>,
-    path: &str,
-    data: &gpui::RenderImage,
-    window: &mut Window,
-) -> usize {
-    let frame_count = data.frame_count();
-    if frame_count <= 1 {
-        return 0;
-    }
-    let mut animation = animation.borrow_mut();
-    if animation.path != path {
-        animation.path = path.to_string();
-        animation.frame = 0;
-        animation.last_frame = None;
-    }
-    let now = Instant::now();
-    if let Some(last_frame) = animation.last_frame {
-        let delay = Duration::from(data.delay(animation.frame.min(frame_count - 1)));
-        if now.duration_since(last_frame) >= delay {
-            animation.frame = (animation.frame + 1) % frame_count;
-            animation.last_frame = Some(now);
-        }
-    } else {
-        animation.last_frame = Some(now);
-    }
-    let frame = animation.frame.min(frame_count - 1);
-    drop(animation);
-    window.request_animation_frame();
-    frame
-}
-
-#[derive(Clone, Debug)]
-struct ImagePanDrag;
-
-/// Dragging an image should pan it, not show a ghost of the file.
-struct ImagePanGhost;
-
-impl Render for ImagePanGhost {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-    }
-}
-
-const NAV_HISTORY_LIMIT: usize = 100;
-
-/// A caret position the editor can jump back to. Line and column are stored
-/// rather than a byte offset because the file can be reloaded from disk before
-/// the jump happens.
-#[derive(Clone, Debug, PartialEq)]
-struct NavPosition {
-    path: String,
-    line: usize,
-    column: usize,
-}
-
-/// Alt+Left / Alt+Right history. It lives on the app, not on a single
-/// `OpenFile`, because retracing jumps across files is the point.
-#[derive(Default)]
-struct NavigationHistory {
-    back: Vec<NavPosition>,
-    forward: Vec<NavPosition>,
-}
-
-impl NavigationHistory {
-    /// Remember `position` before a deliberate jump to `target`. Jumping to
-    /// where the caret already is does not create a step, and repeating the
-    /// note for one jump (palette selection -> `open_path`) stays a single
-    /// entry.
-    fn note(&mut self, position: Option<NavPosition>, target: &NavPosition) {
-        let Some(position) = position else {
-            return;
-        };
-        if &position == target || self.back.last() == Some(&position) {
-            return;
-        }
-        push_bounded(&mut self.back, position);
-        self.forward.clear();
-    }
-
-    fn go_back(&mut self, current: Option<NavPosition>) -> Option<NavPosition> {
-        let target = self.back.pop()?;
-        if let Some(current) = current {
-            if current != target {
-                push_bounded(&mut self.forward, current);
-            }
-        }
-        Some(target)
-    }
-
-    fn go_forward(&mut self, current: Option<NavPosition>) -> Option<NavPosition> {
-        let target = self.forward.pop()?;
-        if let Some(current) = current {
-            if current != target {
-                push_bounded(&mut self.back, current);
-            }
-        }
-        Some(target)
-    }
-}
-
-fn push_bounded(stack: &mut Vec<NavPosition>, position: NavPosition) {
-    stack.push(position);
-    if stack.len() > NAV_HISTORY_LIMIT {
-        stack.remove(0);
-    }
 }
 
 /// Fold or unfold one workspace's sessions. Other workspaces keep their own
@@ -1533,19 +914,6 @@ impl Render for TextTooltip {
             .text_color(rgba(theme::text_secondary()))
             .children(self.lines.iter().cloned().map(|line| div().child(line)))
     }
-}
-
-/// Which editor tabs a close action removes, relative to the tab it was
-/// invoked from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EditorCloseScope {
-    This,
-    Others,
-    Right,
-    Left,
-    /// Every tab without unsaved changes.
-    Saved,
-    All,
 }
 
 #[derive(Clone)]
@@ -1834,15 +1202,13 @@ fn collect_sidebar_sessions(
     stored: Option<&StoredSpace>,
     active_workspace: bool,
     show_terminals: bool,
-    cx: &Context<CobDeckApp>,
 ) -> Vec<SidebarSession> {
     let mut sessions = Vec::new();
     for tab in &layout.tabs {
         for pane_id in tab.leaves() {
             let (title, status, has_agent, agent_tag) =
                 if let Some(pane) = panes.and_then(|panes| panes.get(pane_id)) {
-                    let view = pane.view.read(cx);
-                    let meta = &view.meta;
+                    let meta = pane.session.meta();
                     let agent = meta.agent.as_ref();
                     let title = match agent {
                         Some(agent) => {
@@ -2129,7 +1495,12 @@ impl CobDeckApp {
         // layout state is scoped to the remote connection.
         let global_state_path = app_state_path();
         let state_path = match &remote {
-            Some(remote) => remote_state_path(&global_state_path, &remote.config),
+            Some(remote) => storage::remote_state_path(
+                &global_state_path,
+                &remote.config.user,
+                &remote.config.host,
+                remote.config.port,
+            ),
             None => global_state_path.clone(),
         };
         let fallback_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -2141,10 +1512,10 @@ impl CobDeckApp {
         };
         let connections = Connections::load(&global_state_path);
         let stored_layouts = load_layout_store(&state_path);
-        let workspace_state_path = state_path.with_file_name("workspace-state.json");
+        let workspace_state_path = storage::workspace_state(&state_path);
         let workspace_states = load_workspace_states(&workspace_state_path);
         let settings_path = cob_config::settings_path(&global_state_path);
-        let known_hosts_fallback = global_state_path.with_file_name("known_hosts");
+        let known_hosts_fallback = storage::known_hosts(&global_state_path);
         let settings = AppSettings::load_or_default(&settings_path);
         theme::set_theme(settings.theme);
         // Starship is injected into local PTYs only.
@@ -2983,141 +2354,6 @@ fn changed_char_ranges(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
     (old_start..old_end, new_start..new_end)
 }
 
-/// Render a line split around its changed span, with the real characters
-/// intact. A whitespace-only span gets a minimum width so an added or removed
-/// space is still a visible block of stronger colour.
-fn diff_span_text(
-    text: &str,
-    highlight: Option<(Range<usize>, u32)>,
-    text_color: u32,
-) -> AnyElement {
-    let Some((range, color)) = highlight else {
-        return text.to_string().into_any_element();
-    };
-    let start = range.start.min(text.len());
-    let end = range.end.min(text.len()).max(start);
-    if start >= end {
-        return text.to_string().into_any_element();
-    }
-    let before = &text[..start];
-    let changed = &text[start..end];
-    let after = &text[end..];
-    let whitespace = changed.chars().all(char::is_whitespace);
-    div()
-        .flex()
-        .items_center()
-        .whitespace_nowrap()
-        .text_color(rgba(text_color))
-        .when(!before.is_empty(), |this| this.child(before.to_string()))
-        .child(
-            div()
-                .flex_shrink_0()
-                .h(px(16.0))
-                .flex()
-                .items_center()
-                .bg(rgba(color))
-                .when(whitespace, |this| this.min_w(px(8.0)))
-                .child(changed.to_string()),
-        )
-        .when(!after.is_empty(), |this| this.child(after.to_string()))
-        .into_any_element()
-}
-
-fn diff_cursor_text(text: &str, column: usize, color: u32) -> AnyElement {
-    let caret = text
-        .char_indices()
-        .nth(column)
-        .map(|(offset, _)| offset)
-        .unwrap_or(text.len());
-    div()
-        .flex()
-        .items_center()
-        .whitespace_nowrap()
-        .text_color(rgba(color))
-        .child(text[..caret].to_string())
-        .child(
-            div()
-                .w(px(2.0))
-                .h(px(15.0))
-                .flex_shrink_0()
-                .bg(rgba(theme::accent())),
-        )
-        .child(text[caret..].to_string())
-        .into_any_element()
-}
-
-fn diff_gutter(line: Option<usize>, changed: bool) -> AnyElement {
-    div()
-        .w(px(38.0))
-        .flex_shrink_0()
-        .pr_1()
-        .text_right()
-        .text_xs()
-        .text_color(rgba(if changed {
-            theme::text_secondary()
-        } else {
-            theme::dim()
-        }))
-        .child(line.map(|line| line.to_string()).unwrap_or_default())
-        .into_any_element()
-}
-
-fn diff_cell_text(text: Option<&String>, color: u32) -> AnyElement {
-    div()
-        .flex_1()
-        .min_w(px(0.0))
-        .overflow_hidden()
-        .whitespace_nowrap()
-        .text_xs()
-        .text_color(rgba(color))
-        .child(text.cloned().unwrap_or_default())
-        .into_any_element()
-}
-
-fn diff_context_row(
-    old_line: usize,
-    new_line: usize,
-    old_text: Option<&String>,
-    new_text: Option<&String>,
-) -> AnyElement {
-    div()
-        .flex()
-        .h(px(18.0))
-        .flex_shrink_0()
-        .w_full()
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .min_w(px(0.0))
-                .h_full()
-                .overflow_hidden()
-                .child(diff_gutter(Some(old_line), false))
-                .child(diff_cell_text(old_text, theme::text_secondary())),
-        )
-        .child(
-            div()
-                .w(px(24.0))
-                .h_full()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(div().w(px(1.0)).h_full().bg(rgba(theme::border_soft()))),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .min_w(px(0.0))
-                .h_full()
-                .overflow_hidden()
-                .child(diff_gutter(Some(new_line), false))
-                .child(diff_cell_text(new_text, theme::text_secondary())),
-        )
-        .into_any_element()
-}
-
 fn rgba(hex: u32) -> Rgba {
     rgb(hex)
 }
@@ -3223,7 +2459,7 @@ fn snapshot_space(layout: &Layout, panes: &HashMap<String, PaneRuntime>) -> Stor
 }
 
 fn load_layout_store(state_path: &Path) -> LayoutStore {
-    let path = state_path.with_file_name("layouts.json");
+    let path = storage::layouts(state_path);
     let Ok(text) = std::fs::read_to_string(path) else {
         return LayoutStore::default();
     };
@@ -3237,11 +2473,11 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     cob_persist::write_atomic(path, text.as_bytes()).map_err(|error| error.to_string())
 }
 
-fn save_layout_store(path: &Path, store: &LayoutStore) -> Result<(), String> {
+fn save_layout_store(state_path: &Path, store: &LayoutStore) -> Result<(), String> {
     let mut store = store.clone();
     store.version = 1;
     let text = serde_json::to_string_pretty(&store).map_err(|error| error.to_string())?;
-    write_atomic(path, &text)
+    write_atomic(&storage::layouts(state_path), &text)
 }
 
 fn load_workspace_states(path: &Path) -> WorkspaceStateStore {
@@ -3264,13 +2500,13 @@ pub(crate) fn default_state_path() -> PathBuf {
 
 /// Last window mode, read by the launch path before any window exists.
 pub(crate) fn load_last_session(state_path: &Path) -> Option<LastSession> {
-    let path = state_path.with_file_name("last-session.json");
+    let path = storage::last_session(state_path);
     let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
 }
 
 fn save_last_session(state_path: &Path, session: &LastSession) {
-    let path = state_path.with_file_name("last-session.json");
+    let path = storage::last_session(state_path);
     let Ok(text) = serde_json::to_string_pretty(session) else {
         return;
     };
@@ -3304,8 +2540,7 @@ fn app_state_path() -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let current = format!(".{}", cob_brand::SLUG);
     let legacy = format!(".{}", cob_brand::LEGACY_SLUG);
-    state_path_under(&cwd, &current, &legacy)
-        .unwrap_or_else(|| cwd.join(current).join("state.json"))
+    state_path_under(&cwd, &current, &legacy).unwrap_or_else(|| storage::state(&cwd.join(current)))
 }
 
 /// Pick `<base>/<name>/state.json` when that directory is writable, migrating
@@ -3316,13 +2551,13 @@ fn state_path_under(base: &Path, name: &str, legacy: &str) -> Option<PathBuf> {
         return None;
     }
     migrate_legacy_state(&base.join(legacy), &dir);
-    Some(dir.join("state.json"))
+    Some(storage::state(&dir))
 }
 
 /// Copy a pre-rename state directory once. Existing files in the new
 /// directory always win, so a partially migrated or newer install is kept.
 fn migrate_legacy_state(legacy: &Path, current: &Path) {
-    if current.join("state.json").exists() || !legacy.is_dir() {
+    if storage::state(current).exists() || !legacy.is_dir() {
         return;
     }
     match copy_missing(legacy, current) {
@@ -3390,70 +2625,6 @@ fn display_path(path: &Path) -> String {
 /// every `git -C`/grep command built here cannot drift apart.
 fn shq(value: &str) -> String {
     cob_session::posix_quote(value)
-}
-
-/// Reconstruct the working-tree text represented by a diff. The editor works
-/// on LF text just like the normal file editor does.
-fn diff_working_text(diff: &FileDiff) -> String {
-    let mut text = diff.new_lines.join("\n");
-    if diff.new_ends_with_newline {
-        text.push('\n');
-    }
-    text
-}
-
-fn local_diff_working(diff: &FileDiff, fs: &LocalFs) -> Option<DiffWorkingFile> {
-    if diff.staged || !diff.new_exists || diff.binary || diff.truncated {
-        return None;
-    }
-    let text = diff_working_text(diff);
-    let content = fs.read_file(&diff.path).ok()?;
-    let size = content.size.max(text.len() as u64);
-    Some(DiffWorkingFile {
-        text,
-        save_path: diff.path.clone(),
-        abs_path: fs.root().join(&diff.path),
-        etag: content.etag,
-        mtime: content.mtime,
-        size,
-        encoding: content.encoding,
-        eol: content.eol,
-        remote: None,
-    })
-}
-
-/// What the diff loader learned about the remote file while reading it, so a
-/// save can use the same encoding, line ending and precondition the editor
-/// would.
-struct RemoteWorkingMeta {
-    encoding: TextEncoding,
-    eol: LineEnding,
-    etag: String,
-    mtime: u64,
-    size: u64,
-}
-
-fn remote_diff_working(
-    diff: &FileDiff,
-    fs: &RemoteFs,
-    meta: RemoteWorkingMeta,
-) -> Option<DiffWorkingFile> {
-    if diff.staged || !diff.new_exists || diff.binary || diff.truncated {
-        return None;
-    }
-    let text = diff_working_text(diff);
-    let size = meta.size.max(text.len() as u64);
-    Some(DiffWorkingFile {
-        text,
-        save_path: diff.path.clone(),
-        abs_path: PathBuf::new(),
-        etag: meta.etag,
-        mtime: meta.mtime,
-        size,
-        encoding: meta.encoding,
-        eol: meta.eol,
-        remote: Some(fs.clone()),
-    })
 }
 
 /// Whether `git show <rev>:<path>` failed only because the path does not exist
@@ -3544,20 +2715,6 @@ fn parent_path(path: &str) -> String {
 
 /// New path for an open editor after renaming `from` to `to`. Renaming a
 /// directory also moves the paths of every file open below it.
-/// Path an editor tab writes to. A diff tab's `path` is a display label
-/// ("diff: …"); the real file lives in `save_path`.
-fn editor_file_path(editor: &OpenFile) -> &str {
-    editor.save_path.as_deref().unwrap_or(&editor.path)
-}
-
-/// Rebuild a diff tab's display label after its file path changed.
-fn diff_tab_label(path: &str, staged: bool) -> String {
-    if staged {
-        format!("diff (staged): {path}")
-    } else {
-        format!("diff: {path}")
-    }
-}
 
 fn renamed_path(path: &str, from: &str, to: &str) -> Option<String> {
     if path == from {

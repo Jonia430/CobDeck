@@ -29,8 +29,6 @@ pub struct TerminalOutput {
     pub clipboard: Vec<String>,
     /// BEL was received.
     pub bell: bool,
-    /// New window title, if it changed.
-    pub title: Option<String>,
 }
 
 #[derive(Default)]
@@ -38,7 +36,6 @@ struct Effects {
     pty_write: Vec<u8>,
     clipboard: Vec<String>,
     bell: bool,
-    title: Option<String>,
     size_requests: Vec<Arc<dyn Fn(WindowSize) -> String + Send + Sync>>,
     color_requests: Vec<(usize, Arc<dyn Fn(AnsiRgb) -> String + Send + Sync>)>,
 }
@@ -51,8 +48,10 @@ impl EventListener for Listener {
         let mut effects = self.0.lock();
         match event {
             Event::PtyWrite(text) => effects.pty_write.extend_from_slice(text.as_bytes()),
-            Event::Title(title) => effects.title = Some(title),
-            Event::ResetTitle => effects.title = Some(String::new()),
+            // The session title has one authority: `cob-agent::StatusTracker`
+            // parses OSC 0/2 from the same byte stream. Keeping another copy in
+            // the emulator is what let the sidebar and the terminal disagree.
+            Event::Title(_) | Event::ResetTitle => {}
             Event::ClipboardStore(_, text) => effects.clipboard.push(text),
             Event::Bell => effects.bell = true,
             Event::TextAreaSizeRequest(formatter) => effects.size_requests.push(formatter),
@@ -72,7 +71,6 @@ pub struct Terminal {
     palette: Palette,
     cols: u16,
     rows: u16,
-    title: String,
     generation: u64,
     effects: Arc<Mutex<Effects>>,
 }
@@ -96,7 +94,6 @@ impl Terminal {
             palette: Palette::default(),
             cols,
             rows,
-            title: String::new(),
             generation: 0,
             effects,
         }
@@ -127,15 +124,7 @@ impl Terminal {
             pty_write: std::mem::take(&mut effects.pty_write),
             clipboard: std::mem::take(&mut effects.clipboard),
             bell: std::mem::take(&mut effects.bell),
-            title: None,
         };
-
-        if let Some(title) = effects.title.take() {
-            if title != self.title {
-                self.title = title.clone();
-                output.title = Some(title);
-            }
-        }
 
         let window_size = WindowSize {
             num_lines: self.rows,
@@ -231,10 +220,6 @@ impl Terminal {
         self.parser.stop_sync(&mut self.term);
         self.generation += 1;
         self.drain_effects()
-    }
-
-    pub fn title(&self) -> &str {
-        &self.title
     }
 
     /// Bumped by every mutation that can change what the screen shows (output,
@@ -350,7 +335,6 @@ impl Terminal {
                 blinking: cursor_style.blinking,
                 visible: cursor_visible && !cursor_hidden_by_shape,
             },
-            title: self.title.clone(),
             display_offset,
             history_size,
             modes: Modes::from_term_mode(*self.term.mode()),

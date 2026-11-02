@@ -773,6 +773,8 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | （未提交） | 第五轮：ENC-01 / FsOps（§9.9） | 新增 `cob-fsops`，本地与 SFTP 共用变更 / 保存决策 |
 | （未提交） | 第六轮：ENC-01 / GitCommand（§9.10） | 新增 `cob-gitcmd`，本地 argv 与远程 SSH 共用命令构建、路径 / 分支 / 修订校验与 hunk patch |
 | （未提交） | 第七轮：ENC-01 / SearchPlan（§9.11） | `cob-search::plan` 编译本地 / 远程两种搜索后端，远程解析只剩一份 |
+| （未提交） | 第八轮：ENC-03（部分）/ CFG-09（§9.12） | `storage.rs` 统一状态目录下所有文件名与 sanitize 规则 |
+| （未提交） | 第九轮：ENC-02 / ENC-03 / ENC-04（§9.13） | 会话标题与状态各只剩一份；键盘所有者枚举；`SpaceRuntime` 整体搬移；editor/diff/image/navigation 模型移入子模块；`ExplorerState` 私有化；`Frame::row_text` 长度校验；`Layout` 反序列化强制归一化 |
 
 - P0：25 / 25 已修，全部有触发路径复核（P0-13 的报告描述已更正，见 §9.1）。
 - P1：已修 40 余条（§9.3、§9.6、§9.8 三节相加），均有回归测试或说明为何只能靠行为评审。
@@ -788,9 +790,9 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 - [x] `GitCommand`：本地 `cob-git` 与远程 `scm.rs` 共用命令字符串构建 + 修订/路径校验（当前远程分支绕过 `check_rel`，hunk patch 生成器有两份）→ 见 §9.10：`cob-gitcmd`
 - [x] `SearchPlan`：把搜索选项编译成「本地 walker 参数 / 远程 grep 参数」两种后端，解析器只留一份（现在 `search.rs`、`app.rs`、`palette.rs` 三处各有一套 grep）→ 见 §9.11：`cob-search::plan`
 - [x] `FsOps`：写 / 拷贝 / 删除的语义与冲突策略收敛成 trait，本地与 SFTP 各实现一次（P0-04~07 已各自修过，抽层用来锁住不变量）→ 见 §9.9：`cob-fsops`，`cob-fs` / `cob-remote` 共用 `FsOps`
-- [ ] `ENC-02`：先建「键盘所有者」枚举与 `SpaceRuntime` 全量状态，再把 editor / diff / image / navigation 从 `app.rs` 移入 `app/` 子模块
-- [ ] `ENC-03`：消除剩余多源真相——会话标题（vte title / `OscScanner` / `Frame.title`）、会话状态（tracker / meta / 事件）、持久化文件名（connections / workspaces / app）
-- [ ] `ENC-04`：收紧公开可变状态（`ExplorerState` 的 `nodes` / `selection` / `find_mut`，`Frame` 字段长度校验）
+- [x] `ENC-02`：键盘所有者枚举、`SpaceRuntime` 整体搬移，以及 editor / diff / image / navigation 模型移入 `app/editor_model.rs`、`app/image_model.rs`、`app/nav.rs`（§9.13）
+- [x] `ENC-03`：会话标题只剩 `SessionMeta.title`（§9.13），会话状态只剩 `SessionHandle::meta()` 一份；持久化文件名见 §9.12
+- [ ] `ENC-04`：`ExplorerState` 已私有化、`Frame::row_text` 已做长度校验、`Layout` 反序列化强制 `normalize`（§9.13）；hunk 归属（`DiffHunk` / `GitHunk`）、`TerminalElement` 的 prepaint resize、`SavedAuth` 明文/密文仍未处理
 
 **2. 性能（仅剩元素树复用）**
 
@@ -808,7 +810,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 - [ ] `TERM-08 / 09 / 12 / 13 / 15 / 18 / 19`
 - [ ] `AGT-01 / 03~08 / 10~18`
 - [ ] `UI-02~16 / 18~23`（UI-17 已修，见 §9.8）
-- [ ] `CFG-03 / 05~09 / 11 / 12`（CFG-01 / 02 已修，见 §9.8）
+- [ ] `CFG-03 / 05~08 / 11 / 12`（CFG-01 / 02 见 §9.8；CFG-09 见 §9.12）
 - [ ] `TEST-01~25` 中尚未覆盖的部分
 - [ ] `MAYBE-01 / 03 / 04 / 05`（MAYBE-02 已随 UI-19 修复）
 
@@ -930,3 +932,70 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 - `cargo test -p cob-search`：22 通过（新增 6 条 plan 测试）。
 - `cargo test -p cobdeck`：129 通过（原远程解析测试已迁走）。
 - `cargo test --workspace` 全绿；clippy 无新增 warning。
+
+## 9.12 第八轮：ENC-03（部分）/ CFG-09 持久化文件名单一权威（2026-11-02）
+
+`state.json` 及其兄弟文件原先在 `app.rs`、`connections.rs`、`workspaces.rs`、`remote.rs` 四处各自推导，改一个名字要同步四个模块。新增 `apps/desktop/src/storage.rs`，作为状态目录下所有文件名的唯一来源。
+
+| 文件 / 目录 | 收敛前 | 收敛后 |
+| --- | --- | --- |
+| `state.json` | `state_path_under` / `migrate_legacy_state` / 测试各自 `join` | `storage::state(dir)` |
+| `layouts.json` | `workspaces.rs::layouts_path`、`app.rs::load_layout_store` | `storage::layouts(state_path)` |
+| `workspace-state.json` | `app.rs` 内联 | `storage::workspace_state` |
+| `last-session.json` | `load/save_last_session` 各写一次 | `storage::last_session` |
+| `recents.json` / `ssh-sessions.json` | `connections.rs` 两处 | `storage::recents` / `ssh_sessions` |
+| `known_hosts` 回退 | `app.rs` 内联 | `storage::known_hosts` |
+| `backups/` 与热退出文件 | `workspaces.rs` 自带 sanitize | `storage::backup(state_path, workspace_id)` |
+| `remote/<user>@<host>-<port>/` | `remote.rs::remote_state_path` | `storage::remote_state_path(global, user, host, port)` |
+
+- 文件名的 sanitize 规则也随之一处化：workspace id 只保留字母数字、`-`、`_`；远程主机名额外保留 `.` 与 `@`，`/` 等字符替换为 `_`，因此主机名无法逃出 `remote/` 子树。
+- 新增 3 条纯路径测试（兄弟文件、备份 sanitize、远程作用域）。
+- ENC-03 的其余两项（会话标题、会话状态的多源真相）本轮未动。
+
+### 验证
+
+- `cargo test -p cobdeck`：131 通过（原远程路径测试迁入 `storage`）。
+- `cargo test --workspace` 全绿；clippy 无新增 warning。
+
+## 9.13 第九轮：ENC-02 / ENC-03 / ENC-04 收口（2026-11-02）
+
+### ENC-03 会话标题：只剩 `SessionMeta.title`
+
+原先同一份 OSC 0/2 标题被解析三次、存三份：`cob-term::Terminal`（vte/alacritty）、`cob-agent::OscScanner`（进 `SessionMeta.title`）、`Frame.title`（随帧下发）。侧栏读 `SessionMeta`，终端测试读 `Frame`，两处可能不同。
+
+| 改动 | 结果 |
+| --- | --- |
+| `cob-term` 删除 `Terminal::title`、`Terminal.title`、`TerminalOutput.title`、`Frame.title`、`EventListener` 的标题存储 | 模拟器不再保存第二份标题；OSC 0/2 仍被完整消费 |
+| `SessionEvent::Title` 删除 | 没有消费者；事件枚举不再携带重复标题 |
+| `cob-agent::StatusTracker` 增加 `title()` 访问器 | actor 的屏幕检测 `Screen.title` 也改用 tracker 标题 |
+| 新增 actor 测试 `the_session_title_comes_from_the_meta_tracker` | `spawn_stream` 写入 OSC 标题后，`SessionHandle::meta().title` 是唯一可见结果 |
+
+### ENC-03 会话状态：`SessionHandle` 的元数据互斥量是唯一副本
+
+`SessionEvent::Meta` 原先携带整份 `SessionMeta`，与 `SessionHandle.meta` 互斥量并存；事件队列满时 UI 的副本会落后。现在：
+
+- `SessionEvent::Meta` 变成无载荷的「已变化」通知；actor 只更新互斥量，不再克隆快照入队。
+- `TerminalView` 删除 `pub meta: SessionMeta` 缓存；按键判断、侧栏、Explain 弹窗都直接读 `pane.session.meta()`。
+- `sync_meta` 少一次 `SessionMeta` 克隆（含标题/任务/agent 字符串）。
+
+### ENC-02 键盘所有者与空间状态
+
+- 新增 `KeyboardOwner` 枚举与 `CobDeckApp::keyboard_owner()`（`app/panes.rs`）：对话框、菜单、弹窗只在这一处列出，顺序与按键分发一致；`modal_is_open()` 变为 `keyboard_owner().is_modal()`。
+- `keys.rs` 中编辑器全屏的 Esc 判断原先手写一份部分模态清单，现改用 `modal_is_open()`，新增模态不会再漏。
+- `SpaceRuntime` 增加 `take_active` / `install`：布局、窗格、编辑器、活动编辑器与导航历史必须整体搬移，`switch_workspace` 不会只换一半；`nav` 也改为按工作区隔离，Alt+← 不会跳到另一个工作区的路径。
+- editor / diff / image / navigation 模型已从 `app.rs` 搬入子模块：`app/editor_model.rs`（`OpenFile`、`DiffView`、`DiffRevertUndo`、`DiffWorkingFile`、quick-diff、`EditorCloseScope`）、`app/image_model.rs`（查看器几何、缩放/平移、动画时钟）、`app/nav.rs`（`NavigationHistory`）。diff 渲染助手移入 `app/editor.rs`，diff 工作区文本/标签助手移入 `editor_model.rs`。类型与字段以 `pub(super)` 暴露给 `app` 子树，`app.rs` 从 4.86k 行降到约 4.0k 行。
+
+### ENC-04 不变量
+
+| 位置 | 改动 |
+| --- | --- |
+| `cob-explorer::ExplorerState` | `nodes / selection / anchor / sort / filter / show_hidden / nesting / nested_collapsed / badges` 改为私有；新增 `nodes()`、`is_empty()`、`show_hidden()`、`single_selection()`、`set_show_hidden()`、`set_filter()`、`set_nesting()`、`set_badges()`；`find_mut` 删除，排序与选择剪枝不能再被绕过 |
+| `cob-term::Frame::row_text` | 逐行用 `get(start..start + cols)` 校验单元格缓冲区长度；畸形帧（截断的测试帧或未来的生产者 bug）返回空串而不是越界 panic，新增 `a_truncated_cell_buffer_reads_as_empty_instead_of_panicking` |
+| `cob-layout::Layout` | 改为手写 `Deserialize`，反序列化后强制 `normalize()`：不存在的活动 tab/pane 被修复、split 比例被夹到 `MIN_RATIO..MAX_RATIO`；新增 `deserialization_normalizes_stale_tabs_and_panes`。`AppSettings::load` 与 `WorkspaceSet::load` 原本就归一化 |
+
+### 验证
+
+- `cargo test -p cob-term -p cob-agent -p cob-explorer -p cob-layout`：全部通过（cob-layout 6 条，含新的反序列化归一化用例）。
+- `cargo test -p cob-session`：33 通过（新增标题来源测试）。
+- `cargo test -p cobdeck`：131 通过。
+- `cargo fmt --all -- --check` 通过；clippy 仅剩既有风格 warning。

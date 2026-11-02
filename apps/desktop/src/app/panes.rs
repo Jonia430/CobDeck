@@ -24,35 +24,64 @@ impl CobDeckApp {
 
     /// Whether a dialog or the command palette is capturing keys, in which
     /// case editor navigation shortcuts should leave the keys alone.
-    /// Whether a dialog, menu or popup owns the keyboard.
-    ///
-    /// Everything that can appear above the normal layout must be listed here:
-    /// the FILES key handling and the global shortcuts are both gated on this,
-    /// so a missing flag lets keys reach the surface underneath.
     pub(super) fn modal_is_open(&self) -> bool {
-        self.palette_open
-            || self.agent_explain_open
-            || self.show_settings
-            || self.show_ssh
-            || self.show_ssh_picker
-            || self.pending_ssh_delete.is_some()
-            || self.startup_remote.is_some()
-            || self.rename.is_some()
-            || self.workspace_input.is_some()
-            || self.file_dialog.is_some()
-            || self.inline_file_edit.is_some()
-            || self.new_tab_input.is_some()
-            || self.custom_agent_form.is_some()
-            || self.hunks.is_some()
-            || self.pending_workspace_close.is_some()
-            || self.pending_discard.is_some()
-            || self.pending_settings_reset.is_some()
-            || self.pending_move_conflict.is_some()
-            || self.context_menu.is_some()
-            || self.theme_menu_open
-            || self.prompt_menu_open
-            || self.branch_input.is_some()
-            || self.recording_shortcut.is_some()
+        self.keyboard_owner().is_modal()
+    }
+
+    /// The single authority for keyboard ownership. Order matters: the first
+    /// open surface wins, matching the key handler's dispatch order. Every
+    /// dialog, menu and popup must be listed here and nowhere else.
+    pub(super) fn keyboard_owner(&self) -> KeyboardOwner {
+        use KeyboardOwner::*;
+        if self.new_tab_input.is_some() {
+            NewTabInput
+        } else if self.pending_ssh_delete.is_some() {
+            SshDeleteConfirm
+        } else if self.show_ssh_picker {
+            SshPicker
+        } else if self.show_ssh {
+            SshForm
+        } else if self.workspace_input.is_some() {
+            WorkspaceInput
+        } else if self.inline_file_edit.is_some() {
+            InlineFileEdit
+        } else if self.file_dialog.is_some() {
+            FileDialog
+        } else if self.pending_workspace_close.is_some() {
+            WorkspaceCloseConfirm
+        } else if self.pending_discard.is_some() {
+            DiscardConfirm
+        } else if self.pending_settings_reset.is_some() {
+            SettingsResetConfirm
+        } else if self.pending_move_conflict.is_some() {
+            MoveConflictConfirm
+        } else if self.context_menu.is_some() {
+            ContextMenu
+        } else if self.palette_open {
+            Palette
+        } else if self.rename.is_some() {
+            Rename
+        } else if self.agent_explain_open {
+            AgentExplain
+        } else if self.show_settings {
+            Settings
+        } else if self.hunks.is_some() {
+            Hunks
+        } else if self.custom_agent_form.is_some() {
+            CustomAgentForm
+        } else if self.startup_remote.is_some() {
+            StartupRemote
+        } else if self.theme_menu_open {
+            ThemeMenu
+        } else if self.prompt_menu_open {
+            PromptMenu
+        } else if self.branch_input.is_some() {
+            BranchInput
+        } else if self.recording_shortcut.is_some() {
+            ShortcutRecording
+        } else {
+            Layout
+        }
     }
 
     pub(super) fn active_ids(&self) -> Option<(String, String)> {

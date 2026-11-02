@@ -483,6 +483,13 @@ impl StatusTracker {
         self.agent.as_ref()
     }
 
+    /// The live OSC 0/2 title. This tracker is the only authority for the
+    /// session title: the terminal emulator deliberately does not keep a
+    /// second copy, and the actor feeds it the same bytes.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
     pub fn agent_source(&self) -> Option<AgentSource> {
         self.agent_source
     }

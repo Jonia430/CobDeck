@@ -21,7 +21,6 @@ impl CobDeckApp {
                     None,
                     true,
                     show_terminals,
-                    cx,
                 )
             } else if let Some(space) = self.spaces.get(&workspace.id) {
                 collect_sidebar_sessions(
@@ -31,7 +30,6 @@ impl CobDeckApp {
                     None,
                     false,
                     show_terminals,
-                    cx,
                 )
             } else if let Some(stored) = self.stored_layouts.spaces.get(&workspace.id) {
                 collect_sidebar_sessions(
@@ -41,7 +39,6 @@ impl CobDeckApp {
                     Some(stored),
                     false,
                     show_terminals,
-                    cx,
                 )
             } else {
                 Vec::new()

@@ -78,9 +78,7 @@ impl Capture {
     }
 
     fn title(&self) -> String {
-        self.frame()
-            .map(|frame| frame.title.clone())
-            .unwrap_or_default()
+        self.handle.meta().title.unwrap_or_default()
     }
 
     fn state(&self) -> String {

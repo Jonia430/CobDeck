@@ -33,12 +33,16 @@ pub enum SessionKind {
 
 #[derive(Clone, Debug)]
 pub enum SessionEvent {
-    Exited { code: Option<i32> },
+    Exited {
+        code: Option<i32>,
+    },
     Error(String),
-    Title(String),
     Clipboard(String),
     Bell,
-    Meta(SessionMeta),
+    /// The metadata mutex changed. The payload is deliberately not carried:
+    /// `SessionHandle::meta()` is the single copy, so a queued event can never
+    /// deliver a stale snapshot.
+    Meta,
 }
 
 /// Latest-wins frame slot plus a one-shot wake. Intermediate frames are
@@ -702,9 +706,9 @@ impl Actor {
 
     fn sync_meta(&mut self, change: MetaChange, force: bool) {
         let snapshot = self.tracker.snapshot();
-        *self.meta.lock() = snapshot.clone();
+        *self.meta.lock() = snapshot;
         if change.changed() || force || self.last_meta.elapsed() >= Duration::from_millis(250) {
-            let _ = self.events.try_send(SessionEvent::Meta(snapshot));
+            let _ = self.events.try_send(SessionEvent::Meta);
             self.last_meta = Instant::now();
         }
     }
@@ -935,7 +939,9 @@ impl Actor {
     /// and reads the same grid the next frame will show.
     fn observe_screen(&mut self) {
         let screen = Screen {
-            title: self.terminal.title().to_string(),
+            // Same authority as `SessionMeta::title`; the emulator no longer
+            // stores a competing copy.
+            title: self.tracker.title().unwrap_or_default().to_string(),
             lines: self.terminal.visible_lines(),
         };
         self.last_screen = Instant::now();
@@ -951,9 +957,6 @@ impl Actor {
     fn apply_output(&mut self, output: TerminalOutput) {
         if !output.pty_write.is_empty() {
             self.write_pty(&output.pty_write);
-        }
-        if let Some(title) = output.title {
-            let _ = self.events.try_send(SessionEvent::Title(title));
         }
         for text in output.clipboard {
             let _ = self.events.try_send(SessionEvent::Clipboard(text));
@@ -1067,6 +1070,20 @@ mod tests {
             thread::sleep(Duration::from_millis(15));
         }
         false
+    }
+
+    #[test]
+    fn the_session_title_comes_from_the_meta_tracker() {
+        let (handle, peer) = spawn_stream(40, 10, 200, "title".to_string()).expect("spawn stream");
+        peer.output(b"\x1b]0;deploy logs\x07");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if handle.meta().title.as_deref() == Some("deploy logs") {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("metadata never carried the OSC title");
     }
 
     #[test]

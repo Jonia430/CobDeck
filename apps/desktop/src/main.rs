@@ -8,6 +8,7 @@ mod image_cache;
 mod markdown;
 mod runtime;
 mod starship;
+mod storage;
 mod theme;
 mod ui;
 

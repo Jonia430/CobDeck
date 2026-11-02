@@ -62,25 +62,6 @@ fn shell_basename(path: &str) -> String {
     }
 }
 
-/// `remote/<user>@<host>-<port>/state.json`, beside the local `state.json`.
-pub(super) fn remote_state_path(global_state_path: &Path, config: &SshConfig) -> PathBuf {
-    let base = global_state_path.parent().unwrap_or_else(|| Path::new("."));
-    let raw = format!("{}@{}", config.user, config.host);
-    let safe: String = raw
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '@') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    base.join("remote")
-        .join(format!("{safe}-{}", config.port))
-        .join("state.json")
-}
-
 impl CobDeckApp {
     pub(super) fn is_remote(&self) -> bool {
         self.remote.is_some()
@@ -471,6 +452,7 @@ impl CobDeckApp {
                 panes,
                 editors: Vec::new(),
                 active_editor: 0,
+                nav: NavigationHistory::default(),
             },
         );
     }
@@ -1495,24 +1477,5 @@ mod tests {
         assert_eq!(shell_basename("-zsh"), "zsh");
         assert_eq!(shell_basename("bash"), "bash");
         assert_eq!(shell_basename(""), "sh");
-    }
-
-    #[test]
-    fn remote_state_is_scoped_to_the_account_and_port() {
-        let base = PathBuf::from("/tmp/cobdeck/state.json");
-        let config = SshConfig {
-            host: "example.com".into(),
-            port: 2222,
-            user: "root".into(),
-            auth: SshAuth::Password("x".into()),
-            cols: 80,
-            rows: 24,
-            scrollback: 1000,
-            accept_unknown_host_key: false,
-            known_hosts_path: None,
-            known_hosts_fallback_path: None,
-        };
-        let path = remote_state_path(&base, &config);
-        assert!(path.ends_with("remote/root@example.com-2222/state.json"));
     }
 }

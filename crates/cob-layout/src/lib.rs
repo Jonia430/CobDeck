@@ -4,7 +4,7 @@
 //! which panes exist, how they are nested, and how much space each side gets.
 //! The GPUI layer renders it; sessions live in a separate pane runtime map.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub const MIN_RATIO: f32 = 0.12;
 pub const MAX_RATIO: f32 = 0.88;
@@ -304,11 +304,35 @@ impl TabLayout {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Layout {
     pub tabs: Vec<TabLayout>,
     #[serde(default)]
     pub active_tab: Option<String>,
+}
+
+/// Deserialization always runs [`Layout::normalize`]. Persisted layouts can be
+/// edited by hand, truncated or produced by an older build; without this every
+/// load path would have to remember the call, and one forgotten call leaves an
+/// active tab/pane that no longer exists.
+impl<'de> Deserialize<'de> for Layout {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            tabs: Vec<TabLayout>,
+            #[serde(default)]
+            active_tab: Option<String>,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        let mut layout = Self {
+            tabs: raw.tabs,
+            active_tab: raw.active_tab,
+        };
+        layout.normalize();
+        Ok(layout)
+    }
 }
 
 impl Layout {
@@ -573,5 +597,36 @@ mod tests {
         let json = serde_json::to_string(&layout).unwrap();
         let restored: Layout = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, layout);
+    }
+
+    #[test]
+    fn deserialization_normalizes_stale_tabs_and_panes() {
+        // A hand-edited or old file: the active tab does not exist, the tab's
+        // active pane is missing, and the split ratio is out of range.
+        let json = r#"{
+            "tabs": [{
+                "id": "t1",
+                "title": "1",
+                "root": {
+                    "type": "split",
+                    "split_id": "s1",
+                    "direction": "row",
+                    "ratio": 12.0,
+                    "first": {"type": "leaf", "pane_id": "p1"},
+                    "second": {"type": "leaf", "pane_id": "p2"}
+                },
+                "active_pane": "gone"
+            }],
+            "active_tab": "gone"
+        }"#;
+        let layout: Layout = serde_json::from_str(json).unwrap();
+        assert_eq!(layout.active_tab.as_deref(), Some("t1"));
+        let tab = layout.tab("t1").unwrap();
+        assert_eq!(tab.active_pane.as_deref(), Some("p1"));
+        let Some(PaneNode::Split { ratio, .. }) = tab.root.as_ref() else {
+            panic!("expected a split");
+        };
+        assert!(*ratio <= MAX_RATIO);
+        assert!(*ratio >= MIN_RATIO);
     }
 }

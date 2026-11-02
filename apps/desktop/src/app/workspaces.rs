@@ -41,10 +41,6 @@ impl CobDeckApp {
         cx.notify();
     }
 
-    pub(super) fn layouts_path(&self) -> PathBuf {
-        self.state_path.with_file_name("layouts.json")
-    }
-
     pub(super) fn persist_layouts(&mut self) {
         // Snapshot this window's previous view before applying the live
         // layouts; the diff against it decides which entries to write.
@@ -70,8 +66,7 @@ impl CobDeckApp {
         }
         // Merge only the entries this window changed over a fresh read, so a
         // second window's layouts (and unrelated workspaces) survive.
-        let path = self.layouts_path();
-        let mut merged = load_layout_store(&path);
+        let mut merged = load_layout_store(&self.state_path);
         for (id, space) in &self.stored_layouts.spaces {
             if previous.spaces.get(id) != Some(space) {
                 merged.spaces.insert(id.clone(), space.clone());
@@ -82,7 +77,7 @@ impl CobDeckApp {
                 merged.spaces.remove(id);
             }
         }
-        if let Err(error) = save_layout_store(&path, &merged) {
+        if let Err(error) = save_layout_store(&self.state_path, &merged) {
             self.error = Some(format!("cannot save layout: {error}"));
         }
     }
@@ -172,22 +167,8 @@ impl CobDeckApp {
         self.load_hot_exit_backups(id);
     }
 
-    pub(super) fn hot_exit_dir(&self) -> PathBuf {
-        self.state_path.with_file_name("backups")
-    }
-
     pub(super) fn hot_exit_path(&self, workspace: &str) -> PathBuf {
-        let safe: String = workspace
-            .chars()
-            .map(|ch| {
-                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                    ch
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        self.hot_exit_dir().join(format!("{safe}.json"))
+        crate::storage::backup(&self.state_path, workspace)
     }
 
     /// Restore dirty buffers saved by `Drop`. A buffer whose file was deleted
@@ -436,12 +417,8 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) -> bool {
         if let Some(space) = self.spaces.remove(id) {
-            self.layout = space.layout;
-            self.panes = space.panes;
-            self.editors = space.editors;
-            self.active_editor = space
-                .active_editor
-                .min(self.editors.len().saturating_sub(1));
+            space.install(self);
+            self.active_editor = self.active_editor.min(self.editors.len().saturating_sub(1));
             return true;
         }
         if self.is_remote() {
@@ -519,25 +496,11 @@ impl CobDeckApp {
 
         self.persist_layouts();
         self.persist_workspace_state();
-        let layout = std::mem::take(&mut self.layout);
-        let panes = std::mem::take(&mut self.panes);
-        let editors = std::mem::take(&mut self.editors);
-        let active_editor = std::mem::take(&mut self.active_editor);
-        self.spaces.insert(
-            current.clone(),
-            SpaceRuntime {
-                layout,
-                panes,
-                editors,
-                active_editor,
-            },
-        );
+        let space = SpaceRuntime::take_active(self);
+        self.spaces.insert(current.clone(), space);
         if !self.workspaces.activate(&id) {
             if let Some(space) = self.spaces.remove(&current) {
-                self.layout = space.layout;
-                self.panes = space.panes;
-                self.editors = space.editors;
-                self.active_editor = space.active_editor;
+                space.install(self);
             }
             self.workspaces.activate(&current);
             return;

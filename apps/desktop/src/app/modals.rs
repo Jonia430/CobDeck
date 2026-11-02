@@ -394,7 +394,7 @@ impl CobDeckApp {
         let meta = self
             .active_ids()
             .and_then(|(_, pane)| self.panes.get(&pane))
-            .map(|pane| pane.view.read(cx).meta.clone());
+            .map(|pane| pane.session.meta());
 
         let mut rows: Vec<(String, String)> = Vec::new();
         if let Some(meta) = &meta {
