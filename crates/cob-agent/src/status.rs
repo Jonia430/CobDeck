@@ -494,6 +494,13 @@ impl StatusTracker {
         self.screen_profile
     }
 
+    /// True while a Working -> plain-idle transition waits for another screen
+    /// sample. The actor must keep sampling even when the terminal generation
+    /// has not changed, otherwise the pending transition can never confirm.
+    pub fn needs_idle_confirmation(&self) -> bool {
+        self.pending_idle_since.is_some() && self.ended_ms.is_none()
+    }
+
     pub fn started_at(&self) -> Instant {
         self.started_at
     }
@@ -1035,6 +1042,9 @@ mod tests {
         // No prompt box and no blocker: hold the transition for confirmation.
         tracker.observe_screen(&screen(&["settling"]), 1200);
         assert_eq!(tracker.snapshot().status, SessionStatus::Working);
+        // The actor keeps sampling while this is pending, even if the
+        // terminal generation does not change.
+        assert!(tracker.needs_idle_confirmation());
         // The actor tick must not release the hold between observations.
         tracker.tick(1210);
         assert_eq!(tracker.snapshot().status, SessionStatus::Working);
@@ -1042,6 +1052,7 @@ mod tests {
         assert_eq!(tracker.snapshot().status, SessionStatus::Working);
         tracker.observe_screen(&screen(&["settling"]), 1400);
         assert_eq!(tracker.snapshot().status, SessionStatus::Idle);
+        assert!(!tracker.needs_idle_confirmation());
     }
 
     #[test]

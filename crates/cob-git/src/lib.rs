@@ -276,11 +276,20 @@ impl FileDiff {
         };
         self.new_lines = decoded.lines;
         self.new_ends_with_newline = decoded.ends_with_newline;
-        self.new_crlf = decoded.crlf;
-        self.new_bom = decoded.bom;
+        // The editor buffer is normalised to LF and never carries a BOM, so
+        // `decoded` cannot describe the file's on-disk encoding. Keep what the
+        // working tree had when the diff was loaded: a later save or hunk
+        // revert must write the original EOL/BOM back.
         self.new_exists = true;
         self.binary = false;
-        self.truncated = false;
+        if self.old_lines.len().saturating_add(self.new_lines.len()) > MAX_DIFF_LINES {
+            // The edited buffer can still be larger than the aligned-diff
+            // budget; do not build a rows vector the view refuses to paint.
+            self.truncated = true;
+            self.rows.clear();
+            self.hunks.clear();
+            return;
+        }
         let (rows, hunks) = build_aligned_diff(&self.old_lines, &self.new_lines);
         let (additions, deletions) = count_diff_rows(&rows);
         self.additions = additions;
@@ -408,8 +417,13 @@ impl FileDiff {
     pub fn worktree_matches(&self, bytes: &[u8]) -> bool {
         match decode_text(bytes) {
             Some(decoded) => {
+                // Line text is compared after normalisation, but a change of
+                // line ending or BOM alone is still a change: a revert would
+                // silently rewrite the user's encoding back to the stale one.
                 decoded.lines == self.new_lines
                     && decoded.ends_with_newline == self.new_ends_with_newline
+                    && decoded.crlf == self.new_crlf
+                    && decoded.bom == self.new_bom
             }
             None => false,
         }
@@ -1289,7 +1303,16 @@ impl GitRepo {
     pub fn unstage_all(&self) -> Result<(), GitError> {
         match self.run(&["reset", "--", "."]) {
             Ok(_) => Ok(()),
-            Err(_) => self.run(&["rm", "--cached", "-r", "--", "."]).map(|_| ()),
+            Err(error) => {
+                // Removing every index entry is only equivalent to unstaging
+                // when there is no HEAD to reset to. Running it after any
+                // other failure would rewrite the whole index.
+                if self.run(&["rev-parse", "--verify", "-q", "HEAD"]).is_err() {
+                    self.run(&["rm", "--cached", "-r", "--", "."]).map(|_| ())
+                } else {
+                    Err(error)
+                }
+            }
         }
     }
 
@@ -2067,6 +2090,57 @@ mod tests {
         Some((dir, repo))
     }
 
+    /// An initialised repository whose branch has no commit yet.
+    fn temp_repo_unborn(name: &str) -> Option<(PathBuf, GitRepo)> {
+        let dir = std::env::temp_dir().join(format!(
+            "cob-git-{name}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).ok()?;
+        let run = |args: &[&str]| {
+            git_command()
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+        };
+        run(&["init"]).or_else(|| run(&["init", "-b", "main"]))?;
+        run(&["config", "user.email", "test@example.com"])?;
+        run(&["config", "user.name", "Test"])?;
+        let repo = GitRepo::new(&dir).ok()?;
+        Some((dir, repo))
+    }
+
+    #[test]
+    fn unstage_all_works_before_the_first_commit() {
+        let Some((dir, repo)) = temp_repo_unborn("unborn") else {
+            return;
+        };
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        assert!(
+            repo.status()
+                .unwrap()
+                .files
+                .iter()
+                .any(|file| file.path == "a.txt" && file.staged)
+        );
+        repo.unstage_all().unwrap();
+        let status = repo.status().unwrap();
+        assert!(
+            status
+                .files
+                .iter()
+                .any(|file| file.path == "a.txt" && file.unstaged && !file.staged),
+            "the file should be untracked again"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn status_stage_unstage_commit() {
         let Some((dir, repo)) = temp_repo("status") else {
@@ -2404,6 +2478,43 @@ mod tests {
                 .any(|row| row.new_text.as_deref() == Some("three"))
         );
         assert_eq!(diff.hunks.len(), 1);
+    }
+
+    #[test]
+    fn editing_working_text_preserves_the_files_line_endings() {
+        // The editor buffer is always LF; that must not downgrade a CRLF file
+        // when the diff model is recomputed after an edit.
+        let mut diff = FileDiff::build(
+            "f.txt",
+            "f.txt",
+            false,
+            Some(b"one\r\n"),
+            Some(b"two\r\n"),
+            false,
+        );
+        assert!(diff.new_crlf);
+        diff.update_working_text("three\n");
+        assert!(diff.new_crlf, "editing must not rewrite CRLF as LF");
+        assert!(
+            diff.worktree_matches(b"three\r\n"),
+            "the stale diff must still match the CRLF file it was loaded from"
+        );
+        assert!(!diff.worktree_matches(b"three\n"));
+    }
+
+    #[test]
+    fn worktree_matches_rejects_an_eol_or_bom_only_change() {
+        let diff = FileDiff::build(
+            "f.txt",
+            "f.txt",
+            false,
+            Some(b"one\n"),
+            Some(b"two\n"),
+            false,
+        );
+        assert!(diff.worktree_matches(b"two\n"));
+        assert!(!diff.worktree_matches(b"two\r\n"));
+        assert!(!diff.worktree_matches(b"\xEF\xBB\xBFtwo\n"));
     }
 
     #[test]

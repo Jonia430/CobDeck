@@ -281,6 +281,29 @@ impl WorkspaceSet {
         let text = fs::read_to_string(path).ok()?;
         match serde_json::from_str::<PersistedState>(&text) {
             Ok(mut state) => {
+                // A file from a newer build may use fields this binary does
+                // not understand. Loading it would silently drop them and the
+                // next save would overwrite the user's state; preserve the
+                // file and start fresh instead.
+                if state.version > STATE_VERSION {
+                    log_broken(
+                        path,
+                        &format!(
+                            "state version {} is newer than this build's {STATE_VERSION}",
+                            state.version
+                        ),
+                    );
+                    return None;
+                }
+                // Duplicate ids make two rows address the same workspace, and
+                // an empty id/root cannot be selected at all. Drop them before
+                // anything indexes the list by id.
+                let mut seen = std::collections::HashSet::new();
+                state.workspaces.retain(|workspace| {
+                    !workspace.id.is_empty()
+                        && !workspace.root.as_os_str().is_empty()
+                        && seen.insert(workspace.id.clone())
+                });
                 let max_id = state
                     .workspaces
                     .iter()
@@ -324,9 +347,6 @@ impl WorkspaceSet {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), WorkspaceError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|error| WorkspaceError::Io(error.to_string()))?;
-        }
         let state = PersistedState {
             version: STATE_VERSION,
             workspaces: self.workspaces.clone(),
@@ -335,13 +355,8 @@ impl WorkspaceSet {
         };
         let text = serde_json::to_string_pretty(&state)
             .map_err(|error| WorkspaceError::Io(error.to_string()))?;
-        let temp = path.with_extension("json.tmp");
-        fs::write(&temp, text).map_err(|error| WorkspaceError::Io(error.to_string()))?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        fs::rename(&temp, path).map_err(|error| WorkspaceError::Io(error.to_string()))?;
-        Ok(())
+        cob_persist::write_atomic(path, text.as_bytes())
+            .map_err(|error| WorkspaceError::Io(error.to_string()))
     }
 
     /// Save this window's changes over a fresh read of `path`.
@@ -563,6 +578,46 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert!(!loaded.get("w1").unwrap().show_terminals);
 
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn a_newer_state_version_is_preserved_instead_of_downgraded() {
+        let state_dir = temp_dir("newer-version");
+        let path = state_dir.join("state.json");
+        fs::write(
+            &path,
+            r#"{"version":99,"workspaces":[{"id":"w1","name":"future","root":"C:\\future","created_at":1}],"next_id":2}"#,
+        )
+        .unwrap();
+        assert!(WorkspaceSet::load(&path).is_none());
+        assert!(!path.exists(), "the newer state must not be overwritten");
+        let preserved = fs::read_dir(&state_dir).unwrap().any(|entry| {
+            entry
+                .ok()
+                .and_then(|entry| entry.file_name().into_string().ok())
+                .is_some_and(|name| name.starts_with("state.json.broken-"))
+        });
+        assert!(preserved, "the newer state should be kept as a backup");
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn duplicate_or_empty_workspace_ids_are_dropped_on_load() {
+        let state_dir = temp_dir("duplicate-ids");
+        let path = state_dir.join("state.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"workspaces":[
+                {"id":"w1","name":"first","root":"C:\\one","created_at":1},
+                {"id":"w1","name":"second","root":"C:\\two","created_at":2},
+                {"id":"","name":"empty","root":"C:\\three","created_at":3}
+            ],"active_workspace":"w1","next_id":2}"#,
+        )
+        .unwrap();
+        let loaded = WorkspaceSet::load(&path).expect("state should load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get("w1").unwrap().name, "first");
         let _ = fs::remove_dir_all(state_dir);
     }
 

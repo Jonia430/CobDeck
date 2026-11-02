@@ -705,6 +705,9 @@ async fn run_channel(
     mut channel: Channel<russh::client::Msg>,
     mut peer: cob_session::StreamPeer,
 ) {
+    // A separate feed handle lets the pump await a full queue without blocking
+    // a runtime worker; `commands` stays owned by this task.
+    let feed = peer.feed_handle();
     loop {
         tokio::select! {
             command = peer.commands.recv() => {
@@ -715,7 +718,7 @@ async fn run_channel(
                 match command {
                     cob_session::StreamCommand::Write(bytes) => {
                         if let Err(error) = channel.data_bytes(bytes).await {
-                            peer.error(format!("ssh write failed: {error}"));
+                            feed.send(cob_session::Feed::Error(format!("ssh write failed: {error}"))).await;
                             break;
                         }
                     }
@@ -724,7 +727,7 @@ async fn run_channel(
                             .window_change(cols.max(2) as u32, rows.max(1) as u32, 0, 0)
                             .await
                         {
-                            peer.error(format!("ssh resize failed: {error}"));
+                            feed.send(cob_session::Feed::Error(format!("ssh resize failed: {error}"))).await;
                         }
                     }
                     cob_session::StreamCommand::Close => {
@@ -735,14 +738,19 @@ async fn run_channel(
             }
             message = channel.wait() => {
                 match message {
-                    Some(ChannelMsg::Data { data }) => peer.output(&data),
-                    Some(ChannelMsg::ExtendedData { data, .. }) => peer.output(&data),
+                    Some(ChannelMsg::Data { data }) => feed.send(cob_session::Feed::Bytes(data.to_vec())).await,
+                    Some(ChannelMsg::ExtendedData { data, .. }) => feed.send(cob_session::Feed::Bytes(data.to_vec())).await,
                     Some(ChannelMsg::ExitStatus { exit_status }) => {
-                        peer.exit(Some(exit_status as i32));
+                        feed.send(cob_session::Feed::Exit(Some(exit_status as i32))).await;
+                        // The actor holds the exit until EOF so any data
+                        // already queued behind it is parsed into the final
+                        // frame instead of being dropped.
+                        feed.send(cob_session::Feed::Eof).await;
                         break;
                     }
                     Some(ChannelMsg::ExitSignal { .. }) | Some(ChannelMsg::Close) | None => {
-                        peer.exit(None);
+                        feed.send(cob_session::Feed::Exit(None)).await;
+                        feed.send(cob_session::Feed::Eof).await;
                         break;
                     }
                     Some(ChannelMsg::Eof) => {}

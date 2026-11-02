@@ -198,15 +198,25 @@ impl CobDeckApp {
                 .child(body)
         });
 
-        let resizer = self.show_dock.then(|| {
+        let resizer = self
+            .show_dock
+            .then(|| div().w(px(SPLITTER_WIDTH)).h_full().flex_shrink_0());
+        // Painted after the dock panel and extending into it, so the grab
+        // area never overlaps the terminal scrollbar on the left.
+        let resizer_handle = self.show_dock.then(|| {
+            let group = SharedString::from("dock-splitter");
             div()
                 .id("dock-resizer")
-                .w(px(6.0))
+                // The strip extends into the dock body; block clicks from
+                // reaching the file tree / search / Git rows underneath.
+                .occlude()
+                .group(group.clone())
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(px(SPLITTER_GRAB_WIDTH))
                 .h_full()
-                .flex_shrink_0()
-                .bg(rgba(theme::selected()))
                 .cursor(CursorStyle::ResizeLeftRight)
-                .hover(|style| style.bg(rgba(theme::accent_border())))
                 .on_drag(DockResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
                 .on_mouse_up(
                     MouseButton::Left,
@@ -221,6 +231,16 @@ impl CobDeckApp {
                         this.save_settings();
                         cx.notify();
                     }),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(SPLITTER_WIDTH))
+                        .h_full()
+                        .bg(rgba(theme::border_strong()))
+                        .group_hover(group, |style| style.bg(rgba(theme::accent_border()))),
                 )
         });
 
@@ -296,9 +316,12 @@ impl CobDeckApp {
         div()
             .relative()
             .h_full()
-            .w(px(
-                DOCK_RAIL_WIDTH + if self.show_dock { width + 6.0 } else { 0.0 }
-            ))
+            .w(px(DOCK_RAIL_WIDTH
+                + if self.show_dock {
+                    width + SPLITTER_WIDTH
+                } else {
+                    0.0
+                }))
             .flex()
             .flex_row()
             .flex_shrink_0()
@@ -322,6 +345,7 @@ impl CobDeckApp {
                     .child(git_button)
                     .child(div().flex_1()),
             )
+            .children(resizer_handle)
             .into_any_element()
     }
 }

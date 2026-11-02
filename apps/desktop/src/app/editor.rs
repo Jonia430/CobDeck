@@ -76,12 +76,20 @@ impl EditorLineIndex {
     /// version to 0, so a cached index can outlive its buffer. Requiring the
     /// original byte length keeps slicing in bounds and refuses a shrunk or
     /// grown buffer.
+    ///
+    /// A same-length reload is still a different buffer: a byte offset that
+    /// fell before a multi-byte character can now point into the middle of one,
+    /// and `&text[range]` panics. Every boundary is therefore checked against
+    /// the candidate text, and each line must still end at `\n` (or the end of
+    /// the buffer), which is the invariant `new` establishes.
     fn fits(&self, text: &str) -> bool {
         self.text_len == text.len()
-            && self
-                .ranges
-                .last()
-                .is_none_or(|range| range.end <= text.len())
+            && self.ranges.iter().all(|range| {
+                range.start <= range.end
+                    && text.is_char_boundary(range.start)
+                    && text.is_char_boundary(range.end)
+                    && (range.end == text.len() || text.as_bytes()[range.end] == b'\n')
+            })
     }
 
     /// Byte range of line `index`, past the end when the buffer is shorter.
@@ -101,6 +109,13 @@ fn diff_working_line<'a>(text: &'a str, lines: &EditorLineIndex, line: usize) ->
         return None;
     }
     text.get(range)
+}
+
+/// Whether a freshly loaded `incoming` tab may replace the tab already open at
+/// the same path. A dirty buffer is protected: reloading the file from disk
+/// (or a stale diff rebuild) must not discard edits the user has not saved.
+fn may_replace_editor(existing: &OpenFile, incoming: &OpenFile) -> bool {
+    !existing.dirty() || existing.text == incoming.text
 }
 
 /// Indices to close for `scope`, relative to `target`. Ascending, so callers
@@ -130,7 +145,7 @@ fn clamp_editor_line(line: &str) -> (&str, bool) {
 
 /// Expand a byte offset to the identifier-like run around it (double-click).
 fn word_range(text: &str, offset: usize) -> (usize, usize) {
-    let offset = offset.min(text.len());
+    let offset = editor_floor_char_boundary(text, offset);
     let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
     let start = text[..offset]
         .char_indices()
@@ -149,7 +164,7 @@ fn word_range(text: &str, offset: usize) -> (usize, usize) {
 /// The logical line around `cursor`, including its trailing newline. This is
 /// what Ctrl+C / Ctrl+X copy when there is no selection, like VS Code.
 fn line_range(text: &str, cursor: usize) -> (usize, usize) {
-    let cursor = cursor.min(text.len());
+    let cursor = editor_floor_char_boundary(text, cursor);
     let start = text[..cursor]
         .rfind('\n')
         .map(|index| index + 1)
@@ -644,12 +659,13 @@ impl CobDeckApp {
         let Some(view) = self.active_file().and_then(|file| file.diff.clone()) else {
             return;
         };
-        let (path, orig_path, staged) = {
+        let (path, orig_path, staged, repo_root) = {
             let borrowed = view.borrow();
             (
                 borrowed.diff.path.clone(),
                 borrowed.orig_path.clone(),
                 borrowed.diff.staged,
+                borrowed.repo_root.clone(),
             )
         };
         let Some(undo) = self.diff_revert_undo.take() else {
@@ -668,14 +684,16 @@ impl CobDeckApp {
 
         let patch = undo.patch.clone();
         let Some(remote) = undo.remote else {
-            let result = match self.git.as_ref() {
-                Some(repo) => if staged {
+            // Same repository the diff tab records, not whichever workspace
+            // happens to be active now.
+            let result = match GitRepo::new(&repo_root) {
+                Ok(repo) => if staged {
                     repo.apply_index_patch(&patch)
                 } else {
                     repo.apply_worktree_patch(&patch)
                 }
                 .map_err(|error| error.to_string()),
-                None => Err("not a git repository".to_string()),
+                Err(error) => Err(error.to_string()),
             };
             match result {
                 Ok(()) => {
@@ -776,20 +794,26 @@ impl CobDeckApp {
 
     /// Revert exactly one changed block, either in the working tree or in the
     /// index for a staged diff.
+    ///
+    /// The tab is located by the `DiffView` the click was painted from, not by
+    /// its position in `editors`: the tab order can change between rendering
+    /// and the click, and reverting through a stale index would edit another
+    /// file's hunk.
     pub(super) fn diff_revert_hunk(
         &mut self,
-        tab_index: usize,
+        view: &Rc<RefCell<DiffView>>,
         hunk_index: usize,
         cx: &mut Context<Self>,
     ) {
-        let Some(view) = self
-            .editors
-            .get(tab_index)
-            .and_then(|file| file.diff.clone())
-        else {
+        if !self.editors.iter().any(|file| {
+            file.diff
+                .as_ref()
+                .is_some_and(|shown| Rc::ptr_eq(shown, view))
+        }) {
             return;
-        };
-        let (hunk, path, orig_path, staged, remote) = {
+        }
+        let view = view.clone();
+        let (hunk, path, orig_path, staged, remote, repo_root) = {
             let borrowed = view.borrow();
             if borrowed.busy {
                 return;
@@ -803,6 +827,7 @@ impl CobDeckApp {
                 borrowed.orig_path.clone(),
                 borrowed.diff.staged,
                 borrowed.remote.clone(),
+                borrowed.repo_root.clone(),
             )
         };
         if self.diff_path_conflicted(&path) {
@@ -831,14 +856,18 @@ impl CobDeckApp {
         let Some(remote) = remote else {
             let result = {
                 let borrowed = view.borrow();
-                match self.git.as_ref() {
-                    Some(repo) => if staged {
+                // Use the repository this tab was opened from. `self.git`
+                // follows the active workspace and may point at another repo
+                // after a workspace switch; applying the hunk there would
+                // modify the wrong file.
+                match GitRepo::new(&repo_root) {
+                    Ok(repo) => if staged {
                         repo.revert_index_hunk(&borrowed.diff, &hunk)
                     } else {
                         repo.revert_worktree_hunk(&borrowed.diff, &hunk)
                     }
                     .map_err(|error| error.to_string()),
-                    None => Err("not a git repository".to_string()),
+                    Err(error) => Err(error.to_string()),
                 }
             };
             match result {
@@ -1595,9 +1624,9 @@ impl CobDeckApp {
                     match result {
                         Ok(content) => {
                             let mut file = OpenFile::from_remote(content, remote);
-                            file.cursor = cursor.min(file.text.len());
+                            file.cursor = editor_floor_char_boundary(&file.text, cursor);
                             file.tab_preview = preview;
-                            this.set_active_file(file, preview, cx);
+                            this.replace_active_file(file, preview, cx);
                         }
                         Err(error) => this.file_tree.error = Some(error.to_string()),
                     }
@@ -1612,9 +1641,9 @@ impl CobDeckApp {
         };
         if let Ok(content) = fs.read_file(&path) {
             let mut file = OpenFile::from_content(content);
-            file.cursor = cursor.min(file.text.len());
+            file.cursor = editor_floor_char_boundary(&file.text, cursor);
             file.tab_preview = preview;
-            self.set_active_file(file, preview, cx);
+            self.replace_active_file(file, preview, cx);
             cx.notify();
         }
     }
@@ -1905,7 +1934,9 @@ impl CobDeckApp {
             return;
         }
         push_undo(file);
-        file.cursor = file.cursor.min(text.len());
+        // The replacement can change the byte length before the caret, so the
+        // old offset may land inside a multi-byte character.
+        file.cursor = editor_floor_char_boundary(&text, file.cursor);
         file.text = text;
         file.selection_anchor = None;
         file.version = file.version.wrapping_add(1);
@@ -2419,6 +2450,13 @@ impl CobDeckApp {
         if file.binary || file.read_only {
             return;
         }
+        // Every path that replaces the buffer clamps the caret to a character
+        // boundary; keep this handler safe even if a stale offset slipped in,
+        // because it slices `text[..cursor]` directly.
+        file.cursor = editor_floor_char_boundary(&file.text, file.cursor);
+        if let Some(anchor) = file.selection_anchor {
+            file.selection_anchor = Some(editor_floor_char_boundary(&file.text, anchor));
+        }
         let key = keystroke.key.as_str();
         if !matches!(
             key,
@@ -2846,36 +2884,14 @@ impl CobDeckApp {
         let viewport_width = logical_window_size(window).0;
         let width = self.editor_panel_width(viewport_width);
 
+        let splitter_group = SharedString::from("editor-splitter");
         div()
+            .relative()
             .h_full()
             .flex()
             .flex_row()
             .flex_shrink_0()
-            .child(
-                div()
-                    .id("editor-resizer")
-                    .w(px(6.0))
-                    .h_full()
-                    .flex_shrink_0()
-                    .bg(rgba(theme::selected()))
-                    .cursor(CursorStyle::ResizeLeftRight)
-                    .hover(|style| style.bg(rgba(theme::accent_border())))
-                    .on_drag(EditorResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| {
-                            this.save_settings();
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_up_out(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, _window, cx| {
-                            this.save_settings();
-                            cx.notify();
-                        }),
-                    ),
-            )
+            .child(div().w(px(SPLITTER_WIDTH)).h_full().flex_shrink_0())
             .child(
                 div()
                     .id("editor-panel")
@@ -2896,6 +2912,49 @@ impl CobDeckApp {
                         }),
                     )
                     .child(self.render_editor(width, window, cx)),
+            )
+            .child(
+                // The grab area extends into the editor panel, away from the
+                // terminal scrollbar at the pane's right edge.
+                div()
+                    .id("editor-resizer")
+                    // Overlaps the editor panel; block clicks from reaching
+                    // the text underneath.
+                    .occlude()
+                    .group(splitter_group.clone())
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(SPLITTER_GRAB_WIDTH))
+                    .h_full()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_drag(EditorResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.save_settings();
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.save_settings();
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(SPLITTER_WIDTH))
+                            .h_full()
+                            .bg(rgba(theme::border_strong()))
+                            .group_hover(splitter_group, |style| {
+                                style.bg(rgba(theme::accent_border()))
+                            }),
+                    ),
             )
             .into_any_element()
     }
@@ -3754,7 +3813,6 @@ impl CobDeckApp {
     ) -> AnyElement {
         let borrowed = view.borrow();
         let diff = &borrowed.diff;
-        let tab_index = self.active_editor;
         let staged = diff.staged;
         let editable = !file.read_only && !file.binary && !file.truncated;
         let old_label = if diff.old_exists {
@@ -3889,7 +3947,6 @@ impl CobDeckApp {
                     items.push(this.render_diff_list_row(
                         &view_for_rows,
                         *entry,
-                        tab_index,
                         working,
                         cursor,
                         editable,
@@ -3938,7 +3995,6 @@ impl CobDeckApp {
         &self,
         view: &Rc<RefCell<DiffView>>,
         entry: DiffListRow,
-        tab_index: usize,
         working: (&str, &EditorLineIndex),
         cursor: Option<(usize, usize)>,
         editable: bool,
@@ -3964,7 +4020,7 @@ impl CobDeckApp {
             } => {
                 let borrowed = view.borrow();
                 let row = &borrowed.diff.rows[row_index];
-                self.render_diff_row(row, tab_index, revert_hunk, working, cursor, editable, cx)
+                self.render_diff_row(view, row, revert_hunk, working, cursor, editable, cx)
             }
         }
     }
@@ -4014,8 +4070,8 @@ impl CobDeckApp {
 
     pub(super) fn render_diff_row(
         &self,
+        view: &Rc<RefCell<DiffView>>,
         row: &DiffRow,
-        tab_index: usize,
         revert_hunk: Option<usize>,
         working: (&str, &EditorLineIndex),
         cursor: Option<(usize, usize)>,
@@ -4145,26 +4201,32 @@ impl CobDeckApp {
             });
 
         let middle = match revert_hunk {
-            Some(hunk_index) => div()
-                .id(SharedString::from(format!(
-                    "diff-revert-{tab_index}-{hunk_index}"
-                )))
-                .w(px(24.0))
-                .h_full()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(rgba(theme::accent()))
-                .cursor_pointer()
-                .hover(|style| style.text_color(rgba(theme::danger())))
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    cx.stop_propagation();
-                    this.diff_revert_hunk(tab_index, hunk_index, cx);
-                }))
-                .child("→")
-                .into_any_element(),
+            Some(hunk_index) => {
+                let revert_view = view.clone();
+                div()
+                    // The element belongs to this specific diff view, not to
+                    // a tab position that can change between frames.
+                    .id(SharedString::from(format!(
+                        "diff-revert-{:p}-{hunk_index}",
+                        Rc::as_ptr(view)
+                    )))
+                    .w(px(24.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(rgba(theme::accent()))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgba(theme::danger())))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.diff_revert_hunk(&revert_view, hunk_index, cx);
+                    }))
+                    .child("→")
+                    .into_any_element()
+            }
             None => div()
                 .w(px(24.0))
                 .h_full()
@@ -4673,8 +4735,30 @@ impl CobDeckApp {
 
     pub(super) fn set_active_file(
         &mut self,
+        file: OpenFile,
+        preview: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_active_file_inner(file, preview, false, cx);
+    }
+
+    /// Replace the tab even when it has unsaved edits. Only the explicit
+    /// reload actions (the conflict banner's Reload and the external-change
+    /// banner) may use this: the user asked to discard the buffer there.
+    pub(super) fn replace_active_file(
+        &mut self,
+        file: OpenFile,
+        preview: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_active_file_inner(file, preview, true, cx);
+    }
+
+    fn set_active_file_inner(
+        &mut self,
         mut file: OpenFile,
         preview: bool,
+        replace_dirty: bool,
         cx: &mut Context<Self>,
     ) {
         if matches!(self.settings.editor.auto_save, AutoSaveMode::OnFocusChange) {
@@ -4693,6 +4777,15 @@ impl CobDeckApp {
             .iter()
             .position(|existing| existing.path == file.path)
         {
+            // Opening the same path again (a tree click, Alt+Left, or a late
+            // async load) must not replace a buffer with unsaved edits. The
+            // only exception is identical text: then there is nothing to lose
+            // and the tab's saved/encoding metadata can be refreshed.
+            if !replace_dirty && !may_replace_editor(&self.editors[index], &file) {
+                self.active_editor = index;
+                self.focus_editor_pending = true;
+                return;
+            }
             self.editors[index] = file;
             self.active_editor = index;
         } else if preview
@@ -4896,7 +4989,7 @@ impl CobDeckApp {
             if let Some(fs) = self.fs.as_ref()
                 && let Ok(content) = fs.read_file(&target)
             {
-                self.set_active_file(OpenFile::from_content(content), false, cx);
+                self.replace_active_file(OpenFile::from_content(content), false, cx);
             }
             return;
         };
@@ -5072,6 +5165,49 @@ mod tests {
             "# Smoke\n\noriginal\nchanged line\n{}",
             "x".repeat(10)
         )));
+    }
+
+    fn open_file(text: &str) -> OpenFile {
+        OpenFile::from_content(FileContent {
+            path: "a.txt".to_string(),
+            abs_path: PathBuf::from("a.txt"),
+            text: text.to_string(),
+            etag: String::new(),
+            mtime: 0,
+            size: text.len() as u64,
+            language: "text".to_string(),
+            binary: false,
+            image: false,
+            truncated: false,
+            line_count: text.lines().count(),
+            encoding: TextEncoding::Utf8,
+            eol: LineEnding::Lf,
+        })
+    }
+
+    #[test]
+    fn a_dirty_tab_survives_a_reload_of_the_same_path() {
+        let mut existing = open_file("saved");
+        existing.text.push_str("\nedited");
+        assert!(existing.dirty());
+        assert!(
+            !may_replace_editor(&existing, &open_file("saved")),
+            "a reload must not discard unsaved edits"
+        );
+        // Identical text means there is nothing to lose.
+        assert!(may_replace_editor(&existing, &open_file("saved\nedited")));
+        let clean = open_file("saved");
+        assert!(may_replace_editor(&clean, &open_file("changed")));
+    }
+
+    #[test]
+    fn editor_line_index_rejects_a_same_length_buffer_with_a_split_character() {
+        // "α\nb" is 4 bytes with a line ending at byte 2; "aé\n" is also 4
+        // bytes but byte 2 falls inside 'é'. Reusing the cached ranges would
+        // slice at a non-boundary and panic.
+        let index = EditorLineIndex::new("α\nb", 100);
+        assert!(index.fits("α\nb"));
+        assert!(!index.fits("aé\n"));
     }
 
     #[test]

@@ -25,6 +25,7 @@ cob-ssh.workspace = true
 cob-layout.workspace = true
 cob-agent.workspace = true
 cob-config.workspace = true
+cob-persist.workspace = true
 cob-workspace.workspace = true
 cob-connections.workspace = true
 cob-secret.workspace = true

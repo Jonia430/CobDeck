@@ -799,7 +799,7 @@ impl CobDeckApp {
                                 let version = editor.version.wrapping_add(1);
                                 *editor = OpenFile::from_content(content);
                                 editor.version = version;
-                                editor.cursor = cursor.min(editor.text.len());
+                                editor.cursor = editor_floor_char_boundary(&editor.text, cursor);
                                 editor.tab_preview = preview;
                                 reloaded = true;
                             }
@@ -1777,6 +1777,32 @@ impl CobDeckApp {
     pub(super) fn rename_open_editor(&mut self, from: &str, to: &str) {
         let root = self.fs.as_ref().map(|fs| fs.root().to_path_buf());
         for editor in &mut self.editors {
+            // A diff tab's `path` is a label; rename the real file it records
+            // and rebuild the label. Otherwise saving the right side would
+            // recreate the old path.
+            if let Some(view) = editor.diff.clone() {
+                {
+                    let mut borrowed = view.borrow_mut();
+                    let Some(path) = renamed_path(&borrowed.diff.path, from, to) else {
+                        continue;
+                    };
+                    borrowed.diff.path = path.clone();
+                    if let Some(orig) = borrowed.orig_path.as_deref()
+                        && let Some(renamed) = renamed_path(orig, from, to)
+                    {
+                        borrowed.orig_path = Some(renamed);
+                    }
+                    editor.path = diff_tab_label(&path, borrowed.diff.staged);
+                    editor.save_path = Some(path.clone());
+                }
+                if editor.remote.is_none()
+                    && let Some(root) = root.as_ref()
+                {
+                    let path = editor.save_path.as_deref().unwrap_or_default();
+                    editor.abs_path = root.join(path);
+                }
+                continue;
+            }
             let Some(path) = renamed_path(&editor.path, from, to) else {
                 continue;
             };
@@ -1866,18 +1892,33 @@ impl CobDeckApp {
         .detach();
     }
 
+    /// Drop file-operation state that belongs to the workspace being left.
+    /// A pending move, clipboard paths, file undo and the diff-revert patch
+    /// all name paths relative to the old root; applying any of them after a
+    /// switch would touch the wrong files.
+    pub(super) fn reset_file_operation_state(&mut self) {
+        self.file_clipboard = None;
+        self.pending_move_conflict = None;
+        self.inline_file_edit = None;
+        self.file_undo = UndoStack::default();
+        self.diff_revert_undo = None;
+    }
+
     pub(super) fn forget_editors_under(&mut self, path: &str) {
         // Removing tabs before the active one shifts its index; only clamping
         // afterwards selected a different tab.
+        // Diff tabs keep the real file in `save_path` (`path` is only the tab
+        // label), so comparing `path` alone would leave a diff tab alive for a
+        // file that no longer exists and let it write the old path back.
         let removed_before = self
             .editors
             .iter()
             .take(self.active_editor)
-            .filter(|editor| path_is_under(&editor.path, path))
+            .filter(|editor| path_is_under(editor_file_path(editor), path))
             .count();
         let before = self.editors.len();
         self.editors
-            .retain(|editor| !path_is_under(&editor.path, path));
+            .retain(|editor| !path_is_under(editor_file_path(editor), path));
         if self.editors.len() != before {
             self.active_editor = self
                 .active_editor

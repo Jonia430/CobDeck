@@ -710,17 +710,9 @@ impl AppSettings {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
         let text = serde_json::to_string_pretty(&self.clone().normalize())
             .map_err(|error| error.to_string())?;
-        let temp = path.with_extension("json.tmp");
-        fs::write(&temp, text).map_err(|error| error.to_string())?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        fs::rename(&temp, path).map_err(|error| error.to_string())
+        cob_persist::write_atomic(path, text.as_bytes()).map_err(|error| error.to_string())
     }
 }
 

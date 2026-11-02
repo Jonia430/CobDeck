@@ -22,6 +22,7 @@ pub fn copy_files(_paths: &[PathBuf]) -> bool {
 #[cfg(windows)]
 mod imp {
     use std::mem::{size_of, zeroed};
+    use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::thread;
     use std::time::Duration;
@@ -91,7 +92,10 @@ mod imp {
     fn drop_files_block(paths: &[PathBuf]) -> Vec<u8> {
         let mut wide = Vec::new();
         for path in paths {
-            wide.extend(path.to_string_lossy().encode_utf16());
+            // `to_string_lossy` turns an unpaired surrogate in a Windows file
+            // name into U+FFFD, so the pasted path no longer exists. Encode
+            // the OS string's wide units verbatim instead.
+            wide.extend(path.as_os_str().encode_wide());
             wide.push(0);
         }
         wide.push(0);
@@ -122,6 +126,23 @@ mod imp {
                 .iter()
                 .map(|pair| u16::from_ne_bytes(*pair))
                 .collect()
+        }
+
+        #[test]
+        fn a_non_unicode_name_keeps_its_original_wide_units() {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::OsStringExt;
+
+            // A, a lone surrogate (legal in NTFS names, not in Rust strings),
+            // and B. `to_string_lossy` would replace the surrogate with U+FFFD.
+            let name = OsString::from_wide(&[0x0041, 0xD800, 0x0042]);
+            let block = drop_files_block(&[PathBuf::from(name)]);
+            let units = units(&block);
+            assert!(
+                units.windows(3).any(|run| run == [0x0041, 0xD800, 0x0042]),
+                "the original wide units were not preserved"
+            );
+            assert!(!units.contains(&0xFFFD));
         }
 
         #[test]

@@ -5,9 +5,9 @@
 
 use super::*;
 
-/// The palette paints a fixed window of rows. Results are capped to it so the
-/// selection can never land on an item that is not visible, which used to let
-/// Enter run a hidden entry.
+/// The palette paints a fixed window of rows and scrolls that window to keep
+/// the selection visible. All results stay in memory, so Enter can never run a
+/// hidden entry and the 13th+ match is reachable with the arrow keys.
 pub(super) const PALETTE_VISIBLE_ROWS: usize = 12;
 
 impl CobDeckApp {
@@ -15,7 +15,6 @@ impl CobDeckApp {
         self.palette_open = true;
         self.palette_query.clear();
         self.palette_results = palette_commands("");
-        self.palette_results.truncate(PALETTE_VISIBLE_ROWS);
         self.palette_index = 0;
         self.palette_error = None;
         self.palette_busy = false;
@@ -153,7 +152,6 @@ impl CobDeckApp {
                                         preview: hit.preview,
                                     }
                                 }));
-                            this.palette_results.truncate(PALETTE_VISIBLE_ROWS);
                             if response.timed_out {
                                 this.palette_error =
                                     Some("search timed out; refine the query".to_string());
@@ -170,7 +168,6 @@ impl CobDeckApp {
         }
 
         let mut items = commands;
-        items.truncate(PALETTE_VISIBLE_ROWS);
         if !query.is_empty() {
             if let Some(fs) = self.fs.as_ref() {
                 match fs.find(&query, 30) {
@@ -184,7 +181,6 @@ impl CobDeckApp {
                 }
             }
         }
-        items.truncate(PALETTE_VISIBLE_ROWS);
         self.palette_results = items;
         self.palette_busy = false;
         cx.notify();

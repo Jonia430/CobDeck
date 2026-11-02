@@ -10,6 +10,7 @@ members = [
     "crates/cob-scm",
     "crates/cob-explorer",
     "crates/cob-layout",
+    "crates/cob-persist",
     "crates/cob-remote",
     "crates/cob-search",
     "crates/cob-secret",
@@ -59,6 +60,7 @@ cob-term = { path = "crates/cob-term" }
 cob-session = { path = "crates/cob-session" }
 cob-ssh = { path = "crates/cob-ssh" }
 cob-layout = { path = "crates/cob-layout" }
+cob-persist = { path = "crates/cob-persist" }
 cob-agent = { path = "crates/cob-agent" }
 cob-config = { path = "crates/cob-config" }
 cob-workspace = { path = "crates/cob-workspace" }

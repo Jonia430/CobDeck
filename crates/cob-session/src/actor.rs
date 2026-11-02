@@ -148,6 +148,13 @@ impl SessionHandle {
         let _ = self.cmd.send(Command::ScrollToBottom);
     }
 
+    /// Scroll to an absolute display offset (`0` = live screen). The
+    /// scrollbar thumb and track jumps use this instead of a delta so a slow
+    /// frame update cannot accumulate drift.
+    pub fn scroll_to(&self, offset: usize) {
+        let _ = self.cmd.send(Command::ScrollTo(offset));
+    }
+
     pub fn focus(&self, focused: bool) {
         let _ = self.cmd.send(Command::Focus(focused));
     }
@@ -200,6 +207,7 @@ enum Command {
     },
     Scroll(i32),
     ScrollToBottom,
+    ScrollTo(usize),
     Focus(bool),
     SetAgent {
         agent: Option<AgentRef>,
@@ -236,13 +244,46 @@ pub struct StreamPeer {
     pub commands: tokio::sync::mpsc::UnboundedReceiver<StreamCommand>,
 }
 
+/// A cloneable handle an async transport uses to enqueue feed messages. When
+/// the bounded queue is full it awaits instead of blocking, so backpressure
+/// never stalls a runtime worker thread.
+#[derive(Clone)]
+pub struct FeedSender(CbSender<Feed>);
+
+impl FeedSender {
+    pub async fn send(&self, mut message: Feed) {
+        loop {
+            match self.0.try_send(message) {
+                Ok(()) => return,
+                Err(crossbeam_channel::TrySendError::Full(returned)) => {
+                    message = returned;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => return,
+            }
+        }
+    }
+}
+
 impl StreamPeer {
+    /// A handle for the async channel task. Keeping it separate from the peer
+    /// lets the task await backpressure while still owning `commands`.
+    pub fn feed_handle(&self) -> FeedSender {
+        FeedSender(self.feed.clone())
+    }
+
     pub fn output(&self, bytes: &[u8]) {
         let _ = self.feed.send(Feed::Bytes(bytes.to_vec()));
     }
 
     pub fn exit(&self, code: Option<i32>) {
         let _ = self.feed.send(Feed::Exit(code));
+    }
+
+    /// Signal that the output side is closed. Sent after the final bytes so
+    /// the actor can finish a pending exit without losing the tail.
+    pub fn eof(&self) {
+        let _ = self.feed.send(Feed::Eof);
     }
 
     pub fn error(&self, message: impl Into<String>) {
@@ -472,6 +513,8 @@ fn spawn_actor(
         last_meta: Instant::now() - Duration::from_secs(1),
         last_screen: Instant::now() - Duration::from_secs(1),
         last_screen_generation: 0,
+        pending_exit: None,
+        output_closed: false,
     };
     actor.publish_now();
 
@@ -573,7 +616,19 @@ struct Actor {
     /// Terminal generation the last screen observation was built from. The
     /// detector only reads the viewport when the screen actually changed.
     last_screen_generation: u64,
+    /// Exit reported by the waiter while the reader may still be delivering
+    /// the tail of the output. Finishing immediately drops those bytes, so the
+    /// code is held until `Feed::Eof` (or a short timeout).
+    pending_exit: Option<(Option<i32>, Instant)>,
+    /// The output side already reached EOF. The reader and the waiter race on
+    /// normal exit, so an exit that arrives after this finishes immediately.
+    output_closed: bool,
 }
+
+/// How long to wait for `Feed::Eof` after an exit was reported. The waiter and
+/// the reader are separate threads (or SSH events), so a transport that never
+/// sends Eof must not leave the pane running forever.
+const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl Actor {
     fn run(mut self, cmd_rx: CbReceiver<Command>, feed_rx: CbReceiver<Feed>) {
@@ -597,6 +652,14 @@ impl Actor {
                     Err(_) => break,
                 },
                 recv(tick) -> _ => {
+                    // A transport that reports the exit but never EOF must not
+                    // keep the actor alive forever; finish after a short drain.
+                    if let Some((code, since)) = self.pending_exit
+                        && since.elapsed() >= EXIT_DRAIN_TIMEOUT
+                    {
+                        self.finish(code, false);
+                        break;
+                    }
                     // vte buffers DEC 2026 updates but leaves the deadline
                     // to the host; poll it so a stalled program cannot trap
                     // output in the sync buffer forever.
@@ -612,7 +675,8 @@ impl Actor {
                     // time-based transitions are handled by `tick` below.
                     if self.last_screen.elapsed() >= SCREEN_POLL
                         && self.tracker.tracks_screen()
-                        && self.terminal.generation() != self.last_screen_generation
+                        && (self.terminal.generation() != self.last_screen_generation
+                            || self.tracker.needs_idle_confirmation())
                     {
                         self.observe_screen();
                     }
@@ -675,7 +739,7 @@ impl Actor {
                             pending_exit = Some(code);
                             break;
                         }
-                        Ok(Feed::Eof) => {}
+                        Ok(Feed::Eof) => self.output_closed = true,
                         Ok(Feed::Agent(found)) => self.handle_process_agent(found),
                         Ok(Feed::Error(message)) => {
                             self.emit_error(message);
@@ -712,6 +776,12 @@ impl Actor {
             }
             Command::ScrollToBottom => {
                 self.terminal.scroll_to_bottom();
+                self.dirty = true;
+                self.publish(false);
+                true
+            }
+            Command::ScrollTo(offset) => {
+                self.terminal.scroll_to(offset);
                 self.dirty = true;
                 self.publish(false);
                 true
@@ -765,9 +835,31 @@ impl Actor {
                 self.absorb(&bytes);
                 true
             }
-            Feed::Eof => true,
-            Feed::Exit(code) => self.finish(code, false),
+            Feed::Eof => {
+                self.output_closed = true;
+                match self.pending_exit.take() {
+                    Some((code, _)) => self.finish(code, false),
+                    // The waiter reports the exit separately; wait for it
+                    // instead of finishing without an exit code.
+                    None => true,
+                }
+            }
+            Feed::Exit(code) => {
+                if self.exited {
+                    return false;
+                }
+                // The reader may already have reported EOF (a normal exit
+                // races the waiter); otherwise output can still be queued
+                // behind this exit. Keep draining until Eof so the final
+                // screen is complete.
+                if self.output_closed {
+                    return self.finish(code, false);
+                }
+                self.pending_exit = Some((code, Instant::now()));
+                true
+            }
             Feed::Error(message) => {
+                self.pending_exit = None;
                 self.emit_error(message);
                 self.finish(None, false)
             }
@@ -1002,6 +1094,7 @@ mod tests {
         let (handle, peer) =
             spawn_stream(40, 10, 200, "exit-once".to_string()).expect("spawn stream");
         peer.exit(Some(3));
+        peer.eof();
 
         // Collect events until the exit is visible in the metadata.
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -1024,6 +1117,45 @@ mod tests {
         assert_eq!(meta.exit_code, Some(3));
         // Exit code 3 is not success, and the process was not killed.
         assert_eq!(meta.status, SessionStatus::Error);
+    }
+
+    #[test]
+    fn output_queued_after_an_exit_is_parsed_before_finishing() {
+        // The waiter and the PTY reader are separate threads, so the exit can
+        // reach the actor before the final chunk. Finishing immediately used
+        // to drop that chunk; it must be drained until EOF.
+        let (handle, peer) =
+            spawn_stream(60, 6, 200, "exit-tail".to_string()).expect("spawn stream");
+        peer.exit(Some(0));
+        peer.output(b"TAIL-AFTER-EXIT");
+        peer.eof();
+        assert!(
+            wait_for_text(&handle, "TAIL-AFTER-EXIT", Duration::from_secs(2)),
+            "the output queued after the exit was dropped"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && handle.meta().exit_code.is_none() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(handle.meta().exit_code, Some(0));
+    }
+
+    #[test]
+    fn an_exit_after_eof_finishes_without_waiting_for_the_drain_timeout() {
+        let (handle, peer) =
+            spawn_stream(40, 6, 200, "eof-first".to_string()).expect("spawn stream");
+        peer.output(b"last bytes");
+        peer.eof();
+        thread::sleep(Duration::from_millis(50));
+        peer.exit(Some(0));
+        let deadline = Instant::now() + Duration::from_millis(1000);
+        while Instant::now() < deadline && handle.meta().ended_ms.is_none() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            handle.meta().ended_ms.is_some(),
+            "an exit after EOF waited for the drain timeout"
+        );
     }
 
     #[test]

@@ -375,7 +375,10 @@ impl CobDeckApp {
             match spawn_local(config) {
                 Ok(handle) => {
                     let handle = Arc::new(handle);
-                    let view = cx.new(|cx| TerminalView::new(handle.clone(), cx));
+                    let search_placeholder = self.tr("search…", "搜索…");
+                    let view = cx.new(|cx| {
+                        TerminalView::new(handle.clone(), search_placeholder.clone(), cx)
+                    });
                     panes.insert(
                         pane_id.clone(),
                         PaneRuntime {
@@ -542,6 +545,7 @@ impl CobDeckApp {
 
         self.editors.clear();
         self.active_editor = 0;
+        self.reset_file_operation_state();
         if !self.load_workspace_runtime(&id, window, cx) {
             self.layout = Layout::new();
             self.panes = HashMap::new();
@@ -567,6 +571,7 @@ impl CobDeckApp {
         self.discard_pending_remote_session();
         self.editors.clear();
         self.active_editor = 0;
+        self.reset_file_operation_state();
         if !self.load_workspace_runtime(id, window, cx) {
             self.layout = Layout::new();
             self.panes.clear();
@@ -651,6 +656,7 @@ impl CobDeckApp {
                 self.panes.clear();
                 self.editors.clear();
                 self.active_editor = 0;
+                self.reset_file_operation_state();
             }
         }
         self.sync_workspace_fs(cx);
@@ -712,7 +718,6 @@ impl CobDeckApp {
 /// renamed, so a crash mid-write keeps the previous backup instead of
 /// truncating it. An empty editor set removes the file: nothing to restore.
 fn write_backup_file(path: &Path, editors: &[OpenFile]) {
-    use std::io::Write;
     let entries: Vec<BackupEntry> = editors
         .iter()
         .filter(|file| file.dirty() && !file.binary && !file.read_only && file.remote.is_none())
@@ -735,26 +740,5 @@ fn write_backup_file(path: &Path, editors: &[OpenFile]) {
     let Ok(text) = serde_json::to_string_pretty(&BackupFile { entries }) else {
         return;
     };
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    let _ = std::fs::create_dir_all(parent);
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let temp = path.with_file_name(format!(
-        ".{}.{}.{}.tmp",
-        path.file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        std::process::id(),
-        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let write = || -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&temp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&temp, path)
-    };
-    if write().is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
+    let _ = write_atomic(path, &text);
 }

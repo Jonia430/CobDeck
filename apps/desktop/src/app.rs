@@ -101,7 +101,12 @@ static TITLEBAR_LOGO: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
 });
 
 const DOCK_RAIL_WIDTH: f32 = 46.0;
-const SPLITTER_WIDTH: f32 = 6.0;
+/// Visible width of every splitter (sidebar, editor, dock). The drag handle is
+/// a wider transparent overlay so a 1px line stays easy to grab.
+const SPLITTER_WIDTH: f32 = 1.0;
+/// Transparent hit area of a sidebar/editor/dock splitter. It extends toward
+/// the panel being resized, which is painted before the handle.
+const SPLITTER_GRAB_WIDTH: f32 = 9.0;
 // Width the shell keeps when the editor or dock splitter is dragged. It is a
 // floor, not a preferred size: users can trade shell width for editor/diff
 // space down to this point.
@@ -1069,7 +1074,7 @@ impl OpenFile {
     }
 
     fn cursor_line_column(&self) -> (usize, usize) {
-        let clamped = self.cursor.min(self.text.len());
+        let clamped = editor_floor_char_boundary(&self.text, self.cursor);
         let before = &self.text[..clamped];
         let line = before.matches('\n').count();
         let column = before
@@ -1908,6 +1913,9 @@ pub struct CobDeckApp {
     /// not create a workspace or a second SSH connection.
     pending_remote_session: Option<SshSession>,
     remote_picker: RemotePickerState,
+    /// Bumped whenever a remote folder is chosen, so a late automatic
+    /// home-directory adoption cannot create a second workspace.
+    remote_home_generation: u64,
     /// Pane whose `RemoteFs` is being resolved, so repeated frames do not
     /// open the same SFTP channel twice.
     remote_fs_pending: Option<String>,
@@ -2213,6 +2221,7 @@ impl CobDeckApp {
             startup_started: false,
             pending_remote_session: session,
             remote_picker: RemotePickerState::default(),
+            remote_home_generation: 0,
             remote_fs_pending: None,
             rename: None,
             context_menu: None,
@@ -2812,8 +2821,8 @@ impl Render for CobDeckApp {
             .font_family("Segoe UI")
             .capture_key_down(cx.listener(Self::capture_key))
             // The editor resizer drag is tracked on the root: the pointer can
-            // move past the 6 px splitter (in either direction), so a handler
-            // on the editor panel alone stops receiving events mid-drag. This
+            // move past the splitter (in either direction), so a handler on
+            // the editor panel alone stops receiving events mid-drag. This
             // also keeps the divider draggable while a diff tab is active.
             .on_drag_move::<EditorResizeDrag>(cx.listener(
                 |this, event: &gpui::DragMoveEvent<EditorResizeDrag>, window, cx| {
@@ -3222,19 +3231,18 @@ fn load_layout_store(state_path: &Path) -> LayoutStore {
     serde_json::from_str(&text).unwrap_or_default()
 }
 
+/// Write through the shared atomic helper: a per-write temp name (two windows
+/// must not collide) and a rename straight over the target (a crash must not
+/// leave the store missing). See `cob-persist`.
+fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    cob_persist::write_atomic(path, text.as_bytes()).map_err(|error| error.to_string())
+}
+
 fn save_layout_store(path: &Path, store: &LayoutStore) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
     let mut store = store.clone();
     store.version = 1;
     let text = serde_json::to_string_pretty(&store).map_err(|error| error.to_string())?;
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, text).map_err(|error| error.to_string())?;
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
-    }
-    std::fs::rename(&temp, path).map_err(|error| error.to_string())
+    write_atomic(path, &text)
 }
 
 fn load_workspace_states(path: &Path) -> WorkspaceStateStore {
@@ -3245,18 +3253,10 @@ fn load_workspace_states(path: &Path) -> WorkspaceStateStore {
 }
 
 fn save_workspace_states(path: &Path, store: &WorkspaceStateStore) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
     let mut store = store.clone();
     store.version = 1;
     let text = serde_json::to_string_pretty(&store).map_err(|error| error.to_string())?;
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, text).map_err(|error| error.to_string())?;
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
-    }
-    std::fs::rename(&temp, path).map_err(|error| error.to_string())
+    write_atomic(path, &text)
 }
 
 pub(crate) fn default_state_path() -> PathBuf {
@@ -3275,17 +3275,7 @@ fn save_last_session(state_path: &Path, session: &LastSession) {
     let Ok(text) = serde_json::to_string_pretty(session) else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let temp = path.with_extension("json.tmp");
-    if std::fs::write(&temp, text).is_err() {
-        return;
-    }
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
-    if let Err(error) = std::fs::rename(&temp, &path) {
+    if let Err(error) = write_atomic(&path, &text) {
         log::warn!("could not save the last session: {error}");
     }
 }
@@ -3627,6 +3617,21 @@ fn parent_path(path: &str) -> String {
 
 /// New path for an open editor after renaming `from` to `to`. Renaming a
 /// directory also moves the paths of every file open below it.
+/// Path an editor tab writes to. A diff tab's `path` is a display label
+/// ("diff: …"); the real file lives in `save_path`.
+fn editor_file_path(editor: &OpenFile) -> &str {
+    editor.save_path.as_deref().unwrap_or(&editor.path)
+}
+
+/// Rebuild a diff tab's display label after its file path changed.
+fn diff_tab_label(path: &str, staged: bool) -> String {
+    if staged {
+        format!("diff (staged): {path}")
+    } else {
+        format!("diff: {path}")
+    }
+}
+
 fn renamed_path(path: &str, from: &str, to: &str) -> Option<String> {
     if path == from {
         return Some(to.to_string());
@@ -3806,7 +3811,7 @@ fn undo_edit(file: &mut OpenFile) {
     };
     file.redo.push((file.text.clone(), file.cursor));
     file.text = text;
-    file.cursor = cursor.min(file.text.len());
+    file.cursor = editor_floor_char_boundary(&file.text, cursor);
     file.selection_anchor = None;
     file.error = None;
     file.version = file.version.wrapping_add(1);
@@ -3818,7 +3823,7 @@ fn redo_edit(file: &mut OpenFile) {
     };
     file.undo.push((file.text.clone(), file.cursor));
     file.text = text;
-    file.cursor = cursor.min(file.text.len());
+    file.cursor = editor_floor_char_boundary(&file.text, cursor);
     file.selection_anchor = None;
     file.error = None;
     file.version = file.version.wrapping_add(1);
@@ -4824,6 +4829,18 @@ mod tests {
         assert!(path_is_under("src/main.rs", "src"));
         assert!(path_is_under("src", "src"));
         assert!(!path_is_under("src-old/main.rs", "src"));
+    }
+
+    #[test]
+    fn a_renamed_diff_tab_rebuilds_its_label_from_the_file_path() {
+        // `OpenFile::path` is only the tab label for diff tabs; rename must
+        // update the real path and regenerate the label instead of treating
+        // "diff: src/main.rs" as a path component.
+        assert_eq!(diff_tab_label("src/main.rs", false), "diff: src/main.rs");
+        assert_eq!(
+            diff_tab_label("src/main.rs", true),
+            "diff (staged): src/main.rs"
+        );
     }
 
     #[test]

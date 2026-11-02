@@ -559,6 +559,28 @@ async fn sftp_list_read_write_rename_delete() {
 
         assert!(fs.copy("moved.txt", "copied.txt").await.is_err());
         assert!(fs::symlink_metadata(root.path().join("copied.txt")).is_err());
+
+        // A dangling symlink must not redirect a newly created file outside
+        // the workspace: O_EXCL refuses the link itself.
+        let outside = root
+            .path()
+            .parent()
+            .unwrap()
+            .join(format!("cobdeck-outside-{}.txt", std::process::id()));
+        let _ = fs::remove_file(&outside);
+        if symlink_file(&outside, &root.path().join("dangling.txt")) {
+            assert!(fs.create_file("dangling.txt").await.is_err());
+            assert!(
+                !outside.exists(),
+                "create_file followed a dangling symlink outside the workspace"
+            );
+            // A copy writes the same way and must not follow the link either.
+            assert!(fs.copy("hello.txt", "dangling.txt").await.is_err());
+            assert!(
+                !outside.exists(),
+                "copy followed a dangling symlink outside the workspace"
+            );
+        }
     }
 
     // The cached subsystem is released on shutdown, and no new channel can be

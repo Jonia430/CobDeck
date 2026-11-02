@@ -496,11 +496,6 @@ pub fn overlay() -> Rgba {
     read().ui.overlay
 }
 
-/// Translucent panel used by floating terminal search / overlays.
-pub fn panel_overlay() -> Rgba {
-    with_alpha(read().ui.panel, 0xf0)
-}
-
 /// Translucent window background used by the "process exited" badge.
 pub fn bg_overlay() -> Rgba {
     with_alpha(read().ui.bg, 0xe0)

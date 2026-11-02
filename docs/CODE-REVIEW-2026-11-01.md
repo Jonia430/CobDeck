@@ -769,9 +769,11 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | `7d3f169` | 评审 P0 全部 25 条、顺带 P1（§9.3）、文档 | 数据安全（符号链接、原子写、远程保存/新建/上传）、会话生命周期、SSH 通道许可、远程 etag、快捷键与模态、热退出备份 |
 | `c84e1b7` | 第二轮（内存 / 执行效率 / 封装，§9.6）与第三轮（逐帧开销，§9.6 续） | 有界输出队列、进程快照共享、SFTP 缓存、Git/搜索/markdown/diff 行模型缓存、`FileDrag` 共享、远程图片临时目录清理 |
 | `55181fc` | 逐帧性能（§9.7 性能待办前四项） | 多行输入框按修订缓存换行与 `ShapedLine`、hunk 预览随 `HunkView` 缓存、SSH 已保存会话排序缓存、上下文菜单选择用 `Rc` 共享 |
+| （未提交） | 第四轮：P1 数据丢失 / 崩溃（§9.8） | 脏标签保护、diff 标签身份与仓库归属、Git 换行/BOM/索引安全、状态文件版本与重复 id、非 Unicode 剪贴板路径、退出尾部输出 |
 
 - P0：25 / 25 已修，全部有触发路径复核（P0-13 的报告描述已更正，见 §9.1）。
-- P1：已修 30 余条（§9.3、§9.6 两节相加），均有回归测试或说明为何只能靠行为评审。
+- P1：已修 40 余条（§9.3、§9.6、§9.8 三节相加），均有回归测试或说明为何只能靠行为评审。
+- 第四轮（§9.8，未提交）：EDT-05 / 06 / 07 / 09 / 13 / 21、GIT-09 / 10 / 11、CFG-01 / 02、UI-17、TERM-03 / REM-26。
 - 基线：`cargo test --workspace` 全绿，`cargo fmt --all -- --check` 通过，clippy 无新增 warning。
 
 ### 待办
@@ -797,13 +799,13 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 
 **3. 评审未修的 P1（§3、§5）**
 
-- [ ] `EDT-02~07 / 09~14 / 16~27`（优先其中的数据丢失与崩溃类）
-- [ ] `GIT-01~06 / 08~20`
-- [ ] `REM-12~50`（含 REM-29：keyboard-interactive / ssh-agent / ssh_config 缺口）
+- [ ] `EDT-02~04 / 08 / 10~12 / 14 / 16~27`（EDT-05 / 06 / 07 / 09 / 13 / 21 已修，见 §9.8）
+- [ ] `GIT-01~06 / 08 / 12~20`（GIT-09 / 10 / 11 已修，见 §9.8）
+- [ ] `REM-12~50`（REM-26 已随 TERM-03 修复；含 REM-29：keyboard-interactive / ssh-agent / ssh_config 缺口）
 - [ ] `TERM-08 / 09 / 12 / 13 / 15 / 18 / 19`
 - [ ] `AGT-01 / 03~08 / 10~18`
-- [ ] `UI-02~17 / 20~23`
-- [ ] `CFG-01~03 / 05~09 / 11 / 12`
+- [ ] `UI-02~16 / 18~23`（UI-17 已修，见 §9.8）
+- [ ] `CFG-03 / 05~09 / 11 / 12`（CFG-01 / 02 已修，见 §9.8）
 - [ ] `TEST-01~25` 中尚未覆盖的部分
 - [ ] `MAYBE-01 / 03 / 04 / 05`（MAYBE-02 已随 UI-19 修复）
 
@@ -816,3 +818,28 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 1. `FsOps`：本地/远程文件语义刚各自修过，抽层能一次性锁住 P0-04~07 的不变量，也为后续 EDT/REM 条目减少双份修复。
 2. 剩余 P1 中「数据丢失 / 崩溃」类优先，其后是行为漂移类。
 3. `render_diff_row` / `render_editor` 的元素树复用（需要子实体或增量 diff，单独设计）。
+
+## 9.8 第四轮：P1 数据丢失 / 崩溃类（2026-11-02）
+
+按 §9.7 的建议顺序第 2 项，先处理剩余 P1 中会造成数据丢失或崩溃的条目。
+
+| ID | 落地修复 | 回归测试 |
+| --- | --- | --- |
+| EDT-21 | `EditorLineIndex::fits` 逐段校验字符边界与行尾 `\n`；同字节长度的重载不再在多字节字符中间切片 | `editor_line_index_rejects_a_same_length_buffer_with_a_split_character` |
+| EDT-07 | `set_active_file` 不再用新载入的 `OpenFile` 覆盖同路径脏标签；冲突 / 外部变更横幅的显式 Reload 改走 `replace_active_file` | `a_dirty_tab_survives_a_reload_of_the_same_path` |
+| EDT-05 | hunk 回退按点击时绘制的 `Rc<RefCell<DiffView>>` 定位标签，标签顺序变化不再回退到另一文件 | —（UI 路径，类型 + 行为评审） |
+| EDT-06 | 本地 hunk 回退 / 撤销用 `DiffView.repo_root` 重新打开仓库，不再使用当前活动工作区的 `self.git` | —（UI 路径） |
+| EDT-09 | 切换或删除工作区时清空文件剪贴板、移动冲突、内联编辑、文件撤销栈与 diff 回退补丁，旧根路径不会应用到新工作区 | —（UI 路径） |
+| EDT-13 | 重命名同步 diff 标签的真实路径并重建标签；删除按 `save_path` 移除 diff 标签 | `a_renamed_diff_tab_rebuilds_its_label_from_the_file_path`（标签）；路径匹配为 UI 路径 |
+| GIT-09 | `update_working_text` 不再无条件把 `truncated` 置 false，重算后重新套用行数上限 | 随 GIT-10 的两条测试 |
+| GIT-10 | `worktree_matches` 同时比较行尾与 BOM；`update_working_text` 保留工作树原有 CRLF/BOM（编辑缓冲区恒为 LF） | `worktree_matches_rejects_an_eol_or_bom_only_change` / `editing_working_text_preserves_the_files_line_endings` |
+| GIT-11 | `unstage_all` 仅在 `HEAD` 不存在（首次提交前）时才退回 `rm --cached -r`；其它 reset 失败原样返回 | `unstage_all_works_before_the_first_commit` |
+| CFG-01 | `state.json` 版本高于本构建时保留原文件（重命名为 `broken` 备份）并拒绝加载，避免旧版本降级覆盖新结构 | `a_newer_state_version_is_preserved_instead_of_downgraded` |
+| CFG-02 | 加载时丢弃空 id / 空 root 与重复 id，列表不再出现两行同一工作区 | `duplicate_or_empty_workspace_ids_are_dropped_on_load` |
+| UI-17 | `CF_HDROP` 用 `OsStr::encode_wide` 原样写入；非 Unicode 文件名不再被替换成 U+FFFD | `a_non_unicode_name_keeps_its_original_wide_units` |
+| TERM-03 / REM-26 | `Feed::Exit` 先挂起，排空 `Feed::Eof` 之前的尾部字节后只 finish 一次；SSH 在 Exit 后补发 Eof；EOF 先到则 Exit 立即完成；2 秒兜底防止永不结束 | `output_queued_after_an_exit_is_parsed_before_finishing` / `an_exit_after_eof_finishes_without_waiting_for_the_drain_timeout` / `a_normal_exit_is_reported_once`（改为也发 Eof） |
+
+### 验证
+
+- `cargo test --workspace`：全部测试套件通过（新增 11 条回归测试；`cobdeck` 130 条、`cob-session` 32 条）。
+- `cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets` 无 error、无新增 warning（剩余为既有的 `collapsible_if` 等风格类）。

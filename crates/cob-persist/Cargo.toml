@@ -1,0 +1,9 @@
+[package]
+name = "cob-persist"
+description = "Atomic on-disk writes for CobDeck's small JSON stores"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]

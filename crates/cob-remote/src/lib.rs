@@ -7,7 +7,7 @@ use std::time::UNIX_EPOCH;
 
 use cob_ssh::SshControl;
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::FileType;
+use russh_sftp::protocol::{FileType, OpenFlags};
 use tokio::io::AsyncWriteExt;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -506,7 +506,15 @@ impl RemoteFs {
         if sftp.try_exists(&target).await? {
             return Err(RemoteFsError::Exists(rel));
         }
-        let mut file = sftp.create(&target).await?;
+        // EXCLUDE fails when the path exists. `try_exists` follows symlinks,
+        // so a dangling link reports "missing" and a plain open would create
+        // the file at the link's target, outside the workspace.
+        let mut file = sftp
+            .open_with_flags(
+                target,
+                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+            )
+            .await?;
         file.flush().await?;
         drop(file);
         Ok(())
@@ -583,7 +591,15 @@ impl RemoteFs {
             return Ok(());
         }
         let bytes = sftp.read(source).await?;
-        let mut file = sftp.create(target).await?;
+        // EXCLUDE refuses an existing entry. `try_exists` above follows
+        // symlinks, so a dangling link reports "missing": a plain create would
+        // then write through the link, outside the workspace.
+        let mut file = sftp
+            .open_with_flags(
+                target,
+                OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+            )
+            .await?;
         file.write_all(&bytes).await?;
         file.flush().await?;
         Ok(())

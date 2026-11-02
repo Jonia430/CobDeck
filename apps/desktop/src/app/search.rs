@@ -584,6 +584,18 @@ impl CobDeckApp {
                     "远程搜索超时，部分文件可能未被替换",
                 )
                 .to_string();
+            let truncated_message = self
+                .tr(
+                    "the remote file list was truncated; some files may be unchanged",
+                    "远程文件列表被截断，部分文件可能未被替换",
+                )
+                .to_string();
+            let too_large_message = self
+                .tr(
+                    "file is larger than the 5 MiB text limit; skipped",
+                    "文件超过 5 MiB 文本上限，已跳过",
+                )
+                .to_string();
             let (tx, rx) = async_channel::bounded(1);
             let scan_control = remote.control().clone();
             runtime::runtime().spawn(async move {
@@ -621,8 +633,18 @@ impl CobDeckApp {
                         error.trim().to_string()
                     });
                 }
-                let paths: Vec<String> = listing
-                    .stdout_text()
+                let mut listing_text = listing.stdout_text();
+                if listing.truncated {
+                    // The output cap can cut the last path in half; process
+                    // only complete lines and tell the user the list is partial.
+                    if let Some(index) = listing_text.rfind('\n') {
+                        listing_text.truncate(index + 1);
+                    } else {
+                        listing_text.clear();
+                    }
+                    errors.push(truncated_message.clone());
+                }
+                let paths: Vec<String> = listing_text
                     .lines()
                     .map(str::trim)
                     .filter(|line| !line.is_empty())
@@ -642,6 +664,12 @@ impl CobDeckApp {
                             continue;
                         }
                     };
+                    if content.truncated {
+                        // Writing the visible prefix back would truncate the
+                        // file permanently; skip it and report why.
+                        errors.push(format!("{path}: {too_large_message}"));
+                        continue;
+                    }
                     let (updated, count) = match cob_search::replace_all_in_text(
                         &content.text,
                         &query,
@@ -933,7 +961,7 @@ impl CobDeckApp {
             editor.original = text.clone();
             editor.etag = etag.clone();
             editor.size = *size;
-            editor.cursor = editor.cursor.min(editor.text.len());
+            editor.cursor = editor_floor_char_boundary(&editor.text, editor.cursor);
             editor.selection_anchor = None;
             editor.conflict = None;
             editor.external_change = None;

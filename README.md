@@ -171,7 +171,7 @@ cargo run -p cobdeck
 
 - 启动后默认打开一个本地 PowerShell / `$SHELL` 会话；默认使用内置 Starship 的 `nerd-font-symbols` 预设（随应用内置 CaskaydiaMono Nerd Font Mono，无需系统安装字体），可在设置里切换 7 套 Starship 官方预设；
 - 新建 tab 用标签栏的 **+**、`Ctrl+B c` 或命令面板：默认标题按 Herdr 的编号规则取当前工作区里最小的空闲正整数（`1`、`2`、`3`…），本地与 SSH tab 都如此；双击标签可重命名。窗格标题栏只显示当前 shell 类型（如 `bash` / `fish` / `zsh` / `PowerShell 7`，手动重命名时显示新名称），右侧是左右/上下分屏和关闭按钮；
-- 右侧是独立纵向布局：打开文件时，编辑器在终端与 FILES/SEARCH/GIT 栏之间展开，不会替换面板；终端与编辑器之间是 6px 分隔条，鼠标在整条分隔条上都能拖动；最右侧竖条切换 FILES / SEARCH / GIT，点击已激活项可收起面板；
+- 右侧是独立纵向布局：打开文件时，编辑器在终端与 FILES/SEARCH/GIT 栏之间展开，不会替换面板；终端与编辑器之间是 1px 分隔线（拖动热区约 9px），鼠标在分隔线附近都能拖动；最右侧竖条切换 FILES / SEARCH / GIT，点击已激活项可收起面板；
 - 左侧栏、编辑器、FILES/GIT 栏之间都可以拖动分隔条调宽（双击分屏分隔条恢复 50%）；三个面板宽度都会写入 `settings.json`，下次启动恢复；
 - 编辑器标签页：右键标签提供 **关闭标签 / 关闭其他 / 关闭右侧 / 关闭左侧 / 关闭已保存 / 全部关闭**，以及 **复制路径 / 复制相对路径 / 在文件树中显示 / 固定预览标签**；标签过多时只在可见区域显示，鼠标滚轮在标签行上下滚动即左右移动标签（横向滚动也可），最右侧 `▾` 展开已打开文件列表，点击直接切换；关闭最后一个标签时焦点回到终端；
 - 编辑器是可编辑即保存的：点击文本即可把光标放到点击位置并直接输入，默认停止输入约 350ms 自动写盘（Settings 可切换 off / after delay / on focus change / on window change 并调整延迟）；关闭文件会先落盘；`Ctrl+S` 仍可手动强制保存；点击已打开的文件只会切回它的标签，不会重新读盘丢掉未保存内容；打开时检测并保留 UTF-8 BOM / UTF-16LE/BE 编码与 LF/CRLF 行尾，状态栏显示当前编码；可选的 preview tab 单击预览、双击固定；外部修改会提示 Reload / Keep / Overwrite（远程文件同样检测：etag 里含内容哈希，同秒同长度的改动也能发现，Reload / Force 在本地和远程都可用），删除后保留为 orphan；退出时所有本地工作区的未保存 buffer 写入 `backups/`，下次启动恢复；图片默认按可用区域等比缩放显示（整张图完整可见），`Ctrl+滚轮`以鼠标位置为中心缩放、滚轮/拖动平移，头部提供 `−` / `+` / `1:1` / 适应 按钮；图片/二进制只读；
@@ -203,8 +203,8 @@ cargo run -p cobdeck
   - 表单顶部和远程主机快速选择里列出 **已保存会话**（`ssh-sessions.json`），点击即填入主机、端口、用户、认证方式和密钥路径；会话行末尾的 `(ip)` 是最近一次连接解析到的对端地址；`✎` 打开表单编辑该会话（密码/口令留空保留原值，输入新值则替换；改主机/用户/端口会把配置移到新身份），`×` 删除该已保存会话，点击后还有一次确认（密码/口令密文会一并删除，私钥文件本身不动）；
   - 勾选 **保存此会话（密码加密）** 后，连接成功才会写入；密码 / 私钥 passphrase 用 Windows DPAPI 按当前用户和机器加密，文件里只有密文，界面也不会回显已保存的密码；密码输入框留空时自动使用已保存的密码；取消勾选后新连接不再保存密码，但已有会话仍可从列表删除；
   - SSH Agent 认证暂未接入。
-- 终端支持滚轮回看 scrollback、鼠标拖选后松开自动复制到剪贴板（复制后自动取消高亮）、右键单击直接粘贴（TUI 声明鼠标模式时右键/拖动会转成 xterm 鼠标序列发送给程序）；无选区时 `Ctrl+Shift+C` 复制整个可见区域，`Ctrl+Shift+V` 粘贴（Windows/Linux；macOS 用 `Cmd+C/V`）；`Ctrl+F` 打开可见区域搜索，Enter/Shift+Enter 跳转；`Ctrl+点击` 打开输出中的 http(s) 链接；
-- 终端聚焦时把裸 `Ctrl+字母` 交给 shell，Linux/readline 键位可用：`Ctrl+A` 行首、`Ctrl+E` 行尾、`Ctrl+U` 清空到行首、`Ctrl+K` 清空到行尾、`Ctrl+W` 删除前一个词、`Ctrl+Y` 粘贴（yank）、`Ctrl+P/N` 历史、`Ctrl+R` 反向搜索等；本地 PowerShell 会自动启用 PSReadLine 的 Emacs 模式（默认历史文件不可写时自动改存到应用状态目录/TEMP，避免受限启动下每个命令都报历史文件错误）。命令面板默认就是 `Ctrl+Shift+P`（不用裸 `Ctrl+字母`，因此终端聚焦时也能打开；快捷键可在设置里改，这组组合键始终可用）；
+- 终端支持滚轮回看 scrollback、鼠标拖选后松开自动复制到剪贴板（复制后自动取消高亮）、右键单击直接粘贴（TUI 声明鼠标模式时右键/拖动会转成 xterm 鼠标序列发送给程序）；无选区时 `Ctrl+Shift+C` 复制整个可见区域；粘贴在 Windows/Linux 上用 `Ctrl+V`，macOS 用 `Cmd+V`（`Ctrl+Shift+V` / `Shift+Insert` 在所有平台都始终粘贴）；`Ctrl+V` 采用保守规则：shell 提示符下和 claude/codex 等行内 TUI 里直接粘贴，进入全屏程序（vim、less、nano、emacs、tmux 等切换了备用屏幕）时 `Ctrl+V` 交还给程序自己（vim 的块选择等），要粘贴仍用 `Ctrl+Shift+V` / `Shift+Insert` 或右键；`Ctrl+F` 打开可见区域搜索，Enter/Shift+Enter 跳转；`Ctrl+点击` 打开输出中的 http(s) 链接；
+- 终端聚焦时把裸 `Ctrl+字母` 交给 shell（Windows/Linux 上 shell 提示符下的 `Ctrl+V` 例外，用作粘贴；全屏程序里仍原样交给程序），Linux/readline 键位可用：`Ctrl+A` 行首、`Ctrl+E` 行尾、`Ctrl+U` 清空到行首、`Ctrl+K` 清空到行尾、`Ctrl+W` 删除前一个词、`Ctrl+Y` 粘贴（yank）、`Ctrl+P/N` 历史、`Ctrl+R` 反向搜索等；本地 PowerShell 会自动启用 PSReadLine 的 Emacs 模式（默认历史文件不可写时自动改存到应用状态目录/TEMP，避免受限启动下每个命令都报历史文件错误）。命令面板默认就是 `Ctrl+Shift+P`（不用裸 `Ctrl+字母`，因此终端聚焦时也能打开；快捷键可在设置里改，这组组合键始终可用）；
 - shell 输入行支持鼠标定位与连续按键：在光标所在行单击（不拖动）会把 shell 自己的光标移到点击处，字符左半格落在字符前、右半格落在字符后，中文/emoji 等宽字符按一个字计算，点击输入行右侧空白则到行尾；焦点不在该窗格时的第一次点击只负责聚焦，全屏程序、声明了鼠标上报的 TUI、向上翻看 scrollback 时不会发送光标移动。按住 `Backspace`、`Delete`、方向键等会按系统键重复率连续生效（文本编辑器同理）。`Ctrl+←` / `Ctrl+→` 按词移动光标，空格和标点都是分词边界（和 cmd / Emacs 一致），按住可连续跳词：本地 PowerShell 由 PSReadLine 绑定，bash/zsh 使用标准 xterm 序列，SSH 到 Linux 时同样可用；中文/emoji 按单元格网格绘制，宽字符不会再把光标和文字挤开；
 
 ## 验证

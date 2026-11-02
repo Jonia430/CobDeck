@@ -375,28 +375,50 @@ impl CobDeckApp {
     }
 
     pub(super) fn sidebar_gutter(&self, cx: &mut Context<Self>) -> AnyElement {
+        let group = SharedString::from("sidebar-splitter");
         div()
-            .id("sidebar-resizer")
+            .relative()
             .w(px(SPLITTER_WIDTH))
             .h_full()
             .flex_shrink_0()
-            .bg(rgba(theme::selected()))
-            .cursor(CursorStyle::ResizeLeftRight)
-            .hover(|style| style.bg(rgba(theme::accent_border())))
-            .on_drag(SidebarResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| {
-                    this.save_settings();
-                    cx.notify();
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _event, _window, cx| {
-                    this.save_settings();
-                    cx.notify();
-                }),
+            .child(
+                div()
+                    .id("sidebar-resizer")
+                    // Extends over the sidebar content; keep its clicks from
+                    // selecting rows underneath.
+                    .occlude()
+                    .group(group.clone())
+                    .absolute()
+                    .top_0()
+                    .left(px(-(SPLITTER_GRAB_WIDTH - SPLITTER_WIDTH)))
+                    .w(px(SPLITTER_GRAB_WIDTH))
+                    .h_full()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_drag(SidebarResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.save_settings();
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.save_settings();
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .w(px(SPLITTER_WIDTH))
+                            .h_full()
+                            .bg(rgba(theme::border_strong()))
+                            .group_hover(group, |style| style.bg(rgba(theme::accent_border()))),
+                    ),
             )
             .into_any_element()
     }
@@ -554,14 +576,21 @@ impl CobDeckApp {
                 let reset_entity = entity.clone();
                 let reset_tab = tab_id.to_string();
                 let reset_split = split_id.clone();
-                let divider = div()
+                // The visible divider is a 1px line; the grab area is a wider
+                // transparent overlay painted after both panes, so the mouse
+                // can grab it from either side without stealing layout space.
+                let group_name = SharedString::from(format!("split-handle-{split_id}"));
+                let handle = div()
                     .id(SharedString::from(format!("split-{split_id}")))
+                    // The grab area overlaps the neighbouring pane; occlude so
+                    // its clicks never reach that pane's terminal (which would
+                    // start a selection and move the shell caret).
+                    .occlude()
+                    .group(group_name.clone())
                     .cursor(match direction {
                         SplitDirection::Row => CursorStyle::ResizeLeftRight,
                         SplitDirection::Column => CursorStyle::ResizeUpDown,
                     })
-                    .bg(rgba(theme::selected()))
-                    .hover(|style| style.bg(rgba(theme::accent_border())))
                     .on_click(move |event, _window, cx| {
                         let is_double = matches!(
                             event,
@@ -593,6 +622,7 @@ impl CobDeckApp {
                     .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost));
                 let container = match direction {
                     SplitDirection::Row => div()
+                        .relative()
                         .flex()
                         .flex_row()
                         .size_full()
@@ -603,9 +633,33 @@ impl CobDeckApp {
                                 .overflow_hidden()
                                 .child(first_el),
                         )
-                        .child(divider.w(px(6.0)).h_full())
-                        .child(div().flex_1().h_full().overflow_hidden().child(second_el)),
+                        .child(div().w(px(1.0)).h_full())
+                        .child(div().flex_1().h_full().overflow_hidden().child(second_el))
+                        .child(
+                            // The grab area lives on the second pane's side so
+                            // it never covers the first pane's terminal
+                            // scrollbar at the right edge.
+                            handle
+                                .absolute()
+                                .top_0()
+                                .left(relative(*ratio))
+                                .w(px(SPLITTER_GRAB_WIDTH))
+                                .h_full()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .w(px(SPLITTER_WIDTH))
+                                        .h_full()
+                                        .bg(rgba(theme::border_strong()))
+                                        .group_hover(group_name, |style| {
+                                            style.bg(rgba(theme::accent_border()))
+                                        }),
+                                ),
+                        ),
                     SplitDirection::Column => div()
+                        .relative()
                         .flex()
                         .flex_col()
                         .size_full()
@@ -616,8 +670,30 @@ impl CobDeckApp {
                                 .overflow_hidden()
                                 .child(first_el),
                         )
-                        .child(divider.w_full().h(px(6.0)))
-                        .child(div().flex_1().w_full().overflow_hidden().child(second_el)),
+                        .child(div().w_full().h(px(1.0)))
+                        .child(div().flex_1().w_full().overflow_hidden().child(second_el))
+                        .child(
+                            // Same as the row split: grab inside the second
+                            // pane, away from the first pane's scrollbar.
+                            handle
+                                .absolute()
+                                .top(relative(*ratio))
+                                .left_0()
+                                .w_full()
+                                .h(px(SPLITTER_GRAB_WIDTH))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .w_full()
+                                        .h(px(SPLITTER_WIDTH))
+                                        .bg(rgba(theme::border_strong()))
+                                        .group_hover(group_name, |style| {
+                                            style.bg(rgba(theme::accent_border()))
+                                        }),
+                                ),
+                        ),
                 };
                 let split_direction = *direction;
                 let listen_split_id = split_id.clone();

@@ -523,7 +523,8 @@ impl CobDeckApp {
         handle.set_palette(theme::terminal_palette());
         let title = self.unique_title(&handle.label);
         let kind = handle.kind;
-        let view = cx.new(|cx| TerminalView::new(handle.clone(), cx));
+        let search_placeholder = self.tr("search…", "搜索…");
+        let view = cx.new(|cx| TerminalView::new(handle.clone(), search_placeholder.clone(), cx));
         let font_size = self.settings.font_size;
         view.update(cx, |view, cx| {
             view.font_size = font_size;
@@ -896,6 +897,8 @@ impl CobDeckApp {
             self.open_remote_workspace_modal(window, cx);
             return;
         };
+        self.remote_home_generation = self.remote_home_generation.wrapping_add(1);
+        let generation = self.remote_home_generation;
         let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
             let result = canonical_remote_dir(&control, &home)
@@ -908,6 +911,11 @@ impl CobDeckApp {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                // The user may have picked a folder while this SFTP probe was
+                // in flight; never create the unrequested home workspace then.
+                if this.remote_home_generation != generation {
+                    return;
+                }
                 match result {
                     Ok(root) => this.adopt_remote_workspace(root, window, cx),
                     Err(error) => {
@@ -1098,6 +1106,9 @@ impl CobDeckApp {
             cx.notify();
             return;
         };
+        // The user chose a folder explicitly: cancel any automatic home
+        // adoption that is still waiting for its SFTP probe.
+        self.remote_home_generation = self.remote_home_generation.wrapping_add(1);
         self.remote_picker.validating = true;
         self.workspace_error = None;
         let (tx, rx) = async_channel::bounded(1);
@@ -1136,6 +1147,8 @@ impl CobDeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Any adoption finishes the automatic-startup phase.
+        self.remote_home_generation = self.remote_home_generation.wrapping_add(1);
         let previous = self.workspaces.active_id().map(str::to_string);
         let pane_root = root.clone();
         let workspace = match self.workspaces.add_remote(root) {

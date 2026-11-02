@@ -425,11 +425,7 @@ impl CobDeckApp {
                     true
                 }
                 "down" => {
-                    let rows = self
-                        .palette_results
-                        .len()
-                        .min(palette::PALETTE_VISIBLE_ROWS);
-                    if self.palette_index + 1 < rows {
+                    if self.palette_index + 1 < self.palette_results.len() {
                         self.palette_index += 1;
                     }
                     true

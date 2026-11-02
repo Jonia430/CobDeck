@@ -9,9 +9,9 @@ use cob_session::{SessionEvent, SessionHandle};
 use cob_term::{Frame, Key, Modifiers, MouseKind, Palette, encode_key, encode_mouse, encode_paste};
 use gpui::prelude::*;
 use gpui::{
-    Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, EntityInputHandler,
-    FocusHandle, Font, KeyDownEvent, MouseButton, Pixels, Point, Render, ScrollDelta,
-    UTF16Selection, Window, canvas, div, px,
+    Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, Entity, EntityInputHandler,
+    FocusHandle, Font, KeyDownEvent, MouseButton, Pixels, Point, Render, ScrollDelta, SharedString,
+    UTF16Selection, Window, canvas, div, px, relative,
 };
 use regex::Regex;
 
@@ -20,6 +20,7 @@ static LINK_RE: LazyLock<Regex> =
 
 use crate::theme;
 use crate::ui::terminal::{Selection, TerminalElement, metrics};
+use crate::ui::text_field::TextField;
 
 pub struct TerminalView {
     pub session: Arc<SessionHandle>,
@@ -41,10 +42,28 @@ pub struct TerminalView {
     search_matches: Vec<Selection>,
     search_index: usize,
     ime_composing: bool,
+    /// Ctrl+F search input; `Some` while the box is open. It keeps its own
+    /// focus handle, so clicking the terminal returns typing to the shell
+    /// without closing the box.
+    search_field: Option<Entity<TextField>>,
+    /// Localized placeholder for the search box. The view cannot reach the
+    /// app's language state, so its owner passes the string in.
+    search_placeholder: SharedString,
+    /// Last painted bounds of the search box, used to keep a click inside it
+    /// from being treated as a terminal click.
+    search_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    /// Pointer offset inside the scrollbar thumb while it is being dragged.
+    scrollbar_grab: Option<f32>,
+    /// Pointer is over the scrollbar thumb; widens the 1px indicator.
+    scrollbar_hovered: bool,
 }
 
 impl TerminalView {
-    pub fn new(session: Arc<SessionHandle>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        session: Arc<SessionHandle>,
+        search_placeholder: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         let meta = session.meta();
 
@@ -106,6 +125,11 @@ impl TerminalView {
             search_matches: Vec::new(),
             search_index: 0,
             ime_composing: false,
+            search_field: None,
+            search_placeholder: search_placeholder.into(),
+            search_bounds: Arc::new(Mutex::new(None)),
+            scrollbar_grab: None,
+            scrollbar_hovered: false,
         }
     }
 
@@ -113,11 +137,23 @@ impl TerminalView {
         window.focus(&self.focus_handle);
     }
 
+    /// Whether this pane owns the keyboard. The terminal search box is a real
+    /// text field, so while it is focused the terminal's own handle no longer
+    /// is; app-level shortcut guards must still count the pane as focused or
+    /// `Ctrl+F`/`Ctrl+Shift+V` inside the box would fire editor shortcuts.
+    pub fn owns_keyboard(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.focus_handle.is_focused(window)
+            || self
+                .search_field
+                .as_ref()
+                .is_some_and(|field| field.read(cx).is_focused(window))
+    }
+
     pub fn palette(&self) -> Palette {
         theme::terminal_palette()
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Auto-repeat events must be forwarded: Windows marks every repeat of a
         // held key with `is_held`, and control keys such as Backspace and the
         // arrows never reach the text input path, so dropping them would make
@@ -138,9 +174,21 @@ impl TerminalView {
         // not toggle search or paste again, nor fall through to the shell as
         // control characters.
         let copy_chord = (mods.ctrl && mods.shift) || (cfg!(target_os = "macos") && mods.meta);
+        let paste_chord = is_paste_chord(&keystroke.key, mods, cfg!(target_os = "macos"));
+        // Bare `Ctrl+V` is conservative: a full-screen program (vim, less,
+        // emacs, ...) keeps its own `^V` binding, and only a shell prompt or an
+        // inline agent UI turns it into paste.
+        let ctrl_v_to_program = keystroke.key == "v"
+            && cfg!(not(target_os = "macos"))
+            && mods.ctrl
+            && !mods.shift
+            && !mods.alt
+            && !mods.meta
+            && !self.ctrl_v_pastes();
         if event.is_held {
             let shortcut = (mods.ctrl && !mods.shift && keystroke.key == "f")
-                || (copy_chord && matches!(keystroke.key.as_str(), "c" | "v"))
+                || (copy_chord && keystroke.key == "c")
+                || (paste_chord && !ctrl_v_to_program)
                 || (mods.shift && keystroke.key == "insert");
             if shortcut {
                 cx.stop_propagation();
@@ -148,50 +196,71 @@ impl TerminalView {
             }
         }
 
-        // Clipboard shortcuts are app-level, not terminal input.
+        // Search is app-level, not terminal input. Ctrl+F opens it, or moves
+        // focus back to the box when it is already open.
         if mods.ctrl && !mods.shift && keystroke.key == "f" {
             if self.search_open {
-                self.close_search(cx);
+                self.focus_search(window, cx);
             } else {
-                self.open_search(cx);
+                self.open_search(window, cx);
             }
             cx.stop_propagation();
             return;
         }
-        if self.search_open {
+        // While the search field has focus it owns editing keys (arrows,
+        // Backspace, clipboard) and text input. Only the keys it leaves
+        // unhandled reach this point; none of them go to the shell.
+        if self.search_open && self.search_is_focused(window, cx) {
             match keystroke.key.as_str() {
-                "escape" => self.close_search(cx),
-                "enter" => {
-                    self.step_search(!mods.shift);
-                    cx.notify();
-                }
-                "backspace" => {
-                    self.search_query.pop();
-                    self.update_search();
-                    cx.notify();
-                }
-                _ => {
-                    // Committed characters arrive through the input handler.
-                }
-            }
-            cx.stop_propagation();
-            return;
-        }
-
-        if copy_chord {
-            match keystroke.key.as_str() {
-                "c" => {
-                    self.copy_visible(cx);
+                "escape" => {
+                    self.close_search(window, cx);
                     cx.stop_propagation();
                     return;
                 }
-                "v" => {
-                    self.paste_clipboard(cx);
+                "enter" => {
+                    self.step_search(!mods.shift);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "up" => {
+                    self.step_search(false);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "down" => {
+                    self.step_search(true);
+                    cx.notify();
                     cx.stop_propagation();
                     return;
                 }
                 _ => {}
             }
+            // Printable text must reach the field through WM_CHAR. GPUI only
+            // translates a keydown into WM_CHAR when the keydown was not
+            // marked as handled (`stop_propagation` sets that flag), so text
+            // keys return here without stopping propagation.
+            let mut chars = keystroke.key_char.as_deref().unwrap_or("").chars();
+            if matches!((chars.next(), chars.next()), (Some(ch), None) if !ch.is_control()) {
+                return;
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if copy_chord && keystroke.key == "c" {
+            self.copy_visible(cx);
+            cx.stop_propagation();
+            return;
+        }
+        // `Ctrl+Shift+V`, `Shift+Insert` and macOS `Cmd+V` always paste; a
+        // bare `Ctrl+V` that the running program owns falls through below and
+        // is encoded as `^V` for that program.
+        if paste_chord && !ctrl_v_to_program {
+            self.paste_clipboard(cx);
+            cx.stop_propagation();
+            return;
         }
         if mods.shift && keystroke.key == "insert" {
             self.paste_clipboard(cx);
@@ -209,6 +278,37 @@ impl TerminalView {
                     return;
                 }
             }
+        }
+
+        // While the viewport is scrolled into the scrollback, the navigation
+        // keys move the view instead of the shell. Down returns straight to
+        // the newest line, which is the usual terminal behaviour after
+        // reading history.
+        let scrolled = self
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.display_offset > 0);
+        if scrolled {
+            let rows = self
+                .frame
+                .as_ref()
+                .map(|frame| i32::from(frame.rows))
+                .unwrap_or(1);
+            let plain = !(mods.shift || mods.ctrl || mods.alt || mods.meta);
+            if let Some(action) = scrollback_action(&keystroke.key, plain, rows) {
+                match action {
+                    ScrollAction::Older(lines) => self.session.scroll(lines),
+                    ScrollAction::Newer(lines) => self.session.scroll(-lines),
+                    ScrollAction::Bottom => self.session.scroll_to_bottom(),
+                }
+                self.selection = None;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            // Any other key goes to the shell; snap back so its effect is
+            // visible instead of happening off-screen.
+            self.session.scroll_to_bottom();
         }
 
         let (key, mods) = match translate_key(keystroke) {
@@ -253,6 +353,18 @@ impl TerminalView {
         }
     }
 
+    /// Whether a bare `Ctrl+V` pastes in this pane instead of reaching the
+    /// running program as `^V`. A full-screen program (alternate screen) owns
+    /// the key, so vim, less and emacs keep their own meaning; a shell prompt
+    /// and an inline agent UI turn it into paste.
+    fn ctrl_v_pastes(&self) -> bool {
+        let alternate = self
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.modes.alternate_screen);
+        ctrl_v_is_paste(alternate, self.meta.agent.is_some())
+    }
+
     fn paste_clipboard(&self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.write_paste(&text);
@@ -265,10 +377,32 @@ impl TerminalView {
             .as_ref()
             .map(|frame| frame.modes)
             .unwrap_or_default();
+        if self
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.display_offset > 0)
+        {
+            self.session.scroll_to_bottom();
+        }
         self.session.write(encode_paste(text, modes));
     }
 
-    fn open_search(&mut self, cx: &mut Context<Self>) {
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = self.search_placeholder.clone();
+        let field = cx.new(|cx| TextField::new("", placeholder, false, cx));
+        field.read(cx).focus(window);
+        // The field owns the text; mirror it into the query so matches and
+        // the count follow every keystroke, paste and IME commit.
+        cx.observe(&field, |this, field, cx| {
+            let value = field.read(cx).value().to_string();
+            if value != this.search_query {
+                this.search_query = value;
+                this.update_search();
+                cx.notify();
+            }
+        })
+        .detach();
+        self.search_field = Some(field);
         self.search_open = true;
         self.search_query.clear();
         self.search_matches.clear();
@@ -277,11 +411,34 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn close_search(&mut self, cx: &mut Context<Self>) {
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(field) = &self.search_field {
+            field.read(cx).focus(window);
+            cx.notify();
+        } else {
+            self.open_search(window, cx);
+        }
+    }
+
+    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = false;
+        self.search_field = None;
         self.search_query.clear();
         self.search_matches.clear();
+        self.search_index = 0;
+        self.selection = None;
+        if let Ok(mut bounds) = self.search_bounds.lock() {
+            *bounds = None;
+        }
+        window.focus(&self.focus_handle);
         cx.notify();
+    }
+
+    /// Whether the search box (not the terminal) currently owns the keyboard.
+    fn search_is_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.search_field
+            .as_ref()
+            .is_some_and(|field| field.read(cx).is_focused(window))
     }
 
     fn update_search(&mut self) {
@@ -393,9 +550,51 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A click inside the Ctrl+F box belongs to its TextField, which
+        // already focused itself; the terminal must not steal focus or start
+        // a selection under the overlay.
+        if self
+            .search_bounds
+            .lock()
+            .ok()
+            .and_then(|bounds| *bounds)
+            .is_some_and(|bounds| bounds.contains(&event.position))
+        {
+            return;
+        }
         self.suppress_click_move = !self.focus_handle.is_focused(window);
         window.focus(&self.focus_handle);
         self.session.focus(true);
+        // Scrollbar: grab the thumb, or jump when the track is clicked. The
+        // band overlays the last column, so a modified click (Ctrl for links,
+        // Shift for selection, Alt for column select) always goes to the
+        // terminal instead of the scrollbar.
+        let plain_click = !(event.modifiers.control
+            || event.modifiers.platform
+            || event.modifiers.shift
+            || event.modifiers.alt);
+        if plain_click && let Some((bounds, thumb_top, thumb_height, _)) = self.scrollbar_geometry()
+        {
+            let x = f32::from(event.position.x);
+            let right = f32::from(bounds.origin.x + bounds.size.width);
+            if x >= right - SCROLLBAR_HIT_WIDTH {
+                let pointer = f32::from(event.position.y);
+                let on_thumb = pointer >= thumb_top && pointer <= thumb_top + thumb_height;
+                let grab = if on_thumb {
+                    pointer - thumb_top
+                } else {
+                    thumb_height / 2.0
+                };
+                self.scrollbar_grab = Some(grab);
+                if !on_thumb {
+                    self.scrollbar_scroll_to(event.position, grab);
+                }
+                self.selecting = false;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
         let modes = self
             .frame
             .as_ref()
@@ -473,6 +672,12 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.scrollbar_grab.take().is_some() {
+            self.suppress_click_move = false;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let modes = self
             .frame
             .as_ref()
@@ -510,7 +715,6 @@ impl TerminalView {
             && !event.modifiers.shift
             && !event.modifiers.platform
             && !self.suppress_click_move
-            && !self.search_open
             && !self.ime_composing
             && self.exit.is_none();
         self.suppress_click_move = false;
@@ -534,6 +738,11 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.scrollbar_grab.take().is_some() {
+            self.suppress_click_move = false;
+            cx.notify();
+            return;
+        }
         self.suppress_click_move = false;
         if !self.selecting {
             return;
@@ -552,6 +761,15 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .search_bounds
+            .lock()
+            .ok()
+            .and_then(|bounds| *bounds)
+            .is_some_and(|bounds| bounds.contains(&event.position))
+        {
+            return;
+        }
         window.focus(&self.focus_handle);
         self.session.focus(true);
         let modes = self
@@ -583,12 +801,9 @@ impl TerminalView {
             return;
         }
         self.selection = None;
-        if self.search_open {
-            self.search_query.push_str(&text);
-            self.update_search();
-        } else {
-            self.write_paste(&text);
-        }
+        // The search field pastes into its own value; a right-click on the
+        // terminal always means the shell, even when the box is visible.
+        self.write_paste(&text);
         cx.notify();
         cx.stop_propagation();
     }
@@ -651,14 +866,69 @@ impl TerminalView {
             }
             return;
         }
-        let lines = match event.delta {
-            ScrollDelta::Lines(delta) => -delta.y,
-            ScrollDelta::Pixels(delta) => -(f32::from(delta.y) / 18.0),
-        };
-        let lines = lines.round() as i32;
+        // GPUI reports wheel-up as a positive y delta, and `cob_term` scrolls
+        // into the scrollback for a positive delta, so the sign is passed
+        // through unchanged. (The mouse-reporting branch above uses the same
+        // convention for WheelUp.)
+        let lines = wheel_scroll_lines(event.delta).round() as i32;
         if lines != 0 {
             self.session.scroll(lines * 3);
         }
+    }
+
+    /// Window-space scrollbar geometry for the current frame:
+    /// `(terminal bounds, thumb top, thumb height, history size)`.
+    /// Whether `position` is inside the scrollbar thumb's hover area. The
+    /// band is wider than the 1px indicator so it is easy to find.
+    fn scrollbar_hover_at(&self, position: Point<Pixels>) -> bool {
+        let Some((bounds, thumb_top, thumb_height, _)) = self.scrollbar_geometry() else {
+            return false;
+        };
+        let right = f32::from(bounds.origin.x + bounds.size.width);
+        let x = f32::from(position.x);
+        let y = f32::from(position.y);
+        x >= right - SCROLLBAR_HIT_WIDTH && y >= thumb_top && y <= thumb_top + thumb_height
+    }
+
+    fn pointer_inside(&self, position: Point<Pixels>) -> bool {
+        self.bounds
+            .lock()
+            .ok()
+            .and_then(|bounds| *bounds)
+            .is_some_and(|bounds| bounds.contains(&position))
+    }
+
+    fn scrollbar_geometry(&self) -> Option<(Bounds<Pixels>, f32, f32, usize)> {
+        let bounds = (*self.bounds.lock().ok()?)?;
+        let frame = self.frame.as_ref()?;
+        if frame.modes.mouse_reporting || frame.modes.alternate_screen {
+            return None;
+        }
+        let (top, height) = scrollbar_thumb(frame.history_size, frame.display_offset, frame.rows)?;
+        let track_top = f32::from(bounds.origin.y);
+        let track_height = f32::from(bounds.size.height);
+        Some((
+            bounds,
+            track_top + top * track_height,
+            height * track_height,
+            frame.history_size,
+        ))
+    }
+
+    /// Move the thumb so `grab` stays under the pointer.
+    fn scrollbar_scroll_to(&mut self, pointer: Point<Pixels>, grab: f32) {
+        let Some((bounds, _, thumb_height, history)) = self.scrollbar_geometry() else {
+            return;
+        };
+        let offset = scrollbar_offset(
+            f32::from(pointer.y),
+            f32::from(bounds.origin.y),
+            f32::from(bounds.size.height),
+            thumb_height,
+            grab,
+            history,
+        );
+        self.session.scroll_to(offset);
     }
 }
 
@@ -706,12 +976,19 @@ impl EntityInputHandler for TerminalView {
         cx: &mut Context<Self>,
     ) {
         if !text.is_empty() {
-            if self.search_open {
-                self.search_query.push_str(text);
-                self.update_search();
-            } else {
-                self.session.write(text.as_bytes());
+            // Text that reaches the terminal always belongs to the shell: when
+            // the search field has focus, its own input handler is the one
+            // registered with the window, so search text never arrives here.
+            // Typing from the scrollback returns to the live screen so the
+            // command is visible while it is entered.
+            if self
+                .frame
+                .as_ref()
+                .is_some_and(|frame| frame.display_offset > 0)
+            {
+                self.session.scroll_to_bottom();
             }
+            self.session.write(text.as_bytes());
         }
         self.ime_composing = false;
         cx.notify();
@@ -775,6 +1052,40 @@ impl Render for TerminalView {
             selection: self.selection,
         };
 
+        // A thin scrollback thumb on the right edge. Full-screen programs and
+        // mouse-reporting apps have no scrollback of their own, so they keep
+        // the wheel for the program.
+        let search_field = self.search_field.clone();
+        let search_bounds = self.search_bounds.clone();
+        let dragging = self.scrollbar_grab.is_some();
+        let thumb_color = if dragging {
+            gpui::rgb(theme::muted())
+        } else {
+            gpui::rgb(theme::faint())
+        };
+        let scrollbar = (!frame.modes.mouse_reporting && !frame.modes.alternate_screen)
+            .then(|| scrollbar_thumb(frame.history_size, frame.display_offset, frame.rows))
+            .flatten()
+            .map(|(top, height)| {
+                // 1px at rest like Windows Terminal; the window-level mouse
+                // listener widens it as soon as the pointer enters the thumb
+                // area, without waiting for a click.
+                div()
+                    .absolute()
+                    .top(relative(top))
+                    .right(px(0.0))
+                    .w(px(if dragging || self.scrollbar_hovered {
+                        // Matches the click band exactly, so the widened
+                        // thumb is the whole target.
+                        SCROLLBAR_HIT_WIDTH
+                    } else {
+                        1.0
+                    }))
+                    .h(relative(height))
+                    .rounded_sm()
+                    .bg(thumb_color)
+            });
+
         let exited = self.exit.is_some();
         let focus = self.focus_handle.clone();
         let entity = cx.entity();
@@ -803,6 +1114,75 @@ impl Render for TerminalView {
                             ElementInputHandler::new(bounds, entity.clone()),
                             cx,
                         );
+                        // Window-wide listeners keep an active scrollbar drag
+                        // following the pointer after it leaves the pane (or
+                        // the window): GPUI's per-element move events stop at
+                        // the hitbox edge, the platform capture does not.
+                        // GPUI invokes window listeners in both the capture and
+                        // bubble phases, so each listener acts on bubble only;
+                        // without the filter every move ran twice (two scroll
+                        // commands per drag step) and the capture-phase mouse-up
+                        // cleared the grab before `on_mouse_up` could see it.
+                        window.on_mouse_event({
+                            let entity = entity.clone();
+                            move |event: &gpui::MouseUpEvent, phase, _, cx| {
+                                if phase != gpui::DispatchPhase::Bubble {
+                                    return;
+                                }
+                                entity.update(cx, |this, cx| {
+                                    // Releases over the pane belong to
+                                    // `on_mouse_up` / `on_mouse_up_out`; this
+                                    // only ends a drag whose release never
+                                    // reached the pane (pointer outside it).
+                                    if this.pointer_inside(event.position) {
+                                        return;
+                                    }
+                                    if this.scrollbar_grab.take().is_some() {
+                                        this.suppress_click_move = false;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        });
+                        window.on_mouse_event({
+                            let entity = entity.clone();
+                            move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                                if phase != gpui::DispatchPhase::Bubble {
+                                    return;
+                                }
+                                let position = event.position;
+                                let dragging = event.dragging();
+                                entity.update(cx, |this, cx| {
+                                    let hovered = this.scrollbar_hover_at(position);
+                                    let mut changed = false;
+                                    if this.scrollbar_hovered != hovered {
+                                        this.scrollbar_hovered = hovered;
+                                        changed = true;
+                                    }
+                                    if dragging && let Some(grab) = this.scrollbar_grab {
+                                        this.scrollbar_scroll_to(position, grab);
+                                        changed = true;
+                                    }
+                                    if changed {
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        });
+                        window.on_mouse_event({
+                            let entity = entity.clone();
+                            move |_: &gpui::MouseExitEvent, phase, _, cx| {
+                                if phase != gpui::DispatchPhase::Bubble {
+                                    return;
+                                }
+                                entity.update(cx, |this, cx| {
+                                    if this.scrollbar_hovered {
+                                        this.scrollbar_hovered = false;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        });
                     },
                 )
                 .absolute()
@@ -810,47 +1190,56 @@ impl Render for TerminalView {
                 .left_0()
                 .size_full(),
             )
-            .when(self.search_open, |this| {
-                let query = if self.search_query.is_empty() {
-                    "search…".to_string()
-                } else {
-                    self.search_query.clone()
-                };
-                let count = if self.search_matches.is_empty() {
-                    "0/0".to_string()
-                } else {
-                    format!("{}/{}", self.search_index + 1, self.search_matches.len())
-                };
-                this.child(
-                    div()
-                        .absolute()
-                        .top_2()
-                        .right_2()
-                        .w(px(250.0))
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(theme::panel_overlay())
-                        .border_1()
-                        .border_color(gpui::rgb(theme::border_strong()))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .text_color(gpui::rgb(theme::text()))
-                                .child(query),
-                        )
-                        .child(div().text_color(gpui::rgb(theme::muted())).child(count))
-                        .child(
-                            div()
-                                .text_color(gpui::rgb(theme::dim()))
-                                .child("Enter next · Esc"),
-                        ),
-                )
+            .when_some(scrollbar, |this, bar| this.child(bar))
+            .when(self.search_open, |this| match search_field {
+                Some(field) => {
+                    let count = if self.search_matches.is_empty() {
+                        "0/0".to_string()
+                    } else {
+                        format!("{}/{}", self.search_index + 1, self.search_matches.len())
+                    };
+                    this.child(
+                        div()
+                            .absolute()
+                            .top_2()
+                            .right_2()
+                            .w(px(380.0))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .child(div().flex_1().min_w(px(0.0)).child(field))
+                            .child(div().text_color(gpui::rgb(theme::muted())).child(count))
+                            .child(
+                                div()
+                                    .id("terminal-search-close")
+                                    .px_1()
+                                    .text_sm()
+                                    .text_color(gpui::rgb(theme::muted()))
+                                    .cursor_pointer()
+                                    .hover(|style| style.text_color(gpui::rgb(theme::text())))
+                                    .on_click(cx.listener(|this, _event, window, cx| {
+                                        this.close_search(window, cx);
+                                    }))
+                                    .child("×"),
+                            )
+                            .child(
+                                canvas(
+                                    |_, _, _| (),
+                                    move |bounds, (), _, _| {
+                                        if let Ok(mut slot) = search_bounds.lock() {
+                                            *slot = Some(bounds);
+                                        }
+                                    },
+                                )
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full(),
+                            ),
+                    )
+                }
+                None => this,
             })
             .when(self.error.is_some(), |this| {
                 this.child(
@@ -1080,6 +1469,31 @@ fn char_index(frame: &Frame, row: usize, boundary: usize) -> usize {
         .count()
 }
 
+/// Whether this chord pastes into the shell.
+///
+/// `Ctrl+V` pastes on Windows and Linux, matching Windows Terminal and the
+/// VS Code integrated terminal; on macOS `Ctrl+V` stays with the shell
+/// (quoted-insert) and `Cmd+V` pastes. `Ctrl+Shift+V` and `Shift+Insert` paste
+/// on every platform.
+fn is_paste_chord(key: &str, mods: Modifiers, macos: bool) -> bool {
+    if key != "v" {
+        return false;
+    }
+    let copy_chord = (mods.ctrl && mods.shift) || (macos && mods.meta);
+    copy_chord || (!macos && mods.ctrl && !mods.shift && !mods.alt && !mods.meta)
+}
+
+/// Whether a bare `Ctrl+V` pastes instead of being sent as `^V`.
+///
+/// The conservative rule: a program that switched the pane to the alternate
+/// screen (vim, less, nano, emacs, tmux, ...) owns `Ctrl+V`, because that is
+/// its own binding. A shell prompt is not in the alternate screen and pastes.
+/// A detected agent (Claude Code, Codex, ...) stays on the normal screen and
+/// expects pasted text, so it keeps paste even if its UI does switch screens.
+fn ctrl_v_is_paste(alternate_screen: bool, agent_running: bool) -> bool {
+    !alternate_screen || agent_running
+}
+
 fn translate_key(keystroke: &gpui::Keystroke) -> Option<(Key, Modifiers)> {
     let mods = Modifiers {
         shift: keystroke.modifiers.shift,
@@ -1146,6 +1560,84 @@ fn to_color(color: cob_term::Rgb) -> gpui::Rgba {
         b: color.b as f32 / 255.0,
         a: 1.0,
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ScrollAction {
+    Older(i32),
+    Newer(i32),
+    Bottom,
+}
+
+/// Navigation keys while the viewport is scrolled up. `plain` means no
+/// modifier is held: modified arrows stay with the shell.
+fn scrollback_action(key: &str, plain: bool, rows: i32) -> Option<ScrollAction> {
+    if !plain {
+        return None;
+    }
+    let page = rows.saturating_sub(1).max(1);
+    match key {
+        "up" => Some(ScrollAction::Older(1)),
+        "down" => Some(ScrollAction::Bottom),
+        "pageup" => Some(ScrollAction::Older(page)),
+        "pagedown" => Some(ScrollAction::Newer(page)),
+        _ => None,
+    }
+}
+
+/// Wheel lines to scroll for one event. Positive means "towards the top of
+/// the scrollback"; every platform maps wheel-up to a positive y delta.
+fn wheel_scroll_lines(delta: ScrollDelta) -> f32 {
+    match delta {
+        ScrollDelta::Lines(delta) => delta.y,
+        ScrollDelta::Pixels(delta) => f32::from(delta.y) / 18.0,
+    }
+}
+
+/// Hover and drag target width at the right edge of the terminal. The thumb
+/// is painted flush to the edge and is exactly this wide while hovered, so
+/// the visible target and the click target agree. Kept narrow because the
+/// band overlays the last text column: a wider one makes that cell (and a
+/// Ctrl+click on a URL in it) unreachable.
+const SCROLLBAR_HIT_WIDTH: f32 = 6.0;
+
+/// Shortest thumb, as a fraction of the terminal height, so a very long
+/// scrollback still leaves something to grab.
+const MIN_SCROLLBAR_THUMB: f32 = 0.06;
+
+/// `(top, height)` of the scrollback thumb, both as fractions of the terminal
+/// height. `display_offset` counts lines scrolled up from the live screen.
+fn scrollbar_thumb(history_size: usize, display_offset: usize, rows: u16) -> Option<(f32, f32)> {
+    if history_size == 0 || rows == 0 {
+        return None;
+    }
+    let total = (history_size + rows as usize) as f32;
+    let height = (rows as f32 / total).clamp(MIN_SCROLLBAR_THUMB, 1.0);
+    let scrolled = history_size.saturating_sub(display_offset) as f32 / history_size as f32;
+    Some(((1.0 - height) * scrolled, height))
+}
+
+/// Display offset for a pointer on the scrollbar track. `grab` is the
+/// pointer's offset inside the thumb, in pixels; the thumb's top follows the
+/// pointer minus `grab`, clamped to the track.
+fn scrollbar_offset(
+    pointer_y: f32,
+    track_top: f32,
+    track_height: f32,
+    thumb_height: f32,
+    grab: f32,
+    history: usize,
+) -> usize {
+    if history == 0 {
+        return 0;
+    }
+    let travel = track_height - thumb_height;
+    if travel <= 0.0 {
+        return 0;
+    }
+    let thumb_top = (pointer_y - track_top - grab).clamp(0.0, travel);
+    let fraction = thumb_top / travel;
+    ((history as f32 * (1.0 - fraction)).round() as usize).min(history)
 }
 
 #[cfg(test)]
@@ -1409,5 +1901,112 @@ mod tests {
 
         frame.cursor.visible = false;
         assert_eq!(caret_move(&frame, 0, 3, false), None);
+    }
+
+    #[test]
+    fn wheel_up_scrolls_into_the_scrollback() {
+        assert!(wheel_scroll_lines(ScrollDelta::Lines(Point { x: 0.0, y: 3.0 })) > 0.0);
+        assert!(wheel_scroll_lines(ScrollDelta::Lines(Point { x: 0.0, y: -3.0 })) < 0.0);
+        assert!(
+            wheel_scroll_lines(ScrollDelta::Pixels(Point {
+                x: px(0.0),
+                y: px(18.0)
+            })) > 0.0
+        );
+    }
+
+    #[test]
+    fn scrollbar_thumb_tracks_history_and_viewport() {
+        assert_eq!(scrollbar_thumb(0, 0, 24), None);
+
+        let (top, height) = scrollbar_thumb(100, 0, 24).unwrap();
+        assert!((top + height - 1.0).abs() < 1e-6, "bottom-aligned");
+        assert!(height >= 0.06);
+
+        let (top, _) = scrollbar_thumb(100, 100, 24).unwrap();
+        assert!(top.abs() < 1e-6, "top-aligned");
+
+        let (top, height) = scrollbar_thumb(100, 50, 24).unwrap();
+        assert!(top > 0.0 && top + height < 1.0);
+    }
+
+    #[test]
+    fn scrollbar_pointer_maps_to_a_history_offset() {
+        // 100 lines of history, a 100 px track and a 10 px thumb.
+        assert_eq!(scrollbar_offset(0.0, 0.0, 100.0, 10.0, 5.0, 100), 100);
+        assert_eq!(scrollbar_offset(100.0, 0.0, 100.0, 10.0, 5.0, 100), 0);
+        assert_eq!(scrollbar_offset(50.0, 0.0, 100.0, 10.0, 5.0, 100), 50);
+        // Grabbing the thumb keeps the pointer offset stable.
+        assert_eq!(scrollbar_offset(20.0, 0.0, 100.0, 10.0, 2.0, 100), 80);
+        // Without history, or with a thumb filling the track, nothing moves.
+        assert_eq!(scrollbar_offset(40.0, 0.0, 100.0, 10.0, 5.0, 0), 0);
+        assert_eq!(scrollbar_offset(40.0, 0.0, 100.0, 100.0, 5.0, 10), 0);
+    }
+
+    #[test]
+    fn paste_chords_match_the_platform() {
+        let ctrl = Modifiers::ctrl();
+        let ctrl_shift = Modifiers {
+            shift: true,
+            ..Modifiers::ctrl()
+        };
+        let ctrl_alt = Modifiers {
+            alt: true,
+            ..Modifiers::ctrl()
+        };
+        let meta = Modifiers {
+            meta: true,
+            ..Modifiers::NONE
+        };
+
+        // Windows and Linux: Ctrl+V pastes, like Windows Terminal and VS Code.
+        assert!(is_paste_chord("v", ctrl, false));
+        assert!(is_paste_chord("v", ctrl_shift, false));
+        // AltGr and the Win key are not paste chords.
+        assert!(!is_paste_chord("v", ctrl_alt, false));
+        assert!(!is_paste_chord("v", Modifiers::NONE, false));
+
+        // macOS keeps Ctrl+V for the shell; Cmd+V pastes.
+        assert!(!is_paste_chord("v", ctrl, true));
+        assert!(is_paste_chord("v", meta, true));
+
+        // Copy stays on Ctrl+Shift+C: plain Ctrl+C must reach the shell as
+        // SIGINT.
+        assert!(!is_paste_chord("c", ctrl, false));
+    }
+
+    #[test]
+    fn ctrl_v_is_conservative_inside_full_screen_programs() {
+        // Shell prompt and inline agent output: paste.
+        assert!(ctrl_v_is_paste(false, false));
+        assert!(ctrl_v_is_paste(false, true));
+        // A full-screen program owns `^V` (vim visual block, less next page).
+        assert!(!ctrl_v_is_paste(true, false));
+        // Detected agents expect pasted text even inside a full-screen UI.
+        assert!(ctrl_v_is_paste(true, true));
+    }
+
+    #[test]
+    fn scrollback_keys_navigate_the_view() {
+        assert_eq!(
+            scrollback_action("down", true, 24),
+            Some(ScrollAction::Bottom)
+        );
+        assert_eq!(
+            scrollback_action("up", true, 24),
+            Some(ScrollAction::Older(1))
+        );
+        assert_eq!(
+            scrollback_action("pageup", true, 24),
+            Some(ScrollAction::Older(23))
+        );
+        assert_eq!(
+            scrollback_action("pagedown", true, 24),
+            Some(ScrollAction::Newer(23))
+        );
+        // Modified arrows belong to the shell, and other keys are not
+        // navigation at all.
+        assert_eq!(scrollback_action("down", false, 24), None);
+        assert_eq!(scrollback_action("enter", true, 24), None);
     }
 }

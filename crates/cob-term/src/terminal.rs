@@ -257,6 +257,22 @@ impl Terminal {
         self.generation += 1;
     }
 
+    /// Scroll so `offset` lines of history sit above the viewport: `0` is the
+    /// live screen, `history_size` puts the oldest line at the top. Used by
+    /// the scrollbar thumb, which targets an absolute position.
+    pub fn scroll_to(&mut self, offset: usize) {
+        let (current, history) = {
+            let grid = self.term.grid();
+            (grid.display_offset(), grid.history_size())
+        };
+        let target = offset.min(history);
+        if target != current {
+            self.term
+                .scroll_display(Scroll::Delta(target as i32 - current as i32));
+            self.generation += 1;
+        }
+    }
+
     pub fn scroll_display_offset(&self) -> usize {
         self.term.grid().display_offset()
     }
@@ -483,6 +499,25 @@ mod tests {
         term.scroll(-1);
         assert_eq!(term.scroll_display_offset(), 1);
         term.scroll_to_bottom();
+        assert_eq!(term.scroll_display_offset(), 0);
+    }
+
+    #[test]
+    fn scroll_to_targets_an_absolute_offset_and_clamps() {
+        let mut term = Terminal::new(20, 3, 100);
+        for line in 0..10 {
+            term.feed(format!("line {line}\r\n").as_bytes());
+        }
+        let history = term.frame().history_size;
+        assert!(history > 3);
+
+        term.scroll_to(history / 2);
+        assert_eq!(term.scroll_display_offset(), history / 2);
+
+        term.scroll_to(history + 100);
+        assert_eq!(term.scroll_display_offset(), history);
+
+        term.scroll_to(0);
         assert_eq!(term.scroll_display_offset(), 0);
     }
 

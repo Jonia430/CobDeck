@@ -19,7 +19,7 @@ impl CobDeckApp {
     pub(super) fn terminal_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
         self.panes
             .values()
-            .any(|pane| pane.view.read(cx).focus_handle.is_focused(window))
+            .any(|pane| pane.view.read(cx).owns_keyboard(window, cx))
     }
 
     /// Whether a dialog or the command palette is capturing keys, in which
@@ -214,7 +214,8 @@ impl CobDeckApp {
         let handle = Arc::new(spawn_local(config).map_err(|error| format!("{error:#}"))?);
         let title = self.unique_title(&handle.label);
         let kind = handle.kind;
-        let view = cx.new(|cx| TerminalView::new(handle.clone(), cx));
+        let search_placeholder = self.tr("search…", "搜索…");
+        let view = cx.new(|cx| TerminalView::new(handle.clone(), search_placeholder.clone(), cx));
         let font_size = self.settings.font_size;
         view.update(cx, |view, cx| {
             view.font_size = font_size;

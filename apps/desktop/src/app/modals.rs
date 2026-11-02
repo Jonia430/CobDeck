@@ -530,13 +530,26 @@ impl CobDeckApp {
     }
 
     pub(super) fn palette_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        // Keep all results; slide the visible window so the selection is
+        // always on screen and later matches remain reachable.
+        let total = self.palette_results.len();
+        let start = if total <= palette::PALETTE_VISIBLE_ROWS {
+            0
+        } else {
+            let half = palette::PALETTE_VISIBLE_ROWS / 2;
+            self.palette_index
+                .saturating_sub(half)
+                .min(total - palette::PALETTE_VISIBLE_ROWS)
+        };
         let mut rows = Vec::new();
-        for (index, item) in self
+        for (offset, item) in self
             .palette_results
             .iter()
+            .skip(start)
             .take(palette::PALETTE_VISIBLE_ROWS)
             .enumerate()
         {
+            let index = start + offset;
             let active = index == self.palette_index;
             let label = match item {
                 PaletteItem::Command { command, .. } => self.tr_command(*command),

@@ -676,10 +676,16 @@ impl CobDeckApp {
                         div()
                             .text_xs()
                             .text_color(rgba(theme::faint()))
-                            .child(self.tr(
-                                "If ~/.ssh/known_hosts is read-only or blocked, the key is saved in CobDeck's state folder instead.",
-                                "如果 ~/.ssh/known_hosts 只读或被拦截，密钥会改存到 CobDeck 的状态目录。",
-                            )),
+                            .child(match self.settings.language {
+                                Language::En => format!(
+                                    "If ~/.ssh/known_hosts is read-only or blocked, the key is saved in {}'s state folder instead.",
+                                    cob_brand::NAME
+                                ),
+                                Language::Zh => format!(
+                                    "如果 ~/.ssh/known_hosts 只读或被拦截，密钥会改存到 {} 的状态目录。",
+                                    cob_brand::NAME
+                                ),
+                            }),
                     ),
             )
             .when(error.is_some(), |this| {
