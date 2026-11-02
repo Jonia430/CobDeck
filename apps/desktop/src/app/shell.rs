@@ -965,7 +965,7 @@ impl CobDeckApp {
 
     /// Pane headers name the shell (`bash`, `fish`, `PowerShell 7`, …) instead
     /// of repeating the host. A manual pane rename still takes precedence.
-    fn pane_header_label(&self, pane: &PaneRuntime) -> String {
+    pub(super) fn pane_header_label(&self, pane: &PaneRuntime) -> String {
         let default_title = match pane.kind {
             SessionKind::Local => pane.session.label.clone(),
             SessionKind::Ssh => pane
@@ -1299,14 +1299,11 @@ fn is_generated_pane_title(title: &str, default: &str) -> bool {
     let Some(rest) = title.strip_prefix(default) else {
         return false;
     };
-    // The generated suffix always starts with a space ("bash #2"). Without
-    // this, a user rename such as "bash2" was treated as auto-generated and
-    // overwritten by the shell's own title.
-    let Some(rest) = rest.strip_prefix(' ') else {
+    // The generated suffix is always " #<n>". Requiring the `#` keeps a user
+    // rename such as "bash 2" visible instead of being mistaken for "#2".
+    let Some(rest) = rest.strip_prefix(" #") else {
         return false;
     };
-    let rest = rest.trim_start();
-    let rest = rest.strip_prefix('#').unwrap_or(rest).trim_start();
     !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit())
 }
 
@@ -1318,12 +1315,15 @@ mod tests {
     fn generated_pane_titles_are_not_user_renames() {
         assert!(is_generated_pane_title("PowerShell", "PowerShell"));
         assert!(is_generated_pane_title("PowerShell #2", "PowerShell"));
-        assert!(is_generated_pane_title("PowerShell 12", "PowerShell"));
+        assert!(is_generated_pane_title("PowerShell #12", "PowerShell"));
         assert!(!is_generated_pane_title("my shell", "PowerShell"));
         assert!(!is_generated_pane_title("PowerShell #", "PowerShell"));
         // A name the user typed that happens to end in digits is not a
-        // generated suffix.
+        // generated suffix, with or without a space.
         assert!(!is_generated_pane_title("PowerShell2", "PowerShell"));
         assert!(!is_generated_pane_title("bash2", "bash"));
+        assert!(!is_generated_pane_title("PowerShell 12", "PowerShell"));
+        assert!(!is_generated_pane_title("bash 2", "bash"));
+        assert!(!is_generated_pane_title("PowerShell #2x", "PowerShell"));
     }
 }

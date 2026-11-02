@@ -322,10 +322,12 @@ impl CobDeckApp {
                 let pane_for_split = pane_id.clone();
                 let pane_for_close = pane_id.clone();
                 let pane_for_rename = pane_id.clone();
+                // Match the header: SSH panes display the shell name (`bash`)
+                // rather than the generated `user@host` title.
                 let title = self
                     .panes
                     .get(pane_id)
-                    .map(|pane| pane.title.clone())
+                    .map(|pane| self.pane_header_label(pane))
                     .unwrap_or_default();
                 items.push(self.context_item(
                     "ctx-rename-pane",
