@@ -226,3 +226,16 @@
 - [ ] 重名/覆盖确认、进度、取消、单文件失败不阻断、断线/权限错误可见、临时文件清理；
 - [ ] 复用现有 SSH/SFTP 与 Windows OLE 拖放 / `CF_HDROP`，不新增组件或服务端；
 - [ ] Windows 优先；macOS/Linux 的拖出方案后续评估。
+
+## 待排期：兼容性测试（2026-11-03 记录，未实现）
+
+人工用**干净虚拟机**验证打包产物能否启动，不能只在开发机上验证：
+
+- [ ] Windows 10 22H2 x64 干净 VM（未装 Rust/Cargo、没有 `target/` 和 Cargo registry）：解压内网部署包，按当前方案运行 `gpui-runtime-shaders/install.ps1`，启动到主窗口并打开一个本地 shell；
+- [ ] Windows 11 x64 干净 VM：同上；
+- [ ] 只用系统默认组件（不装 Git、不装 PowerShell 7、不装额外字体）启动，记录哪些功能降级；
+- [ ] 100% / 125% / 150% 缩放和 1080p / 4K 下首屏不超出屏幕；
+- [ ] 至少一台无 3D 加速或使用 WARP 的 VM 尝试启动，确认失败信息可读；
+- [ ] 失败时记录 Windows 版本、显卡/VM 类型、`%LOCALAPPDATA%\cobdeck\cobdeck.log`，结论回写到 README「当前边界」。
+
+> 当前已知阻塞：release 仍是 `debug-assertions=true`，GPUI 启动时从构建机 Cargo registry 的绝对路径读取 HLSL。干净 VM 必须先运行 `gpui-runtime-shaders/install.ps1`，或先把 release 改成 `debug-assertions=false`（构建需要 Windows SDK 的 `fxc.exe`）再做正式兼容性验收。
