@@ -239,3 +239,18 @@
 - [ ] 失败时记录 Windows 版本、显卡/VM 类型、`%LOCALAPPDATA%\cobdeck\cobdeck.log`，结论回写到 README「当前边界」。
 
 > 当前已知阻塞：release 仍是 `debug-assertions=true`，GPUI 启动时从构建机 Cargo registry 的绝对路径读取 HLSL。干净 VM 必须先运行 `gpui-runtime-shaders/install.ps1`，或先把 release 改成 `debug-assertions=false`（构建需要 Windows SDK 的 `fxc.exe`）再做正式兼容性验收。
+
+## 待排期：Windows 安装程序（Inno Setup，2026-11-03 记录，未实现）
+
+目标：用 Inno Setup 做一个**一键安装、装完即可启动**的 Windows 安装包，而不是发 zip 让用户手动解压、放 shader、建快捷方式。
+
+- [ ] 先完成可分发 release：`debug-assertions=false`，GPUI shader 在构建时嵌入 exe；安装包不依赖 `C:\Users\<构建用户>\.cargo\...` 的 HLSL 路径（否则安装程序只能往用户目录写构建机路径，不可接受）；
+- [ ] 新增 `installer/cobdeck.iss` 与 `scripts/installer.ps1`：从 `target\release` 取 `cobdeck.exe`，输出 `CobDeck-Setup-<version>-x64.exe`；
+- [ ] 安装位置与权限：默认按用户安装到 `%LOCALAPPDATA%\Programs\CobDeck`（无需管理员），或提供 per-machine `Program Files` 选项；安装目录保持可写，不能让配置回退失败；
+- [ ] 一键依赖检查：Windows 10 22H2+ / Windows 11 x64；检测系统 DirectX 11、DirectWrite、ICU、`d3dcompiler_47.dll`，缺失时给出明确提示并中止；**当前构建没有 VC++/.NET/WebView2/MinGW 运行库依赖，不需要额外 redistributable**；
+- [ ] 可选依赖：检测 `git.exe`（本地 Git 面板需要，未安装时安装包只提示、不静默捆绑）；SSH 使用内置 russh，不需要 OpenSSH 客户端；Starship/字体已嵌入 exe；
+- [ ] 快捷方式与系统集成：开始菜单、桌面快捷方式、卸载入口、`App Paths`、应用图标、版本号；安装/卸载时关闭正在运行的 CobDeck；
+- [ ] 升级与卸载：同一 `AppId` 支持覆盖升级；默认保留 `%APPDATA%\cobdeck` 配置，卸载时提供“删除配置/缓存”可选勾选；
+- [ ] 签名：先签 `cobdeck.exe`，再签安装包；自签名只用于开发，正式分发用 CA 证书；记录 SmartScreen 仍可能提示；
+- [ ] 文档与许可证：安装包内附 `LICENSE`、字体/Starship 第三方许可证，README 增加安装/卸载说明；
+- [ ] 验收：在干净 Windows 10 22H2 和 Windows 11 x64 VM 上执行安装 → 首次启动到主窗口 → 打开本地 shell → 卸载；与「兼容性测试」待办共用测试记录。
