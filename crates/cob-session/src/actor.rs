@@ -1163,6 +1163,61 @@ mod tests {
     }
 
     #[test]
+    fn a_published_frame_wakes_the_ui_and_latest_wins() {
+        let (sink, wake) = FrameSink::new();
+        assert!(
+            sink.take().is_none(),
+            "nothing published before the actor runs"
+        );
+
+        sink.publish(Arc::new(Frame::empty(4, 2)));
+        wake.recv_blocking().expect("publish must wake the UI");
+        assert!(sink.take().is_some(), "the wake must arrive with a frame");
+
+        // Two frames land before the UI wakes: the one-shot wake coalesces and
+        // `take` hands out the newest complete frame, never the older one.
+        sink.publish(Arc::new(Frame::empty(5, 2)));
+        sink.publish(Arc::new(Frame::empty(6, 2)));
+        wake.recv_blocking()
+            .expect("the queued wake is delivered once");
+        let frame = sink.take().expect("frame after wake");
+        assert_eq!((frame.cols, frame.rows), (6, 2));
+        assert!(sink.take().is_none(), "take empties the latest-wins slot");
+    }
+
+    #[test]
+    fn stream_output_wakes_the_ui_with_the_matching_frame() {
+        let (handle, peer) =
+            spawn_stream(20, 4, 100, "wake-test".to_string()).expect("spawn stream");
+
+        // Drain the initial frame and any wake that belongs to it.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while handle.frames.take().is_none() {
+            assert!(Instant::now() < deadline, "no initial frame");
+            thread::sleep(Duration::from_millis(5));
+        }
+        while handle.wake().try_recv().is_ok() {}
+
+        peer.output(b"WOKEN");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            // Only consume a frame when a wake announced one; taking without a
+            // wake would hide the very coupling this test pins down.
+            if handle.wake().try_recv().is_ok() {
+                let frame = handle.frames.take().expect("a wake always has a frame");
+                if frame.visible_text().contains("WOKEN") {
+                    return;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "output never woke the UI with a frame"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn the_session_title_comes_from_the_meta_tracker() {
         let (handle, peer) = spawn_stream(40, 10, 200, "title".to_string()).expect("spawn stream");
         peer.output(b"\x1b]0;deploy logs\x07");

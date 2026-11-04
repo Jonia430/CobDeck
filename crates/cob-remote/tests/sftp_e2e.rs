@@ -210,9 +210,13 @@ impl russh_sftp::server::Handler for TempFs {
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
         let metadata =
             fs::symlink_metadata(self.local(&path)).map_err(|_| StatusCode::NoSuchFile)?;
+        let name = Path::new(&path)
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
         Ok(Attrs {
             id,
-            attrs: FileAttributes::from(&metadata),
+            attrs: file_attributes(&name, &metadata),
         })
     }
 
@@ -281,7 +285,8 @@ impl russh_sftp::server::Handler for TempFs {
             let entry = entry.map_err(|_| StatusCode::Failure)?;
             let name = entry.file_name().to_string_lossy().to_string();
             let metadata = entry.metadata().map_err(|_| StatusCode::Failure)?;
-            entries.push((name, FileAttributes::from(&metadata)));
+            let attrs = file_attributes(&name, &metadata);
+            entries.push((name, attrs));
         }
         Ok(Handle {
             id,
@@ -338,6 +343,29 @@ impl russh_sftp::server::Handler for TempFs {
         fs::rename(self.local(&oldpath), self.local(&newpath)).map_err(|_| StatusCode::Failure)?;
         Ok(Self::status(id))
     }
+}
+
+/// A name the server reports as a symbolic link without needing the
+/// privilege to create one. Most Windows accounts cannot call
+/// `CreateSymbolicLink`; without this fixture the client's "refuse a link as
+/// a copy source" and "skip links inside a copied directory" rules would
+/// never run on such a host.
+fn is_link_fixture(name: &str) -> bool {
+    name.ends_with(".link")
+}
+
+/// SFTP attributes for the file the `lstat`/`readdir` path saw.
+///
+/// `FileAttributes::from` maps a metadata entry to a regular file or a
+/// directory only; a symlink has to be marked explicitly or the client would
+/// follow it.
+fn file_attributes(name: &str, metadata: &std::fs::Metadata) -> FileAttributes {
+    let mut attrs = FileAttributes::from(metadata);
+    if metadata.file_type().is_symlink() || is_link_fixture(name) {
+        attrs.set_regular(false);
+        attrs.set_symlink(true);
+    }
+    attrs
 }
 
 /// Create a file symlink, or report that the host refuses symlinks.
@@ -414,6 +442,41 @@ async fn sftp_list_read_write_rename_delete() {
     );
     assert!(listing.entries.iter().any(|entry| entry.name == "src"));
 
+    // Listing a file is refused; only directories are listed.
+    assert!(matches!(
+        fs.list("hello.txt", false).await,
+        Err(cob_remote::RemoteFsError::BadPath(_))
+    ));
+    // The relative path is normalized before it reaches the server.
+    let nested = fs.list("./src//", false).await.expect("normalized listing");
+    assert_eq!(nested.path, "src");
+    assert_eq!(nested.abs_path, format!("{REMOTE_ROOT}/src"));
+    assert_eq!(nested.entries.len(), 1);
+
+    // The workspace picker lists directories only, sorted, and rejects a
+    // relative path before opening any SFTP channel.
+    let dirs = cob_remote::list_remote_dirs(&session.control, REMOTE_ROOT)
+        .await
+        .expect("picker listing");
+    assert_eq!(
+        dirs,
+        vec![cob_remote::RemoteDirEntry {
+            name: "src".to_string(),
+            path: format!("{REMOTE_ROOT}/src"),
+        }]
+    );
+    assert!(
+        cob_remote::list_remote_dirs(&session.control, "relative/path")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        cob_remote::canonical_remote_dir(&session.control, REMOTE_ROOT)
+            .await
+            .expect("canonical dir"),
+        REMOTE_ROOT
+    );
+
     let file = fs.read_file("hello.txt").await.expect("read");
     assert_eq!(file.text, "hello remote\n");
 
@@ -431,6 +494,13 @@ async fn sftp_list_read_write_rename_delete() {
     fs.delete_dir("docs").await.expect("delete dir");
     assert!(fs.list("docs", false).await.is_err());
 
+    // A directory cannot be copied inside itself; nothing may be created.
+    assert!(matches!(
+        fs.copy("src", "src/inner").await,
+        Err(cob_remote::RemoteFsError::BadPath(_))
+    ));
+    assert!(fs.list("src/inner", false).await.is_err());
+
     // Directory copy recurses on the remote side; recursive delete removes
     // the whole tree, including a non-empty directory.
     fs.copy("src", "src copy").await.expect("copy dir");
@@ -443,6 +513,27 @@ async fn sftp_list_read_write_rename_delete() {
     );
     fs.delete("src copy", true).await.expect("recursive delete");
     assert!(fs.list("src copy", false).await.is_err());
+
+    // The server reports `*.link` entries as symlinks. A link inside a copied
+    // directory is skipped rather than followed, and a link cannot be a copy
+    // source: both guards run on every host, not only where the account may
+    // create real symlinks.
+    fs::write(root.path().join("src/inner.link"), "target\n").unwrap();
+    fs.copy("src", "src-link-fixture")
+        .await
+        .expect("copy dir with a reported link");
+    assert!(fs.read_file("src-link-fixture/main.rs").await.is_ok());
+    assert!(fs.stat("src-link-fixture/inner.link").await.is_err());
+    assert!(matches!(
+        fs.copy("src/inner.link", "copied-link").await,
+        Err(cob_remote::RemoteFsError::Sftp(_))
+    ));
+    fs.delete("src-link-fixture", true)
+        .await
+        .expect("remove fixture copy");
+    fs.delete_file("src/inner.link")
+        .await
+        .expect("remove fixture link");
 
     // Encoding and line endings survive a remote round trip.
     fs.write_file_encoded(
@@ -563,6 +654,22 @@ async fn sftp_list_read_write_rename_delete() {
 
         assert!(fs.copy("moved.txt", "copied.txt").await.is_err());
         assert!(fs::symlink_metadata(root.path().join("copied.txt")).is_err());
+
+        // A link inside a copied directory is skipped rather than followed:
+        // copying it would import content from outside the workspace.
+        assert!(symlink_file(
+            &root.path().join("hello.txt"),
+            &root.path().join("src/link-inside.txt")
+        ));
+        fs.copy("src", "src-with-link")
+            .await
+            .expect("copy dir with link");
+        assert!(fs.read_file("src-with-link/main.rs").await.is_ok());
+        assert!(fs.stat("src-with-link/link-inside.txt").await.is_err());
+        fs.delete("src-with-link", true).await.expect("cleanup");
+        fs.delete_file("src/link-inside.txt")
+            .await
+            .expect("remove link");
 
         // A dangling symlink must not redirect a newly created file outside
         // the workspace: O_EXCL refuses the link itself.

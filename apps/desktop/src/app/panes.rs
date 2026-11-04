@@ -30,62 +30,39 @@ impl CobDeckApp {
         self.keyboard_owner().is_modal()
     }
 
-    /// The single authority for keyboard ownership. Order matters: the first
-    /// open surface wins, matching the key handler's dispatch order. Every
-    /// dialog, menu and popup must be listed here and nowhere else.
+    /// The single authority for keyboard ownership. Flags are packed into
+    /// [`ModalSurfaces`], whose `owner` keeps the priority order; it must
+    /// match the early returns in `app/keys.rs` so the surface that handles a
+    /// key is the one reported here. Every dialog, menu and popup must be
+    /// listed here and nowhere else.
     pub(super) fn keyboard_owner(&self) -> KeyboardOwner {
-        use KeyboardOwner::*;
-        if self.pending_app_close {
-            AppCloseConfirm
-        } else if self.new_tab_input.is_some() {
-            NewTabInput
-        } else if self.pending_ssh_delete.is_some() {
-            SshDeleteConfirm
-        } else if self.show_ssh_picker {
-            SshPicker
-        } else if self.show_ssh {
-            SshForm
-        } else if self.workspace_input.is_some() {
-            WorkspaceInput
-        } else if self.inline_file_edit.is_some() {
-            InlineFileEdit
-        } else if self.file_dialog.is_some() {
-            FileDialog
-        } else if self.pending_workspace_close.is_some() {
-            WorkspaceCloseConfirm
-        } else if self.pending_discard.is_some() {
-            DiscardConfirm
-        } else if self.pending_settings_reset.is_some() {
-            SettingsResetConfirm
-        } else if self.pending_move_conflict.is_some() {
-            MoveConflictConfirm
-        } else if self.context_menu.is_some() {
-            ContextMenu
-        } else if self.palette_open {
-            Palette
-        } else if self.rename.is_some() {
-            Rename
-        } else if self.agent_explain_open {
-            AgentExplain
-        } else if self.show_settings {
-            Settings
-        } else if self.hunks.is_some() {
-            Hunks
-        } else if self.custom_agent_form.is_some() {
-            CustomAgentForm
-        } else if self.startup_remote.is_some() {
-            StartupRemote
-        } else if self.theme_menu_open {
-            ThemeMenu
-        } else if self.prompt_menu_open {
-            PromptMenu
-        } else if self.branch_input.is_some() {
-            BranchInput
-        } else if self.recording_shortcut.is_some() {
-            ShortcutRecording
-        } else {
-            Layout
+        ModalSurfaces {
+            startup_remote: self.startup_remote.is_some(),
+            app_close: self.pending_app_close,
+            palette: self.palette_open,
+            settings_reset: self.pending_settings_reset.is_some(),
+            shortcut_recording: self.recording_shortcut.is_some(),
+            agent_explain: self.agent_explain_open,
+            discard: self.pending_discard.is_some(),
+            move_conflict: self.pending_move_conflict.is_some(),
+            workspace_close: self.pending_workspace_close.is_some(),
+            new_tab_input: self.new_tab_input.is_some(),
+            ssh_delete: self.pending_ssh_delete.is_some(),
+            ssh_picker: self.show_ssh_picker,
+            ssh_form: self.show_ssh,
+            workspace_input: self.workspace_input.is_some(),
+            inline_file_edit: self.inline_file_edit.is_some(),
+            file_dialog: self.file_dialog.is_some(),
+            context_menu: self.context_menu.is_some(),
+            custom_agent_form: self.custom_agent_form.is_some(),
+            hunks: self.hunks.is_some(),
+            rename: self.rename.is_some(),
+            theme_menu: self.theme_menu_open,
+            prompt_menu: self.prompt_menu_open,
+            settings: self.show_settings,
+            branch_input: self.branch_input.is_some(),
         }
+        .owner()
     }
 
     pub(super) fn active_ids(&self) -> Option<(String, String)> {
@@ -566,5 +543,234 @@ impl CobDeckApp {
         let tab_id = tab.id.clone();
         let pane_id = leaves[next].clone();
         self.activate_pane(&tab_id, &pane_id, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A table row: the flag to set, and the surface that must then own keys.
+    type SurfaceCase = (fn(&mut ModalSurfaces), KeyboardOwner);
+
+    /// One flag setter per surface: if a variant is ever added without a live
+    /// flag, or a flag without a variant, this table stops compiling.
+    fn surfaces() -> Vec<SurfaceCase> {
+        use KeyboardOwner::*;
+        vec![
+            (|s| s.startup_remote = true, StartupRemote),
+            (|s| s.app_close = true, AppCloseConfirm),
+            (|s| s.palette = true, Palette),
+            (|s| s.settings_reset = true, SettingsResetConfirm),
+            (|s| s.shortcut_recording = true, ShortcutRecording),
+            (|s| s.agent_explain = true, AgentExplain),
+            (|s| s.discard = true, DiscardConfirm),
+            (|s| s.move_conflict = true, MoveConflictConfirm),
+            (|s| s.workspace_close = true, WorkspaceCloseConfirm),
+            (|s| s.new_tab_input = true, NewTabInput),
+            (|s| s.ssh_delete = true, SshDeleteConfirm),
+            (|s| s.ssh_picker = true, SshPicker),
+            (|s| s.ssh_form = true, SshForm),
+            (|s| s.workspace_input = true, WorkspaceInput),
+            (|s| s.inline_file_edit = true, InlineFileEdit),
+            (|s| s.file_dialog = true, FileDialog),
+            (|s| s.context_menu = true, ContextMenu),
+            (|s| s.custom_agent_form = true, CustomAgentForm),
+            (|s| s.hunks = true, Hunks),
+            (|s| s.rename = true, Rename),
+            (|s| s.theme_menu = true, ThemeMenu),
+            (|s| s.prompt_menu = true, PromptMenu),
+            (|s| s.settings = true, Settings),
+            (|s| s.branch_input = true, BranchInput),
+        ]
+    }
+
+    #[test]
+    fn every_surface_owns_the_keyboard_on_its_own() {
+        assert_eq!(ModalSurfaces::default().owner(), KeyboardOwner::Layout);
+        let mut seen = Vec::new();
+        for (set, expected) in surfaces() {
+            let mut state = ModalSurfaces::default();
+            set(&mut state);
+            assert_eq!(state.owner(), expected);
+            assert!(state.owner().is_modal());
+            seen.push(expected);
+        }
+        let mut unique = seen.clone();
+        unique.sort_by_key(|owner| format!("{owner:?}"));
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            24,
+            "every modal variant needs exactly one flag and one case"
+        );
+    }
+
+    #[test]
+    fn two_open_surfaces_resolve_in_the_key_handler_order() {
+        use KeyboardOwner::*;
+        // Pairs a user can actually reach at the same time (or that share a
+        // frame): the first one listed here is the one that owns Escape and
+        // Enter, and therefore the one the key handler's branch handles.
+        let pairs: Vec<SurfaceCase> = vec![
+            (
+                |s| {
+                    s.startup_remote = true;
+                    s.palette = true;
+                },
+                StartupRemote,
+            ),
+            (
+                |s| {
+                    s.app_close = true;
+                    s.palette = true;
+                },
+                AppCloseConfirm,
+            ),
+            (
+                |s| {
+                    s.palette = true;
+                    s.rename = true;
+                },
+                Palette,
+            ),
+            (
+                |s| {
+                    s.palette = true;
+                    s.context_menu = true;
+                },
+                Palette,
+            ),
+            (
+                |s| {
+                    s.palette = true;
+                    s.settings = true;
+                },
+                Palette,
+            ),
+            (
+                |s| {
+                    s.palette = true;
+                    s.agent_explain = true;
+                },
+                Palette,
+            ),
+            (
+                |s| {
+                    s.palette = true;
+                    s.shortcut_recording = true;
+                },
+                Palette,
+            ),
+            (
+                |s| {
+                    s.settings_reset = true;
+                    s.shortcut_recording = true;
+                },
+                SettingsResetConfirm,
+            ),
+            (
+                |s| {
+                    s.agent_explain = true;
+                    s.settings = true;
+                },
+                AgentExplain,
+            ),
+            (
+                |s| {
+                    s.discard = true;
+                    s.workspace_close = true;
+                },
+                DiscardConfirm,
+            ),
+            (
+                |s| {
+                    s.workspace_close = true;
+                    s.file_dialog = true;
+                },
+                WorkspaceCloseConfirm,
+            ),
+            (
+                |s| {
+                    s.new_tab_input = true;
+                    s.file_dialog = true;
+                },
+                NewTabInput,
+            ),
+            (
+                |s| {
+                    s.ssh_picker = true;
+                    s.workspace_input = true;
+                },
+                SshPicker,
+            ),
+            (
+                |s| {
+                    s.ssh_form = true;
+                    s.workspace_input = true;
+                },
+                SshForm,
+            ),
+            (
+                |s| {
+                    s.workspace_input = true;
+                    s.inline_file_edit = true;
+                },
+                WorkspaceInput,
+            ),
+            (
+                |s| {
+                    s.inline_file_edit = true;
+                    s.file_dialog = true;
+                },
+                InlineFileEdit,
+            ),
+            (
+                |s| {
+                    s.context_menu = true;
+                    s.rename = true;
+                },
+                ContextMenu,
+            ),
+            (
+                |s| {
+                    s.custom_agent_form = true;
+                    s.settings = true;
+                },
+                CustomAgentForm,
+            ),
+            (
+                |s| {
+                    s.hunks = true;
+                    s.rename = true;
+                },
+                Hunks,
+            ),
+            (
+                |s| {
+                    s.theme_menu = true;
+                    s.settings = true;
+                },
+                ThemeMenu,
+            ),
+            (
+                |s| {
+                    s.prompt_menu = true;
+                    s.settings = true;
+                },
+                PromptMenu,
+            ),
+        ];
+        for (set, expected) in pairs {
+            let mut state = ModalSurfaces::default();
+            set(&mut state);
+            assert_eq!(state.owner(), expected);
+        }
+    }
+
+    #[test]
+    fn a_layout_with_nothing_open_owns_no_modal_keys() {
+        assert_eq!(ModalSurfaces::default().owner(), KeyboardOwner::Layout);
+        assert!(!ModalSurfaces::default().owner().is_modal());
     }
 }

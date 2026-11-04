@@ -562,6 +562,37 @@ mod tests {
     }
 
     #[test]
+    fn osc_titles_leave_the_grid_and_the_title_to_the_session_tracker() {
+        let mut term = Terminal::new(30, 3, 100);
+        let output = term.feed(b"\x1b]0;zero title\x07\x1b]2;window title\x07ok");
+        assert!(output.pty_write.is_empty(), "a title set is not a query");
+        assert!(output.clipboard.is_empty());
+        let frame = term.frame();
+        // The title has one authority (`cob-agent::StatusTracker`); the
+        // emulator keeps no copy and must not paint the escape sequence.
+        assert!(frame.visible_text().contains("ok"));
+        assert!(!frame.visible_text().contains("title"));
+    }
+
+    #[test]
+    fn osc52_stores_reach_the_clipboard_and_never_the_grid() {
+        let mut term = Terminal::new(20, 3, 100);
+        let output = term.feed(b"\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(output.clipboard, vec!["hello".to_string()]);
+        assert!(output.pty_write.is_empty(), "a store must not be answered");
+        assert!(!term.frame().visible_text().contains("hello"));
+
+        // `p`/`s` select the selection clipboard; both arrive as stores too.
+        let output = term.feed(b"\x1b]52;p;c2VsZWN0ZWQ=\x07");
+        assert_eq!(output.clipboard, vec!["selected".to_string()]);
+        assert!(!term.frame().visible_text().contains("selected"));
+
+        // An unknown target is dropped instead of guessed.
+        let output = term.feed(b"\x1b]52;x;c2tpcA==\x07");
+        assert!(output.clipboard.is_empty());
+    }
+
+    #[test]
     fn synchronized_output_is_applied_only_when_the_block_completes() {
         let mut term = Terminal::new(20, 3, 100);
         assert!(!term.synchronized());
@@ -736,6 +767,37 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&output.pty_write),
             "\x1b[4;432;720t"
+        );
+    }
+
+    #[test]
+    fn a_custom_palette_reaches_every_frame_cell() {
+        let mut term = Terminal::new(20, 2, 10);
+        let before = term.frame().generation;
+        let mut palette = Palette {
+            foreground: Rgb::new(1, 2, 3),
+            background: Rgb::new(4, 5, 6),
+            ..Palette::default()
+        };
+        palette.ansi[1] = Rgb::new(200, 0, 0);
+        palette.ansi[9] = Rgb::new(255, 128, 0);
+        term.set_palette(palette);
+        // The actor publishes on generation changes; a palette swap must make
+        // the UI repaint instead of keeping the old colours on screen.
+        assert!(term.frame().generation > before);
+
+        term.feed(b"\x1b[31mR\x1b[1;31mB\x1b[0mD");
+        let frame = term.frame();
+        assert_eq!(frame.cells[0].ch, 'R');
+        assert_eq!(frame.cells[0].fg, Rgb::new(200, 0, 0));
+        // Bold ANSI red uses the bright slot.
+        assert_eq!(frame.cells[1].fg, Rgb::new(255, 128, 0));
+        // After SGR reset the default foreground and background apply, and
+        // every cell (including untouched ones) carries the palette bg.
+        assert_eq!(frame.cells[2].fg, Rgb::new(1, 2, 3));
+        assert!(
+            frame.cells.iter().all(|cell| cell.bg == Rgb::new(4, 5, 6)),
+            "a cell kept the previous background"
         );
     }
 

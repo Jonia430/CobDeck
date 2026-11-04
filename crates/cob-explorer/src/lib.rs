@@ -1119,6 +1119,97 @@ mod tests {
     }
 
     #[test]
+    fn every_sort_order_orders_siblings_and_nested_children() {
+        fn names(nodes: &[ExplorerNode]) -> Vec<&str> {
+            nodes.iter().map(|node| node.entry.name.as_str()).collect()
+        }
+
+        let mut state = ExplorerState::new();
+        state.set_sort(SortOrder::Mixed);
+        state.set_nodes(vec![
+            file("zeta.txt"),
+            dir("src", vec![file("src/b.rs"), file("src/a.rs")]),
+            file("Alpha.txt"),
+        ]);
+        assert_eq!(names(&state.nodes), ["Alpha.txt", "src", "zeta.txt"]);
+        // `sort_nodes` recurses, so a directory's children follow the same
+        // order as the roots.
+        assert_eq!(names(&state.nodes[1].children), ["a.rs", "b.rs"]);
+
+        state.set_sort(SortOrder::FilesFirst);
+        assert_eq!(names(&state.nodes), ["Alpha.txt", "zeta.txt", "src"]);
+
+        // Type: directories first, then files by extension and name.
+        state.set_nodes(vec![
+            file("z.rs"),
+            file("b.md"),
+            file("a.rs"),
+            dir("src", vec![]),
+        ]);
+        state.set_sort(SortOrder::Type);
+        assert_eq!(names(&state.nodes), ["src", "b.md", "a.rs", "z.rs"]);
+
+        // Modified: directories first, then the newest file; a file with no
+        // recorded mtime sorts as the oldest instead of jumping to the top.
+        let mut old = file("old.txt");
+        old.entry.mtime = Some(100);
+        let mut new = file("new.txt");
+        new.entry.mtime = Some(300);
+        let undated = file("undated.txt");
+        state.set_nodes(vec![old, new, undated, dir("src", vec![])]);
+        state.set_sort(SortOrder::Modified);
+        assert_eq!(
+            names(&state.nodes),
+            ["src", "new.txt", "old.txt", "undated.txt"]
+        );
+    }
+
+    #[test]
+    fn merging_roots_keeps_state_of_surviving_workspaces() {
+        let mut state = ExplorerState::new();
+        state.set_nodes(vec![
+            dir("alpha", vec![file("alpha/a.txt")]),
+            dir("gone", vec![]),
+        ]);
+        state.set_expanded("alpha", false);
+        state.set_decoration(
+            "alpha",
+            Some(Decoration {
+                badge: Some("M".to_string()),
+                color: Some(0xff0000),
+                tooltip: Some("modified".to_string()),
+            }),
+        );
+        state.select_only("alpha/a.txt");
+
+        // A folder refresh returns fresh root nodes without children; the
+        // merge must keep what the user opened and decorated, add the new
+        // workspace and drop the one that is no longer open.
+        state.merge_roots(vec![dir("alpha", vec![]), dir("beta", vec![])]);
+
+        let alpha = state.find("alpha").unwrap();
+        assert!(!alpha.expanded, "the collapsed folder stayed collapsed");
+        assert!(alpha.loaded, "the loaded listing was dropped");
+        assert_eq!(alpha.children.len(), 1);
+        assert_eq!(
+            alpha
+                .decoration
+                .as_ref()
+                .and_then(|decoration| decoration.badge.as_deref()),
+            Some("M")
+        );
+        assert!(state.find("gone").is_none());
+        assert!(state.find("beta").is_some());
+        assert!(state.is_selected("alpha/a.txt"));
+        let roots: Vec<&str> = state
+            .nodes
+            .iter()
+            .map(|node| node.entry.name.as_str())
+            .collect();
+        assert_eq!(roots, ["alpha", "beta"]);
+    }
+
+    #[test]
     fn every_model_mutation_bumps_the_revision() {
         fn assert_bump(state: &mut ExplorerState, before: &mut u64) {
             assert!(

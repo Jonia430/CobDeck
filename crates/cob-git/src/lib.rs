@@ -422,7 +422,10 @@ fn quote_patch_path(path: &str) -> String {
 fn push_patch_line(patch: &mut String, prefix: char, text: &str, no_newline: bool, crlf: bool) {
     patch.push(prefix);
     patch.push_str(text);
-    if crlf {
+    // The CR belongs to the LF terminator, exactly as in `encode_lines`: a last
+    // line without a newline has no trailing CR either. Emitting one made
+    // `git apply` reject every CRLF file whose final newline was missing.
+    if crlf && !no_newline {
         patch.push('\r');
     }
     patch.push('\n');
@@ -3507,6 +3510,82 @@ mod tests {
     }
 
     #[test]
+    fn an_in_progress_merge_and_cherry_pick_are_detected() {
+        let Some((dir, repo)) = temp_repo("merge-head") else {
+            return;
+        };
+        std::fs::write(dir.join(".git/MERGE_HEAD"), "0".repeat(40)).unwrap();
+        assert_eq!(repo.operation(), GitOperation::Merge);
+        assert_eq!(repo.operation().label(), "merge");
+        // `status` carries the operation into the SCM view model, not just the
+        // standalone probe.
+        assert_eq!(repo.status().unwrap().operation, GitOperation::Merge);
+
+        std::fs::remove_file(dir.join(".git/MERGE_HEAD")).unwrap();
+        std::fs::write(dir.join(".git/CHERRY_PICK_HEAD"), "0".repeat(40)).unwrap();
+        assert_eq!(repo.operation(), GitOperation::CherryPick);
+        assert_eq!(repo.operation().label(), "cherry-pick");
+        assert!(repo.operation().is_active());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_in_progress_rebase_is_detected_in_both_backends() {
+        let Some((dir, repo)) = temp_repo("rebase-head") else {
+            return;
+        };
+        // The merge backend (interactive rebase, the modern default).
+        std::fs::create_dir_all(dir.join(".git/rebase-merge")).unwrap();
+        assert_eq!(repo.operation(), GitOperation::Rebase);
+        assert_eq!(repo.operation().label(), "rebase");
+        assert_eq!(repo.status().unwrap().operation, GitOperation::Rebase);
+
+        // The apply backend (`git rebase --apply`, `git am`).
+        std::fs::remove_dir_all(dir.join(".git/rebase-merge")).unwrap();
+        std::fs::create_dir_all(dir.join(".git/rebase-apply")).unwrap();
+        assert_eq!(repo.operation(), GitOperation::Rebase);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_conflicted_merge_reports_the_merge_operation() {
+        let Some((dir, repo)) = temp_repo("merge-conflict") else {
+            return;
+        };
+        let run = |args: &[&str]| {
+            git_command()
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        };
+        let branch = git_command()
+            .arg("-C")
+            .arg(&dir)
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .unwrap_or_default();
+        assert!(!branch.is_empty(), "cannot read the initial branch name");
+        assert!(run(&["branch", "side"]));
+        std::fs::write(dir.join("a.txt"), "from the main branch\n").unwrap();
+        assert!(run(&["commit", "-am", "main edit"]));
+        assert!(run(&["checkout", "side"]));
+        std::fs::write(dir.join("a.txt"), "from the side branch\n").unwrap();
+        assert!(run(&["commit", "-am", "side edit"]));
+
+        // A real conflicting merge leaves MERGE_HEAD behind, exactly as the
+        // SCM "Continue" action expects to find it.
+        assert!(!run(&["merge", &branch]), "the merge must conflict");
+        assert_eq!(repo.operation(), GitOperation::Merge);
+        let status = repo.status().unwrap();
+        assert_eq!(status.operation, GitOperation::Merge);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn reverting_a_stale_index_hunk_is_refused() {
         let Some((dir, repo)) = temp_repo("stale-index") else {
             return;
@@ -3534,5 +3613,72 @@ mod tests {
         );
         assert!(diff.reverted_worktree_bytes(9).is_err());
         assert!(diff.patch_for_hunk(9).is_err());
+    }
+
+    #[test]
+    fn branches_carry_ahead_and_behind_from_the_track_string() {
+        let branches = parse_branches_detailed(
+            "main\torigin/main\t[ahead 1, behind 2]\t*\n\
+             feature\torigin/feature\t\t\n\
+             local\t\t[gone]\t\n\
+             tracking\torigin/tracking\t[ahead 5]\t\n\
+             behind\torigin/behind\t[behind 3]\t",
+        );
+        assert_eq!(branches.len(), 5);
+
+        assert_eq!(branches[0].name, "main");
+        assert!(branches[0].current);
+        assert_eq!(branches[0].upstream.as_deref(), Some("origin/main"));
+        assert_eq!((branches[0].ahead, branches[0].behind), (1, 2));
+
+        assert!(!branches[1].current);
+        assert_eq!(branches[1].upstream.as_deref(), Some("origin/feature"));
+        assert_eq!((branches[1].ahead, branches[1].behind), (0, 0));
+
+        // A gone upstream stays a branch but is neither ahead nor behind.
+        assert_eq!(branches[2].upstream, None);
+        assert_eq!((branches[2].ahead, branches[2].behind), (0, 0));
+
+        assert_eq!((branches[3].ahead, branches[3].behind), (5, 0));
+        assert_eq!((branches[4].ahead, branches[4].behind), (0, 3));
+
+        // A malformed count must not panic or leak into the other side.
+        assert_eq!(parse_track("[ahead two, behind 4]"), (0, 4));
+        assert_eq!(parse_track(""), (0, 0));
+    }
+
+    #[test]
+    fn a_hunk_patch_handles_crlf_and_a_missing_final_newline() {
+        let Some((dir, repo)) = temp_repo("patch-line-endings") else {
+            return;
+        };
+        // The committed side and the edited side both end without a newline
+        // and use CRLF, the combination `git apply` is strict about.
+        std::fs::write(dir.join("a.txt"), b"one\r\ntwo").unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+        repo.commit("base").unwrap();
+        std::fs::write(dir.join("a.txt"), b"one\r\nTWO").unwrap();
+        repo.stage(&["a.txt".to_string()]).unwrap();
+
+        let diff = repo.file_diff("a.txt", None, true).unwrap();
+        let patch = diff.patch_for_hunk(0).unwrap();
+        assert!(patch.contains("\\ No newline at end of file"), "{patch}");
+        // A terminated line keeps its CRLF; the unterminated last line carries
+        // no CR at all, because the CR is part of the newline it lacks.
+        assert!(patch.contains(" one\r\n"), "context lost CRLF: {patch}");
+        assert!(
+            patch.contains("+TWO\n"),
+            "the last line gained a CR: {patch}"
+        );
+
+        // Reverting the staged hunk runs `git apply --cached --reverse`; the
+        // marker and the CRLF endings must satisfy it.
+        repo.revert_index_hunk(&diff, 0).unwrap();
+        assert_eq!(repo.run(&["show", ":a.txt"]).unwrap(), "one\r\ntwo");
+
+        // Applying the same patch forward restores the staged change.
+        repo.apply_index_patch(&patch).unwrap();
+        assert!(repo.run(&["show", ":a.txt"]).unwrap().contains("TWO"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -264,7 +264,15 @@ fn may_replace_editor(existing: &OpenFile, incoming: &OpenFile) -> bool {
 
 /// Indices to close for `scope`, relative to `target`. Ascending, so callers
 /// can remove from the back and keep the remaining indices valid.
-fn editor_close_targets(len: usize, target: usize, scope: EditorCloseScope) -> Vec<usize> {
+///
+/// `dirty` is consulted only by `Saved`, which closes every tab without
+/// unsaved changes and must leave the dirty ones open.
+fn editor_close_targets(
+    len: usize,
+    target: usize,
+    scope: EditorCloseScope,
+    dirty: impl Fn(usize) -> bool,
+) -> Vec<usize> {
     if target >= len {
         return Vec::new();
     }
@@ -273,8 +281,8 @@ fn editor_close_targets(len: usize, target: usize, scope: EditorCloseScope) -> V
         EditorCloseScope::Others => (0..len).filter(|index| *index != target).collect(),
         EditorCloseScope::Right => (target + 1..len).collect(),
         EditorCloseScope::Left => (0..target).collect(),
-        // These depend on the dirty state, which the caller resolves.
-        EditorCloseScope::Saved | EditorCloseScope::All => Vec::new(),
+        EditorCloseScope::Saved => (0..len).filter(|index| !dirty(*index)).collect(),
+        EditorCloseScope::All => (0..len).collect(),
     }
 }
 
@@ -5323,13 +5331,7 @@ impl CobDeckApp {
             return;
         };
         let len = self.editors.len();
-        let targets = match scope {
-            EditorCloseScope::Saved => (0..len)
-                .filter(|index| !self.editors[*index].dirty())
-                .collect(),
-            EditorCloseScope::All => (0..len).collect(),
-            _ => editor_close_targets(len, target, scope),
-        };
+        let targets = editor_close_targets(len, target, scope, |index| self.editors[index].dirty());
         // Remove from the back so earlier indices stay valid. A failed save
         // keeps that tab open, which is why the loop does not assume success.
         for index in targets.into_iter().rev() {
@@ -5547,21 +5549,46 @@ mod tests {
 
     #[test]
     fn editor_close_scopes_list_the_remaining_tabs() {
-        assert_eq!(editor_close_targets(4, 1, EditorCloseScope::This), vec![1]);
+        let clean = |_: usize| false;
         assert_eq!(
-            editor_close_targets(4, 1, EditorCloseScope::Others),
+            editor_close_targets(4, 1, EditorCloseScope::This, clean),
+            vec![1]
+        );
+        assert_eq!(
+            editor_close_targets(4, 1, EditorCloseScope::Others, clean),
             vec![0, 2, 3]
         );
         assert_eq!(
-            editor_close_targets(4, 1, EditorCloseScope::Right),
+            editor_close_targets(4, 1, EditorCloseScope::Right, clean),
             vec![2, 3]
         );
-        assert_eq!(editor_close_targets(4, 1, EditorCloseScope::Left), vec![0]);
-        assert!(editor_close_targets(4, 4, EditorCloseScope::Right).is_empty());
-        assert!(editor_close_targets(4, 0, EditorCloseScope::Left).is_empty());
-        // Saved/All depend on dirty state, so the caller resolves them.
-        assert!(editor_close_targets(4, 1, EditorCloseScope::Saved).is_empty());
-        assert!(editor_close_targets(4, 1, EditorCloseScope::All).is_empty());
+        assert_eq!(
+            editor_close_targets(4, 1, EditorCloseScope::Left, clean),
+            vec![0]
+        );
+        assert!(editor_close_targets(4, 4, EditorCloseScope::Right, clean).is_empty());
+        assert!(editor_close_targets(4, 0, EditorCloseScope::Left, clean).is_empty());
+        assert_eq!(
+            editor_close_targets(4, 1, EditorCloseScope::All, clean),
+            vec![0, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn closing_saved_tabs_leaves_dirty_buffers_open() {
+        // Tabs 0 and 3 are clean; 1 and 2 hold unsaved edits.
+        let dirty = |index: usize| index == 1 || index == 2;
+        assert_eq!(
+            editor_close_targets(4, 1, EditorCloseScope::Saved, dirty),
+            vec![0, 3]
+        );
+        // With nothing dirty the whole bar closes; with everything dirty it
+        // closes nothing, and `target` never matters for this scope.
+        assert_eq!(
+            editor_close_targets(4, 1, EditorCloseScope::Saved, |_| false),
+            vec![0, 1, 2, 3]
+        );
+        assert!(editor_close_targets(4, 1, EditorCloseScope::Saved, |_| true).is_empty());
     }
 
     #[test]

@@ -15,17 +15,41 @@ use russh::server::{Auth, ChannelOpenHandle, Handler as ServerHandler, Msg, Serv
 use russh::{Channel, ChannelId};
 use tokio::net::TcpListener;
 
-struct EchoServer;
+/// A `ps` snapshot shaped like the real probe: the `echo $$` line, then rows
+/// of `pid ppid args`. 100 is the connection sshd, 200 the probe shell, 150
+/// the interactive login shell and 300 the agent under it.
+const SYNTHETIC_PS: &str = "200\n\
+100 1 sshd: tester [priv]\n\
+150 100 -bash\n\
+200 100 sh -c echo $$\n\
+300 150 claude --resume\n";
+
+struct EchoServer {
+    /// Answer `PS_COMMAND` with [`SYNTHETIC_PS`] instead of the exec stub.
+    synthetic_ps: bool,
+}
+
+impl EchoServer {
+    fn new() -> Self {
+        Self {
+            synthetic_ps: false,
+        }
+    }
+}
 
 impl russh::server::Server for EchoServer {
     type Handler = EchoHandler;
 
     fn new_client(&mut self, _peer: Option<std::net::SocketAddr>) -> Self::Handler {
-        EchoHandler
+        EchoHandler {
+            synthetic_ps: self.synthetic_ps,
+        }
     }
 }
 
-struct EchoHandler;
+struct EchoHandler {
+    synthetic_ps: bool,
+}
 
 impl ServerHandler for EchoHandler {
     type Error = russh::Error;
@@ -75,12 +99,20 @@ impl ServerHandler for EchoHandler {
     async fn exec_request(
         &mut self,
         channel: ChannelId,
-        _command: &[u8],
+        command: &[u8],
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
-        session.data(channel, b"exec-ok\n".to_vec())?;
-        session.extended_data(channel, 1, b"exec-err\n".to_vec())?;
+        let is_probe = String::from_utf8_lossy(command).contains("ps -axo");
+        let stdout: &[u8] = if self.synthetic_ps && is_probe {
+            SYNTHETIC_PS.as_bytes()
+        } else {
+            b"exec-ok\n"
+        };
+        session.data(channel, stdout.to_vec())?;
+        if !(self.synthetic_ps && is_probe) {
+            session.extended_data(channel, 1, b"exec-err\n".to_vec())?;
+        }
         session.exit_status_request(channel, 0)?;
         session.eof(channel)?;
         session.close(channel)?;
@@ -111,7 +143,7 @@ async fn connects_authenticates_and_echoes() {
         keys: vec![PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap()],
         ..Default::default()
     });
-    let mut server = EchoServer;
+    let mut server = EchoServer::new();
     tokio::spawn(async move {
         let _ = server.run_on_socket(server_config, &listener).await;
     });
@@ -167,7 +199,7 @@ async fn control_exec_shares_the_connection() {
         keys: vec![PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap()],
         ..Default::default()
     });
-    let mut server = EchoServer;
+    let mut server = EchoServer::new();
     tokio::spawn(async move {
         let _ = server.run_on_socket(server_config, &listener).await;
     });
@@ -216,5 +248,61 @@ async fn control_exec_shares_the_connection() {
         )
         .await;
     assert_eq!(probe, cob_agent::ProcessProbe::Unavailable);
+    let _ = session.terminal;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_agent_attributes_a_process_from_the_remote_ps() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let mut rng = UnwrapErr(getrandom::SysRng);
+    let server_config = Arc::new(russh::server::Config {
+        inactivity_timeout: Some(Duration::from_secs(60)),
+        keys: vec![PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap()],
+        ..Default::default()
+    });
+    let mut server = EchoServer { synthetic_ps: true };
+    tokio::spawn(async move {
+        let _ = server.run_on_socket(server_config, &listener).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let key = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+    let key_path: PathBuf = dir.path().join("id_ed25519");
+    std::fs::write(&key_path, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
+
+    let session = connect_session(SshConfig {
+        host: "127.0.0.1".to_string(),
+        port,
+        user: "tester".to_string(),
+        auth: SshAuth::Key {
+            path: key_path,
+            passphrase: None,
+        },
+        cols: 80,
+        rows: 24,
+        scrollback: 1000,
+        accept_unknown_host_key: true,
+        known_hosts_path: Some(dir.path().join("known_hosts")),
+        known_hosts_fallback_path: None,
+    })
+    .await
+    .expect("ssh connect");
+
+    let probe = session
+        .control
+        .probe_agent(
+            &cob_agent::resolve_registry(&[], &[]),
+            Duration::from_secs(5),
+            64 * 1024,
+        )
+        .await;
+    let cob_agent::ProcessProbe::Snapshot(Some(found)) = probe else {
+        panic!("the synthetic ps snapshot was not attributed: {probe:?}");
+    };
+    assert_eq!(found.agent.id, "claude");
+    assert_eq!(found.pid, 300, "the agent under the login shell wins");
+    assert_eq!(found.kind, cob_agent::ProcessMatchKind::Direct);
     let _ = session.terminal;
 }

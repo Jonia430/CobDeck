@@ -1801,6 +1801,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Delete → restore round trip. The UI only offers "Undo delete" when
+    /// `delete_to_trash` reported `Recycled`, so that promise has to hold.
+    #[cfg(windows)]
+    #[test]
+    fn a_recycled_file_can_be_restored() {
+        let root = temp_dir("trash-restore");
+        let fs = LocalFs::new(&root).unwrap();
+        fs::write(root.join("restore-me.txt"), b"keep me\n").unwrap();
+        if !fs.can_recycle() {
+            // This host refuses `$Recycle.Bin` (low-integrity/sandboxed
+            // launch); there is no restore path to exercise.
+            let _ = fs::remove_dir_all(root);
+            return;
+        }
+
+        assert_eq!(
+            fs.delete_to_trash("restore-me.txt").unwrap(),
+            DeleteOutcome::Recycled
+        );
+        assert!(!root.join("restore-me.txt").exists());
+
+        fs.restore_from_trash("restore-me.txt").unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("restore-me.txt")).unwrap(),
+            "keep me\n"
+        );
+        // Restoring the same entry twice has nothing left to find.
+        assert!(fs.restore_from_trash("restore-me.txt").is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn binary_and_image_detection() {
         let root = temp_dir("binary");

@@ -188,94 +188,11 @@ impl CobDeckApp {
             return;
         };
         let root = self.fs.as_ref().map(|fs| fs.root().to_path_buf());
+        let fs = self.fs.as_ref();
         for entry in backup.entries {
-            if entry.text == entry.original {
-                continue;
-            }
-            // Replace a restored tab in place; appending dirty tabs at the end
-            // reorders the tab bar and leaves `active_editor` pointing at a
-            // different file than the one that was active before the restart.
-            let existing = self
-                .editors
-                .iter()
-                .position(|file| file.path == entry.path && file.remote.is_none());
-            let insert_at = existing.unwrap_or(self.editors.len());
-            let mut file = if let Some(index) = existing {
-                self.editors.remove(index)
-            } else {
-                let Ok(content) = self
-                    .fs
-                    .as_ref()
-                    .ok_or(())
-                    .and_then(|fs| fs.read_file(&entry.path).map_err(|_| ()))
-                else {
-                    // The file is gone: keep the dirty text as an orphan.
-                    let mut orphan = OpenFile {
-                        id: next_open_file_id(),
-                        path: entry.path.clone(),
-                        abs_path: root
-                            .as_ref()
-                            .map(|root| root.join(&entry.path))
-                            .unwrap_or_default(),
-                        text: entry.text.clone(),
-                        original: entry.original.clone(),
-                        eol: entry.eol,
-                        encoding: entry.encoding,
-                        etag: entry.etag.clone(),
-                        mtime: entry.mtime,
-                        size: entry.size,
-                        language: cob_fs::language_for(
-                            Path::new(&entry.path)
-                                .extension()
-                                .and_then(|ext| ext.to_str())
-                                .unwrap_or(""),
-                        )
-                        .to_string(),
-                        binary: false,
-                        image: false,
-                        image_limit: None,
-                        truncated: false,
-                        read_only: false,
-                        cursor: editor_floor_char_boundary(&entry.text, entry.cursor),
-                        selection_anchor: None,
-                        error: None,
-                        conflict: None,
-                        remote: None,
-                        undo: Vec::new(),
-                        redo: Vec::new(),
-                        version: 0,
-                        preview: false,
-                        tab_preview: false,
-                        external_change: None,
-                        orphan: true,
-                        image_zoom: None,
-                        image_pan: Point::default(),
-                        diff: None,
-                        save_path: None,
-                        saving: false,
-                        close_after_save: false,
-                    };
-                    orphan.tab_preview = false;
-                    self.editors
-                        .insert(insert_at.min(self.editors.len()), orphan);
-                    continue;
-                };
-                OpenFile::from_content(content)
-            };
-            file.text = entry.text;
-            file.original = entry.original;
-            file.cursor = editor_floor_char_boundary(&file.text, entry.cursor);
-            file.etag = entry.etag;
-            file.mtime = entry.mtime;
-            file.size = entry.size;
-            file.encoding = entry.encoding;
-            file.eol = entry.eol;
-            file.orphan = !self
-                .fs
-                .as_ref()
-                .is_some_and(|fs| fs.stat(&file.path).is_ok());
-            file.tab_preview = false;
-            self.editors.insert(insert_at.min(self.editors.len()), file);
+            let read_file = |path: &str| fs.and_then(|fs| fs.read_file(path).ok());
+            let exists = |path: &str| fs.is_some_and(|fs| fs.stat(path).is_ok());
+            restore_backup_entry(&mut self.editors, entry, root.as_deref(), read_file, exists);
         }
         if !self.editors.is_empty() {
             self.active_editor = self.active_editor.min(self.editors.len() - 1);
@@ -695,7 +612,22 @@ impl CobDeckApp {
 /// renamed, so a crash mid-write keeps the previous backup instead of
 /// truncating it. An empty editor set removes the file: nothing to restore.
 fn write_backup_file(path: &Path, editors: &[OpenFile]) {
-    let entries: Vec<BackupEntry> = editors
+    let entries = backup_entries(editors);
+    if entries.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let Ok(text) = serde_json::to_string_pretty(&BackupFile { entries }) else {
+        return;
+    };
+    let _ = write_atomic(path, &text);
+}
+
+/// The buffers a hot-exit file must carry: a dirty local text tab. Binary,
+/// read-only and remote tabs cannot be replayed into an editor after a
+/// restart, so they are deliberately left out.
+fn backup_entries(editors: &[OpenFile]) -> Vec<BackupEntry> {
+    editors
         .iter()
         .filter(|file| file.dirty() && !file.binary && !file.read_only && file.remote.is_none())
         .map(|file| BackupEntry {
@@ -709,13 +641,260 @@ fn write_backup_file(path: &Path, editors: &[OpenFile]) {
             encoding: file.encoding,
             eol: file.eol,
         })
-        .collect();
-    if entries.is_empty() {
-        let _ = std::fs::remove_file(path);
+        .collect()
+}
+
+/// Merge one saved buffer into the open tabs.
+///
+/// A tab that was already open before the restart is replaced in place, so the
+/// tab bar keeps its order and `active_editor` still points at the same file.
+/// A file that no longer exists is restored as an orphan that keeps the dirty
+/// text; a file that changed on disk is restored as a dirty tab against the
+/// saved original, so the user decides which side to keep.
+fn restore_backup_entry(
+    editors: &mut Vec<OpenFile>,
+    entry: BackupEntry,
+    root: Option<&Path>,
+    read_file: impl FnOnce(&str) -> Option<FileContent>,
+    exists: impl FnOnce(&str) -> bool,
+) {
+    if entry.text == entry.original {
         return;
     }
-    let Ok(text) = serde_json::to_string_pretty(&BackupFile { entries }) else {
-        return;
+    let existing = editors
+        .iter()
+        .position(|file| file.path == entry.path && file.remote.is_none());
+    let insert_at = existing.unwrap_or(editors.len());
+    let mut file = if let Some(index) = existing {
+        editors.remove(index)
+    } else {
+        let Some(content) = read_file(&entry.path) else {
+            editors.insert(
+                insert_at.min(editors.len()),
+                orphan_from_backup(entry, root),
+            );
+            return;
+        };
+        OpenFile::from_content(content)
     };
-    let _ = write_atomic(path, &text);
+    file.text = entry.text;
+    file.original = entry.original;
+    file.cursor = editor_floor_char_boundary(&file.text, entry.cursor);
+    file.etag = entry.etag;
+    file.mtime = entry.mtime;
+    file.size = entry.size;
+    file.encoding = entry.encoding;
+    file.eol = entry.eol;
+    file.orphan = !exists(&file.path);
+    file.tab_preview = false;
+    editors.insert(insert_at.min(editors.len()), file);
+}
+
+/// A tab whose file was deleted while the app was closed. The backup text is
+/// the only copy left, so it is kept verbatim with `orphan` set.
+fn orphan_from_backup(entry: BackupEntry, root: Option<&Path>) -> OpenFile {
+    OpenFile {
+        id: next_open_file_id(),
+        path: entry.path.clone(),
+        abs_path: root.map(|root| root.join(&entry.path)).unwrap_or_default(),
+        text: entry.text.clone(),
+        original: entry.original.clone(),
+        eol: entry.eol,
+        encoding: entry.encoding,
+        etag: entry.etag.clone(),
+        mtime: entry.mtime,
+        size: entry.size,
+        language: cob_fs::language_for(
+            Path::new(&entry.path)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or(""),
+        )
+        .to_string(),
+        binary: false,
+        image: false,
+        image_limit: None,
+        truncated: false,
+        read_only: false,
+        cursor: editor_floor_char_boundary(&entry.text, entry.cursor),
+        selection_anchor: None,
+        error: None,
+        conflict: None,
+        remote: None,
+        undo: Vec::new(),
+        redo: Vec::new(),
+        version: 0,
+        preview: false,
+        tab_preview: false,
+        external_change: None,
+        orphan: true,
+        image_zoom: None,
+        image_pan: Point::default(),
+        diff: None,
+        save_path: None,
+        saving: false,
+        close_after_save: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn content(path: &str, text: &str) -> FileContent {
+        FileContent {
+            path: path.to_string(),
+            abs_path: PathBuf::from(path),
+            text: text.to_string(),
+            etag: String::new(),
+            mtime: 0,
+            size: text.len() as u64,
+            language: "text".to_string(),
+            binary: false,
+            image: false,
+            truncated: false,
+            line_count: text.lines().count(),
+            encoding: TextEncoding::Utf8,
+            eol: LineEnding::Lf,
+        }
+    }
+
+    fn file(path: &str, text: &str) -> OpenFile {
+        OpenFile::from_content(content(path, text))
+    }
+
+    fn entry(path: &str, text: &str, original: &str) -> BackupEntry {
+        BackupEntry {
+            path: path.to_string(),
+            text: text.to_string(),
+            original: original.to_string(),
+            etag: String::new(),
+            mtime: 0,
+            size: text.len() as u64,
+            cursor: text.len(),
+            encoding: TextEncoding::Utf8,
+            eol: LineEnding::Lf,
+        }
+    }
+
+    #[test]
+    fn a_dirty_buffer_roundtrips_through_the_hot_exit_file() {
+        let dir = std::env::temp_dir().join(format!("cobdeck-hot-exit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("backup.json");
+
+        let mut dirty = file("notes/a.txt", "original\n");
+        dirty.text.push_str("edited\n");
+        dirty.cursor = 3;
+        let mut binary = file("image.bin", "x");
+        binary.binary = true;
+        binary.text.push('y');
+        let mut read_only = file("locked.txt", "x");
+        read_only.read_only = true;
+        read_only.text.push('y');
+
+        write_backup_file(
+            &path,
+            &[dirty, file("clean.txt", "unchanged\n"), binary, read_only],
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        let backup: BackupFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(backup.entries.len(), 1, "only a lossable buffer is saved");
+        let saved = &backup.entries[0];
+        assert_eq!(saved.path, "notes/a.txt");
+        assert_eq!(saved.text, "original\nedited\n");
+        assert_eq!(saved.original, "original\n");
+        assert_eq!(saved.cursor, 3);
+
+        // Once nothing is dirty the stale backup must not survive the restart.
+        write_backup_file(&path, &[file("notes/a.txt", "original\n")]);
+        assert!(!path.exists(), "a clean workspace leaves no backup file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restored_dirty_tab_keeps_its_slot_and_its_text() {
+        let mut tabs = vec![
+            file("a.txt", "disk a\n"),
+            file("b.txt", "disk b\n"),
+            file("c.txt", "disk c\n"),
+        ];
+        restore_backup_entry(
+            &mut tabs,
+            entry("b.txt", "saved b\n", "disk b\n"),
+            None,
+            |_| None,
+            |_| true,
+        );
+        let paths: Vec<&str> = tabs.iter().map(|tab| tab.path.as_str()).collect();
+        assert_eq!(paths, ["a.txt", "b.txt", "c.txt"], "the tab order is kept");
+        assert_eq!(tabs[1].text, "saved b\n");
+        assert_eq!(tabs[1].original, "disk b\n");
+        assert!(tabs[1].dirty());
+        assert!(!tabs[1].orphan);
+    }
+
+    #[test]
+    fn a_backup_over_a_changed_file_stays_dirty_against_the_saved_original() {
+        let mut tabs = Vec::new();
+        restore_backup_entry(
+            &mut tabs,
+            entry("a.txt", "edited\n", "original\n"),
+            None,
+            |_| Some(content("a.txt", "changed on disk\n")),
+            |_| true,
+        );
+        assert_eq!(tabs.len(), 1);
+        // The backup wins over the disk: the user sees the text they had
+        // unsaved, and `original` still describes the file they started from.
+        assert_eq!(tabs[0].text, "edited\n");
+        assert_eq!(tabs[0].original, "original\n");
+        assert!(tabs[0].dirty());
+        assert!(!tabs[0].orphan, "the file still exists on disk");
+    }
+
+    #[test]
+    fn a_backup_for_a_deleted_file_restores_an_orphan_that_keeps_the_text() {
+        let mut tabs = Vec::new();
+        restore_backup_entry(
+            &mut tabs,
+            entry("gone.txt", "alpha\nbeta\n", "alpha\n"),
+            Some(Path::new("workspace")),
+            |_| None,
+            |_| false,
+        );
+        assert_eq!(tabs.len(), 1);
+        assert!(tabs[0].orphan);
+        assert_eq!(tabs[0].text, "alpha\nbeta\n");
+        assert_eq!(tabs[0].original, "alpha\n");
+        assert_eq!(tabs[0].abs_path, Path::new("workspace").join("gone.txt"));
+        assert!(tabs[0].dirty(), "the dirty text is the only copy left");
+    }
+
+    #[test]
+    fn a_saved_buffer_with_no_difference_restores_nothing() {
+        let mut tabs = vec![file("a.txt", "same\n")];
+        restore_backup_entry(
+            &mut tabs,
+            entry("a.txt", "same\n", "same\n"),
+            None,
+            |_| Some(content("a.txt", "same\n")),
+            |_| true,
+        );
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].text, "same\n");
+        assert!(!tabs[0].dirty());
+    }
+
+    #[test]
+    fn a_restored_cursor_lands_on_a_character_boundary() {
+        let mut tabs = Vec::new();
+        let mut saved = entry("\u{3b1}.txt", "\u{3b1}\u{3b2} edited", "\u{3b1}\u{3b2}");
+        // Byte 1 is inside the two-byte alpha; restoring it verbatim would
+        // panic on the next slice.
+        saved.cursor = 1;
+        restore_backup_entry(&mut tabs, saved, None, |_| None, |_| true);
+        assert_eq!(tabs[0].cursor, 0);
+    }
 }

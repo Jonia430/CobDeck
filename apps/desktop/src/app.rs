@@ -219,6 +219,105 @@ impl KeyboardOwner {
     }
 }
 
+/// The surfaces that can own the keyboard, in the order `capture_key` checks
+/// them.
+///
+/// Keeping the decision in a plain value makes the priority table testable:
+/// `CobDeckApp::keyboard_owner` only packs live state into these flags, and
+/// [`Self::owner`] is the one place that decides which surface wins when two
+/// are open at once. This must stay in sync with the early returns in
+/// `app/keys.rs`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ModalSurfaces {
+    pub startup_remote: bool,
+    pub app_close: bool,
+    pub palette: bool,
+    pub settings_reset: bool,
+    pub shortcut_recording: bool,
+    pub agent_explain: bool,
+    pub discard: bool,
+    pub move_conflict: bool,
+    pub workspace_close: bool,
+    pub new_tab_input: bool,
+    pub ssh_delete: bool,
+    pub ssh_picker: bool,
+    pub ssh_form: bool,
+    pub workspace_input: bool,
+    pub inline_file_edit: bool,
+    pub file_dialog: bool,
+    pub context_menu: bool,
+    pub custom_agent_form: bool,
+    pub hunks: bool,
+    pub rename: bool,
+    pub theme_menu: bool,
+    pub prompt_menu: bool,
+    pub settings: bool,
+    pub branch_input: bool,
+}
+
+impl ModalSurfaces {
+    /// The surface that owns Escape and Enter right now.
+    ///
+    /// The palette is checked very early because it is a top-level overlay and
+    /// must keep Escape even when a dialog left stale state behind; the
+    /// startup remote restore and the app-close confirmation sit above even
+    /// that because they swallow every key until they are answered.
+    pub(super) fn owner(self) -> KeyboardOwner {
+        use KeyboardOwner::*;
+        if self.startup_remote {
+            StartupRemote
+        } else if self.app_close {
+            AppCloseConfirm
+        } else if self.palette {
+            Palette
+        } else if self.settings_reset {
+            SettingsResetConfirm
+        } else if self.shortcut_recording {
+            ShortcutRecording
+        } else if self.agent_explain {
+            AgentExplain
+        } else if self.discard {
+            DiscardConfirm
+        } else if self.move_conflict {
+            MoveConflictConfirm
+        } else if self.workspace_close {
+            WorkspaceCloseConfirm
+        } else if self.new_tab_input {
+            NewTabInput
+        } else if self.ssh_delete {
+            SshDeleteConfirm
+        } else if self.ssh_picker {
+            SshPicker
+        } else if self.ssh_form {
+            SshForm
+        } else if self.workspace_input {
+            WorkspaceInput
+        } else if self.inline_file_edit {
+            InlineFileEdit
+        } else if self.file_dialog {
+            FileDialog
+        } else if self.context_menu {
+            ContextMenu
+        } else if self.custom_agent_form {
+            CustomAgentForm
+        } else if self.hunks {
+            Hunks
+        } else if self.rename {
+            Rename
+        } else if self.theme_menu {
+            ThemeMenu
+        } else if self.prompt_menu {
+            PromptMenu
+        } else if self.settings {
+            Settings
+        } else if self.branch_input {
+            BranchInput
+        } else {
+            Layout
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct WorkspaceEditorState {
     #[serde(default)]
@@ -630,7 +729,7 @@ struct ConflictState {
     size: u64,
 }
 
-#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct StoredPane {
     title: String,
     local: bool,
@@ -642,7 +741,7 @@ struct StoredPane {
     ssh: Option<StoredSsh>,
 }
 
-#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct StoredSsh {
     host: String,
     port: u16,
@@ -651,13 +750,13 @@ struct StoredSsh {
     accept_unknown_host_key: bool,
 }
 
-#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct StoredSpace {
     layout: Layout,
     panes: HashMap<String, StoredPane>,
 }
 
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct LayoutStore {
     #[serde(default)]
     version: u32,
@@ -3292,6 +3391,107 @@ mod tests {
         std::fs::write(state_path.with_file_name("last-session.json"), b"{not json").unwrap();
         assert_eq!(load_last_session(&state_path), None);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layouts_and_open_editors_roundtrip_through_the_state_files() {
+        let dir =
+            std::env::temp_dir().join(format!("cobdeck-state-roundtrip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("state.json");
+
+        let mut layout = Layout::new();
+        let mut tab = TabLayout::new("t1", "shell", "p1");
+        tab.root = Some(PaneNode::Split {
+            split_id: "s1".to_string(),
+            direction: SplitDirection::Row,
+            ratio: 0.35,
+            first: Box::new(PaneNode::leaf("p1")),
+            second: Box::new(PaneNode::leaf("p2")),
+        });
+        tab.active_pane = Some("p2".to_string());
+        layout.add_tab(tab);
+        layout.add_tab(TabLayout::new("t2", "build", "p3"));
+        layout.active_tab = Some("t2".to_string());
+
+        let space = StoredSpace {
+            layout: layout.clone(),
+            panes: HashMap::from([
+                (
+                    "p1".to_string(),
+                    StoredPane {
+                        title: "shell".to_string(),
+                        local: true,
+                        cwd: Some(PathBuf::from("D:/work")),
+                        program: None,
+                        args: Vec::new(),
+                        ssh: None,
+                    },
+                ),
+                (
+                    "p3".to_string(),
+                    StoredPane {
+                        title: "dev@host".to_string(),
+                        local: false,
+                        cwd: None,
+                        program: Some("bash".to_string()),
+                        args: vec!["-l".to_string()],
+                        ssh: Some(StoredSsh {
+                            host: "host".to_string(),
+                            port: 2222,
+                            user: "dev".to_string(),
+                            key_path: PathBuf::from("C:/keys/id_ed25519"),
+                            accept_unknown_host_key: true,
+                        }),
+                    },
+                ),
+            ]),
+        };
+        let store = LayoutStore {
+            version: 0,
+            spaces: HashMap::from([("ws".to_string(), space.clone())]),
+        };
+        save_layout_store(&state_path, &store).unwrap();
+
+        let loaded = load_layout_store(&state_path);
+        assert_eq!(loaded.spaces.len(), 1);
+        assert_eq!(loaded.spaces["ws"], space);
+
+        // A hand-edited or truncated file falls back to an empty store rather
+        // than failing the launch.
+        std::fs::write(storage::layouts(&state_path), b"{not json").unwrap();
+        assert!(load_layout_store(&state_path).spaces.is_empty());
+
+        // Open editors and their cursors survive the same round trip.
+        let workspace_state = WorkspaceStateStore {
+            version: 0,
+            workspaces: HashMap::from([(
+                "ws".to_string(),
+                WorkspaceEditorState {
+                    open: vec![
+                        StoredEditor {
+                            path: "src/main.rs".to_string(),
+                            remote: false,
+                            cursor: 12,
+                            preview: false,
+                        },
+                        StoredEditor {
+                            path: "/srv/app/README.md".to_string(),
+                            remote: true,
+                            cursor: 0,
+                            preview: true,
+                        },
+                    ],
+                    active: 1,
+                },
+            )]),
+        };
+        let workspace_state_path = storage::workspace_state(&state_path);
+        save_workspace_states(&workspace_state_path, &workspace_state).unwrap();
+        let loaded = load_workspace_states(&workspace_state_path);
+        assert_eq!(loaded.workspaces["ws"], workspace_state.workspaces["ws"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

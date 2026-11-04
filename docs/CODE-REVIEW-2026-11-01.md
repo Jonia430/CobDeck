@@ -825,7 +825,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 - [ ] `CFG-03 / 07 / 12`
 - [ ] `GIT-04 / 15`
 - [ ] `UI-02 / 04 / 13 / 14 / 22 / 25`
-- [ ] `TEST-02 / 14 / 15 / 17 / 18 / 23 / 24`；`TEST-03 / 04 / 09 / 10 / 11 / 16 / 19 / 20 / 22 / 25` 只有部分覆盖
+- [x] 全部 `TEST-01 ~ 25` 已有对应测试，见 §9.20
 - [ ] `MAYBE-04 / 05`
 
 部分修复（仍有确定缺陷）：
@@ -845,6 +845,8 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 已由 §9.18 关闭：`REM-16`、`EDT-22`；FILES 行模型改为按修订缓存。
 
 已由 §9.19 关闭：`GIT-06`（本地 Git 路径按命令行预算分批）。
+
+已由 §9.20 关闭：`TEST-01 ~ 25` 的全部测试缺口（本轮补完 `02 / 03 / 04 / 09 / 10 / 11 / 14 / 15 / 16 / 17 / 18 / 19 / 20 / 22 / 23 / 24 / 25`，其余此前已有覆盖）。
 
 已由 §9.15 关闭：`REM-05 / 12 / 19 / 28 / 33 / 34 / 35 / 38 / 43`、`GIT-05 / 12 / 13 / 14 / 16 / 17 / 18 / 20`、`TERM-04 / 08 / 12 / 18`、`AGT-01 / 07 / 08 / 15`、`CFG-11`、`EDT-11`、`UI-10 / 19`。
 
@@ -1219,3 +1221,42 @@ FILES 面板此前在 `file_list_view` 里每帧调用 `build_file_rows`，即�
 ### 验证
 
 - `cargo test --workspace` 全绿（cob-git 45 通过，含新增两个用例）；`cargo fmt --all -- --check` 通过；clippy 无新增 warning。
+
+## 9.20 第十五轮：D 类测试补齐（2026-11-05）
+
+按 §5 的测试缺口逐条补测；除一处真实缺陷外不改变用户可见行为。补测过程中发现并修复了「CRLF 文件末行无换行时 hunk 补丁无法应用」的问题（见 TEST-16）。
+
+| ID | 落地内容 | 回归测试 |
+| --- | --- | --- |
+| TEST-02 | `FrameSink` 的「最新帧 + 一次性唤醒」契约直接断言：`publish` 必定唤醒一次，连续两帧只留一次唤醒且 `take` 取到最新帧，`take` 取走后槽位为空；另有一条端到端用例只在该唤醒到达时才取帧，证明输出帧与唤醒严格成对 | `a_published_frame_wakes_the_ui_and_latest_wins` / `stream_output_wakes_the_ui_with_the_matching_frame` |
+| TEST-03 | 非默认 `Palette` 写入 `Terminal` 后，默认前景/背景、ANSI 31、粗体 ANSI 31 与未触碰单元格的底色都来自新调色板；`set_palette` 递增 generation，保证视图重绘 | `a_custom_palette_reaches_every_frame_cell` |
+| TEST-04 | OSC 0/2 不进入网格、不产生应答（标题的单一权威仍是 `cob-agent::StatusTracker`）；OSC 52 的 `c` / `p` 存储解码后进入 `TerminalOutput::clipboard`，未知目标被丢弃，两者都不会画到网格上 | `osc_titles_leave_the_grid_and_the_title_to_the_session_tracker` / `osc52_stores_reach_the_clipboard_and_never_the_grid` |
+| TEST-09 | in-process SSH 服务器对 `PS_COMMAND` 返回合成 `ps`（sshd → 交互 shell → claude），走真实的 exec 通道与 `identify_agent_from_ps` 归因到 claude / pid 300 / Direct；原 `control_exec` 用例仍验证没有进程树时保持 `Unavailable` | `probe_agent_attributes_a_process_from_the_remote_ps` |
+| TEST-10 | SFTP e2e：`list` 拒绝文件路径，`./src//` 规范化为 `src`；选择器只列目录并按名称排序、拒绝相对路径，`canonical_remote_dir` 返回服务端规范路径 | `sftp_list_read_write_rename_delete`（新增断言） |
+| TEST-11 | 复制到自身子树返回 `BadPath` 且不创建任何条目；目录内的链接被跳过而不是跟随；链接作为复制源被拒绝。测试服务器把 `*.link` 名字报告为链接，因此在**不能创建符号链接**的 Windows 账户上也能覆盖这两条规则（真实 `symlink_file` 分支保留） | 同上 |
+| TEST-14 | 覆盖 merge、cherry-pick 与 rebase 的两种后端（`rebase-merge` / `rebase-apply`）；另用真实 git 制造一次冲突合并，验证 `MERGE_HEAD` 与 `status().operation` 一致 | `an_in_progress_merge_and_cherry_pick_are_detected` / `an_in_progress_rebase_is_detected_in_both_backends` / `a_conflicted_merge_reports_the_merge_operation` |
+| TEST-15 | `%(upstream:track)` 的 ahead/behind/gone/单侧/畸形计数解析 | `branches_carry_ahead_and_behind_from_the_track_string` |
+| TEST-16 | CRLF + 无末尾换行的 hunk 补丁：上下文行保留 `\r\n`，末行不带 `\r` 并附 `\ No newline` 标记；`git apply --cached --reverse` 与正向应用都成功。**本轮修复**：`push_patch_line` 之前无条件给 CRLF 补丁行加 `\r`，任何「CRLF 且末行无换行」的文件 hunk 都会被 `git apply` 拒绝 | `a_hunk_patch_handles_crlf_and_a_missing_final_newline` |
+| TEST-17 | `merge_roots` 保留仍存在的根目录的展开状态、已加载子节点、装饰与选择，移除关闭的工作区并加入新的 | `merging_roots_keeps_state_of_surviving_workspaces` |
+| TEST-18 | Mixed / FilesFirst / Type / Modified 四种排序，根与嵌套子节点同时校验；无 mtime 的文件排最后 | `every_sort_order_orders_siblings_and_nested_children` |
+| TEST-19 | 删除进系统回收站 → 恢复往返，并验证恢复后再次恢复报告 `NotFound`；主机没有可写回收站时跳过 | `a_recycled_file_can_be_restored` |
+| TEST-20 | `editor_close_targets` 接受 dirty 判定：`Saved` 只关闭干净标签，其余作用域不受影响 | `closing_saved_tabs_leaves_dirty_buffers_open` / `editor_close_scopes_list_the_remaining_tabs` |
+| TEST-22 | layouts 与 workspace-state 写读往返（分屏、SSH pane、光标、preview），损坏文件回落默认 | `layouts_and_open_editors_roundtrip_through_the_state_files` |
+| TEST-23 | `write_backup_file` 的筛选与 `load_hot_exit_backups` 的合并决策抽成 `backup_entries` / `restore_backup_entry` / `orphan_from_backup`，测试覆盖：脏缓冲区写读往返（二进制、只读、干净缓冲区被排除）、重启后原位替换同一标签、磁盘已变更时保留备份文本、文件已删除时成为保留文本的孤儿、无差异条目不恢复、非字符边界的游标被下取整 | `a_dirty_buffer_roundtrips_through_the_hot_exit_file` 等 6 条 |
+| TEST-24 | `keyboard_owner` 的优先级表抽成 `ModalSurfaces::owner()`：每个模态面一个标志位，`keyboard_owner` 只负责打包实时状态。顺序已与 `capture_key` 的早退顺序对齐（启动恢复与退出确认最前、命令面板其次、设置内的主题/提示词菜单先于设置本身） | `every_surface_owns_the_keyboard_on_its_own` / `two_open_surfaces_resolve_in_the_key_handler_order` / `a_layout_with_nothing_open_owns_no_modal_keys` |
+| TEST-25 | WebP VP8 / VP8L / VP8X 头部尺寸与像素炸弹；超过字节上限的本地文件在读取内容前被拒（稀疏文件，不分配 32 MB 内存） | `reads_dimensions_from_each_webp_header` / `a_webp_bomb_is_refused_in_every_webp_layout` / `a_file_over_the_byte_limit_is_refused_without_reading_it` |
+
+`TEST-01 / 05 / 06 / 07 / 08 / 12 / 13 / 21` 此前已有覆盖（重排/洪水回归、滚动视口、远程 status 参数、带 etag 写入、known_hosts 只读回退、porcelain v2 重命名、未提交仓库 unstage、diff 行与 hunk 索引），本轮复核后确认无需追加。
+
+### 说明
+
+- 未引入 GPUI 的 test-support：`CobDeckApp` 的构造需要真实窗口，现有测试套件也不依赖显示环境。TEST-24 因此断言的是键处理器的「决策输入」（哪个界面拥有 Escape/Enter），而不是模拟按键事件；`capture_key` 的分支与 `ModalSurfaces` 的顺序仍需人工保持一致，两处都写明了这一点。
+- TEST-23 的读取闭包注入让测试不需要构造 `CobDeckApp` 或写入真实 SFTP；`write_backup_file` 仍用真实的临时文件与原子写路径。
+- TEST-19 会真实使用系统回收站（通过 `can_recycle` 探测），并在测试内立即恢复，不留残留。
+- TEST-11 的 `*.link` 夹具只存在于测试服务器中：它让「链接跳过 / 链接源拒绝」在无符号链接权限的账户上也能运行，真实链接分支在具备权限时同样执行。
+- TEST-22 给 `StoredPane` / `StoredSsh` / `StoredSpace` / `LayoutStore` 补了 `Debug`，仅为断言相等。
+
+### 验证
+
+- `cargo test --workspace`：542 passed / 0 failed / 3 ignored（本轮新增 12 条，另在 SFTP e2e 中追加断言）。
+- `cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets` 无新增 warning。

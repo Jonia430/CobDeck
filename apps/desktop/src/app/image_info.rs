@@ -240,6 +240,45 @@ mod tests {
         bytes
     }
 
+    fn webp_vp8(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(b"WEBP");
+        bytes.extend_from_slice(b"VP8 ");
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&[0, 0, 0]); // frame tag
+        bytes.extend_from_slice(&[0x9D, 0x01, 0x2A]); // start code
+        bytes.extend_from_slice(&(width & 0x3FFF).to_le_bytes());
+        bytes.extend_from_slice(&(height & 0x3FFF).to_le_bytes());
+        bytes
+    }
+
+    fn webp_vp8l(width: u32, height: u32) -> Vec<u8> {
+        let bits = (width - 1) | ((height - 1) << 14);
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(b"WEBP");
+        bytes.extend_from_slice(b"VP8L");
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.push(0x2F);
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes
+    }
+
+    fn webp_vp8x(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(b"WEBP");
+        bytes.extend_from_slice(b"VP8X");
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&[0, 0, 0, 0]); // flags and reserved
+        let w = (width - 1).to_le_bytes();
+        let h = (height - 1).to_le_bytes();
+        bytes.extend_from_slice(&w[..3]);
+        bytes.extend_from_slice(&h[..3]);
+        bytes
+    }
+
     #[test]
     fn reads_dimensions_from_each_supported_header() {
         assert_eq!(probe_dimensions(&png(640, 480)), Some((640, 480)));
@@ -256,6 +295,61 @@ mod tests {
         bmp.extend_from_slice(&800i32.to_le_bytes());
         bmp.extend_from_slice(&(-600i32).to_le_bytes());
         assert_eq!(probe_dimensions(&bmp), Some((800, 600)));
+    }
+
+    #[test]
+    fn reads_dimensions_from_each_webp_header() {
+        assert_eq!(probe_dimensions(&webp_vp8(640, 480)), Some((640, 480)));
+        assert_eq!(probe_dimensions(&webp_vp8l(1200, 900)), Some((1200, 900)));
+        assert_eq!(
+            probe_dimensions(&webp_vp8x(30_000, 20_000)),
+            Some((30_000, 20_000))
+        );
+    }
+
+    #[test]
+    fn a_webp_bomb_is_refused_in_every_webp_layout() {
+        assert_eq!(
+            limit_for_bytes(&webp_vp8(16_000, 16_000)),
+            Some(ImageLimit::Pixels {
+                width: 16_000,
+                height: 16_000,
+            })
+        );
+        assert_eq!(
+            limit_for_bytes(&webp_vp8l(16_000, 16_000)),
+            Some(ImageLimit::Pixels {
+                width: 16_000,
+                height: 16_000,
+            })
+        );
+        assert_eq!(
+            limit_for_bytes(&webp_vp8x(30_000, 30_000)),
+            Some(ImageLimit::Pixels {
+                width: 30_000,
+                height: 30_000,
+            })
+        );
+        // A normal WebP passes.
+        assert_eq!(limit_for_bytes(&webp_vp8l(800, 600)), None);
+    }
+
+    #[test]
+    fn a_file_over_the_byte_limit_is_refused_without_reading_it() {
+        let path =
+            std::env::temp_dir().join(format!("cobdeck-image-oversize-{}.png", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(&path, png(10, 10)).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        // Sparse on NTFS: the size is checked before any content is read.
+        file.set_len(IMAGE_BYTE_LIMIT + 1).unwrap();
+        drop(file);
+
+        assert_eq!(
+            limit_for_path(&path),
+            Some(ImageLimit::Bytes(IMAGE_BYTE_LIMIT + 1))
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
