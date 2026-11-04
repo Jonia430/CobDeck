@@ -8,6 +8,8 @@ use super::*;
 
 use cob_gitcmd::PathPlatform;
 
+use crate::fs_service::{FilesService, FsReply, ServiceFile};
+
 /// Render a line split around its changed span, with the real characters
 /// intact. A whitespace-only span gets a minimum width so an added or removed
 /// space is still a visible block of stronger colour.
@@ -415,11 +417,7 @@ impl CobDeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_git.is_some() {
-            self.open_remote_at(path, None, 0, cx);
-        } else {
-            self.open_path(path, window, cx);
-        }
+        self.open_at(path, None, window, cx);
     }
 
     pub(super) fn open_diff(
@@ -1393,21 +1391,155 @@ impl CobDeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.remember_position(&NavPosition {
+        self.open_at_column(path, line, 0, window, cx);
+    }
+
+    /// Open a file in the active pane's backend. One path for local and SSH:
+    /// [`crate::fs_service::FilesService`] returns a ready result locally and a
+    /// channel for SFTP, so this handler never branches on the backend.
+    pub(super) fn open_at_column(
+        &mut self,
+        path: &str,
+        line: Option<usize>,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_service_path(path, line, column, true, cx);
+        window.activate_window();
+        cx.notify();
+    }
+
+    /// Open a file from an async completion, where no `Window` is available.
+    pub(super) fn open_in_active_pane(
+        &mut self,
+        path: &str,
+        line: Option<usize>,
+        column: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_service_path(path, line, column, true, cx);
+    }
+
+    /// Open a file in the active pane's backend. One path for local and SSH:
+    /// [`crate::fs_service::FilesService`] returns a ready result locally and a
+    /// channel for SFTP, so this handler never branches on the backend.
+    fn open_service_path(
+        &mut self,
+        path: &str,
+        line: Option<usize>,
+        column: usize,
+        remember: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let remote = self.active_remote().is_some();
+        let target = NavPosition {
             path: path.to_string(),
             line: line.unwrap_or(1).saturating_sub(1),
-            column: 0,
-        });
-        if self.active_remote().is_some() {
-            self.open_remote_at(path, line, 0, cx);
+            column,
+        };
+        // Re-clicking a file that is already open focuses its tab: reloading
+        // from disk would throw away edits that have not been saved.
+        if let Some(index) = self.editors.iter().position(|file| file.path == path) {
+            if remember && index != self.active_editor {
+                self.remember_position(&target);
+            }
+            self.active_editor = index;
+            self.focus_editor_pending = true;
+            if let Some(line) = line
+                && let Some(file) = self.active_file_mut()
+            {
+                file.cursor = line_column_offset(&file.text, line.saturating_sub(1), column);
+                self.reveal_editor_cursor();
+            }
+            if self.settings.explorer.auto_reveal {
+                self.reveal_open_path(path, remote);
+            }
+            cx.notify();
             return;
         }
-        self.open_path(path, window, cx);
-        if let (Some(line), Some(file)) = (line, self.active_file_mut()) {
-            file.cursor = line_offset(&file.text, line);
+
+        let Some(service) = self.files_service() else {
+            return;
+        };
+        let remote_fs = match &service {
+            FilesService::Remote(fs) => Some(fs.clone()),
+            FilesService::Local(_) => None,
+        };
+        match service.read_file(path) {
+            FsReply::Ready(result) => {
+                self.finish_open(result, path, line, column, remote, remote_fs, remember, cx);
+            }
+            FsReply::Pending(rx) => {
+                let path = path.to_string();
+                cx.spawn(async move |this, cx| {
+                    let Ok(result) = rx.recv().await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.finish_open(
+                            result, &path, line, column, remote, remote_fs, remember, cx,
+                        );
+                    });
+                })
+                .detach();
+            }
         }
-        self.reveal_editor_cursor();
         cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_open(
+        &mut self,
+        result: Result<ServiceFile, FsError>,
+        path: &str,
+        line: Option<usize>,
+        column: usize,
+        remote: bool,
+        remote_fs: Option<RemoteFs>,
+        remember: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(file) => {
+                let mut file = OpenFile::from_service(file, remote_fs);
+                if let Some(line) = line {
+                    file.cursor = line_column_offset(&file.text, line.saturating_sub(1), column);
+                }
+                let target = NavPosition {
+                    path: path.to_string(),
+                    line: line.unwrap_or(1).saturating_sub(1),
+                    column,
+                };
+                let preview = self.settings.editor.preview_tabs;
+                if remember {
+                    self.remember_position(&target);
+                }
+                self.set_active_file(file, preview, cx);
+                if self.settings.explorer.auto_reveal {
+                    self.reveal_open_path(path, remote);
+                }
+                self.reveal_editor_cursor();
+                self.focus_editor_pending = true;
+            }
+            Err(error) => {
+                let message = error.to_string();
+                if remote {
+                    self.tree.error = Some(message);
+                } else {
+                    self.tree.error = Some(message);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn reveal_open_path(&mut self, path: &str, remote: bool) {
+        if remote {
+            self.tree.explorer.reveal(path);
+        } else {
+            self.reveal_local_path(path);
+        }
     }
 
     /// Where the caret is right now, if Alt+Left could come back to it. Diff
@@ -1466,24 +1598,13 @@ impl CobDeckApp {
             cx.notify();
             return;
         }
-        if self.active_remote().is_some() {
-            self.open_remote_at(&target.path, Some(target.line + 1), target.column, cx);
-            return;
-        }
-        let Some(fs) = self.fs.as_ref() else {
-            return;
-        };
-        match fs.read_file(&target.path) {
-            Ok(content) => {
-                let mut file = OpenFile::from_content(content);
-                file.cursor = line_column_offset(&file.text, target.line, target.column);
-                self.set_active_file(file, false, cx);
-                self.focus_editor_pending = true;
-                self.reveal_editor_cursor();
-            }
-            Err(error) => self.file_tree.error = Some(error.to_string()),
-        }
-        cx.notify();
+        self.open_service_path(
+            &target.path,
+            Some(target.line + 1),
+            target.column,
+            false,
+            cx,
+        );
     }
 
     pub(super) fn save_open_file(&mut self, force: bool, cx: &mut Context<Self>) {
@@ -1531,100 +1652,58 @@ impl CobDeckApp {
             file.encoding,
             file.eol,
         );
-        if let Some(remote) = remote {
-            let saved_text = text.clone();
-            if let Some(file) = self.editors.iter_mut().find(|file| file.id == id) {
-                file.saving = true;
-            }
-            let (tx, rx) = async_channel::bounded(1);
-            runtime::runtime().spawn(async move {
-                let expected = (!etag.is_empty()).then_some(etag.as_str());
-                let result = remote
-                    .write_file_encoded(&path, &text, encoding, eol, expected, force)
-                    .await;
-                let _ = tx.send(result).await;
-            });
-            cx.spawn(async move |this, cx| {
-                let Ok(result) = rx.recv().await else {
-                    return;
-                };
-                let _ = this.update(cx, |this, cx| {
-                    // Match by tab id: by the time the write lands the tab may
-                    // be gone, and the same path may be open in a new tab that
-                    // must not inherit this result.
-                    let Some(position) = this.editors.iter().position(|file| file.id == id) else {
+        let Some(service) = self.files_service_for(remote.clone()) else {
+            return false;
+        };
+        let expected = (!etag.is_empty()).then_some(etag.as_str());
+        match service.write_file_encoded(&path, &text, encoding, eol, expected, force) {
+            FsReply::Ready(result) => self.finish_save(id, result, &text, remote.is_some(), cx),
+            FsReply::Pending(rx) => {
+                if let Some(file) = self.editors.iter_mut().find(|file| file.id == id) {
+                    file.saving = true;
+                }
+                let saved_text = text;
+                cx.spawn(async move |this, cx| {
+                    let Ok(result) = rx.recv().await else {
                         return;
                     };
-                    let saved = match result {
-                        Ok(etag) => {
-                            let file = &mut this.editors[position];
-                            file.saving = false;
-                            file.original = saved_text.clone();
-                            file.size = saved_text.len() as u64;
-                            file.etag = etag;
-                            file.error = None;
-                            file.conflict = None;
-                            file.external_change = None;
-                            true
-                        }
-                        Err(RemoteFsError::Conflict {
-                            current_etag,
-                            mtime,
-                            size,
-                        }) => {
-                            let file = &mut this.editors[position];
-                            file.saving = false;
-                            file.close_after_save = false;
-                            file.conflict = Some(ConflictState {
-                                current_etag,
-                                mtime,
-                                size,
-                            });
-                            false
-                        }
-                        Err(error) => {
-                            let file = &mut this.editors[position];
-                            file.saving = false;
-                            file.close_after_save = false;
-                            file.error = Some(error.to_string());
-                            false
-                        }
-                    };
-                    if saved {
-                        this.schedule_git_refresh(cx);
-                        // The user asked to close while the write was in
-                        // flight; now that it landed the tab can go.
-                        if this.editors[position].close_after_save {
-                            this.close_editor_at(position, cx);
-                        }
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-            // Not saved yet: closing the tab must wait for the callback.
-            return false;
+                    let _ = this.update(cx, |this, cx| {
+                        this.finish_save(id, result, &saved_text, true, cx);
+                    });
+                })
+                .detach();
+                // Not saved yet: closing the tab must wait for the callback.
+                false
+            }
         }
-        let result = match self.fs.as_ref() {
-            Some(fs) => fs.write_file_encoded(
-                &path,
-                &text,
-                encoding,
-                eol,
-                (!etag.is_empty()).then_some(etag.as_str()),
-                force,
-            ),
-            None => return false,
-        };
-        let Some(file) = self.editors.iter_mut().find(|file| file.id == id) else {
+    }
+
+    /// Apply one write result to the tab it belongs to. Matching by tab id
+    /// matters: by the time an SFTP write lands the tab may be gone, and the
+    /// same path may be open in a new tab that must not inherit this result.
+    fn finish_save(
+        &mut self,
+        id: u64,
+        result: Result<WriteResult, FsError>,
+        saved_text: &str,
+        remote: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(position) = self.editors.iter().position(|file| file.id == id) else {
             return false;
         };
         let saved = match result {
             Ok(written) => {
-                file.etag = written.etag;
-                file.mtime = written.mtime;
+                let file = &mut self.editors[position];
+                file.saving = false;
+                // SFTP does not report a modified time; keep the one from the
+                // last read instead of writing a misleading zero.
+                if !remote {
+                    file.mtime = written.mtime;
+                }
                 file.size = written.size;
-                file.original = file.text.clone();
+                file.etag = written.etag;
+                file.original = saved_text.to_string();
                 file.error = None;
                 file.conflict = None;
                 file.external_change = None;
@@ -1635,6 +1714,9 @@ impl CobDeckApp {
                 mtime,
                 size,
             }) => {
+                let file = &mut self.editors[position];
+                file.saving = false;
+                file.close_after_save = false;
                 file.conflict = Some(ConflictState {
                     current_etag,
                     mtime,
@@ -1643,13 +1725,23 @@ impl CobDeckApp {
                 false
             }
             Err(error) => {
+                let file = &mut self.editors[position];
+                file.saving = false;
+                file.close_after_save = false;
                 file.error = Some(error.to_string());
                 false
             }
         };
         if saved {
             self.schedule_git_refresh(cx);
-            self.refresh_quick_diff();
+            if !remote {
+                self.refresh_quick_diff();
+            }
+            // The user asked to close while the write was in flight; now that
+            // it landed the tab can go.
+            if self.editors[position].close_after_save {
+                self.close_editor_at(position, cx);
+            }
         }
         cx.notify();
         saved
@@ -1737,43 +1829,46 @@ impl CobDeckApp {
         let path = file.path.clone();
         let cursor = file.cursor;
         let preview = file.tab_preview;
-        if let Some(remote) = file.remote.clone() {
-            let remote_for_task = remote.clone();
-            let (tx, rx) = async_channel::bounded(1);
-            runtime::runtime().spawn(async move {
-                let result = remote_for_task.read_file(&path).await;
-                let _ = tx.send(result).await;
-            });
-            cx.spawn(async move |this, cx| {
-                let Ok(result) = rx.recv().await else {
-                    return;
-                };
-                let _ = this.update(cx, |this, cx| {
-                    match result {
-                        Ok(content) => {
-                            let mut file = OpenFile::from_remote(content, remote);
-                            file.cursor = editor_floor_char_boundary(&file.text, cursor);
-                            file.tab_preview = preview;
-                            this.replace_active_file(file, preview, cx);
-                        }
-                        Err(error) => this.file_tree.error = Some(error.to_string()),
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-            return;
-        }
-        let Some(fs) = self.fs.as_ref() else {
+        let remote = file.remote.clone();
+        let Some(service) = self.files_service_for(remote.clone()) else {
             return;
         };
-        if let Ok(content) = fs.read_file(&path) {
-            let mut file = OpenFile::from_content(content);
-            file.cursor = editor_floor_char_boundary(&file.text, cursor);
-            file.tab_preview = preview;
-            self.replace_active_file(file, preview, cx);
-            cx.notify();
+        match service.read_file(&path) {
+            FsReply::Ready(result) => {
+                self.apply_reloaded_from_disk(result, remote, cursor, preview, cx);
+            }
+            FsReply::Pending(rx) => {
+                cx.spawn(async move |this, cx| {
+                    let Ok(result) = rx.recv().await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.apply_reloaded_from_disk(result, remote, cursor, preview, cx);
+                    });
+                })
+                .detach();
+            }
         }
+    }
+
+    fn apply_reloaded_from_disk(
+        &mut self,
+        result: Result<ServiceFile, FsError>,
+        remote: Option<RemoteFs>,
+        cursor: usize,
+        preview: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(content) => {
+                let mut file = OpenFile::from_service(content, remote);
+                file.cursor = editor_floor_char_boundary(&file.text, cursor);
+                file.tab_preview = preview;
+                self.replace_active_file(file, preview, cx);
+            }
+            Err(error) => self.tree.error = Some(error.to_string()),
+        }
+        cx.notify();
     }
 
     pub(super) fn close_open_file(&mut self, cx: &mut Context<Self>) {
@@ -5026,8 +5121,8 @@ impl CobDeckApp {
         self.show_dock = true;
         self.dock_tab = DockTab::Files;
         if self.active_remote().is_some() {
-            if !self.remote_tree.explorer.reveal(&relative) {
-                self.reload_remote_tree(cx);
+            if !self.tree.explorer.reveal(&relative) {
+                self.reload_tree(cx);
             }
         } else {
             self.reveal_local_path(&relative);
@@ -5119,43 +5214,49 @@ impl CobDeckApp {
             return;
         }
         let remote = file.remote.clone();
-        let Some(remote) = remote else {
-            if let Some(fs) = self.fs.as_ref()
-                && let Ok(content) = fs.read_file(&target)
-            {
-                self.replace_active_file(OpenFile::from_content(content), false, cx);
-            }
+        let Some(service) = self.files_service_for(remote.clone()) else {
             return;
         };
-        let (tx, rx) = async_channel::bounded(1);
-        let read = remote.clone();
-        let target_for_task = target.clone();
-        runtime::runtime().spawn(async move {
-            let _ = tx.send(read.read_file(&target_for_task).await).await;
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                let Some(index) = this.editors.iter().position(|file| file.path == path) else {
-                    return;
-                };
-                match result {
-                    Ok(content) => {
-                        let mut reloaded = OpenFile::from_remote(content, remote);
-                        reloaded.version = this.editors[index].version.wrapping_add(1);
-                        this.editors[index] = reloaded;
-                        this.refresh_diff_models(cx);
-                    }
-                    Err(error) => {
-                        this.editors[index].error = Some(error.to_string());
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        match service.read_file(&target) {
+            FsReply::Ready(result) => {
+                self.apply_conflict_reload(result, remote, &path, cx);
+            }
+            FsReply::Pending(rx) => {
+                cx.spawn(async move |this, cx| {
+                    let Ok(result) = rx.recv().await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.apply_conflict_reload(result, remote, &path, cx);
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn apply_conflict_reload(
+        &mut self,
+        result: Result<ServiceFile, FsError>,
+        remote: Option<RemoteFs>,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.editors.iter().position(|file| file.path == path) else {
+            return;
+        };
+        match result {
+            Ok(content) => {
+                let mut reloaded = OpenFile::from_service(content, remote);
+                reloaded.version = self.editors[index].version.wrapping_add(1);
+                self.editors[index] = reloaded;
+                self.refresh_diff_models(cx);
+            }
+            Err(error) => {
+                self.editors[index].error = Some(error.to_string());
+            }
+        }
+        cx.notify();
     }
 
     pub(super) fn close_editor_at(&mut self, index: usize, cx: &mut Context<Self>) {

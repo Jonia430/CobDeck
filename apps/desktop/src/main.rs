@@ -4,6 +4,7 @@ mod app;
 mod clipboard;
 mod find;
 mod fonts;
+mod fs_service;
 mod image_cache;
 mod markdown;
 mod runtime;
@@ -69,7 +70,19 @@ pub(crate) fn default_window_size(display_width: f32, display_height: f32) -> (f
 /// First writable location for a runtime file. Prefers the per-user data
 /// directory and falls back to a portable `.cobdeck` folder next to the
 /// executable or in the working directory, matching the state-file policy.
+///
+/// An explicit `COBDECK_STATE_DIR` (the same variable the app hands to child
+/// shells) keeps logs beside the state instead, so smoke and benchmark runs
+/// are fully self-contained.
 fn runtime_file(name: &str) -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os(cob_brand::STATE_DIR_ENV)
+        && !dir.is_empty()
+    {
+        let dir = std::path::PathBuf::from(dir);
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return Some(dir.join(name));
+        }
+    }
     let mut candidates = Vec::new();
     if let Some(dir) = dirs::data_local_dir() {
         candidates.push(dir.join(cob_brand::SLUG).join(name));

@@ -914,7 +914,7 @@ impl CobDeckApp {
                             == Some(pane_id.as_str());
                         if active {
                             this.sync_git();
-                            this.sync_remote_tree(cx);
+                            this.sync_tree(cx);
                             this.scan_remote_agents(cx);
                             if this.dock_tab == DockTab::Git {
                                 this.refresh_git(cx);

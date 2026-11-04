@@ -194,15 +194,71 @@ impl OpenFile {
     }
 
     pub(super) fn from_content(content: FileContent) -> Self {
-        let image_limit = if content.image {
+        let image = content.image;
+        let image_limit = if image {
             image_info::limit_for_path(&content.abs_path)
         } else {
             None
         };
+        let abs_path = content.abs_path.clone();
+        Self::from_parts(content, abs_path, image, image_limit, None)
+    }
+
+    /// Open a file read through [`crate::fs_service::FilesService`].
+    ///
+    /// A remote image has no readable local path, so its bytes are written to
+    /// the temp cache first; a local image uses the file `read_file` already
+    /// pointed at.
+    pub(super) fn from_service(
+        file: crate::fs_service::ServiceFile,
+        remote: Option<RemoteFs>,
+    ) -> Self {
+        let crate::fs_service::ServiceFile {
+            content,
+            remote_bytes,
+        } = file;
+        let mut abs_path = content.abs_path.clone();
+        let mut image = content.image;
+        let mut image_limit = None;
+        if image {
+            match (remote.as_ref(), remote_bytes.as_deref()) {
+                (Some(_), Some(bytes)) if !bytes.is_empty() => {
+                    use std::hash::{Hash, Hasher};
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    content.path.hash(&mut hasher);
+                    content.size.hash(&mut hasher);
+                    let extension = std::path::Path::new(&content.path)
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .filter(|extension| extension.chars().all(|ch| ch.is_ascii_alphanumeric()))
+                        .unwrap_or("img");
+                    let cache = crate::image_cache::dir();
+                    let _ = std::fs::create_dir_all(&cache);
+                    let cached = cache.join(format!("{}.{extension}", hasher.finish()));
+                    if std::fs::write(&cached, bytes).is_ok() {
+                        abs_path = cached;
+                        image_limit = image_info::limit_for_bytes(bytes);
+                    } else {
+                        image = false;
+                    }
+                }
+                _ => image_limit = image_info::limit_for_path(&content.abs_path),
+            }
+        }
+        Self::from_parts(content, abs_path, image, image_limit, remote)
+    }
+
+    fn from_parts(
+        content: FileContent,
+        abs_path: PathBuf,
+        image: bool,
+        image_limit: Option<image_info::ImageLimit>,
+        remote: Option<RemoteFs>,
+    ) -> Self {
         Self {
             id: next_open_file_id(),
             path: content.path,
-            abs_path: content.abs_path,
+            abs_path,
             original: content.text.clone(),
             text: content.text,
             eol: content.eol,
@@ -212,7 +268,7 @@ impl OpenFile {
             size: content.size,
             language: content.language,
             binary: content.binary,
-            image: content.image,
+            image,
             image_limit,
             truncated: content.truncated,
             // The buffer only holds the first chunk of a truncated file;
@@ -222,80 +278,7 @@ impl OpenFile {
             selection_anchor: None,
             error: None,
             conflict: None,
-            remote: None,
-            undo: Vec::new(),
-            redo: Vec::new(),
-            version: 0,
-            preview: false,
-            tab_preview: false,
-            external_change: None,
-            orphan: false,
-            image_zoom: None,
-            image_pan: Point::default(),
-            diff: None,
-            save_path: None,
-            saving: false,
-            close_after_save: false,
-        }
-    }
-
-    pub(super) fn from_remote(content: RemoteFile, fs: RemoteFs) -> Self {
-        let language = cob_fs::language_for(
-            std::path::Path::new(&content.path)
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .unwrap_or(""),
-        )
-        .to_string();
-        let mut abs_path = PathBuf::from(&content.abs_path);
-        let mut image = content.image;
-        if image && !content.bytes.is_empty() {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            content.path.hash(&mut hasher);
-            content.size.hash(&mut hasher);
-            let extension = std::path::Path::new(&content.path)
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .filter(|extension| extension.chars().all(|ch| ch.is_ascii_alphanumeric()))
-                .unwrap_or("img");
-            let cache = crate::image_cache::dir();
-            let _ = std::fs::create_dir_all(&cache);
-            let cached = cache.join(format!("{}.{extension}", hasher.finish()));
-            if std::fs::write(&cached, &content.bytes).is_ok() {
-                abs_path = cached;
-            } else {
-                image = false;
-            }
-        }
-        let image_limit = if image {
-            image_info::limit_for_bytes(&content.bytes)
-        } else {
-            None
-        };
-        Self {
-            id: next_open_file_id(),
-            path: content.path,
-            abs_path,
-            original: content.text.clone(),
-            text: content.text,
-            eol: content.eol,
-            encoding: content.encoding,
-            etag: content.etag.clone(),
-            mtime: content.mtime,
-            size: content.size,
-            language,
-            binary: content.binary,
-            image,
-            image_limit,
-            truncated: content.truncated,
-            // A truncated remote read must never be written back.
-            read_only: content.truncated,
-            cursor: 0,
-            selection_anchor: None,
-            error: None,
-            conflict: None,
-            remote: Some(fs),
+            remote,
             undo: Vec::new(),
             redo: Vec::new(),
             version: 0,

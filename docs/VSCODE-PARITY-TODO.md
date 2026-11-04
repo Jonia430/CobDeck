@@ -1,12 +1,14 @@
 # VS Code 对齐待办事项
 
-更新于 2026-10-30。产品需求见 [PRD.md](PRD.md)，已确认的产品意图与架构取舍见 [PRODUCT.md](PRODUCT.md)；本文只记录实现待办，不改变 PRD 的产品目标。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
+更新于 2026-11-04。产品需求见 [PRD.md](PRD.md)，已确认的产品意图与架构取舍见 [PRODUCT.md](PRODUCT.md)；本文只记录实现待办，不改变 PRD 的产品目标。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
 
 > **优先级（2026-10-30 调整）**：**阶段一 = VS Code 对齐（功能 + 渲染性能）**，按下方 A1–A5 顺序推进；**阶段二 = shell / 终端 / Agent 打磨**（P3 真实 UI 验证、P7 剩余、P8）。Agent 归属、SSH 远端探测和诊断入口已完成并冻结，不在阶段一继续扩展。
 >
-> **2026-10-31 收口**：A1 已验收，A2 除多仓库/多根 workspace 外已完成；多仓库/多根、Search Editor、Entity 级渲染隔离均按产品决定**不做**。阶段一剩余只有真实窗口 60fps 基准；A3 的 diff 撤销与大文件/长行/图片边界已完成。
+> **2026-10-31 收口**：A1 已验收，A2 除多仓库/多根 workspace 外已完成；多仓库/多根、Search Editor、Entity 级渲染隔离均按产品决定**不做**。A3 的 diff 撤销与大文件/长行/图片边界已完成。
 >
 > **2026-10-31 阶段二启动**：shell / 终端 / Agent 打磨按下方 S1–S7 顺序推进，S1（真实 Agent UI 验证）优先；S1 的 Claude Code 部分已完成，其余 agent 待安装后继续。
+>
+> **2026-11-04 阶段一收口**：真实窗口帧预算基准与自动化冒烟已完成（见下方 2026-11-04 条目），阶段一全部结束；期间修复了 SEARCH 面板本地结果被硬截断为 100 条的缺陷。
 
 ## 2026-10-29 已修复
 
@@ -48,7 +50,13 @@
 - S1 真实 Agent UI 验证（Claude Code 部分，2026-10-31）：新增 opt-in 采集器 `crates/cob-session/tests/agent_ui_capture.rs`，在 ConPTY 中启动 PowerShell → `claude`，按场景驱动键盘并记录可见屏幕 + `SessionMeta` 判定层 + `detect()` 结果（产物在 `crates/cob-session/target/agent-ui/`，不入库；`COBDECK_AGENT_UI_CAPTURE=1 cargo test -p cob-session --test agent_ui_capture -- --ignored --nocapture`）。实测 Claude Code 2.1.316 后修正三处：审批框按工具措辞（“Do you want to create …?”）改用 `permission_prompt`（原先只靠 `amend_hint` 兜底）、首启目录信任对话框新增 `workspace_trust`、`/btw` 覆盖层改为整屏匹配的 `Skip` 规则（短答案不再卡 Working，长答案不再提前 Idle）。新增 4 个合成屏幕测试；证据与逐场景结论见 [AGENT-STATUS.md](AGENT-STATUS.md)。Codex / Gemini / OpenCode / Cursor / Amp 未安装，仍未实测。
 - S5 决定（2026-10-31）：ConPTY 与 SSH 继续共用同一 VT 语义，接受与 Ghostty 的已知偏差（`alacritty_terminal 0.26` 无 `resize_pull_scrollback` 开关），不 patch/vendor 依赖；原因与 resize 测试契约见 [RESIZE.md](RESIZE.md)。S2 经 S1 结论确认暂不需要新增 `prompt_box_body` / prompt marker / `osc_progress` 区域（S1 只发现 `/btw` 的区域近似问题，已用整屏规则修正）。
 - `cargo test --workspace`：350 通过、0 失败、3 ignored（2026-10-31，含 S1 新增的 4 个屏幕规则单测与 1 个 opt-in 采集器）。
-- 阶段一收口（2026-10-31）：A1 已验收；A2 的多仓库/多根 workspace、A3 的 Search Editor、A4 的 Entity 级渲染隔离均决定不做；A3 的 diff 撤销与大文件/长行/图片边界已完成；阶段一只剩真实窗口 60fps 基准。
+- 阶段一收口（2026-10-31）：A1 已验收；A2 的多仓库/多根 workspace、A3 的 Search Editor、A4 的 Entity 级渲染隔离均决定不做；A3 的 diff 撤销与大文件/长行/图片边界已完成；阶段一的功能与验证项均已完成。
+
+## 2026-11-04 已完成
+
+- 真实窗口帧预算基准（P6 收口）：新增 `scripts\bench-fixture.ps1`（10 万文件树、2001 个 Git 变更、10,000 行 diff、20,000 条搜索命中）、`scripts\ui.ps1`（DPI-aware 窗口驱动）和 `scripts\smoke.ps1`（每阶段独立状态目录、截图、解析 `frame budget`）。release 构建在 1615×909 逻辑窗口 / 150% DPI 下的元素树构造耗时（FilesService 重构后复测）：文件树 0.31 ms（max 1.34）、GIT 2001 变更 0.12 ms（max 2.10）、SEARCH 20000 命中 0.12 ms（max 2.37）、10k 行 diff 0.17 ms（max 2.18），全部远低于 16.7 ms；截图与报告在 `target\smoke\`（构建产物，不入库）。该计时只覆盖元素构造，GPUI 的 layout/paint 不在应用内。
+- 修复 SEARCH 面板本地结果被硬截断为 100 条：`start_local_file_search` 现在只在 FILES 快捷搜索时截断，SEARCH 面板按 `search.max_results` 返回（与远程 grep 一致）；新增 `local_search_limit` 单测，真实窗口验证显示 `20000 results · 200 files`。
+- `COBDECK_STATE_DIR` 现在同时决定应用状态目录、日志和 panic 文件（此前只传给子 shell），自动化运行不再读写用户配置；`smoke.ps1 -Scenario smoke` 可在小仓库上跑功能冒烟。
 
 ## 2026-11-01 已完成
 
@@ -86,7 +94,7 @@
 
 ### 阶段二：shell / 终端 / Agent 打磨（阶段一完成后再排）
 
-阶段一已收口（只剩真实窗口 60fps 基准，不阻塞）。阶段二按以下顺序推进，每项完成时保持 `cargo test --workspace` 全绿并更新 [AGENT-STATUS.md](AGENT-STATUS.md) 的验证记录：
+阶段一已收口（2026-11-04 补齐真实窗口基准）。阶段二按以下顺序推进，每项完成时保持 `cargo test --workspace` 全绿并更新 [AGENT-STATUS.md](AGENT-STATUS.md) 的验证记录：
 
 1. **S1 真实 Agent UI 验证（P3，最高优先级）**：先 Claude Code，再 Codex，再 Gemini / OpenCode / Cursor / Amp。逐项核对审批框、transcript viewer、窄窗口换行、`/btw`、启动与退出清徽标；用命令面板 **Explain agent state** 观察命中规则、可见证据和判定层。误报/漏报固化为 `cob-agent::detect` 的合成屏幕测试，并记录到 AGENT-STATUS.md。
    - Claude Code（2.1.316）已完成（2026-10-31）：采集器、逐场景结论与三处规则修正见 [AGENT-STATUS.md](AGENT-STATUS.md)。其余 agent 待安装后沿用 `agent_ui_capture.rs` 逐项核对。
@@ -97,10 +105,10 @@
    - 2026-11-01 完成 fish：探测命令改为 `sh -c '…'`，从探测 shell 向上走最多 4 层找到同时拥有交互 shell 兄弟的 sshd 根；合成测试覆盖 `fish -c sh -c …` 与非 shell 兄弟。BusyBox/容器仍待测。
 5. **S5 ConPTY vs SSH 语义（P8，决策项）**：默认按“接受与 Ghostty 的已知偏差”收口并写清文档；只有出现明确用户影响时才 patch/vendor `alacritty_terminal` 暴露 `resize_pull_scrollback`。
    - 2026-10-31 决定：接受已知偏差，不 fork/patch 依赖；原因、现状与 resize 测试契约见 [RESIZE.md](RESIZE.md)。出现明确用户影响时再评估。
-6. **S6 支撑：FilesService 统一 Local/Remote（P0）**：统一 list/stat/read/write 与 create/rename/delete/copy，迁移 FILES、搜索、编辑器保存，删除分散的 `LocalFs`/`RemoteFs` 分支。它是 S7 的前置。
+6. **S6 支撑：FilesService 统一 Local/Remote（P0）**：统一 list/stat/read/write 与 create/rename/delete/copy，迁移 FILES、搜索、编辑器保存，删除分散的 `LocalFs`/`RemoteFs` 分支。它是 S7 的前置。2026-11-04 已完成后端门面、FILES 树/渲染与编辑器打开/保存；复制/移动、上传、SEARCH 引擎与 Quick Open 仍待迁移。
 7. **S7 SFTP 拖拽上传/下载（PRODUCT 3.2，未排期）**：上传先行（资源管理器 → 远程目录行，悬停目录即目标），下载随后（远程文件拖出到资源管理器/桌面）；覆盖重名/覆盖确认、进度、取消、单文件失败不阻断、断线/权限错误可见、临时文件清理。Windows 优先，复用现有 SSH/SFTP 与 OLE / `CF_HDROP`。
 
-穿插验证项（不阻塞阶段二功能）：真实窗口 60fps 基准、100k 文件大仓库实测、把 PowerShell 冒烟流程产品化为 `scripts/` 下的 smoke 脚本。
+穿插验证项（不阻塞阶段二功能）：真实窗口帧预算已由 `scripts\smoke.ps1` 自动化（2026-11-04），100k 文件大仓库的批量选择响应仍需人工实测。
 
 ## P0：跨层基础
 
@@ -108,6 +116,8 @@
   - 保持 `cob-explorer` 纯模型，不引入 async trait。
   - 本地同步 I/O 与远程 async SFTP 通过 desktop 层枚举分派。
   - 迁移 FILES、搜索、编辑器保存后，删除 app.rs 中分散的 `LocalFs`/`RemoteFs` 分支。
+  - **2026-11-04 进度（部分完成）**：新增 `apps/desktop/src/fs_service.rs`（`FilesService::{Local,Remote}` + `FsReply::{Ready,Pending}`，远程结果/错误映射为 `cob-fs` 类型），list/read/write/create/create_dir/rename/delete 已归一；FILES 的本地/远程树合并为一个 `TreeState` + 单个 `tree_scroll`，`render_files`/`sync_tree`/`reload_tree`/`refresh_tree_dir`/`toggle_dir` 单一路径；内联新建/重命名、删除对话框、编辑器打开（`open_at` + `OpenFile::from_service`）与保存/两处 reload 都走服务；本地删除仍在工作线程执行（服务内分派）。
+  - **仍未迁移**：复制/移动冲突流程（本地回收站备份与远程临时备份语义不同）、上传、SEARCH 的本地 walker / 远程 grep 引擎与 Replace All、Quick Open 文件名搜索、工作区恢复读取；这些仍直接使用 `LocalFs`/`RemoteFs`，S7 需等它们收敛。
 - [x] 拆分 `apps/desktop/src/app.rs`：先机械移动（FILES、GIT、editor、settings、SSH），每步保持编译和测试通过。
   - 2026-10-30 完成：拆成 `src/app/` 下 15 个子模块（files、scm、search、editor、settings、ssh、workspaces、dock、shell、modals、keys、context_menu、panes、palette，加原有 connections），`app.rs` 从 22,308 行降到 4,172 行；每步 `cargo build` 通过，最终 `cargo fmt` 干净、`cargo test --workspace` 334 通过。
 - [x] Settings 模型补充 `scm.*`/`explorer.*` 选项：
@@ -124,7 +134,7 @@
 - [x] 树内排序/隐藏文件切换（2026-10-30 调整：树上的过滤行整体移除，排序循环和隐藏文件开关移入文件区右键菜单；内容搜索只在 SEARCH 视图）。
 - [x] Reveal in Explorer：`ExplorerState::reveal` + 自动展开祖先；`explorer.autoReveal` 可开关。
 - [x] 文件嵌套（file nesting）与自定义 badge 规则：见 2026-10-30 已完成条目；设置项为 `explorer.file_nesting` / `file_nesting_expand` / `file_nesting_patterns` / `badges`。
-- [ ] 大仓库实测：100k 文件滚动帧率、展开耗时、选择批量操作的响应（性能基线与虚拟化见 P6）。
+- [ ] 大仓库实测：100k 文件滚动帧率、展开耗时、选择批量操作的响应（性能基线与虚拟化见 P6）。2026-11-04 已覆盖滚动/展开帧预算（`scripts\smoke.ps1`），批量选择仍待实测。
 - [x] 系统剪贴板（Windows CF_HDROP）：本地 FILES 复制（`Ctrl+C` / 右键 Copy）写入 `CF_HDROP`，可从 CobDeck 粘贴到 Explorer/其他应用；剪切与远程文件保持应用内剪贴板。DROPFILES 布局有单测，真实剪贴板回环用 `cargo test -p cobdeck system_clipboard -- --ignored` 手动验证（会替换剪贴板）。
 - [x] 回收站删除链路真实窗口验收（2026-10-31）：删除前用 `LocalFs::can_recycle` 判断，Low 完整性下对话框说明“永久删除且无法撤销”；普通权限窗口的“删除→检查回收站→Ctrl+Z 还原”已验收。
 
@@ -183,9 +193,9 @@
   - [x] ~~Entity 级隔离~~（2026-10-31 评估，决定不做）：GPUI 0.2.2 的 `AnyView` 只在 `!window.refreshing` 时复用子视图的 prepaint，而父视图渲染子视图时恰好处于 `refreshing`；同时 `Window::mark_view_dirty` 会把子视图的所有祖先一并标脏。拖动分界线会修改根视图的宽度状态并 notify 根视图，因此所有可见面板必然重建，拆成子 Entity 无法达到“宽度变化只触发布局”的目标。每帧构造已经由数据层虚拟化限制在可见行，除非升级 GPUI，否则只保留真实窗口基准，不再做这项重构。
 - [ ] 帧预算与回归基线：
   - [x] 构造阶段计时（2026-10-30，2026-10-31 扩展）：`FrameBudget` 统计根视图 `render` 的元素构造耗时，每 300 帧输出一次 `log::debug!` 摘要（`RUST_LOG=debug` 查看）；release 构建设置 `COBDECK_FRAME_BUDGET=1` 也会启用，便于做真实窗口基准。GPUI 未公开 layout/paint 计时，因此只覆盖构造阶段。
-  - [ ] 真实窗口 60fps 手工基准：2k+ Git 变更、10k diff 行、100k 文件树、20k 搜索结果仍需要在 GUI 中实测；模型层的扁平化有单元测试覆盖行数/索引正确性。
+  - [x] 真实窗口 60fps 基准（2026-11-04）：`scripts\smoke.ps1` 在 release 构建下实测 100k 文件树、2001 个 Git 变更、10k 行 diff、20000 条搜索结果；元素构造平均 0.12–0.31 ms、最差 2.37 ms，均低于 16.7 ms。只覆盖构造阶段。
 - [x] 大文件/长行视口：普通编辑器 100k 行上限（超出显示提示，不再静默截断）、单行 4,000 列裁切、图片查看器 32 MB/32 MP 解码上限与降级提示（2026-10-31）。
-- [ ] 真实窗口自动化冒烟：把本次诊断用的 PowerShell 截图/点击/输入/拖动流程产品化为 `scripts/` 下的 smoke 脚本，覆盖 modal 输入、分界线拖动、GIT/SEARCH 和 diff。
+- [x] 真实窗口自动化冒烟（2026-11-04）：`scripts\ui.ps1`（wait/shot/click/type/scroll/drag）+ `scripts\smoke.ps1`（每阶段独立状态目录、截图、`frame budget` 报告）；目前覆盖启动、GIT、SEARCH 和 diff 打开/滚动。
 
 ## P7：PRD 产品缺口（原生 + SSH）
 

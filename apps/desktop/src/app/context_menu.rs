@@ -391,9 +391,9 @@ impl CobDeckApp {
                 let new_file_target = target.clone();
                 let new_dir_target = target.clone();
                 let has_selection = if remote {
-                    self.remote_tree.selected_path().is_some()
+                    self.tree.selected_path().is_some()
                 } else {
-                    self.file_tree.selected_path().is_some()
+                    self.tree.selected_path().is_some()
                 };
                 let separator = || {
                     div()
@@ -437,9 +437,9 @@ impl CobDeckApp {
                 // the selection between the copy and cut actions instead of
                 // cloning it for each.
                 let selected_paths = Rc::new(if remote {
-                    self.remote_tree.explorer.selected_paths()
+                    self.tree.explorer.selected_paths()
                 } else {
-                    self.file_tree.explorer.selected_paths()
+                    self.tree.explorer.selected_paths()
                 });
                 let can_copy = !selected_paths.is_empty();
                 let can_paste = self
@@ -510,9 +510,9 @@ impl CobDeckApp {
                     has_selection,
                     move |this, _window, cx| {
                         let selected = if remote {
-                            this.remote_tree.selected_path().map(str::to_string)
+                            this.tree.selected_path().map(str::to_string)
                         } else {
-                            this.file_tree.selected_path().map(str::to_string)
+                            this.tree.selected_path().map(str::to_string)
                         };
                         if let Some(path) = selected {
                             this.open_file_delete_dialog(path, cx);
@@ -542,7 +542,7 @@ impl CobDeckApp {
                         cx,
                     ));
                     let can_download = self
-                        .remote_tree
+                        .tree
                         .selected_path()
                         .is_some_and(|path| !self.remote_is_dir(path));
                     items.push(self.context_item_enabled(
@@ -563,10 +563,10 @@ impl CobDeckApp {
                     false,
                     move |this, _window, cx| {
                         if remote {
-                            this.remote_tree.explorer.set_nodes(Vec::new());
-                            this.reload_remote_tree(cx);
+                            this.tree.explorer.set_nodes(Vec::new());
+                            this.reload_tree(cx);
                         } else {
-                            this.reload_tree();
+                            this.reload_tree(cx);
                             cx.notify();
                         }
                     },

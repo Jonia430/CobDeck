@@ -105,6 +105,34 @@ cargo test --workspace
 - `reflow_keeps_content_exactly_once`：300 行编号内容，连续 80→31→120→72 列 resize，每个编号恰好出现一次；
 - `interleaved_resize_during_flood_never_duplicates`：8 个不同宽度，每轮 80 行输出后立即 resize，640 个编号全部恰好一次。
 
+### 真实窗口冒烟与帧预算
+
+`scripts\smoke.ps1` 启动真实窗口、模拟鼠标键盘并截图，同时收集 `FrameBudget`
+的构造耗时：
+
+```powershell
+.\scripts\smoke.ps1 -Scenario smoke   # 小仓库功能冒烟：启动、Git 面板、SEARCH
+.\scripts\smoke.ps1                   # 大 fixture 帧预算基准（首次会先生成 fixture）
+.\scripts\smoke.ps1 -NoBuild -Phases git,search
+```
+
+- `scripts\bench-fixture.ps1` 在 `target\bench` 生成 10 万文件树、2000 个 Git 变更、
+  约 1 万行 diff 和 2 万条搜索命中；已有 fixture 会跳过，`-Clean` 强制重建。
+- `scripts\ui.ps1` 是通用窗口驱动（`wait` / `shot` / `click` / `type` / `scroll` /
+  `drag`），坐标是窗口内逻辑像素，按窗口 DPI 换算成物理坐标。
+- `smoke.ps1` 为每个阶段使用独立状态目录 `target\smoke\state-<phase>`，通过
+  `COBDECK_STATE_DIR` 隔离，不读写用户配置；截图在 `target\smoke\shots`，报告在
+  `target\smoke\report.md`。
+- 帧预算只统计根元素树的**构造**耗时（`COBDECK_FRAME_BUDGET=1` +
+  `RUST_LOG=cobdeck=debug`）；GPUI 的 layout/paint 在应用无法计时的回调里。
+- 脚本需要**交互式桌面会话**，运行期间不要操作鼠标键盘，也不要同时开着另一个
+  CobDeck 窗口。
+- 每次重新构建 release 后，**第一次启动**可能被 Windows Defender 实时扫描拖住几分钟
+  （`Start-Process` 在进程创建前等待扫描）；不是应用卡死，等它完成后后续启动正常。
+
+设置 `COBDECK_STATE_DIR` 也会把 `cobdeck.log` / `panic.log` 放进该目录（默认在
+`%LOCALAPPDATA%\cobdeck\`），这是自动化运行与便携部署的入口。
+
 发布构建：
 
 ```powershell

@@ -1936,8 +1936,8 @@ impl CobDeckApp {
                     }
                 }
             }
-            self.reload_tree();
-            self.refresh_local_inline_parent(&parent_path(&path));
+            self.reload_tree(cx);
+            self.refresh_local_inline_parent(&parent_path(&path), cx);
             self.refresh_git(cx);
             cx.notify();
             return;

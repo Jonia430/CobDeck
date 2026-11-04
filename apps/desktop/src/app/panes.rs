@@ -5,6 +5,8 @@
 
 use super::*;
 
+use crate::fs_service::FilesService;
+
 impl CobDeckApp {
     pub(super) fn active_pane(&self) -> Option<&PaneRuntime> {
         let tab = self.layout.active()?;
@@ -102,6 +104,24 @@ impl CobDeckApp {
 
     pub(super) fn active_remote(&self) -> Option<RemoteFs> {
         self.active_remote_ref().cloned()
+    }
+
+    /// The active pane's file backend, local or remote.
+    ///
+    /// Handlers use this instead of reading `self.fs` and `active_remote`
+    /// separately: the backend choice and the result normalization live in
+    /// [`crate::fs_service::FilesService`].
+    pub(super) fn files_service(&self) -> Option<FilesService> {
+        self.files_service_for(self.active_remote())
+    }
+
+    /// The backend for an already-open tab: its `remote` marker wins, because
+    /// the active pane may have changed while the tab stayed open.
+    pub(super) fn files_service_for(&self, remote: Option<RemoteFs>) -> Option<FilesService> {
+        match remote {
+            Some(remote) => Some(FilesService::Remote(remote)),
+            None => self.fs.clone().map(FilesService::Local),
+        }
     }
 
     pub(super) fn active_remote_git(&self) -> Option<RemoteGit> {
@@ -438,7 +458,7 @@ impl CobDeckApp {
             }
             self.focus_active(window, cx);
             self.sync_git();
-            self.sync_remote_tree(cx);
+            self.sync_tree(cx);
             if self.is_remote() {
                 self.ensure_remote_workspace(cx);
                 self.scan_remote_agents(cx);
@@ -465,7 +485,7 @@ impl CobDeckApp {
                 pane.view.read(cx).focus(window);
             }
             self.sync_git();
-            self.sync_remote_tree(cx);
+            self.sync_tree(cx);
             if self.is_remote() {
                 self.ensure_remote_workspace(cx);
                 self.scan_remote_agents(cx);

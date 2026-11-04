@@ -775,14 +775,14 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | `7e96585` | 第七轮：ENC-01 / SearchPlan（§9.11） | `cob-search::plan` 编译本地 / 远程两种搜索后端，远程解析只剩一份 |
 | `3182ca1` | 第八轮：ENC-03（部分）/ CFG-09（§9.12） | `storage.rs` 统一状态目录下所有文件名与 sanitize 规则 |
 | `3182ca1` | 第九轮：ENC-02 / ENC-03 / ENC-04（§9.13） | 会话标题与状态各只剩一份；键盘所有者枚举；`SpaceRuntime` 整体搬移；editor/diff/image/navigation 模型移入子模块；`ExplorerState` 私有化；`Frame::row_text` 长度校验；`Layout` 反序列化强制归一化 |
-| （未提交） | 第十轮：ENC-04 收口（§9.14） | `Ciphertext` newtype 区分明文/密文；`GitHunk` 绑定来源路径与侧；`DiffHunk` 私有字段 + 索引 API；`TerminalElement` 只画 `Frame`，resize 回到 `TerminalView` |
-| （未提交） | 第十一轮：高危 P1（§9.15） | 远程丢弃失败不再触发 clean、stash 按 commit、首次提交前取消暂存/丢弃、Git 编辑器与超时、无 final newline 的 patch、宽字符光标、鼠标修饰符与模式、等待锁存、热退出标签顺序、设置合并写、远程复制流式与清理、截断文件只读、上传下载移出 UI 线程 |
-| （未提交） | 第十一轮续：第二批高危（§9.15） | 子目录工作区路径、Git 测试不再静默跳过、index hunk 新鲜度、本地 pane 使用用户 Agent 注册表、图片头 fail-closed、远程 grep 不跟随链接、`exec_with_stdin` 并发写、GIT-08 CRLF、TERM-12 悬停 |
-| （未提交） | 第十一轮续：第三批高危（§9.15） | REVERT_HEAD / revert continue、重命名同时暂存旧路径、OSC 7501 控制字符过滤、POSIX 反斜杠文件名、连接 id 饱和、Dock 切换清理内联编辑 |
-| （未提交） | 第十一轮续：第四批高危（§9.15） | Paste/Focus 前排空 feed、Agent 颜色/icon 校验、POSIX 参数反斜杠引用、颜色正则与解析器一致 |
-| （未提交） | REM-29（§9.15） | `SshAuth::Agent`（OpenSSH agent / Pageant）、`SavedAuth::Agent` 持久化、SSH 表单第三种认证方式、keyboard-interactive 密码应答 |
-| （未提交） | EDT-12（§9.15） | 远程移动同名冲突弹窗、覆盖前备份并失败回滚、远程确认文案明确永久删除 |
-| （未提交） | GIT-14（§9.15） | 丢弃重命名时同时处理新路径与旧路径，本地/远程一致 |
+| `10d91fb` | 第十轮：ENC-04 收口（§9.14） | `Ciphertext` newtype 区分明文/密文；`GitHunk` 绑定来源路径与侧；`DiffHunk` 私有字段 + 索引 API；`TerminalElement` 只画 `Frame`，resize 回到 `TerminalView` |
+| `10d91fb` | 第十一轮：高危 P1（§9.15） | 远程丢弃失败不再触发 clean、stash 按 commit、首次提交前取消暂存/丢弃、Git 编辑器与超时、无 final newline 的 patch、宽字符光标、鼠标修饰符与模式、等待锁存、热退出标签顺序、设置合并写、远程复制流式与清理、截断文件只读、上传下载移出 UI 线程 |
+| `ec23b5c` | 第十一轮续：第二批高危（§9.15） | 子目录工作区路径、Git 测试不再静默跳过、index hunk 新鲜度、本地 pane 使用用户 Agent 注册表、图片头 fail-closed、远程 grep 不跟随链接、`exec_with_stdin` 并发写、GIT-08 CRLF、TERM-12 悬停 |
+| `3255e3f` | 第十一轮续：第三批高危（§9.15） | REVERT_HEAD / revert continue、重命名同时暂存旧路径、OSC 7501 控制字符过滤、POSIX 反斜杠文件名、连接 id 饱和、Dock 切换清理内联编辑 |
+| `1ab966d` | 第十一轮续：第四批高危（§9.15） | Paste/Focus 前排空 feed、Agent 颜色/icon 校验、POSIX 参数反斜杠引用、颜色正则与解析器一致 |
+| `4d87cd7` | REM-29（§9.15） | `SshAuth::Agent`（OpenSSH agent / Pageant）、`SavedAuth::Agent` 持久化、SSH 表单第三种认证方式、keyboard-interactive 密码应答 |
+| `7aa8b48` | EDT-12（§9.15） | 远程移动同名冲突弹窗、覆盖前备份并失败回滚、远程确认文案明确永久删除 |
+| `c856e12` | GIT-14（§9.15） | 丢弃重命名时同时处理新路径与旧路径，本地/远程一致 |
 
 - P0：25 / 25 已修，全部有触发路径复核（P0-13 的报告描述已更正，见 §9.1）。
 - P1：已修 60 余条、部分修复 40 余条（§9.3–§9.15 相加）；2026-11-02 已按当前代码逐条复核，§9.7 第 3 项改为精确清单。

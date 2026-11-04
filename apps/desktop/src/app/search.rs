@@ -12,6 +12,21 @@ use cob_search::plan::{ParseCaps, SearchMode, SearchPlan, parse_file_list};
 /// line up exactly (VS Code's search layout does the same).
 const SEARCH_CONTROLS_WIDTH: f32 = 86.0;
 
+/// Result bound for the flat FILES quick-search list. The SEARCH panel is
+/// virtualized and keeps the configured `search.max_results` instead, matching
+/// the remote grep path.
+const QUICK_SEARCH_LIMIT: usize = 100;
+
+/// Local results the current view may return: the quick list is bounded, the
+/// SEARCH panel is not.
+fn local_search_limit(in_search_view: bool, configured: usize) -> usize {
+    if in_search_view {
+        configured
+    } else {
+        configured.min(QUICK_SEARCH_LIMIT)
+    }
+}
+
 /// One row of the flattened SEARCH result tree. Group headers, hits and
 /// context lines all use the same 22px height, so `uniform_list` can render
 /// only the visible slice.
@@ -100,7 +115,7 @@ impl CobDeckApp {
         let mut include = self.settings.search.include.clone();
         include.extend(split(self.file_search.include.read(cx).value().to_string()));
         SearchOptions {
-            hidden: self.file_tree.explorer.show_hidden(),
+            hidden: self.tree.explorer.show_hidden(),
             limit: self.file_search.max_results,
             timeout_ms: 4000,
             max_files: 20_000,
@@ -227,11 +242,12 @@ impl CobDeckApp {
         let generation = self.file_search.generation;
         let excludes = self.settings.search.exclude.clone();
         self.file_search.busy = true;
+        // The FILES quick search renders a flat list and keeps a small bound;
+        // the SEARCH panel shows the configured number of results (it is
+        // virtualized, and the remote path already uses the same rule).
+        let in_search_view = self.show_dock && self.dock_tab == DockTab::Search;
         let mut options = self.search_options(cx);
-        if !(self.show_dock && self.dock_tab == DockTab::Search) {
-            // The FILES quick search renders a flat list; keep it bounded.
-            options.limit = options.limit.min(100);
-        }
+        options.limit = local_search_limit(in_search_view, options.limit);
         let (tx, rx) = async_channel::bounded(1);
         std::thread::spawn(move || {
             // Names are cheap compared with reading file bodies; give them a
@@ -282,7 +298,9 @@ impl CobDeckApp {
                     }
                     Err(error) => (names_truncated, false, Some(error.to_string())),
                 };
-                hits.truncate(100);
+                if !in_search_view {
+                    hits.truncate(QUICK_SEARCH_LIMIT);
+                }
                 this.apply_file_search_results(generation, hits, truncated, timed_out, error, cx);
             });
         })
@@ -547,7 +565,7 @@ impl CobDeckApp {
         }
         self.file_search.error = None;
         self.reload_open_files(&[path.clone()]);
-        self.refresh_local_inline_parent(&parent_path(&path));
+        self.refresh_local_inline_parent(&parent_path(&path), cx);
         self.schedule_git_refresh(cx);
         self.rerun_file_search(cx);
         self.file_search.notice = Some(format!(
@@ -776,7 +794,7 @@ impl CobDeckApp {
                         }
                         this.reload_open_files(&outcome.changed_paths);
                         for parent in parents {
-                            this.refresh_local_inline_parent(&parent);
+                            this.refresh_local_inline_parent(&parent, cx);
                         }
                         this.file_search.replace_undo =
                             (!outcome.previous.is_empty()).then_some(ReplaceUndoBatch {
@@ -1006,12 +1024,7 @@ impl CobDeckApp {
             return;
         };
         let path = hit.path().to_string();
-        let line = hit.line();
-        if let Some(line) = line {
-            self.open_at(&path, Some(line), window, cx);
-        } else {
-            self.open_path(&path, window, cx);
-        }
+        self.open_at(&path, hit.line(), window, cx);
         cx.notify();
     }
 
@@ -1708,6 +1721,16 @@ mod tests {
             context_before: before.iter().map(|text| text.to_string()).collect(),
             context_after: after.iter().map(|text| text.to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn the_search_panel_keeps_the_configured_result_limit() {
+        // The FILES quick search stays bound to 100; the SEARCH panel returns
+        // everything the setting allows (independently of the remote limit in
+        // `start_remote_file_search`).
+        assert_eq!(local_search_limit(true, 20_000), 20_000);
+        assert_eq!(local_search_limit(false, 20_000), QUICK_SEARCH_LIMIT);
+        assert_eq!(local_search_limit(false, 40), 40);
     }
 
     #[test]

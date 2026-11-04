@@ -66,68 +66,8 @@ impl CobDeckApp {
             self.render_git(cx)
         } else if search_tab_active {
             self.render_search(cx)
-        } else if self.is_remote() || self.active_remote_ref().is_some() {
-            self.render_remote_files(width, cx)
         } else {
-            let root = self
-                .workspaces
-                .active_root()
-                .map(|root| display_path(&root))
-                .unwrap_or_else(|| "no workspace".to_string());
-            div()
-                .flex_1()
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .child(self.files_header(false, &root, width, cx))
-                .child(
-                    div()
-                        .id("file-tree-scroll")
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .flex()
-                        .flex_col()
-                        .track_focus(&self.files_focus)
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                if !this.finish_inline_file_edit(window, cx) {
-                                    return;
-                                }
-                                this.open_context_menu(
-                                    ContextMenuTarget::Files {
-                                        remote: false,
-                                        target: None,
-                                    },
-                                    f32::from(event.position.x),
-                                    f32::from(event.position.y),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child(self.file_list_view(false, cx))
-                        .when(self.file_tree.explorer.is_empty(), |this| {
-                            this.child(
-                                div()
-                                    .p_3()
-                                    .text_xs()
-                                    .text_color(rgba(theme::faint()))
-                                    .child(self.tr("empty folder", "空目录")),
-                            )
-                        })
-                        .when(self.file_tree.error.is_some(), |this| {
-                            this.child(
-                                div()
-                                    .p_2()
-                                    .text_xs()
-                                    .text_color(rgba(theme::danger()))
-                                    .child(self.file_tree.error.clone().unwrap_or_default()),
-                            )
-                        }),
-                )
-                .into_any_element()
+            self.render_files(width, cx)
         };
 
         let files_active = self.show_dock && self.dock_tab == DockTab::Files;

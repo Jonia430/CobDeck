@@ -234,9 +234,9 @@ impl CobDeckApp {
             let remote = self.active_remote().is_some();
             if ctrl && !shift && key == "a" {
                 if remote {
-                    self.remote_tree.explorer.select_all_visible();
+                    self.tree.explorer.select_all_visible();
                 } else {
-                    self.file_tree.explorer.select_all_visible();
+                    self.tree.explorer.select_all_visible();
                 }
                 cx.stop_propagation();
                 cx.notify();
@@ -244,9 +244,9 @@ impl CobDeckApp {
             }
             if ctrl && !shift && (key == "c" || key == "x") {
                 let paths = if remote {
-                    self.remote_tree.explorer.selected_paths()
+                    self.tree.explorer.selected_paths()
                 } else {
-                    self.file_tree.explorer.selected_paths()
+                    self.tree.explorer.selected_paths()
                 };
                 if !paths.is_empty() {
                     // Ctrl+X stays in-app: a CF_HDROP cut needs the private
@@ -289,9 +289,9 @@ impl CobDeckApp {
                 }
                 "delete" => {
                     let selected = if remote {
-                        self.remote_tree.selected_path().map(str::to_string)
+                        self.tree.selected_path().map(str::to_string)
                     } else {
-                        self.file_tree.selected_path().map(str::to_string)
+                        self.tree.selected_path().map(str::to_string)
                     };
                     if let Some(path) = selected {
                         self.open_file_delete_dialog(path, cx);

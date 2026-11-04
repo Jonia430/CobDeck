@@ -24,7 +24,8 @@ use cob_explorer::{
     SortOrder, UndoStack,
 };
 use cob_fs::{
-    DeleteOutcome, Entry, EntryKind, FileContent, FsError, LineEnding, LocalFs, TextEncoding,
+    DeleteOutcome, Entry, EntryKind, FileContent, FsError, LineEnding, Listing, LocalFs,
+    TextEncoding, WriteResult,
 };
 use cob_git::{
     CommitOptions, ConflictSide, DiffRow, DiffRowKind, FileDiff, GitBranch, GitCommit, GitDiff,
@@ -32,7 +33,7 @@ use cob_git::{
     parse_log, parse_status,
 };
 use cob_layout::{Layout, PaneNode, SplitDirection, TabLayout};
-use cob_remote::{RemoteDirEntry, RemoteEntry, RemoteFile, RemoteFs, RemoteFsError, RemoteKind};
+use cob_remote::{RemoteDirEntry, RemoteFs, RemoteFsError};
 use cob_scm::{
     ScmOptions, ScmSectionKind, ScmSnapshot, ScmViewState, SmartCommitPlan, UntrackedMode,
     ValidationSeverity, validate_commit_message,
@@ -349,13 +350,20 @@ impl HunkPreview {
     }
 }
 
+/// The dock's file tree. A window is either local or remote, so one tree
+/// serves both backends; `FilesService` decides where its entries come from.
 #[derive(Default)]
-struct FileTreeState {
+struct TreeState {
     explorer: ExplorerState,
     error: Option<String>,
+    loading: bool,
+    generation: u64,
+    /// Backend root the current tree was loaded from, used to drop a tree that
+    /// belongs to a previous remote workspace.
+    root: Option<String>,
 }
 
-impl FileTreeState {
+impl TreeState {
     /// The single selected path; multi-selection is handled by the explorer
     /// model, but rename/delete dialogs still require exactly one target.
     fn selected_path(&self) -> Option<&str> {
@@ -524,34 +532,6 @@ struct FindSignature {
     whole_word: bool,
     regex: bool,
     preserve_case: bool,
-}
-
-#[derive(Default)]
-struct RemoteTreeState {
-    explorer: ExplorerState,
-    error: Option<String>,
-    loading: bool,
-    generation: u64,
-    root: Option<String>,
-}
-
-impl RemoteTreeState {
-    fn selected_path(&self) -> Option<&str> {
-        self.explorer.single_selection()
-    }
-}
-
-fn remote_explorer_node(entry: RemoteEntry) -> ExplorerNode {
-    let kind = match entry.kind {
-        RemoteKind::File => ExplorerKind::File,
-        RemoteKind::Dir => ExplorerKind::Dir,
-        RemoteKind::Symlink => ExplorerKind::Symlink,
-        RemoteKind::Other => ExplorerKind::Other,
-    };
-    let mut item = ExplorerEntry::new(entry.path, entry.name, kind);
-    item.mtime = entry.mtime;
-    item.has_children = entry.has_children;
-    ExplorerNode::new(item)
 }
 
 #[derive(Clone, Debug)]
@@ -1329,9 +1309,8 @@ pub struct CobDeckApp {
     fs: Option<LocalFs>,
     files_watcher: Option<RecommendedWatcher>,
     files_focus: gpui::FocusHandle,
-    file_tree_scroll: UniformListScrollHandle,
-    remote_tree_scroll: UniformListScrollHandle,
-    file_tree: FileTreeState,
+    tree_scroll: UniformListScrollHandle,
+    tree: TreeState,
     file_clipboard: Option<FileClipboard>,
     file_undo: UndoStack,
     file_search: FileSearchState,
@@ -1340,7 +1319,6 @@ pub struct CobDeckApp {
     inline_file_generation: u64,
     custom_agent_form: Option<CustomAgentForm>,
     file_error: Option<String>,
-    remote_tree: RemoteTreeState,
     focus_editor_pending: bool,
     show_dock: bool,
     dock_tab: DockTab,
@@ -1636,9 +1614,8 @@ impl CobDeckApp {
             fs: None,
             files_watcher: None,
             files_focus,
-            file_tree_scroll: UniformListScrollHandle::new(),
-            remote_tree_scroll: UniformListScrollHandle::new(),
-            file_tree: FileTreeState::default(),
+            tree_scroll: UniformListScrollHandle::new(),
+            tree: TreeState::default(),
             file_clipboard: None,
             file_undo: UndoStack::default(),
             file_search: FileSearchState {
@@ -1676,7 +1653,6 @@ impl CobDeckApp {
             inline_file_generation: 0,
             custom_agent_form: None,
             file_error: None,
-            remote_tree: RemoteTreeState::default(),
             focus_editor_pending: false,
             show_dock: true,
             dock_tab: DockTab::Files,
@@ -2558,6 +2534,19 @@ fn save_last_session(state_path: &Path, session: &LastSession) {
 /// upgrade keeps workspaces, saved sessions and settings instead of silently
 /// starting from scratch.
 fn app_state_path() -> PathBuf {
+    // An explicit `COBDECK_STATE_DIR` wins: portable installs and automated
+    // smoke/benchmark runs keep every file the app writes in one isolated
+    // directory. It is also the variable the app hands to child shells.
+    if let Some(dir) = state_dir_override() {
+        if writable_dir(&dir) {
+            return storage::state(&dir);
+        }
+        log::warn!(
+            "ignoring {}={}: the directory is not writable",
+            cob_brand::STATE_DIR_ENV,
+            dir.display()
+        );
+    }
     if let Some(config) = dirs::config_dir() {
         if let Some(path) = state_path_under(&config, cob_brand::SLUG, cob_brand::LEGACY_SLUG) {
             return path;
@@ -2577,6 +2566,17 @@ fn app_state_path() -> PathBuf {
     let current = format!(".{}", cob_brand::SLUG);
     let legacy = format!(".{}", cob_brand::LEGACY_SLUG);
     state_path_under(&cwd, &current, &legacy).unwrap_or_else(|| storage::state(&cwd.join(current)))
+}
+
+/// `COBDECK_STATE_DIR` when it names a directory; empty values are ignored so
+/// an unset-but-present variable (some shells inherit one) is not treated as
+/// the current directory.
+fn state_dir_override() -> Option<PathBuf> {
+    state_dir_override_from(std::env::var_os(cob_brand::STATE_DIR_ENV))
+}
+
+fn state_dir_override_from(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.filter(|value| !value.is_empty()).map(PathBuf::from)
 }
 
 /// Pick `<base>/<name>/state.json` when that directory is writable, migrating
@@ -2942,14 +2942,6 @@ fn redo_edit(file: &mut OpenFile) {
     file.selection_anchor = None;
     file.error = None;
     file.version = file.version.wrapping_add(1);
-}
-
-fn line_offset(text: &str, line: usize) -> usize {
-    text.split('\n')
-        .take(line.saturating_sub(1))
-        .map(|segment| segment.len() + 1)
-        .sum::<usize>()
-        .min(text.len())
 }
 
 /// Convert a zero-based line and character column into a byte offset, clamping
@@ -3897,6 +3889,19 @@ mod tests {
         assert_eq!(path, root.join(cob_brand::SLUG).join("state.json"));
         assert_eq!(std::fs::read(&path).unwrap(), b"state");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn state_dir_override_ignores_an_empty_value() {
+        assert_eq!(state_dir_override_from(None), None);
+        assert_eq!(
+            state_dir_override_from(Some(std::ffi::OsString::new())),
+            None
+        );
+        assert_eq!(
+            state_dir_override_from(Some(std::ffi::OsString::from("D:\\tmp\\cobdeck"))),
+            Some(PathBuf::from("D:\\tmp\\cobdeck"))
+        );
     }
 
     #[test]

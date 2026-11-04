@@ -5,6 +5,8 @@
 
 use super::*;
 
+use crate::fs_service::FsReply;
+
 impl CobDeckApp {
     pub(super) fn apply_explorer_settings(&mut self) {
         let sort = self.explorer_sort();
@@ -25,12 +27,11 @@ impl CobDeckApp {
             .iter()
             .filter_map(|rule| BadgeRule::new(&rule.pattern, &rule.label, rule.color.as_deref()))
             .collect();
-        for explorer in [&mut self.file_tree.explorer, &mut self.remote_tree.explorer] {
-            explorer.set_sort(sort);
-            explorer.set_show_hidden(show_hidden);
-            explorer.set_nesting(nesting.clone());
-            explorer.set_badges(badges.clone());
-        }
+        let explorer = &mut self.tree.explorer;
+        explorer.set_sort(sort);
+        explorer.set_show_hidden(show_hidden);
+        explorer.set_nesting(nesting);
+        explorer.set_badges(badges);
     }
 
     pub(super) fn cycle_explorer_sort(&mut self, cx: &mut Context<Self>) {
@@ -49,13 +50,10 @@ impl CobDeckApp {
         self.settings.explorer.show_hidden = !self.settings.explorer.show_hidden;
         self.apply_explorer_settings();
         self.save_settings();
-        self.reload_tree();
-        if self.active_remote().is_some() {
-            // Hidden entries can sit anywhere in the tree, so drop the loaded
-            // remote nodes instead of only refreshing the root.
-            self.remote_tree.explorer.set_nodes(Vec::new());
-            self.reload_remote_tree(cx);
-        }
+        // Hidden entries can sit anywhere in the tree, so drop the loaded
+        // nodes instead of only refreshing the root.
+        self.tree.explorer.set_nodes(Vec::new());
+        self.reload_tree(cx);
         cx.notify();
     }
 
@@ -66,7 +64,7 @@ impl CobDeckApp {
         // to the previous one.
         *self.editor_lines_cache.borrow_mut() = None;
         self.apply_explorer_settings();
-        self.file_tree.explorer.clear_selection();
+        self.tree.explorer.clear_selection();
         self.file_dialog = None;
         self.inline_file_edit = None;
         self.file_undo.clear();
@@ -76,15 +74,9 @@ impl CobDeckApp {
             // active pane's RemoteFs, and a watcher would be meaningless.
             self.fs = None;
             self.files_watcher = None;
-            self.file_tree.explorer.set_nodes(Vec::new());
-            self.file_tree.error = None;
-            self.remote_tree.explorer.set_nodes(Vec::new());
-            self.file_tree_scroll
-                .scroll_to_item(0, gpui::ScrollStrategy::Top);
-            self.remote_tree_scroll
-                .scroll_to_item(0, gpui::ScrollStrategy::Top);
+            self.tree = TreeState::default();
             self.sync_git();
-            self.sync_remote_tree(cx);
+            self.sync_tree(cx);
             self.ensure_remote_workspace(cx);
             return;
         }
@@ -93,143 +85,155 @@ impl CobDeckApp {
             .active_root()
             .and_then(|root| LocalFs::new(root).ok());
         // A workspace switch must not merge the previous workspace's tree.
-        self.file_tree.explorer.set_nodes(Vec::new());
-        self.file_tree_scroll
-            .scroll_to_item(0, gpui::ScrollStrategy::Top);
-        self.remote_tree_scroll
-            .scroll_to_item(0, gpui::ScrollStrategy::Top);
-        self.reload_tree();
+        self.tree = TreeState::default();
+        self.apply_explorer_settings();
+        self.reload_tree(cx);
         self.sync_git();
         self.start_files_watcher(cx);
     }
 
-    pub(super) fn sync_remote_tree(&mut self, cx: &mut Context<Self>) {
-        let Some(fs) = self.active_remote() else {
-            self.remote_tree = RemoteTreeState::default();
+    /// Point the tree at the active pane's backend and load its root when the
+    /// backend or workspace changed.
+    pub(super) fn sync_tree(&mut self, cx: &mut Context<Self>) {
+        let Some(service) = self.files_service() else {
+            self.tree = TreeState::default();
             return;
         };
-        let root = fs.root().to_string();
-        if self.remote_tree.root.as_deref() != Some(root.as_str()) {
-            self.remote_tree = RemoteTreeState {
+        let root = service.root_display();
+        if self.tree.root.as_deref() != Some(root.as_str()) {
+            self.tree = TreeState {
                 root: Some(root),
-                ..RemoteTreeState::default()
+                ..TreeState::default()
             };
             self.apply_explorer_settings();
-            self.reload_remote_tree(cx);
-        } else if self.remote_tree.explorer.is_empty()
-            && !self.remote_tree.loading
-            && self.remote_tree.error.is_none()
-        {
-            self.reload_remote_tree(cx);
+            self.reload_tree(cx);
+        } else if self.tree.explorer.is_empty() && !self.tree.loading && self.tree.error.is_none() {
+            self.reload_tree(cx);
         }
     }
 
-    pub(super) fn reload_remote_tree(&mut self, cx: &mut Context<Self>) {
-        let Some(fs) = self.active_remote() else {
+    pub(super) fn reload_tree(&mut self, cx: &mut Context<Self>) {
+        let Some(service) = self.files_service() else {
+            self.tree.explorer.set_nodes(Vec::new());
+            self.tree.error = Some(
+                self.tr("No workspace root available.", "没有可用的工作区根目录。")
+                    .to_string(),
+            );
+            cx.notify();
             return;
         };
-        let show_hidden = self.remote_tree.explorer.show_hidden();
-        self.remote_tree.generation += 1;
-        let generation = self.remote_tree.generation;
-        self.remote_tree.loading = true;
-        self.remote_tree.error = None;
-        let (tx, rx) = async_channel::bounded(1);
-        runtime::runtime().spawn(async move {
-            let result = fs.list("", show_hidden).await;
-            let _ = tx.send(result).await;
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.remote_tree.generation != generation {
-                    return;
-                }
-                this.remote_tree.loading = false;
-                match result {
-                    Ok(listing) => {
-                        let nodes = listing
-                            .entries
-                            .into_iter()
-                            .map(remote_explorer_node)
-                            .collect();
-                        this.remote_tree.explorer.merge_roots(nodes);
-                        this.remote_tree.error = None;
-                    }
-                    Err(error) => {
-                        this.remote_tree.explorer.set_nodes(Vec::new());
-                        this.remote_tree.error = Some(error.to_string());
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        let show_hidden = self.tree.explorer.show_hidden();
+        self.tree.generation += 1;
+        let generation = self.tree.generation;
+        self.tree.loading = true;
+        self.tree.error = None;
+        match service.list("", show_hidden) {
+            FsReply::Ready(result) => self.apply_root_listing(result, generation, cx),
+            FsReply::Pending(rx) => {
+                cx.spawn(async move |this, cx| {
+                    let Ok(result) = rx.recv().await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.apply_root_listing(result, generation, cx);
+                    });
+                })
+                .detach();
+            }
+        }
         cx.notify();
     }
 
-    pub(super) fn toggle_remote_dir(&mut self, path: &str, cx: &mut Context<Self>) {
-        let Some(node) = self.remote_tree.explorer.find(path) else {
+    fn apply_root_listing(
+        &mut self,
+        result: Result<Listing, FsError>,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tree.generation != generation {
+            return;
+        }
+        self.tree.loading = false;
+        match result {
+            Ok(listing) => {
+                let nodes = listing.entries.into_iter().map(explorer_node).collect();
+                self.tree.explorer.merge_roots(nodes);
+                self.tree.error = None;
+            }
+            Err(error) => {
+                self.tree.explorer.set_nodes(Vec::new());
+                self.tree.error = Some(error.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Expand a directory, loading its children through the active backend.
+    pub(super) fn toggle_dir(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(node) = self.tree.explorer.find(path) else {
             return;
         };
         let expanded = node.expanded;
         let loaded = node.loaded;
         if expanded {
-            self.remote_tree.explorer.set_expanded(path, false);
+            self.tree.explorer.set_expanded(path, false);
             cx.notify();
             return;
         }
         if loaded {
-            self.remote_tree.explorer.set_expanded(path, true);
+            self.tree.explorer.set_expanded(path, true);
             cx.notify();
             return;
         }
 
-        let Some(fs) = self.active_remote() else {
+        let Some(service) = self.files_service() else {
             return;
         };
-        let show_hidden = self.remote_tree.explorer.show_hidden();
-        let generation = self.remote_tree.generation;
-        let path_owned = path.to_string();
+        let show_hidden = self.tree.explorer.show_hidden();
+        let generation = self.tree.generation;
         let path_for_update = path.to_string();
-        let (tx, rx) = async_channel::bounded(1);
-        runtime::runtime().spawn(async move {
-            let result = fs.list(&path_owned, show_hidden).await;
-            let _ = tx.send(result).await;
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.remote_tree.generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(listing) => {
-                        let children = listing
-                            .entries
-                            .into_iter()
-                            .map(remote_explorer_node)
-                            .collect();
-                        this.remote_tree
-                            .explorer
-                            .set_children(&path_for_update, children);
-                        this.remote_tree.error = None;
-                    }
-                    Err(error) => {
-                        let message = error.to_string();
-                        this.remote_tree
-                            .explorer
-                            .set_error(&path_for_update, message.clone());
-                        this.remote_tree.error = Some(message);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        match service.list(path, show_hidden) {
+            FsReply::Ready(result) => {
+                self.apply_directory_listing(result, &path_for_update, generation, cx);
+            }
+            FsReply::Pending(rx) => {
+                cx.spawn(async move |this, cx| {
+                    let Ok(result) = rx.recv().await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.apply_directory_listing(result, &path_for_update, generation, cx);
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_directory_listing(
+        &mut self,
+        result: Result<Listing, FsError>,
+        path: &str,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tree.generation != generation {
+            return;
+        }
+        match result {
+            Ok(listing) => {
+                let children = listing.entries.into_iter().map(explorer_node).collect();
+                self.tree.explorer.set_children(path, children);
+                self.tree.error = None;
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.tree.explorer.set_error(path, message.clone());
+                self.tree.error = Some(message);
+            }
+        }
+        cx.notify();
     }
 
     pub(super) fn upload_remote_file(&mut self, cx: &mut Context<Self>) {
@@ -237,7 +241,7 @@ impl CobDeckApp {
             return;
         };
         let selected = self
-            .remote_tree
+            .tree
             .selected_path()
             .map(str::to_string)
             .unwrap_or_default();
@@ -298,10 +302,10 @@ impl CobDeckApp {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(()) => {
-                        this.refresh_remote_dir(&directory, cx);
-                        this.remote_tree.explorer.select_only(&target);
+                        this.refresh_tree_dir(&directory, cx);
+                        this.tree.explorer.select_only(&target);
                     }
-                    Err(error) => this.remote_tree.error = Some(error),
+                    Err(error) => this.tree.error = Some(error),
                 }
                 cx.notify();
             });
@@ -315,7 +319,7 @@ impl CobDeckApp {
         }
         if let Some(fs) = self.active_remote() {
             let selected = self
-                .remote_tree
+                .tree
                 .selected_path()
                 .map(str::to_string)
                 .unwrap_or_default();
@@ -366,10 +370,8 @@ impl CobDeckApp {
                 };
                 let _ = this.update(cx, |this, cx| {
                     match result {
-                        Ok(()) => this.refresh_remote_dir(&directory_for_ui, cx),
-                        Err(path) => {
-                            this.remote_tree.error = Some(format!("upload failed: {path}"))
-                        }
+                        Ok(()) => this.refresh_tree_dir(&directory_for_ui, cx),
+                        Err(path) => this.tree.error = Some(format!("upload failed: {path}")),
                     }
                     cx.notify();
                 });
@@ -416,10 +418,10 @@ impl CobDeckApp {
                     operations: undo_operations,
                 });
             }
-            self.reload_tree();
+            self.reload_tree(cx);
         }
         if let Some(error) = error {
-            self.file_tree.error = Some(error);
+            self.tree.error = Some(error);
         }
         cx.notify();
     }
@@ -428,7 +430,7 @@ impl CobDeckApp {
         let Some(fs) = self.active_remote() else {
             return;
         };
-        let Some(path) = self.remote_tree.selected_path().map(str::to_string) else {
+        let Some(path) = self.tree.selected_path().map(str::to_string) else {
             return;
         };
         if self.remote_is_dir(&path) {
@@ -440,8 +442,7 @@ impl CobDeckApp {
         let name = path.rsplit('/').next().unwrap_or("download").to_string();
         let target = root.join(&name);
         if target.exists() {
-            self.remote_tree.error =
-                Some(format!("local target already exists: {}", target.display()));
+            self.tree.error = Some(format!("local target already exists: {}", target.display()));
             return;
         }
         let path_for_task = path.clone();
@@ -465,111 +466,15 @@ impl CobDeckApp {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(()) => {
-                        this.remote_tree.explorer.select_only(&path);
-                        this.remote_tree.error = None;
+                        this.tree.explorer.select_only(&path);
+                        this.tree.error = None;
                     }
-                    Err(error) => this.remote_tree.error = Some(error),
+                    Err(error) => this.tree.error = Some(error),
                 }
                 cx.notify();
             });
         })
         .detach();
-    }
-
-    pub(super) fn open_remote_path(
-        &mut self,
-        path: &str,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // Re-clicking the file that is already active is not a jump.
-        if self.active_file().map(|file| file.path.as_str()) != Some(path) {
-            self.remember_position(&NavPosition {
-                path: path.to_string(),
-                line: 0,
-                column: 0,
-            });
-        }
-        self.open_remote_at(path, None, 0, cx);
-    }
-
-    pub(super) fn open_remote_at(
-        &mut self,
-        path: &str,
-        line: Option<usize>,
-        column: usize,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(index) = self.editors.iter().position(|file| file.path == path) {
-            self.active_editor = index;
-            self.focus_editor_pending = true;
-            if let Some(file) = self.active_file_mut() {
-                if let Some(line) = line {
-                    file.cursor = line_column_offset(&file.text, line.saturating_sub(1), column);
-                    self.reveal_editor_cursor();
-                }
-            }
-            cx.notify();
-            return;
-        }
-        let Some(fs) = self.active_remote() else {
-            return;
-        };
-        let fs_for_open = fs.clone();
-        let path_owned = path.to_string();
-        let (tx, rx) = async_channel::bounded(1);
-        runtime::runtime().spawn(async move {
-            let result = fs.read_file(&path_owned).await;
-            let _ = tx.send(result).await;
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(content) => {
-                        let mut file = OpenFile::from_remote(content, fs_for_open);
-                        if let Some(line) = line {
-                            file.cursor =
-                                line_column_offset(&file.text, line.saturating_sub(1), column);
-                        }
-                        let reveal = this.settings.explorer.auto_reveal;
-                        let preview = this.settings.editor.preview_tabs;
-                        let path = file.path.clone();
-                        this.set_active_file(file, preview, cx);
-                        if reveal {
-                            this.remote_tree.explorer.reveal(&path);
-                        }
-                        this.reveal_editor_cursor();
-                        this.focus_editor_pending = true;
-                    }
-                    Err(error) => this.remote_tree.error = Some(error.to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn reload_tree(&mut self) {
-        let Some(fs) = self.fs.as_ref() else {
-            self.file_tree.explorer.set_nodes(Vec::new());
-            self.file_tree.error = Some("No workspace root available.".to_string());
-            return;
-        };
-        let show_hidden = self.file_tree.explorer.show_hidden();
-        match fs.list("", show_hidden) {
-            Ok(listing) => {
-                let nodes = listing.entries.into_iter().map(explorer_node).collect();
-                self.file_tree.explorer.merge_roots(nodes);
-                self.file_tree.error = None;
-            }
-            Err(error) => {
-                self.file_tree.explorer.set_nodes(Vec::new());
-                self.file_tree.error = Some(error.to_string());
-            }
-        }
     }
 
     /// Load and expand every ancestor of `path`, then select it. Missing
@@ -579,7 +484,7 @@ impl CobDeckApp {
         let Some(fs) = self.fs.as_ref() else {
             return;
         };
-        let show_hidden = self.file_tree.explorer.show_hidden();
+        let show_hidden = self.tree.explorer.show_hidden();
         let parts: Vec<&str> = path.split('/').collect();
         let mut parent = String::new();
         for part in parts.iter().take(parts.len().saturating_sub(1)) {
@@ -588,62 +493,25 @@ impl CobDeckApp {
             }
             parent.push_str(part);
             let loaded = self
-                .file_tree
+                .tree
                 .explorer
                 .find(&parent)
                 .is_some_and(|node| node.loaded);
             if !loaded && let Ok(listing) = fs.list(&parent, show_hidden) {
                 let children = listing.entries.into_iter().map(explorer_node).collect();
-                self.file_tree.explorer.set_children(&parent, children);
+                self.tree.explorer.set_children(&parent, children);
             }
-            self.file_tree.explorer.set_expanded(&parent, true);
+            self.tree.explorer.set_expanded(&parent, true);
         }
-        if self.file_tree.explorer.reveal(path) {
-            self.file_tree.error = None;
-        }
-    }
-
-    pub(super) fn toggle_dir(&mut self, path: &str) {
-        let Some(fs) = self.fs.as_ref() else {
-            return;
-        };
-        let show_hidden = self.file_tree.explorer.show_hidden();
-        let Some(node) = self.file_tree.explorer.find(path) else {
-            return;
-        };
-        let expanded = node.expanded;
-        let loaded = node.loaded;
-        if expanded {
-            self.file_tree.explorer.set_expanded(path, false);
-            return;
-        }
-
-        if !loaded {
-            match fs.list(path, show_hidden) {
-                Ok(listing) => {
-                    let children = listing.entries.into_iter().map(explorer_node).collect();
-                    self.file_tree.explorer.set_children(path, children);
-                    self.file_tree.error = None;
-                }
-                Err(error) => {
-                    let message = error.to_string();
-                    self.file_tree.explorer.set_error(path, message.clone());
-                    self.file_tree.error = Some(message);
-                }
-            }
-        } else {
-            self.file_tree.explorer.set_expanded(path, true);
+        if self.tree.explorer.reveal(path) {
+            self.tree.error = None;
         }
     }
 
     /// Expand or collapse the nested group of a file row. Nesting-disabled
     /// trees have no groups, so the model silently ignores the request.
-    pub(super) fn toggle_nested_row(&mut self, path: &str, remote: bool) {
-        if remote {
-            self.remote_tree.explorer.toggle_nested(path);
-        } else {
-            self.file_tree.explorer.toggle_nested(path);
-        }
+    pub(super) fn toggle_nested_row(&mut self, path: &str, _remote: bool) {
+        self.tree.explorer.toggle_nested(path);
     }
 
     pub(super) fn start_files_watcher(&mut self, cx: &mut Context<Self>) {
@@ -741,10 +609,10 @@ impl CobDeckApp {
         }
 
         if refresh_root {
-            self.reload_tree();
+            self.reload_tree(cx);
         }
         for dir in dirs {
-            self.refresh_tree_dir(&dir);
+            self.refresh_tree_dir(&dir, cx);
         }
         self.handle_external_file_changes(&relatives, cx);
         if git_relevant {
@@ -837,30 +705,59 @@ impl CobDeckApp {
         cx.notify();
     }
 
-    pub(super) fn refresh_tree_dir(&mut self, dir: &str) {
-        let Some(fs) = self.fs.as_ref() else {
+    pub(super) fn refresh_tree_dir(&mut self, dir: &str, cx: &mut Context<Self>) {
+        if dir.is_empty() {
+            self.reload_tree(cx);
             return;
-        };
-        let show_hidden = self.file_tree.explorer.show_hidden();
-        let loaded = self
-            .file_tree
-            .explorer
-            .find(dir)
-            .is_some_and(|node| node.loaded);
+        }
+        let loaded = self.tree.explorer.find(dir).is_some_and(|node| node.loaded);
         if !loaded {
             return;
         }
-
-        match fs.list(dir, show_hidden) {
-            Ok(listing) => {
-                let children = listing.entries.into_iter().map(explorer_node).collect();
-                self.file_tree.explorer.merge_children(dir, children);
-                self.file_tree.error = None;
-            }
-            Err(error) => {
-                self.file_tree.explorer.set_error(dir, error.to_string());
+        let Some(service) = self.files_service() else {
+            return;
+        };
+        let show_hidden = self.tree.explorer.show_hidden();
+        let generation = self.tree.generation;
+        let dir = dir.to_string();
+        match service.list(&dir, show_hidden) {
+            FsReply::Ready(result) => self.apply_dir_refresh(result, &dir, generation, cx),
+            FsReply::Pending(rx) => {
+                cx.spawn(async move |this, cx| {
+                    let Ok(result) = rx.recv().await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.apply_dir_refresh(result, &dir, generation, cx);
+                    });
+                })
+                .detach();
             }
         }
+    }
+
+    fn apply_dir_refresh(
+        &mut self,
+        result: Result<Listing, FsError>,
+        dir: &str,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tree.generation != generation {
+            return;
+        }
+        match result {
+            Ok(listing) => {
+                let children = listing.entries.into_iter().map(explorer_node).collect();
+                self.tree.explorer.merge_children(dir, children);
+                self.tree.explorer.set_expanded(dir, true);
+                self.tree.error = None;
+            }
+            Err(error) => {
+                self.tree.explorer.set_error(dir, error.to_string());
+            }
+        }
+        cx.notify();
     }
 
     /// Mirror a local FILES copy into the OS clipboard as `CF_HDROP` so the
@@ -932,7 +829,7 @@ impl CobDeckApp {
         let is_dir = if remote {
             self.remote_is_dir(path)
         } else {
-            self.file_tree
+            self.tree
                 .explorer
                 .find(path)
                 .is_some_and(ExplorerNode::is_dir)
@@ -980,11 +877,7 @@ impl CobDeckApp {
                 .find(&target_dir)
                 .is_some_and(|node| node.expanded)
         {
-            if remote {
-                self.toggle_remote_dir(&target_dir, cx);
-            } else {
-                self.toggle_dir(&target_dir);
-            }
+            self.toggle_dir(&target_dir, cx);
         }
 
         let target = (!target_dir.is_empty()).then_some(target_dir);
@@ -1077,22 +970,22 @@ impl CobDeckApp {
                 operations: undo_operations,
             });
         }
-        self.reload_tree();
+        self.reload_tree(cx);
         if !pending.target_dir.is_empty() {
-            self.refresh_tree_dir(&pending.target_dir);
+            self.refresh_tree_dir(&pending.target_dir, cx);
         }
         for dir in source_dirs {
             if !dir.is_empty() {
-                self.refresh_tree_dir(&dir);
+                self.refresh_tree_dir(&dir, cx);
             }
         }
         if let Some(first) = destinations.first() {
-            self.file_tree.explorer.select_only(first);
+            self.tree.explorer.select_only(first);
         }
         if pending.clear_cut && pending.clipboard.cut && error.is_none() {
             self.file_clipboard = None;
         }
-        self.file_tree.error = error;
+        self.tree.error = error;
         self.schedule_git_refresh(cx);
         cx.notify();
     }
@@ -1210,18 +1103,18 @@ impl CobDeckApp {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                this.refresh_remote_dir(&target_for_ui, cx);
+                this.refresh_tree_dir(&target_for_ui, cx);
                 for dir in source_dirs {
                     if !dir.is_empty() && dir != target_for_ui {
-                        this.refresh_remote_dir(&dir, cx);
+                        this.refresh_tree_dir(&dir, cx);
                     }
                 }
-                this.remote_tree.error = error.clone();
+                this.tree.error = error.clone();
                 if clear_cut && clipboard.cut && error.is_none() {
                     this.file_clipboard = None;
                 }
                 if let Some(first) = destinations.first() {
-                    this.remote_tree.explorer.select_only(first);
+                    this.tree.explorer.select_only(first);
                 }
                 cx.notify();
             });
@@ -1331,22 +1224,22 @@ impl CobDeckApp {
                 operations: undo_operations,
             });
         }
-        self.reload_tree();
+        self.reload_tree(cx);
         if !target_dir.is_empty() {
-            self.refresh_tree_dir(&target_dir);
+            self.refresh_tree_dir(&target_dir, cx);
         }
         for dir in source_dirs {
             if !dir.is_empty() {
-                self.refresh_tree_dir(&dir);
+                self.refresh_tree_dir(&dir, cx);
             }
         }
         if let Some(first) = destinations.first() {
-            self.file_tree.explorer.select_only(first);
+            self.tree.explorer.select_only(first);
         }
         if clear_cut && clipboard.cut && error.is_none() {
             self.file_clipboard = None;
         }
-        self.file_tree.error = error;
+        self.tree.error = error;
         cx.notify();
     }
 
@@ -1461,18 +1354,18 @@ impl CobDeckApp {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
-                this.refresh_remote_dir(&target_for_ui, cx);
+                this.refresh_tree_dir(&target_for_ui, cx);
                 for dir in source_dirs {
                     if !dir.is_empty() && dir != target_for_ui {
-                        this.refresh_remote_dir(&dir, cx);
+                        this.refresh_tree_dir(&dir, cx);
                     }
                 }
-                this.remote_tree.error = error.clone();
+                this.tree.error = error.clone();
                 if clear_cut && clipboard_for_ui.cut && error.is_none() {
                     this.file_clipboard = None;
                 }
                 if let Some(first) = destinations.first() {
-                    this.remote_tree.explorer.select_only(first);
+                    this.tree.explorer.select_only(first);
                 }
                 cx.notify();
             });
@@ -1480,53 +1373,12 @@ impl CobDeckApp {
         .detach();
     }
 
-    pub(super) fn open_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let target = NavPosition {
-            path: path.to_string(),
-            line: 0,
-            column: 0,
-        };
-        // Clicking a file that is already open should focus its tab, not
-        // reload it from disk and throw away edits that have not been saved.
-        if let Some(index) = self.editors.iter().position(|file| file.path == path) {
-            // Re-clicking the file that is already active is not a jump.
-            if index != self.active_editor {
-                self.remember_position(&target);
-            }
-            self.active_editor = index;
-            self.focus_editor_pending = true;
-            if self.settings.explorer.auto_reveal {
-                self.reveal_local_path(path);
-            }
-            window.activate_window();
-            cx.notify();
-            return;
-        }
-        let Some(fs) = self.fs.as_ref() else {
-            return;
-        };
-        let content = match fs.read_file(path) {
-            Ok(content) => content,
-            Err(error) => {
-                self.file_tree.error = Some(error.to_string());
-                cx.notify();
-                return;
-            }
-        };
-        self.remember_position(&target);
-        let preview = self.settings.editor.preview_tabs;
-        self.set_active_file(OpenFile::from_content(content), preview, cx);
-        if self.settings.explorer.auto_reveal {
-            self.reveal_local_path(path);
-        }
-        window.activate_window();
-        self.focus_editor_pending = true;
-        cx.notify();
-    }
-
     pub(super) fn open_file_delete_dialog(&mut self, path: String, cx: &mut Context<Self>) {
-        let remote = self.active_remote().is_some();
-        let recyclable = !remote && self.fs.as_ref().is_some_and(|fs| fs.can_recycle());
+        let Some(service) = self.files_service() else {
+            return;
+        };
+        let remote = service.is_remote();
+        let recyclable = service.can_recycle();
         self.file_dialog = Some(FileDialog {
             path,
             remote,
@@ -1543,7 +1395,7 @@ impl CobDeckApp {
     }
 
     pub(super) fn remote_is_dir(&self, path: &str) -> bool {
-        self.remote_tree
+        self.tree
             .explorer
             .find(path)
             .is_some_and(ExplorerNode::is_dir)
@@ -1566,7 +1418,7 @@ impl CobDeckApp {
         } else if remote {
             self.remote_is_dir(&selected)
         } else {
-            self.file_tree
+            self.tree
                 .explorer
                 .find(&selected)
                 .is_some_and(ExplorerNode::is_dir)
@@ -1582,11 +1434,7 @@ impl CobDeckApp {
                 .find(&selected)
                 .is_some_and(|node| node.expanded)
         {
-            if remote {
-                self.toggle_remote_dir(&selected, cx);
-            } else {
-                self.toggle_dir(&selected);
-            }
+            self.toggle_dir(&selected, cx);
         }
 
         let placeholder = if directory {
@@ -1614,9 +1462,9 @@ impl CobDeckApp {
         });
         self.file_error = None;
         if remote {
-            self.remote_tree.error = None;
+            self.tree.error = None;
         } else {
-            self.file_tree.error = None;
+            self.tree.error = None;
         }
         cx.notify();
     }
@@ -1628,9 +1476,9 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         let selected = if remote {
-            self.remote_tree.selected_path()
+            self.tree.selected_path()
         } else {
-            self.file_tree.selected_path()
+            self.tree.selected_path()
         };
         let Some(path) = selected.map(str::to_string) else {
             return;
@@ -1658,26 +1506,26 @@ impl CobDeckApp {
         });
         self.file_error = None;
         if remote {
-            self.remote_tree.error = None;
+            self.tree.error = None;
         } else {
-            self.file_tree.error = None;
+            self.tree.error = None;
         }
         cx.notify();
     }
 
     pub(super) fn explorer_for(&self, remote: bool) -> &ExplorerState {
         if remote {
-            &self.remote_tree.explorer
+            &self.tree.explorer
         } else {
-            &self.file_tree.explorer
+            &self.tree.explorer
         }
     }
 
     pub(super) fn explorer_mut(&mut self, remote: bool) -> &mut ExplorerState {
         if remote {
-            &mut self.remote_tree.explorer
+            &mut self.tree.explorer
         } else {
-            &mut self.file_tree.explorer
+            &mut self.tree.explorer
         }
     }
 
@@ -1691,9 +1539,9 @@ impl CobDeckApp {
             edit.busy = false;
         }
         if remote {
-            self.remote_tree.error = Some(message);
+            self.tree.error = Some(message);
         } else {
-            self.file_tree.error = Some(message);
+            self.tree.error = Some(message);
         }
         cx.notify();
     }
@@ -1784,13 +1632,13 @@ impl CobDeckApp {
             .as_ref()
             .is_some_and(|edit| edit.remote)
         {
-            self.remote_tree.error = None;
+            self.tree.error = None;
         } else {
-            self.file_tree.error = None;
+            self.tree.error = None;
         }
     }
 
-    pub(super) fn commit_inline_file_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn commit_inline_file_edit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(edit) = self.inline_file_edit.as_ref() else {
             return;
         };
@@ -1829,114 +1677,90 @@ impl CobDeckApp {
             edit.busy = true;
         }
 
-        if remote {
-            let Some(fs) = self.active_remote() else {
-                self.set_inline_file_error(
-                    self.tr("Remote workspace is not connected.", "远程工作区未连接。"),
-                    cx,
-                );
-                return;
-            };
-            let action_for_task = action.clone();
-            let path_for_task = path.clone();
-            let (tx, rx) = async_channel::bounded(1);
-            runtime::runtime().spawn(async move {
-                let result = match action_for_task {
-                    // `create_file` refuses an existing name; `write_file`
-                    // would silently truncate it.
-                    InlineFileAction::NewFile => fs
-                        .create_file(&path_for_task)
-                        .await
-                        .map_err(|error| error.to_string()),
-                    InlineFileAction::NewDir => fs
-                        .create_dir(&path_for_task)
-                        .await
-                        .map_err(|error| error.to_string()),
-                    InlineFileAction::Rename { path: from } => fs
-                        .rename(&from, &path_for_task)
-                        .await
-                        .map_err(|error| error.to_string()),
-                };
-                let _ = tx.send(result).await;
-            });
-            cx.spawn(async move |this, cx| {
-                let Ok(result) = rx.recv().await else {
-                    return;
-                };
-                let _ = this.update(cx, |this, cx| {
-                    let matches_edit = this.inline_file_edit.as_ref().is_some_and(|edit| {
-                        edit.generation == generation
-                            && edit.remote
-                            && edit.action == action
-                            && edit.parent == parent
-                    });
-                    if !matches_edit {
+        let Some(service) = self.files_service() else {
+            self.set_inline_file_error(
+                self.tr("No workspace root available.", "没有可用的工作区根目录。"),
+                cx,
+            );
+            return;
+        };
+        let reply = match &action {
+            // `create_file` refuses an existing name; `write_file` would
+            // silently truncate it.
+            InlineFileAction::NewFile => service.create_file(&path),
+            InlineFileAction::NewDir => service.create_dir(&path),
+            InlineFileAction::Rename { path: from } => service.rename(from, &path),
+        };
+        match reply {
+            FsReply::Ready(result) => {
+                self.apply_inline_file_result(remote, generation, action, parent, path, result, cx);
+            }
+            FsReply::Pending(rx) => {
+                cx.spawn(async move |this, cx| {
+                    let Ok(result) = rx.recv().await else {
                         return;
-                    }
-                    match result {
-                        Ok(()) => {
-                            this.inline_file_edit = None;
-                            this.remote_tree.error = None;
-                            if let InlineFileAction::Rename { path: from } = &action {
-                                this.rename_open_editor(from, &path);
-                            }
-                            this.refresh_remote_dir(&parent, cx);
-                            this.remote_tree.explorer.select_only(&path);
-                            if matches!(action, InlineFileAction::NewFile) {
-                                this.open_remote_at(&path, None, 0, cx);
-                            }
-                            cx.notify();
-                        }
-                        Err(error) => this.set_inline_file_error(error, cx),
-                    }
-                });
-            })
-            .detach();
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.apply_inline_file_result(
+                            remote, generation, action, parent, path, result, cx,
+                        );
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_inline_file_result(
+        &mut self,
+        remote: bool,
+        generation: u64,
+        action: InlineFileAction,
+        parent: String,
+        path: String,
+        result: Result<(), FsError>,
+        cx: &mut Context<Self>,
+    ) {
+        let matches_edit = self.inline_file_edit.as_ref().is_some_and(|edit| {
+            edit.generation == generation
+                && edit.remote == remote
+                && edit.action == action
+                && edit.parent == parent
+        });
+        if !matches_edit {
             return;
         }
-
-        let result = {
-            let Some(fs) = self.fs.as_ref() else {
-                self.set_inline_file_error(
-                    self.tr("No workspace root available.", "没有可用的工作区根目录。"),
-                    cx,
-                );
-                return;
-            };
-            match &action {
-                InlineFileAction::NewFile => fs.create_file(&path).map(|_| ()),
-                InlineFileAction::NewDir => fs.create_dir(&path).map(|_| ()),
-                InlineFileAction::Rename { path: from } => fs.rename(from, &path),
-            }
-            .map_err(|error| error.to_string())
-        };
-
         match result {
             Ok(()) => {
                 self.inline_file_edit = None;
-                self.file_tree.error = None;
-                self.file_undo.push(match &action {
-                    InlineFileAction::NewFile | InlineFileAction::NewDir => {
-                        FileUndo::Created { path: path.clone() }
-                    }
-                    InlineFileAction::Rename { path: from } => FileUndo::Renamed {
-                        from: from.clone(),
-                        to: path.clone(),
-                    },
-                });
+                self.tree.error = None;
+                if !remote {
+                    self.file_undo.push(match &action {
+                        InlineFileAction::NewFile | InlineFileAction::NewDir => {
+                            FileUndo::Created { path: path.clone() }
+                        }
+                        InlineFileAction::Rename { path: from } => FileUndo::Renamed {
+                            from: from.clone(),
+                            to: path.clone(),
+                        },
+                    });
+                }
                 if let InlineFileAction::Rename { path: from } = &action {
                     self.rename_open_editor(from, &path);
                 }
-                self.refresh_local_inline_parent(&parent);
-                self.file_tree.explorer.select_only(&path);
+                self.refresh_tree_dir(&parent, cx);
+                self.tree.explorer.select_only(&path);
                 if matches!(action, InlineFileAction::NewFile) {
-                    self.open_path(&path, window, cx);
+                    self.open_in_active_pane(&path, None, 0, cx);
                 }
                 self.schedule_git_refresh(cx);
                 cx.notify();
             }
-            Err(error) => self.set_inline_file_error(error, cx),
+            Err(error) => self.set_inline_file_error(error.to_string(), cx),
         }
+        // Opening the new file does not touch the OS window: the user is
+        // already typing in it, and an async SFTP completion has no `Window`.
     }
 
     pub(super) fn rename_open_editor(&mut self, from: &str, to: &str) {
@@ -1987,74 +1811,22 @@ impl CobDeckApp {
         }
     }
 
-    pub(super) fn refresh_local_inline_parent(&mut self, parent: &str) {
+    pub(super) fn refresh_local_inline_parent(&mut self, parent: &str, cx: &mut Context<Self>) {
         if parent.is_empty() {
-            self.reload_tree();
+            self.reload_tree(cx);
             return;
         }
         let loaded = self
-            .file_tree
+            .tree
             .explorer
             .find(parent)
             .is_some_and(|node| node.loaded);
         if loaded {
-            self.refresh_tree_dir(parent);
-            self.file_tree.explorer.set_expanded(parent, true);
+            self.refresh_tree_dir(parent, cx);
+            self.tree.explorer.set_expanded(parent, true);
         } else {
-            self.reload_tree();
+            self.reload_tree(cx);
         }
-    }
-
-    pub(super) fn refresh_remote_dir(&mut self, dir: &str, cx: &mut Context<Self>) {
-        let Some(fs) = self.active_remote() else {
-            return;
-        };
-        let show_hidden = self.remote_tree.explorer.show_hidden();
-        let generation = self.remote_tree.generation;
-        let dir = dir.to_string();
-        let dir_for_task = dir.clone();
-        let (tx, rx) = async_channel::bounded(1);
-        runtime::runtime().spawn(async move {
-            let result = fs.list(&dir_for_task, show_hidden).await;
-            let _ = tx.send(result).await;
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.remote_tree.generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(listing) => {
-                        let children = listing
-                            .entries
-                            .into_iter()
-                            .map(remote_explorer_node)
-                            .collect();
-                        if dir.is_empty() {
-                            this.remote_tree.explorer.merge_roots(children);
-                        } else {
-                            this.remote_tree.explorer.merge_children(&dir, children);
-                            this.remote_tree.explorer.set_expanded(&dir, true);
-                        }
-                        this.remote_tree.error = None;
-                    }
-                    Err(error) => {
-                        let message = error.to_string();
-                        if dir.is_empty() {
-                            this.remote_tree.error = Some(message);
-                        } else {
-                            this.remote_tree.explorer.set_error(&dir, message.clone());
-                            this.remote_tree.error = Some(message);
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     /// Drop file-operation state that belongs to the workspace being left.
@@ -2096,28 +1868,32 @@ impl CobDeckApp {
         let Some(undo) = self.file_undo.pop() else {
             return;
         };
-        match self.apply_file_undo(undo) {
+        match self.apply_file_undo(undo, cx) {
             Ok(selection) => {
                 if let Some(path) = selection {
-                    self.file_tree.explorer.select_only(&path);
+                    self.tree.explorer.select_only(&path);
                 }
-                self.file_tree.error = None;
+                self.tree.error = None;
                 self.schedule_git_refresh(cx);
                 cx.notify();
             }
             Err(error) => {
-                self.file_tree.error = Some(error);
+                self.tree.error = Some(error);
                 cx.notify();
             }
         }
     }
 
-    pub(super) fn apply_file_undo(&mut self, undo: FileUndo) -> Result<Option<String>, String> {
+    pub(super) fn apply_file_undo(
+        &mut self,
+        undo: FileUndo,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<String>, String> {
         match undo {
             FileUndo::Batch { operations } => {
                 let mut selection = None;
                 for operation in operations.into_iter().rev() {
-                    selection = self.apply_file_undo(operation)?;
+                    selection = self.apply_file_undo(operation, cx)?;
                 }
                 Ok(selection)
             }
@@ -2128,7 +1904,7 @@ impl CobDeckApp {
                     .map_err(|error| error.to_string())?;
                 self.forget_editors_under(&path);
                 let parent = parent_path(&path);
-                self.refresh_local_inline_parent(&parent);
+                self.refresh_local_inline_parent(&parent, cx);
                 Ok((!parent.is_empty()).then_some(parent))
             }
             FileUndo::Renamed { from, to } | FileUndo::Moved { from, to } => {
@@ -2138,9 +1914,9 @@ impl CobDeckApp {
                 self.rename_open_editor(&to, &from);
                 let from_parent = parent_path(&from);
                 let to_parent = parent_path(&to);
-                self.refresh_local_inline_parent(&from_parent);
+                self.refresh_local_inline_parent(&from_parent, cx);
                 if to_parent != from_parent {
-                    self.refresh_local_inline_parent(&to_parent);
+                    self.refresh_local_inline_parent(&to_parent, cx);
                 }
                 Ok(Some(from))
             }
@@ -2150,7 +1926,7 @@ impl CobDeckApp {
                 fs.restore_from_trash(&path)
                     .map_err(|error| error.to_string())?;
                 let parent = parent_path(&path);
-                self.refresh_local_inline_parent(&parent);
+                self.refresh_local_inline_parent(&parent, cx);
                 Ok(Some(path))
             }
         }
@@ -2183,7 +1959,6 @@ impl CobDeckApp {
             return;
         }
         let path = dialog.path.clone();
-        let remote = dialog.remote;
         let parent = parent_path(&path);
         let dirty = self.dirty_editors_under(&path);
         if !dirty.is_empty() {
@@ -2200,131 +1975,78 @@ impl CobDeckApp {
             return;
         }
 
-        if remote {
-            let Some(fs) = self.active_remote() else {
-                return;
-            };
-            if let Some(dialog) = self.file_dialog.as_mut() {
-                dialog.busy = true;
-            }
-            let path_for_task = path.clone();
-            let path_for_ui = path.clone();
-            let parent_for_ui = parent.clone();
-            let (tx, rx) = async_channel::bounded(1);
-            runtime::runtime().spawn(async move {
-                let result = match fs.delete_file(&path_for_task).await {
-                    Ok(()) => Ok(()),
-                    Err(_) => fs
-                        .delete_dir(&path_for_task)
-                        .await
-                        .map_err(|error| error.to_string()),
-                };
-                let _ = tx.send(result).await;
-            });
-            cx.spawn(async move |this, cx| {
-                let Ok(result) = rx.recv().await else {
-                    return;
-                };
-                let _ = this.update(cx, |this, cx| {
-                    let dialog_matches = this
-                        .file_dialog
-                        .as_ref()
-                        .is_some_and(|dialog| dialog.path == path_for_ui);
-                    match result {
-                        Ok(()) => {
-                            this.editors
-                                .retain(|editor| !path_is_under(&editor.path, &path_for_ui));
-                            this.active_editor =
-                                this.active_editor.min(this.editors.len().saturating_sub(1));
-                            if dialog_matches {
-                                this.file_dialog = None;
-                                this.file_error = None;
-                            }
-                            this.refresh_remote_dir(&parent_for_ui, cx);
-                            if !parent_for_ui.is_empty() {
-                                this.remote_tree.explorer.select_only(&parent_for_ui);
-                            }
-                            cx.notify();
-                        }
-                        Err(error) => {
-                            if dialog_matches {
-                                if let Some(dialog) = this.file_dialog.as_mut() {
-                                    dialog.busy = false;
-                                }
-                                this.file_error = Some(error);
-                            }
-                            cx.notify();
-                        }
-                    }
-                });
-            })
-            .detach();
-            return;
-        }
-
-        let Some(fs) = self.fs.clone() else {
+        let Some(service) = self.files_service() else {
             return;
         };
         if let Some(dialog) = self.file_dialog.as_mut() {
             dialog.busy = true;
         }
-        // The delete goes through the shell and can block on a slow or locked
-        // volume, so it runs on a worker thread and the modal stays responsive.
-        let path_for_task = path.clone();
-        let (tx, rx) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            let _ = tx.send_blocking(fs.delete_to_trash(&path_for_task));
-        });
         let path_for_ui = path.clone();
         let parent_for_ui = parent.clone();
-        cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                let dialog_matches = this
-                    .file_dialog
-                    .as_ref()
-                    .is_some_and(|dialog| dialog.path == path_for_ui);
-                match result {
-                    Ok(outcome) => {
-                        this.forget_editors_under(&path_for_ui);
-                        // Only a real trash entry can be restored, so a host
-                        // that permanently deletes must not offer an undo.
-                        if outcome == DeleteOutcome::Recycled {
-                            this.file_undo.push(FileUndo::Trashed {
-                                path: path_for_ui.clone(),
-                            });
-                        }
-                        if dialog_matches {
-                            this.file_dialog = None;
-                            this.file_error = None;
-                        }
-                        this.refresh_local_inline_parent(&parent_for_ui);
-                        if !parent_for_ui.is_empty() {
-                            this.file_tree.explorer.select_only(&parent_for_ui);
-                        }
-                        this.schedule_git_refresh(cx);
-                        cx.notify();
-                    }
-                    Err(error) => {
-                        if dialog_matches {
-                            if let Some(dialog) = this.file_dialog.as_mut() {
-                                dialog.busy = false;
-                            }
-                            this.file_error = Some(error.to_string());
-                        }
-                        cx.notify();
-                    }
+        match service.delete(&path, true, true) {
+            FsReply::Ready(result) => {
+                self.finish_delete(&path_for_ui, &parent_for_ui, result, cx);
+            }
+            FsReply::Pending(rx) => {
+                cx.spawn(async move |this, cx| {
+                    let Ok(result) = rx.recv().await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.finish_delete(&path_for_ui, &parent_for_ui, result, cx);
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn finish_delete(
+        &mut self,
+        path: &str,
+        parent: &str,
+        result: Result<DeleteOutcome, FsError>,
+        cx: &mut Context<Self>,
+    ) {
+        let dialog_matches = self
+            .file_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.path == path);
+        match result {
+            Ok(outcome) => {
+                self.forget_editors_under(path);
+                // Only a real trash entry can be restored, so a host that
+                // permanently deletes must not offer an undo.
+                if outcome == DeleteOutcome::Recycled {
+                    self.file_undo.push(FileUndo::Trashed {
+                        path: path.to_string(),
+                    });
                 }
-            });
-        })
-        .detach();
+                if dialog_matches {
+                    self.file_dialog = None;
+                    self.file_error = None;
+                }
+                self.refresh_tree_dir(parent, cx);
+                if !parent.is_empty() {
+                    self.tree.explorer.select_only(parent);
+                }
+                self.schedule_git_refresh(cx);
+            }
+            Err(error) => {
+                if dialog_matches {
+                    if let Some(dialog) = self.file_dialog.as_mut() {
+                        dialog.busy = false;
+                    }
+                    self.file_error = Some(error.to_string());
+                }
+            }
+        }
+        cx.notify();
     }
 
     pub(super) fn insert_selected_path(&mut self, cx: &mut Context<Self>) {
         if let Some(remote) = self.active_remote() {
-            if let Some(path) = self.remote_tree.selected_path().map(str::to_string) {
+            if let Some(path) = self.tree.selected_path().map(str::to_string) {
                 let text = format!(
                     "{}/{}",
                     remote.root().trim_end_matches('/'),
@@ -2342,7 +2064,7 @@ impl CobDeckApp {
                 return;
             }
         }
-        let Some(path) = self.file_tree.selected_path().map(str::to_string) else {
+        let Some(path) = self.tree.selected_path().map(str::to_string) else {
             return;
         };
         let Some(fs) = self.fs.as_ref() else {
@@ -2420,7 +2142,7 @@ impl CobDeckApp {
         );
         // One drag payload per frame, shared by every row that carries it.
         let drag_root = Rc::new(if remote {
-            self.remote_tree.root.clone().unwrap_or_default()
+            self.tree.root.clone().unwrap_or_default()
         } else {
             self.fs
                 .as_ref()
@@ -2516,9 +2238,9 @@ impl CobDeckApp {
         let rows = Rc::new(self.build_file_rows(remote));
         let count = rows.len();
         let scroll = if remote {
-            self.remote_tree_scroll.clone()
+            self.tree_scroll.clone()
         } else {
-            self.file_tree_scroll.clone()
+            self.tree_scroll.clone()
         };
         let processor = cx.processor(move |this, range: Range<usize>, _window, cx| {
             let mut items = Vec::with_capacity(range.len());
@@ -2795,15 +2517,9 @@ impl CobDeckApp {
                 } else {
                     this.explorer_mut(remote).select_only(&select_path);
                     if is_dir {
-                        if remote {
-                            this.toggle_remote_dir(&select_path, cx);
-                        } else {
-                            this.toggle_dir(&select_path);
-                        }
-                    } else if remote {
-                        this.open_remote_path(&select_path, window, cx);
+                        this.toggle_dir(&select_path, cx);
                     } else {
-                        this.open_path(&select_path, window, cx);
+                        this.open_at(&select_path, None, window, cx);
                     }
                 }
                 cx.notify();
@@ -3038,9 +2754,9 @@ impl CobDeckApp {
                             return;
                         }
                         if remote {
-                            this.reload_remote_tree(cx);
+                            this.reload_tree(cx);
                         } else {
-                            this.reload_tree();
+                            this.reload_tree(cx);
                             cx.notify();
                         }
                     }))
@@ -3049,40 +2765,50 @@ impl CobDeckApp {
             .into_any_element()
     }
 
-    pub(super) fn render_remote_files(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
-        let Some(fs) = self.active_remote_ref() else {
+    /// The FILES dock body. One render path for local and SSH; the rows come
+    /// from the shared tree and only the header labels the backend.
+    pub(super) fn render_files(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let Some(service) = self.files_service() else {
+            let message = if self.is_remote() {
+                self.tr("remote workspace is connecting…", "远程工作区连接中…")
+            } else {
+                self.tr("no workspace", "没有工作区")
+            };
             return div()
                 .flex_1()
                 .p_3()
                 .text_xs()
                 .text_color(rgba(theme::muted()))
-                .child(self.tr("remote workspace is connecting…", "远程工作区连接中…"))
+                .child(message)
                 .into_any_element();
         };
-        let root = fs.root().to_string();
+        let remote = service.is_remote();
+        let root = service.root_display();
         div()
             .flex_1()
             .overflow_hidden()
             .flex()
             .flex_col()
-            .child(self.files_header(true, &root, width, cx))
+            .child(self.files_header(remote, &root, width, cx))
             .child(
                 div()
+                    .id("file-tree-scroll")
                     .flex_1()
+                    .min_h(px(0.0))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
                     .track_focus(&self.files_focus)
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
                             if !this.finish_inline_file_edit(window, cx) {
                                 return;
                             }
                             this.open_context_menu(
                                 ContextMenuTarget::Files {
-                                    remote: true,
+                                    remote,
                                     target: None,
                                 },
                                 f32::from(event.position.x),
@@ -3092,8 +2818,8 @@ impl CobDeckApp {
                             );
                         }),
                     )
-                    .child(self.file_list_view(true, cx))
-                    .when(self.remote_tree.loading, |this| {
+                    .child(self.file_list_view(remote, cx))
+                    .when(self.tree.loading, |this| {
                         this.child(
                             div()
                                 .p_2()
@@ -3102,13 +2828,25 @@ impl CobDeckApp {
                                 .child(self.tr("loading…", "加载中…")),
                         )
                     })
-                    .when(self.remote_tree.error.is_some(), |this| {
+                    .when(
+                        self.tree.explorer.is_empty() && !self.tree.loading,
+                        |this| {
+                            this.child(
+                                div()
+                                    .p_3()
+                                    .text_xs()
+                                    .text_color(rgba(theme::faint()))
+                                    .child(self.tr("empty folder", "空目录")),
+                            )
+                        },
+                    )
+                    .when(self.tree.error.is_some(), |this| {
                         this.child(
                             div()
                                 .p_2()
                                 .text_xs()
                                 .text_color(rgba(theme::danger()))
-                                .child(self.remote_tree.error.clone().unwrap_or_default()),
+                                .child(self.tree.error.clone().unwrap_or_default()),
                         )
                     }),
             )
