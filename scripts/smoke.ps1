@@ -382,6 +382,11 @@ if ($Scenario -eq 'bench') {
         Start-Sleep -Milliseconds $SettleMs
         $rect = @{ Geometry = $geometry; ProcessId = $process.Id; StateDir = $stateDir }
         Save-Shot $process.Id 'smoke-startup' | Out-Null
+        # Regression: Esc must close the command palette. If it stays open,
+        # the click below hits the backdrop instead of the FILES row and the
+        # save assertion at the end fails.
+        Invoke-Ui @{ Action = 'key'; ProcessId = $process.Id; Keys = '^+p'; WaitMs = 600 } | Out-Null
+        Invoke-Ui @{ Action = 'key'; ProcessId = $process.Id; Keys = '{ESC}'; WaitMs = 600 } | Out-Null
         # Open the first FILES row, edit and save: this covers the unified
         # read/write service on a real window.
         Click-Point $rect ((Dock-Left $geometry) + 40) ($TITLEBAR + 37) 1500 | Out-Null

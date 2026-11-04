@@ -45,6 +45,43 @@ impl CobDeckApp {
             return;
         }
 
+        // The palette is a top-level overlay and must own Escape even when a
+        // dialog or an inline editor left stale state behind. Keeping this
+        // before the other modal branches is what makes Esc always close it.
+        if self.palette_open {
+            let handled = match key.as_str() {
+                "escape" => {
+                    self.close_palette(window, cx);
+                    true
+                }
+                "up" => {
+                    if self.palette_index > 0 {
+                        self.palette_index -= 1;
+                    }
+                    true
+                }
+                "down" => {
+                    if self.palette_index + 1 < self.palette_results.len() {
+                        self.palette_index += 1;
+                    }
+                    true
+                }
+                "enter" => {
+                    self.palette_execute(self.palette_index, window, cx);
+                    true
+                }
+                "k" | "p" if ctrl => {
+                    self.close_palette(window, cx);
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                cx.stop_propagation();
+            }
+            return;
+        }
+
         // The reset confirmation can be opened from the shortcut row that is
         // currently recording, so it has to win over the recorder: otherwise
         // the first Esc only cancels recording and a keystroke rebinds behind
@@ -411,40 +448,6 @@ impl CobDeckApp {
             self.focus_editor_pending = true;
             cx.stop_propagation();
             cx.notify();
-            return;
-        }
-
-        if self.palette_open {
-            let handled = match key.as_str() {
-                "escape" => {
-                    self.close_palette(window, cx);
-                    true
-                }
-                "up" => {
-                    if self.palette_index > 0 {
-                        self.palette_index -= 1;
-                    }
-                    true
-                }
-                "down" => {
-                    if self.palette_index + 1 < self.palette_results.len() {
-                        self.palette_index += 1;
-                    }
-                    true
-                }
-                "enter" => {
-                    self.palette_execute(self.palette_index, window, cx);
-                    true
-                }
-                "k" | "p" if ctrl => {
-                    self.close_palette(window, cx);
-                    true
-                }
-                _ => false,
-            };
-            if handled {
-                cx.stop_propagation();
-            }
             return;
         }
 

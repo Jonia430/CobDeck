@@ -674,7 +674,22 @@ impl CobDeckApp {
             .items_start()
             .justify_center()
             .bg(theme::overlay())
-            .child(panel)
+            // Clicking the backdrop dismisses the palette, like VS Code.
+            // Clicks inside the panel are stopped there so the panel itself
+            // stays open (a click on a row still runs that row's action).
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, window, cx| {
+                    cx.stop_propagation();
+                    this.close_palette(window, cx);
+                }),
+            )
+            .child(panel.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _event, _window, cx| {
+                    cx.stop_propagation();
+                }),
+            ))
             .into_any_element()
     }
 
