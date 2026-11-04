@@ -140,7 +140,10 @@ Agent attribution is **process-only** — typed commands never create an agent. 
 
 ## Where to read more
 
-- `README.md` — user-facing feature list, build prerequisites, known limitations (Chinese, very detailed).
+- `README.md` — project overview, quick start and links to the detailed docs.
+- `docs/USAGE.md` — complete feature list and keyboard/mouse behavior.
+- `docs/BUILD.md` — Windows/Linux/macOS prerequisites, scripts, tests, signing and release caveats.
+- `docs/LIMITATIONS.md` — the full list of known limitations and unimplemented items.
 - `docs/PRD.md` — the original product requirements (copied verbatim).
 - `docs/PRODUCT.md` — confirmed product intent, the native+SSH architecture decision, PRD mapping and the guardrails future refactors must preserve.
 - `docs/ARCHITECTURE.md` — crate boundaries, session data flow, resize ordering, SSH, remote window model, thread model.

@@ -1,0 +1,24 @@
+# 当前边界
+
+本文是 [README](../README.md) 中“当前边界”的完整列表。
+
+当前已知限制：
+
+- IME 预编辑在当前 GPUI 版本不可用；编辑器鼠标选择/Shift 选择仍较基础；
+- 远程窗口会在启动时自动重连上次的主机并打开上次 active 的 workspace，但远程 tab/分屏布局不会逐窗格恢复：每个远程 workspace 启动时打开一个新的 Shell tab，其余 tab 需手动新建；远程编辑器也不跨启动恢复；
+- 密码加密目前只在 Windows 上使用 DPAPI；其他平台会保存会话但不会保存密码/passphrase，需要重新输入；
+- ProxyJump、known_hosts 可视化管理、`~/.ssh/config` 解析还没有；SSH Agent 已支持（OpenSSH agent / Pageant），keyboard-interactive 目前用同一密码自动应答，一次性验证码仍需单独输入界面；
+- Agent 状态屏幕清单目前覆盖 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp，其他 agent 使用通用启发式；不做 token 消耗/工具调用历史（已确认的产品取舍）；
+- Agent 归属：本地 pane 按 shell 的后代进程识别（Windows ConPTY 没有 Unix 前台进程组，采用与 Herdr Windows 版相同的后代扫描，无法区分同 shell 下的旧 agent 进程）；SSH pane 每 2 秒通过 exec 通道在 `sh -c` 中执行 `echo $$` + `ps`，向上找到连接 sshd 作为根枚举进程（fish 登录 shell 同样可用），探测失败时保持现有状态且不回退到输入命令；主机需提供 `sh` 与可用的 `ps`，且依赖 sshd 每通道 fork 的常见布局，不满足时该 pane 暂时没有 Agent 归属；macOS 本地暂未做进程枚举，本地 pane 不显示 Agent（SSH pane 不受影响）；在本地 pane 里手动 `ssh` / `wsl` / `docker exec` 进入另一层环境后启动的 Agent 不在宿主进程树里，也不会显示（远程场景请用 CobDeck 的 SSH pane）；
+- 终端搜索只覆盖可见屏幕，不跨 scrollback；
+- 分屏目录：Windows / Linux 本地读取 shell 进程的实时 cwd，跟随手动 `cd`；macOS 本地无法读取进程 cwd，回退到 pane 创建目录。远程分屏需要在服务器上找到交互 shell 并读取其 cwd（Linux `readlink /proc/<pid>/cwd`，或 `lsof` / `pwdx`），探测失败时回退到 workspace 根；
+- 终端高度增大时会从 scrollback 回拉行；本地 ConPTY 与 SSH 行为一致，尚未实现 Ghostty 的 ConPTY no-pull（`alacritty_terminal` 未暴露该策略，见 `RESIZE.md`）；
+- 远程 FILES 只使用内置依赖目录过滤，不读取远程 `.gitignore`；远程搜索的 context lines 明确降级，因为 grep 输出无法区分上下文行与命中行；
+- 系统文件剪贴板：本地 FILES 的**复制**（`Ctrl+C` 或右键 Copy）会同时写入 Windows `CF_HDROP`，可直接粘贴到资源管理器/其他应用；**剪切**（`Ctrl+X`）与 SSH 远程文件只在本应用内部生效（远程路径在本机不存在，剪切到资源管理器还需要 `CFSTR_PREFERREDDROPEFFECT`）；
+- SSH 文件拖拽：本地文件拖入窗口只会按当前选中的远程目录上传，不能精确落到悬停目录；远程文件也还不能拖出窗口直接下载到资源管理器。目标见 [PRODUCT.md](PRODUCT.md) 3.2（已记录，未实现）；
+- 多仓库/多根 workspace、diff 已暂存侧的 undo 尚未实现；GIT 面板只保留变更/暂存、提交、分支和提交历史，工作树与单文件时间线已移除；
+- hot exit 备份覆盖所有本地工作区（包括被 stash 的非活动工作区），备份写入是原子的（临时文件 + fsync + rename），删除工作区时会一并删除它的备份；关闭仍有未保存文件的本地工作区会被拒绝，先保存或关闭这些文件；远程工作区不写本地 hot exit 备份；macOS 没有回收站 restore API，删除撤销会给出明确的不支持提示；
+- 少量诊断错误/提示仍为英文；
+- 还没有安装包和自动更新；已有自签名/CA PFX 的签名脚本，但正式分发尚未使用受信任证书签名；
+- 当前 release 仍依赖构建机的 GPUI shader 源码路径，不能只拷 exe 到干净机器；需要 shader 补丁，或改成 `debug-assertions=false` 后重新构建（Inno Setup 安装包见 TODO）；
+- Linux/macOS 的 GPUI 构建尚未在真实机器上回归。

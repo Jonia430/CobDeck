@@ -169,7 +169,7 @@
 - [x] GUI 冒烟：FILES 虚拟化拖放、内联输入 IME、搜索替换、Open Editors、目录 Git 装饰（2026-10-31）。
 - [x] 远程 e2e：SFTP 测试覆盖递归复制、递归删除、编码/EOL 往返与 etag 冲突。
 - [x] `cargo clippy --workspace --all-targets`：已补装 clippy 组件并运行；无 error，剩余为既有风格 warning。
-- [x] 更新 README 的已知限制；macOS 回收站 restore 在 `LocalFs::restore_from_trash` 返回明确的 Unsupported，README 已写明。
+- [x] 更新已知限制（现位于 `docs/LIMITATIONS.md`）；macOS 回收站 restore 在 `LocalFs::restore_from_trash` 返回明确的 Unsupported，已写明。
 
 ## P6：渲染性能与渲染架构
 
@@ -236,7 +236,7 @@
 - [ ] 只用系统默认组件（不装 Git、不装 PowerShell 7、不装额外字体）启动，记录哪些功能降级；
 - [ ] 100% / 125% / 150% 缩放和 1080p / 4K 下首屏不超出屏幕；
 - [ ] 至少一台无 3D 加速或使用 WARP 的 VM 尝试启动，确认失败信息可读；
-- [ ] 失败时记录 Windows 版本、显卡/VM 类型、`%LOCALAPPDATA%\cobdeck\cobdeck.log`，结论回写到 README「当前边界」。
+- [ ] 失败时记录 Windows 版本、显卡/VM 类型、`%LOCALAPPDATA%\cobdeck\cobdeck.log`，结论回写到 `docs/LIMITATIONS.md`。
 
 > 当前已知阻塞：release 仍是 `debug-assertions=true`，GPUI 启动时从构建机 Cargo registry 的绝对路径读取 HLSL。干净 VM 必须先运行 `gpui-runtime-shaders/install.ps1`，或先把 release 改成 `debug-assertions=false`（构建需要 Windows SDK 的 `fxc.exe`）再做正式兼容性验收。
 
