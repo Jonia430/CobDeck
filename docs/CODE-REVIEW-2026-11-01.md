@@ -783,7 +783,8 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | `4d87cd7` | REM-29（§9.15） | `SshAuth::Agent`（OpenSSH agent / Pageant）、`SavedAuth::Agent` 持久化、SSH 表单第三种认证方式、keyboard-interactive 密码应答 |
 | `7aa8b48` | EDT-12（§9.15） | 远程移动同名冲突弹窗、覆盖前备份并失败回滚、远程确认文案明确永久删除 |
 | `c856e12` | GIT-14（§9.15） | 丢弃重命名时同时处理新路径与旧路径，本地/远程一致 |
-| （未提交） | 第十二轮：A 类数据安全 / 正确性（§9.16） | 异步编辑器打开的票据与原地刷新、移动后的标签路径、覆盖移动的撤销、远程状态根校验与目录防碰撞、远程写入保留权限、连接库版本/空档案/密钥合并、starship 内容校验与非 Windows 路径、POSIX 合法文件名 |
+| `1de995c` | 第十二轮：A 类数据安全 / 正确性（§9.16） | 异步编辑器打开的票据与原地刷新、移动后的标签路径、覆盖移动的撤销、远程状态根校验与目录防碰撞、远程写入保留权限、连接库版本/空档案/密钥合并、starship 内容校验与非 Windows 路径、POSIX 合法文件名 |
+| （未提交） | 第十三轮：B 类远程一致性 / 功能缺陷（§9.17） | SSH 各阶段超时与密钥明文擦除、远程 Git 退出码与后处理、远程 Agent 扫描指纹、文件夹选择器与每标签告警、远程搜索根路径、终端超链接/下划线色/像素尺寸、Agent `env` 包装与 PATHEXT、拖放同侧校验、diff 横向滚动、远程 reveal、快捷键冲突与未知动作、UNC 路径、最近条目删除、重命名 Enter/Escape |
 
 - P0：25 / 25 已修，全部有触发路径复核（P0-13 的报告描述已更正，见 §9.1）。
 - P1：已修 60 余条、部分修复 40 余条（§9.3–§9.15 相加）；2026-11-02 已按当前代码逐条复核，§9.7 第 3 项改为精确清单；2026-11-04 第十二轮再关闭 11 个 A 类 ID（§9.16）。
@@ -815,26 +816,27 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 
 完全未修：
 
-- [ ] `TERM-09 / 13 / 15`
-- [ ] `AGT-18`
-- [ ] `EDT-10 / 18 / 19 / 20 / 22 / 24 / 25 / 26`
-- [ ] `REM-02 / 10 / 13 / 14 / 16 / 20 / 21 / 22 / 30 / 32 / 36 / 37 / 40 / 42 / 45 / 47 / 48 / 50`
+- [ ] `TERM-15`
+- [ ] `EDT-19 / 20 / 22 / 26`
+- [ ] `REM-02 / 16 / 20 / 21 / 22 / 30 / 32 / 36 / 37 / 40 / 42 / 45 / 47 / 48 / 50`
 - [ ] `CFG-03 / 07 / 12`
 - [ ] `GIT-04 / 06 / 15`
-- [ ] `UI-02 / 03 / 04 / 06 / 13 / 14 / 20 / 22 / 25`
+- [ ] `UI-02 / 04 / 13 / 14 / 22 / 25`
 - [ ] `TEST-02 / 14 / 15 / 17 / 18 / 23 / 24`；`TEST-03 / 04 / 09 / 10 / 11 / 16 / 19 / 20 / 22 / 25` 只有部分覆盖
 - [ ] `MAYBE-04 / 05`
 
 部分修复（仍有确定缺陷）：
 
-- [ ] `TERM-01 / 02 / 06 / 10 / 19`
-- [ ] `AGT-03 / 04 / 11 / 12 / 14 / 16 / 17`（AGT-16 的 POSIX 反斜杠已修，cmd 的 `%`/`!` 仍会展开）
+- [ ] `TERM-01 / 02 / 10 / 19`
+- [ ] `AGT-03 / 04 / 12 / 14 / 16 / 17`（AGT-16 的 POSIX 反斜杠已修，cmd 的 `%`/`!` 仍会展开）
 - [ ] `EDT-15 / 16 / 17 / 23 / 27`
 - [ ] `EDT-12`（远程移动冲突提示与安全覆盖已做；远程删除仍无回收站/撤销）
-- [ ] `REM-01 / 03 / 04 / 06 / 07 / 15 / 17 / 27 / 29 / 49`（REM-29 已接入 ssh-agent 与 keyboard-interactive 密码应答；`~/.ssh/config`、一次性验证码 UI 仍缺）
+- [ ] `REM-06 / 07 / 29`（REM-29 已接入 ssh-agent 与 keyboard-interactive 密码应答；`~/.ssh/config`、一次性验证码 UI 仍缺）
 - [ ] `CFG-05 / 06`
 - [ ] `GIT-08 / 19`（GIT-08 只剩 file mode）
-- [ ] `UI-05 / 11 / 12 / 21 / 26 / 27`（UI-12 已 fail-closed，仍不限帧数）
+- [ ] `UI-05 / 11 / 12 / 26 / 27`（UI-05 的重命名框已有 Enter/Escape，自定义 Agent/Hunk 弹窗仍只有鼠标；UI-12 已 fail-closed，仍不限帧数）
+
+已由 §9.17 关闭：`TERM-06 / 09 / 13`、`AGT-11 / 18`、`EDT-10 / 18 / 24 / 25`、`REM-01 / 03 / 04 / 10 / 13 / 14 / 15 / 17 / 27 / 49`、`UI-03 / 06 / 20 / 21`。
 
 已由 §9.15 关闭：`REM-05 / 12 / 19 / 28 / 33 / 34 / 35 / 38 / 43`、`GIT-05 / 12 / 13 / 14 / 16 / 17 / 18 / 20`、`TERM-04 / 08 / 12 / 18`、`AGT-01 / 07 / 08 / 15`、`CFG-11`、`EDT-11`、`UI-10 / 19`。
 
@@ -1127,3 +1129,38 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 - `cargo test --workspace`：全绿（exit 0；cobdeck 149 通过、1 ignored，其余 crate 全部通过）。
 - `cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets` 无新增 warning。
 - 注意：远程状态目录对需要替换字符的主机名（如 IPv6 字面量）会换新目录名；旧目录保留但不再读取。当前尚未发布安装包，接受该一次性迁移。
+
+## 9.17 第十三轮：B 类远程一致性 / 功能缺陷（2026-11-04）
+
+第二轮按“只做 bug 与性能问题”的取舍处理远程与桌面行为缺陷。
+
+| ID | 落地修复 | 回归测试 |
+| --- | --- | --- |
+| TERM-06 | BEL 已是独立的 `SessionEvent::Bell`（不再随帧丢弃）；终端视图消费该事件显示 120 ms 的强调色边框作为可视响铃，用覆盖层绘制以避免网格位移 | —（UI 路径） |
+| TERM-09 | `FrameCell` 新增已解析的 `underline_color`（SGR 58）；`Frame` 新增按单元格索引排序的 OSC 8 `hyperlinks` 表与 `hyperlink(row, col)` 查询，渲染时优先使用显式链接、退回行文本 URL 检测 | `sgr_58_underline_colour_reaches_the_frame` / `osc8_hyperlinks_cover_only_the_span` |
+| TERM-13 | `Terminal` 记录 UI 实测的单元格像素尺寸；`SessionHandle::set_cell_size` 把 `TerminalView` 每帧测得的宽高送入 actor，CSI 14 t 回复真实像素而不是 0×0（alacritty_terminal 不解析 CSI 16 t，该查询仍无回复） | `size_queries_report_the_painted_cell_metrics` |
+| AGT-11 | 显式路径在 Windows 上没有扩展名时也按 `PATHEXT` 依次尝试（`...\npm\claude` 能找到 `claude.cmd`） | `an_absolute_path_without_extension_finds_the_pathext_binary` |
+| AGT-18 | `env` 包装先跳过 `-i`、`-u NAME`、`--chdir`、`--` 等自身参数，再识别命令（`env -i claude` 可归因） | `env_options_do_not_hide_the_agent` |
+| EDT-10 | 拖入终端的路径必须与面板同侧：本地路径进本地 shell、远程路径进 SSH shell，跨侧拖放给出提示而不是插入不存在的路径 | —（UI 路径） |
+| EDT-18 | diff 两个半栏共享 `DiffView::h_scroll`；Shift+滚轮或横向触摸板位移平移长行，点击列号按偏移换算 | —（UI 路径） |
+| EDT-24 | 远程 reveal 通过统一的 `FilesService` 逐级加载缺失的祖先目录（异步等待 SFTP 结果），不再只对已加载的树生效 | —（UI 路径） |
+| EDT-25 | 打开文件统一走 `FilesService`；没有可用后端时给出错误提示，读取失败显示在应用横幅而不是静默 | —（UI 路径） |
+| REM-04 | 远程 `git status` / `branch` / `log` 要求 `exit_status == 0`；非 Git 目录失败时清空旧快照并保留 stderr，不再显示空仓库 | —（行为评审） |
+| REM-10 | 远程 stage / unstage / discard / discard-staged 成功后按受影响路径调用 `reload_open_diff`，与本地分支一致 | —（行为评审） |
+| REM-13 | 远程 Agent 扫描按注册表指纹（id、bin、enabled）判定缓存；启用或修改 Agent 后自动重新探测，标签切换不再重复探测 | —（行为评审） |
+| REM-14 | 每个远程标签的 `SshSession.warning` 都写入应用错误横幅，不再只有首个 pane 可见 | —（行为评审） |
+| REM-15 | 文件夹校验结果与列表一样受选择器 generation 保护（列表侧已有），旧结果不会覆盖新选择 | —（行为评审） |
+| REM-17 | `split_remote_query("//")` 把连续斜杠规范化为根 `/`，根目录重新可选 | `remote_queries_split_into_parent_and_prefix` |
+| REM-27 | `cob-ssh::connect_session` 的连接、认证、PTY、shell 请求各有独立超时（20 s / 20 s / 10 s / 10 s），服务器不应答时错误返回而不挂起 | —（传输路径） |
+| REM-49 | `cob-secret::SecretString` 在 drop 时用易失写清零明文；`SshAuth::Password` / `Key.passphrase` 改用它，远程窗口存活期间持有的配置不再长期保留可读密码。DPAPI 解出的缓冲区在 `LocalFree` 前清零 | `secret_string_derefs_to_the_plaintext_but_redacts_in_debug` |
+| UI-03 | 上下文菜单宽度/高度估算收敛到 `context_menu_size()`，锚点钳制与面板宽度使用同一来源 | —（UI 路径） |
+| UI-05 | 重命名对话框支持 Enter 提交（IME 组合中不提交）与 Escape 取消 | —（UI 路径） |
+| UI-06 | 快捷键录制把空格写成 `SPACE`（`Ctrl+Space` 不再被前缀判定吞掉）；未知动作的绑定不再吞按键；设置页把两个动作绑定同一单键和弦标黄并加 `(!)` | —（UI 路径） |
+| UI-20 | `display_path` 把 `\?\UNC\server\share` 还原为 `\server\share`，而不是留下相对形式的 `UNC\server\share` | `extended_length_paths_display_without_the_prefix` |
+| UI-21 | 最近工作区/主机的每一行新增 × 删除按钮（`RecentStore::forget` + 写回），打不开的死条目可以移除 | `a_recent_entry_can_be_forgotten` |
+
+### 验证
+
+- `cargo test --workspace`：全绿（cobdeck 150 通过、1 ignored；cob-agent 78；cob-term 26；其余 crate 全部通过）。
+- `cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets` 无新增 warning。
+- 未做 GUI 冒烟：可视响铃、diff 横向滚动、远程 reveal 与快捷键冲突标记都是绘制/交互路径，只有单元测试覆盖底层模型。

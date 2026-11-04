@@ -28,6 +28,12 @@ pub struct TerminalView {
     pub font_size: f32,
     /// Cell grid last sent to the session actor.
     last_size: (u16, u16),
+    /// Cell metrics last sent to the session actor, in device-independent
+    /// pixels. Programs query them with CSI 14 t / 16 t.
+    last_cell_size: (u16, u16),
+    /// A visual bell is showing until this instant. BEL arrives as a session
+    /// event, so a dropped frame cannot swallow it.
+    bell_until: Option<std::time::Instant>,
     pub exit: Option<Option<i32>>,
     pub error: Option<String>,
     pub selection: Option<Selection>,
@@ -97,7 +103,28 @@ impl TerminalView {
                         }
                         // Metadata lives in the handle's mutex; the event only
                         // wakes the view so it repaints with the new snapshot.
-                        SessionEvent::Meta | SessionEvent::Bell => {}
+                        SessionEvent::Meta => {}
+                        SessionEvent::Bell => {
+                            this.bell_until = Some(
+                                std::time::Instant::now() + std::time::Duration::from_millis(120),
+                            );
+                            let entity = cx.entity();
+                            cx.spawn(async move |_, cx| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(140))
+                                    .await;
+                                let _ = entity.update(cx, |this, cx| {
+                                    if this
+                                        .bell_until
+                                        .is_some_and(|until| until <= std::time::Instant::now())
+                                    {
+                                        this.bell_until = None;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
                     }
                     cx.notify();
                 });
@@ -114,6 +141,8 @@ impl TerminalView {
             focus_handle,
             font_size: 14.0,
             last_size: (0, 0),
+            last_cell_size: (0, 0),
+            bell_until: None,
             exit: None,
             error: None,
             selection: None,
@@ -140,8 +169,23 @@ impl TerminalView {
     /// Record the painted bounds and hand a changed cell grid to the session
     /// actor. This runs from the paint-time sizing probe, not from the frame
     /// painter: `TerminalElement` never sees the session.
-    fn apply_bounds(&mut self, bounds: Bounds<Pixels>, cols: u16, rows: u16) {
+    fn apply_bounds(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        cols: u16,
+        rows: u16,
+        cell_width: f32,
+        line_height: f32,
+    ) {
         self.bounds = Some(bounds);
+        let cell_size = (
+            cell_width.round().max(1.0) as u16,
+            line_height.round().max(1.0) as u16,
+        );
+        if self.last_cell_size != cell_size {
+            self.last_cell_size = cell_size;
+            self.session.set_cell_size(cell_size.0, cell_size.1);
+        }
         if self.last_size != (cols, rows) {
             self.last_size = (cols, rows);
             // Ordered command: the actor applies this after draining output
@@ -1124,6 +1168,9 @@ impl Render for TerminalView {
             });
 
         let exited = self.exit.is_some();
+        let bell = self
+            .bell_until
+            .is_some_and(|until| until > std::time::Instant::now());
         let focus = self.focus_handle.clone();
         let entity = cx.entity();
         div()
@@ -1142,6 +1189,17 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_right_mouse_up))
             .on_scroll_wheel(cx.listener(Self::on_wheel))
             .child(element)
+            .children(bell.then(|| {
+                // Visual bell: a short accent border, drawn as an overlay so
+                // the grid does not shift by a pixel while it shows.
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .size_full()
+                    .border_1()
+                    .border_color(gpui::rgb(theme::accent()))
+            }))
             .child(
                 canvas(
                     |_, _, _| (),
@@ -1155,7 +1213,15 @@ impl Render for TerminalView {
                         // frame, while the view owns the session and turns the
                         // measured grid into an ordered resize command.
                         let (cols, rows) = grid_size(bounds, cell_width, line_height);
-                        entity.update(cx, |this, _cx| this.apply_bounds(bounds, cols, rows));
+                        entity.update(cx, |this, _cx| {
+                            this.apply_bounds(
+                                bounds,
+                                cols,
+                                rows,
+                                cell_width.into(),
+                                line_height.into(),
+                            )
+                        });
                         // Window-wide listeners keep an active scrollbar drag
                         // following the pointer after it leaves the pane (or
                         // the window): GPUI's per-element move events stop at
@@ -1334,6 +1400,11 @@ fn translate_mouse_button(button: gpui::MouseButton) -> Option<cob_term::MouseBu
 }
 
 fn link_at(frame: &Frame, row: usize, col: usize) -> Option<String> {
+    // An explicit OSC 8 span wins over guessing a URL from the text: the
+    // visible label need not look like a URL at all.
+    if let Some(uri) = frame.hyperlink(row, col) {
+        return Some(uri.to_string());
+    }
     let text = frame.row_text(row);
     for found in LINK_RE.find_iter(&text) {
         let start = text[..found.start()].chars().count();

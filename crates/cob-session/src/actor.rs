@@ -144,6 +144,12 @@ impl SessionHandle {
         let _ = self.cmd.send(Command::Resize { cols, rows });
     }
 
+    /// Tell the emulator how big one painted cell is. Programs use it for
+    /// CSI 14 t / 16 t replies (text-area pixel size and cell size).
+    pub fn set_cell_size(&self, width: u16, height: u16) {
+        let _ = self.cmd.send(Command::SetCellSize { width, height });
+    }
+
     pub fn scroll(&self, delta: i32) {
         let _ = self.cmd.send(Command::Scroll(delta));
     }
@@ -208,6 +214,11 @@ enum Command {
     Resize {
         cols: u16,
         rows: u16,
+    },
+    /// Painted cell metrics, used to answer CSI 14/16 size queries.
+    SetCellSize {
+        width: u16,
+        height: u16,
     },
     Scroll(i32),
     ScrollToBottom,
@@ -861,6 +872,12 @@ impl Actor {
                 // Apply the agent's screen manifest immediately instead of
                 // waiting for the next poll.
                 self.observe_screen();
+                true
+            }
+            Command::SetCellSize { width, height } => {
+                // No frame change: the grid is untouched. The metrics only
+                // affect replies to later width/height queries.
+                self.terminal.set_cell_size(width, height);
                 true
             }
             Command::SetPalette(palette) => {

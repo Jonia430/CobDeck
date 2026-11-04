@@ -137,6 +137,16 @@ impl RecentStore {
         true
     }
 
+    /// Drop one entry (the recent list has no other way to get rid of a
+    /// workspace whose folder was deleted or a host that no longer exists).
+    pub fn forget(&mut self, entry: &RecentEntry) -> bool {
+        let Some(index) = self.entries.iter().position(|existing| existing == entry) else {
+            return false;
+        };
+        self.entries.remove(index);
+        true
+    }
+
     /// Move an SSH target to the front, updating its remote path and peer IP.
     pub fn record_ssh(
         &mut self,
@@ -732,6 +742,20 @@ mod tests {
         for dir in dirs {
             let _ = fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn a_recent_entry_can_be_forgotten() {
+        let mut store = RecentStore::default();
+        store.record_local(PathBuf::from("/work/one"));
+        store.record_local(PathBuf::from("/work/two"));
+        let dead = RecentEntry::Local {
+            root: PathBuf::from("/work/one"),
+        };
+        assert!(store.forget(&dead));
+        assert_eq!(store.entries().len(), 1);
+        assert_eq!(store.entries()[0].display(), "/work/two");
+        assert!(!store.forget(&dead));
     }
 
     #[test]

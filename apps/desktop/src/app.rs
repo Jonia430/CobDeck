@@ -1284,6 +1284,10 @@ pub struct CobDeckApp {
     remote_agents: Vec<AgentView>,
     remote_agents_scanning: bool,
     remote_agents_root: Option<String>,
+    /// Fingerprint of the agent registry the last remote scan used. A newly
+    /// enabled or edited agent changes it, so the cached list is re-probed
+    /// without waiting for a manual Refresh.
+    remote_agents_signature: u64,
     workspaces: WorkspaceSet,
     /// Workspace list as this window last loaded or wrote it. `persist_state`
     /// diffs against it so a second window's changes are not overwritten.
@@ -1603,6 +1607,7 @@ impl CobDeckApp {
             remote_agents: Vec::new(),
             remote_agents_scanning: false,
             remote_agents_root: None,
+            remote_agents_signature: 0,
             workspaces_baseline: workspaces.clone(),
             workspaces,
             connections,
@@ -2654,11 +2659,16 @@ fn writable_dir(dir: &Path) -> bool {
 
 fn display_path(path: &Path) -> String {
     let text = path.display().to_string();
-    if let Some(rest) = text.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        text
+    // `\\?\UNC\server\share` is the extended-length spelling of a UNC path;
+    // dropping only the `\\?\` leaves a meaningless relative-looking
+    // `UNC\server\share`. Restore the `\\server\share` form instead.
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
     }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    text
 }
 
 /// Quote one argument for a remote POSIX shell. Kept as a short local name;
@@ -2688,11 +2698,18 @@ fn format_shortcut(keystroke: &gpui::Keystroke) -> String {
     if keystroke.modifiers.shift {
         parts.push("Shift".to_string());
     }
-    let key = keystroke
-        .key_char
-        .as_deref()
-        .filter(|text| text.chars().count() == 1)
-        .unwrap_or(keystroke.key.as_str());
+    // A space character would make the chord look like a prefix chord
+    // ("Ctrl+B c"), which the dispatcher skips, so Ctrl+Space could never
+    // fire. Use the key name instead.
+    let key = if keystroke.key.eq_ignore_ascii_case("space") {
+        "SPACE"
+    } else {
+        keystroke
+            .key_char
+            .as_deref()
+            .filter(|text| text.chars().count() == 1)
+            .unwrap_or(keystroke.key.as_str())
+    };
     parts.push(key.to_uppercase());
     parts.join("+")
 }
@@ -3198,6 +3215,21 @@ fn dropped_path_line(paths: &[String], root: &str, remote: bool, shell: ShellKin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_length_paths_display_without_the_prefix() {
+        assert_eq!(display_path(Path::new(r"\\?\C:\work\cob")), r"C:\work\cob");
+        // A UNC share keeps its double backslash; dropping only `\\?\` would
+        // turn it into a relative-looking `UNC\server\share`.
+        assert_eq!(
+            display_path(Path::new(r"\\?\UNC\server\share\file.txt")),
+            r"\\server\share\file.txt"
+        );
+        assert_eq!(
+            display_path(Path::new(r"\\server\share")),
+            r"\\server\share"
+        );
+    }
 
     #[test]
     fn last_session_roundtrips_and_bad_files_fall_back_to_local() {

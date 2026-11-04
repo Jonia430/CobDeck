@@ -11,6 +11,7 @@
 - Agent 状态屏幕清单目前覆盖 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp，其他 agent 使用通用启发式；不做 token 消耗/工具调用历史（已确认的产品取舍）；
 - Agent 归属：本地 pane 按 shell 的后代进程识别（Windows ConPTY 没有 Unix 前台进程组，采用与 Herdr Windows 版相同的后代扫描，无法区分同 shell 下的旧 agent 进程）；SSH pane 每 2 秒通过 exec 通道在 `sh -c` 中执行 `echo $$` + `ps`，向上找到连接 sshd 作为根枚举进程（fish 登录 shell 同样可用），探测失败时保持现有状态且不回退到输入命令；主机需提供 `sh` 与可用的 `ps`，且依赖 sshd 每通道 fork 的常见布局，不满足时该 pane 暂时没有 Agent 归属；macOS 本地暂未做进程枚举，本地 pane 不显示 Agent（SSH pane 不受影响）；在本地 pane 里手动 `ssh` / `wsl` / `docker exec` 进入另一层环境后启动的 Agent 不在宿主进程树里，也不会显示（远程场景请用 CobDeck 的 SSH pane）；
 - 终端搜索只覆盖可见屏幕，不跨 scrollback；
+- 终端响铃是可视的（面板边框短暂闪烁），不发声；像素尺寸查询只支持 CSI 14 t（文本区），CSI 16 t（单元格）底层 alacritty_terminal 不解析；
 - 分屏目录：Windows / Linux 本地读取 shell 进程的实时 cwd，跟随手动 `cd`；macOS 本地无法读取进程 cwd，回退到 pane 创建目录。远程分屏需要在服务器上找到交互 shell 并读取其 cwd（Linux `readlink /proc/<pid>/cwd`，或 `lsof` / `pwdx`），探测失败时回退到 workspace 根；
 - 终端高度增大时会从 scrollback 回拉行；本地 ConPTY 与 SSH 行为一致，尚未实现 Ghostty 的 ConPTY no-pull（`alacritty_terminal` 未暴露该策略，见 `RESIZE.md`）；
 - 远程 FILES 只使用内置依赖目录过滤，不读取远程 `.gitignore`；远程搜索的 context lines 明确降级，因为 grep 输出无法区分上下文行与命中行；

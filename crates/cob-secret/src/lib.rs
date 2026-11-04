@@ -77,6 +77,70 @@ impl fmt::Debug for Ciphertext {
     }
 }
 
+/// A plaintext secret that is wiped when dropped.
+///
+/// Session configuration outlives the authentication exchange (a remote
+/// window keeps it to open new tabs), so a plain `String` would keep the
+/// password readable in memory for the whole window lifetime. This wrapper
+/// overwrites its buffer on drop; it offers no other protection.
+#[derive(Clone)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl std::ops::Deref for SecretString {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretString(***)")
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        // Volatile writes keep the zeroing from being optimised away as a
+        // dead store to memory that is about to be freed.
+        //
+        // SAFETY: the buffer holds valid UTF-8; zero bytes are valid UTF-8
+        // and the length is left unchanged, so the string stays well-formed
+        // until its own drop frees the allocation.
+        let bytes = unsafe { self.0.as_mut_vec() };
+        for byte in bytes.iter_mut() {
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+    }
+}
+
 /// Whether [`protect`] can store a secret on this platform.
 pub fn is_available() -> bool {
     cfg!(windows)
@@ -218,6 +282,22 @@ mod windows_dpapi {
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
     }
 
+    /// Wipe a DPAPI-owned buffer before returning it to the allocator.
+    ///
+    /// `CryptUnprotectData`'s output is our plaintext; letting `LocalFree`
+    /// release it untouched leaves the password readable in freed heap pages.
+    fn wipe_and_free(blob: DataBlob) {
+        if blob.pb_data.is_null() || blob.cb_data == 0 {
+            return;
+        }
+        // SAFETY: the buffer was allocated by DPAPI with `LocalAlloc` and is
+        // valid for `cb_data` bytes; it is not used after this call.
+        unsafe {
+            ptr::write_bytes(blob.pb_data, 0, blob.cb_data as usize);
+            LocalFree(blob.pb_data.cast());
+        }
+    }
+
     pub fn protect(plaintext: &[u8]) -> Result<Vec<u8>, SecretError> {
         protect_with(plaintext, entropy())
     }
@@ -243,10 +323,7 @@ mod windows_dpapi {
             return Err(SecretError::Protect(io::Error::last_os_error().to_string()));
         }
         let bytes = output.as_slice().to_vec();
-        // SAFETY: DPAPI allocated `output.pb_data` with `LocalAlloc`.
-        unsafe {
-            LocalFree(output.pb_data.cast());
-        }
+        wipe_and_free(output);
         Ok(bytes)
     }
 
@@ -276,10 +353,7 @@ mod windows_dpapi {
             ));
         }
         let bytes = output.as_slice().to_vec();
-        // SAFETY: DPAPI allocated `output.pb_data` with `LocalAlloc`.
-        unsafe {
-            LocalFree(output.pb_data.cast());
-        }
+        wipe_and_free(output);
         Ok(bytes)
     }
 
@@ -320,6 +394,18 @@ mod tests {
             unprotect(&Ciphertext("dpapi:v1:xyz".into())),
             Err(SecretError::InvalidFormat)
         );
+    }
+
+    #[test]
+    fn secret_string_derefs_to_the_plaintext_but_redacts_in_debug() {
+        let secret = SecretString::new("hunter2");
+        assert_eq!(secret.as_str(), "hunter2");
+        assert_eq!(&*secret, "hunter2");
+        assert!(!secret.is_empty());
+        assert_eq!(format!("{secret:?}"), "SecretString(***)");
+        let cloned = secret.clone();
+        drop(secret);
+        assert_eq!(cloned.as_str(), "hunter2");
     }
 
     #[test]

@@ -116,6 +116,18 @@ impl Connections {
         }
     }
 
+    /// Remove one recent workspace or SSH target. Used by the row's × button;
+    /// without it a deleted folder or retired host stays in the list forever.
+    pub(crate) fn forget_recent(&mut self, entry: &RecentEntry) -> bool {
+        self.reload_recent();
+        if self.recent.forget(entry) {
+            self.save_recent();
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn record_ssh(
         &mut self,
         user: &str,
@@ -253,6 +265,12 @@ impl CobDeckApp {
                 self.workspace_error = Some(error.to_string());
                 cx.notify();
             }
+        }
+    }
+
+    fn forget_recent_entry(&mut self, entry: RecentEntry, cx: &mut Context<Self>) {
+        if self.connections.forget_recent(&entry) {
+            cx.notify();
         }
     }
 
@@ -446,6 +464,7 @@ impl CobDeckApp {
         for (index, entry) in entries.iter().enumerate() {
             let is_ssh = entry.is_ssh();
             let entry_for_click = entry.clone();
+            let entry_for_forget = entry.clone();
             let (title, detail) = match entry {
                 RecentEntry::Local { root } => (
                     root.file_name()
@@ -507,6 +526,28 @@ impl CobDeckApp {
                                 .child("SSH"),
                         )
                     })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("workspace-recent-x-{index}")))
+                            .flex_shrink_0()
+                            .px_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(rgba(theme::dim()))
+                            .cursor_pointer()
+                            .hover(|style| {
+                                style
+                                    .bg(rgba(theme::hover()))
+                                    .text_color(rgba(theme::text()))
+                            })
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                // The row itself opens the entry; forgetting
+                                // must not also activate it.
+                                cx.stop_propagation();
+                                this.forget_recent_entry(entry_for_forget.clone(), cx);
+                            }))
+                            .child("×"),
+                    )
                     .into_any_element(),
             );
         }
@@ -634,7 +675,7 @@ mod tests {
             host: host.to_string(),
             port: 22,
             user: "dev".to_string(),
-            auth: SshAuth::Password(String::new()),
+            auth: SshAuth::Password(String::new().into()),
             cols: 80,
             rows: 24,
             scrollback: 1000,

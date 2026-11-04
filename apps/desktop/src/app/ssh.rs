@@ -177,10 +177,10 @@ impl CobDeckApp {
             };
             SshAuth::Key {
                 path,
-                passphrase: (!secret.is_empty()).then_some(secret),
+                passphrase: (!secret.is_empty()).then(|| secret.into()),
             }
         } else {
-            SshAuth::Password(secret)
+            SshAuth::Password(secret.into())
         };
 
         let config = SshConfig {
@@ -450,6 +450,20 @@ impl CobDeckApp {
         cx.notify();
     }
 
+    /// Fingerprint of the resolved registry: enough to notice an agent being
+    /// enabled, disabled, renamed or added without re-probing on every tab
+    /// switch.
+    fn registry_signature(registry: &[RegistryAgent]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for agent in registry {
+            agent.definition.id.hash(&mut hasher);
+            agent.definition.bin.hash(&mut hasher);
+            agent.enabled.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     pub(super) fn scan_remote_agents(&mut self, cx: &mut Context<Self>) {
         // A remote window has a control channel before its first folder is
         // chosen; the PATH probe does not need a workspace root.
@@ -467,12 +481,17 @@ impl CobDeckApp {
         if self.remote_agents_scanning {
             return;
         }
-        if self.remote_agents_root == root && !self.remote_agents.is_empty() {
+        let registry = resolve_registry(&self.settings.agents, &self.settings.disabled_agents);
+        let signature = Self::registry_signature(&registry);
+        if self.remote_agents_root == root
+            && self.remote_agents_signature == signature
+            && !self.remote_agents.is_empty()
+        {
             return;
         }
         self.remote_agents_scanning = true;
         self.remote_agents_root = root;
-        let registry = resolve_registry(&self.settings.agents, &self.settings.disabled_agents);
+        self.remote_agents_signature = signature;
         // Probe aliases too, so a CLI installed under a renamed binary
         // (`kiro` for `kiro-cli`) is reported as installed on both sides.
         let mut probe: Vec<&str> = Vec::new();

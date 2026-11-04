@@ -1481,7 +1481,11 @@ impl CobDeckApp {
                 }
                 let mut status_refreshed = false;
                 match status {
-                    Ok(output) if !output.rejected && !output.timed_out => {
+                    Ok(output)
+                        if output.exit_status == Some(0)
+                            && !output.rejected
+                            && !output.timed_out =>
+                    {
                         this.git_status = Some(parse_status(
                             &output.stdout_text(),
                             PathBuf::from(&root_for_update),
@@ -1501,16 +1505,22 @@ impl CobDeckApp {
                         } else {
                             error
                         });
+                        // The previous snapshot belongs to the old root; keep
+                        // it out of the panel while the error is shown.
+                        this.git_status = None;
+                        this.sync_scm_snapshot();
                     }
                     Err(error) => this.git_error = Some(format!("{error:#}")),
                 }
+                // A non-Git directory exits non-zero with a message on stderr.
+                // Parsing that empty stdout would show a clean repository.
                 if let Ok(output) = branches {
-                    if !output.rejected && !output.timed_out {
+                    if output.exit_status == Some(0) && !output.rejected && !output.timed_out {
                         this.git_branches = parse_branches(&output.stdout_text());
                     }
                 }
                 if let Ok(output) = log {
-                    if !output.rejected && !output.timed_out {
+                    if output.exit_status == Some(0) && !output.rejected && !output.timed_out {
                         this.git_log = parse_log(&output.stdout_text());
                     }
                 }
@@ -1824,8 +1834,9 @@ impl CobDeckApp {
             // `-A` mirrors the local `GitRepo::stage`: a plain `git add` fails
             // with "pathspec did not match" for a section that contains a
             // deletion and takes the whole section down with it.
-            self.run_remote_git(
+            self.run_remote_git_paths(
                 cob_gitcmd::stage_paths(&remote.root, &paths, PathPlatform::Posix),
+                paths,
                 cx,
             );
             return;
@@ -1857,8 +1868,9 @@ impl CobDeckApp {
         }
         let paths = self.rename_aware_paths(&paths);
         if let Some(remote) = self.remote_git.clone() {
-            self.run_remote_git(
+            self.run_remote_git_paths(
                 cob_gitcmd::unstage_paths(&remote.root, &paths, PathPlatform::Posix),
+                paths,
                 cx,
             );
             return;
@@ -1910,7 +1922,7 @@ impl CobDeckApp {
         if let Some(remote) = self.remote_git.clone() {
             let command = remote_discard_command(&remote.root, &paths);
             match command {
-                Ok(command) => self.remote_git_run(command, cx),
+                Ok(command) => self.run_remote_git_paths_raw(command, paths, cx),
                 Err(error) => {
                     self.git_error = Some(error.to_string());
                     cx.notify();
@@ -1964,7 +1976,7 @@ impl CobDeckApp {
                 Ok(format!("{} && {}", remote_shell(&reset), discard))
             })();
             match command {
-                Ok(command) => self.remote_git_run(command, cx),
+                Ok(command) => self.run_remote_git_paths_raw(command, paths, cx),
                 Err(error) => {
                     self.git_error = Some(error.to_string());
                     cx.notify();
@@ -2577,6 +2589,37 @@ impl CobDeckApp {
                 cx.notify();
             }
         }
+    }
+
+    /// Run a remote Git mutation and reload the diff tabs of the paths it
+    /// touched, matching the local branch of the same action. Without this a
+    /// staged/discarded diff keeps showing the pre-command content.
+    fn run_remote_git_paths(
+        &mut self,
+        command: Result<GitCommand, cob_gitcmd::GitCommandError>,
+        paths: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            Ok(command) => self.run_remote_git_paths_raw(remote_shell(&command), paths, cx),
+            Err(error) => {
+                self.git_error = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn run_remote_git_paths_raw(
+        &mut self,
+        command: String,
+        paths: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_git_run_with(command, cx, move |this, cx| {
+            for path in &paths {
+                this.reload_open_diff(path, cx);
+            }
+        });
     }
 
     pub(super) fn remote_git_run(&mut self, command: String, cx: &mut Context<Self>) {

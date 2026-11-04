@@ -5,6 +5,20 @@
 
 use super::*;
 
+/// Width and estimated height of a context menu, used both to clamp the
+/// anchor inside the window and to size the panel itself.
+fn context_menu_size(target: &ContextMenuTarget, editor_count: usize) -> (f32, f32) {
+    match target {
+        ContextMenuTarget::Files { remote, .. } => (210.0, if *remote { 424.0 } else { 360.0 }),
+        ContextMenuTarget::EditorTabList => {
+            let rows = editor_count as f32;
+            (250.0, (rows * 28.0 + 16.0).clamp(60.0, 420.0))
+        }
+        ContextMenuTarget::EditorTab(_) => (210.0, 360.0),
+        _ => (198.0, 154.0),
+    }
+}
+
 impl CobDeckApp {
     pub(super) fn begin_rename(
         &mut self,
@@ -28,15 +42,7 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         let (viewport_width, viewport_height) = logical_window_size(window);
-        let (menu_width, menu_height) = match &target {
-            ContextMenuTarget::Files { remote, .. } => (210.0, if *remote { 424.0 } else { 360.0 }),
-            ContextMenuTarget::EditorTabList => {
-                let rows = self.editors.len() as f32;
-                (250.0, (rows * 28.0 + 16.0).clamp(60.0, 420.0))
-            }
-            ContextMenuTarget::EditorTab(_) => (210.0, 360.0),
-            _ => (198.0, 154.0),
-        };
+        let (menu_width, menu_height) = context_menu_size(&target, self.editors.len());
         let max_x = (viewport_width - menu_width).max(8.0);
         let max_y = (viewport_height - menu_height).max(8.0);
         // The commit split button sits on the right edge of the dock. Anchor its
@@ -775,12 +781,15 @@ impl CobDeckApp {
             }
         }
 
+        // Same sizing authority as the clamp in `open_context_menu`; two
+        // different widths made the panel drift away from its anchor.
+        let (menu_width, _) = context_menu_size(&menu.target, self.editors.len());
         let panel = div()
             .id("context-menu-panel")
             .absolute()
             .left(px(menu.x))
             .top(px(menu.y))
-            .w(px(190.0))
+            .w(px(menu_width))
             .max_h(px(420.0))
             .py_1()
             .rounded_md()

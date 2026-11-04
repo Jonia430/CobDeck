@@ -508,6 +508,91 @@ impl CobDeckApp {
         }
     }
 
+    /// Reveal `path` in the FILES tree of the active backend, loading every
+    /// ancestor directory that the lazy tree has not opened yet. The local
+    /// backend answers synchronously; SFTP listings are awaited on the
+    /// existing pending-reply channel, so the frame is never blocked.
+    pub(super) fn reveal_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.active_remote().is_none() {
+            self.reveal_local_path(path);
+            cx.notify();
+            return;
+        }
+        let Some(service) = self.files_service() else {
+            return;
+        };
+        let show_hidden = self.tree.explorer.show_hidden();
+        let generation = self.tree.generation;
+        let parts: Vec<&str> = path.split('/').collect();
+        let mut missing: Vec<String> = Vec::new();
+        let mut parent = String::new();
+        for part in parts.iter().take(parts.len().saturating_sub(1)) {
+            if !parent.is_empty() {
+                parent.push('/');
+            }
+            parent.push_str(part);
+            let loaded = self
+                .tree
+                .explorer
+                .find(&parent)
+                .is_some_and(|node| node.loaded);
+            if !loaded {
+                missing.push(parent.clone());
+            }
+        }
+        if missing.is_empty() {
+            if !self.tree.explorer.reveal(path) {
+                self.reload_tree(cx);
+            }
+            cx.notify();
+            return;
+        }
+        let target = path.to_string();
+        cx.spawn(async move |this, cx| {
+            for dir in missing {
+                let result = match service.list(&dir, show_hidden) {
+                    FsReply::Ready(result) => result,
+                    FsReply::Pending(rx) => {
+                        let Ok(result) = rx.recv().await else {
+                            return;
+                        };
+                        result
+                    }
+                };
+                let Ok(listing) = result else {
+                    return;
+                };
+                let children: Vec<ExplorerNode> =
+                    listing.entries.into_iter().map(explorer_node).collect();
+                let Ok(keep_going) = this.update(cx, |this, cx| {
+                    if this.tree.generation != generation {
+                        return false;
+                    }
+                    this.tree.explorer.set_children(&dir, children);
+                    this.tree.explorer.set_expanded(&dir, true);
+                    cx.notify();
+                    true
+                }) else {
+                    return;
+                };
+                if !keep_going {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.tree.generation != generation {
+                    return;
+                }
+                if !this.tree.explorer.reveal(&target) {
+                    this.reload_tree(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// Expand or collapse the nested group of a file row. Nesting-disabled
     /// trees have no groups, so the model silently ignores the request.
     pub(super) fn toggle_nested_row(&mut self, path: &str, _remote: bool) {
@@ -2172,6 +2257,20 @@ impl CobDeckApp {
             return;
         }
         let ssh = pane.kind == SessionKind::Ssh;
+        // A local path typed into a remote shell (or the reverse) points at a
+        // file that does not exist on the other side; hand-off is only
+        // meaningful within one side.
+        if drag.remote != ssh {
+            self.error = Some(
+                self.tr(
+                    "Local paths can only be dropped into local shells, remote paths into SSH shells.",
+                    "本地路径只能拖入本地 shell，远程路径只能拖入 SSH shell。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         let session = pane.session.clone();
 
         let line = dropped_path_line(

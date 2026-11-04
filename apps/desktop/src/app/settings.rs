@@ -1114,9 +1114,20 @@ impl CobDeckApp {
             }
             SettingsTab::Shortcuts => {
                 let mut rows = Vec::new();
+                let shortcuts = self.settings.shortcuts.clone();
                 for (key, value) in &self.settings.shortcuts {
                     let action = key.clone();
                     let recording = self.recording_shortcut.as_deref() == Some(key.as_str());
+                    // Prefix chords ("Ctrl+B c") contain a space and cannot
+                    // collide with a single keystroke; two single chords that
+                    // are equal would silently shadow each other.
+                    let conflict = !recording
+                        && !value.contains(' ')
+                        && shortcuts
+                            .values()
+                            .filter(|other| other.eq_ignore_ascii_case(value))
+                            .count()
+                            > 1;
                     rows.push(
                         div()
                             .id(SharedString::from(format!("shortcut-{key}")))
@@ -1143,13 +1154,15 @@ impl CobDeckApp {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgba(if recording {
+                                    .text_color(rgba(if recording || conflict {
                                         theme::warn()
                                     } else {
                                         theme::accent()
                                     }))
                                     .child(if recording {
                                         self.tr("press keys…", "按下快捷键…")
+                                    } else if conflict {
+                                        format!("{} (!)", value)
                                     } else {
                                         value.clone()
                                     }),

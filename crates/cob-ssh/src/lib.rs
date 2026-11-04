@@ -26,13 +26,22 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Transport setup stages each get their own deadline. TCP/DNS can blackhole,
+/// a server can accept the socket and never answer the auth exchange, and a
+/// PTY/shell request can be left unanswered; without these the connect task
+/// (and the UI's busy state) would hang forever.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
+const CHANNEL_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub enum SshAuth {
-    Password(String),
+    /// Wiped from memory when the config is dropped: a remote window keeps
+    /// its config for the whole session to open new tabs.
+    Password(cob_secret::SecretString),
     Key {
         path: PathBuf,
-        passphrase: Option<String>,
+        passphrase: Option<cob_secret::SecretString>,
     },
     /// Delegate signing to a running OpenSSH agent (Pageant is used as a
     /// Windows fallback when the OpenSSH named pipe is absent).
@@ -610,22 +619,34 @@ pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
     });
     let remote_ip = resolve_remote_ip(&config.host, config.port).await;
 
-    let mut session = client::connect(ssh_config, (config.host.as_str(), config.port), handler)
-        .await
-        .map_err(|connect_error| {
-            let detail = error.try_lock().ok().and_then(|guard| guard.clone());
-            match detail {
-                Some(detail) => anyhow::anyhow!(detail),
-                None => anyhow::anyhow!("ssh connect failed: {connect_error}"),
-            }
-        })?;
+    let mut session = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        client::connect(ssh_config, (config.host.as_str(), config.port), handler),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("ssh connect timed out after {}s", CONNECT_TIMEOUT.as_secs()))?
+    .map_err(|connect_error| {
+        let detail = error.try_lock().ok().and_then(|guard| guard.clone());
+        match detail {
+            Some(detail) => anyhow::anyhow!(detail),
+            None => anyhow::anyhow!("ssh connect failed: {connect_error}"),
+        }
+    })?;
 
-    authenticate(&mut session, &config).await?;
+    tokio::time::timeout(AUTH_TIMEOUT, authenticate(&mut session, &config))
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "ssh authentication timed out after {}s",
+                AUTH_TIMEOUT.as_secs()
+            )
+        })??;
 
     let control = SshControl::new(config.clone(), session);
     let (channel, channel_permit) = control.open_session().await?;
-    channel
-        .request_pty(
+    tokio::time::timeout(
+        CHANNEL_SETUP_TIMEOUT,
+        channel.request_pty(
             true,
             "xterm-256color",
             config.cols.max(2) as u32,
@@ -633,12 +654,14 @@ pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
             0,
             0,
             &[],
-        )
+        ),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("server did not answer the PTY request"))?
+    .context("server rejected the PTY request")?;
+    tokio::time::timeout(CHANNEL_SETUP_TIMEOUT, channel.request_shell(true))
         .await
-        .context("server rejected the PTY request")?;
-    channel
-        .request_shell(true)
-        .await
+        .map_err(|_| anyhow::anyhow!("server did not answer the shell request"))?
         .context("server rejected the shell request")?;
     // The shell starts exactly where sshd starts it (the login directory).
     // Nothing is written to the PTY before the user types: no `cd`, no
@@ -687,14 +710,14 @@ async fn authenticate(
     match &config.auth {
         SshAuth::Password(password) => {
             let result = session
-                .authenticate_password(&config.user, password)
+                .authenticate_password(&config.user, password.as_str())
                 .await
                 .context("password authentication failed")?;
             if !result.success() {
                 // PAM-backed servers commonly advertise keyboard-interactive
                 // instead of the plain password method. The same secret is the
                 // only input this flow can supply without another UI round.
-                match keyboard_interactive(session, &config.user, password).await {
+                match keyboard_interactive(session, &config.user, password.as_str()).await {
                     Ok(true) => return Ok(()),
                     _ => bail!("Authentication failed for {}@{}", config.user, config.host),
                 }

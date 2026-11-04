@@ -204,9 +204,10 @@ impl Element for TerminalElement {
                     font = font.italic();
                 }
                 let color = to_hsla(segment.fg);
+                let underline_color = segment.style.underline_color.map_or(color, to_hsla);
                 let underline = segment.style.underline.then_some(UnderlineStyle {
                     thickness: px(1.0),
-                    color: Some(color),
+                    color: Some(underline_color),
                     wavy: false,
                 });
                 let run = TextRun {

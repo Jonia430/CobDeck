@@ -27,6 +27,9 @@ pub(super) struct DiffView {
     /// Working-tree text the current rows were computed from. Edits update the
     /// rows only after the autosave debounce.
     pub(super) working_text: String,
+    /// Horizontal offset in pixels shared by both halves, so a long line can
+    /// be read without widening the window.
+    pub(super) h_scroll: f32,
 }
 
 /// Flattened rows of the diff being painted, keyed by the view and its
@@ -439,6 +442,7 @@ impl OpenFile {
                 error: None,
                 busy: false,
                 working_text,
+                h_scroll: 0.0,
             }))),
             save_path,
             saving: false,

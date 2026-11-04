@@ -71,6 +71,10 @@ pub struct Terminal {
     palette: Palette,
     cols: u16,
     rows: u16,
+    /// Painted cell size in device-independent pixels, reported by the UI.
+    /// Programs query it with CSI 14 t/16 t; replying 0×0 breaks TUI layout.
+    cell_width: u16,
+    cell_height: u16,
     generation: u64,
     effects: Arc<Mutex<Effects>>,
 }
@@ -94,9 +98,23 @@ impl Terminal {
             palette: Palette::default(),
             cols,
             rows,
+            // Unknown until the UI paints the pane; a real value replaces
+            // this on the first measured frame.
+            cell_width: 0,
+            cell_height: 0,
             generation: 0,
             effects,
         }
+    }
+
+    /// Record the painted cell size so CSI 14/16 replies carry real pixels.
+    pub fn set_cell_size(&mut self, width: u16, height: u16) {
+        self.cell_width = width;
+        self.cell_height = height;
+    }
+
+    pub fn cell_size(&self) -> (u16, u16) {
+        (self.cell_width, self.cell_height)
     }
 
     pub fn palette(&self) -> &Palette {
@@ -129,8 +147,8 @@ impl Terminal {
         let window_size = WindowSize {
             num_lines: self.rows,
             num_cols: self.cols,
-            cell_width: 0,
-            cell_height: 0,
+            cell_width: self.cell_width,
+            cell_height: self.cell_height,
         };
         for formatter in effects.size_requests.drain(..) {
             output
@@ -271,6 +289,7 @@ impl Terminal {
         let display_offset = grid.display_offset();
         let history_size = grid.history_size();
         let mut cells = vec![FrameCell::default(); cols * rows];
+        let mut hyperlinks: Vec<(u32, std::sync::Arc<str>)> = Vec::new();
 
         for indexed in grid.display_iter() {
             let point = indexed.point;
@@ -285,6 +304,9 @@ impl Terminal {
                 bold: flags.contains(Flags::BOLD),
                 italic: flags.intersects(Flags::ITALIC | Flags::BOLD_ITALIC),
                 underline: flags.intersects(Flags::ALL_UNDERLINES),
+                underline_color: cell
+                    .underline_color()
+                    .map(|color| self.palette.resolve(color, false)),
                 strikeout: flags.contains(Flags::STRIKEOUT),
                 dim: flags.contains(Flags::DIM),
                 inverse: flags.contains(Flags::INVERSE),
@@ -298,7 +320,11 @@ impl Terminal {
                     zero_len += 1;
                 }
             }
-            cells[row as usize * cols + point.column.0] = FrameCell {
+            let index = row as usize * cols + point.column.0;
+            if let Some(link) = cell.hyperlink() {
+                hyperlinks.push((index as u32, std::sync::Arc::from(link.uri())));
+            }
+            cells[index] = FrameCell {
                 ch: cell.c,
                 zero,
                 zero_len,
@@ -349,6 +375,7 @@ impl Terminal {
             history_size,
             modes: Modes::from_term_mode(*self.term.mode()),
             generation: self.generation,
+            hyperlinks,
         };
         frame
     }
@@ -697,6 +724,42 @@ mod tests {
             );
         }
         assert!(!dump.contains("2026"), "escape bytes reached the grid");
+    }
+
+    #[test]
+    fn size_queries_report_the_painted_cell_metrics() {
+        let mut term = Terminal::new(80, 24, 100);
+        term.set_cell_size(9, 18);
+        // CSI 14 t: text-area size = grid × cell size. (alacritty_terminal
+        // does not parse CSI 16 t, so the cell query has no reply to fix.)
+        let output = term.feed(b"\x1b[14t");
+        assert_eq!(
+            String::from_utf8_lossy(&output.pty_write),
+            "\x1b[4;432;720t"
+        );
+    }
+
+    #[test]
+    fn sgr_58_underline_colour_reaches_the_frame() {
+        let mut term = Terminal::new(10, 2, 10);
+        term.feed(b"\x1b[4;58:2::255:0:0mX");
+        let frame = term.frame();
+        assert!(frame.cells[0].style.underline);
+        assert_eq!(
+            frame.cells[0].style.underline_color,
+            Some(crate::color::Rgb::new(255, 0, 0))
+        );
+    }
+
+    #[test]
+    fn osc8_hyperlinks_cover_only_the_span() {
+        let mut term = Terminal::new(20, 2, 10);
+        term.feed(b"\x1b]8;;https://example.com\x1b\\go\x1b]8;;\x1b\\ there");
+        let frame = term.frame();
+        assert_eq!(frame.hyperlink(0, 0), Some("https://example.com"));
+        assert_eq!(frame.hyperlink(0, 1), Some("https://example.com"));
+        assert_eq!(frame.hyperlink(0, 3), None);
+        assert_eq!(frame.hyperlink(9, 0), None);
     }
 
     #[test]

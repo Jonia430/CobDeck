@@ -277,7 +277,7 @@ impl CobDeckApp {
         let auth = match &saved.auth {
             SavedAuth::Key { path, .. } => SshAuth::Key {
                 path: path.clone(),
-                passphrase: secret.filter(|secret| !secret.is_empty()),
+                passphrase: secret.filter(|secret| !secret.is_empty()).map(Into::into),
             },
             SavedAuth::Password { .. } => {
                 let Some(secret) = secret.filter(|secret| !secret.is_empty()) else {
@@ -293,7 +293,7 @@ impl CobDeckApp {
                     );
                     return;
                 };
-                SshAuth::Password(secret)
+                SshAuth::Password(secret.into())
             }
             SavedAuth::Agent => SshAuth::Agent,
         };
@@ -499,8 +499,14 @@ impl CobDeckApp {
             terminal,
             control,
             remote_ip,
-            warning: _,
+            warning,
         } = session;
+        // A host key that could not be persisted is only discovered during
+        // connection; report it for every tab, not just the window's first
+        // session.
+        if let Some(message) = warning {
+            self.error = Some(message);
+        }
         let handle = Arc::new(terminal);
         // SSH sessions are created by `cob-ssh`, which knows nothing about the
         // UI theme; give the actor the active palette before its first frame.
@@ -1500,10 +1506,12 @@ fn split_remote_query(query: &str, home: &str) -> Option<(String, String)> {
         return None;
     }
     if text.ends_with('/') {
-        let parent = if text.len() > 1 {
-            text.trim_end_matches('/').to_string()
-        } else {
+        // `//` (or `///`) normalizes to the root, not to an empty parent.
+        let trimmed = text.trim_end_matches('/');
+        let parent = if trimmed.is_empty() {
             "/".to_string()
+        } else {
+            trimmed.to_string()
         };
         return Some((parent, String::new()));
     }
@@ -1568,6 +1576,15 @@ mod tests {
         );
         assert_eq!(
             split_remote_query("/", "/home/dev"),
+            Some(("/".to_string(), String::new()))
+        );
+        // The root must stay selectable when the user types redundant slashes.
+        assert_eq!(
+            split_remote_query("//", "/home/dev"),
+            Some(("/".to_string(), String::new()))
+        );
+        assert_eq!(
+            split_remote_query("///", "/home/dev"),
             Some(("/".to_string(), String::new()))
         );
         assert_eq!(

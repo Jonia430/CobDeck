@@ -269,7 +269,12 @@ pub fn find_executable(bin: &str, options: &DiscoveryOptions<'_>) -> Option<Path
                 .map(|root| root.join(candidate))
                 .unwrap_or_else(|| candidate.to_path_buf())
         };
-        return executable_candidate(&direct);
+        // A configured absolute path may omit the Windows executable suffix
+        // (`...\npm\claude` instead of `...\npm\claude.cmd`); the shell would
+        // still find it, so discovery must try PATHEXT here too.
+        return direct_candidates(&direct)
+            .into_iter()
+            .find_map(|candidate| executable_candidate(&candidate));
     }
 
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -329,6 +334,20 @@ pub fn find_executable(bin: &str, options: &DiscoveryOptions<'_>) -> Option<Path
         }
     }
     None
+}
+
+/// Candidates for an explicit path: the path itself, then — on Windows — the
+/// same name with every `PATHEXT` suffix when it has no extension of its own.
+fn direct_candidates(path: &Path) -> Vec<PathBuf> {
+    let mut candidates = vec![path.to_path_buf()];
+    if cfg!(windows) && path.extension().is_none() {
+        for ext in pathext() {
+            let mut name = path.as_os_str().to_owned();
+            name.push(ext);
+            candidates.push(PathBuf::from(name));
+        }
+    }
+    candidates
 }
 
 fn executable_candidate(path: &Path) -> Option<PathBuf> {
@@ -424,6 +443,34 @@ mod tests {
             extra_path: None,
         };
         assert!(find_executable("cobdeck-definitely-missing-agent", &options).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_absolute_path_without_extension_finds_the_pathext_binary() {
+        // Keep the fixture inside the workspace: the test sandbox may deny
+        // creating files under the system temp directory.
+        let dir = std::env::current_dir().unwrap().join(format!(
+            "target-pathext-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("cobdeck-fake-agent.CMD");
+        std::fs::write(&script, "@echo off\r\n").unwrap();
+        let options = DiscoveryOptions {
+            project_root: None,
+            extra_path: None,
+        };
+        let found = find_executable(dir.join("cobdeck-fake-agent").to_str().unwrap(), &options);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            found.map(|path| path.file_name().unwrap().to_string_lossy().to_uppercase()),
+            Some("COBDECK-FAKE-AGENT.CMD".to_string())
+        );
     }
 
     #[test]

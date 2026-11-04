@@ -34,7 +34,7 @@ fn config(temp: &std::path::Path) -> Option<SshConfig> {
         host,
         port,
         user,
-        auth: SshAuth::Password(password),
+        auth: SshAuth::Password(password.into()),
         cols: 100,
         rows: 30,
         scrollback: 2_000,

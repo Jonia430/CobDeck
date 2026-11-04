@@ -84,7 +84,7 @@ fn executable_token(tokens: &[String]) -> Option<String> {
                 continue;
             }
             "env" => {
-                index += 1;
+                index = skip_env_arguments(tokens, index + 1);
                 continue;
             }
             "npx" | "bunx" | "pnpx" => {
@@ -111,6 +111,26 @@ fn executable_token(tokens: &[String]) -> Option<String> {
         }
     }
     None
+}
+
+/// Skip `env`'s own arguments (`-i`, `-u NAME`, `--chdir=DIR`, …) so the
+/// command after them is still recognized (`env -i claude`).
+fn skip_env_arguments(tokens: &[String], mut index: usize) -> usize {
+    while index < tokens.len() {
+        let token = tokens[index].as_str();
+        if is_env_assignment(token) {
+            index += 1;
+            continue;
+        }
+        match token {
+            "--" => return index + 1,
+            // Options that consume a separate argument.
+            "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string" => index += 2,
+            _ if token.starts_with('-') && token.len() > 1 => index += 1,
+            _ => return index,
+        }
+    }
+    index
 }
 
 fn is_env_assignment(token: &str) -> bool {
@@ -179,6 +199,25 @@ mod tests {
                 .as_deref(),
             Some("codex")
         );
+    }
+
+    #[test]
+    fn env_options_do_not_hide_the_agent() {
+        let registry = registry();
+        for line in [
+            "env -i claude",
+            "env -u FOO claude",
+            "env --unset=FOO claude",
+            "env -C /tmp claude",
+        ] {
+            assert_eq!(
+                recognize_command(line, &registry)
+                    .map(|agent| agent.id)
+                    .as_deref(),
+                Some("claude"),
+                "{line}"
+            );
+        }
     }
 
     #[test]

@@ -443,6 +443,25 @@ impl CobDeckApp {
             return;
         }
 
+        if let Some(state) = self.rename.as_ref() {
+            // Enter belongs to the IME while a composition is active.
+            let composing = state.input.read(cx).is_composing();
+            if !composing && key == "enter" {
+                self.commit_rename(cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if key == "escape" {
+                self.rename = None;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            // Other keys belong to the name field.
+            return;
+        }
+
         if self.editor_fullscreen && key == "escape" && !self.modal_is_open() {
             self.editor_fullscreen = false;
             self.focus_editor_pending = true;
@@ -618,9 +637,38 @@ impl CobDeckApp {
         }
     }
 
+    /// Actions `execute_shortcut` knows. A profile can name anything; a chord
+    /// bound to an unknown action must fall through to the pane instead of
+    /// being swallowed by the dispatcher.
+    fn is_shortcut_action(action: &str) -> bool {
+        matches!(
+            action,
+            "new_window"
+                | "new_tab"
+                | "split_right"
+                | "split_down"
+                | "close_pane"
+                | "next_tab"
+                | "prev_tab"
+                | "toggle_sidebar"
+                | "toggle_dock"
+                | "palette"
+                | "quick_open"
+                | "save"
+                | "focus_pane"
+                | "go_back"
+                | "go_forward"
+                | "markdown_preview"
+                | "find"
+                | "replace"
+        )
+    }
+
     pub(super) fn single_shortcut_action(&self, keystroke: &gpui::Keystroke) -> Option<String> {
         for (action, chord) in &self.settings.shortcuts {
-            if chord.contains(' ') {
+            // Chords with a space are prefix sequences ("Ctrl+B c") handled by
+            // the prefix state machine, not single keystrokes.
+            if chord.contains(' ') || !Self::is_shortcut_action(action) {
                 continue;
             }
             if chord_matches(chord, keystroke) {

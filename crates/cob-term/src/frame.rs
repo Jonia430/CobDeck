@@ -14,6 +14,9 @@ pub struct Style {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    /// SGR 58 underline colour, already resolved against the palette. `None`
+    /// means the underline (if any) uses the foreground colour.
+    pub underline_color: Option<Rgb>,
     pub strikeout: bool,
     pub dim: bool,
     pub inverse: bool,
@@ -157,6 +160,10 @@ pub struct Frame {
     pub history_size: usize,
     pub modes: Modes,
     pub generation: u64,
+    /// OSC 8 hyperlinks by cell index (`row * cols + col`), sorted so the UI
+    /// can look one up without scanning. Cells outside an OSC 8 span fall back
+    /// to URL detection over the row text.
+    pub hyperlinks: Vec<(u32, std::sync::Arc<str>)>,
 }
 
 impl Frame {
@@ -170,7 +177,20 @@ impl Frame {
             history_size: 0,
             modes: Modes::default(),
             generation: 0,
+            hyperlinks: Vec::new(),
         }
+    }
+
+    /// The OSC 8 URI covering a cell, when the program declared one.
+    pub fn hyperlink(&self, row: usize, col: usize) -> Option<&str> {
+        if row >= self.rows as usize || col >= self.cols as usize {
+            return None;
+        }
+        let index = (row * self.cols as usize + col) as u32;
+        self.hyperlinks
+            .binary_search_by_key(&index, |(cell, _)| *cell)
+            .ok()
+            .map(|found| self.hyperlinks[found].1.as_ref())
     }
 
     #[inline]

@@ -1478,13 +1478,23 @@ impl CobDeckApp {
                 self.reveal_editor_cursor();
             }
             if self.settings.explorer.auto_reveal {
-                self.reveal_open_path(path, remote);
+                self.reveal_open_path(path, remote, cx);
             }
             cx.notify();
             return;
         }
 
         let Some(service) = self.files_service() else {
+            // A pane without a resolved backend (no workspace root, or an SFTP
+            // channel still connecting) must not swallow the click.
+            self.error = Some(
+                self.tr(
+                    "No file backend is available for this pane yet.",
+                    "当前面板还没有可用的文件后端。",
+                )
+                .to_string(),
+            );
+            cx.notify();
             return;
         };
         let remote_fs = match &service {
@@ -1550,29 +1560,22 @@ impl CobDeckApp {
                 }
                 self.set_active_file(file, preview, cx);
                 if self.settings.explorer.auto_reveal {
-                    self.reveal_open_path(path, remote);
+                    self.reveal_open_path(path, remote, cx);
                 }
                 self.reveal_editor_cursor();
                 self.focus_editor_pending = true;
             }
             Err(error) => {
-                let message = error.to_string();
-                if remote {
-                    self.tree.error = Some(message);
-                } else {
-                    self.tree.error = Some(message);
-                }
+                // Opening from Git/Search has nothing to do with the FILES
+                // tree; report it where the user will see it.
+                self.error = Some(error.to_string());
             }
         }
         cx.notify();
     }
 
-    fn reveal_open_path(&mut self, path: &str, remote: bool) {
-        if remote {
-            self.tree.explorer.reveal(path);
-        } else {
-            self.reveal_local_path(path);
-        }
+    fn reveal_open_path(&mut self, path: &str, _remote: bool, cx: &mut Context<Self>) {
+        self.reveal_path(path, cx);
     }
 
     /// Where the caret is right now, if Alt+Left could come back to it. Diff
@@ -2281,6 +2284,10 @@ impl CobDeckApp {
             format!("{}: {error}", self.tr("Invalid pattern", "正则无效"))
         } else if total == 0 {
             self.tr("No results", "无结果").to_string()
+        } else if total == crate::find::MAX_FIND_MATCHES {
+            // The scan stops at the cap; showing a bare number would pretend
+            // the list is complete.
+            format!("{current}/{total}+")
         } else {
             format!("{current}/{total}")
         };
@@ -4236,6 +4243,43 @@ impl CobDeckApp {
                         }),
                     )
                     .on_key_down(cx.listener(Self::editor_key))
+                    // Shift+wheel (or a horizontal trackpad swipe) pans both
+                    // diff halves; rows are clipped, so without this a long
+                    // line can never be read.
+                    .on_scroll_wheel(cx.listener(
+                        |this, event: &gpui::ScrollWheelEvent, _window, cx| {
+                            let delta = match event.delta {
+                                ScrollDelta::Pixels(delta) => {
+                                    if event.modifiers.shift {
+                                        -f32::from(delta.y)
+                                    } else {
+                                        f32::from(delta.x)
+                                    }
+                                }
+                                ScrollDelta::Lines(delta) => {
+                                    if event.modifiers.shift {
+                                        -delta.y * 40.0
+                                    } else {
+                                        delta.x * 40.0
+                                    }
+                                }
+                            };
+                            if delta == 0.0 {
+                                return;
+                            }
+                            let Some(view) = this.active_file().and_then(|file| file.diff.clone())
+                            else {
+                                return;
+                            };
+                            let mut view = view.borrow_mut();
+                            let next = (view.h_scroll - delta).max(0.0);
+                            if next != view.h_scroll {
+                                view.h_scroll = next;
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        },
+                    ))
                     .font_family(TERMINAL_FONT_FAMILY)
                     .child(
                         uniform_list("diff-rows", row_count, processor)
@@ -4376,6 +4420,9 @@ impl CobDeckApp {
             diff_span_text(right_text, right_highlight, right_color)
         };
         let click_line = row.new_line;
+        // Both halves share one horizontal offset so a long line stays aligned
+        // side by side. The gutter never moves.
+        let h_scroll = view.borrow().h_scroll;
 
         let left = div()
             .flex()
@@ -4393,7 +4440,13 @@ impl CobDeckApp {
                     .whitespace_nowrap()
                     .text_xs()
                     .text_color(rgba(left_color))
-                    .child(left_content),
+                    .child(
+                        div()
+                            .relative()
+                            .left(px(-h_scroll))
+                            .whitespace_nowrap()
+                            .child(left_content),
+                    ),
             );
         let right = div()
             .flex()
@@ -4411,7 +4464,13 @@ impl CobDeckApp {
                     .whitespace_nowrap()
                     .text_xs()
                     .text_color(rgba(right_color))
-                    .child(right_content),
+                    .child(
+                        div()
+                            .relative()
+                            .left(px(-h_scroll))
+                            .whitespace_nowrap()
+                            .child(right_content),
+                    ),
             )
             .when(editable, |this| {
                 this.on_mouse_down(
@@ -4434,9 +4493,14 @@ impl CobDeckApp {
                         // font's real advance is a little wider than our
                         // estimate; otherwise long lines park it past the clip.
                         let right_width = ((width - 24.0) * 0.5 - 38.0).max(EDITOR_CHAR_WIDTH);
-                        let max_column =
+                        let visible_columns =
                             ((right_width - 10.0).max(0.0) / EDITOR_CHAR_WIDTH).floor() as usize;
-                        let column = (((f32::from(event.position.x) - text_left).max(0.0)
+                        // The text is shifted left by the horizontal scroll
+                        // offset, so a click maps back by adding it.
+                        let max_column =
+                            visible_columns + (h_scroll / EDITOR_CHAR_WIDTH).floor() as usize;
+                        let column = ((((f32::from(event.position.x) - text_left + h_scroll)
+                            .max(0.0))
                             / EDITOR_CHAR_WIDTH)
                             .round() as usize)
                             .min(max_column);
@@ -5220,13 +5284,7 @@ impl CobDeckApp {
         };
         self.show_dock = true;
         self.dock_tab = DockTab::Files;
-        if self.active_remote().is_some() {
-            if !self.tree.explorer.reveal(&relative) {
-                self.reload_tree(cx);
-            }
-        } else {
-            self.reveal_local_path(&relative);
-        }
+        self.reveal_path(&relative, cx);
         cx.notify();
     }
 
