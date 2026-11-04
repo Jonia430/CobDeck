@@ -16,7 +16,7 @@
 | UI | [GPUI](https://gpui.rs) 0.2.2 | GPU 渲染（Windows 走 Direct3D 11 / DirectWrite），原生窗口、键盘与 IME 基础 |
 | 终端内核 | `alacritty_terminal` 0.26 | VT 解析、网格、scrollback、**resize reflow** |
 | 本地 PTY | `portable-pty` 0.9 | Windows ConPTY / Unix PTY |
-| SSH | `ruSSH` 0.64（ring） | 纯 Rust SSH，PTY + shell + resize；known_hosts 校验 |
+| SSH | `russh` 0.64（ring） | 纯 Rust SSH，PTY + shell + resize；known_hosts 校验 |
 | 异步 | Tokio | SSH 连接与通道任务 |
 | 测试 | `cargo test` | 终端 reflow / 快速输出 + resize 压测；SSH 端到端回环 |
 
@@ -45,40 +45,47 @@
 ```text
 CobDeck/
 ├── apps/
-│   └── desktop/                 # 原生应用入口、窗口、侧栏、tab、SSH 表单
-│       └── src/
-│           ├── main.rs
-│           ├── app.rs
-│           ├── app/
-│           │   └── connections.rs   # 最近工作区、已保存 SSH 会话与加密密码
-│           ├── runtime.rs       # 进程级 Tokio runtime（SSH 长任务）
-│           └── ui/
-│               ├── terminal.rs      # GPUI 终端绘制（只画 Frame）
-│               ├── terminal_view.rs # 输入、滚动、剪贴板、焦点
-│               └── text_field.rs    # SSH 表单的轻量输入框
+│   └── desktop/                 # 原生应用入口与全部 UI
+│       ├── src/
+│       │   ├── main.rs          # 窗口、日志、启动恢复
+│       │   ├── app.rs           # 应用 shell（state/new/i18n/Render）
+│       │   ├── app/             # files/scm/search/editor/settings/ssh/remote/
+│       │   │                    # dock/keys/modals/panes/palette 等功能模块
+│       │   ├── editor_model.rs  # 编辑器 tab / diff 模型
+│       │   ├── image_model.rs   # 图片缩放/平移几何
+│       │   ├── nav.rs           # Alt+Left/Right 跳转历史
+│       │   ├── storage.rs       # 状态文件名（唯一来源）
+│       │   ├── clipboard.rs     # Windows CF_HDROP
+│       │   └── ui/              # 终端绘制、输入、共用输入框
+│       └── resources/           # 内嵌字体、Starship、图标
 ├── crates/
-│   ├── cob-brand/              # 产品名/可执行名/目录名/环境变量的唯一来源
-│   ├── cob-agent/              # Agent catalog/发现/状态机（OSC 7501/133）
-│   ├── cob-layout/             # tab、递归 split、ratio、序列化
-│   ├── cob-workspace/          # workspace 列表、root 校验、state.json
-│   ├── cob-connections/        # 最近工作区 & 已保存 SSH 会话
-│   ├── cob-secret/             # Windows DPAPI 加密的密码/口令
-│   ├── cob-fs/                 # workspace 相对路径、原子写、etag、文件树数据
-│   ├── cob-git/                # status/diff/stage/unstage/commit/discard
-│   ├── cob-config/             # settings：语言、字号、Agent 禁用、快捷键
-│   ├── cob-search/             # 全文搜索（literal/regex、大小写、忽略规则）
-│   ├── cob-term/               # 纯终端核心：VT、颜色、Frame、按键编码
-│   ├── cob-session/            # 单写者 actor、本地 PTY、stream 传输桥
-│   ├── cob-ssh/                # SSH 连接、共享 control、exec/SFTP、PTY/shell
-│   └── cob-remote/             # SFTP 远程 workspace 文件系统
-├── docs/                        # 架构、resize 说明、截图
-├── scripts/                     # Windows GNU 构建脚本
+│   ├── cob-brand/               # 产品名/可执行名/目录名/环境变量的唯一来源
+│   ├── cob-agent/               # Agent 目录、进程归属、屏幕清单、状态机
+│   ├── cob-layout/              # tab、递归 split、ratio、序列化
+│   ├── cob-workspace/           # workspace 列表、root 校验、state.json
+│   ├── cob-connections/         # 最近工作区 & 已保存 SSH 会话
+│   ├── cob-secret/              # Windows DPAPI 加密的密码/口令
+│   ├── cob-fs/                  # workspace 相对路径、原子写、etag
+│   ├── cob-fsops/               # 本地/SFTP 共用的文件变更与保存决策
+│   ├── cob-git/                 # status/diff/stage/unstage/commit/discard
+│   ├── cob-gitcmd/              # 本地/SSH Git 命令构造与参数校验
+│   ├── cob-scm/                 # SCM 分组/资源/视图模型
+│   ├── cob-explorer/            # 懒加载文件树、嵌套、glob
+│   ├── cob-search/              # 全文搜索（literal/regex、大小写、忽略规则）
+│   ├── cob-term/                # 纯终端核心：VT、颜色、Frame、按键编码
+│   ├── cob-session/             # 单写者 actor、PTY、stream 传输桥、进程探测
+│   ├── cob-ssh/                 # SSH 连接、control、exec/SFTP、PTY/shell
+│   ├── cob-remote/              # SFTP 远程 workspace 文件系统
+│   ├── cob-config/              # settings：语言、主题、字号、快捷键、Agent
+│   └── cob-persist/             # 原子 JSON 读写
+├── docs/                        # 架构、产品、截图
+├── scripts/                     # 构建/运行/测试/签名/dev 脚本
 ├── Cargo.toml                   # workspace
 ├── rust-toolchain.toml
 └── .cargo/config.toml           # Windows GNU 链接器
 ```
 
-每个 crate 只负责一件事：`cob-term` 不知道 PTY/SSH，`cob-session` 不知道 GPUI，`cob-ssh` 不知道窗口。产品名、可执行文件名、配置目录名和环境变量名只在 `cob-brand` 中定义一次。这样后续加分屏、文件树、Git 或换终端内核时，不需要再动终端正确性。
+每个 crate 只负责一件事：`cob-term` 不知道 PTY/SSH，`cob-session` 不知道 GPUI，`cob-ssh` 不知道窗口。`app.rs` 保留为约 4 千行的应用 shell，功能 UI 和动作在 `apps/desktop/src/app/` 的对应模块里。产品名、可执行文件名、配置目录名和环境变量名只在 `cob-brand` 中定义一次。这样后续加分屏、文件树、Git 或换终端内核时，不需要再动终端正确性。
 
 ## 构建与运行
 
@@ -142,7 +149,7 @@ CobDeck/
 
 签名只证明“谁构建的、文件没被改过”，**不等于**能跳过 SmartScreen：SmartScreen 的信誉是另一套机制，只认受公开信任的 CA 签发、且已有下载信誉的证书（EV 证书建立信誉最快）。所以自签名证书照样会弹“Windows 已保护你的电脑”。开发机上要消掉这个提示，只能关闭 Windows 安全中心 → 应用和浏览器控制 → 基于声誉的保护里的“检查应用和文件”，或者从终端启动 exe（不经过 Explorer 的 SmartScreen 检查）。证书文件（`*.pfx`、`*.cer`、`certs/`）已在 `.gitignore` 里，私钥不要提交。
 
-> 当前这台 Windows 机器上，`--release` 产物约 **15.5 MB**，启动后工作集约 **61 MB**；不是 Electron 那种“一个窗口几百 MB”。
+> 当前 release 的 `cobdeck.exe` 约 **43 MB**（含内嵌字体、Starship 和图标）；不是 Electron 那种“一个窗口几百 MB”，首次启动的内存占用没有重新基准测试。
 
 ### MSVC 工具链
 
@@ -167,9 +174,9 @@ cargo run -p cobdeck
 
 ## 使用
 
-![SSH connect](docs/SSH.png)
+![CobDeck SSH 连接](docs/ssh.png)
 
-- 启动后默认打开一个本地 PowerShell / `$SHELL` 会话；默认使用内置 Starship 的 `nerd-font-symbols` 预设（随应用内置 CaskaydiaMono Nerd Font Mono，无需系统安装字体），可在设置里切换 7 套 Starship 官方预设；
+- 启动后先恢复上次的窗口/工作区；首次使用或没有恢复的会话时，点击标签栏 **+**（或 `Ctrl+B c` / 命令面板）新建本地 shell。默认使用内置 Starship 的 `nerd-font-symbols` 预设（随应用内置 CaskaydiaMono Nerd Font Mono，无需系统安装字体），可在设置里切换 7 套 Starship 官方预设；
 - 新建 tab 用标签栏的 **+**、`Ctrl+B c` 或命令面板：默认标题按 Herdr 的编号规则取当前工作区里最小的空闲正整数（`1`、`2`、`3`…），本地与 SSH tab 都如此；双击标签可重命名。窗格标题栏只显示当前 shell 类型（如 `bash` / `fish` / `zsh` / `PowerShell 7`，手动重命名时显示新名称），右侧是左右/上下分屏和关闭按钮；
 - 右侧是独立纵向布局：打开文件时，编辑器在终端与 FILES/SEARCH/GIT 栏之间展开，不会替换面板；终端与编辑器之间是 1px 分隔线（拖动热区约 9px），鼠标在分隔线附近都能拖动；最右侧竖条切换 FILES / SEARCH / GIT，点击已激活项可收起面板；
 - 左侧栏、编辑器、FILES/GIT 栏之间都可以拖动分隔条调宽（双击分屏分隔条恢复 50%）；三个面板宽度都会写入 `settings.json`，下次启动恢复；
@@ -189,7 +196,7 @@ cargo run -p cobdeck
 - 把 **FILES 或 GIT** 里的文件行拖到任意终端窗格，会把绝对路径插入该 shell/Agent 的输入行（多选按空格分隔；本地按平台 shell 加引号，SSH 用 POSIX 引号；远程路径拼远程根，Git 路径拼仓库根），并自动聚焦该窗格；拖拽只传路径，不移动或复制文件；
 - 右侧 **SEARCH** 是独立的内容搜索视图：输入框左侧 `▸` / `▾` 展开或收起替换行，右侧是 `Aa` / `ab` / `.*` / `AB` 选项和 include/exclude 详情、multiline、context lines 和 maxResults；结果按文件分组并显示每文件命中数，可折叠；`F4` / `Shift+F4` 在命中之间跳转，`Enter` 打开；Replace / Replace All 在本地和远程都可用，替换后结果栏提供一步 **撤销**；远程 context lines 降级（grep 输出无法区分上下文行）；
 - 右侧 **GIT** 顶部是 commit message 输入框和 Commit 下拉（Commit / Commit & Push / Sync / Publish / Continue）；提交支持 `Ctrl+Enter`、空消息/长度提示、smart commit、amend、sign-off、提交后 push/sync；下方显示分支、upstream、ahead/behind、staged/changes；逐文件 `+` stage、`−` unstage、`↺` discard（staged 行也支持一键取消暂存并还原整个文件；未跟踪文件按设置移入回收站；点 `↺` 会先弹出确认框），`▤` 打开 hunk 弹窗并按 hunk 暂存/取消暂存，支持 stage all/unstage all；Merge 组提供 `O` / `T` 接受 ours/theirs，`✓` 暂存即标记解决；编辑器 gutter 显示 Quick Diff 标记（新增/修改/删除），点击标记打开 diff；点击文件打开 VS Code 风格的**并排 diff**：左侧是原内容（unstaged 为暂存区、staged 为 HEAD），右侧是当前内容（unstaged 为工作区、staged 为暂存区），两侧按行对齐，新增/删除行使用浅绿/浅红底色，改动字符（包括空格、Tab）用深绿/深红底色块标出；unstaged diff 的右侧就是工作区文件，可直接点击定位光标并输入，停止输入后自动保存并重新对齐 hunk（staged diff 与左侧始终只读）；头部 `↑` / `↓`（或 `F7` / `Shift+F7`、`Alt+↑` / `Alt+↓`）在改动之间快速跳转，每处改动中间的 `→` 可单独撤销这一处，两处改动之间的“N 行未更改”可点击展开上下文；提交后刷新 Git 状态时，对应的并排 diff、hunk 弹窗会自动关闭；点分支可切换、`+` 新建、`×` 删除，右上角 `⋯` 菜单提供 fetch / pull / push / stash；**STASHES** 支持 stash / apply / pop / drop，点击储藏行可在编辑器中查看它的完整 diff（包含 `-u` 储藏进去的未跟踪文件）；下方 **RECENT** 列出最近 15 个提交，点击查看只读 `git show` diff；编辑器支持 `Ctrl+Z` / `Ctrl+Y` 撤销/重做；
-- 每个本地 workspace 的 tab/分屏比例/窗格标题/本地 cwd 会写入 `layouts.json`，下次启动自动恢复（本地 shell 仍以当前 workspace 根目录为准，旧布局里记录的目录只作回退；旧版遗留的 SSH pane 不会再在本地窗口恢复）；远程窗口的 workspace 列表按连接写入 `remote/<user>@<host>-<port>/state.json`，启动恢复时打开该主机上次 active 的 workspace 并建立一个新 Shell tab，其他远程工作区从侧栏切换时各自建立新的 SSH 连接；打开的文件、active file 与光标位置写入 `workspace-state.json`，切换 workspace 或重启后恢复；密码/带 passphrase 的私钥可通过添加工作区里的最近 SSH 条目或 SSH 表单顶部的已保存会话一键重连；窗口默认 1600×900，可自由缩放；窗口尺寸、侧栏/编辑器/右侧栏宽度写入 `settings.json`；
+- 每个本地 workspace 的 tab/分屏比例/窗格标题/本地 cwd 会写入 `layouts.json`，下次启动自动恢复（本地 shell 仍以当前 workspace 根目录为准，旧布局里记录的目录只作回退；旧版遗留的 SSH pane 不会再在本地窗口恢复）；远程窗口的 workspace 列表按连接写入 `remote/<user>@<host>-<port>/state.json`，启动恢复时打开该主机上次 active 的 workspace 并建立一个新 Shell tab，其他远程工作区从侧栏切换时各自建立新的 SSH 连接；打开的文件、active file 与光标位置写入 `workspace-state.json`，切换 workspace 或重启后恢复；密码/带 passphrase 的私钥可通过添加工作区里的最近 SSH 条目或 SSH 表单顶部的已保存会话一键重连；窗口默认按当前显示器约 70% 的宽高打开（至少 1600×900，并受屏幕可用区域约束），可自由缩放；窗口尺寸、侧栏/编辑器/右侧栏宽度写入 `settings.json`；
 - `Ctrl+Shift+P` / `Ctrl+P` 打开命令面板：输入文件名快速打开，或输入 `?关键词` 做全文搜索（结果显示 `path:line`，Enter 跳到对应行；SSH 窗格下改为远端 `grep`）；命令面板也提供 new shell / split / git / SSH / Explain agent state 等动作（Explain agent state 只读展示当前窗格的 agent 来源、状态判定层、命中的屏幕规则、可见证据和集成上报，便于排查误判）；
 - `Ctrl+,` 或状态栏左下角 SSH 入口左侧的 **⚙**：切换 English/中文（主窗口、设置、对话框、文件/编辑器/Git/SSH 控件）、调整终端字号、在 **主题** 下选择 UI 主题（终端单元格的前景/背景、ANSI 16 色与光标颜色随主题生效，已经不是固定内置暗色）和 Starship 官方提示符预设、禁用/启用 Agent、注册自定义 Agent、点击快捷键行按新组合键重绑，快捷键页也提供 **恢复默认**（弹窗确认后生效）；**Agent** 页的目录对齐 Herdr 支持的 Agent（Claude Code、Codex、GitHub Copilot CLI、Cursor Agent CLI、OpenCode、Pi、OMP、Droid、Devin CLI、Kimi Code CLI、Kilo Code CLI、Hermes、Qoder CLI、Qwen Code、Letta Code、MastraCode、Grok CLI、Antigravity CLI、Amp、Kiro CLI、Maki、Gemini CLI、Cline、Command Code、Crush、Muse Code、Prime Agent；不再列出内置 demo），未安装的显示 “未安装”，点 **刷新** 重新扫描当前机器/当前 SSH 主机的 PATH，运行中新装的 Agent 无需重启；**Editor & Source Control** 只保留日常会用到的 auto save 模式、删除确认、自动定位、preview tab 和搜索使用 `.gitignore`，并有一键 **恢复默认**（先弹窗确认；其余选项固定使用内置默认值）；设置写入 `settings.json`；文件嵌套与 badge 规则只在 `settings.json` 里配置：`explorer.file_nesting_patterns` 是 `{ "parent": "*.ts", "children": "${capture}.js" }` 数组（`children` 逗号分隔，规则按数组顺序生效），`explorer.badges` 是 `{ "pattern": "*.lock", "label": "L", "color": "#ff8800" }` 数组（`color` 省略则用主题强调色）；
 - 会话状态来自 OSC 7501/133 + 输出/静默启发式：`starting / working / thinking / waiting / blocked / idle / exited / error`，只在左侧工作区用彩色指示灯表示，不在窗格标题和状态栏重复显示文字；
@@ -235,7 +242,7 @@ cargo test --workspace
 # 产物：target\release\cobdeck.exe
 ```
 
-`profile.release` 目前保留 `debug-assertions = true`，让 GPUI 走运行时 HLSL 编译，这样没有 Windows SDK 的 `fxc.exe` 也能出 release。装了 Windows SDK、想预编译 shader 的话，把 `Cargo.toml` 里该行改成 `false` 即可。
+`profile.release` 目前仍保留 `debug-assertions = true`，GPUI 会走运行时 HLSL 编译，并从**构建机的 Cargo registry 绝对路径**读取 `shaders.hlsl`；因此 `target/release/cobdeck.exe` 不能直接复制到没有该路径的机器，否则会报 `Error creating DirectWriteTextSystem`。正式分发应把 `debug-assertions` 改成 `false`，在构建机安装 Windows SDK 的 `fxc.exe`（或设置 `GPUI_FXC_PATH`），让 shader 在构建时嵌入 exe；临时 shader 补丁和安装程序待办见 [docs/VSCODE-PARITY-TODO.md](docs/VSCODE-PARITY-TODO.md)。
 
 ## 当前边界
 
@@ -256,12 +263,13 @@ cargo test --workspace
 - 多仓库/多根 workspace、diff 已暂存侧的 undo 尚未实现；GIT 面板只保留变更/暂存、提交、分支和提交历史，工作树与单文件时间线已移除；
 - hot exit 备份覆盖所有本地工作区（包括被 stash 的非活动工作区），备份写入是原子的（临时文件 + fsync + rename），删除工作区时会一并删除它的备份；关闭仍有未保存文件的本地工作区会被拒绝，先保存或关闭这些文件；远程工作区不写本地 hot exit 备份；macOS 没有回收站 restore API，删除撤销会给出明确的不支持提示；
 - 少量诊断错误/提示仍为英文；
-- 还没有安装包、签名、自动更新；
+- 还没有安装包和自动更新；已有自签名/CA PFX 的签名脚本，但正式分发尚未使用受信任证书签名；
+- 当前 release 仍依赖构建机的 GPUI shader 源码路径，不能只拷 exe 到干净机器；需要 shader 补丁，或改成 `debug-assertions=false` 后重新构建（Inno Setup 安装包见 TODO）；
 - Linux/macOS 的 GPUI 构建尚未在真实机器上回归。
 
 ## 路线图
 
-> 近期执行清单以 [docs/VSCODE-PARITY-TODO.md](docs/VSCODE-PARITY-TODO.md) 的 P0–P8 为准（含终端质量 P8）；下面是更长期的产品路线图。
+> 近期执行清单以 [docs/VSCODE-PARITY-TODO.md](docs/VSCODE-PARITY-TODO.md) 的 P0–P8 和末尾“待排期”项为准；下面是更长期的产品路线图。
 
 1. **P1 终端体验**：IME、字体缩放、可配置快捷键、编辑器选择与自动滚动。
 2. **P2 工作台细节**：可视化 known_hosts、SSH Agent、更多 Agent 元数据。
