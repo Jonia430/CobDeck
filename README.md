@@ -2,8 +2,6 @@
 
 > 一个原生、GPU 加速的伪终端工作台。可以开本地 shell，也可以直接 SSH 到远程服务器；每个会话只有**一个**终端状态机，AI 输出再快、窗口随便拖，也不会重复或错乱。
 >
-> 从旧版升级：首次启动会把旧配置目录 `hive-deck` 复制到 `cobdeck`（便携模式 `.hive-deck` → `.cobdeck`），旧目录保留不动；已保存的 SSH 密码仍可解密。
->
 > 产品目标见 [docs/PRD.md](docs/PRD.md)，已确认的产品意图与架构取舍见 [docs/PRODUCT.md](docs/PRODUCT.md)：让 Windows 用户在一个原生工作台里使用远程 Linux 上的 AI Agent 编程。本文描述的是当前实现形态。
 
 ![CobDeck overview](docs/overview.png)
@@ -20,22 +18,11 @@
 | 异步 | Tokio | SSH 连接与通道任务 |
 | 测试 | `cargo test` | 终端 reflow / 快速输出 + resize 压测；SSH 端到端回环 |
 
-> 旧版是 Web-first 原型（React 19 + xterm.js + CodeMirror + Vite + Node 24 + node-pty + WebSocket）。它已经完整保留在 Git 里，不再位于工作树：标签 `archive/web-first-2026-10-24`。取回方式见 [docs/legacy-web.md](docs/legacy-web.md)。
-
-## 为什么不再用 Web
-
-旧版不是“页面不好看”，而是**同一个会话同时存在两个终端模拟器**：
-
-- 浏览器里的 xterm.js；
-- 服务端的 `@xterm/headless`，用于断线快照。
-
-窗口拖动时，浏览器先 `fit()`，WebSocket 再把新尺寸发给服务端；服务端改自己的 headless 网格、序列化 ANSI 快照，客户端 `reset()` 后重放，同时实时字节还在继续到达。只要 AI 正在高速输出，重放和实时流就会交错，出现重复行、半行、错位。断线重连的快照机制也有同样的窗口。
-
-新版把这个问题从架构上消掉，而不是调参数：
+## 终端模型
 
 - **一个会话一个 actor 线程**，只有它持有 VT 状态；
-- UI 只接收**完整快照帧**，从不解析、从不重放字节；
-- resize 和输出进入**同一个有序队列**，resize 前先消化已到达的输出，再对网格做 reflow，最后通知 PTY/SSH；
+- UI 只接收**完整快照帧**，从不解析 ANSI、从不重放字节；
+- resize 和输出进入**同一个有序队列**：先消化已到达的输出，再对网格做 reflow，最后通知 PTY/SSH；
 - 帧发布是 latest-wins，快速输出时中间帧可以被丢弃，但字节永远不会被丢弃或重放。
 
 更细的说明：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 和 [docs/RESIZE.md](docs/RESIZE.md)。
@@ -137,8 +124,6 @@ CobDeck/
    cargo run -p cobdeck
    ```
 
-> 为什么不用 WebView：Tauri/Electron 仍然把 HTML 终端塞进窗口，resize 重新排版仍由 xterm.js 负责；而且 Electron 体积与内存都不符合“轻量”。这里从窗口到 VT 都是原生代码。
-
 ### 可选：给 exe 签名
 
 ```powershell
@@ -149,7 +134,7 @@ CobDeck/
 
 签名只证明“谁构建的、文件没被改过”，**不等于**能跳过 SmartScreen：SmartScreen 的信誉是另一套机制，只认受公开信任的 CA 签发、且已有下载信誉的证书（EV 证书建立信誉最快）。所以自签名证书照样会弹“Windows 已保护你的电脑”。开发机上要消掉这个提示，只能关闭 Windows 安全中心 → 应用和浏览器控制 → 基于声誉的保护里的“检查应用和文件”，或者从终端启动 exe（不经过 Explorer 的 SmartScreen 检查）。证书文件（`*.pfx`、`*.cer`、`certs/`）已在 `.gitignore` 里，私钥不要提交。
 
-> 当前 release 的 `cobdeck.exe` 约 **43 MB**（含内嵌字体、Starship 和图标）；不是 Electron 那种“一个窗口几百 MB”，首次启动的内存占用没有重新基准测试。
+> 当前 release 的 `cobdeck.exe` 约 **43 MB**（含内嵌字体、Starship 和图标）；首次启动的内存占用没有重新基准测试。
 
 ### MSVC 工具链
 
@@ -196,7 +181,7 @@ cargo run -p cobdeck
 - 把 **FILES 或 GIT** 里的文件行拖到任意终端窗格，会把绝对路径插入该 shell/Agent 的输入行（多选按空格分隔；本地按平台 shell 加引号，SSH 用 POSIX 引号；远程路径拼远程根，Git 路径拼仓库根），并自动聚焦该窗格；拖拽只传路径，不移动或复制文件；
 - 右侧 **SEARCH** 是独立的内容搜索视图：输入框左侧 `▸` / `▾` 展开或收起替换行，右侧是 `Aa` / `ab` / `.*` / `AB` 选项和 include/exclude 详情、multiline、context lines 和 maxResults；结果按文件分组并显示每文件命中数，可折叠；`F4` / `Shift+F4` 在命中之间跳转，`Enter` 打开；Replace / Replace All 在本地和远程都可用，替换后结果栏提供一步 **撤销**；远程 context lines 降级（grep 输出无法区分上下文行）；
 - 右侧 **GIT** 顶部是 commit message 输入框和 Commit 下拉（Commit / Commit & Push / Sync / Publish / Continue）；提交支持 `Ctrl+Enter`、空消息/长度提示、smart commit、amend、sign-off、提交后 push/sync；下方显示分支、upstream、ahead/behind、staged/changes；逐文件 `+` stage、`−` unstage、`↺` discard（staged 行也支持一键取消暂存并还原整个文件；未跟踪文件按设置移入回收站；点 `↺` 会先弹出确认框），`▤` 打开 hunk 弹窗并按 hunk 暂存/取消暂存，支持 stage all/unstage all；Merge 组提供 `O` / `T` 接受 ours/theirs，`✓` 暂存即标记解决；编辑器 gutter 显示 Quick Diff 标记（新增/修改/删除），点击标记打开 diff；点击文件打开 VS Code 风格的**并排 diff**：左侧是原内容（unstaged 为暂存区、staged 为 HEAD），右侧是当前内容（unstaged 为工作区、staged 为暂存区），两侧按行对齐，新增/删除行使用浅绿/浅红底色，改动字符（包括空格、Tab）用深绿/深红底色块标出；unstaged diff 的右侧就是工作区文件，可直接点击定位光标并输入，停止输入后自动保存并重新对齐 hunk（staged diff 与左侧始终只读）；头部 `↑` / `↓`（或 `F7` / `Shift+F7`、`Alt+↑` / `Alt+↓`）在改动之间快速跳转，每处改动中间的 `→` 可单独撤销这一处，两处改动之间的“N 行未更改”可点击展开上下文；提交后刷新 Git 状态时，对应的并排 diff、hunk 弹窗会自动关闭；点分支可切换、`+` 新建、`×` 删除，右上角 `⋯` 菜单提供 fetch / pull / push / stash；**STASHES** 支持 stash / apply / pop / drop，点击储藏行可在编辑器中查看它的完整 diff（包含 `-u` 储藏进去的未跟踪文件）；下方 **RECENT** 列出最近 15 个提交，点击查看只读 `git show` diff；编辑器支持 `Ctrl+Z` / `Ctrl+Y` 撤销/重做；
-- 每个本地 workspace 的 tab/分屏比例/窗格标题/本地 cwd 会写入 `layouts.json`，下次启动自动恢复（本地 shell 仍以当前 workspace 根目录为准，旧布局里记录的目录只作回退；旧版遗留的 SSH pane 不会再在本地窗口恢复）；远程窗口的 workspace 列表按连接写入 `remote/<user>@<host>-<port>/state.json`，启动恢复时打开该主机上次 active 的 workspace 并建立一个新 Shell tab，其他远程工作区从侧栏切换时各自建立新的 SSH 连接；打开的文件、active file 与光标位置写入 `workspace-state.json`，切换 workspace 或重启后恢复；密码/带 passphrase 的私钥可通过添加工作区里的最近 SSH 条目或 SSH 表单顶部的已保存会话一键重连；窗口默认按当前显示器约 70% 的宽高打开（至少 1600×900，并受屏幕可用区域约束），可自由缩放；窗口尺寸、侧栏/编辑器/右侧栏宽度写入 `settings.json`；
+- 每个本地 workspace 的 tab/分屏比例/窗格标题/本地 cwd 会写入 `layouts.json`，下次启动自动恢复（本地 shell 仍以当前 workspace 根目录为准，旧布局里记录的目录只作回退）；远程窗口的 workspace 列表按连接写入 `remote/<user>@<host>-<port>/state.json`，启动恢复时打开该主机上次 active 的 workspace 并建立一个新 Shell tab，其他远程工作区从侧栏切换时各自建立新的 SSH 连接；打开的文件、active file 与光标位置写入 `workspace-state.json`，切换 workspace 或重启后恢复；密码/带 passphrase 的私钥可通过添加工作区里的最近 SSH 条目或 SSH 表单顶部的已保存会话一键重连；窗口默认按当前显示器约 70% 的宽高打开（至少 1600×900，并受屏幕可用区域约束），可自由缩放；窗口尺寸、侧栏/编辑器/右侧栏宽度写入 `settings.json`；
 - `Ctrl+Shift+P` / `Ctrl+P` 打开命令面板：输入文件名快速打开，或输入 `?关键词` 做全文搜索（结果显示 `path:line`，Enter 跳到对应行；SSH 窗格下改为远端 `grep`）；命令面板也提供 new shell / split / git / SSH / Explain agent state 等动作（Explain agent state 只读展示当前窗格的 agent 来源、状态判定层、命中的屏幕规则、可见证据和集成上报，便于排查误判）；
 - `Ctrl+,` 或状态栏左下角 SSH 入口左侧的 **⚙**：切换 English/中文（主窗口、设置、对话框、文件/编辑器/Git/SSH 控件）、调整终端字号、在 **主题** 下选择 UI 主题（终端单元格的前景/背景、ANSI 16 色与光标颜色随主题生效，已经不是固定内置暗色）和 Starship 官方提示符预设、禁用/启用 Agent、注册自定义 Agent、点击快捷键行按新组合键重绑，快捷键页也提供 **恢复默认**（弹窗确认后生效）；**Agent** 页的目录对齐 Herdr 支持的 Agent（Claude Code、Codex、GitHub Copilot CLI、Cursor Agent CLI、OpenCode、Pi、OMP、Droid、Devin CLI、Kimi Code CLI、Kilo Code CLI、Hermes、Qoder CLI、Qwen Code、Letta Code、MastraCode、Grok CLI、Antigravity CLI、Amp、Kiro CLI、Maki、Gemini CLI、Cline、Command Code、Crush、Muse Code、Prime Agent；不再列出内置 demo），未安装的显示 “未安装”，点 **刷新** 重新扫描当前机器/当前 SSH 主机的 PATH，运行中新装的 Agent 无需重启；**Editor & Source Control** 只保留日常会用到的 auto save 模式、删除确认、自动定位、preview tab 和搜索使用 `.gitignore`，并有一键 **恢复默认**（先弹窗确认；其余选项固定使用内置默认值）；设置写入 `settings.json`；文件嵌套与 badge 规则只在 `settings.json` 里配置：`explorer.file_nesting_patterns` 是 `{ "parent": "*.ts", "children": "${capture}.js" }` 数组（`children` 逗号分隔，规则按数组顺序生效），`explorer.badges` 是 `{ "pattern": "*.lock", "label": "L", "color": "#ff8800" }` 数组（`color` 省略则用主题强调色）；
 - 会话状态来自 OSC 7501/133 + 输出/静默启发式：`starting / working / thinking / waiting / blocked / idle / exited / error`，只在左侧工作区用彩色指示灯表示，不在窗格标题和状态栏重复显示文字；
@@ -246,7 +231,7 @@ cargo test --workspace
 
 ## 当前边界
 
-旧版 Web 工作台的能力已经迁移到原生应用；下面这些仍是已知限制：
+当前已知限制：
 
 - IME 预编辑在当前 GPUI 版本不可用；编辑器鼠标选择/Shift 选择仍较基础；
 - 远程窗口会在启动时自动重连上次的主机并打开上次 active 的 workspace，但远程 tab/分屏布局不会逐窗格恢复：每个远程 workspace 启动时打开一个新的 Shell tab，其余 tab 需手动新建；远程编辑器也不跨启动恢复；
