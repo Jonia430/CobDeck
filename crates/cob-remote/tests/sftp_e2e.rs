@@ -529,11 +529,15 @@ async fn sftp_list_read_write_rename_delete() {
         &root.path().join("hello.txt"),
         &root.path().join("link.txt"),
     ) {
+        // Earlier steps rewrote hello.txt; compare against its current
+        // content so this checks only that deleting the link leaves the
+        // target untouched.
+        let target_before = fs::read_to_string(root.path().join("hello.txt")).unwrap();
         fs.delete_file("link.txt").await.expect("delete link");
         assert!(fs::symlink_metadata(root.path().join("link.txt")).is_err());
         assert_eq!(
             fs::read_to_string(root.path().join("hello.txt")).unwrap(),
-            "hello remote\n"
+            target_before
         );
 
         assert!(symlink_file(

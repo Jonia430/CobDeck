@@ -154,6 +154,9 @@ cargo run -p cobdeck
 ```
 
 - Linux 需要 X11/Wayland 开发库与显卡驱动（GPUI 的 Linux 后端）；
+- `apps/desktop/Cargo.toml` 会为 Linux 显式启用 GPUI 的 `x11` / `wayland` features；
+- 锁文件把 `libc` 固定在 **0.2.189**：gpui 的 `gpui_http_client → zed-async-tar → xattr 0.2.3` 仍引用 Linux 上从 0.2.190 起被移除的 `ENOATTR`。在 xattr 升级前不要执行 `cargo update` 把它升上去；
+- 内存较小的机器编译 gpui 时建议 `CARGO_BUILD_JOBS=1 CARGO_PROFILE_DEV_DEBUG=0 cargo build -p cobdeck`，否则单个 `rustc` 进程可能被 OOM Killer 终止；
 - macOS 需要 Xcode Command Line Tools；
 - 本地 PTY 使用系统 PTY，SSH 逻辑与 Windows 相同。
 

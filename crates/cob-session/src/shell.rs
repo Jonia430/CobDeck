@@ -341,6 +341,7 @@ fn shell_label(program: &str) -> String {
     }
 }
 
+#[cfg(windows)]
 fn find_on_path(program: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
@@ -348,6 +349,7 @@ fn find_on_path(program: &str) -> Option<PathBuf> {
         .find(|candidate| is_executable(candidate))
 }
 
+#[cfg(windows)]
 fn is_executable(path: &Path) -> bool {
     path.is_file()
 }

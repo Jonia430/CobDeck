@@ -56,6 +56,12 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Shell",
 ] }
 
+# GPUI gates its windowing/render backends behind per-platform features. The
+# Windows entry above intentionally enables only the manifest; Linux needs the
+# X11/Wayland backends explicitly, otherwise gpui has no platform backend.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["x11", "wayland"] }
+
 [build-dependencies]
 cob-brand.workspace = true
 embed-resource = "3.0"

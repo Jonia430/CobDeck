@@ -115,6 +115,7 @@ pub fn unprotect(encoded: &Ciphertext) -> Result<String, SecretError> {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn hex_encode(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut text = String::with_capacity(bytes.len() * 2);

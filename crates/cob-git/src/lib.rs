@@ -25,14 +25,19 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Spawn Git without flashing a console window behind the GUI app on Windows.
 fn git_command() -> Command {
-    let mut command = Command::new("git");
+    let command = Command::new("git");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = command;
         command.creation_flags(CREATE_NO_WINDOW);
+        command
     }
-    command
+    #[cfg(not(windows))]
+    {
+        command
+    }
 }
 
 /// A Git invocation with the environment pinned: no pager, no terminal
@@ -2715,12 +2720,16 @@ mod tests {
         assert!(check_rel("-rf").is_err());
         assert!(check_rel("/etc/passwd").is_err());
         assert!(check_rel("src/main.rs").is_ok());
-        // Drive-absolute paths replace the root in `Path::join`, and a colon
-        // also opens an NTFS alternate data stream.
-        assert!(check_rel("C:/Windows/win.ini").is_err());
-        assert!(check_rel("C:\\Windows\\win.ini").is_err());
-        assert!(check_rel("file.txt:stream").is_err());
-        assert!(check_rel("a\\..\\b").is_err());
+        #[cfg(windows)]
+        {
+            // Drive-absolute paths replace the root in `Path::join`, and a
+            // colon also opens an NTFS alternate data stream.
+            assert!(check_rel("C:/Windows/win.ini").is_err());
+            assert!(check_rel("C:\\Windows\\win.ini").is_err());
+            assert!(check_rel("file.txt:stream").is_err());
+            // Backslash is a path separator only on Windows.
+            assert!(check_rel("a\\..\\b").is_err());
+        }
     }
 
     #[test]
