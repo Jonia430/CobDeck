@@ -23,6 +23,13 @@ const UTF8_BOM: &[u8] = &[0xef, 0xbb, 0xbf];
 /// A hook, editor or network operation must never block the UI forever.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Conservative per-invocation argv budget. Windows `CreateProcess` rejects a
+/// command line over 32,767 UTF-16 units; staging a large selection as one
+/// `git add -A -- <paths>` otherwise fails with "filename or extension is too
+/// long". Byte length overestimates non-ASCII paths in UTF-16 units, which is
+/// the safe direction.
+const ARGV_BATCH_BYTES: usize = 24_000;
+
 /// Spawn Git without flashing a console window behind the GUI app on Windows.
 fn git_command() -> Command {
     let command = Command::new("git");
@@ -1338,9 +1345,12 @@ impl GitRepo {
             return Ok(());
         }
         let root = self.root.to_string_lossy();
-        let command = cob_gitcmd::stage_paths(&root, paths, PathPlatform::host())
-            .map_err(|error| GitError(error.to_string()))?;
-        self.run_command(&command).map(|_| ())
+        for batch in arg_batches(paths) {
+            let command = cob_gitcmd::stage_paths(&root, batch, PathPlatform::host())
+                .map_err(|error| GitError(error.to_string()))?;
+            self.run_command(&command)?;
+        }
+        Ok(())
     }
 
     pub fn diff_hunks(&self, path: &str, staged: bool) -> Result<Vec<GitHunk>, GitError> {
@@ -1551,12 +1561,15 @@ impl GitRepo {
     }
 
     fn unstage_without_head(&self, paths: &[String]) -> Result<(), GitError> {
-        for path in paths {
-            check_rel(path)?;
+        for batch in arg_batches(paths) {
+            for path in batch {
+                check_rel(path)?;
+            }
+            let mut args = vec!["rm", "--cached", "-r", "--"];
+            args.extend(batch.iter().map(String::as_str));
+            self.run(&args)?;
         }
-        let mut args = vec!["rm", "--cached", "-r", "--"];
-        args.extend(paths.iter().map(String::as_str));
-        self.run(&args).map(|_| ())
+        Ok(())
     }
 
     pub fn unstage(&self, paths: &[String]) -> Result<(), GitError> {
@@ -1567,9 +1580,14 @@ impl GitRepo {
             return self.unstage_without_head(paths);
         }
         let root = self.root.to_string_lossy();
-        let command = cob_gitcmd::unstage_paths(&root, paths, PathPlatform::host())
-            .map_err(|error| GitError(error.to_string()))?;
-        self.run_command(&command).map(|_| ())
+        // `git reset` has no `--pathspec-from-file`, so a large selection is
+        // split into command-line-sized batches instead.
+        for batch in arg_batches(paths) {
+            let command = cob_gitcmd::unstage_paths(&root, batch, PathPlatform::host())
+                .map_err(|error| GitError(error.to_string()))?;
+            self.run_command(&command)?;
+        }
+        Ok(())
     }
 
     pub fn stage_all(&self) -> Result<(), GitError> {
@@ -1647,14 +1665,14 @@ impl GitRepo {
                 tracked.push(path.clone());
             }
         }
-        if !tracked.is_empty() {
+        for batch in arg_batches(&tracked) {
             let mut args = vec!["restore", "--worktree", "--"];
-            args.extend(tracked.iter().map(String::as_str));
+            args.extend(batch.iter().map(String::as_str));
             self.run(&args)?;
         }
-        if !untracked.is_empty() {
+        for batch in arg_batches(&untracked) {
             let mut args = vec!["clean", "-f", "--"];
-            args.extend(untracked.iter().map(String::as_str));
+            args.extend(batch.iter().map(String::as_str));
             self.run(&args)?;
         }
         Ok(())
@@ -1676,9 +1694,11 @@ impl GitRepo {
             self.unstage_without_head(paths)?;
             return self.discard(paths);
         }
-        let mut args = vec!["reset", "--"];
-        args.extend(paths.iter().map(String::as_str));
-        self.run(&args)?;
+        for batch in arg_batches(paths) {
+            let mut args = vec!["reset", "--"];
+            args.extend(batch.iter().map(String::as_str));
+            self.run(&args)?;
+        }
         self.discard(paths)
     }
 
@@ -2339,6 +2359,28 @@ fn parse_file(xy: &str, path: &str, orig_path: Option<String>) -> Option<GitFile
     })
 }
 
+/// Split a path list into batches that each fit one command line. Order is
+/// preserved, and an empty list yields no batches.
+fn arg_batches(paths: &[String]) -> Vec<&[String]> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    for (index, path) in paths.iter().enumerate() {
+        // Three bytes covers the separating space and quoting.
+        let cost = path.len() + 3;
+        if index > start && used + cost > ARGV_BATCH_BYTES {
+            batches.push(&paths[start..index]);
+            start = index;
+            used = 0;
+        }
+        used += cost;
+    }
+    if start < paths.len() {
+        batches.push(&paths[start..]);
+    }
+    batches
+}
+
 fn check_rel(path: &str) -> Result<(), GitError> {
     // One authority with the remote backend; Windows rejects drive paths and
     // alternate data streams, POSIX keeps `:` and `\` as legal file bytes.
@@ -2551,6 +2593,59 @@ mod tests {
         assert_eq!(status.files.len(), 1);
         assert_eq!(status.files[0].path, "new name.txt");
         assert_eq!(status.files[0].orig_path.as_deref(), Some("old name.txt"));
+    }
+
+    #[test]
+    fn arg_batches_keeps_each_batch_within_one_command_line() {
+        let paths: Vec<String> = (0..10)
+            .map(|index| format!("{index}-{}", "x".repeat(5_000)))
+            .collect();
+        let batches = arg_batches(&paths);
+        assert!(batches.len() >= 3, "the list must be split");
+        assert_eq!(
+            batches.iter().map(|batch| batch.len()).sum::<usize>(),
+            paths.len(),
+            "every path appears exactly once"
+        );
+        for batch in &batches {
+            let total: usize = batch.iter().map(|path| path.len() + 3).sum();
+            // A single path may exceed the budget; nothing can split it.
+            assert!(total <= ARGV_BATCH_BYTES || batch.len() == 1);
+        }
+    }
+
+    #[test]
+    fn a_long_path_list_stages_and_unstages_in_batches() {
+        let Some((dir, repo)) = temp_repo("stage-many") else {
+            return;
+        };
+        let mut paths = Vec::new();
+        for index in 0..400 {
+            let name = format!("f{index:03}-{}.txt", "x".repeat(50));
+            std::fs::write(dir.join(&name), "data\n").unwrap();
+            paths.push(name);
+        }
+        let total: usize = paths.iter().map(|path| path.len() + 3).sum();
+        assert!(
+            total > ARGV_BATCH_BYTES,
+            "the fixture must not fit one command line"
+        );
+        repo.stage(&paths).unwrap();
+        let staged = repo
+            .status()
+            .unwrap()
+            .files
+            .iter()
+            .filter(|file| file.staged && file.index == 'A')
+            .count();
+        assert_eq!(staged, paths.len(), "every file must be staged");
+
+        repo.unstage(&paths).unwrap();
+        assert!(
+            repo.status().unwrap().files.iter().all(|file| !file.staged),
+            "every file must be unstaged"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
