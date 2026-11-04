@@ -471,6 +471,9 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         let id = id.to_string();
+        // An editor load started in the previous workspace must not add a tab
+        // to the new one when it completes.
+        self.editor_open_seq = self.editor_open_seq.wrapping_add(1);
         // Choosing an existing workspace instead of the folder picker means
         // the connection that opened the window is no longer needed.
         self.discard_pending_remote_session();

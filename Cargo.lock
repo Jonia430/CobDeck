@@ -1170,6 +1170,7 @@ dependencies = [
  "cob-ssh",
  "getrandom 0.4.3",
  "ignore",
+ "log",
  "russh",
  "russh-sftp",
  "sha1",

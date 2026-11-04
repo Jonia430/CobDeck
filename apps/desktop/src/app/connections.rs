@@ -144,14 +144,17 @@ impl Connections {
             SshAuth::Key { path, .. } => SavedAuth::key(path.clone()),
             SshAuth::Agent => SavedAuth::agent(),
         };
-        let id = self.saved.upsert(
-            &config.host,
-            config.port,
-            &config.user,
-            config.accept_unknown_host_key,
-            ip,
-            auth,
-        );
+        let id = self
+            .saved
+            .upsert(
+                &config.host,
+                config.port,
+                &config.user,
+                config.accept_unknown_host_key,
+                ip,
+                auth,
+            )
+            .map_err(|error| error.to_string())?;
         let secret = match &config.auth {
             SshAuth::Password(password) if !password.is_empty() => Some(password.as_str()),
             SshAuth::Key {

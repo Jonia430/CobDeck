@@ -10,7 +10,7 @@ use cob_fsops::{
 };
 use cob_ssh::SshControl;
 use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::{FileType, OpenFlags};
+use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -520,11 +520,30 @@ impl RemoteFs {
                 });
             }
         }
+        // Replacing a file must not widen its permissions: a 0600 secret
+        // would otherwise become the server's default mode. The temp file is
+        // chmodded before the rename so the target never has the wrong mode.
+        let existing_mode = existing.as_ref().and_then(|metadata| metadata.permissions);
         let result = async {
             let mut file = sftp.create(&temp).await?;
             file.write_all(bytes).await?;
             file.flush().await?;
             drop(file);
+            if let Some(mode) = existing_mode
+                && let Err(error) = sftp
+                    .set_metadata(
+                        &temp,
+                        FileAttributes {
+                            permissions: Some(mode),
+                            ..FileAttributes::default()
+                        },
+                    )
+                    .await
+            {
+                // Some SFTP servers deny SETSTAT. The save still has to
+                // succeed, but the widened mode must be visible in the log.
+                log::warn!("could not preserve permissions on {target}: {error}");
+            }
             replace_remote_file(&sftp, &temp, &target).await
         }
         .await;

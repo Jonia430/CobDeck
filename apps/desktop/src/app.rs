@@ -1430,6 +1430,10 @@ pub struct CobDeckApp {
     /// Cached line index for the active plain-text file, keyed by path and
     /// buffer version, so resizing the window does not re-scan the buffer.
     editor_lines_cache: RefCell<Option<(String, u64, Rc<EditorLineIndex>)>>,
+    /// Monotonic ticket for a user-requested editor open. An async load that
+    /// completes after a newer request must not steal the active tab or
+    /// revive a tab the user closed.
+    editor_open_seq: u64,
 }
 
 /// Rolling window of root-render construction times. Layout and paint happen
@@ -1499,7 +1503,7 @@ impl CobDeckApp {
         let workspaces = match &remote {
             // A remote window starts with no open folder: the folder picker
             // fills it, seeded by the last workspace for this host or `pwd`.
-            Some(_) => WorkspaceSet::load(&state_path).unwrap_or_default(),
+            Some(_) => WorkspaceSet::load_remote(&state_path).unwrap_or_default(),
             None => WorkspaceSet::load_or_default(&state_path, fallback_root),
         };
         let connections = Connections::load(&global_state_path);
@@ -1669,6 +1673,7 @@ impl CobDeckApp {
             preview_scroll,
             markdown_cache: markdown::PreviewCache::default(),
             editor_lines_cache: RefCell::new(None),
+            editor_open_seq: 0,
             frame_budget: FrameBudget::default(),
             hunk_scroll,
             find: FindState {

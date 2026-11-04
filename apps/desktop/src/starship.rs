@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use cob_config::ShellPrompt;
 use cob_session::StarshipLaunch;
 
+#[cfg(windows)]
 const BINARY: &[u8] = include_bytes!("../resources/starship/starship.exe");
 const LICENSE: &str = include_str!("../resources/starship/LICENSE");
 
@@ -110,7 +111,7 @@ impl Tools {
             .cache_dir
             .join(format!(".{}-prompt-disabled", cob_brand::SLUG));
         if theme == ShellPrompt::System {
-            if let Err(error) = fs::write(&disabled, b"1") {
+            if let Err(error) = cob_persist::write_atomic(&disabled, b"1") {
                 log::warn!("starship: cannot write {}: {error}", disabled.display());
             }
             return;
@@ -119,7 +120,9 @@ impl Tools {
         let Some(preset) = preset(theme) else {
             return;
         };
-        if let Err(error) = fs::write(&self.current, preset.toml) {
+        // A running prompt reads this file on its next redraw; writing it in
+        // place would let it observe a truncated configuration.
+        if let Err(error) = cob_persist::write_atomic(&self.current, preset.toml.as_bytes()) {
             log::warn!("starship: cannot write {}: {error}", self.current.display());
         }
     }
@@ -134,8 +137,61 @@ pub fn install(state_path: &Path) -> Option<Tools> {
         return None;
     }
 
+    let exe = platform_exe(&dir)?;
+
+    let config_dir = dir.join("presets");
+    if let Err(error) = fs::create_dir_all(&config_dir) {
+        log::warn!("starship: cannot create {}: {error}", config_dir.display());
+        return None;
+    }
+    for preset in PRESETS {
+        let path = config_dir.join(preset.file);
+        if fs::read_to_string(&path).is_ok_and(|existing| existing == preset.toml) {
+            continue;
+        }
+        if let Err(error) = cob_persist::write_atomic(&path, preset.toml.as_bytes()) {
+            log::warn!("starship: cannot write {}: {error}", path.display());
+            return None;
+        }
+    }
+
+    let cache_dir = dir.join("cache");
+    if let Err(error) = fs::create_dir_all(&cache_dir) {
+        log::warn!("starship: cannot create {}: {error}", cache_dir.display());
+        return None;
+    }
+    let current = dir.join("current.toml");
+    if !current.exists()
+        && let Err(error) = cob_persist::write_atomic(&current, PRESETS[0].toml.as_bytes())
+    {
+        log::warn!("starship: cannot write {}: {error}", current.display());
+        return None;
+    }
+    let _ = cob_persist::write_atomic(&dir.join("LICENSE"), LICENSE.as_bytes());
+    let _ = cob_persist::write_atomic(
+        &dir.join("FONT-LICENSE.txt"),
+        crate::fonts::LICENSE.as_bytes(),
+    );
+
+    log::info!("starship: ready at {}", exe.display());
+    Some(Tools {
+        exe,
+        current,
+        cache_dir,
+    })
+}
+
+/// The executable every local prompt launches.
+///
+/// Windows unpacks the embedded binary. Other platforms must not: the bundled
+/// artifact is a PE executable and would fail with `Exec format error`, so a
+/// system-installed `starship` on `PATH` is used instead.
+#[cfg(windows)]
+fn platform_exe(dir: &Path) -> Option<PathBuf> {
     let exe = dir.join("starship.exe");
-    if fs::metadata(&exe).map(|meta| meta.len()).unwrap_or(0) != BINARY.len() as u64 {
+    let installed = fs::metadata(&exe).is_ok_and(|meta| meta.len() == BINARY.len() as u64)
+        && fs::read(&exe).is_ok_and(|existing| same_binary(&existing));
+    if !installed {
         let temp = dir.join("starship.exe.tmp");
         if let Err(error) = fs::write(&temp, BINARY) {
             log::warn!("starship: cannot write {}: {error}", temp.display());
@@ -149,49 +205,34 @@ pub fn install(state_path: &Path) -> Option<Tools> {
             return None;
         }
     }
+    Some(exe)
+}
 
-    let config_dir = dir.join("presets");
-    if let Err(error) = fs::create_dir_all(&config_dir) {
-        log::warn!("starship: cannot create {}: {error}", config_dir.display());
-        return None;
-    }
-    for preset in PRESETS {
-        let path = config_dir.join(preset.file);
-        if fs::read_to_string(&path).is_ok_and(|existing| existing == preset.toml) {
-            continue;
-        }
-        if let Err(error) = fs::write(&path, preset.toml) {
-            log::warn!("starship: cannot write {}: {error}", path.display());
-            return None;
-        }
-    }
+#[cfg(windows)]
+fn same_binary(existing: &[u8]) -> bool {
+    existing == BINARY
+}
 
-    let cache_dir = dir.join("cache");
-    if let Err(error) = fs::create_dir_all(&cache_dir) {
-        log::warn!("starship: cannot create {}: {error}", cache_dir.display());
-        return None;
-    }
-    let current = dir.join("current.toml");
-    if !current.exists() {
-        if let Err(error) = fs::write(&current, PRESETS[0].toml) {
-            log::warn!("starship: cannot write {}: {error}", current.display());
-            return None;
-        }
-    }
-    let _ = fs::write(dir.join("LICENSE"), LICENSE);
-    let _ = fs::write(dir.join("FONT-LICENSE.txt"), crate::fonts::LICENSE);
-
-    log::info!("starship: ready at {}", exe.display());
-    Some(Tools {
-        exe,
-        current,
-        cache_dir,
-    })
+#[cfg(not(windows))]
+fn platform_exe(_dir: &Path) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("starship"))
+        .find(|candidate| candidate.is_file())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_same_length_but_different_binary_is_not_trusted() {
+        let mut replacement = BINARY.to_vec();
+        replacement[0] ^= 0xff;
+        assert!(!same_binary(&replacement));
+        assert!(same_binary(BINARY));
+    }
 
     #[test]
     fn every_starship_setting_has_a_preset() {

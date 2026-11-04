@@ -904,7 +904,7 @@ impl CobDeckApp {
             self.resolve_remote_move_conflict(pending, overwrite, cx);
             return;
         }
-        let (destinations, error, source_dirs, mut undo_operations) = {
+        let (destinations, error, source_dirs, mut undo_operations, renames) = {
             let Some(fs) = self.fs.as_ref() else {
                 return;
             };
@@ -912,6 +912,7 @@ impl CobDeckApp {
             let mut destinations = Vec::new();
             let mut source_dirs = HashSet::new();
             let mut undo_operations = Vec::new();
+            let mut renames = Vec::new();
             let mut error = None;
             for source in &pending.clipboard.paths {
                 if source.is_empty() {
@@ -941,28 +942,53 @@ impl CobDeckApp {
                     };
                     destination
                 };
+                // Overwrite keeps the displaced entry recoverable: the undo
+                // record restores it from the trash after moving the source
+                // back. A permanent delete cannot be undone and is not
+                // recorded.
+                let mut trashed = false;
                 if overwrite && fs.stat(&destination).is_ok() {
-                    if let Err(error_value) = fs.delete_to_trash(&destination) {
-                        error = Some(error_value.to_string());
-                        break;
+                    match fs.delete_to_trash(&destination) {
+                        Ok(outcome) => trashed = outcome == DeleteOutcome::Recycled,
+                        Err(error_value) => {
+                            error = Some(error_value.to_string());
+                            break;
+                        }
                     }
                 }
                 match fs.rename(source, &destination) {
                     Ok(()) => {
+                        if trashed {
+                            // Batch undo runs in reverse, so this is pushed
+                            // first: the move-back frees the name before the
+                            // old entry is restored.
+                            undo_operations.push(FileUndo::Trashed {
+                                path: destination.clone(),
+                            });
+                        }
                         undo_operations.push(FileUndo::Moved {
                             from: source.clone(),
                             to: destination.clone(),
                         });
+                        renames.push((source.clone(), destination.clone()));
                         destinations.push(destination);
                     }
                     Err(error_value) => {
+                        // Put the overwritten entry back instead of leaving
+                        // the move half-done.
+                        if trashed {
+                            let _ = fs.restore_from_trash(&destination);
+                        }
                         error = Some(error_value.to_string());
                         break;
                     }
                 }
             }
-            (destinations, error, source_dirs, undo_operations)
+            (destinations, error, source_dirs, undo_operations, renames)
         };
+        for (from, to) in &renames {
+            self.rename_open_editor(from, to);
+        }
         if undo_operations.len() == 1 {
             self.file_undo.push(undo_operations.remove(0));
         } else if !undo_operations.is_empty() {
@@ -1019,6 +1045,7 @@ impl CobDeckApp {
         runtime::runtime().spawn(async move {
             let mut destinations = Vec::new();
             let mut source_dirs = HashSet::new();
+            let mut renames = Vec::new();
             let mut error = None;
             let mut existing: HashSet<String> = match fs.list(&target_dir, true).await {
                 Ok(listing) => listing
@@ -1028,7 +1055,12 @@ impl CobDeckApp {
                     .collect(),
                 Err(error_value) => {
                     let _ = tx
-                        .send((Vec::new(), Some(error_value.to_string()), HashSet::new()))
+                        .send((
+                            Vec::new(),
+                            Some(error_value.to_string()),
+                            HashSet::new(),
+                            Vec::new(),
+                        ))
                         .await;
                     return;
                 }
@@ -1076,6 +1108,7 @@ impl CobDeckApp {
                     match fs.rename(source, &destination).await {
                         Ok(()) => {
                             let _ = fs.delete(&backup, true).await;
+                            renames.push((source.clone(), destination.clone()));
                             destinations.push(destination);
                         }
                         Err(error_value) => {
@@ -1087,7 +1120,10 @@ impl CobDeckApp {
                     }
                 } else {
                     match fs.rename(source, &destination).await {
-                        Ok(()) => destinations.push(destination),
+                        Ok(()) => {
+                            renames.push((source.clone(), destination.clone()));
+                            destinations.push(destination);
+                        }
                         Err(error_value) => {
                             error = Some(error_value.to_string());
                             break;
@@ -1095,14 +1131,17 @@ impl CobDeckApp {
                     }
                 }
             }
-            let _ = tx.send((destinations, error, source_dirs)).await;
+            let _ = tx.send((destinations, error, source_dirs, renames)).await;
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok((destinations, error, source_dirs)) = rx.recv().await else {
+            let Ok((destinations, error, source_dirs, renames)) = rx.recv().await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                for (from, to) in &renames {
+                    this.rename_open_editor(from, to);
+                }
                 this.refresh_tree_dir(&target_for_ui, cx);
                 for dir in source_dirs {
                     if !dir.is_empty() && dir != target_for_ui {
@@ -1157,7 +1196,7 @@ impl CobDeckApp {
                 return;
             }
         }
-        let (destinations, error, source_dirs, mut undo_operations) = {
+        let (destinations, error, source_dirs, mut undo_operations, renames) = {
             let Some(fs) = self.fs.as_ref() else {
                 return;
             };
@@ -1165,6 +1204,7 @@ impl CobDeckApp {
             let mut destinations = Vec::new();
             let mut source_dirs = HashSet::new();
             let mut undo_operations = Vec::new();
+            let mut renames = Vec::new();
             let mut error = None;
 
             for source in &clipboard.paths {
@@ -1201,6 +1241,7 @@ impl CobDeckApp {
                                 from: source.clone(),
                                 to: destination.clone(),
                             });
+                            renames.push((source.clone(), destination.clone()));
                         } else {
                             undo_operations.push(FileUndo::Copied {
                                 path: destination.clone(),
@@ -1214,8 +1255,14 @@ impl CobDeckApp {
                     }
                 }
             }
-            (destinations, error, source_dirs, undo_operations)
+            (destinations, error, source_dirs, undo_operations, renames)
         };
+
+        // A moved file keeps its tab, but the tab must point at the new path;
+        // otherwise saving would recreate the old location.
+        for (from, to) in &renames {
+            self.rename_open_editor(from, to);
+        }
 
         if undo_operations.len() == 1 {
             self.file_undo.push(undo_operations.remove(0));
@@ -1265,6 +1312,7 @@ impl CobDeckApp {
         runtime::runtime().spawn(async move {
             let mut destinations = Vec::new();
             let mut source_dirs = HashSet::new();
+            let mut renames = Vec::new();
             let mut error = None;
             let mut existing: HashSet<String> = match fs.list(&target_dir, true).await {
                 Ok(listing) => listing
@@ -1279,6 +1327,7 @@ impl CobDeckApp {
                             Some(error_value.to_string()),
                             HashSet::new(),
                             false,
+                            Vec::new(),
                         ))
                         .await;
                     return;
@@ -1288,7 +1337,9 @@ impl CobDeckApp {
             // A move that would overwrite a different entry asks first, like
             // the local flow. Copies keep the automatic `copy` naming.
             if clipboard.cut && remote_move_has_conflict(&clipboard.paths, &target_dir, &existing) {
-                let _ = tx.send((Vec::new(), None, HashSet::new(), true)).await;
+                let _ = tx
+                    .send((Vec::new(), None, HashSet::new(), true, Vec::new()))
+                    .await;
                 return;
             }
 
@@ -1327,18 +1378,25 @@ impl CobDeckApp {
                     fs.copy(source, &destination).await
                 };
                 match result {
-                    Ok(()) => destinations.push(destination),
+                    Ok(()) => {
+                        if clipboard.cut {
+                            renames.push((source.clone(), destination.clone()));
+                        }
+                        destinations.push(destination);
+                    }
                     Err(error_value) => {
                         error = Some(error_value.to_string());
                         break;
                     }
                 }
             }
-            let _ = tx.send((destinations, error, source_dirs, false)).await;
+            let _ = tx
+                .send((destinations, error, source_dirs, false, renames))
+                .await;
         });
 
         cx.spawn(async move |this, cx| {
-            let Ok((destinations, error, source_dirs, conflict)) = rx.recv().await else {
+            let Ok((destinations, error, source_dirs, conflict, renames)) = rx.recv().await else {
                 return;
             };
             if conflict {
@@ -1354,6 +1412,9 @@ impl CobDeckApp {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
+                for (from, to) in &renames {
+                    this.rename_open_editor(from, to);
+                }
                 this.refresh_tree_dir(&target_for_ui, cx);
                 for dir in source_dirs {
                     if !dir.is_empty() && dir != target_for_ui {

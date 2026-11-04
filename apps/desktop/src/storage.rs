@@ -66,7 +66,10 @@ pub(crate) fn backup(state_path: &Path, workspace_id: &str) -> PathBuf {
 
 /// `remote/<user>@<host>-<port>/state.json`, beside the local `state.json`.
 /// Characters that cannot appear in one path component are replaced, so a
-/// host name can never escape the remote subtree.
+/// host name can never escape the remote subtree. When replacement changed
+/// the identity, a stable hash of the canonical identity is appended so
+/// `a/b` and `a_b` (or `::1` and `__1`) cannot share state. Hosts compare
+/// case-insensitively, matching `SavedSession::matches`.
 pub(crate) fn remote_state_path(
     global_state_path: &Path,
     user: &str,
@@ -74,12 +77,26 @@ pub(crate) fn remote_state_path(
     port: u16,
 ) -> PathBuf {
     let base = global_state_path.parent().unwrap_or_else(|| Path::new("."));
-    let safe = safe_component(&format!("{user}@{host}"), |ch| {
+    let identity = format!("{user}@{}", host.to_ascii_lowercase());
+    let safe = safe_component(&identity, |ch| {
         ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '@')
     });
-    base.join(REMOTE_DIR)
-        .join(format!("{safe}-{port}"))
-        .join(STATE_FILE)
+    let component = if safe == identity {
+        format!("{safe}-{port}")
+    } else {
+        format!("{safe}-{:016x}-{port}", stable_hash(&identity))
+    };
+    base.join(REMOTE_DIR).join(component).join(STATE_FILE)
+}
+
+/// FNV-1a, used only to disambiguate sanitized state-directory names.
+fn stable_hash(value: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in value.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 fn safe_component(value: &str, allowed: impl Fn(char) -> bool) -> String {
@@ -137,8 +154,28 @@ mod tests {
         let path = remote_state_path(&base, "root", "example.com", 2222);
         assert!(path.ends_with("remote/root@example.com-2222/state.json"));
 
-        // A host name cannot introduce a new directory component.
-        let path = remote_state_path(&base, "root", "a/b", 22);
-        assert!(path.ends_with("remote/root@a_b-22/state.json"));
+        // A host name cannot introduce a new directory component, and a
+        // sanitized identity must not collide with a host literally named
+        // `a_b`.
+        let sanitized = remote_state_path(&base, "root", "a/b", 22);
+        let literal = remote_state_path(&base, "root", "a_b", 22);
+        assert!(
+            sanitized
+                .to_string_lossy()
+                .replace('\\', "/")
+                .contains("remote/root@a_b-")
+        );
+        assert_ne!(sanitized, literal);
+
+        // Host names compare case-insensitively; an IPv6 literal is hashed
+        // rather than silently colliding with `__1`.
+        assert_eq!(
+            remote_state_path(&base, "root", "Example.COM", 22),
+            remote_state_path(&base, "root", "example.com", 22)
+        );
+        assert_ne!(
+            remote_state_path(&base, "root", "::1", 22),
+            remote_state_path(&base, "root", "__1", 22)
+        );
     }
 }

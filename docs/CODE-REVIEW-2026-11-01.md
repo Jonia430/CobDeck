@@ -783,9 +783,10 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | `4d87cd7` | REM-29（§9.15） | `SshAuth::Agent`（OpenSSH agent / Pageant）、`SavedAuth::Agent` 持久化、SSH 表单第三种认证方式、keyboard-interactive 密码应答 |
 | `7aa8b48` | EDT-12（§9.15） | 远程移动同名冲突弹窗、覆盖前备份并失败回滚、远程确认文案明确永久删除 |
 | `c856e12` | GIT-14（§9.15） | 丢弃重命名时同时处理新路径与旧路径，本地/远程一致 |
+| （未提交） | 第十二轮：A 类数据安全 / 正确性（§9.16） | 异步编辑器打开的票据与原地刷新、移动后的标签路径、覆盖移动的撤销、远程状态根校验与目录防碰撞、远程写入保留权限、连接库版本/空档案/密钥合并、starship 内容校验与非 Windows 路径、POSIX 合法文件名 |
 
 - P0：25 / 25 已修，全部有触发路径复核（P0-13 的报告描述已更正，见 §9.1）。
-- P1：已修 60 余条、部分修复 40 余条（§9.3–§9.15 相加）；2026-11-02 已按当前代码逐条复核，§9.7 第 3 项改为精确清单。
+- P1：已修 60 余条、部分修复 40 余条（§9.3–§9.15 相加）；2026-11-02 已按当前代码逐条复核，§9.7 第 3 项改为精确清单；2026-11-04 第十二轮再关闭 11 个 A 类 ID（§9.16）。
 - 第四轮（§9.8，`3a46e0d`）：EDT-05 / 06 / 07 / 09 / 13 / 21、GIT-09 / 10 / 11、CFG-01 / 02、UI-17、TERM-03 / REM-26。
 - 基线：`cargo test --workspace` 全绿，`cargo fmt --all -- --check` 通过，clippy 无新增 warning。
 
@@ -816,23 +817,23 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 
 - [ ] `TERM-09 / 13 / 15`
 - [ ] `AGT-18`
-- [ ] `EDT-04 / 10 / 14 / 18 / 19 / 20 / 22 / 24 / 25 / 26`
-- [ ] `REM-02 / 10 / 13 / 14 / 16 / 18 / 20 / 21 / 22 / 30 / 32 / 36 / 37 / 39 / 40 / 42 / 44 / 45 / 46 / 47 / 48 / 50`
+- [ ] `EDT-10 / 18 / 19 / 20 / 22 / 24 / 25 / 26`
+- [ ] `REM-02 / 10 / 13 / 14 / 16 / 20 / 21 / 22 / 30 / 32 / 36 / 37 / 40 / 42 / 45 / 47 / 48 / 50`
 - [ ] `CFG-03 / 07 / 12`
 - [ ] `GIT-04 / 06 / 15`
-- [ ] `UI-02 / 03 / 04 / 06 / 13 / 14 / 15 / 16 / 20 / 22 / 25`
+- [ ] `UI-02 / 03 / 04 / 06 / 13 / 14 / 20 / 22 / 25`
 - [ ] `TEST-02 / 14 / 15 / 17 / 18 / 23 / 24`；`TEST-03 / 04 / 09 / 10 / 11 / 16 / 19 / 20 / 22 / 25` 只有部分覆盖
-- [ ] `MAYBE-03 / 04 / 05`
+- [ ] `MAYBE-04 / 05`
 
 部分修复（仍有确定缺陷）：
 
 - [ ] `TERM-01 / 02 / 06 / 10 / 19`
 - [ ] `AGT-03 / 04 / 11 / 12 / 14 / 16 / 17`（AGT-16 的 POSIX 反斜杠已修，cmd 的 `%`/`!` 仍会展开）
-- [ ] `EDT-13 / 15 / 16 / 17 / 23 / 27`
+- [ ] `EDT-15 / 16 / 17 / 23 / 27`
 - [ ] `EDT-12`（远程移动冲突提示与安全覆盖已做；远程删除仍无回收站/撤销）
 - [ ] `REM-01 / 03 / 04 / 06 / 07 / 15 / 17 / 27 / 29 / 49`（REM-29 已接入 ssh-agent 与 keyboard-interactive 密码应答；`~/.ssh/config`、一次性验证码 UI 仍缺）
-- [ ] `CFG-02 / 05 / 06`
-- [ ] `GIT-02 / 08 / 19`（GIT-08 只剩 file mode）
+- [ ] `CFG-05 / 06`
+- [ ] `GIT-08 / 19`（GIT-08 只剩 file mode）
 - [ ] `UI-05 / 11 / 12 / 21 / 26 / 27`（UI-12 已 fail-closed，仍不限帧数）
 
 已由 §9.15 关闭：`REM-05 / 12 / 19 / 28 / 33 / 34 / 35 / 38 / 43`、`GIT-05 / 12 / 13 / 14 / 16 / 17 / 18 / 20`、`TERM-04 / 08 / 12 / 18`、`AGT-01 / 07 / 08 / 15`、`CFG-11`、`EDT-11`、`UI-10 / 19`。
@@ -1101,3 +1102,28 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 
 - `cargo test --workspace`：全绿（480 通过、0 失败、3 ignored；新增 7 条回归测试）。
 - `cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets` 无新增 warning。
+
+## 9.16 第十二轮：A 类数据安全 / 正确性（2026-11-04）
+
+按“只做 bug 与性能问题”的取舍，先从剩余待办中挑出数据丢失、状态串台和明确错误行为的 A 类条目。新功能与纯重构不在本轮。
+
+| ID | 落地修复 | 回归测试 |
+| --- | --- | --- |
+| EDT-04 | 新增 `CobDeckApp::editor_open_seq` 打开票据。显式打开（`open_at`、`open_commit`、`open_stash`、无 `focus_hunk` 的 diff 打开）在异步完成后只有仍是最新请求才激活标签；后台 diff 重建通过 `load_diff_inner(..., None, ...)` 原地刷新，不抢当前标签、不复活已关闭标签。工作区切换递增票据，旧工作区的迟到结果不会落进新工作区 | —（UI 路径，行为评审） |
+| EDT-13 | 本地粘贴/移动、覆盖式移动、远程粘贴/移动、远程覆盖移动成功后都调用 `rename_open_editor`，普通标签、diff 标签的 `save_path` 与目录下所有后代路径一起更新；删除仍走 `forget_editors_under` | —（UI 路径） |
+| EDT-14 | 覆盖式本地移动把被回收的目标记为 `FileUndo::Trashed`，并按 Batch 逆序先移回源、再从回收站恢复；只在 `DeleteOutcome::Recycled` 时记录。目标移入回收站后 rename 失败会立即恢复目标，不再留下半完成状态 | —（UI 路径） |
+| GIT-02 | 复核确认 §9.15 的 `quote_patch_path` 已对 patch 头做 Git C 风格引用（引号、反斜杠、控制字符、八进制），无需再改 | 既有 `patch_headers_quote_paths_git_would_misparse` |
+| CFG-02 | 新增 `WorkspaceSet::load_remote`：远程状态里 root 必须是绝对 POSIX 路径且不含 `..`，否则丢弃该 workspace；重复/空 id 已在 `load` 中丢弃 | `a_remote_state_file_cannot_smuggle_a_relative_root` |
+| REM-18 | 远程状态目录先按小写主机名生成身份；字符被替换时追加 FNV-1a 哈希，`a/b` 与 `a_b`、`::1` 与 `__1` 不再共用状态，混合大小写主机落到同一目录 | `remote_state_is_scoped_to_the_account_and_port` |
+| REM-39 | 远程覆盖写先记录目标文件权限，写临时文件后 `SETSTAT` 再 rename；服务器拒绝 `SETSTAT` 时保存仍成功，但会 `log::warn` 权限可能被放宽 | 既有 `sftp_e2e` 覆盖写用例 |
+| REM-44 | `recents.json` / `ssh-sessions.json` 的 version 高于当前构建时不再静默降级覆盖：保留为 `.broken-<ts>` 备份并返回空表 | `a_newer_store_version_is_backed_up_instead_of_downgraded` |
+| REM-46 | `SavedSessions::upsert` 返回 `Result`，空 host/user 或 port 0 直接拒绝；调用方提供的密码/passphrase 覆盖旧值，`None` 才表示保留；`set_ip` 支持用 `None` 清除 | `upsert_refuses_a_profile_without_host_user_or_port` / `a_newly_supplied_secret_replaces_the_stored_one` |
+| UI-15 | 嵌入的 starship 不再只比长度：长度相同也逐字节比较，内容不同才重装；`current.toml`、预设和禁用标记改用 `cob_persist::write_atomic` | `a_same_length_but_a_different_binary_is_not_trusted` |
+| UI-16 | 非 Windows 不再解包 PE 版 starship，改为在 `PATH` 中寻找系统 `starship`；找不到时返回 `None`，提示符回退 | —（平台路径） |
+| MAYBE-03 | `validate_name` / `normalize_rel` 区分平台：`:`、尾随点/空格、Win32 保留名、反斜杠分隔和驱动器前缀只在 Windows 拒绝；POSIX 上这些合法名称重新可见、可创建 | `validates_portable_names` / `rejects_traversal_and_absolute_paths` |
+
+### 验证
+
+- `cargo test --workspace`：全绿（exit 0；cobdeck 149 通过、1 ignored，其余 crate 全部通过）。
+- `cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets` 无新增 warning。
+- 注意：远程状态目录对需要替换字符的主机名（如 IPv6 字面量）会换新目录名；旧目录保留但不再读取。当前尚未发布安装包，接受该一次性迁移。

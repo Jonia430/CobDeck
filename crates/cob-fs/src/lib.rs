@@ -998,11 +998,18 @@ pub fn normalize_rel(path: &str) -> Result<String, FsError> {
     if path.contains('\0') {
         return Err(FsError::BadPath(path.to_string()));
     }
-    let text = path.replace('\\', "/");
+    // Windows accepts both separators; on Unix a backslash is an ordinary
+    // file-name character and rewriting it would address a different file.
+    let text = if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    };
     if text.starts_with('/') || text.starts_with("//") {
         return Err(FsError::BadPath(path.to_string()));
     }
-    if text.len() >= 2 && text.as_bytes()[1] == b':' {
+    // `C:` is a drive prefix only on Windows; on Unix it is a legal name.
+    if cfg!(windows) && text.len() >= 2 && text.as_bytes()[1] == b':' {
         return Err(FsError::BadPath(path.to_string()));
     }
     let mut parts = Vec::new();
@@ -1023,22 +1030,29 @@ pub fn validate_name(name: &str) -> Result<(), FsError> {
     if name.is_empty() || name == "." || name == ".." {
         return Err(FsError::BadPath(name.to_string()));
     }
-    if name.chars().count() > 255
-        || name
-            .chars()
-            .any(|ch| ch.is_control() || "<>:\"|?*/\\".contains(ch))
-        || name.ends_with('.')
-        || name.ends_with(' ')
-    {
+    // `/` separates path components on every platform, and control characters
+    // (including NUL) cannot round-trip through the UI or a patch header.
+    if name.chars().count() > 255 || name.chars().any(|ch| ch.is_control() || ch == '/') {
         return Err(FsError::BadPath(name.to_string()));
     }
-    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
-    const RESERVED: &[&str] = &[
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
-    if RESERVED.contains(&stem.as_str()) {
-        return Err(FsError::BadPath(name.to_string()));
+    // The rest of the rules are Win32 restrictions. A POSIX file named
+    // `a:b` or `notes.` is legal and must stay visible in the tree.
+    #[cfg(windows)]
+    {
+        if name.chars().any(|ch| "<>:\"|?*\\".contains(ch))
+            || name.ends_with('.')
+            || name.ends_with(' ')
+        {
+            return Err(FsError::BadPath(name.to_string()));
+        }
+        let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+        const RESERVED: &[&str] = &[
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        ];
+        if RESERVED.contains(&stem.as_str()) {
+            return Err(FsError::BadPath(name.to_string()));
+        }
     }
     Ok(())
 }
@@ -1652,17 +1666,36 @@ mod tests {
         assert!(normalize_rel("../etc/passwd").is_err());
         assert!(normalize_rel("a/../../b").is_err());
         assert!(normalize_rel("/etc/passwd").is_err());
-        assert!(normalize_rel("C:\\Windows").is_err());
-        assert_eq!(normalize_rel("a\\b/c").unwrap(), "a/b/c");
+        #[cfg(windows)]
+        {
+            assert!(normalize_rel("C:\\Windows").is_err());
+            assert_eq!(normalize_rel("a\\b/c").unwrap(), "a/b/c");
+        }
+        #[cfg(not(windows))]
+        assert_eq!(normalize_rel("a\\b/c").unwrap(), "a\\b/c");
     }
 
     #[test]
     fn validates_portable_names() {
         assert!(validate_name("ok.txt").is_ok());
         assert!(validate_name("bad/name").is_err());
-        assert!(validate_name("CON").is_err());
-        assert!(validate_name("trailing.").is_err());
-        assert!(validate_name("a:b").is_err());
+        assert!(validate_name("with\nnewline").is_err());
+        #[cfg(windows)]
+        {
+            assert!(validate_name("CON").is_err());
+            assert!(validate_name("trailing.").is_err());
+            assert!(validate_name("a:b").is_err());
+            assert!(validate_name("a?b").is_err());
+        }
+        // POSIX allows names Win32 reserves; hiding them would make files the
+        // user created outside CobDeck inaccessible.
+        #[cfg(not(windows))]
+        {
+            assert!(validate_name("CON").is_ok());
+            assert!(validate_name("trailing.").is_ok());
+            assert!(validate_name("a:b").is_ok());
+            assert!(validate_name("a?b").is_ok());
+        }
     }
 
     #[test]

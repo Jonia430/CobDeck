@@ -220,6 +220,20 @@ impl RecentStore {
         };
         match serde_json::from_str::<Self>(&text) {
             Ok(mut store) => {
+                // A newer build may store fields this binary does not know.
+                // Loading and re-saving would erase them, so keep the file
+                // untouched and start with an empty list instead.
+                if store.version > RECENT_VERSION {
+                    backup_broken(
+                        path,
+                        "recent",
+                        &format!(
+                            "version {} is newer than this build's {RECENT_VERSION}",
+                            store.version
+                        ),
+                    );
+                    return Self::default();
+                }
                 store.entries.truncate(MAX_RECENT);
                 store.version = RECENT_VERSION;
                 store
@@ -364,6 +378,8 @@ impl fmt::Debug for SavedAuth {
 #[derive(Clone, Debug)]
 pub enum StoreError {
     MissingSession,
+    /// A profile needs a non-empty host and user and a non-zero port.
+    InvalidProfile,
     Secret(SecretError),
 }
 
@@ -371,6 +387,9 @@ impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingSession => f.write_str("saved SSH session not found"),
+            Self::InvalidProfile => {
+                f.write_str("saved SSH session needs a host, a user and a port")
+            }
             Self::Secret(error) => write!(f, "{error}"),
         }
     }
@@ -437,37 +456,41 @@ impl SavedSessions {
         accept_unknown_host_key: bool,
         ip: Option<&str>,
         auth: SavedAuth,
-    ) -> String {
+    ) -> Result<String, StoreError> {
         let host = host.trim();
         let user = user.trim();
+        if host.is_empty() || user.is_empty() || port == 0 {
+            return Err(StoreError::InvalidProfile);
+        }
         if let Some(existing) = self
             .sessions
             .iter_mut()
             .find(|session| session.matches(host, port, user))
         {
-            let same_method = matches!(
-                (&existing.auth, &auth),
-                (SavedAuth::Password { .. }, SavedAuth::Password { .. })
-                    | (SavedAuth::Key { .. }, SavedAuth::Key { .. })
-                    | (SavedAuth::Agent, SavedAuth::Agent)
-            );
-            if same_method {
-                if let (
-                    SavedAuth::Key {
-                        path: existing_path,
-                        passphrase,
-                    },
-                    SavedAuth::Key { path, .. },
-                ) = (&mut existing.auth, &auth)
-                {
-                    // A different key file cannot reuse the old passphrase.
-                    if existing_path != path {
-                        *existing_path = path.clone();
-                        *passphrase = None;
+            match (&mut existing.auth, auth) {
+                (SavedAuth::Password { secret }, SavedAuth::Password { secret: incoming }) => {
+                    // Keep the stored password unless the caller supplied a new
+                    // one; `remember` passes an empty secret for "unchanged".
+                    if incoming.is_some() {
+                        *secret = incoming;
                     }
                 }
-            } else {
-                existing.auth = auth;
+                (
+                    SavedAuth::Key { path, passphrase },
+                    SavedAuth::Key {
+                        path: incoming_path,
+                        passphrase: incoming,
+                    },
+                ) => {
+                    if *path != incoming_path {
+                        // A different key file cannot reuse the old passphrase.
+                        *path = incoming_path;
+                        *passphrase = incoming;
+                    } else if incoming.is_some() {
+                        *passphrase = incoming;
+                    }
+                }
+                (slot, incoming) => *slot = incoming,
             }
             existing.host = host.to_string();
             existing.user = user.to_string();
@@ -476,7 +499,7 @@ impl SavedSessions {
                 existing.ip = Some(ip.to_string());
             }
             existing.updated_at = now_secs();
-            return existing.id.clone();
+            return Ok(existing.id.clone());
         }
 
         let id = format!("s{}", self.next_id);
@@ -491,7 +514,7 @@ impl SavedSessions {
             ip: ip.map(str::to_string),
             updated_at: now_secs(),
         });
-        id
+        Ok(id)
     }
 
     /// Encrypt and attach a password or key passphrase to a saved profile.
@@ -555,15 +578,12 @@ impl SavedSessions {
         }
     }
 
-    /// Refresh the peer address of an existing profile after a connection.
+    /// Refresh (or clear, with `None`) the peer address of an existing profile.
     pub fn set_ip(&mut self, id: &str, ip: Option<&str>) -> bool {
-        let Some(ip) = ip.filter(|ip| !ip.is_empty()) else {
-            return false;
-        };
         let Some(session) = self.sessions.iter_mut().find(|session| session.id == id) else {
             return false;
         };
-        let next = Some(ip.to_string());
+        let next = ip.filter(|ip| !ip.is_empty()).map(str::to_string);
         if session.ip == next {
             return false;
         }
@@ -586,6 +606,17 @@ impl SavedSessions {
         };
         match serde_json::from_str::<Self>(&text) {
             Ok(mut store) => {
+                if store.version > SESSIONS_VERSION {
+                    backup_broken(
+                        path,
+                        "SSH session",
+                        &format!(
+                            "version {} is newer than this build's {SESSIONS_VERSION}",
+                            store.version
+                        ),
+                    );
+                    return Self::default();
+                }
                 let max_id = store
                     .sessions
                     .iter()
@@ -763,14 +794,16 @@ mod tests {
     fn an_exhausted_id_counter_does_not_panic() {
         let mut store = SavedSessions::default();
         store.next_id = u64::MAX;
-        let id = store.upsert(
-            "host",
-            22,
-            "user",
-            true,
-            None,
-            SavedAuth::Password { secret: None },
-        );
+        let id = store
+            .upsert(
+                "host",
+                22,
+                "user",
+                true,
+                None,
+                SavedAuth::Password { secret: None },
+            )
+            .unwrap();
         assert_eq!(id, format!("s{}", u64::MAX));
     }
 
@@ -830,7 +863,9 @@ mod tests {
         assert!(matches!(restored, SavedAuth::Agent));
 
         let mut store = SavedSessions::default();
-        let id = store.upsert("host", 22, "user", false, None, SavedAuth::agent());
+        let id = store
+            .upsert("host", 22, "user", false, None, SavedAuth::agent())
+            .unwrap();
         let session = store.get(&id).unwrap();
         assert!(session.is_agent());
         assert!(!session.is_key());
@@ -841,27 +876,112 @@ mod tests {
     #[test]
     fn auth_change_drops_the_old_secret() {
         let mut store = SavedSessions::default();
-        let id = store.upsert(
-            "example.com",
-            22,
-            "dev",
-            false,
-            None,
-            SavedAuth::Password {
-                secret: Some(stored("old-ciphertext")),
-            },
-        );
-        store.upsert(
-            "example.com",
-            22,
-            "dev",
-            true,
-            Some("10.0.0.2"),
-            SavedAuth::key(PathBuf::from("id_ed25519")),
-        );
+        let id = store
+            .upsert(
+                "example.com",
+                22,
+                "dev",
+                false,
+                None,
+                SavedAuth::Password {
+                    secret: Some(stored("old-ciphertext")),
+                },
+            )
+            .unwrap();
+        store
+            .upsert(
+                "example.com",
+                22,
+                "dev",
+                true,
+                Some("10.0.0.2"),
+                SavedAuth::key(PathBuf::from("id_ed25519")),
+            )
+            .unwrap();
         let session = store.get(&id).unwrap();
         assert!(session.is_key());
         assert!(!session.has_secret());
+    }
+
+    #[test]
+    fn upsert_refuses_a_profile_without_host_user_or_port() {
+        let mut store = SavedSessions::default();
+        for (host, port, user) in [("", 22, "dev"), ("host", 0, "dev"), ("host", 22, "  ")] {
+            assert!(matches!(
+                store.upsert(host, port, user, false, None, SavedAuth::password()),
+                Err(StoreError::InvalidProfile)
+            ));
+        }
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn a_newly_supplied_secret_replaces_the_stored_one() {
+        let mut store = SavedSessions::default();
+        let id = store
+            .upsert(
+                "host",
+                22,
+                "dev",
+                false,
+                None,
+                SavedAuth::Password {
+                    secret: Some(stored("old")),
+                },
+            )
+            .unwrap();
+        // An incoming `None` means "keep what is stored"...
+        store
+            .upsert(
+                "host",
+                22,
+                "dev",
+                false,
+                None,
+                SavedAuth::Password { secret: None },
+            )
+            .unwrap();
+        assert_eq!(secret_field(&store, &id), "old");
+        // ...while a supplied secret is a deliberate replacement.
+        store
+            .upsert(
+                "host",
+                22,
+                "dev",
+                false,
+                None,
+                SavedAuth::Password {
+                    secret: Some(stored("new")),
+                },
+            )
+            .unwrap();
+        assert_eq!(secret_field(&store, &id), "new");
+    }
+
+    fn secret_field(store: &SavedSessions, id: &str) -> String {
+        let value = serde_json::to_value(&store.get(id).unwrap().auth).unwrap();
+        value["secret"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_newer_store_version_is_backed_up_instead_of_downgraded() {
+        let dir = temp_dir("newer-sessions");
+        let path = dir.join("ssh-sessions.json");
+        fs::write(
+            &path,
+            r#"{"version":99,"sessions":[{"id":"s1","user":"dev","host":"future","port":22,"auth":{"kind":"agent"},"updated_at":1}],"next_id":2}"#,
+        )
+        .unwrap();
+
+        let loaded = SavedSessions::load_or_default(&path);
+        assert!(loaded.is_empty());
+        assert!(!path.exists(), "the newer file must not be overwritten");
+        let backup = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| entry.file_name().to_string_lossy().contains(".broken-"));
+        assert!(backup, "the newer file should be preserved as a backup");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[cfg(windows)]
@@ -870,14 +990,16 @@ mod tests {
         let dir = temp_dir("session-save");
         let path = dir.join("ssh-sessions.json");
         let mut store = SavedSessions::default();
-        let id = store.upsert(
-            "example.com",
-            22,
-            "dev",
-            false,
-            Some("10.0.0.8"),
-            SavedAuth::password(),
-        );
+        let id = store
+            .upsert(
+                "example.com",
+                22,
+                "dev",
+                false,
+                Some("10.0.0.8"),
+                SavedAuth::password(),
+            )
+            .unwrap();
         store.set_secret(&id, "hunter2").unwrap();
         store.save(&path).unwrap();
 

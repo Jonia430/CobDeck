@@ -11,6 +11,12 @@ use serde::{Deserialize, Serialize};
 
 pub const STATE_VERSION: u32 = 1;
 
+/// A remote workspace root is an absolute POSIX path with no `..` segment.
+fn is_remote_root(root: &Path) -> bool {
+    let text = root.to_string_lossy();
+    text.starts_with('/') && !text.split('/').any(|part| part == "..")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workspace {
     pub id: String,
@@ -330,6 +336,18 @@ impl WorkspaceSet {
         }
     }
 
+    /// Load a remote window's state. Remote roots are POSIX paths on the SSH
+    /// host, so an absolute path without `..` components is the only shape
+    /// that can be resolved inside the server-side workspace. A corrupt file
+    /// must not put SFTP outside that subtree.
+    pub fn load_remote(path: &Path) -> Option<Self> {
+        let mut set = Self::load(path)?;
+        set.workspaces
+            .retain(|workspace| is_remote_root(&workspace.root));
+        set.validate_active();
+        Some(set)
+    }
+
     /// Load state, migrate/validate it, and fall back to a workspace at
     /// `fallback_root` when the file is missing or unreadable.
     pub fn load_or_default(path: &Path, fallback_root: PathBuf) -> Self {
@@ -618,6 +636,26 @@ mod tests {
         let loaded = WorkspaceSet::load(&path).expect("state should load");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded.get("w1").unwrap().name, "first");
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn a_remote_state_file_cannot_smuggle_a_relative_root() {
+        let state_dir = temp_dir("remote-roots");
+        let path = state_dir.join("state.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"workspaces":[
+                {"id":"w1","name":"ok","root":"/srv/app","created_at":1},
+                {"id":"w2","name":"escape","root":"/srv/../etc","created_at":2},
+                {"id":"w3","name":"relative","root":"srv/app","created_at":3}
+            ],"active_workspace":"w2","next_id":4}"#,
+        )
+        .unwrap();
+        let loaded = WorkspaceSet::load_remote(&path).expect("state should load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.get("w1").unwrap().name, "ok");
+        assert_eq!(loaded.active_id(), Some("w1"));
         let _ = fs::remove_dir_all(state_dir);
     }
 

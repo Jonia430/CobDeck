@@ -2087,7 +2087,9 @@ impl CobDeckApp {
             })
         });
         if let Some((staged, orig)) = found {
-            self.load_diff(path, orig.as_deref(), staged, None, cx);
+            // Background refresh: update the tab without activating it or
+            // recreating it if the user closed it meanwhile.
+            self.load_diff_inner(path, orig.as_deref(), staged, None, None, cx);
         }
     }
 

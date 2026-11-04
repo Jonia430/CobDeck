@@ -462,14 +462,34 @@ impl CobDeckApp {
         }
     }
 
-    /// Rebuild a side-by-side diff tab. Used both for opening it from the Git
-    /// panel and for refreshing it in place after a hunk revert.
+    /// Open or refresh a side-by-side diff tab.
+    ///
+    /// A user-initiated open (no hunk to focus) activates the tab only while
+    /// it is still the newest open request. A rebuild triggered by a hunk
+    /// revert refreshes the tab in place and never steals focus or recreates
+    /// a tab the user closed.
     pub(super) fn load_diff(
         &mut self,
         path: &str,
         orig_path: Option<&str>,
         staged: bool,
         focus_hunk: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let ticket = focus_hunk.is_none().then(|| self.begin_editor_open());
+        self.load_diff_inner(path, orig_path, staged, focus_hunk, ticket, cx);
+    }
+
+    /// Refresh a diff tab that is already on screen after a Git action. A
+    /// background refresh never activates a tab or recreates one the user
+    /// closed while the request was in flight.
+    pub(super) fn load_diff_inner(
+        &mut self,
+        path: &str,
+        orig_path: Option<&str>,
+        staged: bool,
+        focus_hunk: Option<usize>,
+        ticket: Option<u64>,
         cx: &mut Context<Self>,
     ) {
         if let Some(remote) = self.remote_git.clone() {
@@ -633,7 +653,7 @@ impl CobDeckApp {
                                 (Some(fs), Some(meta)) => remote_diff_working(&diff, fs, meta),
                                 _ => None,
                             };
-                            this.set_active_file(
+                            let activated = this.apply_loaded_diff(
                                 OpenFile::from_file_diff(
                                     diff,
                                     orig,
@@ -641,11 +661,10 @@ impl CobDeckApp {
                                     repo_root,
                                     working,
                                 ),
-                                false,
+                                ticket,
                                 cx,
                             );
-                            this.focus_editor_pending = true;
-                            if let Some(index) = focus_hunk {
+                            if activated && let Some(index) = focus_hunk {
                                 this.diff_focus_hunk(index, cx);
                             }
                         }
@@ -680,7 +699,7 @@ impl CobDeckApp {
                     .fs
                     .as_ref()
                     .and_then(|fs| local_diff_working(&diff, fs));
-                self.set_active_file(
+                let activated = self.apply_loaded_diff(
                     OpenFile::from_file_diff(
                         diff,
                         orig_path.map(str::to_string),
@@ -688,11 +707,10 @@ impl CobDeckApp {
                         repo_root,
                         working,
                     ),
-                    false,
+                    ticket,
                     cx,
                 );
-                self.focus_editor_pending = true;
-                if let Some(index) = focus_hunk {
+                if activated && let Some(index) = focus_hunk {
                     self.diff_focus_hunk(index, cx);
                 }
             }
@@ -1201,6 +1219,7 @@ impl CobDeckApp {
             line: 0,
             column: 0,
         });
+        let ticket = self.begin_editor_open();
         if let Some(remote) = self.remote_git.clone() {
             let command = match cob_gitcmd::show_commit(&remote.root, &hash) {
                 Ok(command) => command.shell(shq),
@@ -1226,23 +1245,25 @@ impl CobDeckApp {
                 let _ = this.update(cx, |this, cx| {
                     match result {
                         Ok(output) => {
-                            let binary = output.stdout.iter().any(|byte| *byte == 0);
-                            let text = output.stdout_text();
-                            this.set_active_file(
-                                OpenFile::from_diff(
-                                    &label,
-                                    GitDiff {
-                                        path: label.clone(),
-                                        staged: false,
-                                        text,
-                                        binary,
-                                        truncated: output.truncated,
-                                    },
-                                ),
-                                false,
-                                cx,
-                            );
-                            this.focus_editor_pending = true;
+                            if ticket == this.editor_open_seq {
+                                let binary = output.stdout.iter().any(|byte| *byte == 0);
+                                let text = output.stdout_text();
+                                this.set_active_file(
+                                    OpenFile::from_diff(
+                                        &label,
+                                        GitDiff {
+                                            path: label.clone(),
+                                            staged: false,
+                                            text,
+                                            binary,
+                                            truncated: output.truncated,
+                                        },
+                                    ),
+                                    false,
+                                    cx,
+                                );
+                                this.focus_editor_pending = true;
+                            }
                         }
                         Err(error) => this.git_error = Some(format!("{error:#}")),
                     }
@@ -1287,6 +1308,7 @@ impl CobDeckApp {
             line: 0,
             column: 0,
         });
+        let ticket = self.begin_editor_open();
         let stash = self.git_stashes.iter().find(|stash| stash.commit == commit);
         let index = stash.map(|stash| stash.index).unwrap_or(0);
         let name = stash.map(|stash| stash.name.clone()).unwrap_or_default();
@@ -1329,23 +1351,25 @@ impl CobDeckApp {
                 let _ = this.update(cx, |this, cx| {
                     match result {
                         Ok(output) => {
-                            let binary = output.stdout.iter().any(|byte| *byte == 0);
-                            let text = output.stdout_text();
-                            this.set_active_file(
-                                OpenFile::from_diff(
-                                    &label_for_task,
-                                    GitDiff {
-                                        path: label_for_task.clone(),
-                                        staged: false,
-                                        text,
-                                        binary,
-                                        truncated: output.truncated,
-                                    },
-                                ),
-                                false,
-                                cx,
-                            );
-                            this.focus_editor_pending = true;
+                            if ticket == this.editor_open_seq {
+                                let binary = output.stdout.iter().any(|byte| *byte == 0);
+                                let text = output.stdout_text();
+                                this.set_active_file(
+                                    OpenFile::from_diff(
+                                        &label_for_task,
+                                        GitDiff {
+                                            path: label_for_task.clone(),
+                                            staged: false,
+                                            text,
+                                            binary,
+                                            truncated: output.truncated,
+                                        },
+                                    ),
+                                    false,
+                                    cx,
+                                );
+                                this.focus_editor_pending = true;
+                            }
                         }
                         Err(error) => this.git_error = Some(format!("{error:#}")),
                     }
@@ -1432,6 +1456,7 @@ impl CobDeckApp {
         remember: bool,
         cx: &mut Context<Self>,
     ) {
+        let ticket = self.begin_editor_open();
         let remote = self.active_remote().is_some();
         let target = NavPosition {
             path: path.to_string(),
@@ -1468,7 +1493,9 @@ impl CobDeckApp {
         };
         match service.read_file(path) {
             FsReply::Ready(result) => {
-                self.finish_open(result, path, line, column, remote, remote_fs, remember, cx);
+                self.finish_open(
+                    result, path, line, column, remote, remote_fs, remember, ticket, cx,
+                );
             }
             FsReply::Pending(rx) => {
                 let path = path.to_string();
@@ -1478,7 +1505,7 @@ impl CobDeckApp {
                     };
                     let _ = this.update(cx, |this, cx| {
                         this.finish_open(
-                            result, &path, line, column, remote, remote_fs, remember, cx,
+                            result, &path, line, column, remote, remote_fs, remember, ticket, cx,
                         );
                     });
                 })
@@ -1498,8 +1525,14 @@ impl CobDeckApp {
         remote: bool,
         remote_fs: Option<RemoteFs>,
         remember: bool,
+        ticket: u64,
         cx: &mut Context<Self>,
     ) {
+        // A newer click superseded this load; opening it now would steal the
+        // tab the user is actually looking at.
+        if ticket != self.editor_open_seq {
+            return;
+        }
         match result {
             Ok(file) => {
                 let mut file = OpenFile::from_service(file, remote_fs);
@@ -4962,6 +4995,73 @@ impl CobDeckApp {
         self.editors.get_mut(self.active_editor)
     }
 
+    /// Reserve the ticket an async editor load must match to activate its tab.
+    fn begin_editor_open(&mut self) -> u64 {
+        self.editor_open_seq = self.editor_open_seq.wrapping_add(1);
+        self.editor_open_seq
+    }
+
+    /// Apply a diff that finished loading asynchronously.
+    ///
+    /// Returns whether the tab ended up active. A tab that is still open is
+    /// refreshed in place, so a background rebuild neither steals the active
+    /// tab nor drops content. A tab that no longer exists is created only when
+    /// this is still the newest open request; otherwise the result is stale
+    /// and is discarded.
+    fn apply_loaded_diff(
+        &mut self,
+        file: OpenFile,
+        ticket: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let identity = file.diff.as_ref().map(|view| {
+            let borrowed = view.borrow();
+            (borrowed.diff.path.clone(), borrowed.diff.staged)
+        });
+        let Some((path, staged)) = identity else {
+            // Generated views (commit/stash) are handled by their callers.
+            return false;
+        };
+        let current = ticket.is_some_and(|ticket| ticket == self.editor_open_seq);
+        let existing = self.editors.iter().position(|editor| {
+            editor.diff.as_ref().is_some_and(|view| {
+                let borrowed = view.borrow();
+                borrowed.diff.path == path && borrowed.diff.staged == staged
+            })
+        });
+        match existing {
+            Some(index) => {
+                // A dirty diff buffer is never discarded by a background
+                // rebuild. An explicit open still focuses the tab, matching
+                // `set_active_file`.
+                if !may_replace_editor(&self.editors[index], &file) {
+                    if current {
+                        self.active_editor = index;
+                        self.focus_editor_pending = true;
+                    }
+                    return current || index == self.active_editor;
+                }
+                self.editors[index] = file;
+                let active = current || index == self.active_editor;
+                if active {
+                    self.active_editor = index;
+                    self.focus_editor_pending = true;
+                }
+                *self.editor_lines_cache.borrow_mut() = None;
+                if active {
+                    self.diff_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                }
+                self.refresh_quick_diff();
+                active
+            }
+            None if current => {
+                self.set_active_file(file, false, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
     pub(super) fn set_active_file(
         &mut self,
         file: OpenFile,
@@ -5210,7 +5310,9 @@ impl CobDeckApp {
                 .active_file()
                 .and_then(|file| file.diff.as_ref())
                 .and_then(|view| view.borrow().orig_path.clone());
-            self.load_diff(&target, orig.as_deref(), staged, None, cx);
+            // The tab is already open; a background refresh must not steal
+            // focus if the user moves on while the remote read is in flight.
+            self.load_diff_inner(&target, orig.as_deref(), staged, None, None, cx);
             return;
         }
         let remote = file.remote.clone();

@@ -12,6 +12,7 @@ cob-fs.workspace = true
 cob-fsops.workspace = true
 cob-ssh.workspace = true
 ignore.workspace = true
+log.workspace = true
 russh-sftp = "2.4"
 anyhow.workspace = true
 sha1.workspace = true
