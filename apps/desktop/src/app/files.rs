@@ -127,6 +127,7 @@ impl CobDeckApp {
         let generation = self.tree.generation;
         self.tree.loading = true;
         self.tree.error = None;
+        self.tree.truncated_dirs.clear();
         match service.list("", show_hidden) {
             FsReply::Ready(result) => self.apply_root_listing(result, generation, cx),
             FsReply::Pending(rx) => {
@@ -156,8 +157,14 @@ impl CobDeckApp {
         self.tree.loading = false;
         match result {
             Ok(listing) => {
+                let truncated = listing.truncated;
                 let nodes = listing.entries.into_iter().map(explorer_node).collect();
                 self.tree.explorer.merge_roots(nodes);
+                if truncated {
+                    self.tree.truncated_dirs.insert(String::new());
+                } else {
+                    self.tree.truncated_dirs.remove("");
+                }
                 self.tree.error = None;
             }
             Err(error) => {
@@ -223,8 +230,14 @@ impl CobDeckApp {
         }
         match result {
             Ok(listing) => {
+                let truncated = listing.truncated;
                 let children = listing.entries.into_iter().map(explorer_node).collect();
                 self.tree.explorer.set_children(path, children);
+                if truncated {
+                    self.tree.truncated_dirs.insert(path.to_string());
+                } else {
+                    self.tree.truncated_dirs.remove(path);
+                }
                 self.tree.error = None;
             }
             Err(error) => {
@@ -2291,6 +2304,46 @@ impl CobDeckApp {
         cx.notify();
     }
 
+    /// Flattened FILES rows, rebuilt only when an input changed.
+    ///
+    /// Flattening a 100k-file tree takes about 10 ms and the dock re-renders
+    /// on every `cx.notify()` (each keystroke in the editor, every git
+    /// refresh), so the model is cached against everything
+    /// [`Self::build_file_rows`] reads.
+    fn file_rows(&self, remote: bool) -> Rc<Vec<FileListRow>> {
+        let key = FileRowsKey {
+            remote,
+            root: self.tree.root.clone().unwrap_or_default(),
+            explorer_revision: self.tree.explorer.revision(),
+            git_status_revision: self.git_status_revision,
+            language: self.settings.language,
+            theme: self.settings.theme,
+            inline: self.inline_file_edit.as_ref().map(|edit| InlineRowsKey {
+                remote: edit.remote,
+                parent: edit.parent.clone(),
+                anchor: edit.anchor.clone(),
+                action: match edit.action {
+                    InlineFileAction::NewFile => 0,
+                    InlineFileAction::NewDir => 1,
+                    InlineFileAction::Rename { .. } => 2,
+                },
+                rename_path: match &edit.action {
+                    InlineFileAction::Rename { path } => path.clone(),
+                    _ => String::new(),
+                },
+            }),
+        };
+        let mut cache = self.file_rows_cache.borrow_mut();
+        if let Some((cached, rows)) = cache.as_ref()
+            && *cached == key
+        {
+            return rows.clone();
+        }
+        let rows = Rc::new(self.build_file_rows(remote));
+        *cache = Some((key, rows.clone()));
+        rows
+    }
+
     pub(super) fn build_file_rows(&self, remote: bool) -> Vec<FileListRow> {
         let mut rows = Vec::new();
         let visible = self.explorer_for(remote).visible_rows();
@@ -2395,7 +2448,7 @@ impl CobDeckApp {
     }
 
     pub(super) fn file_list_view(&self, remote: bool, cx: &mut Context<Self>) -> AnyElement {
-        let rows = Rc::new(self.build_file_rows(remote));
+        let rows = self.file_rows(remote);
         let count = rows.len();
         let scroll = if remote {
             self.tree_scroll.clone()
@@ -3000,6 +3053,21 @@ impl CobDeckApp {
                             )
                         },
                     )
+                    .when(!self.tree.truncated_dirs.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .p_2()
+                                .text_xs()
+                                .text_color(rgba(theme::warn()))
+                                .child(
+                                    self.tr(
+                                        "This folder has more entries than can be listed; only the first 2,000 are shown.",
+                                        "该目录条目过多，只显示前 2,000 项。",
+                                    )
+                                    .to_string(),
+                                ),
+                        )
+                    })
                     .when(self.tree.error.is_some(), |this| {
                         this.child(
                             div()

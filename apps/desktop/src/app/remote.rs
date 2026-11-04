@@ -1081,12 +1081,26 @@ impl CobDeckApp {
         };
         self.remote_picker.dirs.clear();
         self.remote_picker.loading = true;
-        let (tx, rx) = async_channel::bounded(1);
-        runtime::runtime().spawn(async move {
-            let result = list_remote_dirs(&control, &parent).await;
-            let _ = tx.send(result).await;
-        });
         cx.spawn(async move |this, cx| {
+            // Typing quickly must not cost one SFTP round trip per keystroke:
+            // wait for a short pause, then list only the final query. A newer
+            // keystroke bumps the generation and this task bails out.
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+            let Ok(still_current) = this.update(cx, |this, _| {
+                this.remote_picker.generation == generation && this.workspace_input.is_some()
+            }) else {
+                return;
+            };
+            if !still_current {
+                return;
+            }
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let result = list_remote_dirs(&control, &parent).await;
+                let _ = tx.send(result).await;
+            });
             let Ok(result) = rx.recv().await else {
                 return;
             };

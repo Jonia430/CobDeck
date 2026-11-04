@@ -361,6 +361,9 @@ struct TreeState {
     /// Backend root the current tree was loaded from, used to drop a tree that
     /// belongs to a previous remote workspace.
     root: Option<String>,
+    /// Directories whose listing hit the 2,000-entry cap. Their tail is not
+    /// in the tree, and the panel says so instead of silently truncating.
+    truncated_dirs: std::collections::HashSet<String>,
 }
 
 impl TreeState {
@@ -901,6 +904,33 @@ impl Render for TextTooltip {
     }
 }
 
+/// Inputs of [`CobDeckApp::build_file_rows`] that are not part of
+/// `ExplorerState`. Two edits with the same placement produce the same rows,
+/// so the text field entity itself is deliberately not part of the key.
+#[derive(Clone, PartialEq, Eq)]
+struct InlineRowsKey {
+    remote: bool,
+    parent: String,
+    anchor: Option<String>,
+    /// 0 = new file, 1 = new directory, 2 = rename.
+    action: u8,
+    rename_path: String,
+}
+
+/// Everything the flattened FILES row model is built from. Any new input read
+/// by `build_file_rows` must be added here, or the dock keeps painting a stale
+/// model.
+#[derive(Clone, PartialEq, Eq)]
+struct FileRowsKey {
+    remote: bool,
+    root: String,
+    explorer_revision: u64,
+    git_status_revision: u64,
+    language: Language,
+    theme: Theme,
+    inline: Option<InlineRowsKey>,
+}
+
 #[derive(Clone)]
 enum FileListRow {
     InlineNew {
@@ -1369,6 +1399,13 @@ pub struct CobDeckApp {
     git_rows_cache: RefCell<(u64, Rc<Vec<GitPanelRow>>)>,
     /// Cached grouped SEARCH rows, keyed by `FileSearchState::view_revision`.
     search_rows_cache: RefCell<SearchRowsCache>,
+    /// Cached FILES rows. A 100k-file tree flattened to rows costs about
+    /// 10 ms per rebuild, and the dock re-renders on every notify; the key
+    /// covers every input `build_file_rows` reads.
+    file_rows_cache: RefCell<Option<(FileRowsKey, Rc<Vec<FileListRow>>)>>,
+    /// Bumped whenever `git_status` is replaced, so the FILES row cache and
+    /// the Git badges cannot go stale behind a repository refresh.
+    git_status_revision: u64,
     /// Flattened rows of the diff being painted; see [`DiffRowsCache`].
     diff_rows_cache: DiffRowsCache,
     quick_diff_marks: HashMap<String, Vec<QuickDiffMark>>,
@@ -1706,6 +1743,8 @@ impl CobDeckApp {
             git_rows_revision: 1,
             git_rows_cache: RefCell::new((0, Rc::new(Vec::new()))),
             search_rows_cache: RefCell::new(SearchRowsCache::default()),
+            file_rows_cache: RefCell::new(None),
+            git_status_revision: 0,
             diff_rows_cache: RefCell::new(None),
             quick_diff_marks: HashMap::new(),
             git_error: None,

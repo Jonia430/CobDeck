@@ -1275,6 +1275,13 @@ impl CobDeckApp {
             })
             .into_any_element()
     }
+    /// Replace the Git status and invalidate the cached FILES row model:
+    /// its badges are derived from this snapshot.
+    fn set_git_status(&mut self, status: Option<GitStatus>) {
+        self.git_status = status;
+        self.git_status_revision = self.git_status_revision.wrapping_add(1);
+    }
+
     pub(super) fn sync_git(&mut self) {
         // A workspace/pane switch invalidates any in-flight save refresh.
         self.git_async_generation = self.git_async_generation.wrapping_add(1);
@@ -1285,7 +1292,7 @@ impl CobDeckApp {
         if let Some(remote) = self.active_remote_git() {
             self.remote_git = Some(remote);
             self.git = None;
-            self.git_status = None;
+            self.set_git_status(None);
             self.git_error = None;
             self.sync_scm_snapshot();
             return;
@@ -1295,21 +1302,21 @@ impl CobDeckApp {
             // Without an active remote pane there is nothing to run
             // `git -C` against; never fall through to a local repository.
             self.git = None;
-            self.git_status = None;
+            self.set_git_status(None);
             self.git_error = None;
             self.sync_scm_snapshot();
             return;
         }
         let Some(root) = self.workspaces.active_root() else {
             self.git = None;
-            self.git_status = None;
+            self.set_git_status(None);
             self.git_error = Some("no workspace".to_string());
             self.sync_scm_snapshot();
             return;
         };
         match GitRepo::new(root) {
             Ok(repo) => {
-                self.git_status = repo.status().ok();
+                self.set_git_status(repo.status().ok());
                 self.git_branches = repo.branches().unwrap_or_default();
                 self.git_branch_details = repo.branches_detailed().unwrap_or_default();
                 self.git_log = repo.log(15).unwrap_or_default();
@@ -1323,7 +1330,7 @@ impl CobDeckApp {
             }
             Err(error) => {
                 self.git = None;
-                self.git_status = None;
+                self.set_git_status(None);
                 self.git_error = Some(error.to_string());
                 self.sync_scm_snapshot();
             }
@@ -1403,7 +1410,7 @@ impl CobDeckApp {
                 }
                 match result {
                     Ok(status) => {
-                        this.git_status = Some(status);
+                        this.set_git_status(Some(status));
                         this.sync_scm_snapshot();
                         this.git_error = None;
                         this.close_stale_git_views(cx);
@@ -1425,13 +1432,20 @@ impl CobDeckApp {
             return;
         }
         if let Some(repo) = self.git.as_ref() {
-            match repo.status() {
+            // Collect first: `set_git_status` needs `&mut self`, and the
+            // `repo` borrow cannot stay alive across it.
+            let status = repo.status();
+            let branches = repo.branches().unwrap_or_default();
+            let details = repo.branches_detailed().unwrap_or_default();
+            let log = repo.log(15).unwrap_or_default();
+            let stashes = repo.stash_list().unwrap_or_default();
+            match status {
                 Ok(status) => {
-                    self.git_status = Some(status);
-                    self.git_branches = repo.branches().unwrap_or_default();
-                    self.git_branch_details = repo.branches_detailed().unwrap_or_default();
-                    self.git_log = repo.log(15).unwrap_or_default();
-                    self.git_stashes = repo.stash_list().unwrap_or_default();
+                    self.set_git_status(Some(status));
+                    self.git_branches = branches;
+                    self.git_branch_details = details;
+                    self.git_log = log;
+                    self.git_stashes = stashes;
                     self.git_error = None;
                     self.sync_scm_snapshot();
                     self.close_stale_git_views(cx);
@@ -1486,10 +1500,10 @@ impl CobDeckApp {
                             && !output.rejected
                             && !output.timed_out =>
                     {
-                        this.git_status = Some(parse_status(
+                        this.set_git_status(Some(parse_status(
                             &output.stdout_text(),
                             PathBuf::from(&root_for_update),
-                        ));
+                        )));
                         this.sync_scm_snapshot();
                         status_refreshed = true;
                         if output.stderr.is_empty() {
@@ -1507,7 +1521,7 @@ impl CobDeckApp {
                         });
                         // The previous snapshot belongs to the old root; keep
                         // it out of the panel while the error is shown.
-                        this.git_status = None;
+                        this.set_git_status(None);
                         this.sync_scm_snapshot();
                     }
                     Err(error) => this.git_error = Some(format!("{error:#}")),

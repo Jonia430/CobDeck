@@ -784,7 +784,8 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | `7aa8b48` | EDT-12（§9.15） | 远程移动同名冲突弹窗、覆盖前备份并失败回滚、远程确认文案明确永久删除 |
 | `c856e12` | GIT-14（§9.15） | 丢弃重命名时同时处理新路径与旧路径，本地/远程一致 |
 | `1de995c` | 第十二轮：A 类数据安全 / 正确性（§9.16） | 异步编辑器打开的票据与原地刷新、移动后的标签路径、覆盖移动的撤销、远程状态根校验与目录防碰撞、远程写入保留权限、连接库版本/空档案/密钥合并、starship 内容校验与非 Windows 路径、POSIX 合法文件名 |
-| （未提交） | 第十三轮：B 类远程一致性 / 功能缺陷（§9.17） | SSH 各阶段超时与密钥明文擦除、远程 Git 退出码与后处理、远程 Agent 扫描指纹、文件夹选择器与每标签告警、远程搜索根路径、终端超链接/下划线色/像素尺寸、Agent `env` 包装与 PATHEXT、拖放同侧校验、diff 横向滚动、远程 reveal、快捷键冲突与未知动作、UNC 路径、最近条目删除、重命名 Enter/Escape |
+| `b1b4639` | 第十三轮：B 类远程一致性 / 功能缺陷（§9.17） | SSH 各阶段超时与密钥明文擦除、远程 Git 退出码与后处理、远程 Agent 扫描指纹、文件夹选择器与每标签告警、远程搜索根路径、终端超链接/下划线色/像素尺寸、Agent `env` 包装与 PATHEXT、拖放同侧校验、diff 横向滚动、远程 reveal、快捷键冲突与未知动作、UNC 路径、最近条目删除、重命名 Enter/Escape |
+| （未提交） | 第十四轮：C 类性能（§9.18） | FILES 行模型按修订缓存、远程选择器防抖、截断目录提示、编辑器粘贴上限 |
 
 - P0：25 / 25 已修，全部有触发路径复核（P0-13 的报告描述已更正，见 §9.1）。
 - P1：已修 60 余条、部分修复 40 余条（§9.3–§9.15 相加）；2026-11-02 已按当前代码逐条复核，§9.7 第 3 项改为精确清单；2026-11-04 第十二轮再关闭 11 个 A 类 ID（§9.16）。
@@ -810,6 +811,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 - [x] `app/modals.rs::hunk_modal` 每帧重建全部 hunk 预览 → `HunkView::new` 时一次性拆分、分类并缓存（`HunkPreview`），行文本为 `SharedString`
 - [x] `app/ssh.rs::ssh_picker_modal` 每帧克隆并排序全部 `SavedSession`；`connections.rs::ssh_saved_section` 每行克隆配置 → `Connections::sorted_sessions()` 缓存 `Rc<Vec<SavedSessionRow>>`（含预格式化标签），点击时才克隆单个会话
 - [x] `app/context_menu.rs` 的 Files / GitResource 菜单每帧再克隆 `selected_paths()` → 用 `Rc` 在菜单项间共享，点击时才克隆
+- [x] FILES 行模型每帧重建：`ExplorerState::revision` + `file_rows_cache`，见 §9.18
 - [ ] `render_diff_row` / `render_editor` 的元素树每帧重建（GPUI 结构性成本，需要子实体或元素复用，单独设计）
 
 **3. 评审未修的 P1（§3、§5；2026-11-02 逐条复核）**
@@ -817,8 +819,8 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 完全未修：
 
 - [ ] `TERM-15`
-- [ ] `EDT-19 / 20 / 22 / 26`
-- [ ] `REM-02 / 16 / 20 / 21 / 22 / 30 / 32 / 36 / 37 / 40 / 42 / 45 / 47 / 48 / 50`
+- [ ] `EDT-19 / 20 / 26`
+- [ ] `REM-02 / 20 / 21 / 22 / 30 / 32 / 37 / 40 / 42 / 45 / 47 / 48 / 50`
 - [ ] `CFG-03 / 07 / 12`
 - [ ] `GIT-04 / 06 / 15`
 - [ ] `UI-02 / 04 / 13 / 14 / 22 / 25`
@@ -835,8 +837,11 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 - [ ] `CFG-05 / 06`
 - [ ] `GIT-08 / 19`（GIT-08 只剩 file mode）
 - [ ] `UI-05 / 11 / 12 / 26 / 27`（UI-05 的重命名框已有 Enter/Escape，自定义 Agent/Hunk 弹窗仍只有鼠标；UI-12 已 fail-closed，仍不限帧数）
+- [ ] `REM-36`（截断的目录已经在 FILES 面板提示；russh-sftp 2.4 的 `read_dir` 仍先读完整目录，库层无法提前停止）
 
 已由 §9.17 关闭：`TERM-06 / 09 / 13`、`AGT-11 / 18`、`EDT-10 / 18 / 24 / 25`、`REM-01 / 03 / 04 / 10 / 13 / 14 / 15 / 17 / 27 / 49`、`UI-03 / 06 / 20 / 21`。
+
+已由 §9.18 关闭：`REM-16`、`EDT-22`；FILES 行模型改为按修订缓存。
 
 已由 §9.15 关闭：`REM-05 / 12 / 19 / 28 / 33 / 34 / 35 / 38 / 43`、`GIT-05 / 12 / 13 / 14 / 16 / 17 / 18 / 20`、`TERM-04 / 08 / 12 / 18`、`AGT-01 / 07 / 08 / 15`、`CFG-11`、`EDT-11`、`UI-10 / 19`。
 
@@ -1164,3 +1169,33 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 - `cargo test --workspace`：全绿（cobdeck 150 通过、1 ignored；cob-agent 78；cob-term 26；其余 crate 全部通过）。
 - `cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets` 无新增 warning。
 - 未做 GUI 冒烟：可视响铃、diff 横向滚动、远程 reveal 与快捷键冲突标记都是绘制/交互路径，只有单元测试覆盖底层模型。
+
+## 9.18 第十四轮：C 类性能（先测量，2026-11-04）
+
+按约定先测量再动手。用 `cob-explorer` 的真实模型做 100,200 行（200 目录 × 500 文件，全部展开）的 release 计时：
+
+| 操作 | 修复前 | 说明 |
+| --- | --- | --- |
+| `ExplorerState::visible_rows()` | 9.4–10.2 ms | 每次调用都克隆全部路径 |
+| `ExplorerState::select_all_visible()` | 17.6 ms | `visible_rows` + 再克隆进选择集 |
+| `selected_paths()` | 2.1 ms | 克隆全部选中路径 |
+
+FILES 面板此前在 `file_list_view` 里每帧调用 `build_file_rows`，即每帧至少一次 `visible_rows`（10 ms）+ 逐行构造 `FileListRow`（额外的 Rc / 字符串 / badge 查找）。窗口里任何 `cx.notify()`（编辑器每次按键、每次 Git 刷新、图片动画）都会付这笔成本，单独就超过 16.7 ms 帧预算。
+
+| ID | 落地修复 | 回归测试 |
+| --- | --- | --- |
+| （FILES 行模型） | `ExplorerState` 新增 `revision`，所有公开变更方法（节点、展开、排序、过滤、嵌套、badge、选择、装饰）都会递增；`CobDeckApp` 新增 `file_rows_cache`，键覆盖 `remote`、`tree.root`、explorer 修订、`git_status_revision`、语言、主题和内联编辑位置。`file_list_view` 复用 `Rc<Vec<FileListRow>>`，只在输入真正变化时重建；`git_status` 的所有赋值改走 `set_git_status`，保证 badge 不会落后于仓库刷新 | `every_model_mutation_bumps_the_revision` |
+| REM-16 | 远程工作区选择器的目录列举延迟 160 ms；快速输入只在停顿时发一次 SFTP 请求，旧 generation 的定时任务直接退出 | —（行为评审） |
+| REM-36 | 远程 `read_dir` 仍是库内一次性读取（russh-sftp 2.4 的 `SftpSession::read_dir` 先读完整个目录才返回迭代器），无法在库层提前截断；改为记录被截断的目录并在 FILES 面板显示“只显示前 2,000 项”，不再静默丢弃尾部 | —（UI 路径） |
+| EDT-22 | 编辑器粘贴上限 8 MB：撤销会保留整段缓冲区的快照，过大粘贴可能占用数 GB；超限时拒绝并在横幅说明，而不是冻结窗口 | —（UI 路径） |
+
+### 仍未处理（记录）
+
+- `render_diff_row` / `render_editor` 的 GPUI 元素树每帧重建（结构性成本，需要子实体或增量 diff，单独设计）。
+- `UI-12`：图片守卫限制的是单帧画布与文件大小，不限制动画帧数。GIF/APNG/动画 WebP 的解码总量是 `帧数 × 画布`，仍可能超过守卫；要修需要自行解析帧头，暂不在本轮。
+- `GIT-06`：本地 `git add` 仍把路径放在 argv 里，2000 个变更路径在 Windows 上可能超过命令行长度上限；远程 shell 也没有 stdin 通道，需要按平台分别改（`--pathspec-from-file=-`），属于功能正确性而非本轮性能项。
+
+### 验证
+
+- `cargo test --workspace` 全绿；`cargo fmt --all -- --check` 通过；clippy 无新增 warning。
+- 上述计时来自临时 release 基准（已删除），只用于确定优化对象；仓库里保留的验收基线仍是 `scripts/smoke.ps1` 的帧预算输出。

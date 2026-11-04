@@ -156,6 +156,11 @@ const EDITOR_MAX_LINES: usize = 100_000;
 /// after this many columns and marked with an ellipsis.
 const EDITOR_MAX_LINE_COLUMNS: usize = 4_000;
 
+/// Largest clipboard payload the editor will insert. Undo keeps up to 100
+/// snapshots of the whole buffer, so a very large paste could pin gigabytes;
+/// refusing with a visible message is better than freezing the window.
+const EDITOR_MAX_PASTE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Byte ranges for every editor line, built once per frame so the virtualized
 /// list can address a row in O(1). A trailing newline produces an empty last
 /// line, matching `str::split('\n')`.
@@ -2893,6 +2898,17 @@ impl CobDeckApp {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
+        if text.len() > EDITOR_MAX_PASTE_BYTES {
+            self.error = Some(
+                self.tr(
+                    "The clipboard text is too large to paste into the editor (8 MB limit).",
+                    "剪贴板文本过大，无法粘贴到编辑器（上限 8 MB）。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         if text.is_empty() {
             return;

@@ -177,6 +177,10 @@ pub struct ExplorerState {
     nested_collapsed: BTreeSet<String>,
     /// `explorer.badges`, compiled once when settings change.
     badges: Vec<BadgeRule>,
+    /// Bumped by every mutation. The desktop layer caches the flattened row
+    /// model against this value; a mutation that forgets to bump leaves stale
+    /// rows on screen.
+    revision: u64,
 }
 
 impl Default for ExplorerState {
@@ -191,6 +195,7 @@ impl Default for ExplorerState {
             nesting: NestingConfig::default(),
             nested_collapsed: BTreeSet::new(),
             badges: Vec::new(),
+            revision: 0,
         }
     }
 }
@@ -200,15 +205,26 @@ impl ExplorerState {
         Self::default()
     }
 
+    /// Monotonic revision of the tree, selection and presentation settings.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn touch(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     pub fn set_nodes(&mut self, mut nodes: Vec<ExplorerNode>) {
         sort_nodes(&mut nodes, self.sort);
         self.nodes = nodes;
         self.prune_selection();
+        self.touch();
     }
 
     pub fn set_sort(&mut self, sort: SortOrder) {
         self.sort = sort;
         sort_nodes(&mut self.nodes, sort);
+        self.touch();
     }
 
     /// Root nodes, already sorted. Read-only: every mutation goes through the
@@ -227,18 +243,22 @@ impl ExplorerState {
 
     pub fn set_show_hidden(&mut self, show_hidden: bool) {
         self.show_hidden = show_hidden;
+        self.touch();
     }
 
     pub fn set_filter(&mut self, filter: impl Into<String>) {
         self.filter = filter.into();
+        self.touch();
     }
 
     pub fn set_nesting(&mut self, nesting: NestingConfig) {
         self.nesting = nesting;
+        self.touch();
     }
 
     pub fn set_badges(&mut self, badges: Vec<BadgeRule>) {
         self.badges = badges;
+        self.touch();
     }
 
     pub fn find(&self, path: &str) -> Option<&ExplorerNode> {
@@ -257,6 +277,7 @@ impl ExplorerState {
         node.error = None;
         node.expanded = true;
         self.prune_selection();
+        self.touch();
         true
     }
 
@@ -281,6 +302,7 @@ impl ExplorerState {
         }
         self.nodes = merged;
         self.prune_selection();
+        self.touch();
     }
 
     /// Merge a fresh directory listing into the existing children. Nodes that
@@ -314,6 +336,7 @@ impl ExplorerState {
         node.loaded = true;
         node.error = None;
         self.prune_selection();
+        self.touch();
         true
     }
 
@@ -325,6 +348,7 @@ impl ExplorerState {
                 self.nodes.push(node);
                 sort_nodes(&mut self.nodes, self.sort);
                 self.prune_selection();
+                self.touch();
                 true
             }
             Some(parent_path) => {
@@ -347,6 +371,7 @@ impl ExplorerState {
                 sort_nodes(&mut parent.children, sort);
                 parent.loaded = true;
                 self.prune_selection();
+                self.touch();
                 true
             }
         }
@@ -356,6 +381,7 @@ impl ExplorerState {
     pub fn remove(&mut self, path: &str) -> bool {
         if remove_node(&mut self.nodes, path) {
             self.prune_selection();
+            self.touch();
             true
         } else {
             false
@@ -369,6 +395,7 @@ impl ExplorerState {
         node.error = Some(error.into());
         node.loaded = false;
         node.expanded = false;
+        self.touch();
         true
     }
 
@@ -380,7 +407,9 @@ impl ExplorerState {
             return None;
         }
         node.expanded = !node.expanded;
-        Some(node.expanded)
+        let expanded = node.expanded;
+        self.touch();
+        Some(expanded)
     }
 
     pub fn set_expanded(&mut self, path: &str, expanded: bool) -> bool {
@@ -391,6 +420,7 @@ impl ExplorerState {
             return false;
         }
         node.expanded = expanded;
+        self.touch();
         true
     }
 
@@ -422,7 +452,9 @@ impl ExplorerState {
         if !self.nested_collapsed.remove(path) {
             self.nested_collapsed.insert(path.to_string());
         }
-        Some(self.nesting_expanded(path))
+        let expanded = self.nesting_expanded(path);
+        self.touch();
+        Some(expanded)
     }
 
     /// The first custom badge rule matching a row, as `(label, color)`.
@@ -438,6 +470,7 @@ impl ExplorerState {
             return false;
         };
         node.decoration = decoration;
+        self.touch();
         true
     }
 
@@ -448,10 +481,12 @@ impl ExplorerState {
                 node.decoration = Some(decoration.clone());
             }
         }
+        self.touch();
     }
 
     pub fn clear_decorations(&mut self) {
         clear_decorations(&mut self.nodes);
+        self.touch();
     }
 
     // -- selection ---------------------------------------------------------
@@ -460,6 +495,7 @@ impl ExplorerState {
         self.selection.clear();
         self.selection.insert(path.to_string());
         self.anchor = Some(path.to_string());
+        self.touch();
     }
 
     pub fn toggle_selection(&mut self, path: &str) {
@@ -467,6 +503,7 @@ impl ExplorerState {
             self.selection.insert(path.to_string());
         }
         self.anchor = Some(path.to_string());
+        self.touch();
     }
 
     /// Shift-click across the flattened visible rows.
@@ -485,11 +522,13 @@ impl ExplorerState {
         self.selection.clear();
         self.selection.extend(ordered[lo..=hi].iter().cloned());
         self.anchor = Some(target.to_string());
+        self.touch();
     }
 
     pub fn clear_selection(&mut self) {
         self.selection.clear();
         self.anchor = None;
+        self.touch();
     }
 
     /// Expand every ancestor of `path`, select it and return whether it exists
@@ -558,6 +597,7 @@ impl ExplorerState {
             }
         }
         walk(&mut self.nodes, expanded);
+        self.touch();
     }
 
     pub fn is_selected(&self, path: &str) -> bool {
@@ -591,6 +631,7 @@ impl ExplorerState {
         let rows = self.visible_rows();
         self.selection = rows.iter().map(|row| row.path.clone()).collect();
         self.anchor = rows.first().map(|row| row.path.clone());
+        self.touch();
     }
 
     // -- rendering ---------------------------------------------------------
@@ -1075,6 +1116,63 @@ mod tests {
             .map(|node| node.entry.name.as_str())
             .collect();
         assert_eq!(names, vec!["docs", "src", "Alpha.txt", "zeta.txt"]);
+    }
+
+    #[test]
+    fn every_model_mutation_bumps_the_revision() {
+        fn assert_bump(state: &mut ExplorerState, before: &mut u64) {
+            assert!(
+                state.revision() > *before,
+                "a mutation must bump the revision, otherwise the cached FILES rows go stale"
+            );
+            *before = state.revision();
+        }
+
+        let mut state = ExplorerState::new();
+        let mut before = state.revision();
+        state.set_nodes(vec![dir(
+            "src",
+            vec![file("src/main.rs"), file("src/lib.rs")],
+        )]);
+        assert_bump(&mut state, &mut before);
+        state.set_children("src", vec![file("src/main.rs")]);
+        assert_bump(&mut state, &mut before);
+        state.set_sort(SortOrder::Mixed);
+        assert_bump(&mut state, &mut before);
+        state.set_show_hidden(true);
+        assert_bump(&mut state, &mut before);
+        state.set_filter("main");
+        assert_bump(&mut state, &mut before);
+        state.set_nesting(NestingConfig::default());
+        assert_bump(&mut state, &mut before);
+        state.set_badges(Vec::new());
+        assert_bump(&mut state, &mut before);
+        state.set_expanded("src", false);
+        assert_bump(&mut state, &mut before);
+        state.toggle("src");
+        assert_bump(&mut state, &mut before);
+        state.set_all_expanded(true);
+        assert_bump(&mut state, &mut before);
+        state.select_only("src");
+        assert_bump(&mut state, &mut before);
+        state.toggle_selection("src/main.rs");
+        assert_bump(&mut state, &mut before);
+        state.select_range(&["src".to_string()], "src", "src");
+        assert_bump(&mut state, &mut before);
+        state.clear_selection();
+        assert_bump(&mut state, &mut before);
+        state.select_all_visible();
+        assert_bump(&mut state, &mut before);
+        state.insert(None, dir("tools", vec![]));
+        assert_bump(&mut state, &mut before);
+        state.remove("tools");
+        assert_bump(&mut state, &mut before);
+        state.set_decoration("src", None);
+        assert_bump(&mut state, &mut before);
+        state.apply_decorations(&HashMap::new());
+        assert_bump(&mut state, &mut before);
+        state.clear_decorations();
+        assert_bump(&mut state, &mut before);
     }
 
     #[test]
