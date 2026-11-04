@@ -408,9 +408,10 @@ pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
     let killer = child.clone_killer();
 
     let (feed_tx, feed_rx) = crossbeam_channel::bounded(FEED_CAPACITY);
+    let (reader_done_tx, reader_done_rx) = crossbeam_channel::bounded(1);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    spawn_reader(id, reader, feed_tx.clone());
-    spawn_waiter(id, child, feed_tx.clone());
+    spawn_reader(id, reader, feed_tx.clone(), reader_done_tx);
+    spawn_waiter(id, child, feed_tx.clone(), reader_done_rx);
 
     // The registry comes from the caller's settings; resolving an empty one
     // here used to drop custom agents and re-enable disabled ones.
@@ -545,7 +546,12 @@ fn spawn_actor(
     })
 }
 
-fn spawn_reader(id: SessionId, mut reader: Box<dyn Read + Send>, feed: CbSender<Feed>) {
+fn spawn_reader(
+    id: SessionId,
+    mut reader: Box<dyn Read + Send>,
+    feed: CbSender<Feed>,
+    done: CbSender<()>,
+) {
     let thread_feed = feed.clone();
     let spawned = thread::Builder::new()
         .name(format!("{}-reader-{id}", cob_brand::SLUG))
@@ -563,11 +569,13 @@ fn spawn_reader(id: SessionId, mut reader: Box<dyn Read + Send>, feed: CbSender<
                         // A read failure is not a clean end of stream: report it
                         // so the pane stops instead of silently going quiet.
                         let _ = feed.send(Feed::Error(format!("pty read failed: {error}")));
+                        let _ = done.send(());
                         return;
                     }
                 }
             }
             let _ = feed.send(Feed::Eof);
+            let _ = done.send(());
         });
     if let Err(error) = spawned {
         let _ = thread_feed.send(Feed::Error(format!(
@@ -576,16 +584,38 @@ fn spawn_reader(id: SessionId, mut reader: Box<dyn Read + Send>, feed: CbSender<
     }
 }
 
+/// How long the waiter lets the reader drain the PTY after the child exits.
+/// Unix PTYs reach EOF as soon as the slave side closes; the timeout only
+/// guards against a descendant that keeps the terminal open. Windows ConPTY
+/// keeps its output pipe open until the master is dropped, so it must not
+/// wait here.
+#[cfg(not(windows))]
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
 fn spawn_waiter(
     id: SessionId,
     mut child: Box<dyn portable_pty::Child + Send + Sync>,
     feed: CbSender<Feed>,
+    reader_done: CbReceiver<()>,
 ) {
     let thread_feed = feed.clone();
     let spawned = thread::Builder::new()
         .name(format!("{}-wait-{id}", cob_brand::SLUG))
         .spawn(move || {
             let code = child.wait().ok().map(|status| status.exit_code() as i32);
+            // A fast-exiting child (`sh -c "echo hi"`) can be reaped before
+            // the reader thread is scheduled. On Unix, publish every byte
+            // and Eof before Exit, otherwise the actor stops on Exit and the
+            // command's final output is discarded. ConPTY cannot report EOF
+            // before the master drops, so Windows keeps the old ordering.
+            #[cfg(not(windows))]
+            {
+                let _ = reader_done.recv_timeout(DRAIN_TIMEOUT);
+            }
+            #[cfg(windows)]
+            {
+                drop(reader_done);
+            }
             let _ = feed.send(Feed::Exit(code));
         });
     if let Err(error) = spawned {
@@ -1071,6 +1101,7 @@ impl Actor {
 mod tests {
     use super::*;
     use cob_agent::SessionStatus;
+    #[cfg(windows)]
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
