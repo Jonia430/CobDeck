@@ -60,8 +60,6 @@
 
 签名只证明“谁构建的、文件没被改过”，**不等于**能跳过 SmartScreen：SmartScreen 的信誉是另一套机制，只认受公开信任的 CA 签发、且已有下载信誉的证书（EV 证书建立信誉最快）。所以自签名证书照样会弹“Windows 已保护你的电脑”。开发机上要消掉这个提示，只能关闭 Windows 安全中心 → 应用和浏览器控制 → 基于声誉的保护里的“检查应用和文件”，或者从终端启动 exe（不经过 Explorer 的 SmartScreen 检查）。证书文件（`*.pfx`、`*.cer`、`certs/`）已在 `.gitignore` 里，私钥不要提交。
 
-> 当前 release 的 `cobdeck.exe` 约 **43 MB**（含内嵌字体、Starship 和图标）；首次启动的内存占用没有重新基准测试。
-
 ## MSVC 工具链
 
 安装 Visual Studio Build Tools 的 “Desktop development with C++” 后：
@@ -114,4 +112,16 @@ cargo test --workspace
 # 产物：target\release\cobdeck.exe
 ```
 
-`profile.release` 目前仍保留 `debug-assertions = true`，GPUI 会走运行时 HLSL 编译，并从**构建机的 Cargo registry 绝对路径**读取 `shaders.hlsl`；因此 `target/release/cobdeck.exe` 不能直接复制到没有该路径的机器，否则会报 `Error creating DirectWriteTextSystem`。正式分发应把 `debug-assertions` 改成 `false`，在构建机安装 Windows SDK 的 `fxc.exe`（或设置 `GPUI_FXC_PATH`），让 shader 在构建时嵌入 exe；临时 shader 补丁和安装程序待办见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md)。
+`-Release` 使用 `debug-assertions = false`：GPUI 在**构建时**编译 HLSL，并把字节码嵌入 exe，运行时不再读取 `shaders.hlsl`，也不依赖构建机的 Cargo registry 路径。`scripts/env.ps1` 会优先使用 `fxc.exe`（若 PATH 或 `GPUI_FXC_PATH` 已有），否则用 `scripts/fxc-shim.rs` 通过 Windows 自带的 `d3dcompiler_47.dll` 生成一个最小的 `target\tools\fxc.exe`；因此构建机不需要安装 Windows SDK 或 Visual Studio。
+
+单文件发布：
+
+```powershell
+.\scripts\build.ps1 -Release -Package
+# target\dist\CobDeck-win64\CobDeck.exe
+# target\dist\CobDeck-win64.zip
+```
+
+`-Package` 会调用 `scripts/verify-portable.ps1` 检查导入表：只允许 Windows 10/11 自带的系统 DLL，出现 `libgcc_s_seh-1.dll`、`libstdc++-6.dll`、`libwinpthread-1.dll`、`VCRUNTIME140.dll` 等非系统依赖时直接失败；同时检查 exe 中没有泄漏 `src/platform/windows/shaders.hlsl` 构建路径。目标机器只需要 Windows 10/11 x64 和可用的 Direct3D 11 显卡驱动，不需要安装 VC++ 运行库、.NET、WebView2、MinGW 运行时或本项目的构建输出。可选工具只有 `git.exe`（GIT 面板）和 PowerShell/CMD（本地 shell）。
+
+> 当前 release 的 `CobDeck.exe` 约 **42 MB**（含内嵌字体、Starship、图标和 shader 字节码）；首次启动的内存占用没有重新基准测试。exe 默认未签名，SmartScreen 可能对下载副本提示；正式分发前用 `-Sign` 或受信任证书签名。

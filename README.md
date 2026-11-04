@@ -70,7 +70,19 @@ crate 之间的职责边界见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
    .\scripts\build.ps1 -Run
    ```
 
-脚本会准备 MinGW 环境、`TEMP` 和 `libktmw32.a`；`-Release` 构建 release，日常改代码用 `scripts/dev.ps1`。MSVC、签名、手动命令与完整测试方式见 [docs/BUILD.md](docs/BUILD.md)。
+脚本会准备 MinGW 环境、`TEMP`、`libktmw32.a` 和构建期的 GPUI shader 编译器；`-Release` 构建单文件 release，日常改代码用 `scripts/dev.ps1`。MSVC、签名、手动命令与完整测试方式见 [docs/BUILD.md](docs/BUILD.md)。
+
+### 发布给其他电脑
+
+```powershell
+.\scripts\build.ps1 -Release
+# target\release\cobdeck.exe：单文件，可直接复制运行
+
+.\scripts\build.ps1 -Release -Package
+# target\dist\CobDeck-win64\ 和 CobDeck-win64.zip
+```
+
+release 在构建时就把 GPUI 的 HLSL 编译成字节码嵌入 exe，不再读取构建机的 Cargo registry；exe 只导入 Windows 10/11 自带的系统 DLL，不需要安装 VC++ 运行库、.NET、WebView2 或 MinGW 运行时。`-Package` 会检查导入表并生成带说明文件的便携目录/ZIP。可选依赖只有 `git.exe`（GIT 面板）和系统自带的 PowerShell/CMD（本地 shell）。
 
 ### Linux / macOS
 
@@ -101,7 +113,7 @@ cargo test --workspace
 
 ## 当前边界
 
-完整列表见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)。主要包括：IME 预编辑、远程布局逐窗格恢复、非 Windows 平台的密码保存、ProxyJump / `~/.ssh/config`、远程 `.gitignore`、安装包与自动更新。发布构建仍依赖构建机的 GPUI shader 路径，分发前需要处理（见 [docs/BUILD.md](docs/BUILD.md)）。
+完整列表见 [docs/LIMITATIONS.md](docs/LIMITATIONS.md)。主要包括：IME 预编辑、远程布局逐窗格恢复、非 Windows 平台的密码保存、ProxyJump / `~/.ssh/config`、远程 `.gitignore`、安装包与自动更新。
 
 ## 路线图
 

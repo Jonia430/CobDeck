@@ -231,20 +231,20 @@
 
 人工用**干净虚拟机**验证打包产物能否启动，不能只在开发机上验证：
 
-- [ ] Windows 10 22H2 x64 干净 VM（未装 Rust/Cargo、没有 `target/` 和 Cargo registry）：解压内网部署包，按当前方案运行 `gpui-runtime-shaders/install.ps1`，启动到主窗口并打开一个本地 shell；
+- [ ] Windows 10 22H2 x64 干净 VM（未装 Rust/Cargo、没有 `target/` 和 Cargo registry）：解压 `target\dist\CobDeck-win64.zip`，直接运行 `CobDeck.exe`，启动到主窗口并打开一个本地 shell；
 - [ ] Windows 11 x64 干净 VM：同上；
 - [ ] 只用系统默认组件（不装 Git、不装 PowerShell 7、不装额外字体）启动，记录哪些功能降级；
 - [ ] 100% / 125% / 150% 缩放和 1080p / 4K 下首屏不超出屏幕；
 - [ ] 至少一台无 3D 加速或使用 WARP 的 VM 尝试启动，确认失败信息可读；
 - [ ] 失败时记录 Windows 版本、显卡/VM 类型、`%LOCALAPPDATA%\cobdeck\cobdeck.log`，结论回写到 `docs/LIMITATIONS.md`。
 
-> 当前已知阻塞：release 仍是 `debug-assertions=true`，GPUI 启动时从构建机 Cargo registry 的绝对路径读取 HLSL。干净 VM 必须先运行 `gpui-runtime-shaders/install.ps1`，或先把 release 改成 `debug-assertions=false`（构建需要 Windows SDK 的 `fxc.exe`）再做正式兼容性验收。
+> 当前状态：release 已改为 `debug-assertions=false`，GPUI 的 HLSL 在构建时嵌入 exe；`scripts/build.ps1 -Release -Package` 会生成单文件便携包并检查导入表。兼容性验收仍需在干净 VM 上实际跑一遍；exe 默认未签名，SmartScreen 可能提示。
 
 ## 待排期：Windows 安装程序（Inno Setup，2026-11-03 记录，未实现）
 
-目标：用 Inno Setup 做一个**一键安装、装完即可启动**的 Windows 安装包，而不是发 zip 让用户手动解压、放 shader、建快捷方式。
+目标：用 Inno Setup 做一个**一键安装、装完即可启动**的 Windows 安装包，而不是发 zip 让用户手动解压、建快捷方式。
 
-- [ ] 先完成可分发 release：`debug-assertions=false`，GPUI shader 在构建时嵌入 exe；安装包不依赖 `C:\Users\<构建用户>\.cargo\...` 的 HLSL 路径（否则安装程序只能往用户目录写构建机路径，不可接受）；
+- [x] 先完成可分发 release：`debug-assertions=false`，GPUI shader 在构建时嵌入 exe；安装包不依赖 `C:\Users\<构建用户>\.cargo\...` 的 HLSL 路径；`scripts/build.ps1 -Release -Package` 已生成单文件便携包并验证导入表；
 - [ ] 新增 `installer/cobdeck.iss` 与 `scripts/installer.ps1`：从 `target\release` 取 `cobdeck.exe`，输出 `CobDeck-Setup-<version>-x64.exe`；
 - [ ] 安装位置与权限：默认按用户安装到 `%LOCALAPPDATA%\Programs\CobDeck`（无需管理员），或提供 per-machine `Program Files` 选项；安装目录保持可写，不能让配置回退失败；
 - [ ] 一键依赖检查：Windows 10 22H2+ / Windows 11 x64；检测系统 DirectX 11、DirectWrite、ICU、`d3dcompiler_47.dll`，缺失时给出明确提示并中止；**当前构建没有 VC++/.NET/WebView2/MinGW 运行库依赖，不需要额外 redistributable**；

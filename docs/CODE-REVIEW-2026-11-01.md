@@ -67,7 +67,7 @@
 - **位置：** `apps/desktop/src/find.rs:33-39`
 - **触发：** 文本同时包含“缩短”和“增长”的小写映射，且总字节长度恰好不变（如 `ẞ`→`ß` 少 1、`İ`→`i̇` 多 1）。
 - **机制：** `lowered.len() == text.len()` 被当作“偏移可直接复用”的充分条件；实际上边界会移动。返回的 range 应用到原文后不在 char boundary 上。
-- **后果：** `cursor_line_column` 的 `&self.text[..cursor]` 或 `StyledText` 在下一帧 panic（release 仍开 debug-assertions）。
+- **后果：** `cursor_line_column` 的 `&self.text[..cursor]` 或 `StyledText` 在下一帧 panic（当时 release 仍开 debug-assertions；2026-11-04 起 release 已关闭）。
 - **修复：** 复用前校验每个匹配端点都是原文字符边界；否则走 `scan_ignore_case`。简单做法：只在 `text.is_ascii()` 时启用快路径。
 - **回归测试：** `find_matches("ẞİ", "i", false, false, false)` 的所有 range 必须 `is_char_boundary`。
 

@@ -1,23 +1,37 @@
 # Build CobDeck on Windows with the Rust GNU + MinGW toolchain.
 #
-#   .\scripts\build.ps1                 # debug build
-#   .\scripts\build.ps1 -Release        # release build
-#   .\scripts\build.ps1 -Run            # build and launch
-#   .\scripts\build.ps1 -Release -Sign  # build, then sign the exe
+#   .\scripts\build.ps1                  # debug build
+#   .\scripts\build.ps1 -Release         # self-contained release exe
+#   .\scripts\build.ps1 -Release -Package # portable directory + zip
+#   .\scripts\build.ps1 -Run             # build and launch
+#   .\scripts\build.ps1 -Release -Sign   # build, then sign the exe
 #
 # Set MINGW_PREFIX if your MinGW lives somewhere other than the
 # auto-detected locations. The MSVC toolchain works without this script.
+#
+# `-Release` embeds GPUI's HLSL bytecode at build time, so the resulting
+# cobdeck.exe has no dependency on this machine's Cargo registry or Windows
+# SDK. `-Package` additionally verifies that every imported DLL belongs to
+# Windows itself and writes target\dist\CobDeck-win64.zip.
 
 param(
     [switch]$Release,
     [switch]$Run,
     [switch]$Sign,
-    [switch]$SelfSigned
+    [switch]$SelfSigned,
+    [switch]$Package
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'env.ps1')
 Set-Location $root
+
+if ($Package -and -not $Release) {
+    throw '-Package requires -Release.'
+}
+if ($Release -and (-not $env:GPUI_FXC_PATH -or -not (Test-Path $env:GPUI_FXC_PATH))) {
+    throw 'release builds need fxc.exe or the fxc shim at target\tools\fxc.exe. Run .\scripts\build.ps1 -Release again after fixing the shim build.'
+}
 
 $cargoArgs = @('build', '-p', 'cobdeck')
 if ($Release) { $cargoArgs += '--release' }
@@ -32,6 +46,70 @@ if ($Sign) {
     if ($SelfSigned) { $signArgs.SelfSigned = $true }
     & (Join-Path $PSScriptRoot 'sign.ps1') @signArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+if ($Package) {
+    $exe = Join-Path $root 'target\release\cobdeck.exe'
+    $distRoot = Join-Path $root 'target\dist'
+    $dist = Join-Path $distRoot 'CobDeck-win64'
+    $zip = Join-Path $distRoot 'CobDeck-win64.zip'
+
+    $objdump = $null
+    if ($mingw) {
+        $candidate = Join-Path $mingw 'bin\objdump.exe'
+        if (Test-Path $candidate) { $objdump = $candidate }
+    }
+    if (-not $objdump) {
+        $command = Get-Command objdump -ErrorAction SilentlyContinue
+        if ($command) { $objdump = $command.Source }
+    }
+    if (-not $objdump) {
+        throw 'cannot verify the package: objdump.exe was not found (install MinGW binutils).'
+    }
+
+    & (Join-Path $PSScriptRoot 'verify-portable.ps1') -Exe $exe -Objdump $objdump
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
+    if (Test-Path $zip) { Remove-Item -Force $zip }
+    New-Item -ItemType Directory -Force $dist | Out-Null
+    Copy-Item $exe (Join-Path $dist 'CobDeck.exe')
+    Copy-Item (Join-Path $root 'README.md') (Join-Path $dist 'README.md')
+    Copy-Item (Join-Path $root 'LICENSE') (Join-Path $dist 'LICENSE')
+    Copy-Item (Join-Path $root 'docs') (Join-Path $dist 'docs') -Recurse
+    $licenses = Join-Path $dist 'LICENSES'
+    New-Item -ItemType Directory -Force $licenses | Out-Null
+    Copy-Item (Join-Path $root 'apps\desktop\resources\fonts\LICENSE') (Join-Path $licenses 'CaskaydiaMono.txt')
+    Copy-Item (Join-Path $root 'apps\desktop\resources\starship\LICENSE') (Join-Path $licenses 'Starship.txt')
+
+    $notices = @'
+CobDeck portable build
+======================
+
+Requirements: Windows 10/11 x64 with a Direct3D 11 capable GPU.
+
+This is a single executable. It does not need an installer, Visual C++
+redistributable, .NET, WebView2, MinGW runtime DLLs, or the Cargo/Windows SDK
+used to build it. Every import is a Windows system DLL; fonts, Starship, icons
+and the GPUI shader bytecode are embedded in the exe.
+
+Optional integrations:
+  - local shell: PowerShell or cmd.exe (already part of Windows)
+  - Git panel: git.exe on PATH
+  - SSH: remote hosts only; SSH itself is built into CobDeck
+
+Settings, workspaces and SSH sessions are stored under %APPDATA%\cobdeck.
+Logs and crash reports are stored under %LOCALAPPDATA%\cobdeck. If AppData is
+not writable, CobDeck falls back to a .cobdeck folder beside the exe.
+
+The executable is unsigned. Windows SmartScreen may show a warning for a
+newly downloaded copy; use "More info -> Run anyway" or distribute a signed
+build.
+'@
+    Set-Content -Path (Join-Path $dist 'PORTABLE.txt') -Value $notices -Encoding utf8
+
+    Compress-Archive -Path (Join-Path $dist '*') -DestinationPath $zip
+    Write-Host "portable package: $zip"
 }
 
 if ($Run) {

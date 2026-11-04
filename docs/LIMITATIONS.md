@@ -20,5 +20,4 @@
 - hot exit 备份覆盖所有本地工作区（包括被 stash 的非活动工作区），备份写入是原子的（临时文件 + fsync + rename），删除工作区时会一并删除它的备份；关闭仍有未保存文件的本地工作区会被拒绝，先保存或关闭这些文件；远程工作区不写本地 hot exit 备份；macOS 没有回收站 restore API，删除撤销会给出明确的不支持提示；
 - 少量诊断错误/提示仍为英文；
 - 还没有安装包和自动更新；已有自签名/CA PFX 的签名脚本，但正式分发尚未使用受信任证书签名；
-- 当前 release 仍依赖构建机的 GPUI shader 源码路径，不能只拷 exe 到干净机器；需要 shader 补丁，或改成 `debug-assertions=false` 后重新构建（Inno Setup 安装包见 TODO）；
 - Linux/macOS 的 GPUI 构建尚未在真实机器上回归。

@@ -63,6 +63,56 @@ if ($mingw) {
     Write-Warning "Windows GNU toolchain detected, but gcc.exe was not found. Install MSYS2 MinGW-w64 GCC/binutils and set MINGW_PREFIX."
 }
 
+# GPUI embeds HLSL bytecode in release builds and shells out to fxc.exe.
+# Use the Windows SDK compiler when it is installed; otherwise build the small
+# d3dcompiler_47.dll shim in scripts/fxc-shim.rs so a clean machine needs no
+# Visual Studio or Windows SDK to produce a relocatable release exe.
+$fxcShimSource = Join-Path $PSScriptRoot 'fxc-shim.rs'
+$fxcShim = Join-Path $root 'target\tools\fxc.exe'
+$fxcReady = $false
+
+if ($env:GPUI_FXC_PATH -and (Test-Path $env:GPUI_FXC_PATH)) {
+    $fxcReady = $true
+} else {
+    $sdkFxc = Get-Command fxc.exe -ErrorAction SilentlyContinue
+    if ($sdkFxc) {
+        $env:GPUI_FXC_PATH = $sdkFxc.Source
+        $fxcReady = $true
+    }
+}
+
+if (-not $fxcReady) {
+    $fxcStamp = "$fxcShim.sha256"
+    $sourceHash = (Get-FileHash $fxcShimSource -Algorithm SHA256).Hash
+    $needsBuild = -not (Test-Path $fxcShim) -or -not (Test-Path $fxcStamp)
+    if (-not $needsBuild) {
+        $needsBuild = (Get-Content $fxcStamp -Raw).Trim() -ne $sourceHash
+    }
+
+    if ($needsBuild) {
+        New-Item -ItemType Directory -Force (Split-Path -Parent $fxcShim) | Out-Null
+        $rustcArgs = @('--edition', '2024', '-O', $fxcShimSource, '-o', $fxcShim)
+        # Match .cargo/config.toml so the shim links with rust-lld, not gcc.
+        if ($isGnu) { $rustcArgs += @('-C', 'linker=rust-lld') }
+        Write-Host 'building target\tools\fxc.exe (GPUI shader compiler shim)'
+        & rustc @rustcArgs
+        if ($LASTEXITCODE -ne 0) {
+            Remove-Item -Force $fxcShim -ErrorAction SilentlyContinue
+            Write-Warning 'could not build the GPUI fxc shim; release builds will fail until fxc.exe or GPUI_FXC_PATH is available.'
+        } else {
+            Set-Content -Path $fxcStamp -Value $sourceHash -Encoding ascii
+        }
+    }
+
+    if (Test-Path $fxcShim) {
+        $env:GPUI_FXC_PATH = $fxcShim
+    }
+}
+
+if ($env:GPUI_FXC_PATH) {
+    Write-Host "GPUI shader compiler: $env:GPUI_FXC_PATH"
+}
+
 # cc-rs sometimes cannot create files in the per-user Temp directory on
 # locked-down Windows accounts. Keep compiler temporaries inside the project.
 $tmp = Join-Path $root 'target\tmp'

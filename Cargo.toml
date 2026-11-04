@@ -87,7 +87,8 @@ opt-level = 2
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-# GPUI compiles HLSL with the Windows SDK's fxc.exe when assertions are off.
-# Keeping assertions on lets it use the runtime shader compiler, so a release
-# build also works with the GNU toolchain and no Visual Studio/SDK.
-debug-assertions = true
+# GPUI embeds precompiled HLSL when assertions are off. This is what makes the
+# release exe independent of the build machine's Cargo registry path; the
+# Windows build scripts provide fxc.exe from the SDK or build the
+# d3dcompiler_47.dll shim in scripts/fxc-shim.rs.
+debug-assertions = false
