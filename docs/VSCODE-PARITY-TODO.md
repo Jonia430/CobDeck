@@ -67,7 +67,14 @@
   - 拖入上传本地走 `std::fs::copy`（流式），远程走 SFTP；新增 `LocalFs::write_bytes` 与远程 `write_file` 对齐。
   - 工作区恢复读取与 hot-exit 合并改走 `FilesService`（启动恢复仍是本地同步路径，远程条目由 pane 重连恢复）。
   - 回归测试：`fs_service` 新增 10 条（搜索、行/字节替换、Replace One/All 撤销、复制命名、移动冲突、Keep Both、上传），`cob-fs` 新增原始字节写入测试。
+- S6 收尾（剩余直连后端调用全部走服务）：
+  - 远程下载改为 `FilesService::download`：目标目录取本机 Downloads（`dirs::download_dir()`，回退 home），用 `create_new` 打开，并发下不会覆盖同名文件；此前把远程 workspace 根当本地目录，会写到 `<盘符>:\home\user\...`。
+  - `reveal_local_path` 的逐层展开改走 `FilesService::list`（本地 `Ready`，远程 `Pending` 同一段代码）。
+  - 文件 undo 改走 `trash` / `rename` / `restore_from_trash`；`trash` 单独保留同步入口，因为 undo 在 UI 线程执行，而 `delete` 对本地走工作线程。
+  - 编辑器 diff 的远端工作区读取改走新增的 `FilesService::read_raw`（原始字节 + etag/mtime/size/编码/EOL），不再直接调 `RemoteFs::read_file`；`RemoteFs::connect` 仅作为“活动 pane 尚无 SFTP 句柄”时给 diff 建通道的兜底。
+  - 回归测试：`fs_service` 新增 2 条（本地下载拒绝且不落盘、本地服务无远端句柄）；`cargo test -p cobdeck` 173 通过、0 失败。
 - `cargo test --workspace` 全绿（cobdeck 169 通过、0 失败；cob-fs 16、cob-search、cob-explorer 等全部通过；本机 Linux 下 `cfg(windows)` 用例不计入）。`cargo fmt --all -- --check` 通过；clippy 无新增 warning（既有风格 warning 未动）。
+- S6 收尾后的基线：`cargo test --workspace` 550 通过、4 失败，4 条全是本机环境问题（包目录被拒绝创建测试目录的 `cob-agent` pathext 与 `cob-session` actor/process 用例），不涉及本次改动；`cargo fmt --all -- --check` 通过，`cargo clippy -p cobdeck --all-targets` 在改动文件上无 warning。
 
 ## 2026-11-01 已完成
 
@@ -116,20 +123,20 @@
    - 2026-11-01 完成 fish：探测命令改为 `sh -c '…'`，从探测 shell 向上走最多 4 层找到同时拥有交互 shell 兄弟的 sshd 根；合成测试覆盖 `fish -c sh -c …` 与非 shell 兄弟。BusyBox/容器仍待测。
 5. **S5 ConPTY vs SSH 语义（P8，决策项）**：默认按“接受与 Ghostty 的已知偏差”收口并写清文档；只有出现明确用户影响时才 patch/vendor `alacritty_terminal` 暴露 `resize_pull_scrollback`。
    - 2026-10-31 决定：接受已知偏差，不 fork/patch 依赖；原因、现状与 resize 测试契约见 [RESIZE.md](RESIZE.md)。出现明确用户影响时再评估。
-6. **S6 支撑：FilesService 统一 Local/Remote（P0）**：统一 list/stat/read/write 与 create/rename/delete/copy，迁移 FILES、搜索、编辑器保存，删除分散的 `LocalFs`/`RemoteFs` 分支。它是 S7 的前置。2026-11-04 已完成后端门面、FILES 树/渲染与编辑器打开/保存；2026-11-05 完成搜索/替换引擎、Quick Open 名称搜索、工作区恢复读取、复制/移动冲突流程与上传。剩余直接后端调用（下载、本地 reveal、本地文件 undo、diff 读取；内联新建/重命名已于同日改走 `FilesService`）不在 S6 清单内，S7 前继续收敛。
+6. **S6 支撑：FilesService 统一 Local/Remote（P0）**：统一 list/stat/read/write 与 create/rename/delete/copy，迁移 FILES、搜索、编辑器保存，删除分散的 `LocalFs`/`RemoteFs` 分支。它是 S7 的前置。2026-11-04 已完成后端门面、FILES 树/渲染与编辑器打开/保存；2026-11-05 完成搜索/替换引擎、Quick Open 名称搜索、工作区恢复读取、复制/移动冲突流程与上传。剩余直连后端调用（下载、本地 reveal、本地文件 undo、diff 读取）已于同日全部走服务，见下方“2026-11-05 已完成”。
 7. **S7 SFTP 拖拽上传/下载（PRODUCT 3.2，未排期）**：上传先行（资源管理器 → 远程目录行，悬停目录即目标），下载随后（远程文件拖出到资源管理器/桌面）；覆盖重名/覆盖确认、进度、取消、单文件失败不阻断、断线/权限错误可见、临时文件清理。Windows 优先，复用现有 SSH/SFTP 与 OLE / `CF_HDROP`。
 
 穿插验证项（不阻塞阶段二功能）：真实窗口帧预算已由 `scripts\smoke.ps1` 自动化（2026-11-04），100k 文件大仓库的批量选择响应仍需人工实测。
 
 ## P0：跨层基础
 
-- [ ] `FilesService`：统一 Local/Remote 的 list/stat/read/write 与 create/rename/delete/copy。
+- [x] `FilesService`：统一 Local/Remote 的 list/stat/read/write 与 create/rename/delete/copy。
   - 保持 `cob-explorer` 纯模型，不引入 async trait。
   - 本地同步 I/O 与远程 async SFTP 通过 desktop 层枚举分派。
   - 迁移 FILES、搜索、编辑器保存后，删除 app.rs 中分散的 `LocalFs`/`RemoteFs` 分支。
   - **2026-11-04 进度（部分完成）**：新增 `apps/desktop/src/fs_service.rs`（`FilesService::{Local,Remote}` + `FsReply::{Ready,Pending}`，远程结果/错误映射为 `cob-fs` 类型），list/read/write/create/create_dir/rename/delete 已归一；FILES 的本地/远程树合并为一个 `TreeState` + 单个 `tree_scroll`，`render_files`/`sync_tree`/`reload_tree`/`refresh_tree_dir`/`toggle_dir` 单一路径；内联新建/重命名、删除对话框、编辑器打开（`open_at` + `OpenFile::from_service`）与保存/两处 reload 都走服务；本地删除仍在工作线程执行（服务内分派）。
   - **2026-11-05 进度（S6 清单完成）**：`find_names` / `search` / `replace_one` / `replace_all` / `restore_replacements` 把本地 walker、远程 grep、Replace 与 Quick Open 名称搜索收进服务；`paste` 统一复制/移动的冲突探测、`name copy` 命名、覆盖策略（本地回收站、远程 rename-aside）与 undo 顺序；`upload` 统一本地流式复制与 SFTP 上传；`exists` / `copy` / `restore_from_trash` 补进门面；工作区恢复读取与 hot-exit 合并改走服务。`LocalFs::write_bytes` 让本地原始字节写入与远程对齐。
-  - **仍直接调用后端**（2026-11-05 复核）：远程下载（`download_remote_file` 仍用 `RemoteFs::read_file` + `tokio::fs::write`）、`reveal_local_path`（本地目录展开直接用 `LocalFs::list`）、`apply_file_undo`（本地 undo 直接调 `LocalFs` 的回收站/重命名）、编辑器 diff 的 `RemoteFs` 直连（`app/editor.rs`）。内联新建/重命名已改走 `FilesService::{create_file,create_dir,rename}`，不再是缺口。这些不在 S6 清单内，S7 前继续收敛。
+  - **2026-11-05 收尾完成**：`download_remote_file` 改走 `FilesService::download`（下载到本机 Downloads，`create_new` 防覆盖）；`reveal_local_path` 走 `list`；文件 undo 走 `trash` / `rename` / `restore_from_trash`；编辑器 diff 的远端读取走新增的 `read_raw`（原始字节 + etag/编码/EOL）。仅剩 `RemoteFs::connect` 作为“活动 pane 尚无 SFTP 句柄”时给 diff 建通道的兜底。
 - [x] 拆分 `apps/desktop/src/app.rs`：先机械移动（FILES、GIT、editor、settings、SSH），每步保持编译和测试通过。
   - 2026-10-30 完成：拆成 `src/app/` 下 15 个子模块（files、scm、search、editor、settings、ssh、workspaces、dock、shell、modals、keys、context_menu、panes、palette，加原有 connections），`app.rs` 从 22,308 行降到 4,172 行；每步 `cargo build` 通过，最终 `cargo fmt` 干净、`cargo test --workspace` 334 通过。
 - [x] Settings 模型补充 `scm.*`/`explorer.*` 选项：
@@ -251,7 +258,7 @@
 
 > 当前状态（2026-11-05 复核）：
 > - 上传已有基础实现：把本地文件拖进窗口会按 FILES **当前选中的远程目录**上传（同名拒绝），也可右键 **Upload file…** 选文件；悬停目录定位、进度、取消、单文件失败不阻断仍缺——`handle_dropped_files` 遇到第一个错误就中止整批。
-> - 下载只有右键 **Download file…**：`download_remote_file` 用 `workspaces.active_root()` 当本地目标目录，而远程窗口里它是远端绝对路径，实际会写到 `\home\user\...`（当前盘符下）这种位置；拖出下载未实现。
+> - 下载只有右键 **Download file…**：现在保存到本机 Downloads（`dirs::download_dir()`，回退 home），`create_new` 保证不覆盖同名文件；拖出下载未实现。
 
 ## 待排期：兼容性测试（2026-11-03 记录，未实现）
 

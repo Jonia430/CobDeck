@@ -506,8 +506,11 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(remote) = self.remote_git.clone() {
-            let remote_fs = self.active_remote();
-            let remote_fs_for_update = remote_fs.clone();
+            // Read the working side through the same service the rest of the
+            // window uses; only the pane's SFTP handle keeps the save path
+            // alive, so the diff does not open a second channel.
+            let service = self.files_service();
+            let remote_fs_for_update = service.as_ref().and_then(FilesService::remote).cloned();
             let path = path.to_string();
             let orig = orig_path.map(str::to_string);
             let (tx, rx) = async_channel::bounded(1);
@@ -600,14 +603,17 @@ impl CobDeckApp {
                         }
                     }
                 } else {
-                    let fs = match remote_fs {
-                        Some(fs) => Some(fs),
-                        None => RemoteFs::connect(remote.control.clone(), remote.root.clone())
+                    let service = match service {
+                        Some(service) if service.is_remote() => Some(service),
+                        // The active pane has no SFTP handle yet; open one on
+                        // the connection the Git channel already holds.
+                        _ => RemoteFs::connect(remote.control.clone(), remote.root.clone())
                             .await
-                            .ok(),
+                            .ok()
+                            .map(FilesService::Remote),
                     };
-                    match fs {
-                        Some(fs) => match fs.read_file(&path).await {
+                    match service {
+                        Some(service) => match service.read_raw(&path).resolve().await {
                             Ok(file) => {
                                 let truncated = file.bytes.len() > 2 * 1024 * 1024;
                                 // Keep the real encoding, line ending and etag
@@ -616,14 +622,14 @@ impl CobDeckApp {
                                 working_meta = Some(RemoteWorkingMeta {
                                     encoding: file.encoding,
                                     eol: file.eol,
-                                    etag: file.etag.clone(),
+                                    etag: file.etag,
                                     mtime: file.mtime,
                                     size: file.size,
                                 });
                                 (Some(file.bytes), truncated)
                             }
-                            Err(RemoteFsError::NotFound(_)) => (None, false),
-                            Err(RemoteFsError::TooLarge(_)) => (None, true),
+                            Err(FsError::NotFound(_)) => (None, false),
+                            Err(FsError::TooLarge(_)) => (None, true),
                             Err(error) => {
                                 let _ = tx.send(Err(error.to_string())).await;
                                 return;

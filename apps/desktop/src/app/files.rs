@@ -440,49 +440,54 @@ impl CobDeckApp {
     }
 
     pub(super) fn download_remote_file(&mut self, cx: &mut Context<Self>) {
-        let Some(fs) = self.active_remote() else {
+        let Some(service) = self.files_service() else {
             return;
         };
+        if !service.is_remote() {
+            return;
+        }
         let Some(path) = self.tree.selected_path().map(str::to_string) else {
             return;
         };
         if self.remote_is_dir(&path) {
             return;
         }
-        let Some(root) = self.workspaces.active_root() else {
+        let name = path.rsplit('/').next().unwrap_or("download").to_string();
+        // The remote workspace root is a POSIX path on the server, so it can
+        // never be the local target. Downloads land in the user's Downloads
+        // folder.
+        let Some(dir) = download_dir() else {
+            self.tree.error = Some(self.tr(
+                "No downloads folder is available on this machine.",
+                "这台电脑上没有可用的下载目录。",
+            ));
             return;
         };
-        let name = path.rsplit('/').next().unwrap_or("download").to_string();
-        let target = root.join(&name);
+        let target = dir.join(&name);
         if target.exists() {
-            self.tree.error = Some(format!("local target already exists: {}", target.display()));
+            self.tree.error = Some(format!(
+                "{} {}",
+                self.tr("A local file already exists:", "本地已有同名文件："),
+                target.display()
+            ));
             return;
         }
         let path_for_task = path.clone();
         let target_for_task = target.clone();
-        let (tx, rx) = async_channel::bounded(1);
-        runtime::runtime().spawn(async move {
+        cx.spawn(async move |this, cx| {
             // Read over SFTP and write the local copy on the runtime, never on
             // the UI thread: a large download used to freeze the window.
-            let result = match fs.read_file(&path_for_task).await {
-                Ok(file) => tokio::fs::write(&target_for_task, &file.bytes)
-                    .await
-                    .map_err(|error| error.to_string()),
-                Err(error) => Err(error.to_string()),
-            };
-            let _ = tx.send(result).await;
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
+            let result = service
+                .download(&path_for_task, target_for_task.clone())
+                .resolve()
+                .await;
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(()) => {
-                        this.tree.explorer.select_only(&path);
                         this.tree.error = None;
+                        this.tree.explorer.select_only(&path_for_task);
                     }
-                    Err(error) => this.tree.error = Some(error),
+                    Err(error) => this.tree.error = Some(error.to_string()),
                 }
                 cx.notify();
             });
@@ -494,7 +499,7 @@ impl CobDeckApp {
     /// directories are loaded on demand so "Reveal in Explorer" works for a
     /// file opened from search or the editor.
     pub(super) fn reveal_local_path(&mut self, path: &str) {
-        let Some(fs) = self.fs.as_ref() else {
+        let Some(service) = self.files_service() else {
             return;
         };
         let show_hidden = self.tree.explorer.show_hidden();
@@ -510,7 +515,9 @@ impl CobDeckApp {
                 .explorer
                 .find(&parent)
                 .is_some_and(|node| node.loaded);
-            if !loaded && let Ok(listing) = fs.list(&parent, show_hidden) {
+            // The local backend answers synchronously; a pending reply here
+            // would mean this ran against the remote backend.
+            if !loaded && let Some(Ok(listing)) = service.list(&parent, show_hidden).into_ready() {
                 let children = listing.entries.into_iter().map(explorer_node).collect();
                 self.tree.explorer.set_children(&parent, children);
             }
@@ -1647,9 +1654,19 @@ impl CobDeckApp {
             }
             FileUndo::Created { path } | FileUndo::Copied { path } => {
                 let missing = self.tr("No workspace root available.", "没有可用的工作区根目录。");
-                let fs = self.fs.as_ref().ok_or(missing)?;
-                fs.delete_to_trash(&path)
-                    .map_err(|error| error.to_string())?;
+                let service = self.files_service().ok_or(missing)?;
+                // Undo only replays local operations; a pending reply would mean
+                // the entry came from the remote backend, which records none.
+                match service.trash(&path).into_ready() {
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => return Err(error.to_string()),
+                    None => {
+                        return Err(self.tr(
+                            "This undo is only available for local files.",
+                            "该撤销只对本地文件可用。",
+                        ));
+                    }
+                }
                 self.forget_editors_under(&path);
                 let parent = parent_path(&path);
                 self.refresh_local_inline_parent(&parent, cx);
@@ -1657,8 +1674,17 @@ impl CobDeckApp {
             }
             FileUndo::Renamed { from, to } | FileUndo::Moved { from, to } => {
                 let missing = self.tr("No workspace root available.", "没有可用的工作区根目录。");
-                let fs = self.fs.as_ref().ok_or(missing)?;
-                fs.rename(&to, &from).map_err(|error| error.to_string())?;
+                let service = self.files_service().ok_or(missing)?;
+                match service.rename(&to, &from).into_ready() {
+                    Some(Ok(())) => {}
+                    Some(Err(error)) => return Err(error.to_string()),
+                    None => {
+                        return Err(self.tr(
+                            "This undo is only available for local files.",
+                            "该撤销只对本地文件可用。",
+                        ));
+                    }
+                }
                 self.rename_open_editor(&to, &from);
                 let from_parent = parent_path(&from);
                 let to_parent = parent_path(&to);
@@ -1670,9 +1696,17 @@ impl CobDeckApp {
             }
             FileUndo::Trashed { path } => {
                 let missing = self.tr("No workspace root available.", "没有可用的工作区根目录。");
-                let fs = self.fs.as_ref().ok_or(missing)?;
-                fs.restore_from_trash(&path)
-                    .map_err(|error| error.to_string())?;
+                let service = self.files_service().ok_or(missing)?;
+                match service.restore_from_trash(&path).into_ready() {
+                    Some(Ok(())) => {}
+                    Some(Err(error)) => return Err(error.to_string()),
+                    None => {
+                        return Err(self.tr(
+                            "This undo is only available for local files.",
+                            "该撤销只对本地文件可用。",
+                        ));
+                    }
+                }
                 let parent = parent_path(&path);
                 self.refresh_local_inline_parent(&parent, cx);
                 Ok(Some(path))
@@ -2813,6 +2847,13 @@ fn path_char_budget(width: f32) -> usize {
     // px_2 padding on both sides, the gap and the 20 px refresh button.
     let text_width = (width - 52.0).max(64.0);
     (text_width / 6.5).floor() as usize
+}
+
+/// Where a remote "Download file…" lands. The remote workspace root is a
+/// server path, so it can never be the local target; fall back to the home
+/// directory when the shell does not expose a Downloads folder.
+fn download_dir() -> Option<PathBuf> {
+    dirs::download_dir().or_else(dirs::home_dir)
 }
 
 /// Fit `path` into `max_chars` by dropping leading segments and marking the

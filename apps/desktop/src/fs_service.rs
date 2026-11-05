@@ -20,6 +20,7 @@ use cob_fs::{
 use cob_remote::{RemoteEntry, RemoteFs, RemoteFsError, RemoteKind, RemoteListing};
 use cob_search::SearchOptions;
 use cob_search::plan::{ParseCaps, SearchMode, SearchPlan, parse_grep_lines};
+use tokio::io::AsyncWriteExt;
 
 use crate::runtime;
 
@@ -183,6 +184,18 @@ pub(super) struct ServiceFile {
     pub remote_bytes: Option<Vec<u8>>,
 }
 
+/// Raw bytes plus the SFTP metadata a diff tab needs. `read_file` decodes the
+/// text for the editor; a diff keeps the bytes so binary detection, the
+/// truncation flag and the encoding/EOL round-trip stay exact.
+pub(super) struct ServiceRawFile {
+    pub bytes: Vec<u8>,
+    pub mtime: u64,
+    pub size: u64,
+    pub etag: String,
+    pub encoding: TextEncoding,
+    pub eol: LineEnding,
+}
+
 #[derive(Clone)]
 pub(super) enum FilesService {
     Local(LocalFs),
@@ -208,6 +221,15 @@ impl FilesService {
         match self {
             Self::Local(fs) => fs.root().to_path_buf(),
             Self::Remote(fs) => PathBuf::from(fs.root()),
+        }
+    }
+
+    /// The remote backend, when this service drives one. The diff tab keeps
+    /// this handle for saving, so it does not open a second channel.
+    pub(super) fn remote(&self) -> Option<&RemoteFs> {
+        match self {
+            Self::Local(_) => None,
+            Self::Remote(fs) => Some(fs),
         }
     }
 
@@ -249,6 +271,44 @@ impl FilesService {
         }
     }
 
+    /// Copy a file out of the workspace to a local path (remote "Download
+    /// file…"). The local backend is already this machine, so only the remote
+    /// one produces bytes; the caller picks the target and checks the name.
+    pub(super) fn download(&self, path: &str, target: PathBuf) -> FsReply<()> {
+        match self {
+            Self::Local(_) => FsReply::Ready(Err(FsError::Unsupported(
+                "the local workspace is already on this machine".to_string(),
+            ))),
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let path = path.to_string();
+                pending(async move {
+                    let file = fs.read_file(&path).await?;
+                    // `create_new` keeps a name that appeared after the caller's
+                    // existence check from being overwritten.
+                    let mut out = tokio::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&target)
+                        .await
+                        .map_err(|error| match error.kind() {
+                            std::io::ErrorKind::AlreadyExists => {
+                                RemoteFsError::Exists(target.display().to_string())
+                            }
+                            _ => RemoteFsError::Sftp(error.to_string()),
+                        })?;
+                    out.write_all(&file.bytes)
+                        .await
+                        .map_err(|error| RemoteFsError::Sftp(error.to_string()))?;
+                    out.flush()
+                        .await
+                        .map_err(|error| RemoteFsError::Sftp(error.to_string()))?;
+                    Ok(())
+                })
+            }
+        }
+    }
+
     pub(super) fn copy(&self, from: &str, to: &str) -> FsReply<()> {
         match self {
             Self::Local(fs) => FsReply::Ready(fs.copy(from, to)),
@@ -267,6 +327,18 @@ impl FilesService {
         match self {
             Self::Local(fs) => FsReply::Ready(fs.restore_from_trash(path)),
             Self::Remote(_) => FsReply::Ready(Err(FsError::Io(
+                "the remote workspace has no recycle bin".to_string(),
+            ))),
+        }
+    }
+
+    /// Move an entry to the system trash and report the outcome. Undo of a
+    /// create/copy runs on the UI thread and needs a synchronous answer, so
+    /// this stays out of the worker-thread `delete` path.
+    pub(super) fn trash(&self, path: &str) -> FsReply<DeleteOutcome> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(fs.delete_to_trash(path)),
+            Self::Remote(_) => FsReply::Ready(Err(FsError::Unsupported(
                 "the remote workspace has no recycle bin".to_string(),
             ))),
         }
@@ -461,6 +533,30 @@ impl FilesService {
                             content: content_from_remote(fs.root(), file),
                             remote_bytes,
                         }
+                    })
+                })
+            }
+        }
+    }
+
+    /// Raw bytes with the metadata a diff tab records for saving. The local
+    /// diff reads its line model instead, so only the remote backend answers.
+    pub(super) fn read_raw(&self, path: &str) -> FsReply<ServiceRawFile> {
+        match self {
+            Self::Local(_) => FsReply::Ready(Err(FsError::Unsupported(
+                "a local diff reads the line model instead of raw bytes".to_string(),
+            ))),
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let path = path.to_string();
+                pending(async move {
+                    fs.read_file(&path).await.map(|file| ServiceRawFile {
+                        bytes: file.bytes,
+                        mtime: file.mtime,
+                        size: file.size,
+                        etag: file.etag,
+                        encoding: file.encoding,
+                        eol: file.eol,
                     })
                 })
             }
@@ -1515,6 +1611,29 @@ mod tests {
                 .unwrap()
                 .contains("alpha")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_answers_only_for_the_remote_backend() {
+        let dir = workspace("download-local");
+        let target = dir.join("elsewhere.md");
+        let result = service(&dir)
+            .download("readme.md", target.clone())
+            .into_ready()
+            .expect("the local backend answers synchronously");
+        assert!(matches!(result, Err(FsError::Unsupported(_))));
+        assert!(
+            !target.exists(),
+            "a refused download must not create the local file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_local_service_has_no_remote_handle() {
+        let dir = workspace("remote-handle");
+        assert!(service(&dir).remote().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
