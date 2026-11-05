@@ -39,6 +39,7 @@ cargo test -p cob-session                                                   # re
 cargo test -p cob-ssh --test ssh_e2e                                        # in-process SSH server
 cargo test -p cob-remote --test sftp_e2e                                    # SFTP against that server
 cargo test -p cob-ssh --test remote_probe_e2e                               # opt-in; needs COBDECK_TEST_SSH_* env vars
+cargo test -p cobdeck fs_service::remote_e2e -- --ignored                   # opt-in; same env vars, real SFTP + find/grep
 cargo test --workspace
 ```
 

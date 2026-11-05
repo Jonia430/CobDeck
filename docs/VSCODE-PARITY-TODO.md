@@ -75,6 +75,10 @@
   - 回归测试：`fs_service` 新增 2 条（本地下载拒绝且不落盘、本地服务无远端句柄）；`cargo test -p cobdeck` 173 通过、0 失败。
 - `cargo test --workspace` 全绿（cobdeck 169 通过、0 失败；cob-fs 16、cob-search、cob-explorer 等全部通过；本机 Linux 下 `cfg(windows)` 用例不计入）。`cargo fmt --all -- --check` 通过；clippy 无新增 warning（既有风格 warning 未动）。
 - S6 收尾后的基线：`cargo test --workspace` 550 通过、4 失败，4 条全是本机环境问题（包目录被拒绝创建测试目录的 `cob-agent` pathext 与 `cob-session` actor/process 用例），不涉及本次改动；`cargo fmt --all -- --check` 通过，`cargo clippy -p cobdeck --all-targets` 在改动文件上无 warning。
+- 真实主机验证（Alibaba Cloud Linux 8 / `5.10.134` / OpenSSH + procps-ng 3.3.15，密码认证）：
+  - `crates/cob-ssh/tests/remote_probe_e2e.rs` 全通过：空基线为 `Snapshot(None)`，临时改名的 `claude` 进程被 `Direct` 归属（pid 与名称正确），退出后徽标清除，临时文件由测试自己删除。
+  - 新增 opt-in 的 `cobdeck::fs_service::remote_e2e`：在真实主机 `/tmp` 下建临时工作区，依次跑 create/write/read、Quick Open 名称搜索、`grep -n` 内容搜索、Replace All、上传、下载、复制、移动、递归删除，全部通过（本机与远端两边都清理）。命令与环境变量见 `CLAUDE.md` 的 Tests 段。
+  - 验证中发现并修复一个真实缺陷：远程窗口的 **`Ctrl+P` 文件名搜索永远为空**——`FilesService::find_names` 的远程分支直接返回空表（注释也写着“只服务本地”），而命令面板不加 `?` 时只走这条路。现在远程复用 Matches 计划的 `find` 列表并返回按相关度排序的名字，回归由 `remote_e2e` 的 `find_names` 断言覆盖。
 
 ## 2026-11-01 已完成
 

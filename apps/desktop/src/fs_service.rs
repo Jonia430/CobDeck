@@ -676,9 +676,11 @@ impl FilesService {
         }
     }
 
-    /// File-name matches for Quick Open and the FILES quick search. Remote
-    /// name search is covered by [`Self::search`] with [`SearchMode::Matches`];
-    /// the command palette only asks for names locally.
+    /// File-name matches for Quick Open and the FILES quick search. The local
+    /// walker answers directly; the remote backend reuses the Matches plan,
+    /// whose `find` step is the only place that lists remote paths, and keeps
+    /// just its ranked names. Without this the command palette showed no
+    /// files at all in a remote window.
     pub(super) fn find_names(
         &self,
         query: String,
@@ -703,7 +705,31 @@ impl FilesService {
                         .map_err(|error| error.to_string())
                 })
             }
-            Self::Remote(_) => worker(|| Ok(Vec::new())),
+            Self::Remote(_) => {
+                let service = self.clone();
+                let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+                let request = SearchRequest {
+                    query,
+                    options: SearchOptions {
+                        limit: 0,
+                        timeout_ms,
+                        exclude: excludes,
+                        ..SearchOptions::default()
+                    },
+                    mode: SearchMode::Matches { limit },
+                    name_limit: limit,
+                    name_timeout: timeout,
+                    excludes: Vec::new(),
+                    timeout,
+                };
+                async_task(async move {
+                    match service.search(request).recv().await {
+                        Ok(Ok(found)) => Ok(found.names),
+                        Ok(Err(error)) => Err(error),
+                        Err(_) => Err("the remote name search ended without a result".to_string()),
+                    }
+                })
+            }
         }
     }
 
@@ -1635,5 +1661,211 @@ mod tests {
         let dir = workspace("remote-handle");
         assert!(service(&dir).remote().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Opt-in end-to-end run of the desktop file/search service against a real
+/// host (SFTP + remote `find`/`grep`). Credentials come from the
+/// `COBDECK_TEST_SSH_*` environment variables only and are never written down;
+/// the test creates a scratch directory under `/tmp` and removes it again.
+///
+/// ```text
+/// COBDECK_TEST_SSH_HOST=example COBDECK_TEST_SSH_USER=me \
+/// COBDECK_TEST_SSH_PASSWORD=... COBDECK_TEST_SSH_PORT=22 \
+/// cargo test -p cobdeck fs_service::remote_e2e -- --ignored --nocapture
+/// ```
+#[cfg(test)]
+mod remote_e2e {
+    use super::*;
+    use cob_search::plan::SearchMode;
+    use cob_ssh::{SshAuth, SshControl};
+
+    fn config() -> Option<cob_ssh::SshConfig> {
+        let host = std::env::var("COBDECK_TEST_SSH_HOST").ok()?;
+        let user = std::env::var("COBDECK_TEST_SSH_USER").ok()?;
+        let password = std::env::var("COBDECK_TEST_SSH_PASSWORD").ok()?;
+        let port = std::env::var("COBDECK_TEST_SSH_PORT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(22);
+        let known_hosts =
+            std::env::temp_dir().join(format!("{}-remote-e2e-known-hosts", cob_brand::SLUG));
+        Some(cob_ssh::SshConfig {
+            host,
+            port,
+            user,
+            auth: SshAuth::Password(password.into()),
+            cols: 100,
+            rows: 30,
+            scrollback: 1_000,
+            accept_unknown_host_key: true,
+            known_hosts_path: Some(known_hosts),
+            known_hosts_fallback_path: None,
+        })
+    }
+
+    async fn exec(control: &SshControl, command: &str) {
+        let output = control
+            .exec(command, Duration::from_secs(15), 64 * 1024)
+            .await
+            .expect("remote exec");
+        assert!(
+            !output.timed_out && !output.rejected,
+            "remote command failed: {command}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires COBDECK_TEST_SSH_* and a disposable host"]
+    fn a_real_remote_workspace_round_trips_through_the_service() {
+        let Some(config) = config() else {
+            eprintln!("skipped: COBDECK_TEST_SSH_* is not set");
+            return;
+        };
+        runtime::runtime().block_on(async move {
+            let session = cob_ssh::connect_session(config).await.expect("ssh connect");
+            let control = session.control.clone();
+            let root = format!(
+                "/tmp/{}-service-e2e-{}-{}",
+                cob_brand::SLUG,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            );
+            exec(&control, &format!("mkdir -p {root}")).await;
+            let fs = RemoteFs::connect(control.clone(), root.clone())
+                .await
+                .expect("remote fs");
+            let service = FilesService::Remote(fs);
+
+            // Create, write and read back through the service.
+            service.create_dir("sub").resolve().await.unwrap();
+            service.create_file("sub/a.txt").resolve().await.unwrap();
+            service
+                .write_file_encoded(
+                    "sub/a.txt",
+                    "alpha\nbeta\n",
+                    TextEncoding::Utf8,
+                    LineEnding::Lf,
+                    None,
+                    false,
+                )
+                .resolve()
+                .await
+                .unwrap();
+            let file = service.read_file("sub/a.txt").resolve().await.unwrap();
+            assert!(file.content.text.contains("alpha"), "read back the write");
+
+            // Quick Open names: the remote backend ranks the Matches plan's
+            // `find` listing, so the palette has files in a remote window.
+            let names = service
+                .find_names("a.txt".to_string(), 30, Duration::from_secs(10), Vec::new())
+                .recv()
+                .await
+                .expect("name search reply")
+                .expect("name search");
+            assert!(
+                names.iter().any(|name| name.path.ends_with("sub/a.txt")),
+                "name search returned {:?}",
+                names.iter().map(|name| &name.path).collect::<Vec<_>>()
+            );
+
+            // Content matches come from remote `grep -n`.
+            let options = SearchOptions {
+                limit: 0,
+                timeout_ms: 10_000,
+                ..SearchOptions::default()
+            };
+            let found = service
+                .search(SearchRequest {
+                    query: "alpha".to_string(),
+                    options: options.clone(),
+                    mode: SearchMode::Content { limit: 100 },
+                    name_limit: 100,
+                    name_timeout: Duration::from_secs(10),
+                    excludes: Vec::new(),
+                    timeout: Duration::from_secs(15),
+                })
+                .recv()
+                .await
+                .expect("search reply")
+                .expect("search");
+            assert!(
+                found.hits.iter().any(|hit| hit.path.ends_with("sub/a.txt")),
+                "content search returned {:?}",
+                found.hits
+            );
+
+            // Replace All rewrites the file over SFTP.
+            let replaced = service
+                .replace_all(
+                    "alpha".to_string(),
+                    "omega".to_string(),
+                    options,
+                    ReplaceMessages {
+                        timed_out: "timed out".to_string(),
+                        truncated: "truncated".to_string(),
+                        too_large: "too large".to_string(),
+                    },
+                )
+                .recv()
+                .await
+                .expect("replace reply")
+                .expect("replace");
+            assert_eq!(replaced.outcome.replacements, 1);
+            let rewritten = service.read_file("sub/a.txt").resolve().await.unwrap();
+            assert!(rewritten.content.text.contains("omega"), "replace landed");
+
+            // Upload an outside file, then download it back.
+            let local = std::env::temp_dir().join(format!(
+                "{}-service-e2e-local-{}",
+                cob_brand::SLUG,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&local);
+            std::fs::create_dir_all(&local).unwrap();
+            let source = local.join("upload.txt");
+            std::fs::write(&source, b"uploaded\n").unwrap();
+            service
+                .upload(source, "sub/upload.txt".to_string())
+                .resolve()
+                .await
+                .unwrap();
+            let target = local.join("download.txt");
+            service
+                .download("sub/upload.txt", target.clone())
+                .resolve()
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), b"uploaded\n");
+
+            // Copy, then move through the shared paste path.
+            service
+                .copy("sub/a.txt", "sub/b.txt")
+                .resolve()
+                .await
+                .unwrap();
+            let moved = service
+                .paste(PasteRequest {
+                    paths: vec!["sub/b.txt".to_string()],
+                    cut: true,
+                    target_dir: String::new(),
+                    policy: None,
+                    too_many: "too many copies".to_string(),
+                })
+                .recv()
+                .await
+                .expect("paste reply")
+                .expect("paste");
+            assert_eq!(moved.destinations, vec!["b.txt".to_string()]);
+
+            // Recursive delete, then remove the scratch directory.
+            service.delete("sub", true, false).resolve().await.unwrap();
+            assert!(matches!(service.exists("sub").resolve().await, Ok(false)));
+            exec(&control, &format!("rm -rf {root}")).await;
+            let _ = std::fs::remove_dir_all(&local);
+        });
     }
 }
