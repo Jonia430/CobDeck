@@ -998,7 +998,7 @@ pub struct SearchMatch {
 - [x] 内容搜索替换：Replace（按选中命中，校验绝对 byte range 防过期）与 Replace All（本地遍历，尊重 gitignore/exclude）；写入后重载非 dirty 编辑器、刷新目录、触发 Git 刷新并重新搜索。远程替换明确降级为提示。
 - [x] 编辑器 find 增加正则模式（`.*` 按钮）；无效正则视为无匹配。
 - [x] 行尾保持：打开文件时统计 CRLF/LF，Enter 按文档主流行尾插入；避免在 CRLF 文件里混入裸 LF（保存仍原样保留文本）。
-- [ ] FilesService：统一 Local/Remote 的 list/stat/read/write 与文件操作（当前共享模型，I/O 仍分别调用）。2026-11-04：`apps/desktop/src/fs_service.rs` 已提供 `FilesService` 枚举 + `FsReply`，FILES 单树/单渲染、编辑器打开/保存/重载与内联新建/重命名/删除已迁移。2026-11-05：搜索/替换引擎、Quick Open 名称搜索、复制/移动、上传与工作区恢复读取已迁移；下载、reveal、内联编辑、本地文件 undo 与 diff 读取仍直接调用后端。
+- [x] FilesService：统一 Local/Remote 的 list/stat/read/write 与文件操作。2026-11-04：`apps/desktop/src/fs_service.rs` 已提供 `FilesService` 枚举 + `FsReply`，FILES 单树/单渲染、编辑器打开/保存/重载与内联新建/重命名/删除已迁移。2026-11-05：搜索/替换引擎、Quick Open 名称搜索、复制/移动、上传与工作区恢复读取已迁移；同日收尾下载、reveal、文件 undo 与 diff 远端读取（`download` / `trash` / `read_raw`），仅剩 diff 在活动 pane 尚无 SFTP 句柄时用 `RemoteFs::connect` 建通道的兜底。
 - [x] `app.rs` 拆分（2026-10-30 完成：`app.rs` 降为约 4k 行外壳，功能模块移到 `apps/desktop/src/app/`）。
 - [x] Settings 分组：`explorer.*`、`editor.*`、`search.*`、`scm.*`，全部带 serde 默认与 clamp，旧 `settings.json` 可直接加载；Settings → General 暴露常用开关。
 - [x] `cob-fs`：`stat`、`TextEncoding`（UTF-8/BOM/UTF-16LE/BE）、`LineEnding`（LF/CRLF/CR）、`write_file_encoded`；`cob-remote` 同步补齐编码/EOL、etag 写前置校验、递归 `copy`、递归 `delete`、`stat` 与 settings exclude。
@@ -1022,7 +1022,7 @@ pub struct SearchMatch {
 - [x] 2026-10-31 阶段一决策收口：Search Editor 与 Entity 级渲染隔离**不做**。Entity 隔离不可行的依据：GPUI 0.2.2 在父视图渲染时强制子视图重绘（prepaint 缓存要求 `!window.refreshing`），且子视图通知会把祖先标脏，拆 Entity 无法避免拖动分界线时的整树重建；数据层虚拟化已把每帧构造限制在可见行。
 - [x] 2026-11-01 代码评审 P0 修复（详见 [CODE-REVIEW-2026-11-01.md](CODE-REVIEW-2026-11-01.md) §9）：本地/远程保存改为 rename 覆盖而不是先删后改名；本地与 SFTP 的 delete/rename/copy 不再跟随末级符号链接；远程 etag 加入内容哈希（同秒同长度改动可检测），写前置校验带 `force`，冲突横幅 Reload / Force 在本地和远程都可用；远程编辑器保存按 tab id 匹配并有 in-flight 状态，写盘失败不会关闭标签；远程新建文件走 `create_file`，上传/拖放先查重；diff 标签保存保留原编码/行尾/etag；hot exit 覆盖所有本地工作区、原子写、删除工作区时清理备份；远程 SCM 与本地一致（`add -A`、smart commit 只 stage 过滤后的路径、失败保留提交消息、Commit & Push 真正 push）；主题调色板经 `Command::SetPalette` 进入终端单元格；模态统一由 `modal_is_open` 门控快捷键；命令面板默认 `Ctrl+Shift+P`。
 - [x] 2026-11-04：真实窗口帧预算基准与自动化冒烟完成（`scripts\smoke.ps1` + `scripts\ui.ps1` + `scripts\bench-fixture.ps1`）；同时修复 SEARCH 面板本地结果被截断为 100 条的缺陷。数据见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) 的 2026-11-04 条目。
-- [ ] 仍未完成：FilesService 统一门面（S6，S7 SFTP 拖拽的前置）。2026-11-05：搜索/替换、Quick Open、复制/移动、上传与恢复读取已迁移；剩余下载、reveal、内联编辑、本地 undo 与 diff 读取。多仓库/多根 workspace、Search Editor、Entity 级渲染隔离已于 2026-10-31 决定不做；回收站、stash 内容查看与大文件/长行/图片边界已完成。
+- [x] FilesService 统一门面（S6，S7 SFTP 拖拽的前置）：2026-11-05 搜索/替换、Quick Open、复制/移动、上传、恢复读取、下载、reveal、文件 undo 与 diff 远端读取全部迁移。仍未完成的是 S7 拖拽上传/下载本身。多仓库/多根 workspace、Search Editor、Entity 级渲染隔离已于 2026-10-31 决定不做；回收站、stash 内容查看与大文件/长行/图片边界已完成。
 
 ### Phase 0 验收
 
