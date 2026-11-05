@@ -47,7 +47,8 @@ Windows ConPTY 没有 Unix 的“前台进程组”（Herdr 的 Windows beta 也
 - Windows：`CreateToolhelp32Snapshot` 枚举 PID/PPID/可执行名，对脚本宿主和 shell 用 `NtQueryInformationProcess(ProcessCommandLineInformation)` 读取完整命令行（只对需要分类的进程调用）。
 - Linux：读取 `/proc/<pid>/stat` 与 `/proc/<pid>/cmdline`。
 - macOS：暂不枚举本地进程（`platform::SUPPORTED = false`）。本地 pane 因此不显示 Agent 徽标（不会退回输入命令识别）；SSH pane 仍由远端探测归属。
-- 监听线程独立于 actor，扫描失败不会阻塞终端输出或 resize；首个快照可能看不到刚创建的 shell，因此连续 3 次（约 2.25s）缺失才停止监听。每次扫描都会发布结果（包括“没有 agent”），供 actor 判断输入提示是否应当过期。
+- 监听线程独立于 actor，扫描失败不会阻塞终端输出或 resize；首个快照可能看不到刚创建的 shell，因此**只有 shell 连续 3 次（约 2.25s）不在进程表中**才停止监听。"树里没有 agent" 是另一种结果，监听线程会持续按 750ms 轮询并继续上报空结果，供 actor 判断输入提示是否应当过期。2026-11-05 修复：此前 `scan` 用同一个 `Ok(None)` 表示“shell 不存在”和“没有 agent”，监听线程在 pane 打开约 2.25s 后就会退出，用户随后才启动的 `claude` 永远不会被发现；`ScanOutcome::{ShellMissing, Agents}` 把两种结果分开。
+- 根视图刷新（2026-11-05）：`SessionEvent::Meta` 由 `TerminalView` 消费，而侧栏 Agent 列表、标签与状态点由根视图绘制。`TerminalView` 现在只在 "agent / 状态 / 标题" 这组可见字段变化时发出 `TerminalViewEvent::MetaChanged`，应用订阅后 `cx.notify()`；否则 agent 启动或退出后界面会一直停留在上一次无关交互时的状态（Agent 已退出仍显示徽标）。
 - 快照共享（2026-11-02）：整张进程表在所有 pane 之间按 `SNAPSHOT_TTL = 1s` 共享，命令行按 `COMMAND_TTL = 2s` 缓存（`cob-session/src/process.rs`）。此前每个 pane 每 750ms 各自枚举全表并为全部后代读命令行，pane 越多开销越大；现在 N 个 pane 约等于每秒一次快照。每个 pane 只复制并分类自己的子树（shell + 后代），归属延迟最坏增加约一个轮询周期。新建 pane 会立即让共享快照失效，避免刚启动的 shell 被旧表判成“不存在”。
 - 快照失败的计数与“shell 消失”分开：连续 40 次（约 30s）快照失败才停止监听，短暂的枚举错误不会再让该 pane 永久失去归属。
 
@@ -56,7 +57,7 @@ Windows ConPTY 没有 Unix 的“前台进程组”（Herdr 的 Windows beta 也
 验证：
 
 - `cob-agent::process` 纯逻辑单测覆盖直接匹配、npm/Node 包路径、`cmd /c`、`sh -lc`、`echo claude` 误报、最深匹配、树外进程、根进程即 agent。
-- `cob-session` 集成测试用改名为 `claude.exe` 的 `cmd.exe` 验证 Toolhelp/命令行枚举、监听线程的启动与退出上报；actor 测试验证本地 PowerShell 会话中按路径启动的 agent 能被归属、进程退出后徽标清除。
+- `cob-session` 集成测试用改名为 `claude.exe` 的 `cmd.exe` 验证 Toolhelp/命令行枚举、监听线程的启动与退出上报；`watcher_keeps_polling_until_an_agent_starts_later` 让 shell 先空转超过 3 个轮询周期再启动 agent，断言监听线程仍然存活并完成归属；actor 测试验证本地 PowerShell 会话中按路径启动的 agent 能被归属、进程退出后徽标清除。
 - actor 测试 `a_typed_agent_command_does_not_create_an_agent`（输入 `claude` 不产生徽标）与 `the_process_probe_is_the_only_attribution_source`（SSH 探测结果设置/清除 Agent，来源必须是 `process`）。
 
 ## SSH 远端归属（P2 已完成）

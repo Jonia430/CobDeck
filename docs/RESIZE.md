@@ -75,6 +75,29 @@ actor:      feed A,B,C   →   term.resize(40,24) → pty/ssh.resize
 
 如果 resize 命令到达时输出队列里还有大量字节，actor 最多先消化 512 KiB；剩余字节仍然按队列顺序处理。这个上限保证 resize 不会饿死，同时不会丢掉任何字节。
 
+## Grid live / PTY settled（拖动分割线）
+
+> 2026-11-05 引入，动机：无序拖动分割线时，每个中间宽度都同步给 PTY，Claude 等 TUI 会按中间宽度重排它的对话区；重排产物是硬换行，滚进 scrollback 后任何 reflow 都拼不回来，表现为“历史内容永远很窄”（Ghostty 的 resize 合并只降低频率，同样根治不了，因为它把每个合并 tick 的尺寸都给了 PTY）。
+
+新契约把网格和 PTY 解耦：
+
+```text
+网格（grid）：实时跟随 pane 宽度，reflow 可逆，内容始终填满 pane
+PTY/程序：    只在尺寸“稳定”后才同步一次，拖动全程看到 0 个中间宽度
+
+UI 每帧:   Resize{cols,rows}            → 仅合并进 pending（只留最新值）
+actor 8ms tick: 应用最新 pending       → 先消化已到输出 → 网格 reflow → 发布帧
+actor:    距最后一次应用 ≥150ms 且未 hold → backend.resize(clamp(cols,20), rows)
+App:      拖动开始 → HoldPty(true)（暂停同步；actor 2s 超时自动解除）
+App:      拖动结束 → HoldPty(false)（立即 flush 最终尺寸，不等 150ms）
+```
+
+- **网格 resize 与输出同队列**的不变量不变：应用时先消化已到达的输出（512 KiB 上限）。
+- **PTY 同步是纯尺寸下发**，不改变网格；输出在同步前按网格宽度解析，同步后程序一次重排。窗口尺寸拖动走同一条 150ms 稳定路径（无 hold）。
+- **PTY 最小 20 列**：pane 比 20 列窄时，网格照常跟随（软折行、可回弹），程序保持 20 列可用宽度，避免 TUI 在 2 列下重排出的垃圾进入 scrollback。
+- 拖动瞬间程序仍按旧宽度做光标定位的重绘可能短暂错位，松手后程序一次重绘即恢复；这是换取“历史不被烧窄”的明确取舍。若实测不可接受，把网格也改为稳定后应用（裁切显示）只需改动同一处策略。
+- 实现位置：`crates/cob-session/src/actor.rs`（`pending_resize`/`pending_sync`/`PTY_SYNC_SETTLE`/`PTY_MIN_COLS`/`HoldPty`）与 `apps/desktop/src/app/shell.rs`（`begin_split_drag`/`end_split_drag`）。
+
 ## 测试证据
 
 `crates/cob-term/src/terminal.rs`：

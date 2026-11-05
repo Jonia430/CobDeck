@@ -9,10 +9,12 @@ use cob_term::{Frame, Key, Modifiers, MouseKind, Palette, encode_key, encode_mou
 use gpui::prelude::*;
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, Entity, EntityInputHandler,
-    FocusHandle, Font, KeyDownEvent, MouseButton, Pixels, Point, Render, ScrollDelta, SharedString,
-    UTF16Selection, Window, canvas, div, px, relative,
+    EventEmitter, FocusHandle, Font, KeyDownEvent, MouseButton, Pixels, Point, Render, ScrollDelta,
+    SharedString, UTF16Selection, Window, canvas, div, px, relative,
 };
 use regex::Regex;
+
+use cob_agent::{AgentRef, SessionStatus};
 
 static LINK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://[^\s<>()\[\]{}"']+"#).expect("url regex"));
@@ -20,6 +22,39 @@ static LINK_RE: LazyLock<Regex> =
 use crate::theme;
 use crate::ui::terminal::{Selection, TerminalElement, grid_size, metrics};
 use crate::ui::text_field::TextField;
+
+/// Something the app shell paints from a session changed. The terminal view
+/// consumes `SessionEvent::Meta` itself; the shell (sidebar agent list, status
+/// dots and labels) lives in the root view, so the root must be told to
+/// repaint. Without this, an agent that starts after the pane was opened never
+/// appears until some unrelated interaction repaints the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalViewEvent {
+    MetaChanged,
+}
+
+impl EventEmitter<TerminalViewEvent> for TerminalView {}
+
+/// The subset of `SessionMeta` the shell renders. `SessionMeta` also carries
+/// byte/activity counters that change with every output chunk; comparing the
+/// whole snapshot would repaint the root several times a second while a
+/// command streams output.
+#[derive(Clone, PartialEq, Eq)]
+struct MetaKey {
+    agent: Option<AgentRef>,
+    status: SessionStatus,
+    title: Option<String>,
+}
+
+impl MetaKey {
+    fn of(meta: &cob_agent::SessionMeta) -> Self {
+        Self {
+            agent: meta.agent.clone(),
+            status: meta.status,
+            title: meta.title.clone(),
+        }
+    }
+}
 
 pub struct TerminalView {
     pub session: Arc<SessionHandle>,
@@ -41,9 +76,14 @@ pub struct TerminalView {
     /// The click only focused an inactive pane; it must not also move the
     /// shell caret (the first click in a window only focuses).
     suppress_click_move: bool,
-    /// Bounds the pane was last painted at. The view writes this while
-    /// painting, so it is one frame behind `render`.
+    /// Bounds the pane was last rendered at. The paint probe writes measured
+    /// bounds into `pending_bounds`; `render` consumes them, so this is one
+    /// frame behind the paint that produced them.
     bounds: Option<Bounds<Pixels>>,
+    /// Bounds measured by the paint-time sizing probe, handed to `render`
+    /// instead of mutating the view mid-paint (which re-enters the entity and
+    /// can drop the resize of that frame).
+    pending_bounds: Arc<Mutex<Option<(Bounds<Pixels>, f32, f32)>>>,
     search_open: bool,
     search_query: String,
     search_matches: Vec<Selection>,
@@ -56,6 +96,9 @@ pub struct TerminalView {
     /// Localized placeholder for the search box. The view cannot reach the
     /// app's language state, so its owner passes the string in.
     search_placeholder: SharedString,
+    /// Agent/status/title last reported to the shell. Only a change in this
+    /// subset emits [`TerminalViewEvent::MetaChanged`].
+    meta_key: Option<MetaKey>,
     /// Last painted bounds of the search box, used to keep a click inside it
     /// from being treated as a terminal click.
     search_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
@@ -72,6 +115,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
+        let meta_key = Some(MetaKey::of(&session.meta()));
 
         let frames = session.frames().clone();
         let wake = session.wake().clone();
@@ -103,7 +147,15 @@ impl TerminalView {
                         }
                         // Metadata lives in the handle's mutex; the event only
                         // wakes the view so it repaints with the new snapshot.
-                        SessionEvent::Meta => {}
+                        // A visible change must also reach the root shell, or
+                        // the sidebar keeps showing stale agent badges.
+                        SessionEvent::Meta => {
+                            let key = MetaKey::of(&this.session.meta());
+                            if this.meta_key.as_ref() != Some(&key) {
+                                this.meta_key = Some(key);
+                                cx.emit(TerminalViewEvent::MetaChanged);
+                            }
+                        }
                         SessionEvent::Bell => {
                             this.bell_until = Some(
                                 std::time::Instant::now() + std::time::Duration::from_millis(120),
@@ -149,6 +201,7 @@ impl TerminalView {
             selecting: false,
             suppress_click_move: false,
             bounds: None,
+            pending_bounds: Arc::new(Mutex::new(None)),
             search_open: false,
             search_query: String::new(),
             search_matches: Vec::new(),
@@ -156,6 +209,7 @@ impl TerminalView {
             ime_composing: false,
             search_field: None,
             search_placeholder: search_placeholder.into(),
+            meta_key,
             search_bounds: Arc::new(Mutex::new(None)),
             scrollbar_grab: None,
             scrollbar_hovered: false,
@@ -167,8 +221,9 @@ impl TerminalView {
     }
 
     /// Record the painted bounds and hand a changed cell grid to the session
-    /// actor. This runs from the paint-time sizing probe, not from the frame
-    /// painter: `TerminalElement` never sees the session.
+    /// actor. This consumes the paint-time sizing probe (via `pending_bounds`)
+    /// during `render`, not from the frame painter: `TerminalElement` never
+    /// sees the session, and paint never re-enters this entity.
     fn apply_bounds(
         &mut self,
         bounds: Bounds<Pixels>,
@@ -1118,6 +1173,21 @@ impl Render for TerminalView {
         let font_size = px(self.font_size);
         let (cell_width, line_height) = metrics(window, &font, font_size);
 
+        // The paint probe writes the measured bounds into the mutex instead of
+        // updating the view mid-paint; consume it here so the grid resize (and
+        // the first paint's cell metrics) are ordered before this frame's
+        // paint. A bounds change always comes with a re-render of this view,
+        // so nothing is missed when no new frame arrives.
+        let pending = self
+            .pending_bounds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some((bounds, cell_w, line_h)) = pending {
+            let (cols, rows) = grid_size(bounds, px(cell_w), px(line_h));
+            self.apply_bounds(bounds, cols, rows, cell_w, line_h);
+        }
+
         let frame = self
             .frame
             .clone()
@@ -1173,6 +1243,7 @@ impl Render for TerminalView {
             .is_some_and(|until| until > std::time::Instant::now());
         let focus = self.focus_handle.clone();
         let entity = cx.entity();
+        let pending_bounds = self.pending_bounds.clone();
         div()
             .size_full()
             .relative()
@@ -1210,18 +1281,19 @@ impl Render for TerminalView {
                             cx,
                         );
                         // The sizing probe: the painted element only draws the
-                        // frame, while the view owns the session and turns the
-                        // measured grid into an ordered resize command.
-                        let (cols, rows) = grid_size(bounds, cell_width, line_height);
-                        entity.update(cx, |this, _cx| {
-                            this.apply_bounds(
-                                bounds,
-                                cols,
-                                rows,
-                                cell_width.into(),
-                                line_height.into(),
-                            )
-                        });
+                        // frame, while the view owns the session. Paint must
+                        // not re-enter the entity, so the measured bounds are
+                        // handed to `render` through the mutex and the window
+                        // is refreshed; the next render turns them into an
+                        // ordered resize command.
+                        let mut slot = pending_bounds
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let next = Some((bounds, cell_width.into(), line_height.into()));
+                        if *slot != next {
+                            *slot = next;
+                            window.refresh();
+                        }
                         // Window-wide listeners keep an active scrollbar drag
                         // following the pointer after it leaves the pane (or
                         // the window): GPUI's per-element move events stop at

@@ -50,21 +50,6 @@ impl CobDeckApp {
             let toggle_id = workspace.id.clone();
             let remove_id = workspace.id.clone();
             let workspace_name = workspace.name.clone();
-            let root = display_path(&workspace.root);
-            let root = if root.chars().count() > 30 {
-                format!(
-                    "…{}",
-                    root.chars()
-                        .rev()
-                        .take(29)
-                        .collect::<String>()
-                        .chars()
-                        .rev()
-                        .collect::<String>()
-                )
-            } else {
-                root
-            };
 
             let header = div()
                 .id(SharedString::from(format!("workspace-{}", workspace.id)))
@@ -127,26 +112,14 @@ impl CobDeckApp {
                         .flex_1()
                         .min_w(px(0.0))
                         .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_sm()
-                                .text_color(if is_active {
-                                    rgba(theme::text())
-                                } else {
-                                    rgba(theme::text_secondary())
-                                })
-                                .child(workspace_name),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgba(theme::dim()))
-                                .child(root),
-                        ),
+                        .truncate()
+                        .text_sm()
+                        .text_color(if is_active {
+                            rgba(theme::text())
+                        } else {
+                            rgba(theme::text_secondary())
+                        })
+                        .child(workspace_name),
                 )
                 .child(
                     div()
@@ -547,6 +520,25 @@ impl CobDeckApp {
             .child(div().flex_1())
     }
 
+    /// A splitter drag started: hold PTY size syncs in every pane of the
+    /// active workspace so the programs never see intermediate widths while
+    /// the divider moves. The grid still follows the pane, and the actor
+    /// releases the hold on its own after a timeout, so a drag that dies
+    /// without a mouse-up cannot leave the PTY size stale.
+    fn begin_split_drag(&mut self, cx: &gpui::App) {
+        for pane in self.panes.values() {
+            pane.view.read(cx).session.hold_pty(true);
+        }
+    }
+
+    /// A splitter drag ended: release the PTY holds so each pane flushes its
+    /// settled size immediately instead of waiting for the settle window.
+    fn end_split_drag(&mut self, cx: &gpui::App) {
+        for pane in self.panes.values() {
+            pane.view.read(cx).session.hold_pty(false);
+        }
+    }
+
     pub(super) fn render_node(
         &self,
         tab_id: &str,
@@ -606,6 +598,7 @@ impl CobDeckApp {
                         MouseButton::Left,
                         cx.listener(|this, _event, _window, cx| {
                             this.persist_layouts();
+                            this.end_split_drag(cx);
                             cx.notify();
                         }),
                     )
@@ -613,10 +606,22 @@ impl CobDeckApp {
                         MouseButton::Left,
                         cx.listener(|this, _event, _window, cx| {
                             this.persist_layouts();
+                            this.end_split_drag(cx);
                             cx.notify();
                         }),
                     )
-                    .on_drag(drag, |_, _, _, cx| cx.new(|_| DragGhost));
+                    .on_drag(drag, {
+                        let hold_entity = entity.clone();
+                        move |_value, _point, _window, cx| {
+                            // Hold every pane's PTY sync while the divider is
+                            // dragged, so the programs never re-render at
+                            // intermediate widths (see docs/RESIZE.md).
+                            let _ = hold_entity.update(cx, |this, cx| {
+                                this.begin_split_drag(cx);
+                            });
+                            cx.new(|_| DragGhost)
+                        }
+                    });
                 let container = match direction {
                     SplitDirection::Row => div()
                         .relative()

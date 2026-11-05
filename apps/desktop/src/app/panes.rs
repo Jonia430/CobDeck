@@ -15,6 +15,24 @@ impl CobDeckApp {
             .and_then(|pane_id| self.panes.get(pane_id))
     }
 
+    /// Repaint the shell when a pane's session metadata changes.
+    ///
+    /// `SessionEvent::Meta` is drained by the terminal view, which notifies
+    /// only itself; the sidebar (agent list, labels, status dots) is painted by
+    /// the root view. Without this subscription an agent that starts after the
+    /// pane was opened never shows up until some unrelated interaction
+    /// repaints the window.
+    pub(super) fn subscribe_terminal_meta(
+        &mut self,
+        view: &Entity<TerminalView>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe(view, |_app, _view, _event: &TerminalViewEvent, cx| {
+            cx.notify();
+        })
+        .detach();
+    }
+
     /// Whether keyboard focus currently sits in a terminal pane. A pane can be
     /// focused without being the layout's active pane (for example after
     /// clicking its text area), so inspect the focus handles directly.
@@ -273,6 +291,7 @@ impl CobDeckApp {
         let kind = handle.kind;
         let search_placeholder = self.tr("search…", "搜索…");
         let view = cx.new(|cx| TerminalView::new(handle.clone(), search_placeholder, cx));
+        self.subscribe_terminal_meta(&view, cx);
         let font_size = self.settings.font_size;
         view.update(cx, |view, cx| {
             view.font_size = font_size;

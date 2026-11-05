@@ -150,23 +150,24 @@ fn watch(shell_pid: u32, registry: Vec<RegistryAgent>, feed: CbSender<Feed>) {
     let mut errors = 0u32;
     loop {
         match scan(shell_pid, &registry) {
-            Ok(Some(found)) => {
+            Ok(ScanOutcome::Agents(found)) => {
+                // The shell is alive. Re-publish every poll, not only on
+                // change: typing another agent's name inside a running agent
+                // reaches the line editor and can misattribute the pane, so
+                // the process tree must reassert itself. The actor ignores a
+                // same-id update and uses "no agent in the tree" to expire a
+                // typed command that never started.
                 missing = 0;
                 errors = 0;
-                // Re-publish every poll, not only on change: typing another
-                // agent's name inside a running agent reaches the line editor
-                // and can misattribute the pane, so the process tree must
-                // reassert itself. The actor ignores a same-id update.
-                if feed.send(Feed::Agent(Some(found))).is_err() {
+                if feed.send(Feed::Agent(found)).is_err() {
                     return;
                 }
             }
-            Ok(None) => {
-                // Publish every empty result, not only the first one: the
-                // actor uses "no agent in the tree" to expire a typed command
-                // that never started (for example a CLI the user did not
-                // install). The shell may also be invisible in the very first
-                // snapshot or while exiting, so keep polling briefly.
+            Ok(ScanOutcome::ShellMissing) => {
+                // Only a missing shell may stop the watcher. Reporting "no
+                // agent" must keep polling: the user typically opens the pane
+                // first and starts the agent seconds or minutes later, so a
+                // run of empty scans says nothing about the shell's health.
                 if feed.send(Feed::Agent(None)).is_err() {
                     return;
                 }
@@ -199,12 +200,23 @@ pub(crate) fn current_dir(pid: u32) -> Option<std::path::PathBuf> {
     platform::current_dir(pid)
 }
 
-/// `Err` means the platform could not produce a snapshot. `Ok(None)` means the
-/// shell no longer exists; `Ok(Some)` carries the identified agent, if any.
-fn scan(shell_pid: u32, registry: &[RegistryAgent]) -> Result<Option<ProcessMatch>, ()> {
+/// What one scan of the pane's process tree found.
+///
+/// The distinction between a dead shell and a live shell without an agent is
+/// load-bearing: only a dead shell may stop the watcher. Conflating them made
+/// the watcher give up ~2.25 s after the pane opened, before the user had a
+/// chance to start any agent.
+enum ScanOutcome {
+    ShellMissing,
+    /// The shell is alive; carries the agent under it, if any.
+    Agents(Option<ProcessMatch>),
+}
+
+/// `Err` means the platform could not produce a snapshot.
+fn scan(shell_pid: u32, registry: &[RegistryAgent]) -> Result<ScanOutcome, ()> {
     let snapshot = shared_snapshot().ok_or(())?;
     if !snapshot.iter().any(|entry| entry.pid == shell_pid) {
-        return Ok(None);
+        return Ok(ScanOutcome::ShellMissing);
     }
 
     let (mut processes, descendants) = subtree(shell_pid, &snapshot);
@@ -226,7 +238,9 @@ fn scan(shell_pid: u32, registry: &[RegistryAgent]) -> Result<Option<ProcessMatc
         }
         entry.command = cached_command_line(pid);
     }
-    Ok(identify_agent(shell_pid, &processes, registry))
+    Ok(ScanOutcome::Agents(identify_agent(
+        shell_pid, &processes, registry,
+    )))
 }
 
 #[cfg(windows)]
@@ -683,5 +697,73 @@ mod tests {
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(cleared, "watcher did not report the agent exit");
+    }
+
+    /// The normal user flow: open the pane, then start the agent seconds or
+    /// minutes later. Empty scans must not be mistaken for a dead shell, or
+    /// the watcher stops after `MISSING_SHELL_LIMIT` polls (~2.25 s) and never
+    /// sees the agent at all.
+    #[cfg(windows)]
+    #[test]
+    fn watcher_keeps_polling_until_an_agent_starts_later() {
+        let dir = scratch("later");
+        let agent = fake_agent(&dir);
+        // The batch file keeps the agent name out of the root shell's command
+        // line, so the root is not classified as a shell wrapper. The first
+        // ping holds the pane agent-free for longer than the old limit.
+        let script = dir.join("later.bat");
+        std::fs::write(
+            &script,
+            format!(
+                "@echo off\r\nping -n 5 127.0.0.1 >nul\r\n\"{}\" /c ping -n 8 127.0.0.1 >nul\r\n",
+                agent.display()
+            ),
+        )
+        .expect("write script");
+        let mut child = {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("cmd.exe")
+                .raw_arg(format!("/c \"{}\"", script.display()))
+                .spawn()
+                .expect("spawn root")
+        };
+        let root = child.id();
+
+        let (feed, updates) = crossbeam_channel::unbounded();
+        spawn_watcher(0, root, resolve_registry(&[], &[]), feed);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut empty = 0usize;
+        let mut found = None;
+        while std::time::Instant::now() < deadline {
+            match updates.recv_timeout(Duration::from_millis(200)) {
+                Ok(Feed::Agent(None)) => empty += 1,
+                Ok(Feed::Agent(Some(found_agent)))
+                    if found_agent.kind == ProcessMatchKind::Direct =>
+                {
+                    found = Some(found_agent);
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        let found = found.unwrap_or_else(|| {
+            let _ = child.kill();
+            panic!("agent started after the idle window was not detected");
+        });
+        assert_eq!(found.agent.id, "claude");
+        assert!(
+            empty >= MISSING_SHELL_LIMIT as usize,
+            "only {empty} empty scans before the agent started"
+        );
+
+        // Kill the fake agent before removing the directory it runs from.
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &found.pid.to_string()])
+            .output();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

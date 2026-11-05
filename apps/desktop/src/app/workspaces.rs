@@ -303,6 +303,7 @@ impl CobDeckApp {
                     let view = cx.new(|cx| {
                         TerminalView::new(handle.clone(), search_placeholder.clone(), cx)
                     });
+                    self.subscribe_terminal_meta(&view, cx);
                     panes.insert(
                         pane_id.clone(),
                         PaneRuntime {

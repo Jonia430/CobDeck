@@ -515,6 +515,7 @@ impl CobDeckApp {
         let kind = handle.kind;
         let search_placeholder = self.tr("search…", "搜索…");
         let view = cx.new(|cx| TerminalView::new(handle.clone(), search_placeholder.clone(), cx));
+        self.subscribe_terminal_meta(&view, cx);
         let font_size = self.settings.font_size;
         view.update(cx, |view, cx| {
             view.font_size = font_size;

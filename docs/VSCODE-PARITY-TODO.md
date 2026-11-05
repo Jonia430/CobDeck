@@ -80,6 +80,10 @@
   - 新增 opt-in 的 `cobdeck::fs_service::remote_e2e`：在真实主机 `/tmp` 下建临时工作区，依次跑 create/write/read、Quick Open 名称搜索、`grep -n` 内容搜索、Replace All、上传、下载、复制、移动、递归删除，全部通过（本机与远端两边都清理）。命令与环境变量见 `CLAUDE.md` 的 Tests 段。
   - 验证中发现并修复一个真实缺陷：远程窗口的 **`Ctrl+P` 文件名搜索永远为空**——`FilesService::find_names` 的远程分支直接返回空表（注释也写着“只服务本地”），而命令面板不加 `?` 时只走这条路。现在远程复用 Matches 计划的 `find` 列表并返回按相关度排序的名字，回归由 `remote_e2e` 的 `find_names` 断言覆盖。
   - **待测**：远程窗口的 GUI 冒烟（点 ⇄ SSH → 登录表单 → 远程窗口 → FILES 粘贴/上传、SEARCH 替换、编辑器保存）尚未做；本次只验证到 SSH/探测层与服务层。窗口自动化在本机受中文 IME 干扰（`scripts\ui.ps1 -Action type` 的 ASCII 会被候选字替换），且表单还需要真实点击与“Trust a new host key”复选框，建议人工跑一遍或先关 IME 再扩 `smoke.ps1`。
+- 修复 Windows 本地 pane 的 Agent 归属与状态显示（用户报告“设置显示 claude 已安装，但 pane 不显示 Agent”）：
+  - `cob-session` 的监听线程此前把 `scan` 的 `Ok(None)` 同时当作“shell 消失”和“没有 agent”，pane 打开约 2.25 秒内没有 agent 就停止轮询，之后启动的 `claude` 永远不会被发现。现在 `ScanOutcome::{ShellMissing, Agents}` 只允许 shell 真正消失时结束监听；新增 `watcher_keeps_polling_until_an_agent_starts_later`（shell 空转超过 3 个轮询周期后再启动 agent）。
+  - `TerminalView` 只通知自身，根视图不会因 `SessionEvent::Meta` 重绘，侧栏 Agent 列表/徽标会停留在旧状态（Agent 退出后仍显示）。现在可见字段（agent / 状态 / 标题）变化时发出 `TerminalViewEvent::MetaChanged`，应用订阅后 `cx.notify()`；本地、恢复、远程三种 pane 共用同一订阅。
+  - 验证：用独立 `COBDECK_STATE_DIR` 启动真实 exe，pane 先空转 5 秒再启动 `claude.exe`，侧栏在无任何交互下出现 “Claude Code” 徽标，退出后恢复 “no agents”；`cargo test --workspace` 555 通过、0 失败。
 
 ## 2026-11-01 已完成
 
@@ -250,6 +254,7 @@
 - [x] **soft-wrap reflow**：`alacritty_terminal` 的列宽 reflow 足够保留内容；新增 `soft_wrapped_content_survives_continuous_column_changes`，用 16 条 70 字符长行穿过 9 组宽度（8–90 列），每步断言拼接后的内容与原始内容完全一致。注意：缩窄列时若光标停在满行行尾，alacritty 会把该逻辑行的前半段推进 scrollback（`display_offset = 0` 时不在视口），内容不丢，属于 alacritty 的光标锚定行为，不另做补偿。
 - [x] **ConPTY vs SSH 语义（2026-10-31 决定接受已知偏差）**：调查结论（2026-10-29）：`alacritty_terminal 0.26` 的 `Grid::grow_lines` 在增行时总是从 history 回拉（`from_history = min(history_size, lines_added)`），`Config` 没有 `resize_pull_scrollback` 开关，`Term::resize` 也不暴露该策略。因此在“不 fork/不 patch 依赖”的约束下无法实现 ConPTY 的 no-pull 语义；当前本地与 SSH 共用同一 VT 行为；actor 侧已用 `stream_resize_keeps_output_ordered_and_updates_dimensions`（SSH）和 `conpty_resize_updates_dimensions_and_keeps_the_prompt`（Windows 本地 ConPTY，缩/放后 prompt 不丢）验证 resize 与输出同队列、尺寸正确。按 S5 决定：接受与 Ghostty 的已知偏差（[RESIZE.md](RESIZE.md) 已写明），不 patch/vendor；只有出现明确用户影响时才重新评估。
 - [x] **回归**：在现有「编号 token 恰好一次」之外，新增 `synchronized_status_repaint_and_flood_survive_resizes`（同步块/CUP 状态栏 + 8 组宽度 + 每轮 60 行输出，token 恰好一次、同步块不提前上屏）与 `tui_scroll_region_output_never_duplicates`（DECSTBM 滚动区 + 状态栏 + 连续列宽，断言不重复）；不断言与 Ghostty 像素级一致。
+- [x] **Grid live / PTY settled（2026-11-05）**：无序拖动分割线时不再把每个中间宽度同步给程序。actor 把 Resize 合并成每 tick 只应用最新值（网格实时跟随 pane、软折行可回弹），PTY 在尺寸稳定 150ms 后或 `HoldPty(false)`（拖动结束）时才同步一次，且宽度钳制 ≥20 列；拖动期间由 `begin_split_drag`/`end_split_drag` 挂起同步。新增 `rapid_resizes_coalesce_and_sync_the_pty_only_once`、`hold_pty_pauses_sync_until_release`、`settled_pty_size_is_clamped_to_a_usable_minimum_width`；`TerminalView` 的尺寸探针改经 `Arc<Mutex>` 交接给 `render`，不再在 paint 中重入实体。取舍与 Ghostty 对比见 [RESIZE.md](RESIZE.md)。
 
 ## 待排期：SFTP 拖拽上传/下载（2026-10-30 记录，未实现）
 

@@ -144,6 +144,12 @@ impl SessionHandle {
         let _ = self.cmd.send(Command::Resize { cols, rows });
     }
 
+    /// Hold PTY size syncs (a splitter drag is active). Releasing the hold
+    /// flushes a pending settled size immediately.
+    pub fn hold_pty(&self, held: bool) {
+        let _ = self.cmd.send(Command::HoldPty(held));
+    }
+
     /// Tell the emulator how big one painted cell is. Programs use it for
     /// CSI 14 t / 16 t replies (text-area pixel size and cell size).
     pub fn set_cell_size(&self, width: u16, height: u16) {
@@ -215,6 +221,9 @@ enum Command {
         cols: u16,
         rows: u16,
     },
+    /// The grid keeps resizing freely; only the PTY size sync is paused
+    /// (splitter drag). Releasing the hold flushes a pending settled size.
+    HoldPty(bool),
     /// Painted cell metrics, used to answer CSI 14/16 size queries.
     SetCellSize {
         width: u16,
@@ -536,6 +545,12 @@ fn spawn_actor(
         last_screen_generation: 0,
         pending_exit: None,
         output_closed: false,
+        pending_resize: None,
+        pending_sync: false,
+        last_apply: Instant::now(),
+        last_synced: (config.cols.max(2), config.rows.max(1)),
+        pty_hold: false,
+        hold_since: Instant::now(),
     };
     actor.publish_now();
 
@@ -648,6 +663,21 @@ const SCREEN_POLL: Duration = Duration::from_millis(100);
 /// real. An unbounded queue grew without limit whenever the actor fell behind.
 const FEED_CAPACITY: usize = 128;
 
+/// The grid follows the pane immediately; the PTY is only told about a size
+/// after it has stayed unchanged for this long. A split drag flushes earlier
+/// via `Command::HoldPty(false)`. See docs/RESIZE.md "Grid live / PTY settled".
+const PTY_SYNC_SETTLE: Duration = Duration::from_millis(150);
+
+/// The PTY is never told a width below this, no matter how narrow the pane:
+/// a TUI asked to re-render at 2 columns poisons the scrollback with garbage
+/// that no reflow can join back.
+const PTY_MIN_COLS: u16 = 20;
+
+/// `HoldPty(true)` pauses settled PTY syncs during a splitter drag; the hold
+/// releases on its own after this long so a lost mouse-up cannot leave the
+/// PTY size stale forever.
+const PTY_HOLD_TIMEOUT: Duration = Duration::from_secs(2);
+
 struct Actor {
     id: SessionId,
     terminal: Terminal,
@@ -673,6 +703,22 @@ struct Actor {
     /// The output side already reached EOF. The reader and the waiter race on
     /// normal exit, so an exit that arrives after this finishes immediately.
     output_closed: bool,
+    /// Newest grid resize waiting to be applied on the next tick. Later
+    /// commands overwrite earlier ones, so a drag coalesces to one reflow per
+    /// tick instead of one per frame.
+    pending_resize: Option<(u16, u16)>,
+    /// The grid changed since the PTY was last told a size; the next settled
+    /// moment (PTY_SYNC_SETTLE after the last apply, or a released hold)
+    /// forwards it via [`Actor::flush_pty_sync`].
+    pending_sync: bool,
+    /// When the grid last changed size; the settle window starts here.
+    last_apply: Instant,
+    /// Last size actually sent to the backend.
+    last_synced: (u16, u16),
+    /// A splitter drag is active: keep the PTY on the previous settled size so
+    /// the program never re-renders at intermediate widths.
+    pty_hold: bool,
+    hold_since: Instant,
 }
 
 /// How long to wait for `Feed::Eof` after an exit was reported. The waiter and
@@ -709,6 +755,29 @@ impl Actor {
                     {
                         self.finish(code, false);
                         break;
+                    }
+                    // Resizes are coalesced: only the newest pending size is
+                    // applied, once per tick, after draining output that
+                    // arrived before it. A drag through many widths costs one
+                    // reflow instead of one per frame. The PTY is synced
+                    // separately once the size settles (see flush_pty_sync).
+                    if let Some((cols, rows)) = self.pending_resize.take()
+                        && let Some(code) = self.apply_resize(cols, rows, &feed_rx)
+                    {
+                        self.finish(code, false);
+                        break;
+                    }
+                    if self.pending_sync
+                        && !self.pty_hold
+                        && self.last_apply.elapsed() >= PTY_SYNC_SETTLE
+                    {
+                        self.flush_pty_sync();
+                    }
+                    // A hold set at drag start releases on its own after a
+                    // while, so a drag that dies without a mouse-up cannot
+                    // leave the PTY size stale forever.
+                    if self.pty_hold && self.hold_since.elapsed() >= PTY_HOLD_TIMEOUT {
+                        self.pty_hold = false;
                     }
                     // vte buffers DEC 2026 updates but leaves the deadline
                     // to the host; poll it so a stalled program cannot trap
@@ -781,43 +850,28 @@ impl Actor {
                 true
             }
             Command::Resize { cols, rows } => {
-                // Parse already-arrived output at the old width before
-                // reflowing. This is the ordered part of the resize contract.
-                let mut budget = 512 * 1024usize;
-                let mut pending_exit = None;
-                while budget > 0 {
-                    match feed_rx.try_recv() {
-                        Ok(Feed::Bytes(bytes)) => {
-                            budget = budget.saturating_sub(bytes.len());
-                            self.absorb(&bytes);
-                        }
-                        Ok(Feed::Exit(code)) => {
-                            pending_exit = Some(code);
-                            break;
-                        }
-                        Ok(Feed::Eof) => self.output_closed = true,
-                        Ok(Feed::Agent(found)) => self.handle_process_agent(found),
-                        Ok(Feed::Error(message)) => {
-                            self.emit_error(message);
-                            pending_exit = Some(None);
-                            break;
-                        }
-                        Err(_) => break,
+                // Coalesce: rapid resizes overwrite each other and the newest
+                // one is applied on the next tick after draining output that
+                // arrived before it. One reflow per tick instead of one per
+                // frame during a splitter drag.
+                self.pending_resize = Some((cols, rows));
+                true
+            }
+            Command::HoldPty(held) => {
+                // A splitter drag holds PTY syncs so the program never sees
+                // intermediate widths; releasing the hold applies a pending
+                // resize right away and flushes the settled size immediately
+                // instead of waiting out PTY_SYNC_SETTLE.
+                self.pty_hold = held;
+                if held {
+                    self.hold_since = Instant::now();
+                } else {
+                    if let Some((cols, rows)) = self.pending_resize.take()
+                        && let Some(code) = self.apply_resize(cols, rows, feed_rx)
+                    {
+                        return self.finish(code, false);
                     }
-                }
-
-                if self.terminal.resize(cols, rows) {
-                    // The grid clamps to at least 2x1; the PTY must be told the
-                    // size the terminal actually took, not the request.
-                    let (cols, rows) = self.terminal.size();
-                    if let Err(error) = self.backend.resize(cols, rows) {
-                        self.emit_error(format!("resize failed: {error}"));
-                    }
-                }
-                self.publish_now();
-
-                if let Some(code) = pending_exit {
-                    return self.finish(code, false);
+                    self.flush_pty_sync();
                 }
                 true
             }
@@ -892,6 +946,71 @@ impl Actor {
                 self.finish(None, true)
             }
         }
+    }
+
+    /// Apply the newest coalesced grid resize: drain output that arrived before
+    /// it (bounded, ordered), reflow the grid, and publish a frame. The PTY is
+    /// not touched here; `flush_pty_sync` forwards the settled size later.
+    /// `Some(code)` means the drained queue carried the exit.
+    fn apply_resize(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        feed_rx: &CbReceiver<Feed>,
+    ) -> Option<Option<i32>> {
+        // Parse already-arrived output at the old width before reflowing.
+        // This is the ordered part of the resize contract.
+        let mut budget = 512 * 1024usize;
+        let mut pending_exit = None;
+        while budget > 0 {
+            match feed_rx.try_recv() {
+                Ok(Feed::Bytes(bytes)) => {
+                    budget = budget.saturating_sub(bytes.len());
+                    self.absorb(&bytes);
+                }
+                Ok(Feed::Exit(code)) => {
+                    pending_exit = Some(code);
+                    break;
+                }
+                Ok(Feed::Eof) => self.output_closed = true,
+                Ok(Feed::Agent(found)) => self.handle_process_agent(found),
+                Ok(Feed::Error(message)) => {
+                    self.emit_error(message);
+                    pending_exit = Some(None);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+
+        if self.terminal.resize(cols, rows) {
+            self.pending_sync = true;
+        }
+        self.last_apply = Instant::now();
+        self.publish_now();
+        pending_exit
+    }
+
+    /// Tell the backend the current grid size once it has settled. The width is
+    /// clamped to [`PTY_MIN_COLS`]: a TUI re-rendering at 2 columns only
+    /// poisons the scrollback, so the program keeps a usable width even while
+    /// the grid follows a very narrow pane.
+    fn flush_pty_sync(&mut self) {
+        if !self.pending_sync {
+            return;
+        }
+        let (cols, rows) = self.terminal.size();
+        let cols = cols.max(PTY_MIN_COLS);
+        if (cols, rows) == self.last_synced {
+            self.pending_sync = false;
+            return;
+        }
+        if let Err(error) = self.backend.resize(cols, rows) {
+            self.emit_error(format!("resize failed: {error}"));
+        } else {
+            self.last_synced = (cols, rows);
+        }
+        self.pending_sync = false;
     }
 
     /// Absorb output that is already queued before applying a command whose
@@ -1427,6 +1546,74 @@ mod tests {
         let frame = wait_for_size(&handle, 10, 6);
         assert_eq!(frame.visible_text().matches("FIRST").count(), 1);
         assert_eq!(frame.visible_text().matches("SECOND").count(), 1);
+    }
+
+    #[test]
+    fn rapid_resizes_coalesce_and_sync_the_pty_only_once() {
+        let (handle, mut peer) = spawn_stream(40, 10, 1000, "coalesce".to_string()).expect("spawn");
+        // A drag-style burst: many sizes in quick succession, then silence.
+        handle.resize(12, 8);
+        handle.resize(24, 9);
+        handle.resize(30, 7);
+        handle.resize(66, 12);
+        wait_for_size(&handle, 66, 12);
+
+        // No backend resize may arrive during the settle window.
+        thread::sleep(Duration::from_millis(60));
+        assert!(
+            peer.commands.try_recv().is_err(),
+            "pty resize arrived during the settle window"
+        );
+
+        // Then exactly one, with the final size.
+        let resize = recv_resize(&mut peer, "pty resize never arrived");
+        assert_eq!(resize, (66, 12));
+        assert!(
+            peer.commands.try_recv().is_err(),
+            "more than one pty resize was sent"
+        );
+    }
+
+    #[test]
+    fn hold_pty_pauses_sync_until_release() {
+        let (handle, mut peer) = spawn_stream(40, 10, 1000, "hold".to_string()).expect("spawn");
+        // Hold before the resize lands so no flush can race the hold.
+        handle.hold_pty(true);
+        handle.resize(25, 9);
+        wait_for_size(&handle, 25, 9);
+
+        thread::sleep(Duration::from_millis(400));
+        assert!(
+            peer.commands.try_recv().is_err(),
+            "a pty sync escaped the hold"
+        );
+
+        handle.hold_pty(false);
+        let resize = recv_resize(&mut peer, "releasing the hold did not flush the pty size");
+        assert_eq!(resize, (25, 9));
+    }
+
+    #[test]
+    fn settled_pty_size_is_clamped_to_a_usable_minimum_width() {
+        let (handle, mut peer) = spawn_stream(40, 10, 1000, "min".to_string()).expect("spawn");
+        handle.resize(5, 20);
+        wait_for_size(&handle, 5, 20);
+
+        let resize = recv_resize(&mut peer, "clamped pty resize never arrived");
+        assert_eq!(resize, (PTY_MIN_COLS, 20));
+    }
+
+    /// Wait for the next `StreamCommand::Resize` on the stream peer.
+    fn recv_resize(peer: &mut StreamPeer, timeout_message: &str) -> (u16, u16) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match peer.commands.try_recv() {
+                Ok(StreamCommand::Resize(cols, rows)) => return (cols, rows),
+                Ok(other) => panic!("unexpected command: {other:?}"),
+                Err(_) if Instant::now() >= deadline => panic!("{timeout_message}"),
+                Err(_) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
     }
 
     #[test]

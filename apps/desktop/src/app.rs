@@ -88,7 +88,7 @@ use crate::runtime;
 use crate::starship;
 use crate::storage;
 use crate::theme;
-use crate::ui::terminal_view::TerminalView;
+use crate::ui::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::ui::text_field::TextField;
 
 const TITLEBAR_HEIGHT: f32 = 30.0;
