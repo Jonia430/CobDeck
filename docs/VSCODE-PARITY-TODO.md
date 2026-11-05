@@ -1,6 +1,6 @@
 # VS Code 对齐待办事项
 
-更新于 2026-11-04。产品需求见 [PRD.md](PRD.md)，已确认的产品意图与架构取舍见 [PRODUCT.md](PRODUCT.md)；本文只记录实现待办，不改变 PRD 的产品目标。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
+更新于 2026-11-05。产品需求见 [PRD.md](PRD.md)，已确认的产品意图与架构取舍见 [PRODUCT.md](PRODUCT.md)；本文只记录实现待办，不改变 PRD 的产品目标。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
 
 > **优先级（2026-10-30 调整）**：**阶段一 = VS Code 对齐（功能 + 渲染性能）**，按下方 A1–A5 顺序推进；**阶段二 = shell / 终端 / Agent 打磨**（P3 真实 UI 验证、P7 剩余、P8）。Agent 归属、SSH 远端探测和诊断入口已完成并冻结，不在阶段一继续扩展。
 >
@@ -116,7 +116,7 @@
    - 2026-11-01 完成 fish：探测命令改为 `sh -c '…'`，从探测 shell 向上走最多 4 层找到同时拥有交互 shell 兄弟的 sshd 根；合成测试覆盖 `fish -c sh -c …` 与非 shell 兄弟。BusyBox/容器仍待测。
 5. **S5 ConPTY vs SSH 语义（P8，决策项）**：默认按“接受与 Ghostty 的已知偏差”收口并写清文档；只有出现明确用户影响时才 patch/vendor `alacritty_terminal` 暴露 `resize_pull_scrollback`。
    - 2026-10-31 决定：接受已知偏差，不 fork/patch 依赖；原因、现状与 resize 测试契约见 [RESIZE.md](RESIZE.md)。出现明确用户影响时再评估。
-6. **S6 支撑：FilesService 统一 Local/Remote（P0）**：统一 list/stat/read/write 与 create/rename/delete/copy，迁移 FILES、搜索、编辑器保存，删除分散的 `LocalFs`/`RemoteFs` 分支。它是 S7 的前置。2026-11-04 已完成后端门面、FILES 树/渲染与编辑器打开/保存；2026-11-05 完成搜索/替换引擎、Quick Open 名称搜索、工作区恢复读取、复制/移动冲突流程与上传。剩余直接后端调用（下载、reveal、内联新建/重命名、本地文件 undo、diff 读取）不在 S6 清单内，S7 前继续收敛。
+6. **S6 支撑：FilesService 统一 Local/Remote（P0）**：统一 list/stat/read/write 与 create/rename/delete/copy，迁移 FILES、搜索、编辑器保存，删除分散的 `LocalFs`/`RemoteFs` 分支。它是 S7 的前置。2026-11-04 已完成后端门面、FILES 树/渲染与编辑器打开/保存；2026-11-05 完成搜索/替换引擎、Quick Open 名称搜索、工作区恢复读取、复制/移动冲突流程与上传。剩余直接后端调用（下载、本地 reveal、本地文件 undo、diff 读取；内联新建/重命名已于同日改走 `FilesService`）不在 S6 清单内，S7 前继续收敛。
 7. **S7 SFTP 拖拽上传/下载（PRODUCT 3.2，未排期）**：上传先行（资源管理器 → 远程目录行，悬停目录即目标），下载随后（远程文件拖出到资源管理器/桌面）；覆盖重名/覆盖确认、进度、取消、单文件失败不阻断、断线/权限错误可见、临时文件清理。Windows 优先，复用现有 SSH/SFTP 与 OLE / `CF_HDROP`。
 
 穿插验证项（不阻塞阶段二功能）：真实窗口帧预算已由 `scripts\smoke.ps1` 自动化（2026-11-04），100k 文件大仓库的批量选择响应仍需人工实测。
@@ -129,7 +129,7 @@
   - 迁移 FILES、搜索、编辑器保存后，删除 app.rs 中分散的 `LocalFs`/`RemoteFs` 分支。
   - **2026-11-04 进度（部分完成）**：新增 `apps/desktop/src/fs_service.rs`（`FilesService::{Local,Remote}` + `FsReply::{Ready,Pending}`，远程结果/错误映射为 `cob-fs` 类型），list/read/write/create/create_dir/rename/delete 已归一；FILES 的本地/远程树合并为一个 `TreeState` + 单个 `tree_scroll`，`render_files`/`sync_tree`/`reload_tree`/`refresh_tree_dir`/`toggle_dir` 单一路径；内联新建/重命名、删除对话框、编辑器打开（`open_at` + `OpenFile::from_service`）与保存/两处 reload 都走服务；本地删除仍在工作线程执行（服务内分派）。
   - **2026-11-05 进度（S6 清单完成）**：`find_names` / `search` / `replace_one` / `replace_all` / `restore_replacements` 把本地 walker、远程 grep、Replace 与 Quick Open 名称搜索收进服务；`paste` 统一复制/移动的冲突探测、`name copy` 命名、覆盖策略（本地回收站、远程 rename-aside）与 undo 顺序；`upload` 统一本地流式复制与 SFTP 上传；`exists` / `copy` / `restore_from_trash` 补进门面；工作区恢复读取与 hot-exit 合并改走服务。`LocalFs::write_bytes` 让本地原始字节写入与远程对齐。
-  - **仍直接调用后端**：远程下载（需要原始字节读取）、`reveal_local_path`、内联新建/重命名、`apply_file_undo`、编辑器 diff 的 `RemoteFs` 直连。这些不在 S6 清单内，S7 前继续收敛。
+  - **仍直接调用后端**（2026-11-05 复核）：远程下载（`download_remote_file` 仍用 `RemoteFs::read_file` + `tokio::fs::write`）、`reveal_local_path`（本地目录展开直接用 `LocalFs::list`）、`apply_file_undo`（本地 undo 直接调 `LocalFs` 的回收站/重命名）、编辑器 diff 的 `RemoteFs` 直连（`app/editor.rs`）。内联新建/重命名已改走 `FilesService::{create_file,create_dir,rename}`，不再是缺口。这些不在 S6 清单内，S7 前继续收敛。
 - [x] 拆分 `apps/desktop/src/app.rs`：先机械移动（FILES、GIT、editor、settings、SSH），每步保持编译和测试通过。
   - 2026-10-30 完成：拆成 `src/app/` 下 15 个子模块（files、scm、search、editor、settings、ssh、workspaces、dock、shell、modals、keys、context_menu、panes、palette，加原有 connections），`app.rs` 从 22,308 行降到 4,172 行；每步 `cargo build` 通过，最终 `cargo fmt` 干净、`cargo test --workspace` 334 通过。
 - [x] Settings 模型补充 `scm.*`/`explorer.*` 选项：
@@ -248,6 +248,10 @@
 - [ ] 重名/覆盖确认、进度、取消、单文件失败不阻断、断线/权限错误可见、临时文件清理；
 - [ ] 复用现有 SSH/SFTP 与 Windows OLE 拖放 / `CF_HDROP`，不新增组件或服务端；
 - [ ] Windows 优先；macOS/Linux 的拖出方案后续评估。
+
+> 当前状态（2026-11-05 复核）：
+> - 上传已有基础实现：把本地文件拖进窗口会按 FILES **当前选中的远程目录**上传（同名拒绝），也可右键 **Upload file…** 选文件；悬停目录定位、进度、取消、单文件失败不阻断仍缺——`handle_dropped_files` 遇到第一个错误就中止整批。
+> - 下载只有右键 **Download file…**：`download_remote_file` 用 `workspaces.active_root()` 当本地目标目录，而远程窗口里它是远端绝对路径，实际会写到 `\home\user\...`（当前盘符下）这种位置；拖出下载未实现。
 
 ## 待排期：兼容性测试（2026-11-03 记录，未实现）
 
