@@ -5,7 +5,9 @@
 
 use super::*;
 
-use cob_search::plan::{ParseCaps, SearchMode, SearchPlan, parse_file_list};
+use cob_search::plan::SearchMode;
+
+use crate::fs_service::{ReplaceLocation, ReplaceMessages, ReplacementRestore, SearchRequest};
 
 /// Width of the control column at the right of the query and replace rows.
 /// Both rows reserve the same space, so the two inputs share one width and
@@ -218,11 +220,7 @@ impl CobDeckApp {
             self.file_search.busy = false;
             return;
         }
-        if self.active_remote().is_some() {
-            self.start_remote_file_search(&query, cx);
-        } else {
-            self.start_local_file_search(&query, cx);
-        }
+        self.start_file_search(&query, cx);
     }
 
     pub(super) fn rerun_file_search(&mut self, cx: &mut Context<Self>) {
@@ -231,57 +229,60 @@ impl CobDeckApp {
         cx.notify();
     }
 
-    pub(super) fn start_local_file_search(&mut self, query: &str, cx: &mut Context<Self>) {
-        let Some(fs) = self.fs.as_ref() else {
+    /// Run one search through [`crate::fs_service::FilesService`]. Local names
+    /// plus content matches and remote `find`/`grep` output arrive in the same
+    /// shape, so this panel no longer branches on the backend.
+    pub(super) fn start_file_search(&mut self, query: &str, cx: &mut Context<Self>) {
+        let Some(service) = self.files_service() else {
             self.file_search.error = Some("no workspace".to_string());
             self.file_search.busy = false;
             return;
         };
-        let root = fs.root().to_path_buf();
-        let query = query.to_string();
         let generation = self.file_search.generation;
-        let excludes = self.settings.search.exclude.clone();
         self.file_search.busy = true;
         // The FILES quick search renders a flat list and keeps a small bound;
         // the SEARCH panel shows the configured number of results (it is
-        // virtualized, and the remote path already uses the same rule).
+        // virtualized).
         let in_search_view = self.show_dock && self.dock_tab == DockTab::Search;
         let mut options = self.search_options(cx);
-        options.limit = local_search_limit(in_search_view, options.limit);
-        let (tx, rx) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            // Names are cheap compared with reading file bodies; give them a
-            // shorter budget even inside a drive-sized workspace.
-            let names = LocalFs::new(&root)
-                .ok()
-                .map(|mut fs| {
-                    fs.set_excludes(excludes);
-                    fs.find_with_timeout(&query, 40, Duration::from_millis(700))
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default();
-            let contents = cob_search::search(&root, &query, &options);
-            let _ = tx.send_blocking((names, contents));
-        });
+        // `max_results == 0` means unlimited; the remote grep still needs a
+        // concrete `head` bound, and the local walker caps at 20k anyway.
+        let configured = if options.limit == 0 {
+            20_000
+        } else {
+            options.limit.min(20_000)
+        };
+        let limit = local_search_limit(in_search_view, configured);
+        options.limit = limit;
+        let request = SearchRequest {
+            query: query.to_string(),
+            options,
+            mode: SearchMode::Matches { limit },
+            name_limit: 40,
+            name_timeout: Duration::from_millis(700),
+            excludes: self.settings.search.exclude.clone(),
+            timeout: Duration::from_secs(6),
+        };
+        let rx = service.search(request);
         cx.spawn(async move |this, cx| {
-            let Ok((names, contents)) = rx.recv().await else {
+            let Ok(result) = rx.recv().await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
                 if this.file_search.generation != generation {
                     return;
                 }
-                let names_truncated = names.len() >= 40;
-                let mut hits: Vec<FileSearchHit> = names
-                    .into_iter()
-                    .map(|hit| FileSearchHit::File {
-                        path: hit.path,
-                        name: hit.name,
-                    })
-                    .collect();
-                let (truncated, timed_out, error) = match contents {
-                    Ok(response) => {
-                        hits.extend(response.hits.into_iter().map(|hit| FileSearchHit::Content {
+                match result {
+                    Ok(result) => {
+                        let mut hits: Vec<FileSearchHit> = result
+                            .names
+                            .into_iter()
+                            .map(|hit| FileSearchHit::File {
+                                path: hit.path,
+                                name: hit.name,
+                            })
+                            .collect();
+                        hits.extend(result.hits.into_iter().map(|hit| FileSearchHit::Content {
                             path: hit.path,
                             line: hit.line,
                             preview: hit.preview,
@@ -290,110 +291,26 @@ impl CobDeckApp {
                             context_before: hit.context_before,
                             context_after: hit.context_after,
                         }));
-                        (
-                            names_truncated || response.truncated,
-                            response.timed_out,
-                            None,
-                        )
-                    }
-                    Err(error) => (names_truncated, false, Some(error.to_string())),
-                };
-                if !in_search_view {
-                    hits.truncate(QUICK_SEARCH_LIMIT);
-                }
-                this.apply_file_search_results(generation, hits, truncated, timed_out, error, cx);
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn start_remote_file_search(&mut self, query: &str, cx: &mut Context<Self>) {
-        let Some(remote) = self.active_remote_git() else {
-            self.file_search.busy = false;
-            self.file_search.error = Some("remote workspace is not ready".to_string());
-            return;
-        };
-        let generation = self.file_search.generation;
-        self.file_search.busy = true;
-        let query = query.to_string();
-        // Context lines are not requested from remote grep: its `-C` output
-        // mixes context and match lines with the same separator, which the
-        // parser would report as matches. Local search keeps them.
-        let options = self.search_options(cx);
-        let limit = {
-            let configured = if self.file_search.max_results == 0 {
-                20_000
-            } else {
-                self.file_search.max_results.min(20_000)
-            };
-            if self.show_dock && self.dock_tab == DockTab::Search {
-                configured
-            } else {
-                configured.min(80)
-            }
-        };
-        let plan = SearchPlan::new(options, SearchMode::Matches { limit });
-        let command = plan.remote_command(&remote.root, &query, shq);
-        let (tx, rx) = async_channel::bounded(1);
-        runtime::runtime().spawn(async move {
-            let result = remote
-                .control
-                .exec(&command, Duration::from_secs(6), 1024 * 1024)
-                .await;
-            let _ = tx.send(result).await;
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(output) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.file_search.generation != generation {
-                    return;
-                }
-                let output = match output {
-                    Ok(output) => output,
-                    Err(error) => {
-                        this.apply_file_search_results(
-                            generation,
-                            Vec::new(),
-                            false,
-                            false,
-                            Some(error.to_string()),
-                            cx,
-                        );
-                        return;
-                    }
-                };
-                let stdout = output.stdout_text();
-                match plan.parse_remote(&stdout, &query, ParseCaps::default()) {
-                    Some(parsed) => {
-                        let truncated = parsed.truncated;
-                        let hits = file_search_hits(parsed);
+                        if !in_search_view {
+                            hits.truncate(QUICK_SEARCH_LIMIT);
+                        }
                         this.apply_file_search_results(
                             generation,
                             hits,
-                            truncated,
-                            output.timed_out,
+                            result.truncated,
+                            result.timed_out,
                             None,
-                            cx,
-                        )
-                    }
-                    None => {
-                        let error = output.stderr_text();
-                        let error = if error.trim().is_empty() {
-                            "remote search failed".to_string()
-                        } else {
-                            error.trim().to_string()
-                        };
-                        this.apply_file_search_results(
-                            generation,
-                            Vec::new(),
-                            false,
-                            output.timed_out,
-                            Some(error),
                             cx,
                         );
                     }
+                    Err(error) => this.apply_file_search_results(
+                        generation,
+                        Vec::new(),
+                        false,
+                        false,
+                        Some(error),
+                        cx,
+                    ),
                 }
             });
         })
@@ -451,129 +368,51 @@ impl CobDeckApp {
         }
         let replacement = self.file_search.replace.read(cx).value().to_string();
         let options = self.search_options(cx);
-        if let Some(remote) = self.active_remote() {
-            let generation = self.file_search.generation;
-            let path_for_task = path.clone();
-            let (tx, rx) = async_channel::bounded(1);
-            runtime::runtime().spawn(async move {
-                let result = async {
-                    let content = remote.read_file(&path_for_task).await?;
-                    // grep reports a line, not a byte offset. Locate the first
-                    // match on that line and replace that occurrence.
-                    let line_index = line.saturating_sub(1);
-                    let line_start = content
-                        .text
-                        .split_inclusive('\n')
-                        .take(line_index)
-                        .map(str::len)
-                        .sum::<usize>();
-                    let line_end = content.text[line_start..]
-                        .find('\n')
-                        .map(|offset| line_start + offset)
-                        .unwrap_or(content.text.len());
-                    let line_text = &content.text[line_start..line_end];
-                    let (local_start, local_end) =
-                        cob_search::find_first_match(line_text, &query, &options)
-                            .map_err(|error| RemoteFsError::Sftp(error.to_string()))?
-                            .ok_or_else(|| {
-                                RemoteFsError::Sftp(
-                                    "the match moved; run the search again".to_string(),
-                                )
-                            })?;
-                    let updated = cob_search::replace_at(
-                        &content.text,
-                        line_start + local_start,
-                        line_start + local_end,
-                        &query,
-                        &replacement,
-                        &options,
-                    )
-                    .map_err(|error| RemoteFsError::Sftp(error.to_string()))?;
-                    remote
-                        .write_file_encoded(
-                            &path_for_task,
-                            &updated,
-                            content.encoding,
-                            content.eol,
-                            Some(content.etag.as_str()),
-                            false,
-                        )
-                        .await?;
-                    Ok::<(), RemoteFsError>(())
-                }
-                .await;
-                let _ = tx.send(result.map_err(|error| error.to_string())).await;
-            });
-            cx.spawn(async move |this, cx| {
-                let Ok(result) = rx.recv().await else {
-                    return;
-                };
-                let _ = this.update(cx, |this, cx| {
-                    if this.file_search.generation != generation {
-                        return;
-                    }
-                    match result {
-                        Ok(()) => {
-                            this.file_search.error = None;
-                            this.file_search.notice = Some(format!(
-                                "1 {} · 1 {}",
-                                this.tr("replacement", "处替换"),
-                                this.tr("file", "个文件")
-                            ));
-                            this.rerun_file_search(cx);
-                            this.refresh_remote_git(cx);
-                        }
-                        Err(error) => this.file_search.error = Some(error),
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-            return;
-        }
-        let Some(fs) = self.fs.as_ref() else {
+        let Some(service) = self.files_service() else {
             return;
         };
-        let content = match fs.read_file(&path) {
-            Ok(content) => content,
-            Err(error) => {
-                self.file_search.error = Some(error.to_string());
+        let remote = service.is_remote();
+        // Local results carry exact byte offsets; remote grep reports a line,
+        // so the first match on that line is replaced.
+        let location = if remote {
+            ReplaceLocation::Line(line)
+        } else {
+            ReplaceLocation::Bytes { start, end }
+        };
+        let generation = self.file_search.generation;
+        let path_for_ui = path.clone();
+        let rx = service.replace_one(path, location, query, replacement, options);
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
                 return;
-            }
-        };
-        let updated =
-            match cob_search::replace_at(&content.text, start, end, &query, &replacement, &options)
-            {
-                Ok(updated) => updated,
-                Err(error) => {
-                    self.file_search.error = Some(error.to_string());
-                    cx.notify();
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.file_search.generation != generation {
                     return;
                 }
-            };
-        if let Err(error) = fs.write_file_encoded(
-            &path,
-            &updated,
-            content.encoding,
-            content.eol,
-            Some(content.etag.as_str()),
-            false,
-        ) {
-            self.file_search.error = Some(error.to_string());
-            cx.notify();
-            return;
-        }
-        self.file_search.error = None;
-        self.reload_open_files(&[path.clone()]);
-        self.refresh_local_inline_parent(&parent_path(&path), cx);
-        self.schedule_git_refresh(cx);
-        self.rerun_file_search(cx);
-        self.file_search.notice = Some(format!(
-            "1 {} · 1 {}",
-            self.tr("replacement", "处替换"),
-            self.tr("file", "个文件")
-        ));
-        cx.notify();
+                match result {
+                    Ok(()) => {
+                        this.file_search.error = None;
+                        if remote {
+                            this.refresh_remote_git(cx);
+                        } else {
+                            this.reload_open_files(std::slice::from_ref(&path_for_ui));
+                            this.refresh_local_inline_parent(&parent_path(&path_for_ui), cx);
+                            this.schedule_git_refresh(cx);
+                        }
+                        this.rerun_file_search(cx);
+                        this.file_search.notice = Some(format!(
+                            "1 {} · 1 {}",
+                            this.tr("replacement", "处替换"),
+                            this.tr("file", "个文件")
+                        ));
+                    }
+                    Err(error) => this.file_search.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn replace_all_file_search(&mut self, cx: &mut Context<Self>) {
@@ -584,200 +423,36 @@ impl CobDeckApp {
             return;
         }
         let replacement = self.file_search.replace.read(cx).value().to_string();
-        if let Some(remote) = self.active_remote() {
-            // Replace All must cover the whole workspace, not the truncated
-            // result list the panel happens to show: ask grep for every file
-            // that matches, then do the SFTP read-modify-write per file. Each
-            // write keeps the etag check.
-            let options = self.search_options(cx);
-            let command = SearchPlan::new(options.clone(), SearchMode::Files { limit: 20_000 })
-                .remote_command(remote.root(), &query, shq);
-            let generation = self.file_search.generation;
-            self.file_search.notice = Some(self.tr("replacing…", "替换中…"));
-            let timeout_message = self
-                .tr(
-                    "the remote search timed out; some files may be unchanged",
-                    "远程搜索超时，部分文件可能未被替换",
-                )
-                .to_string();
-            let truncated_message = self
-                .tr(
-                    "the remote file list was truncated; some files may be unchanged",
-                    "远程文件列表被截断，部分文件可能未被替换",
-                )
-                .to_string();
-            let too_large_message = self
-                .tr(
-                    "file is larger than the 5 MiB text limit; skipped",
-                    "文件超过 5 MiB 文本上限，已跳过",
-                )
-                .to_string();
-            let (tx, rx) = async_channel::bounded(1);
-            let scan_control = remote.control().clone();
-            runtime::runtime().spawn(async move {
-                let mut previous = Vec::new();
-                let mut replacements = 0usize;
-                let mut errors = Vec::new();
-                let mut updated_files: Vec<(String, String, String, u64)> = Vec::new();
-                let listing = match scan_control
-                    .exec(&command, Duration::from_secs(30), 1024 * 1024)
-                    .await
-                {
-                    Ok(output) => output,
-                    Err(error) => {
-                        let _ = tx
-                            .send((
-                                previous,
-                                replacements,
-                                vec![format!("{error:#}")],
-                                updated_files,
-                            ))
-                            .await;
-                        return;
-                    }
-                };
-                if listing.timed_out {
-                    errors.push(timeout_message.clone());
-                }
-                if listing.exit_status.is_some_and(|status| status != 0)
-                    && listing.stdout_text().trim().is_empty()
-                {
-                    let error = listing.stderr_text();
-                    errors.push(if error.trim().is_empty() {
-                        "remote search failed".to_string()
-                    } else {
-                        error.trim().to_string()
-                    });
-                }
-                let mut listing_text = listing.stdout_text();
-                if listing.truncated {
-                    // The output cap can cut the last path in half; process
-                    // only complete lines and tell the user the list is partial.
-                    if let Some(index) = listing_text.rfind('\n') {
-                        listing_text.truncate(index + 1);
-                    } else {
-                        listing_text.clear();
-                    }
-                    errors.push(truncated_message.clone());
-                }
-                let paths = parse_file_list(&listing_text);
-                if paths.is_empty() && errors.is_empty() {
-                    let _ = tx
-                        .send((previous, replacements, errors, updated_files))
-                        .await;
-                    return;
-                }
-                for path in &paths {
-                    let content = match remote.read_file(path).await {
-                        Ok(content) => content,
-                        Err(error) => {
-                            errors.push(format!("{path}: {error}"));
-                            continue;
-                        }
-                    };
-                    if content.truncated {
-                        // Writing the visible prefix back would truncate the
-                        // file permanently; skip it and report why.
-                        errors.push(format!("{path}: {too_large_message}"));
-                        continue;
-                    }
-                    let (updated, count) = match cob_search::replace_all_in_text(
-                        &content.text,
-                        &query,
-                        &replacement,
-                        &options,
-                    ) {
-                        Ok(result) => result,
-                        Err(error) => {
-                            errors.push(format!("{path}: {error}"));
-                            continue;
-                        }
-                    };
-                    if count == 0 {
-                        continue;
-                    }
-                    match remote
-                        .write_file_encoded(
-                            path,
-                            &updated,
-                            content.encoding,
-                            content.eol,
-                            Some(content.etag.as_str()),
-                            false,
-                        )
-                        .await
-                    {
-                        Ok(etag) => {
-                            replacements += count;
-                            updated_files.push((
-                                path.clone(),
-                                updated.clone(),
-                                etag,
-                                updated.len() as u64,
-                            ));
-                            previous.push(ReplaceUndoEntry {
-                                path: path.to_string(),
-                                text: content.text,
-                                encoding: content.encoding,
-                                eol: content.eol,
-                            });
-                        }
-                        Err(error) => errors.push(format!("{path}: {error}")),
-                    }
-                }
-                let _ = tx
-                    .send((previous, replacements, errors, updated_files))
-                    .await;
-            });
-            cx.spawn(async move |this, cx| {
-                let Ok((previous, replacements, errors, updated_files)) = rx.recv().await else {
-                    return;
-                };
-                let _ = this.update(cx, |this, cx| {
-                    if this.file_search.generation != generation {
-                        return;
-                    }
-                    // Open tabs must follow the replacement, or their next
-                    // save would conflict (or write the old text back).
-                    this.reload_open_remote_files(&updated_files);
-                    let files = previous.len();
-                    this.file_search.replace_undo =
-                        (!previous.is_empty()).then_some(ReplaceUndoBatch {
-                            remote: true,
-                            entries: previous,
-                        });
-                    this.file_search.notice = Some(format!(
-                        "{} {} · {} {}",
-                        replacements,
-                        this.tr("replacements", "处替换"),
-                        files,
-                        this.tr("files", "个文件")
-                    ));
-                    if !errors.is_empty() {
-                        this.file_search.error = Some(errors.join("\n"));
-                    }
-                    this.rerun_file_search(cx);
-                    this.refresh_remote_git(cx);
-                    cx.notify();
-                });
-            })
-            .detach();
-            return;
-        }
-        let Some(fs) = self.fs.as_ref() else {
+        let Some(service) = self.files_service() else {
             return;
         };
-        let root = fs.root().to_path_buf();
+        let remote = service.is_remote();
         let mut options = self.search_options(cx);
         options.timeout_ms = 30_000;
         options.max_files = 20_000;
         let generation = self.file_search.generation;
         self.file_search.notice = Some(self.tr("replacing…", "替换中…"));
-        let (tx, rx) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            let result = cob_search::replace_all(&root, &query, &replacement, &options);
-            let _ = tx.send_blocking(result);
-        });
+        let messages = ReplaceMessages {
+            timed_out: self
+                .tr(
+                    "the remote search timed out; some files may be unchanged",
+                    "远程搜索超时，部分文件可能未被替换",
+                )
+                .to_string(),
+            truncated: self
+                .tr(
+                    "the remote file list was truncated; some files may be unchanged",
+                    "远程文件列表被截断，部分文件可能未被替换",
+                )
+                .to_string(),
+            too_large: self
+                .tr(
+                    "file is larger than the 5 MiB text limit; skipped",
+                    "文件超过 5 MiB 文本上限，已跳过",
+                )
+                .to_string(),
+        };
+        let rx = service.replace_all(query, replacement, options, messages);
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.recv().await else {
                 return;
@@ -787,18 +462,30 @@ impl CobDeckApp {
                     return;
                 }
                 match result {
-                    Ok(outcome) => {
-                        let mut parents = HashSet::new();
-                        for path in &outcome.changed_paths {
-                            parents.insert(parent_path(path));
-                        }
-                        this.reload_open_files(&outcome.changed_paths);
-                        for parent in parents {
-                            this.refresh_local_inline_parent(&parent, cx);
+                    Ok(crate::fs_service::ServiceReplace { outcome, updated }) => {
+                        if remote {
+                            // Open tabs must follow the replacement, or their
+                            // next save would conflict (or write the old text
+                            // back).
+                            this.reload_open_remote_files(
+                                &updated
+                                    .into_iter()
+                                    .map(|file| (file.path, file.text, file.etag, file.size))
+                                    .collect::<Vec<_>>(),
+                            );
+                        } else {
+                            let mut parents = HashSet::new();
+                            for path in &outcome.changed_paths {
+                                parents.insert(parent_path(path));
+                            }
+                            this.reload_open_files(&outcome.changed_paths);
+                            for parent in parents {
+                                this.refresh_local_inline_parent(&parent, cx);
+                            }
                         }
                         this.file_search.replace_undo =
                             (!outcome.previous.is_empty()).then_some(ReplaceUndoBatch {
-                                remote: false,
+                                remote,
                                 entries: outcome
                                     .previous
                                     .iter()
@@ -810,7 +497,11 @@ impl CobDeckApp {
                                     })
                                     .collect(),
                             });
-                        this.schedule_git_refresh(cx);
+                        if remote {
+                            this.refresh_remote_git(cx);
+                        } else {
+                            this.schedule_git_refresh(cx);
+                        }
                         this.rerun_file_search(cx);
                         let mut notice = format!(
                             "{} {} · {} {}",
@@ -825,12 +516,15 @@ impl CobDeckApp {
                                 outcome.errors.len(),
                                 this.tr("errors", "个错误")
                             ));
+                            if remote {
+                                this.file_search.error = Some(outcome.errors.join("\n"));
+                            }
                         }
                         this.file_search.notice = Some(notice);
                         cx.notify();
                     }
                     Err(error) => {
-                        this.file_search.error = Some(error.to_string());
+                        this.file_search.error = Some(error);
                         this.file_search.notice = None;
                         cx.notify();
                     }
@@ -846,77 +540,54 @@ impl CobDeckApp {
         let Some(batch) = self.file_search.replace_undo.take() else {
             return;
         };
-        if batch.remote {
-            let Some(remote) = self.active_remote() else {
-                return;
-            };
-            let generation = self.file_search.generation;
-            let (tx, rx) = async_channel::bounded(1);
-            runtime::runtime().spawn(async move {
-                let mut errors = Vec::new();
-                for entry in &batch.entries {
-                    if let Err(error) = remote
-                        .write_file_encoded(
-                            &entry.path,
-                            &entry.text,
-                            entry.encoding,
-                            entry.eol,
-                            None,
-                            true,
-                        )
-                        .await
-                    {
-                        errors.push(format!("{}: {error}", entry.path));
-                    }
-                }
-                let _ = tx.send(errors).await;
-            });
-            cx.spawn(async move |this, cx| {
-                let Ok(errors) = rx.recv().await else {
-                    return;
-                };
-                let _ = this.update(cx, |this, cx| {
-                    if this.file_search.generation != generation {
-                        return;
-                    }
-                    this.file_search.error = (!errors.is_empty()).then(|| errors.join("\n"));
-                    this.file_search.notice = Some(this.tr("replacements undone", "已撤销替换"));
-                    this.rerun_file_search(cx);
-                    this.refresh_remote_git(cx);
-                    cx.notify();
-                });
-            })
-            .detach();
-            return;
-        }
-        let Some(fs) = self.fs.as_ref() else {
+        let Some(service) = self.files_service() else {
             return;
         };
-        let mut errors = Vec::new();
-        for entry in &batch.entries {
-            if let Err(error) = fs.write_file_encoded(
-                &entry.path,
-                &entry.text,
-                entry.encoding,
-                entry.eol,
-                None,
-                true,
-            ) {
-                errors.push(format!("{}: {error}", entry.path));
-            }
-        }
-        self.file_search.error = (!errors.is_empty()).then(|| errors.join("\n"));
-        self.file_search.notice = Some(self.tr("replacements undone", "已撤销替换"));
-        self.reload_open_files(
-            &batch
-                .entries
-                .iter()
-                .map(|entry| entry.path.clone())
-                .collect::<Vec<_>>(),
-        );
-        self.schedule_git_refresh(cx);
-        self.rerun_file_search(cx);
-        cx.notify();
+        let generation = self.file_search.generation;
+        let remote = batch.remote;
+        let paths: Vec<String> = batch
+            .entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        let entries = batch
+            .entries
+            .into_iter()
+            .map(|entry| ReplacementRestore {
+                path: entry.path,
+                text: entry.text,
+                encoding: entry.encoding,
+                eol: entry.eol,
+            })
+            .collect();
+        let rx = service.restore_replacements(entries);
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.file_search.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(errors) => {
+                        this.file_search.error = (!errors.is_empty()).then(|| errors.join("\n"));
+                        this.file_search.notice =
+                            Some(this.tr("replacements undone", "已撤销替换"));
+                        if remote {
+                            this.refresh_remote_git(cx);
+                        } else {
+                            this.reload_open_files(&paths);
+                            this.schedule_git_refresh(cx);
+                        }
+                        this.rerun_file_search(cx);
+                    }
+                    Err(error) => this.file_search.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn reload_open_files(&mut self, paths: &[String]) {
@@ -1676,35 +1347,6 @@ impl CobDeckApp {
             .child(text.to_string())
             .into_any_element()
     }
-}
-
-/// Convert the shared remote parse into the panel's hit model.
-fn file_search_hits(output: cob_search::plan::RemoteSearchOutput) -> Vec<FileSearchHit> {
-    let mut hits: Vec<FileSearchHit> = output
-        .files
-        .into_iter()
-        .map(|hit| FileSearchHit::File {
-            path: hit.path,
-            name: hit.name,
-        })
-        .collect();
-    hits.extend(
-        output
-            .contents
-            .into_iter()
-            .map(|hit| FileSearchHit::Content {
-                path: hit.path,
-                line: hit.line,
-                preview: hit.preview,
-                // Remote grep reports line text only; byte offsets and context are
-                // filled by the local search backend.
-                start: 0,
-                end: 0,
-                context_before: Vec::new(),
-                context_after: Vec::new(),
-            }),
-    );
-    hits
 }
 
 #[cfg(test)]

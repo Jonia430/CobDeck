@@ -2942,67 +2942,6 @@ fn inline_parent_depth(parent: &str) -> usize {
     parent.split('/').filter(|part| !part.is_empty()).count()
 }
 
-fn split_name_extension(name: &str) -> (String, String) {
-    match name.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() => (stem.to_string(), extension.to_string()),
-        _ => (name.to_string(), String::new()),
-    }
-}
-
-fn copy_name(stem: &str, extension: &str, index: usize) -> String {
-    let suffix = if index == 1 {
-        " copy".to_string()
-    } else {
-        format!(" copy {index}")
-    };
-    if extension.is_empty() {
-        format!("{stem}{suffix}")
-    } else {
-        format!("{stem}{suffix}.{extension}")
-    }
-}
-
-/// A free name under `root`/`dir`, or `None` when even 1000 numbered copies
-/// exist. Returning a colliding name used to overwrite that file silently.
-fn unique_local_destination(root: &Path, dir: &str, name: &str) -> Option<String> {
-    let candidate = if dir.is_empty() {
-        name.to_string()
-    } else {
-        format!("{dir}/{name}")
-    };
-    if !root.join(&candidate).exists() {
-        return Some(candidate);
-    }
-
-    let (stem, extension) = split_name_extension(name);
-    for index in 1..1000 {
-        let next = copy_name(&stem, &extension, index);
-        let path = if dir.is_empty() {
-            next
-        } else {
-            format!("{dir}/{next}")
-        };
-        if !root.join(&path).exists() {
-            return Some(path);
-        }
-    }
-    None
-}
-
-fn unique_remote_destination(name: &str, existing: &HashSet<String>) -> Option<String> {
-    if !existing.contains(name) {
-        return Some(name.to_string());
-    }
-    let (stem, extension) = split_name_extension(name);
-    for index in 1..1000 {
-        let next = copy_name(&stem, &extension, index);
-        if !existing.contains(&next) {
-            return Some(next);
-        }
-    }
-    None
-}
-
 fn collect_watch_event(result: notify::Result<notify::Event>, paths: &mut Vec<PathBuf>) {
     if let Ok(event) = result
         && !matches!(event.kind, notify::EventKind::Access(_))
@@ -4243,24 +4182,9 @@ mod tests {
     }
 
     #[test]
-    fn copy_names_are_incremental_and_portable() {
-        assert_eq!(copy_name("main", "rs", 1), "main copy.rs");
-        assert_eq!(copy_name("main", "rs", 2), "main copy 2.rs");
-        assert_eq!(copy_name("src", "", 1), "src copy");
-        assert_eq!(
-            split_name_extension(".env"),
-            (".env".to_string(), String::new())
-        );
+    fn parent_path_stops_at_the_last_separator() {
         assert_eq!(parent_path("a/b/c"), "a/b");
         assert_eq!(parent_path("a"), "");
-
-        let mut existing = HashSet::new();
-        existing.insert("a.txt".to_string());
-        existing.insert("a copy.txt".to_string());
-        assert_eq!(
-            unique_remote_destination("a.txt", &existing),
-            Some("a copy 2.txt".to_string())
-        );
     }
 
     #[test]

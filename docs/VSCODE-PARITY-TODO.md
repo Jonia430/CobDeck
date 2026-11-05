@@ -58,6 +58,17 @@
 - 修复 SEARCH 面板本地结果被硬截断为 100 条：`start_local_file_search` 现在只在 FILES 快捷搜索时截断，SEARCH 面板按 `search.max_results` 返回（与远程 grep 一致）；新增 `local_search_limit` 单测，真实窗口验证显示 `20000 results · 200 files`。
 - `COBDECK_STATE_DIR` 现在同时决定应用状态目录、日志和 panic 文件（此前只传给子 shell），自动化运行不再读写用户配置；`smoke.ps1 -Scenario smoke` 可在小仓库上跑功能冒烟。
 
+## 2026-11-05 已完成
+
+- S6 FilesService 收敛（搜索 / 替换 / 文件操作）：
+  - `FilesService` 新增 `find_names`、`search`、`replace_one`、`replace_all`、`restore_replacements`、`copy`、`upload`、`exists`、`paste`、`restore_from_trash`；`FsReply::resolve` 让同一段异步逻辑同时服务本地 `Ready` 与远程 `Pending`。
+  - SEARCH 面板、命令面板 `?` 内容搜索与普通文件名搜索不再各自实现 walker / grep；`start_file_search` 只消费 `ServiceSearch`，本地名称+内容与远程 `find`/`grep` 输出形状一致。
+  - 复制/移动统一 `FilesService::paste`：冲突探测、`name copy` 命名、本地回收站覆盖与 undo 顺序、远程 rename-aside + 失败回滚都在服务内；`app/files.rs` 不再保留两套粘贴实现。
+  - 拖入上传本地走 `std::fs::copy`（流式），远程走 SFTP；新增 `LocalFs::write_bytes` 与远程 `write_file` 对齐。
+  - 工作区恢复读取与 hot-exit 合并改走 `FilesService`（启动恢复仍是本地同步路径，远程条目由 pane 重连恢复）。
+  - 回归测试：`fs_service` 新增 10 条（搜索、行/字节替换、Replace One/All 撤销、复制命名、移动冲突、Keep Both、上传），`cob-fs` 新增原始字节写入测试。
+- `cargo test --workspace` 全绿（cobdeck 169 通过、0 失败；cob-fs 16、cob-search、cob-explorer 等全部通过；本机 Linux 下 `cfg(windows)` 用例不计入）。`cargo fmt --all -- --check` 通过；clippy 无新增 warning（既有风格 warning 未动）。
+
 ## 2026-11-01 已完成
 
 - 侧栏 Agent 监控与按工作区显示终端（产品决定）：默认只列出 `meta.agent` 有值的会话；工作区标题右键 **显示终端** 开关按工作区持久化到 `state.json`（`show_terminals`，旧文件缺字段按 `false`）。Agent 行标题优先使用 Agent 发布的会话主题（去掉 `✳` / `◐` / `⠋` 等状态符号），没有主题时显示 Agent 名称，不再显示 `Windows PowerShell`；标题是主题时行尾附带 Agent 徽标。
@@ -105,7 +116,7 @@
    - 2026-11-01 完成 fish：探测命令改为 `sh -c '…'`，从探测 shell 向上走最多 4 层找到同时拥有交互 shell 兄弟的 sshd 根；合成测试覆盖 `fish -c sh -c …` 与非 shell 兄弟。BusyBox/容器仍待测。
 5. **S5 ConPTY vs SSH 语义（P8，决策项）**：默认按“接受与 Ghostty 的已知偏差”收口并写清文档；只有出现明确用户影响时才 patch/vendor `alacritty_terminal` 暴露 `resize_pull_scrollback`。
    - 2026-10-31 决定：接受已知偏差，不 fork/patch 依赖；原因、现状与 resize 测试契约见 [RESIZE.md](RESIZE.md)。出现明确用户影响时再评估。
-6. **S6 支撑：FilesService 统一 Local/Remote（P0）**：统一 list/stat/read/write 与 create/rename/delete/copy，迁移 FILES、搜索、编辑器保存，删除分散的 `LocalFs`/`RemoteFs` 分支。它是 S7 的前置。2026-11-04 已完成后端门面、FILES 树/渲染与编辑器打开/保存；复制/移动、上传、SEARCH 引擎与 Quick Open 仍待迁移。
+6. **S6 支撑：FilesService 统一 Local/Remote（P0）**：统一 list/stat/read/write 与 create/rename/delete/copy，迁移 FILES、搜索、编辑器保存，删除分散的 `LocalFs`/`RemoteFs` 分支。它是 S7 的前置。2026-11-04 已完成后端门面、FILES 树/渲染与编辑器打开/保存；2026-11-05 完成搜索/替换引擎、Quick Open 名称搜索、工作区恢复读取、复制/移动冲突流程与上传。剩余直接后端调用（下载、reveal、内联新建/重命名、本地文件 undo、diff 读取）不在 S6 清单内，S7 前继续收敛。
 7. **S7 SFTP 拖拽上传/下载（PRODUCT 3.2，未排期）**：上传先行（资源管理器 → 远程目录行，悬停目录即目标），下载随后（远程文件拖出到资源管理器/桌面）；覆盖重名/覆盖确认、进度、取消、单文件失败不阻断、断线/权限错误可见、临时文件清理。Windows 优先，复用现有 SSH/SFTP 与 OLE / `CF_HDROP`。
 
 穿插验证项（不阻塞阶段二功能）：真实窗口帧预算已由 `scripts\smoke.ps1` 自动化（2026-11-04），100k 文件大仓库的批量选择响应仍需人工实测。
@@ -117,7 +128,8 @@
   - 本地同步 I/O 与远程 async SFTP 通过 desktop 层枚举分派。
   - 迁移 FILES、搜索、编辑器保存后，删除 app.rs 中分散的 `LocalFs`/`RemoteFs` 分支。
   - **2026-11-04 进度（部分完成）**：新增 `apps/desktop/src/fs_service.rs`（`FilesService::{Local,Remote}` + `FsReply::{Ready,Pending}`，远程结果/错误映射为 `cob-fs` 类型），list/read/write/create/create_dir/rename/delete 已归一；FILES 的本地/远程树合并为一个 `TreeState` + 单个 `tree_scroll`，`render_files`/`sync_tree`/`reload_tree`/`refresh_tree_dir`/`toggle_dir` 单一路径；内联新建/重命名、删除对话框、编辑器打开（`open_at` + `OpenFile::from_service`）与保存/两处 reload 都走服务；本地删除仍在工作线程执行（服务内分派）。
-  - **仍未迁移**：复制/移动冲突流程（本地回收站备份与远程临时备份语义不同）、上传、SEARCH 的本地 walker / 远程 grep 引擎与 Replace All、Quick Open 文件名搜索、工作区恢复读取；这些仍直接使用 `LocalFs`/`RemoteFs`，S7 需等它们收敛。
+  - **2026-11-05 进度（S6 清单完成）**：`find_names` / `search` / `replace_one` / `replace_all` / `restore_replacements` 把本地 walker、远程 grep、Replace 与 Quick Open 名称搜索收进服务；`paste` 统一复制/移动的冲突探测、`name copy` 命名、覆盖策略（本地回收站、远程 rename-aside）与 undo 顺序；`upload` 统一本地流式复制与 SFTP 上传；`exists` / `copy` / `restore_from_trash` 补进门面；工作区恢复读取与 hot-exit 合并改走服务。`LocalFs::write_bytes` 让本地原始字节写入与远程对齐。
+  - **仍直接调用后端**：远程下载（需要原始字节读取）、`reveal_local_path`、内联新建/重命名、`apply_file_undo`、编辑器 diff 的 `RemoteFs` 直连。这些不在 S6 清单内，S7 前继续收敛。
 - [x] 拆分 `apps/desktop/src/app.rs`：先机械移动（FILES、GIT、editor、settings、SSH），每步保持编译和测试通过。
   - 2026-10-30 完成：拆成 `src/app/` 下 15 个子模块（files、scm、search、editor、settings、ssh、workspaces、dock、shell、modals、keys、context_menu、panes、palette，加原有 connections），`app.rs` 从 22,308 行降到 4,172 行；每步 `cargo build` 通过，最终 `cargo fmt` 干净、`cargo test --workspace` 334 通过。
 - [x] Settings 模型补充 `scm.*`/`explorer.*` 选项：
@@ -146,7 +158,7 @@
 - [x] 分支管理：创建/删除/切换、upstream 显示、publish/sync；远程通过 `git -C` 执行。
 - [x] 冲突处理：Merge 组打开文件、接受 ours/theirs、暂存即标记解决。
 - [x] ~~多仓库/多根 workspace~~：2026-10-31 决定不做（见 A2 说明）。
-- [x] stash：已实现；已暂存侧的 undo 仍待办。
+- [x] stash：已实现；已暂存侧的 undo 已随 2026-10-31 的 diff 撤销还原完成（`git apply --cached` 恢复，见 A3 条目）。
 - [x] ~~worktree / timeline~~：2026-10-30 按产品决定移除（PRD 不要求，实际使用频率低），GIT 面板只保留变更/暂存、提交、分支和提交历史。
 - [x] Git 装饰 tooltip、目录聚合颜色与更细的状态优先级：见 2026-10-30 已完成条目。
 - [x] 未跟踪文件 discard 的回收站/永久删除策略与确认（本地走回收站并可 Ctrl+Z；远程走 `git clean`）。
@@ -191,7 +203,7 @@
 - [x] 渲染隔离（2026-10-31 收口）：数据层隔离已完成；Entity 级隔离经评估在 GPUI 0.2.2 上不可行，决定不做。
   - [x] 数据层隔离（2026-10-30）：编辑器/ diff / SEARCH 全部虚拟化，编辑器行索引缓存；宽度变化时只重建可见行，不再构造全部行元素。
   - [x] ~~Entity 级隔离~~（2026-10-31 评估，决定不做）：GPUI 0.2.2 的 `AnyView` 只在 `!window.refreshing` 时复用子视图的 prepaint，而父视图渲染子视图时恰好处于 `refreshing`；同时 `Window::mark_view_dirty` 会把子视图的所有祖先一并标脏。拖动分界线会修改根视图的宽度状态并 notify 根视图，因此所有可见面板必然重建，拆成子 Entity 无法达到“宽度变化只触发布局”的目标。每帧构造已经由数据层虚拟化限制在可见行，除非升级 GPUI，否则只保留真实窗口基准，不再做这项重构。
-- [ ] 帧预算与回归基线：
+- [x] 帧预算与回归基线：
   - [x] 构造阶段计时（2026-10-30，2026-10-31 扩展）：`FrameBudget` 统计根视图 `render` 的元素构造耗时，每 300 帧输出一次 `log::debug!` 摘要（`RUST_LOG=debug` 查看）；release 构建设置 `COBDECK_FRAME_BUDGET=1` 也会启用，便于做真实窗口基准。GPUI 未公开 layout/paint 计时，因此只覆盖构造阶段。
   - [x] 真实窗口 60fps 基准（2026-11-04）：`scripts\smoke.ps1` 在 release 构建下实测 100k 文件树、2001 个 Git 变更、10k 行 diff、20000 条搜索结果；元素构造平均 0.12–0.31 ms、最差 2.37 ms，均低于 16.7 ms。只覆盖构造阶段。
 - [x] 大文件/长行视口：普通编辑器 100k 行上限（超出显示提示，不再静默截断）、单行 4,000 列裁切、图片查看器 32 MB/32 MP 解码上限与降级提示（2026-10-31）。

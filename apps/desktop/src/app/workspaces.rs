@@ -141,7 +141,7 @@ impl CobDeckApp {
         let Some(state) = self.workspace_states.workspaces.get(id).cloned() else {
             return;
         };
-        let Some(fs) = self.fs.as_ref() else {
+        let Some(service) = self.files_service() else {
             return;
         };
         // The stored active index refers to `state.open`; entries that fail to
@@ -151,10 +151,12 @@ impl CobDeckApp {
             if entry.remote {
                 continue;
             }
-            let Ok(content) = fs.read_file(&entry.path) else {
+            // Restoring at startup is local-only; a pending SFTP read would
+            // mean the remote tab is reconnected through the pane instead.
+            let Some(Ok(file)) = service.read_file(&entry.path).into_ready() else {
                 continue;
             };
-            let mut file = OpenFile::from_content(content);
+            let mut file = OpenFile::from_content(file.content);
             // The saved offset may fall inside a multi-byte character after the
             // file changed; slicing the buffer there would panic on render.
             file.cursor = editor_floor_char_boundary(&file.text, entry.cursor);
@@ -187,11 +189,24 @@ impl CobDeckApp {
         let Ok(backup) = serde_json::from_str::<BackupFile>(&text) else {
             return;
         };
-        let root = self.fs.as_ref().map(|fs| fs.root().to_path_buf());
-        let fs = self.fs.as_ref();
+        let service = self.files_service();
+        let root = service
+            .as_ref()
+            .filter(|service| !service.is_remote())
+            .map(|service| service.root_path());
         for entry in backup.entries {
-            let read_file = |path: &str| fs.and_then(|fs| fs.read_file(path).ok());
-            let exists = |path: &str| fs.is_some_and(|fs| fs.stat(path).is_ok());
+            let read_file = |path: &str| {
+                service
+                    .as_ref()
+                    .and_then(|service| service.read_file(path).into_ready())
+                    .and_then(Result::ok)
+                    .map(|file| file.content)
+            };
+            let exists = |path: &str| {
+                service.as_ref().is_some_and(|service| {
+                    matches!(service.exists(path).into_ready(), Some(Ok(true)))
+                })
+            };
             restore_backup_entry(&mut self.editors, entry, root.as_deref(), read_file, exists);
         }
         if !self.editors.is_empty() {

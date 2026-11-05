@@ -5,7 +5,9 @@
 
 use super::*;
 
-use cob_search::plan::{SearchMode, SearchPlan, parse_grep_lines};
+use cob_search::plan::SearchMode;
+
+use crate::fs_service::SearchRequest;
 
 /// The palette paints a fixed window of rows and scrolls that window to keep
 /// the selection visible. All results stay in memory, so Enter can never run a
@@ -54,59 +56,7 @@ impl CobDeckApp {
             if term.chars().count() < 2 {
                 return;
             }
-            if let Some(remote) = self.active_remote_git() {
-                self.palette_generation += 1;
-                let generation = self.palette_generation;
-                self.palette_busy = true;
-                let options = SearchOptions {
-                    hidden: self.tree.explorer.show_hidden(),
-                    exclude: self.settings.search.exclude.clone(),
-                    ..SearchOptions::default()
-                };
-                let command = SearchPlan::new(options, SearchMode::Content { limit: 100 })
-                    .remote_command(&remote.root, &term, shq);
-                let (tx, rx) = async_channel::bounded(1);
-                runtime::runtime().spawn(async move {
-                    let result = remote
-                        .control
-                        .exec(&command, Duration::from_secs(8), 1024 * 1024)
-                        .await;
-                    let _ = tx.send(result).await;
-                });
-                cx.spawn(async move |this, cx| {
-                    let Ok(result) = rx.recv().await else {
-                        return;
-                    };
-                    let _ = this.update(cx, |this, cx| {
-                        if this.palette_generation != generation {
-                            return;
-                        }
-                        this.palette_busy = false;
-                        match result {
-                            Ok(output) if !output.timed_out => {
-                                let hits = parse_grep_lines(&output.stdout_text(), 100)
-                                    .into_iter()
-                                    .map(|hit| PaletteItem::Content {
-                                        path: hit.path,
-                                        line: hit.line,
-                                        column: 1,
-                                        preview: hit.preview.chars().take(160).collect(),
-                                    });
-                                this.palette_results.extend(hits);
-                            }
-                            Ok(_) => {
-                                this.palette_error = Some("remote search timed out".to_string())
-                            }
-                            Err(error) => this.palette_error = Some(format!("{error:#}")),
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
-                cx.notify();
-                return;
-            }
-            let Some(root) = self.workspaces.active_root() else {
+            let Some(service) = self.files_service() else {
                 self.palette_error = Some("no workspace".to_string());
                 return;
             };
@@ -118,10 +68,14 @@ impl CobDeckApp {
                 exclude: self.settings.search.exclude.clone(),
                 ..SearchOptions::default()
             };
-            let (tx, rx) = async_channel::bounded(1);
-            std::thread::spawn(move || {
-                let result = cob_search::search(root, &term, &options);
-                let _ = tx.send_blocking(result);
+            let rx = service.search(SearchRequest {
+                query: term,
+                options,
+                mode: SearchMode::Content { limit: 100 },
+                name_limit: 0,
+                name_timeout: Duration::ZERO,
+                excludes: Vec::new(),
+                timeout: Duration::from_secs(8),
             });
             cx.spawn(async move |this, cx| {
                 let Ok(result) = rx.recv().await else {
@@ -133,22 +87,20 @@ impl CobDeckApp {
                     }
                     this.palette_busy = false;
                     match result {
-                        Ok(response) => {
+                        Ok(result) => {
                             this.palette_results
-                                .extend(response.hits.into_iter().map(|hit| {
-                                    PaletteItem::Content {
-                                        path: hit.path,
-                                        line: hit.line,
-                                        column: hit.column,
-                                        preview: hit.preview,
-                                    }
+                                .extend(result.hits.into_iter().map(|hit| PaletteItem::Content {
+                                    path: hit.path,
+                                    line: hit.line,
+                                    column: hit.column,
+                                    preview: hit.preview.chars().take(160).collect(),
                                 }));
-                            if response.timed_out {
+                            if result.timed_out {
                                 this.palette_error =
                                     Some("search timed out; refine the query".to_string());
                             }
                         }
-                        Err(error) => this.palette_error = Some(error.to_string()),
+                        Err(error) => this.palette_error = Some(error),
                     }
                     cx.notify();
                 });
@@ -158,22 +110,43 @@ impl CobDeckApp {
             return;
         }
 
-        let mut items = commands;
-        if !query.is_empty() {
-            if let Some(fs) = self.fs.as_ref() {
-                match fs.find(&query, 30) {
-                    Ok(hits) => {
-                        items.extend(hits.into_iter().map(|hit| PaletteItem::File {
-                            path: hit.path,
-                            line: None,
-                        }));
-                    }
-                    Err(error) => self.palette_error = Some(error.to_string()),
-                }
-            }
-        }
-        self.palette_results = items;
+        self.palette_results = commands;
         self.palette_busy = false;
+        if !query.is_empty()
+            && let Some(service) = self.files_service()
+        {
+            self.palette_generation += 1;
+            let generation = self.palette_generation;
+            self.palette_busy = true;
+            let rx = service.find_names(
+                query.clone(),
+                30,
+                Duration::from_secs(5),
+                self.settings.search.exclude.clone(),
+            );
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if this.palette_generation != generation {
+                        return;
+                    }
+                    this.palette_busy = false;
+                    match result {
+                        Ok(hits) => this.palette_results.extend(hits.into_iter().map(|hit| {
+                            PaletteItem::File {
+                                path: hit.path,
+                                line: None,
+                            }
+                        })),
+                        Err(error) => this.palette_error = Some(error),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         cx.notify();
     }
 

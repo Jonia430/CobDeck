@@ -517,6 +517,31 @@ impl LocalFs {
         expected_etag: Option<&str>,
         force: bool,
     ) -> Result<WriteResult, FsError> {
+        let bytes = encode_text(text, encoding, eol);
+        self.write_bytes_checked(
+            relative,
+            &bytes,
+            expected_etag,
+            force,
+            text.lines().count().max(1),
+        )
+    }
+
+    /// Write raw bytes (an upload or a binary copy). The caller decides
+    /// whether an existing target may be replaced; this path never decodes.
+    pub fn write_bytes(&self, relative: &str, bytes: &[u8]) -> Result<WriteResult, FsError> {
+        let line_count = bytes.iter().filter(|byte| **byte == b'\n').count() + 1;
+        self.write_bytes_checked(relative, bytes, None, false, line_count)
+    }
+
+    fn write_bytes_checked(
+        &self,
+        relative: &str,
+        bytes: &[u8],
+        expected_etag: Option<&str>,
+        force: bool,
+        line_count: usize,
+    ) -> Result<WriteResult, FsError> {
         let (path, target) = self.resolve_parent(relative)?;
         let existing = fs::symlink_metadata(&target).ok();
         if let Some(metadata) = existing.as_ref()
@@ -527,9 +552,9 @@ impl LocalFs {
         let current = if force || expected_etag.is_none() {
             None
         } else if let Some(metadata) = existing.as_ref() {
-            let bytes = fs::read(&target)?;
+            let current = fs::read(&target)?;
             Some((
-                make_etag(metadata, &bytes),
+                make_etag(metadata, &current),
                 metadata.modified().ok().and_then(to_secs).unwrap_or(0),
                 metadata.len(),
             ))
@@ -562,13 +587,12 @@ impl LocalFs {
             .parent()
             .ok_or_else(|| FsError::BadPath(path.clone()))?;
         let temp = parent.join(self.temp_file_name("tmp"));
-        let bytes = encode_text(text, encoding, eol);
         let result = (|| -> Result<(), FsError> {
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&temp)?;
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             // Make the bytes durable before the rename: a crash after this
             // point must not leave an empty file where the old one was.
             file.sync_all()?;
@@ -593,10 +617,10 @@ impl LocalFs {
 
         let metadata = fs::metadata(&target)?;
         Ok(WriteResult {
-            etag: make_etag(&metadata, &bytes),
+            etag: make_etag(&metadata, bytes),
             mtime: metadata.modified().ok().and_then(to_secs).unwrap_or(0),
             size: metadata.len(),
-            line_count: text.lines().count().max(1),
+            line_count,
         })
     }
 
@@ -2098,6 +2122,22 @@ mod tests {
                 "keep"
             );
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn raw_byte_writes_roundtrip_without_decoding() {
+        let root = temp_dir("write-bytes");
+        let fs = LocalFs::new(&root).unwrap();
+        let bytes = [0u8, 159, 146, 150, b'\n', 255];
+        fs.write_bytes("blob.bin", &bytes).unwrap();
+        assert_eq!(std::fs::read(root.join("blob.bin")).unwrap(), bytes);
+        assert_eq!(fs.stat("blob.bin").unwrap().size, Some(bytes.len() as u64));
+        // A second write replaces the target instead of appending, and leaves
+        // no temporary file behind.
+        fs.write_bytes("blob.bin", b"short").unwrap();
+        assert_eq!(std::fs::read(root.join("blob.bin")).unwrap(), b"short");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(root);
     }
 

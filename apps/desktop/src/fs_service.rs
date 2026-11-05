@@ -10,6 +10,7 @@
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use async_channel::Receiver;
 use cob_fs::DeleteOutcome;
@@ -17,6 +18,8 @@ use cob_fs::{
     Entry, EntryKind, FileContent, FsError, LineEnding, Listing, LocalFs, TextEncoding, WriteResult,
 };
 use cob_remote::{RemoteEntry, RemoteFs, RemoteFsError, RemoteKind, RemoteListing};
+use cob_search::SearchOptions;
+use cob_search::plan::{ParseCaps, SearchMode, SearchPlan, parse_grep_lines};
 
 use crate::runtime;
 
@@ -25,6 +28,150 @@ use crate::runtime;
 pub(super) enum FsReply<T> {
     Ready(Result<T, FsError>),
     Pending(Receiver<Result<T, FsError>>),
+}
+
+impl<T> FsReply<T> {
+    /// Await either an already-finished local result or a remote channel, so a
+    /// handler can be written once for both backends.
+    pub(super) async fn resolve(self) -> Result<T, FsError> {
+        match self {
+            Self::Ready(result) => result,
+            Self::Pending(receiver) => receiver.recv().await.unwrap_or_else(|_| {
+                Err(FsError::Io(
+                    "the file operation ended without a result".to_string(),
+                ))
+            }),
+        }
+    }
+
+    /// Take a local result without waiting. Callers that restore state at
+    /// startup are local-only and skip anything that would need SFTP.
+    pub(super) fn into_ready(self) -> Option<Result<T, FsError>> {
+        match self {
+            Self::Ready(result) => Some(result),
+            Self::Pending(_) => None,
+        }
+    }
+
+    /// Block until the backend answers. Tests use this to keep the two
+    /// backends on one code path without a GPUI context.
+    #[cfg(test)]
+    pub(super) fn resolve_blocking(self) -> Result<T, FsError> {
+        match self {
+            Self::Ready(result) => result,
+            Self::Pending(receiver) => receiver.recv_blocking().unwrap_or_else(|_| {
+                Err(FsError::Io(
+                    "the file operation ended without a result".to_string(),
+                ))
+            }),
+        }
+    }
+}
+
+/// One file-name match, shared by the local walker and the remote `find`
+/// prefix of a search.
+pub(super) struct ServiceFileName {
+    pub path: String,
+    pub name: String,
+}
+
+/// A workspace search normalized across the local walker and remote grep.
+pub(super) struct ServiceSearch {
+    pub names: Vec<ServiceFileName>,
+    pub hits: Vec<cob_search::SearchHit>,
+    pub truncated: bool,
+    pub timed_out: bool,
+}
+
+/// Everything needed to run one search, independent of the backend.
+pub(super) struct SearchRequest {
+    pub query: String,
+    pub options: SearchOptions,
+    pub mode: SearchMode,
+    /// File-name hits and their walk budget (local `Matches` only).
+    pub name_limit: usize,
+    pub name_timeout: Duration,
+    /// Extra excludes applied to the name walk.
+    pub excludes: Vec<String>,
+    /// Overall remote exec deadline.
+    pub timeout: Duration,
+}
+
+/// Which match a single replacement targets. Local results carry exact byte
+/// offsets; remote grep reports a line, so the first match on it is replaced.
+pub(super) enum ReplaceLocation {
+    Bytes { start: usize, end: usize },
+    Line(usize),
+}
+
+pub(super) struct ServiceUpdatedFile {
+    pub path: String,
+    pub text: String,
+    pub etag: String,
+    pub size: u64,
+}
+
+/// Result of a Replace All over either backend. `updated` carries the rewritten
+/// remote text so open remote tabs can follow it without another SFTP read.
+pub(super) struct ServiceReplace {
+    pub outcome: cob_search::ReplaceOutcome,
+    pub updated: Vec<ServiceUpdatedFile>,
+}
+
+/// Localized messages the backend cannot produce itself.
+pub(super) struct ReplaceMessages {
+    pub timed_out: String,
+    pub truncated: String,
+    pub too_large: String,
+}
+
+/// One file restored by Replace All undo.
+pub(super) struct ReplacementRestore {
+    pub path: String,
+    pub text: String,
+    pub encoding: TextEncoding,
+    pub eol: LineEnding,
+}
+
+/// How a move resolves a name that already exists in the target directory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MovePolicy {
+    Overwrite,
+    KeepBoth,
+}
+
+/// One paste/move request. `policy` is `None` while the UI first asks whether
+/// to overwrite; the backend reports `needs_confirmation` in that case.
+pub(super) struct PasteRequest {
+    pub paths: Vec<String>,
+    pub cut: bool,
+    pub target_dir: String,
+    pub policy: Option<MovePolicy>,
+    /// Localized "too many copies in the target folder".
+    pub too_many: String,
+}
+
+/// File operations recorded in the order they ran, so the UI's undo batch can
+/// replay them in reverse.
+pub(super) enum PasteUndo {
+    Trashed { path: String },
+    Moved { from: String, to: String },
+    Copied { path: String },
+}
+
+#[derive(Default)]
+pub(super) struct PasteOutcome {
+    pub destinations: Vec<String>,
+    pub source_dirs: Vec<String>,
+    pub renames: Vec<(String, String)>,
+    pub undo: Vec<PasteUndo>,
+    pub error: Option<String>,
+    pub needs_confirmation: bool,
+}
+
+enum Backup {
+    Remote(String),
+    Trash,
 }
 
 /// A file read normalized across backends.
@@ -52,6 +199,227 @@ impl FilesService {
             Self::Local(fs) => fs.root().display().to_string(),
             Self::Remote(fs) => fs.root().to_string(),
         }
+    }
+
+    /// Workspace root as a path. Only meaningful for the local backend; a
+    /// remote root is a POSIX string, so callers that need containment must
+    /// use [`Self::is_remote`] first.
+    pub(super) fn root_path(&self) -> PathBuf {
+        match self {
+            Self::Local(fs) => fs.root().to_path_buf(),
+            Self::Remote(fs) => PathBuf::from(fs.root()),
+        }
+    }
+
+    /// Whether an entry exists. Permission failures count as "not there",
+    /// matching the callers that only need to decide whether to ask the user.
+    pub(super) fn exists(&self, path: &str) -> FsReply<bool> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(Ok(fs.stat(path).is_ok())),
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let path = path.to_string();
+                pending(async move { fs.exists(&path).await })
+            }
+        }
+    }
+
+    /// Copy a file from outside the workspace into it (drag-and-drop upload).
+    /// The caller checks for an existing name first. The local backend streams
+    /// with `std::fs::copy`; SFTP has to read the bytes and write them.
+    pub(super) fn upload(&self, source: PathBuf, relative: String) -> FsReply<()> {
+        match self {
+            Self::Local(fs) => {
+                let target = fs.root().join(&relative);
+                FsReply::Ready(
+                    std::fs::copy(&source, &target)
+                        .map(|_| ())
+                        .map_err(|error| FsError::Io(error.to_string())),
+                )
+            }
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                pending(async move {
+                    let bytes = tokio::fs::read(&source)
+                        .await
+                        .map_err(|error| RemoteFsError::Sftp(error.to_string()))?;
+                    fs.write_file(&relative, &bytes).await
+                })
+            }
+        }
+    }
+
+    pub(super) fn copy(&self, from: &str, to: &str) -> FsReply<()> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(fs.copy(from, to)),
+            Self::Remote(fs) => {
+                let fs = fs.clone();
+                let from = from.to_string();
+                let to = to.to_string();
+                pending(async move { fs.copy(&from, &to).await })
+            }
+        }
+    }
+
+    /// Restore a local file from the system trash. The remote backend has no
+    /// recycle bin, so callers only use this after a local delete.
+    pub(super) fn restore_from_trash(&self, path: &str) -> FsReply<()> {
+        match self {
+            Self::Local(fs) => FsReply::Ready(fs.restore_from_trash(path)),
+            Self::Remote(_) => FsReply::Ready(Err(FsError::Io(
+                "the remote workspace has no recycle bin".to_string(),
+            ))),
+        }
+    }
+
+    /// Paste or move a set of paths into `target_dir` on this backend.
+    ///
+    /// Copies take a unique `name copy` destination. Moves ask first when a
+    /// name exists (`policy == None`); the overwrite strategy differs by
+    /// backend: local targets go to the recycle bin (undoable), remote targets
+    /// are renamed aside and removed after the move lands.
+    pub(super) fn paste(&self, request: PasteRequest) -> Receiver<Result<PasteOutcome, String>> {
+        let service = self.clone();
+        async_task(async move {
+            let PasteRequest {
+                paths,
+                cut,
+                target_dir,
+                policy,
+                too_many,
+            } = request;
+            let source_dirs = paths
+                .iter()
+                .filter(|path| !path.is_empty())
+                .map(|path| parent_of(path))
+                .collect::<std::collections::HashSet<_>>()
+                .into_iter()
+                .collect();
+            let mut outcome = PasteOutcome {
+                source_dirs,
+                ..PasteOutcome::default()
+            };
+            // A move that would replace a name asks before touching anything.
+            if cut && policy.is_none() {
+                for source in &paths {
+                    if source.is_empty() || parent_of(source) == target_dir {
+                        continue;
+                    }
+                    let destination = join_name(&target_dir, last_segment(source));
+                    if service
+                        .exists(&destination)
+                        .resolve()
+                        .await
+                        .map_err(|error| error.to_string())?
+                    {
+                        outcome.needs_confirmation = true;
+                        return Ok(outcome);
+                    }
+                }
+            }
+            let overwrite = cut && policy == Some(MovePolicy::Overwrite);
+            for source in &paths {
+                if source.is_empty() {
+                    continue;
+                }
+                if cut && parent_of(source) == target_dir {
+                    outcome.destinations.push(source.clone());
+                    continue;
+                }
+                let name = last_segment(source);
+                let destination = if overwrite {
+                    join_name(&target_dir, name)
+                } else {
+                    match unique_destination(&service, &target_dir, name).await? {
+                        Some(destination) => destination,
+                        None => {
+                            outcome.error = Some(format!("{too_many}: {name}"));
+                            break;
+                        }
+                    }
+                };
+                let mut backup = None;
+                if overwrite
+                    && service
+                        .exists(&destination)
+                        .resolve()
+                        .await
+                        .unwrap_or(false)
+                {
+                    if service.is_remote() {
+                        let backup_path = format!("{}.cobdeck-old-{}", destination, now_millis());
+                        if let Err(error) =
+                            service.rename(&destination, &backup_path).resolve().await
+                        {
+                            outcome.error = Some(error.to_string());
+                            break;
+                        }
+                        backup = Some(Backup::Remote(backup_path));
+                    } else {
+                        match service.delete(&destination, true, true).resolve().await {
+                            Ok(DeleteOutcome::Recycled) => backup = Some(Backup::Trash),
+                            Ok(DeleteOutcome::Permanent) => {}
+                            Err(error) => {
+                                outcome.error = Some(error.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+                let result = if cut {
+                    service.rename(source, &destination).resolve().await
+                } else {
+                    service.copy(source, &destination).resolve().await
+                };
+                match result {
+                    Ok(()) => {
+                        match backup {
+                            Some(Backup::Remote(path)) => {
+                                // The move landed; the old entry is no longer
+                                // needed. The remote side has no undo for it.
+                                let _ = service.delete(&path, true, false).resolve().await;
+                            }
+                            Some(Backup::Trash) => {
+                                // Reverse undo moves the source back first,
+                                // then restores the displaced target.
+                                outcome.undo.push(PasteUndo::Trashed {
+                                    path: destination.clone(),
+                                });
+                            }
+                            None => {}
+                        }
+                        if cut {
+                            outcome.renames.push((source.clone(), destination.clone()));
+                            outcome.undo.push(PasteUndo::Moved {
+                                from: source.clone(),
+                                to: destination.clone(),
+                            });
+                        } else {
+                            outcome.undo.push(PasteUndo::Copied {
+                                path: destination.clone(),
+                            });
+                        }
+                        outcome.destinations.push(destination);
+                    }
+                    Err(error) => {
+                        // Put a displaced target back instead of leaving the
+                        // operation half-done.
+                        match backup {
+                            Some(Backup::Remote(path)) => {
+                                let _ = service.rename(&path, &destination).resolve().await;
+                            }
+                            Some(Backup::Trash) => {
+                                let _ = service.restore_from_trash(&destination).resolve().await;
+                            }
+                            None => {}
+                        }
+                        outcome.error = Some(error.to_string());
+                        break;
+                    }
+                }
+            }
+            Ok(outcome)
+        })
     }
 
     /// Whether deleting through this backend can use the system trash.
@@ -211,6 +579,533 @@ impl FilesService {
             }
         }
     }
+
+    /// File-name matches for Quick Open and the FILES quick search. Remote
+    /// name search is covered by [`Self::search`] with [`SearchMode::Matches`];
+    /// the command palette only asks for names locally.
+    pub(super) fn find_names(
+        &self,
+        query: String,
+        limit: usize,
+        timeout: Duration,
+        excludes: Vec<String>,
+    ) -> Receiver<Result<Vec<ServiceFileName>, String>> {
+        match self {
+            Self::Local(fs) => {
+                let mut fs = fs.clone();
+                worker(move || {
+                    fs.set_excludes(excludes);
+                    fs.find_with_timeout(&query, limit, timeout)
+                        .map(|hits| {
+                            hits.into_iter()
+                                .map(|hit| ServiceFileName {
+                                    path: hit.path,
+                                    name: hit.name,
+                                })
+                                .collect()
+                        })
+                        .map_err(|error| error.to_string())
+                })
+            }
+            Self::Remote(_) => worker(|| Ok(Vec::new())),
+        }
+    }
+
+    /// Run one search. The local walker and remote grep are selected here so
+    /// the SEARCH panel and palette do not branch on the backend.
+    pub(super) fn search(&self, request: SearchRequest) -> Receiver<Result<ServiceSearch, String>> {
+        let SearchRequest {
+            query,
+            options,
+            mode,
+            name_limit,
+            name_timeout,
+            excludes,
+            timeout,
+        } = request;
+        match self {
+            Self::Local(fs) => {
+                let root = fs.root().to_path_buf();
+                worker(move || {
+                    let include_names = matches!(mode, SearchMode::Matches { .. });
+                    let names = if include_names {
+                        LocalFs::new(&root)
+                            .ok()
+                            .map(|mut fs| {
+                                fs.set_excludes(excludes);
+                                fs.find_with_timeout(&query, name_limit, name_timeout)
+                                    .unwrap_or_default()
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let names_truncated = include_names && names.len() >= name_limit;
+                    let response = cob_search::search(&root, &query, &options)
+                        .map_err(|error| error.to_string())?;
+                    Ok(ServiceSearch {
+                        names: names
+                            .into_iter()
+                            .map(|hit| ServiceFileName {
+                                path: hit.path,
+                                name: hit.name,
+                            })
+                            .collect(),
+                        hits: response.hits,
+                        truncated: response.truncated || names_truncated,
+                        timed_out: response.timed_out,
+                    })
+                })
+            }
+            Self::Remote(fs) => {
+                let remote = fs.clone();
+                async_task(async move {
+                    let plan = SearchPlan::new(options, mode);
+                    let command =
+                        plan.remote_command(remote.root(), &query, cob_session::posix_quote);
+                    let output = remote
+                        .control()
+                        .exec(&command, timeout, 1024 * 1024)
+                        .await
+                        .map_err(|error| format!("{error:#}"))?;
+                    let stdout = output.stdout_text();
+                    match mode {
+                        SearchMode::Matches { .. } => {
+                            let parsed = plan
+                                .parse_remote(&stdout, &query, ParseCaps::default())
+                                .ok_or_else(|| {
+                                let stderr = output.stderr_text();
+                                if stderr.trim().is_empty() {
+                                    "remote search failed".to_string()
+                                } else {
+                                    stderr.trim().to_string()
+                                }
+                            })?;
+                            Ok(ServiceSearch {
+                                names: parsed
+                                    .files
+                                    .into_iter()
+                                    .map(|hit| ServiceFileName {
+                                        path: hit.path,
+                                        name: hit.name,
+                                    })
+                                    .collect(),
+                                hits: parsed
+                                    .contents
+                                    .into_iter()
+                                    .map(remote_content_hit)
+                                    .collect(),
+                                truncated: parsed.truncated,
+                                timed_out: output.timed_out,
+                            })
+                        }
+                        SearchMode::Content { limit } | SearchMode::Files { limit } => {
+                            let hits = parse_grep_lines(&stdout, limit)
+                                .into_iter()
+                                .map(remote_content_hit)
+                                .collect();
+                            Ok(ServiceSearch {
+                                names: Vec::new(),
+                                hits,
+                                truncated: false,
+                                timed_out: output.timed_out,
+                            })
+                        }
+                    }
+                })
+            }
+        }
+    }
+
+    /// Replace one match and write the file back with its encoding, line
+    /// endings and etag preserved.
+    pub(super) fn replace_one(
+        &self,
+        path: String,
+        location: ReplaceLocation,
+        query: String,
+        replacement: String,
+        options: SearchOptions,
+    ) -> Receiver<Result<(), String>> {
+        let service = self.clone();
+        async_task(async move {
+            let file = service
+                .read_file(&path)
+                .resolve()
+                .await
+                .map_err(|error| error.to_string())?;
+            let updated = replace_in_file(
+                &file.content.text,
+                &location,
+                &query,
+                &replacement,
+                &options,
+            )?;
+            service
+                .write_file_encoded(
+                    &path,
+                    &updated,
+                    file.content.encoding,
+                    file.content.eol,
+                    Some(file.content.etag.as_str()),
+                    false,
+                )
+                .resolve()
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })
+    }
+
+    /// Replace every match below the workspace root.
+    pub(super) fn replace_all(
+        &self,
+        query: String,
+        replacement: String,
+        options: SearchOptions,
+        messages: ReplaceMessages,
+    ) -> Receiver<Result<ServiceReplace, String>> {
+        match self {
+            Self::Local(fs) => {
+                let root = fs.root().to_path_buf();
+                worker(move || {
+                    cob_search::replace_all(&root, &query, &replacement, &options)
+                        .map(|outcome| ServiceReplace {
+                            outcome,
+                            updated: Vec::new(),
+                        })
+                        .map_err(|error| error.to_string())
+                })
+            }
+            Self::Remote(fs) => {
+                let remote = fs.clone();
+                async_task(async move {
+                    let command =
+                        SearchPlan::new(options.clone(), SearchMode::Files { limit: 20_000 })
+                            .remote_command(remote.root(), &query, cob_session::posix_quote);
+                    let mut previous = Vec::new();
+                    let mut replacements = 0usize;
+                    let mut errors = Vec::new();
+                    let mut updated_files = Vec::new();
+                    let listing = match remote
+                        .control()
+                        .exec(&command, Duration::from_secs(30), 1024 * 1024)
+                        .await
+                    {
+                        Ok(output) => output,
+                        Err(error) => {
+                            errors.push(format!("{error:#}"));
+                            return Ok(ServiceReplace {
+                                outcome: cob_search::ReplaceOutcome {
+                                    errors,
+                                    ..cob_search::ReplaceOutcome::default()
+                                },
+                                updated: updated_files,
+                            });
+                        }
+                    };
+                    if listing.timed_out {
+                        errors.push(messages.timed_out.clone());
+                    }
+                    if listing.exit_status.is_some_and(|status| status != 0)
+                        && listing.stdout_text().trim().is_empty()
+                    {
+                        let error = listing.stderr_text();
+                        errors.push(if error.trim().is_empty() {
+                            "remote search failed".to_string()
+                        } else {
+                            error.trim().to_string()
+                        });
+                    }
+                    let mut listing_text = listing.stdout_text();
+                    if listing.truncated {
+                        // The output cap can cut the last path in half; process
+                        // only complete lines and tell the user the list is
+                        // partial.
+                        if let Some(index) = listing_text.rfind('\n') {
+                            listing_text.truncate(index + 1);
+                        } else {
+                            listing_text.clear();
+                        }
+                        errors.push(messages.truncated.clone());
+                    }
+                    let paths = cob_search::plan::parse_file_list(&listing_text);
+                    if paths.is_empty() {
+                        return Ok(ServiceReplace {
+                            outcome: cob_search::ReplaceOutcome {
+                                errors,
+                                ..cob_search::ReplaceOutcome::default()
+                            },
+                            updated: updated_files,
+                        });
+                    }
+                    let mut changed_paths = Vec::new();
+                    for path in &paths {
+                        let content = match remote.read_file(path).await {
+                            Ok(content) => content,
+                            Err(error) => {
+                                errors.push(format!("{path}: {error}"));
+                                continue;
+                            }
+                        };
+                        if content.truncated {
+                            // Writing the visible prefix back would truncate
+                            // the file permanently; skip it and report why.
+                            errors.push(format!("{path}: {}", messages.too_large));
+                            continue;
+                        }
+                        let (updated, count) = match cob_search::replace_all_in_text(
+                            &content.text,
+                            &query,
+                            &replacement,
+                            &options,
+                        ) {
+                            Ok(result) => result,
+                            Err(error) => {
+                                errors.push(format!("{path}: {error}"));
+                                continue;
+                            }
+                        };
+                        if count == 0 {
+                            continue;
+                        }
+                        match remote
+                            .write_file_encoded(
+                                path,
+                                &updated,
+                                content.encoding,
+                                content.eol,
+                                Some(content.etag.as_str()),
+                                false,
+                            )
+                            .await
+                        {
+                            Ok(etag) => {
+                                replacements += count;
+                                changed_paths.push(path.clone());
+                                updated_files.push(ServiceUpdatedFile {
+                                    path: path.clone(),
+                                    text: updated.clone(),
+                                    etag,
+                                    size: updated.len() as u64,
+                                });
+                                previous.push(cob_search::ReplacePrevious {
+                                    path: path.to_string(),
+                                    text: content.text,
+                                    encoding: content.encoding,
+                                    eol: content.eol,
+                                });
+                            }
+                            Err(error) => errors.push(format!("{path}: {error}")),
+                        }
+                    }
+                    Ok(ServiceReplace {
+                        outcome: cob_search::ReplaceOutcome {
+                            changed_paths,
+                            replacements,
+                            errors,
+                            previous,
+                            ..cob_search::ReplaceOutcome::default()
+                        },
+                        updated: updated_files,
+                    })
+                })
+            }
+        }
+    }
+
+    /// Undo a Replace All by writing the recorded originals back. Errors are
+    /// collected per path so one failure does not stop the rest.
+    pub(super) fn restore_replacements(
+        &self,
+        entries: Vec<ReplacementRestore>,
+    ) -> Receiver<Result<Vec<String>, String>> {
+        let service = self.clone();
+        async_task(async move {
+            let mut errors = Vec::new();
+            for entry in entries {
+                if let Err(error) = service
+                    .write_file_encoded(
+                        &entry.path,
+                        &entry.text,
+                        entry.encoding,
+                        entry.eol,
+                        None,
+                        true,
+                    )
+                    .resolve()
+                    .await
+                {
+                    errors.push(format!("{}: {error}", entry.path));
+                }
+            }
+            Ok(errors)
+        })
+    }
+}
+
+/// Run a blocking local operation off the UI thread.
+fn worker<T, E>(work: impl FnOnce() -> Result<T, E> + Send + 'static) -> Receiver<Result<T, E>>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(work());
+    });
+    rx
+}
+
+/// Run an asynchronous operation on the shared SSH runtime.
+fn async_task<T, E>(
+    future: impl Future<Output = Result<T, E>> + Send + 'static,
+) -> Receiver<Result<T, E>>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    let (tx, rx) = async_channel::bounded(1);
+    runtime::runtime().spawn(async move {
+        let _ = tx.send(future.await).await;
+    });
+    rx
+}
+
+fn parent_of(path: &str) -> String {
+    path.rsplit_once('/')
+        .map(|(parent, _)| parent.to_string())
+        .unwrap_or_default()
+}
+
+fn last_segment(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn join_name(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_string()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+fn now_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0)
+}
+
+fn split_name_extension(name: &str) -> (String, String) {
+    match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem.to_string(), extension.to_string()),
+        _ => (name.to_string(), String::new()),
+    }
+}
+
+fn copy_name(stem: &str, extension: &str, index: usize) -> String {
+    let suffix = if index == 1 {
+        " copy".to_string()
+    } else {
+        format!(" copy {index}")
+    };
+    if extension.is_empty() {
+        format!("{stem}{suffix}")
+    } else {
+        format!("{stem}{suffix}.{extension}")
+    }
+}
+
+/// First free `name`, `name copy`, `name copy 2`, … under `dir`. Probing the
+/// backend per candidate keeps local and remote naming identical; a target
+/// that cannot be named after 1000 copies yields `None`.
+async fn unique_destination(
+    service: &FilesService,
+    dir: &str,
+    name: &str,
+) -> Result<Option<String>, String> {
+    let candidate = join_name(dir, name);
+    if !service
+        .exists(&candidate)
+        .resolve()
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(Some(candidate));
+    }
+    let (stem, extension) = split_name_extension(name);
+    for index in 1..1000 {
+        let next = copy_name(&stem, &extension, index);
+        let candidate = join_name(dir, &next);
+        if !service
+            .exists(&candidate)
+            .resolve()
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+fn remote_content_hit(hit: cob_search::plan::RemoteContentHit) -> cob_search::SearchHit {
+    cob_search::SearchHit {
+        path: hit.path,
+        line: hit.line,
+        // grep reports line text only; the UI uses this for navigation.
+        column: 1,
+        preview: hit.preview,
+        match_start: 0,
+        match_len: 0,
+        start: 0,
+        end: 0,
+        context_before: Vec::new(),
+        context_after: Vec::new(),
+    }
+}
+
+/// Apply one replacement to a buffer. Shared by both backends so regex
+/// captures, preserve case and stale-match detection behave the same.
+fn replace_in_file(
+    text: &str,
+    location: &ReplaceLocation,
+    query: &str,
+    replacement: &str,
+    options: &SearchOptions,
+) -> Result<String, String> {
+    match location {
+        ReplaceLocation::Bytes { start, end } => {
+            cob_search::replace_at(text, *start, *end, query, replacement, options)
+                .map_err(|error| error.to_string())
+        }
+        ReplaceLocation::Line(line) => {
+            let line_index = line.saturating_sub(1);
+            let line_start = text
+                .split_inclusive('\n')
+                .take(line_index)
+                .map(str::len)
+                .sum::<usize>();
+            let line_end = text[line_start..]
+                .find('\n')
+                .map(|offset| line_start + offset)
+                .unwrap_or(text.len());
+            let line_text = &text[line_start..line_end];
+            let (start, end) = cob_search::find_first_match(line_text, query, options)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "the match moved; run the search again".to_string())?;
+            cob_search::replace_at(
+                text,
+                line_start + start,
+                line_start + end,
+                query,
+                replacement,
+                options,
+            )
+            .map_err(|error| error.to_string())
+        }
+    }
 }
 
 fn pending<T: Send + 'static>(
@@ -332,5 +1227,294 @@ mod tests {
         assert_eq!(remote_abs_path("/home/u/", "src"), "/home/u/src");
         assert_eq!(remote_abs_path("/", "etc"), "/etc");
         assert_eq!(remote_abs_path("/home/u", ""), "/home/u");
+    }
+
+    fn workspace(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "{}-fs-service-{}-{name}",
+            cob_brand::SLUG,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/alpha.rs"), "let alpha = 1;\nlet beta = 2;\n").unwrap();
+        std::fs::write(dir.join("readme.md"), "alpha beta\n").unwrap();
+        dir
+    }
+
+    fn service(dir: &Path) -> FilesService {
+        FilesService::Local(LocalFs::new(dir).unwrap())
+    }
+
+    fn options() -> SearchOptions {
+        SearchOptions {
+            limit: 0,
+            timeout_ms: 5_000,
+            ..SearchOptions::default()
+        }
+    }
+
+    #[test]
+    fn local_search_returns_names_and_content_through_one_call() {
+        let dir = workspace("search");
+        let result = service(&dir)
+            .search(SearchRequest {
+                query: "alpha".to_string(),
+                options: options(),
+                mode: SearchMode::Matches { limit: 50 },
+                name_limit: 40,
+                name_timeout: Duration::from_secs(2),
+                excludes: Vec::new(),
+                timeout: Duration::from_secs(1),
+            })
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        assert!(
+            result.names.iter().any(|hit| hit.path == "src/alpha.rs"),
+            "names: {:?}",
+            result
+                .names
+                .iter()
+                .map(|hit| hit.path.as_str())
+                .collect::<Vec<_>>()
+        );
+        let paths: Vec<&str> = result.hits.iter().map(|hit| hit.path.as_str()).collect();
+        assert!(paths.contains(&"src/alpha.rs"));
+        assert!(paths.contains(&"readme.md"));
+        assert!(result.hits.iter().all(|hit| hit.column > 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn line_replacements_touch_only_the_requested_line() {
+        let text = "one\ntwo two\nthree\n";
+        let updated =
+            replace_in_file(text, &ReplaceLocation::Line(2), "two", "TWO", &options()).unwrap();
+        assert_eq!(updated, "one\nTWO two\nthree\n");
+    }
+
+    #[test]
+    fn byte_replacements_reject_a_stale_range() {
+        let error = replace_in_file(
+            "one\ntwo\n",
+            &ReplaceLocation::Bytes { start: 0, end: 3 },
+            "two",
+            "x",
+            &options(),
+        )
+        .unwrap_err();
+        assert!(error.contains("the match moved"), "{error}");
+    }
+
+    #[test]
+    fn local_replace_one_and_restore_roundtrip() {
+        let dir = workspace("replace-one");
+        let service = service(&dir);
+        let original = service
+            .read_file("src/alpha.rs")
+            .resolve_blocking()
+            .unwrap();
+        service
+            .replace_one(
+                "src/alpha.rs".to_string(),
+                ReplaceLocation::Line(1),
+                "alpha".to_string(),
+                "omega".to_string(),
+                options(),
+            )
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        let changed = service
+            .read_file("src/alpha.rs")
+            .resolve_blocking()
+            .unwrap();
+        assert!(changed.content.text.contains("omega"));
+        service
+            .restore_replacements(vec![ReplacementRestore {
+                path: "src/alpha.rs".to_string(),
+                text: original.content.text.clone(),
+                encoding: original.content.encoding,
+                eol: original.content.eol,
+            }])
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        let restored = service
+            .read_file("src/alpha.rs")
+            .resolve_blocking()
+            .unwrap();
+        assert_eq!(restored.content.text, original.content.text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_copy_names_are_portable() {
+        assert_eq!(copy_name("main", "rs", 1), "main copy.rs");
+        assert_eq!(copy_name("main", "rs", 2), "main copy 2.rs");
+        assert_eq!(copy_name("src", "", 1), "src copy");
+        assert_eq!(
+            split_name_extension(".env"),
+            (".env".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn local_upload_copies_an_external_file_into_the_workspace() {
+        let dir = workspace("upload");
+        let source = std::env::temp_dir().join(format!(
+            "{}-fs-service-upload-source-{}.txt",
+            cob_brand::SLUG,
+            std::process::id()
+        ));
+        std::fs::write(&source, "uploaded").unwrap();
+        service(&dir)
+            .upload(source.clone(), "src/uploaded.txt".to_string())
+            .resolve_blocking()
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("src/uploaded.txt")).unwrap(),
+            "uploaded"
+        );
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_paste_uses_one_naming_rule_for_the_local_backend() {
+        let dir = workspace("paste-copy");
+        std::fs::create_dir_all(dir.join("dst")).unwrap();
+        let paste = || {
+            service(&dir)
+                .paste(PasteRequest {
+                    paths: vec!["readme.md".to_string()],
+                    cut: false,
+                    target_dir: "dst".to_string(),
+                    policy: None,
+                    too_many: "too many".to_string(),
+                })
+                .recv_blocking()
+                .unwrap()
+                .unwrap()
+        };
+        let first = paste();
+        assert_eq!(first.destinations, vec!["dst/readme.md".to_string()]);
+        assert!(matches!(first.undo[0], PasteUndo::Copied { .. }));
+        assert!(dir.join("readme.md").exists(), "a copy keeps the source");
+        let second = paste();
+        assert_eq!(
+            second.destinations,
+            vec!["dst/readme copy.md".to_string()],
+            "the second copy takes the incremental name"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_conflict_asks_before_touching_anything() {
+        let dir = workspace("paste-conflict");
+        std::fs::create_dir_all(dir.join("dst")).unwrap();
+        std::fs::write(dir.join("dst/readme.md"), "existing").unwrap();
+        let outcome = service(&dir)
+            .paste(PasteRequest {
+                paths: vec!["readme.md".to_string()],
+                cut: true,
+                target_dir: "dst".to_string(),
+                policy: None,
+                too_many: "too many".to_string(),
+            })
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        assert!(outcome.needs_confirmation);
+        assert!(outcome.destinations.is_empty());
+        assert!(dir.join("readme.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("dst/readme.md")).unwrap(),
+            "existing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_both_moves_to_an_incremental_name() {
+        let dir = workspace("paste-keep-both");
+        std::fs::create_dir_all(dir.join("dst")).unwrap();
+        std::fs::write(dir.join("dst/readme.md"), "existing").unwrap();
+        let outcome = service(&dir)
+            .paste(PasteRequest {
+                paths: vec!["readme.md".to_string()],
+                cut: true,
+                target_dir: "dst".to_string(),
+                policy: Some(MovePolicy::KeepBoth),
+                too_many: "too many".to_string(),
+            })
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.destinations, vec!["dst/readme copy.md".to_string()]);
+        assert!(!dir.join("readme.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("dst/readme.md")).unwrap(),
+            "existing"
+        );
+        assert!(matches!(
+            outcome.undo[0],
+            PasteUndo::Moved { ref from, ref to }
+                if from == "readme.md" && to == "dst/readme copy.md"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_replace_all_and_restore_roundtrip() {
+        let dir = workspace("replace-all");
+        let service = service(&dir);
+        let result = service
+            .replace_all(
+                "alpha".to_string(),
+                "omega".to_string(),
+                options(),
+                ReplaceMessages {
+                    timed_out: String::new(),
+                    truncated: String::new(),
+                    too_large: String::new(),
+                },
+            )
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.outcome.replacements, 2);
+        assert_eq!(result.outcome.changed_paths.len(), 2);
+        assert_eq!(result.updated.len(), 0);
+        service
+            .restore_replacements(
+                result
+                    .outcome
+                    .previous
+                    .into_iter()
+                    .map(|entry| ReplacementRestore {
+                        path: entry.path,
+                        text: entry.text,
+                        encoding: entry.encoding,
+                        eol: entry.eol,
+                    })
+                    .collect(),
+            )
+            .recv_blocking()
+            .unwrap()
+            .unwrap();
+        assert!(
+            std::fs::read_to_string(dir.join("src/alpha.rs"))
+                .unwrap()
+                .contains("alpha")
+        );
+        assert!(
+            std::fs::read_to_string(dir.join("readme.md"))
+                .unwrap()
+                .contains("alpha")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
