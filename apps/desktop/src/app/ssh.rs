@@ -50,7 +50,11 @@ impl CobDeckApp {
         self.show_ssh = true;
         self.editing_saved_ssh = None;
         self.ssh.error = None;
-        self.ssh.password.update(cx, |field, cx| field.clear(cx));
+        // A fresh form never starts with the secret revealed.
+        self.ssh.password.update(cx, |field, cx| {
+            field.clear(cx);
+            field.set_masked(true, cx);
+        });
         let host = self.ssh.host.clone();
         host.read(cx).focus(window);
         cx.notify();
@@ -558,6 +562,16 @@ impl CobDeckApp {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Keep the password field's reveal-eye tooltip in the current language.
+    /// The field is created once at startup, so a language switch has to push
+    /// the new text in; the eye itself lives inside the field.
+    pub(super) fn sync_ssh_secret_tooltip(&mut self, cx: &mut Context<Self>) {
+        let tooltip = self.tr("Show / hide password", "显示 / 隐藏密码");
+        self.ssh.password.update(cx, |field, cx| {
+            field.set_secret_tooltip(tooltip, cx);
+        });
     }
 
     pub(super) fn ssh_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {

@@ -13,10 +13,12 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler,
-    EntityInputHandler, FocusHandle, Font, Hsla, KeyDownEvent, MouseButton, Pixels, Point, Render,
-    ShapedLine, SharedString, TextRun, UTF16Selection, Window, canvas, div, fill, point, px, size,
+    EntityInputHandler, FocusHandle, Font, Hsla, KeyDownEvent, MouseButton, PathBuilder, Pixels,
+    Point, Render, ShapedLine, SharedString, TextRun, UTF16Selection, Window, canvas, div, fill,
+    point, px, size,
 };
 
+use super::tooltip::TextTooltip;
 use crate::theme;
 
 const MULTILINE_PADDING_X: f32 = 8.0;
@@ -24,6 +26,16 @@ const MULTILINE_PADDING_Y: f32 = 6.0;
 const MULTILINE_LINE_HEIGHT: f32 = 20.0;
 /// Single-line fields use `px_2`; text hit-testing needs the same inset.
 const SINGLE_LINE_PADDING_X: f32 = 8.0;
+/// Width a secret field reserves at its trailing edge for the reveal eye.
+const SECRET_EYE_SLOT: f32 = 30.0;
+/// Right inset of a secret field: the eye's slot plus the normal padding, so
+/// the caret and the bullets stop before the eye instead of running under it.
+const SECRET_EYE_INSET: f32 = SINGLE_LINE_PADDING_X + SECRET_EYE_SLOT;
+/// Painted size of the eye inside its hover pill.
+const SECRET_EYE_WIDTH: f32 = 18.0;
+const SECRET_EYE_HEIGHT: f32 = 12.0;
+/// Square hover pill around the eye; it is centred in `SECRET_EYE_SLOT`.
+const SECRET_EYE_PILL: f32 = 24.0;
 
 /// One step of the input's undo history.
 #[derive(Clone, Debug, PartialEq)]
@@ -120,6 +132,10 @@ pub struct TextField {
     value: String,
     placeholder: SharedString,
     masked: bool,
+    /// `Some` makes this a secret input: an eye is painted inside the trailing
+    /// edge and flips `masked`; the string is the eye's tooltip. Ordinary
+    /// inputs stay `None` and never reserve that space.
+    secret: Option<SharedString>,
     height: f32,
     focus: FocusHandle,
     /// Caret position as a byte offset into `value`, always on a char boundary.
@@ -163,6 +179,7 @@ impl TextField {
             value,
             placeholder: placeholder.into(),
             masked,
+            secret: None,
             height: 31.0,
             focus: cx.focus_handle(),
             caret,
@@ -254,6 +271,40 @@ impl TextField {
         self.marked_range = None;
         self.history = EditHistory::default();
         self.typing = false;
+        cx.notify();
+    }
+
+    /// Show or hide a masked value. Masking also selects the single-line
+    /// renderer, so the shaped line cache must be invalidated.
+    pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
+        if self.masked == masked {
+            return;
+        }
+        self.masked = masked;
+        self.touch();
+        cx.notify();
+    }
+
+    /// Make this a secret field: the reveal eye is painted inside the trailing
+    /// edge, so text and caret never run under it, and clicking it flips the
+    /// mask in place. `set_secret_tooltip` supplies its hover text afterwards,
+    /// because the widget itself is not localised.
+    pub fn secret(mut self) -> Self {
+        self.secret = Some("".into());
+        self
+    }
+
+    /// Refresh the reveal eye's tooltip, for a language change while the form
+    /// is alive. Ignored by ordinary (non-secret) fields.
+    pub fn set_secret_tooltip(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        if self.secret.is_none() {
+            return;
+        }
+        let text = text.into();
+        if self.secret.as_ref() == Some(&text) {
+            return;
+        }
+        self.secret = Some(text);
         cx.notify();
     }
 
@@ -1198,8 +1249,10 @@ impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Masked values keep the single-line renderer so the bullets never
         // wrap; compact inline editors stay single-line so their list row
-        // height does not change.
-        if self.multiline || (self.wrap && !self.masked) {
+        // height does not change. A secret field also stays single-line when
+        // revealed: the value must not reflow into wrapped lines, and the eye
+        // must not move between states.
+        if self.multiline || (self.wrap && !self.masked && self.secret.is_none()) {
             return self.render_multiline(window, cx);
         }
         let focused = self.focus.is_focused(window);
@@ -1295,11 +1348,22 @@ impl Render for TextField {
         let focus = self.focus.clone();
         let entity = cx.entity();
         let bounds_cell = self.bounds.clone();
+        let revealing = self.secret.is_some();
+        let eye = if revealing {
+            Some(self.secret_eye(cx))
+        } else {
+            None
+        };
 
         div()
             .relative()
             .h(px(self.height))
-            .px_2()
+            .pl(px(SINGLE_LINE_PADDING_X))
+            .pr(px(if revealing {
+                SECRET_EYE_INSET
+            } else {
+                SINGLE_LINE_PADDING_X
+            }))
             .flex()
             .items_center()
             .rounded_md()
@@ -1356,6 +1420,9 @@ impl Render for TextField {
             .child(
                 div()
                     .flex()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
                     .items_center()
                     .when(empty_value, |this| {
                         this.text_color(gpui::rgb(theme::faint()))
@@ -1378,8 +1445,110 @@ impl Render for TextField {
                 .left_0()
                 .size_full(),
             )
+            .children(eye)
             .into_any_element()
     }
+}
+
+impl TextField {
+    /// The reveal eye of a secret field, painted inside the trailing edge.
+    ///
+    /// It stops the field's own mouse-down from moving the caret, and flips the
+    /// mask here: the field already owns `masked`, so no caller has to keep a
+    /// sibling toggle in sync with it.
+    fn secret_eye(&self, cx: &mut Context<Self>) -> AnyElement {
+        let masked = self.masked;
+        let color = if masked {
+            theme::muted()
+        } else {
+            theme::accent()
+        };
+        let tooltip = self.secret.clone().unwrap_or_default();
+
+        let eye = canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| paint_reveal_eye(bounds, color, masked, window),
+        )
+        .w(px(SECRET_EYE_WIDTH))
+        .h(px(SECRET_EYE_HEIGHT));
+
+        div()
+            .absolute()
+            .right(px(0.0))
+            .top_0()
+            .bottom_0()
+            .w(px(SECRET_EYE_SLOT))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("text-field-secret-eye")
+                    .size(px(SECRET_EYE_PILL))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(gpui::rgb(theme::hover())))
+                    .tooltip(move |_window, cx| {
+                        cx.new(|_| TextTooltip {
+                            lines: vec![tooltip.to_string()],
+                        })
+                        .into()
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.set_masked(!this.masked, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(eye),
+            )
+            .into_any_element()
+    }
+}
+
+/// Paints the reveal eye into `bounds`.
+///
+/// The lids are two cubic curves closed into an almond, the pupil is a filled
+/// circle, and a slash marks the masked state. Vector paths rather than a
+/// glyph: an emoji eye ignores the theme colour, and an axis-aligned ellipse
+/// reads as a squashed lens instead of an eye.
+fn paint_reveal_eye(bounds: Bounds<Pixels>, color: u32, masked: bool, window: &mut Window) {
+    let origin = bounds.origin;
+    let w: f32 = bounds.size.width.into();
+    let h: f32 = bounds.size.height.into();
+    let left = point(origin.x + px(w * 0.09), origin.y + px(h * 0.5));
+    let right = point(origin.x + px(w * 0.91), origin.y + px(h * 0.5));
+    let top = origin.y + px(h * 0.117);
+    let bottom = origin.y + px(h * 0.883);
+    let ctrl_left = origin.x + px(w * 0.339);
+    let ctrl_right = origin.x + px(w * 0.661);
+
+    let mut lids = PathBuilder::stroke(px(1.2));
+    lids.move_to(left);
+    lids.cubic_bezier_to(right, point(ctrl_left, top), point(ctrl_right, top));
+    lids.cubic_bezier_to(left, point(ctrl_right, bottom), point(ctrl_left, bottom));
+    lids.close();
+    if masked {
+        lids.move_to(point(origin.x + px(w * 0.21), origin.y + px(h * 0.87)));
+        lids.line_to(point(origin.x + px(w * 0.79), origin.y + px(h * 0.13)));
+    }
+    if let Ok(path) = lids.build() {
+        window.paint_path(path, gpui::rgb(color));
+    }
+
+    let radius = h * 0.15;
+    let pupil = Bounds::new(
+        point(
+            origin.x + px(w * 0.5 - radius),
+            origin.y + px(h * 0.5 - radius),
+        ),
+        size(px(radius * 2.0), px(radius * 2.0)),
+    );
+    window.paint_quad(fill(pupil, gpui::rgb(color)).corner_radii(px(radius)));
 }
 
 #[cfg(test)]

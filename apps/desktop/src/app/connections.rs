@@ -386,8 +386,12 @@ impl CobDeckApp {
         // after the user dismissed the form.
         self.ssh.generation = self.ssh.generation.wrapping_add(1);
         self.ssh.busy = false;
-        // Keep the password out of the form after the dialog is gone.
-        self.ssh.password.update(cx, |field, cx| field.clear(cx));
+        // Keep the password out of the form after the dialog is gone, and
+        // start the next visit masked.
+        self.ssh.password.update(cx, |field, cx| {
+            field.clear(cx);
+            field.set_masked(true, cx);
+        });
     }
 
     /// Decrypt the saved password/passphrase for the current form values when

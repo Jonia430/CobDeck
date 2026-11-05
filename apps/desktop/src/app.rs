@@ -90,6 +90,7 @@ use crate::storage;
 use crate::theme;
 use crate::ui::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::ui::text_field::TextField;
+use crate::ui::tooltip::TextTooltip;
 
 const TITLEBAR_HEIGHT: f32 = 30.0;
 const TITLEBAR_NAV_BUTTON: f32 = 30.0;
@@ -980,29 +981,6 @@ struct FileBadge {
     tooltip: Option<String>,
 }
 
-/// Minimal multi-line text tooltip for decorations.
-struct TextTooltip {
-    lines: Vec<String>,
-}
-
-impl Render for TextTooltip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .max_w(px(420.0))
-            .bg(rgba(theme::panel_alt()))
-            .border_1()
-            .border_color(rgba(theme::border_strong()))
-            .text_xs()
-            .text_color(rgba(theme::text_secondary()))
-            .children(self.lines.iter().cloned().map(|line| div().child(line)))
-    }
-}
-
 /// Inputs of [`CobDeckApp::build_file_rows`] that are not part of
 /// `ExplorerState`. Two edits with the same placement produce the same rows,
 /// so the text field entity itself is deliberately not part of the key.
@@ -1664,11 +1642,15 @@ impl CobDeckApp {
             tools.set_theme(settings.shell_prompt);
         }
 
+        // The reveal eye's tooltip is localised, but the field is created
+        // before the app exists; `sync_ssh_secret_tooltip` fills it in below
+        // and the language buttons refresh it.
         let ssh = SshForm {
             host: cx.new(|cx| TextField::new("", "hostname or IP", false, cx)),
             port: cx.new(|cx| TextField::new("22", "22", false, cx)),
             user: cx.new(|cx| TextField::new(default_user(), "user", false, cx)),
-            password: cx.new(|cx| TextField::new("", "password or key passphrase", true, cx)),
+            password: cx
+                .new(|cx| TextField::new("", "password or key passphrase", true, cx).secret()),
             key_path: cx.new(|cx| TextField::new("", "~/.ssh/id_ed25519", false, cx)),
             use_key: false,
             use_agent: false,
@@ -1917,6 +1899,7 @@ impl CobDeckApp {
         } else {
             app.initialize_local_session(window, cx);
         }
+        app.sync_ssh_secret_tooltip(cx);
         // The window's close button asks before dropping every session. A
         // second close while the dialog is open means "yes".
         let view = cx.entity().downgrade();

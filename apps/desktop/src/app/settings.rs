@@ -553,6 +553,7 @@ impl CobDeckApp {
                                         cx.listener(|this, _event, _window, cx| {
                                             this.settings.language = Language::En;
                                             this.theme_menu_open = false;
+                                            this.sync_ssh_secret_tooltip(cx);
                                             this.save_settings();
                                             cx.notify();
                                         }),
@@ -563,6 +564,7 @@ impl CobDeckApp {
                                         cx.listener(|this, _event, _window, cx| {
                                             this.settings.language = Language::Zh;
                                             this.theme_menu_open = false;
+                                            this.sync_ssh_secret_tooltip(cx);
                                             this.save_settings();
                                             cx.notify();
                                         }),
