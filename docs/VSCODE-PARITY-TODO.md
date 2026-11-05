@@ -79,6 +79,7 @@
   - `crates/cob-ssh/tests/remote_probe_e2e.rs` 全通过：空基线为 `Snapshot(None)`，临时改名的 `claude` 进程被 `Direct` 归属（pid 与名称正确），退出后徽标清除，临时文件由测试自己删除。
   - 新增 opt-in 的 `cobdeck::fs_service::remote_e2e`：在真实主机 `/tmp` 下建临时工作区，依次跑 create/write/read、Quick Open 名称搜索、`grep -n` 内容搜索、Replace All、上传、下载、复制、移动、递归删除，全部通过（本机与远端两边都清理）。命令与环境变量见 `CLAUDE.md` 的 Tests 段。
   - 验证中发现并修复一个真实缺陷：远程窗口的 **`Ctrl+P` 文件名搜索永远为空**——`FilesService::find_names` 的远程分支直接返回空表（注释也写着“只服务本地”），而命令面板不加 `?` 时只走这条路。现在远程复用 Matches 计划的 `find` 列表并返回按相关度排序的名字，回归由 `remote_e2e` 的 `find_names` 断言覆盖。
+  - **待测**：远程窗口的 GUI 冒烟（点 ⇄ SSH → 登录表单 → 远程窗口 → FILES 粘贴/上传、SEARCH 替换、编辑器保存）尚未做；本次只验证到 SSH/探测层与服务层。窗口自动化在本机受中文 IME 干扰（`scripts\ui.ps1 -Action type` 的 ASCII 会被候选字替换），且表单还需要真实点击与“Trust a new host key”复选框，建议人工跑一遍或先关 IME 再扩 `smoke.ps1`。
 
 ## 2026-11-01 已完成
 
