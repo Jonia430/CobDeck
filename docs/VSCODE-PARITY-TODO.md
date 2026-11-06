@@ -335,9 +335,10 @@
 
 ## 2026-11-06 已完成：LIMITATIONS 第一批（远程搜索上下文 / 远程 `.gitignore` / 剪贴板剪切）
 
-从 [LIMITATIONS.md](LIMITATIONS.md) 挑出可改、可测、不依赖真机的三项先修；终端 scrollback 搜索仍待单独设计（要改 `cob-term` 搜索 API + session 请求/响应，按终端契约单独排）。
+从 [LIMITATIONS.md](LIMITATIONS.md) 挑出可改、可测、不依赖真机的条目修复。
 
+- [x] 终端搜索覆盖 scrollback：`cob_term::Terminal::search` 在 actor 线程扫描 history + 可视屏幕，返回 `SearchMatch { line, start_col, end_col }`（grid 坐标，宽字符按首列）；`SessionHandle::search` 走 `Command::Search`，结果放在 handle 的 `SearchSnapshot` 里，`SessionEvent::Search` 只做唤醒；`TerminalView` 把 grid 行按 frame 的 `display_offset` 换算成可视区 Selection，跳转时自动滚动（已在视口内则不动），输出滚动导致行号失效时最多每 250 ms 重新扫描一次。测试：`search_reaches_scrollback_and_reports_columns`、`search_columns_skip_wide_character_spacers`、`search_caps_results_and_ignores_an_empty_query`、`scrollback_search_runs_on_the_actor_and_reports_history_lines`、`a_search_match_maps_through_the_scroll_offset`、`a_search_match_scrolls_into_view_only_when_needed`；
 - [x] 远程搜索 context lines：`SearchPlan` 仅在 SEARCH 面板的 Matches 模式加 `grep -C n`（n = `context_lines`，上限 20，与本地一致）；解析 `./path-line-text` 上下文行和 `--` 分组，两个命中之间的上下文同时归属两者的 before/after，与本地 walker 一致；`RemoteContentHit` 增加前后上下文，经 `remote_content_hit` 进入 `SearchHit`。测试：`remote_matches_request_and_attach_context_lines`、`context_and_separator_lines_are_not_hits`；
 - [x] 远程 FILES 应用 `.gitignore`：`RemoteFs::list` 读取工作区根到当前目录链上的每个 `.gitignore` 与根 `.git/info/exclude`，按各自目录相对匹配，深层文件覆盖浅层，`!` 白名单生效；设置里的 exclude 仍优先，内置依赖目录过滤不变。每次列目录都通过 SFTP 取（不缓存，关注正确性）；远程**搜索**仍不读 `.gitignore`。测试：`gitignore_rules_match_relative_to_their_directory`、`a_deeper_gitignore_can_whitelist_what_a_parent_ignored`；
 - [x] 剪贴板剪切到资源管理器：本地 FILES 的 `Ctrl+X` 与右键 Cut 现在除 `CF_HDROP` 外写入私有格式 `Preferred DropEffect = DROPEFFECT_MOVE`，从资源管理器/桌面粘贴时移动文件；复制路径不变，SSH 远程路径仍只在应用内。手动验收：`cargo test -p cobdeck system_clipboard -- --ignored`（会替换系统剪贴板）；
-- [x] 验证：`cargo test -p cob-search` 25 通过、`cargo test -p cob-remote` 8 通过、`cargo test -p cobdeck` 189 通过、`cargo fmt --all -- --check` 通过。
+- [x] 验证：`cargo test -p cob-term` 32 通过、`cargo test -p cob-session --lib` 40 通过、`cargo test -p cob-search` 25 通过、`cargo test -p cob-remote` 8 通过、`cargo test -p cobdeck` 188 通过、`cargo fmt --all -- --check` 通过。

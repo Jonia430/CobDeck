@@ -20,6 +20,17 @@ use alacritty_terminal::vte::ansi::{CursorShape as AnsiCursorShape, Processor, R
 use crate::color::{Palette, Rgb};
 use crate::frame::{Cursor, CursorShape, Frame, FrameCell, Modes, Style};
 
+/// One case-insensitive occurrence found by [`Terminal::search`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchMatch {
+    /// Grid line: negative values are scrollback history, `0..` the screen.
+    pub line: i32,
+    /// First column of the match.
+    pub start_col: usize,
+    /// Last column of the match (inclusive).
+    pub end_col: usize,
+}
+
 /// Bytes and side effects produced by feeding data.
 #[derive(Default)]
 pub struct TerminalOutput {
@@ -412,6 +423,91 @@ impl Terminal {
         lines
     }
 
+    /// Case-insensitive search across scrollback and the live screen.
+    ///
+    /// Matching is per line: a query never spans a line break. Columns are
+    /// grid columns; a wide character occupies its leading column only, which
+    /// is exactly how a selection is painted. Results come back oldest first
+    /// and stop at `limit`, so a pathological query cannot allocate an
+    /// unbounded result set on the session thread.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<SearchMatch> {
+        if query.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let needle: String = query.chars().flat_map(char::to_lowercase).collect();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let grid = self.term.grid();
+        let history = grid.history_size() as i32;
+        let rows = grid.screen_lines() as i32;
+        let mut matches = Vec::new();
+        for line in -history..rows {
+            if matches.len() >= limit {
+                break;
+            }
+            let (text, columns) = self.searchable_line(Line(line));
+            let mut offset = 0;
+            while offset + needle.len() <= text.len() {
+                let Some(found) = text[offset..].find(&needle) else {
+                    break;
+                };
+                let start = offset + found;
+                let end = start + needle.len();
+                let start_char = text[..start].chars().count();
+                let end_char = text[..end].chars().count();
+                let (Some(&start_col), Some(&end_col)) = (
+                    columns.get(start_char),
+                    columns.get(end_char.saturating_sub(1)),
+                ) else {
+                    break;
+                };
+                matches.push(SearchMatch {
+                    line,
+                    start_col,
+                    end_col,
+                });
+                if matches.len() >= limit {
+                    break;
+                }
+                offset = end;
+            }
+        }
+        matches
+    }
+
+    /// Case-folded text of one grid line plus the column of every lowercased
+    /// character. Spacer cells (the right half of a wide character) are
+    /// skipped, and zero-width characters stay attached to their cell column.
+    fn searchable_line(&self, line: Line) -> (String, Vec<usize>) {
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let mut text = String::new();
+        let mut columns = Vec::new();
+        for col in 0..cols {
+            let cell = &grid[line][Column(col)];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let mut push = |ch: char| {
+                for lower in ch.to_lowercase() {
+                    text.push(lower);
+                    columns.push(col);
+                }
+            };
+            push(cell.c);
+            if let Some(zero_width) = cell.zerowidth() {
+                for ch in zero_width {
+                    push(*ch);
+                }
+            }
+        }
+        (text, columns)
+    }
+
     /// Full scrollback as plain text. Used by tests, search and diagnostics.
     pub fn dump(&self) -> String {
         let grid = self.term.grid();
@@ -532,6 +628,47 @@ mod tests {
         assert_eq!(term.scroll_display_offset(), 1);
         term.scroll_to_bottom();
         assert_eq!(term.scroll_display_offset(), 0);
+    }
+
+    #[test]
+    fn search_reaches_scrollback_and_reports_columns() {
+        let mut term = Terminal::new(20, 3, 100);
+        term.feed(b"alpha needle\r\n");
+        for _ in 0..6 {
+            term.feed(b"filler\r\n");
+        }
+        term.feed(b"beta NEEDLE\r\n");
+        let matches = term.search("needle", 10);
+        assert_eq!(matches.len(), 2);
+        // The first hit has already scrolled into history.
+        assert!(matches[0].line < 0, "{matches:?}");
+        assert_eq!(matches[0].start_col, 6);
+        assert_eq!(matches[0].end_col, 11);
+        // Matching is case-insensitive.
+        assert_eq!(matches[1].start_col, 5);
+        assert_eq!(matches[1].end_col, 10);
+    }
+
+    #[test]
+    fn search_columns_skip_wide_character_spacers() {
+        let mut term = Terminal::new(10, 2, 10);
+        term.feed("中文needle".as_bytes());
+        let matches = term.search("needle", 10);
+        assert_eq!(matches.len(), 1);
+        // Two double-width glyphs occupy columns 0..4.
+        assert_eq!(matches[0].start_col, 4);
+        assert_eq!(matches[0].end_col, 9);
+    }
+
+    #[test]
+    fn search_caps_results_and_ignores_an_empty_query() {
+        let mut term = Terminal::new(20, 4, 100);
+        for _ in 0..20 {
+            term.feed(b"hit\r\n");
+        }
+        assert_eq!(term.search("hit", 5).len(), 5);
+        assert!(term.search("", 5).is_empty());
+        assert!(term.search("hit", 0).is_empty());
     }
 
     #[test]

@@ -5,7 +5,9 @@ use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use cob_session::{SessionEvent, SessionHandle};
-use cob_term::{Frame, Key, Modifiers, MouseKind, Palette, encode_key, encode_mouse, encode_paste};
+use cob_term::{
+    Frame, Key, Modifiers, MouseKind, Palette, SearchMatch, encode_key, encode_mouse, encode_paste,
+};
 use gpui::prelude::*;
 use gpui::{
     Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, Entity, EntityInputHandler,
@@ -18,6 +20,11 @@ use cob_agent::{AgentRef, SessionStatus};
 
 static LINK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://[^\s<>()\[\]{}"']+"#).expect("url regex"));
+
+/// Upper bound on scrollback matches; the session actor allocates the result.
+const SEARCH_MATCH_LIMIT: usize = 2000;
+/// Minimum spacing between scrollback rescans while output streams.
+const SEARCH_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
 use crate::theme;
 use crate::ui::terminal::{Selection, TerminalElement, grid_size, metrics};
@@ -89,8 +96,17 @@ pub struct TerminalView {
     painted_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     search_open: bool,
     search_query: String,
-    search_matches: Vec<Selection>,
+    /// Matches in grid coordinates (negative lines are scrollback), because a
+    /// search spans history the viewport does not show.
+    search_matches: Vec<SearchMatch>,
     search_index: usize,
+    /// Terminal generation the matches were computed against. Output moves
+    /// history line indices, so a stale snapshot is refreshed in the
+    /// background instead of being trusted.
+    search_generation: u64,
+    /// When the last search request was sent; bounded so a streaming command
+    /// cannot re-run the whole scrollback scan every frame.
+    search_requested: std::time::Instant,
     ime_composing: bool,
     /// Ctrl+F search input; `Some` while the box is open. It keeps its own
     /// focus handle, so clicking the terminal returns typing to the shell
@@ -128,6 +144,9 @@ impl TerminalView {
                 let result = this.update(cx, |this, cx| {
                     if let Some(frame) = frame {
                         this.frame = Some(frame);
+                        // Output shifts scrollback line numbers; refresh an
+                        // open search so its matches and count stay honest.
+                        this.refresh_search_if_stale();
                     }
                     cx.notify();
                 });
@@ -158,6 +177,10 @@ impl TerminalView {
                                 this.meta_key = Some(key);
                                 cx.emit(TerminalViewEvent::MetaChanged);
                             }
+                        }
+                        SessionEvent::Search => {
+                            let snapshot = this.session.search_results();
+                            this.apply_search_results(snapshot);
                         }
                         SessionEvent::Bell => {
                             this.bell_until = Some(
@@ -210,6 +233,8 @@ impl TerminalView {
             search_query: String::new(),
             search_matches: Vec::new(),
             search_index: 0,
+            search_generation: 0,
+            search_requested: std::time::Instant::now(),
             ime_composing: false,
             search_field: None,
             search_placeholder: search_placeholder.into(),
@@ -527,6 +552,7 @@ impl TerminalView {
         self.search_query.clear();
         self.search_matches.clear();
         self.search_index = 0;
+        self.search_generation = 0;
         self.selection = None;
         cx.notify();
     }
@@ -546,6 +572,7 @@ impl TerminalView {
         self.search_query.clear();
         self.search_matches.clear();
         self.search_index = 0;
+        self.search_generation = 0;
         self.selection = None;
         if let Ok(mut bounds) = self.search_bounds.lock() {
             *bounds = None;
@@ -561,36 +588,71 @@ impl TerminalView {
             .is_some_and(|field| field.read(cx).is_focused(window))
     }
 
+    /// Search runs on the session actor because only it owns the scrollback.
     fn update_search(&mut self) {
         self.search_matches.clear();
         self.search_index = 0;
+        self.search_generation = 0;
+        self.selection = None;
         if self.search_query.is_empty() {
-            self.selection = None;
+            return;
+        }
+        self.request_search();
+    }
+
+    fn request_search(&mut self) {
+        self.search_requested = std::time::Instant::now();
+        self.session
+            .search(self.search_query.clone(), SEARCH_MATCH_LIMIT);
+    }
+
+    /// Re-run an open search when output moved the grid. Throttled: the actor
+    /// scans the whole scrollback, and a streaming command must not turn that
+    /// into a per-frame cost.
+    fn refresh_search_if_stale(&mut self) {
+        if !self.search_open || self.search_query.is_empty() {
             return;
         }
         let Some(frame) = self.frame.as_ref() else {
             return;
         };
-        // The lowercased text is built one character at a time so every byte can
-        // be mapped back to the grid column it came from. Byte offsets in a
-        // whole-string `to_lowercase()` do not line up with the original (and
-        // advancing by a character count would step into the middle of a
-        // multi-byte character, which panics on the next slice).
-        let needle: String = self
-            .search_query
-            .chars()
-            .flat_map(char::to_lowercase)
-            .collect();
-        if needle.is_empty() {
+        if frame.generation == self.search_generation
+            || self.search_requested.elapsed() < SEARCH_REFRESH_INTERVAL
+        {
+            return;
+        }
+        self.request_search();
+    }
+
+    fn apply_search_results(&mut self, snapshot: cob_session::SearchSnapshot) {
+        if !self.search_open || snapshot.query != self.search_query {
+            return;
+        }
+        self.search_matches = snapshot.matches;
+        self.search_generation = snapshot.generation;
+        if self.search_matches.is_empty() {
+            self.search_index = 0;
             self.selection = None;
             return;
         }
-        self.search_matches = search_matches_in_frame(frame, &needle);
-        if self.search_matches.is_empty() {
-            self.selection = None;
-        } else {
-            self.selection = Some(self.search_matches[0]);
+        self.search_index = self.search_index.min(self.search_matches.len() - 1);
+        self.focus_search_match(self.search_index);
+    }
+
+    /// Scroll the match into view (if needed) and make it the painted
+    /// selection. Grid lines are converted with the frame's display offset.
+    fn focus_search_match(&mut self, index: usize) {
+        let Some(hit) = self.search_matches.get(index).copied() else {
+            return;
+        };
+        let Some(frame) = self.frame.clone() else {
+            return;
+        };
+        let offset = match_scroll_offset(&frame, hit);
+        if offset != frame.display_offset as usize {
+            self.session.scroll_to(offset);
         }
+        self.selection = selection_for_line(hit, offset, frame.rows as usize);
     }
 
     fn step_search(&mut self, forward: bool) {
@@ -603,7 +665,7 @@ impl TerminalView {
             self.search_index =
                 (self.search_index + self.search_matches.len() - 1) % self.search_matches.len();
         }
-        self.selection = Some(self.search_matches[self.search_index]);
+        self.focus_search_match(self.search_index);
     }
 
     /// Cell under the pointer plus which half of it was hit. The half matters
@@ -1555,68 +1617,29 @@ fn copyable_selection_text(frame: &Frame, selection: Option<Selection>) -> Optio
     (!text.is_empty()).then_some(text)
 }
 
-/// Case-folded text of one row plus the grid column of every produced
-/// character. Spacer cells (the right half of a wide character) are skipped,
-/// and zero-width characters stay attached to their cell's column.
-fn row_search_text(frame: &Frame, row: usize) -> (String, Vec<usize>) {
-    let mut text = String::new();
-    let mut columns = Vec::new();
-    if row >= frame.rows as usize {
-        return (text, columns);
-    }
-    for col in 0..frame.cols as usize {
-        let Some(cell) = frame.cell(row, col) else {
-            break;
-        };
-        if cell.spacer {
-            continue;
-        }
-        let mut push = |ch: char| {
-            for lower in ch.to_lowercase() {
-                text.push(lower);
-                columns.push(col);
-            }
-        };
-        push(cell.ch);
-        for ch in cell.zero.iter().take(cell.zero_len as usize) {
-            push(*ch);
-        }
-    }
-    (text, columns)
+/// Viewport coordinates of a scrollback match for the given display offset,
+/// or `None` when the line is outside the painted viewport.
+fn selection_for_line(hit: SearchMatch, offset: usize, rows: usize) -> Option<Selection> {
+    let row = hit.line + offset as i32;
+    (row >= 0 && (row as usize) < rows).then(|| Selection {
+        start: (row as usize, hit.start_col),
+        end: (row as usize, hit.end_col),
+    })
 }
 
-/// Every occurrence of `needle` (already lowercased) in the frame, in grid
-/// coordinates. Matching is per row: a search never spans a line break.
-fn search_matches_in_frame(frame: &Frame, needle: &str) -> Vec<Selection> {
-    let mut matches = Vec::new();
-    if needle.is_empty() {
-        return matches;
+/// Display offset that makes a match visible. A line already in view keeps the
+/// current offset (no surprise jump); a history line gets a third of the
+/// viewport as context above it.
+fn match_scroll_offset(frame: &Frame, hit: SearchMatch) -> usize {
+    let rows = frame.rows as i32;
+    let row = hit.line + frame.display_offset as i32;
+    if row >= 0 && row < rows {
+        return frame.display_offset as usize;
     }
-    for row in 0..frame.rows as usize {
-        let (lower, columns) = row_search_text(frame, row);
-        let mut offset = 0;
-        while offset + needle.len() <= lower.len() {
-            let Some(found) = lower[offset..].find(needle) else {
-                break;
-            };
-            let start = offset + found;
-            let end = start + needle.len();
-            let start_char = lower[..start].chars().count();
-            let end_char = lower[..end].chars().count();
-            let (Some(&start_col), Some(&end_col)) = (
-                columns.get(start_char),
-                columns.get(end_char.saturating_sub(1)),
-            ) else {
-                break;
-            };
-            matches.push(Selection {
-                start: (row, start_col),
-                end: (row, end_col),
-            });
-            offset = end;
-        }
+    if hit.line >= 0 {
+        return 0;
     }
-    matches
+    ((-hit.line - rows.max(1) / 3).max(0) as usize).min(frame.history_size as usize)
 }
 
 fn selected_text(frame: &Frame, selection: Selection) -> Option<String> {
@@ -1907,80 +1930,48 @@ mod tests {
     }
 
     #[test]
-    fn searching_non_ascii_text_does_not_panic() {
-        let frame = frame_with(&["下载 中文 文件"]);
-        let needle: String = "中".chars().flat_map(char::to_lowercase).collect();
-        let matches = search_matches_in_frame(&frame, &needle);
+    fn a_search_match_maps_through_the_scroll_offset() {
+        let hit = SearchMatch {
+            line: -2,
+            start_col: 4,
+            end_col: 6,
+        };
         assert_eq!(
-            matches,
-            vec![Selection {
-                start: (0, 3),
-                end: (0, 3),
-            }]
+            selection_for_line(hit, 5, 10),
+            Some(Selection {
+                start: (3, 4),
+                end: (3, 6),
+            })
         );
-
-        // Two hits in one row, and the byte offset after the first one is a
-        // character boundary.
-        let frame = frame_with(&["中文中文"]);
-        let needle: String = "中文".chars().flat_map(char::to_lowercase).collect();
-        assert_eq!(
-            search_matches_in_frame(&frame, &needle),
-            vec![
-                Selection {
-                    start: (0, 0),
-                    end: (0, 1),
-                },
-                Selection {
-                    start: (0, 2),
-                    end: (0, 3),
-                },
-            ]
-        );
+        // Outside the painted viewport.
+        assert_eq!(selection_for_line(hit, 0, 10), None);
     }
 
     #[test]
-    fn search_columns_skip_wide_character_spacers() {
-        let mut frame = Frame::empty(20, 1);
-        frame.cells[0].ch = 'a';
-        frame.cells[1].ch = '中';
-        frame.cells[1].wide = true;
-        frame.cells[2].spacer = true;
-        frame.cells[3].ch = '文';
-        frame.cells[3].wide = true;
-        frame.cells[4].spacer = true;
-        frame.cells[5].ch = 'a';
-        let needle: String = "a".chars().flat_map(char::to_lowercase).collect();
-        assert_eq!(
-            search_matches_in_frame(&frame, &needle),
-            vec![
-                Selection {
-                    start: (0, 0),
-                    end: (0, 0),
-                },
-                Selection {
-                    start: (0, 5),
-                    end: (0, 5),
-                },
-            ]
-        );
-    }
+    fn a_search_match_scrolls_into_view_only_when_needed() {
+        let mut frame = Frame::empty(20, 4);
+        frame.history_size = 100;
+        frame.display_offset = 0;
 
-    #[test]
-    fn search_is_case_insensitive_and_ascii_safe() {
-        let frame = frame_with(&["Hello HELLO"]);
-        assert_eq!(
-            search_matches_in_frame(&frame, "hello"),
-            vec![
-                Selection {
-                    start: (0, 0),
-                    end: (0, 4),
-                },
-                Selection {
-                    start: (0, 6),
-                    end: (0, 10),
-                },
-            ]
-        );
+        // A live-screen line is already visible: keep the offset.
+        let live = SearchMatch {
+            line: 1,
+            start_col: 0,
+            end_col: 1,
+        };
+        assert_eq!(match_scroll_offset(&frame, live), 0);
+
+        // A history line far above gets a third of the viewport as context.
+        let history = SearchMatch {
+            line: -50,
+            start_col: 0,
+            end_col: 1,
+        };
+        assert_eq!(match_scroll_offset(&frame, history), 49);
+
+        // Already visible while scrolled up: do not move the viewport.
+        frame.display_offset = 50;
+        assert_eq!(match_scroll_offset(&frame, history), 50);
     }
 
     #[test]

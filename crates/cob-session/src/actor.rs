@@ -11,7 +11,7 @@ use crossbeam_channel::{Receiver as CbReceiver, Sender as CbSender, select};
 use parking_lot::Mutex;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use cob_term::{Frame, Palette, Terminal, TerminalOutput, encode_paste};
+use cob_term::{Frame, Palette, SearchMatch, Terminal, TerminalOutput, encode_paste};
 
 use cob_agent::{
     AgentRef, AgentSource, MetaChange, ProcessMatch, Screen, SessionMeta, StatusTracker,
@@ -43,6 +43,19 @@ pub enum SessionEvent {
     /// `SessionHandle::meta()` is the single copy, so a queued event can never
     /// deliver a stale snapshot.
     Meta,
+    /// A scrollback search finished. Like `Meta`, this is only a wake-up; the
+    /// results live in the handle's mutex.
+    Search,
+}
+
+/// Latest scrollback search results. `generation` is the terminal generation
+/// the matches were computed against, so a caller can tell that output has
+/// moved the grid since the search ran.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchSnapshot {
+    pub query: String,
+    pub generation: u64,
+    pub matches: Vec<SearchMatch>,
 }
 
 /// Latest-wins frame slot plus a one-shot wake. Intermediate frames are
@@ -94,6 +107,7 @@ pub struct SessionHandle {
     wake: Receiver<()>,
     events: Receiver<SessionEvent>,
     meta: Arc<Mutex<SessionMeta>>,
+    search: Arc<Mutex<SearchSnapshot>>,
     cmd: CbSender<Command>,
 }
 
@@ -190,6 +204,22 @@ impl SessionHandle {
         self.meta.lock().clone()
     }
 
+    /// Search the scrollback and the live screen on the session thread. The
+    /// results arrive through [`SessionEvent::Search`]; this never blocks the
+    /// caller and never touches terminal state directly.
+    pub fn search(&self, query: impl Into<String>, limit: usize) {
+        let _ = self.cmd.send(Command::Search {
+            query: query.into(),
+            limit,
+        });
+    }
+
+    /// Results of the last [`Self::search`] call. `generation` tells the caller
+    /// whether output has changed the grid since.
+    pub fn search_results(&self) -> SearchSnapshot {
+        self.search.lock().clone()
+    }
+
     pub fn set_agent(&self, agent: Option<AgentRef>) {
         let _ = self.cmd.send(Command::SetAgent {
             agent,
@@ -232,6 +262,11 @@ enum Command {
     Scroll(i32),
     ScrollToBottom,
     ScrollTo(usize),
+    /// Case-insensitive search over scrollback and the live screen.
+    Search {
+        query: String,
+        limit: usize,
+    },
     Focus(bool),
     SetAgent {
         agent: Option<AgentRef>,
@@ -528,6 +563,7 @@ fn spawn_actor(
     let tracker = StatusTracker::new(config.label.clone(), 0);
     let started = tracker.started_at();
     let meta = Arc::new(Mutex::new(tracker.snapshot()));
+    let search = Arc::new(Mutex::new(SearchSnapshot::default()));
     let mut actor = Actor {
         id,
         terminal,
@@ -539,6 +575,7 @@ fn spawn_actor(
         last_publish: Instant::now() - Duration::from_secs(1),
         tracker,
         meta: meta.clone(),
+        search: search.clone(),
         started,
         last_meta: Instant::now() - Duration::from_secs(1),
         last_screen: Instant::now() - Duration::from_secs(1),
@@ -568,6 +605,7 @@ fn spawn_actor(
         wake,
         events: events_rx,
         meta,
+        search,
         cmd: cmd_tx,
     })
 }
@@ -689,6 +727,7 @@ struct Actor {
     last_publish: Instant,
     tracker: StatusTracker,
     meta: Arc<Mutex<SessionMeta>>,
+    search: Arc<Mutex<SearchSnapshot>>,
     started: Instant,
     last_meta: Instant,
     /// Last time the live screen was handed to the agent detector.
@@ -894,6 +933,18 @@ impl Actor {
                 self.terminal.scroll_to(offset);
                 self.dirty = true;
                 self.publish(false);
+                true
+            }
+            Command::Search { query, limit } => {
+                let matches = self.terminal.search(&query, limit);
+                let generation = self.terminal.generation();
+                *self.search.lock() = SearchSnapshot {
+                    query,
+                    generation,
+                    matches,
+                };
+                // Search only reads the grid; no frame has to be rebuilt.
+                let _ = self.events.try_send(SessionEvent::Search);
                 true
             }
             Command::Focus(focused) => {
@@ -1334,6 +1385,30 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn scrollback_search_runs_on_the_actor_and_reports_history_lines() {
+        let (handle, peer) = spawn_stream(24, 4, 100, "search".to_string()).expect("spawn stream");
+        for index in 0..10 {
+            peer.output(format!("line {index}\r\n").as_bytes());
+        }
+        assert!(wait_for_text(&handle, "line 9", Duration::from_secs(2)));
+
+        handle.search("LINE 2", 50);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let snapshot = handle.search_results();
+            if snapshot.query == "LINE 2" {
+                assert_eq!(snapshot.matches.len(), 1, "{snapshot:?}");
+                // The line has already scrolled off the four-row screen.
+                assert!(snapshot.matches[0].line < 0, "{snapshot:?}");
+                assert!(snapshot.generation > 0);
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the actor never published search results");
     }
 
     #[test]
