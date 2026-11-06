@@ -411,6 +411,16 @@ fn path_matches_agent(token: &str, registry: &[RegistryAgent]) -> Option<AgentRe
     let base = script_basename(&normalized);
     let parent = parent_segment(&normalized);
     for agent in registry.iter().filter(|agent| agent.enabled) {
+        // Explicit package fragments (for example
+        // `@earendil-works/pi-coding-agent`) match anywhere in the script
+        // path, which covers npm layouts whose entry point is a generic
+        // `dist/bundle/cli.js`.
+        for package in &agent.definition.packages {
+            let package = normalize_path(package);
+            if !package.is_empty() && normalized.contains(&package) {
+                return Some(agent.agent_ref());
+            }
+        }
         for name in agent_names(agent) {
             let name = normalize_path(&name);
             if name.is_empty() {
@@ -584,6 +594,26 @@ mod tests {
             ),
         ];
         assert!(identify_agent(100, &processes, &registry()).is_none());
+    }
+
+    /// Pi ships as an npm package whose entry point is a generic
+    /// `dist/bundle/cli.js`; the package directory is the only stable marker.
+    #[test]
+    fn node_wrapper_matches_the_pi_package_entry_point() {
+        let processes = vec![
+            shell(),
+            entry(
+                200,
+                100,
+                "node.exe",
+                Some(
+                    r#""C:\Program Files\nodejs\node.exe" "C:\Users\me\AppData\Roaming\npm\node_modules\@earendil-works\pi-coding-agent\dist\bundle\cli.js""#,
+                ),
+            ),
+        ];
+        let found = identify_agent(100, &processes, &registry()).expect("agent");
+        assert_eq!(found.agent.id, "pi");
+        assert_eq!(found.kind, ProcessMatchKind::Wrapper);
     }
 
     #[test]

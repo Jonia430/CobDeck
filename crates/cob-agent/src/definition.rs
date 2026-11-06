@@ -54,6 +54,12 @@ pub struct AgentDefinition {
     pub bin: String,
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// Path fragments that identify the agent when a script host runs it, for
+    /// example `@earendil-works/pi-coding-agent` for the npm `pi` package.
+    /// Process attribution matches these against the whole command line, so a
+    /// `node …/dist/bundle/cli.js` launch still finds the agent.
+    #[serde(default)]
+    pub packages: Vec<String>,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,6 +87,7 @@ impl AgentDefinition {
             name: name.into(),
             bin: bin.into(),
             aliases: Vec::new(),
+            packages: Vec::new(),
             args: Vec::new(),
             launch: None,
             env: BTreeMap::new(),
@@ -93,6 +100,16 @@ impl AgentDefinition {
 
     pub fn with_aliases(mut self, aliases: &[&str]) -> Self {
         self.aliases = aliases.iter().map(|alias| (*alias).to_string()).collect();
+        self
+    }
+
+    /// Package/path fragments for script-host attribution (npm packages,
+    /// `node_modules` directories, and similar).
+    pub fn with_packages(mut self, packages: &[&str]) -> Self {
+        self.packages = packages
+            .iter()
+            .map(|package| (*package).to_string())
+            .collect();
         self
     }
 
@@ -201,6 +218,21 @@ pub fn validate_definition(input: AgentDefinition) -> Result<AgentDefinition, Ag
         aliases.push(bin.clone());
     }
 
+    // Package fragments are optional and user-editable through JSON; bad
+    // entries are dropped rather than rejecting the whole agent.
+    let mut packages = Vec::new();
+    for package in &input.packages {
+        let trimmed = package.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().count() > 120
+            || has_control(trimmed)
+            || packages.iter().any(|existing| existing == trimmed)
+        {
+            continue;
+        }
+        packages.push(trimmed.to_string());
+    }
+
     if input.args.len() > AGENT_LIMITS.args {
         return Err(AgentField::Args);
     }
@@ -283,6 +315,7 @@ pub fn validate_definition(input: AgentDefinition) -> Result<AgentDefinition, Ag
         name,
         bin,
         aliases,
+        packages,
         args,
         launch,
         env,
@@ -492,7 +525,8 @@ pub fn builtin_catalog() -> Vec<AgentDefinition> {
             &["claude", "claude-code"],
             "Anthropic 的终端编程 Agent",
             "#d97757",
-        ),
+        )
+        .with_packages(&["@anthropic-ai/claude-code"]),
         catalog_entry(
             "codex",
             "Codex",
@@ -500,7 +534,8 @@ pub fn builtin_catalog() -> Vec<AgentDefinition> {
             &["codex"],
             "OpenAI Codex CLI",
             "#9ae6b4",
-        ),
+        )
+        .with_packages(&["@openai/codex"]),
         catalog_entry(
             "copilot",
             "GitHub Copilot CLI",
@@ -524,8 +559,10 @@ pub fn builtin_catalog() -> Vec<AgentDefinition> {
             &["opencode", "open-code"],
             "开源终端 Agent",
             "#c0a4ff",
-        ),
-        catalog_entry("pi", "Pi", "pi", &["pi"], "Pi 终端编程 Agent", "#c084fc"),
+        )
+        .with_packages(&["opencode-ai"]),
+        catalog_entry("pi", "Pi", "pi", &["pi"], "Pi 终端编程 Agent", "#c084fc")
+            .with_packages(&["@earendil-works/pi-coding-agent", "pi-coding-agent"]),
         catalog_entry(
             "omp",
             "OMP",
@@ -735,6 +772,11 @@ pub fn resolve_registry(
             existing.definition.name = user.name.clone();
             existing.definition.bin = builtin_command;
             existing.definition.aliases = aliases;
+            for package in &user.packages {
+                if !existing.definition.packages.contains(package) {
+                    existing.definition.packages.push(package.clone());
+                }
+            }
             existing.definition.args = user.args.clone();
             existing.definition.launch = user.launch.clone();
             existing.definition.env = user.env.clone();

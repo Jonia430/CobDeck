@@ -49,6 +49,16 @@ fn matches_agent(agent: &RegistryAgent, raw: &str, base: &str) -> bool {
     if command == base || command == raw {
         return true;
     }
+    // `npx @scope/pkg` / `bunx @scope/pkg` names the package rather than a
+    // binary, so the registered package fragments have to be compared too.
+    let package_match = definition.packages.iter().any(|package| {
+        let package = package.to_ascii_lowercase();
+        let package_base = package.rsplit(['/', '\\']).next().unwrap_or(&package);
+        package == raw || package_base == base
+    });
+    if package_match {
+        return true;
+    }
     aliases.into_iter().any(|alias| {
         alias == raw || alias == base || alias.rsplit('/').next().is_some_and(|tail| tail == base)
     })
@@ -170,6 +180,23 @@ mod tests {
         let custom = AgentDefinition::new("scope-agent", "Scope Agent", "scope-agent")
             .with_aliases(&["@scope/agent", "agent"]);
         resolve_registry(&[custom], &[])
+    }
+
+    #[test]
+    fn an_npx_package_name_matches_the_registered_package() {
+        let registry = resolve_registry(&[], &[]);
+        assert_eq!(
+            recognize_command("npx -y @earendil-works/pi-coding-agent", &registry)
+                .map(|agent| agent.id)
+                .as_deref(),
+            Some("pi")
+        );
+        assert_eq!(
+            recognize_command("pi", &registry)
+                .map(|agent| agent.id)
+                .as_deref(),
+            Some("pi")
+        );
     }
 
     #[test]

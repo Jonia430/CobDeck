@@ -37,7 +37,7 @@ SSH exec 探测 2s ─────────┘
 
 Windows ConPTY 没有 Unix 的“前台进程组”（Herdr 的 Windows beta 也把它列为不支持），所以本地 pane 采用与 Herdr 相同的替代方案：**扫描 pane shell 的后代进程**，而不是查询前台进程组。**进程是唯一的 Agent 归属来源，输入的命令不参与归属**：
 
-1. **进程树**（`cob-session` 的监听线程，每 `PROCESS_POLL = 750ms`）：枚举 shell 的后代，交给 `cob-agent::identify_agent`。匹配顺序是：可执行文件本身是已注册 agent → 脚本宿主（`node`/`bun`/`python`）的命令行指向 agent 包或脚本 → shell（`sh -c`/`cmd /c`/`powershell -Command`）的命令行是 agent 命令。最深的匹配胜出（最接近当前实际运行的进程），同深度取创建顺序更晚者。shell 根进程本身也参与匹配，覆盖 `exec` 替换 shell 或以 agent 作为 pane 程序的场景。
+1. **进程树**（`cob-session` 的监听线程，每 `PROCESS_POLL = 750ms`）：枚举 shell 的后代，交给 `cob-agent::identify_agent`。匹配顺序是：可执行文件本身是已注册 agent → 脚本宿主（`node`/`bun`/`python`）的命令行指向 agent 包或脚本（`AgentDefinition.packages` 的路径片段，例如 `@earendil-works/pi-coding-agent`，覆盖入口是通用 `dist/bundle/cli.js` 的 npm 包）→ shell（`sh -c`/`cmd /c`/`powershell -Command`）的命令行是 agent 命令。最深的匹配胜出（最接近当前实际运行的进程），同深度取创建顺序更晚者。shell 根进程本身也参与匹配，覆盖 `exec` 替换 shell 或以 agent 作为 pane 程序的场景。
 2. **用户输入的启动命令不产生 Agent**：终端里输入 `claude` 不会显示徽标，只有扫描到真实的 `claude` 进程才会。没装 CLI 的服务器、拼错命令或手动 `ssh` 到另一台机器后再启动 Agent，都不会留下假会话。因此 `cob-agent` 不再解析输入行，`LineEditor` / `is_agent_exit` 已删除；`recognize_command` 只用于识别**进程命令行**里的 shell 包装（`sh -c claude` 等）。
 3. 进程确认后来源为 `process`；进程消失（扫描/探测明确看到没有 agent）时徽标立即清除。远端探测的 `Snapshot(None)` 同样清除；`Unavailable`（缺 `sh`/`ps`、超时、布局异常）不改变现有徽标，但**也不再回退到输入命令**——该 pane 暂时没有 Agent 归属，等探测恢复后由下一个真实进程结果决定。
 4. 每次扫描都会重新上报匹配结果（actor 对相同 id 无操作）。这样同 shell 下另一个 agent 进程的归属变化会在下一次扫描纠正。
@@ -56,7 +56,8 @@ Windows ConPTY 没有 Unix 的“前台进程组”（Herdr 的 Windows beta 也
 
 验证：
 
-- `cob-agent::process` 纯逻辑单测覆盖直接匹配、npm/Node 包路径、`cmd /c`、`sh -lc`、`echo claude` 误报、最深匹配、树外进程、根进程即 agent。
+- `cob-agent::process` 纯逻辑单测覆盖直接匹配、npm/Node 包路径、`cmd /c`、`sh -lc`、`echo claude` 误报、最深匹配、树外进程、根进程即 agent，以及 npm 包入口为通用 `cli.js` 的 Pi（`node_wrapper_matches_the_pi_package_entry_point`）。
+- 真实 Pi（`@earendil-works/pi-coding-agent`，npm 全局安装）：实测 Windows 进程命令行为 `node "<...>\\npm\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js"`，与本仓库的 `packages` 规则一致（2026-11-06 核对；真实窗口里的徽标验证仍需人工跑一次）。
 - `cob-session` 集成测试用改名为 `claude.exe` 的 `cmd.exe` 验证 Toolhelp/命令行枚举、监听线程的启动与退出上报；`watcher_keeps_polling_until_an_agent_starts_later` 让 shell 先空转超过 3 个轮询周期再启动 agent，断言监听线程仍然存活并完成归属；actor 测试验证本地 PowerShell 会话中按路径启动的 agent 能被归属、进程退出后徽标清除。
 - actor 测试 `a_typed_agent_command_does_not_create_an_agent`（输入 `claude` 不产生徽标）与 `the_process_probe_is_the_only_attribution_source`（SSH 探测结果设置/清除 Agent，来源必须是 `process`）。
 
@@ -113,6 +114,7 @@ sh -c 'echo $$; ps -axo pid,ppid,args 2>/dev/null || ps -eo pid,ppid,args || ps 
 | OpenCode | ✅ | ✅ | ✅ | 回退 | 含进度条 working |
 | Cursor Agent | ✅ | ✅ | ✅ | 回退 | 含 write/command approval、spinner |
 | Amp | ✅ | ✅ | ✅ | ✅ | 标题规则 + approval footer |
+| Pi | ❌ | 启发式 | 启发式 | 启发式 | npm 包 `@earendil-works/pi-coding-agent` 已能归属（2026-11-06 核对真实进程命令行）；屏幕清单待真实 UI 采集 |
 | aider / crush / goose 等 | ❌ | 启发式 | 启发式 | 启发式 | 后续补清单 |
 
 ## 状态诊断（P3，诊断入口已完成）
