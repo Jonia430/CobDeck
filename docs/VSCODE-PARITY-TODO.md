@@ -299,3 +299,15 @@
 - [ ] 签名：先签 `cobdeck.exe`，再签安装包；自签名只用于开发，正式分发用 CA 证书；记录 SmartScreen 仍可能提示；
 - [ ] 文档与许可证：安装包内附 `LICENSE`、字体/Starship 第三方许可证，README 增加安装/卸载说明；
 - [ ] 验收：在干净 Windows 10 22H2 和 Windows 11 x64 VM 上执行安装 → 首次启动到主窗口 → 打开本地 shell → 卸载；与「兼容性测试」待办共用测试记录。
+
+## 待排期：同 tab 内 pane 拖拽交换（2026-11-06 记录，未实现）
+
+目标：同一个 tab 内，把一个 pane 拖到另一个 pane 的位置后松开，两个 pane 的**布局位置互换**；两边的 shell 会话、滚动历史和 Agent 状态都不重启，只是换到对方的位置。
+
+- [ ] 拖拽入口：按住 pane 标题栏拖动，显示被拖 pane 的浮层/半透明预览；FILES/GIT 行拖到 pane 是“插入路径”，两种拖动负载必须区分，不能互相触发；
+- [ ] 目标命中：悬停到同 tab 的另一个 pane 上时高亮目标 pane，松开即交换；拖到自己、拖出 tab 或拖到非 pane 区域不生效；
+- [ ] 数据层：复用 `cob-layout::Layout::swap_panes(tab_id, a, b)`（已实现，含单测 `swap_and_ratio`），UI 只维护拖拽状态并调用它，不在视图层改 split 树；
+- [ ] 交换后：`persist_layouts(cx)` 落盘；焦点跟随被拖动的 pane；终端按新 bounds 重新发布尺寸（现有 `TerminalView` 尺寸探针会处理 grid resize，PTY 走 150 ms quiet 合并）；
+- [ ] zoom 状态下不参与交换（其他 pane 不可见，先还原 zoom 再拖）；
+- [ ] 测试：`cob-layout` 的交换单测已有；补 UI 层“指针坐标 → 目标 pane”的纯函数单测，以及真实窗口冒烟（两窗格交换后各自输出仍连续、焦点正确）；
+- [ ] 跨 tab 移动 pane 不在本条目范围，后续单独排期。
