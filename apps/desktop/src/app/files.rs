@@ -316,12 +316,16 @@ impl CobDeckApp {
                 .and_then(|name| name.to_str())
                 .map(str::to_string)
             else {
-                error = Some("the file name is not valid UTF-8".to_string());
+                error = Some(self.tr("the file name is not valid UTF-8", "文件名不是有效的 UTF-8"));
                 continue;
             };
             let target = root.join(&name);
             if matches!(service.exists(&name).into_ready(), Some(Ok(true))) {
-                error = Some(format!("already exists: {}", target.display()));
+                error = Some(format!(
+                    "{}: {}",
+                    self.tr("already exists", "已存在"),
+                    target.display()
+                ));
                 continue;
             }
             match service.upload(source, name.clone()).into_ready() {

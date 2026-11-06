@@ -132,7 +132,7 @@ impl CobDeckApp {
             }
         };
         if host.is_empty() || user.is_empty() {
-            self.ssh.error = Some("Host and user are required.".to_string());
+            self.ssh.error = Some(self.tr("Host and user are required.", "主机和用户名不能为空。"));
             cx.notify();
             return;
         }
@@ -145,7 +145,10 @@ impl CobDeckApp {
             match self.saved_secret_for_form(&host, port, &user, self.ssh.use_key, use_agent) {
                 Ok(secret) => secret,
                 Err(error) => {
-                    self.ssh.error = Some(format!("{error}. Enter the password again."));
+                    self.ssh.error = Some(format!(
+                        "{error}{}",
+                        self.tr(". Enter the password again.", "。请重新输入密码。")
+                    ));
                     cx.notify();
                     return;
                 }
@@ -297,7 +300,10 @@ impl CobDeckApp {
                 session.terminal.kill();
                 let _ = this.update(cx, |this, cx| {
                     this.ssh.busy = false;
-                    this.ssh.error = Some("remote pwd did not return an absolute path".to_string());
+                    this.ssh.error = Some(this.tr(
+                        "remote pwd did not return an absolute path",
+                        "远程 pwd 没有返回绝对路径",
+                    ));
                     this.show_ssh = true;
                     cx.notify();
                 });

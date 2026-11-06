@@ -122,8 +122,14 @@ impl CobDeckApp {
                 self.scan_agents(cx);
             }
             Err(field) => {
+                // Build the message before borrowing the form mutably.
+                let message = format!(
+                    "{}: {}",
+                    self.tr("Invalid value", "无效的值"),
+                    field.as_str()
+                );
                 if let Some(form) = self.custom_agent_form.as_mut() {
-                    form.error = Some(format!("Invalid {} value.", field.as_str()));
+                    form.error = Some(message);
                 }
             }
         }
@@ -140,7 +146,12 @@ impl CobDeckApp {
         self.settings = self.settings.clone().normalize();
         match self.settings.save(&self.settings_path) {
             Ok(()) => self.settings_baseline = self.settings.clone(),
-            Err(error) => self.error = Some(format!("cannot save settings: {error}")),
+            Err(error) => {
+                self.error = Some(format!(
+                    "{}: {error}",
+                    self.tr("cannot save settings", "无法保存设置")
+                ))
+            }
         }
     }
 

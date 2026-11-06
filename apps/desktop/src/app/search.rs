@@ -234,7 +234,7 @@ impl CobDeckApp {
     /// shape, so this panel no longer branches on the backend.
     pub(super) fn start_file_search(&mut self, query: &str, cx: &mut Context<Self>) {
         let Some(service) = self.files_service() else {
-            self.file_search.error = Some("no workspace".to_string());
+            self.file_search.error = Some(self.tr("no workspace", "没有工作区"));
             self.file_search.busy = false;
             return;
         };

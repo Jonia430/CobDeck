@@ -464,6 +464,7 @@ impl CobDeckApp {
         if entries.is_empty() {
             return div().into_any_element();
         }
+        let fallback_title = self.tr("workspace", "工作区");
         let mut rows = Vec::with_capacity(entries.len());
         for (index, entry) in entries.iter().enumerate() {
             let is_ssh = entry.is_ssh();
@@ -474,7 +475,7 @@ impl CobDeckApp {
                     root.file_name()
                         .and_then(|name| name.to_str())
                         .filter(|name| !name.is_empty())
-                        .unwrap_or("workspace")
+                        .unwrap_or(fallback_title.as_str())
                         .to_string(),
                     display_path(root),
                 ),

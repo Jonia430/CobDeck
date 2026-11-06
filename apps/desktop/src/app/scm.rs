@@ -1350,7 +1350,7 @@ impl CobDeckApp {
         let Some(root) = self.workspaces.active_root() else {
             self.git = None;
             self.set_git_status(None);
-            self.git_error = Some("no workspace".to_string());
+            self.git_error = Some(self.tr("no workspace", "没有工作区"));
             self.sync_scm_snapshot();
             return;
         };
@@ -1363,7 +1363,7 @@ impl CobDeckApp {
                 self.git_stashes = repo.stash_list().unwrap_or_default();
                 self.git_error = match self.git_status {
                     Some(_) => None,
-                    None => Some("could not read git status".to_string()),
+                    None => Some(self.tr("could not read git status", "无法读取 Git 状态")),
                 };
                 self.git = Some(repo);
                 self.sync_scm_snapshot();
@@ -1417,7 +1417,7 @@ impl CobDeckApp {
         let Some(root) = self.workspaces.active_root() else {
             self.git = None;
             self.set_git_status(None);
-            self.git_error = Some("no workspace".to_string());
+            self.git_error = Some(self.tr("no workspace", "没有工作区"));
             self.sync_scm_snapshot();
             return;
         };
@@ -2351,7 +2351,7 @@ impl CobDeckApp {
             return None;
         }
         if message.is_empty() && !self.git_amend {
-            self.git_error = Some("commit message is empty".to_string());
+            self.git_error = Some(self.tr("commit message is empty", "提交信息为空"));
             return None;
         }
         Some(message)
@@ -2427,14 +2427,16 @@ impl CobDeckApp {
             let (plan, paths) = self.smart_commit_decision();
             match plan {
                 SmartCommitPlan::NoStagedChanges => {
-                    self.git_error = Some(
-                        "no staged changes; enable smart commit or stage files first".to_string(),
-                    );
+                    self.git_error = Some(self.tr(
+                        "no staged changes; enable smart commit or stage files first",
+                        "没有已暂存的更改；请启用 smart commit 或先暂存文件",
+                    ));
                     cx.notify();
                     return;
                 }
                 SmartCommitPlan::Nothing => {
-                    self.git_error = Some("there are no changes to commit".to_string());
+                    self.git_error =
+                        Some(self.tr("there are no changes to commit", "没有可提交的更改"));
                     cx.notify();
                     return;
                 }
@@ -2467,13 +2469,16 @@ impl CobDeckApp {
         let (plan, paths) = self.smart_commit_decision();
         match plan {
             SmartCommitPlan::NoStagedChanges => {
-                self.git_error =
-                    Some("no staged changes; enable smart commit or stage files first".to_string());
+                self.git_error = Some(self.tr(
+                    "no staged changes; enable smart commit or stage files first",
+                    "没有已暂存的更改；请启用 smart commit 或先暂存文件",
+                ));
                 cx.notify();
                 return;
             }
             SmartCommitPlan::Nothing => {
-                self.git_error = Some("there are no changes to commit".to_string());
+                self.git_error =
+                    Some(self.tr("there are no changes to commit", "没有可提交的更改"));
                 cx.notify();
                 return;
             }

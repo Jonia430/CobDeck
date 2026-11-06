@@ -105,7 +105,12 @@ impl CobDeckApp {
         );
         match save_layout_store(&self.state_path, &merged) {
             Ok(()) => self.layouts_flushed = self.stored_layouts.clone(),
-            Err(error) => self.error = Some(format!("cannot save layout: {error}")),
+            Err(error) => {
+                self.error = Some(format!(
+                    "{}: {error}",
+                    self.tr("cannot save layout", "无法保存布局")
+                ))
+            }
         }
     }
 
@@ -148,7 +153,12 @@ impl CobDeckApp {
         }
         match save_workspace_states(&self.workspace_state_path, &merged) {
             Ok(()) => self.workspace_states_saved = self.workspace_states.clone(),
-            Err(error) => self.error = Some(format!("cannot save workspace state: {error}")),
+            Err(error) => {
+                self.error = Some(format!(
+                    "{}: {error}",
+                    self.tr("cannot save workspace state", "无法保存工作区状态")
+                ))
+            }
         }
     }
 
@@ -629,7 +639,7 @@ impl CobDeckApp {
         };
         let raw = input.read(cx).value().trim().to_string();
         if raw.is_empty() {
-            self.workspace_error = Some("Enter a folder path.".to_string());
+            self.workspace_error = Some(self.tr("Enter a folder path.", "请输入文件夹路径。"));
             cx.notify();
             return;
         }

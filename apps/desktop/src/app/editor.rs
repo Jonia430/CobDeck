@@ -697,7 +697,7 @@ impl CobDeckApp {
             return;
         }
         let Some(repo) = self.git.as_ref() else {
-            self.git_error = Some("not a git repository".to_string());
+            self.git_error = Some(self.tr("not a git repository", "不是 Git 仓库"));
             cx.notify();
             return;
         };
@@ -1145,7 +1145,10 @@ impl CobDeckApp {
         let Some(fs) = self.active_remote() else {
             let mut borrowed = view.borrow_mut();
             borrowed.busy = false;
-            borrowed.error = Some("remote workspace is no longer connected".to_string());
+            borrowed.error = Some(self.tr(
+                "remote workspace is no longer connected",
+                "远程工作区已断开连接",
+            ));
             cx.notify();
             return;
         };
@@ -1229,7 +1232,7 @@ impl CobDeckApp {
                 && hash.len() <= 40
                 && hash.chars().all(|ch| ch.is_ascii_hexdigit()));
         if !valid {
-            self.git_error = Some("invalid commit id".to_string());
+            self.git_error = Some(self.tr("invalid commit id", "无效的提交 ID"));
             cx.notify();
             return;
         }
@@ -1399,7 +1402,7 @@ impl CobDeckApp {
             return;
         }
         let Some(repo) = self.git.as_ref() else {
-            self.git_error = Some("not a git repository".to_string());
+            self.git_error = Some(self.tr("not a git repository", "不是 Git 仓库"));
             cx.notify();
             return;
         };

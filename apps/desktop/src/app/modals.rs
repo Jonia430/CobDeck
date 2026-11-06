@@ -329,11 +329,17 @@ impl CobDeckApp {
                         div()
                             .text_lg()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .child("Register custom agent"),
+                            .child(self.tr("Register custom agent", "注册自定义 Agent")),
                     )
-                    .child(div().text_xs().text_color(rgba(theme::muted())).child(
-                        "It is appended to your settings and discovered on the current PATH.",
-                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .child(self.tr(
+                            "It is appended to your settings and discovered on the current PATH.",
+                            "会追加到设置中，并在当前 PATH 上发现。",
+                        )),
+                    )
                     .child(field("ID", form.id.clone()))
                     .child(field("NAME", form.name.clone()))
                     .child(field("BIN", form.bin.clone()))
@@ -381,7 +387,7 @@ impl CobDeckApp {
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.save_custom_agent(cx);
                                     }))
-                                    .child("Register"),
+                                    .child(self.tr("Register", "注册")),
                             ),
                     ),
             )
