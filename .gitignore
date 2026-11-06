@@ -24,3 +24,6 @@ node_modules/
 *.pfx
 *.cer
 certs/
+
+# Local screenshot, not part of the app
+/linux_service.png
