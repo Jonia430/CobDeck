@@ -461,7 +461,7 @@ impl CobDeckApp {
                     false,
                     can_copy,
                     move |this, _window, cx| {
-                        this.copy_local_files_to_system_clipboard(&copy_paths, remote);
+                        this.write_local_files_to_system_clipboard(&copy_paths, remote, false);
                         this.file_clipboard = Some(FileClipboard {
                             paths: (*copy_paths).clone(),
                             cut: false,
@@ -478,6 +478,7 @@ impl CobDeckApp {
                     false,
                     can_copy,
                     move |this, _window, cx| {
+                        this.write_local_files_to_system_clipboard(&cut_paths, remote, true);
                         this.file_clipboard = Some(FileClipboard {
                             paths: (*cut_paths).clone(),
                             cut: true,

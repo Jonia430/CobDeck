@@ -25,6 +25,10 @@ param(
     [string]$Keys = '',
     [string]$Text = '',
     [int]$WaitMs = 700,
+    # Hold the button at the end point before releasing. A drag that leaves the
+    # window needs this: the app starts staging the native drag after the
+    # pointer exits, and the release must not arrive first.
+    [int]$HoldMs = 0,
     [int]$IntervalMs = 60,
     [int]$TimeoutMs = 30000,
     # Alternate the wheel direction on every tick. A long one-way scroll stops
@@ -219,6 +223,7 @@ switch ($Action) {
             Start-Sleep -Milliseconds 35
         }
         Start-Sleep -Milliseconds 150
+        if ($HoldMs -gt 0) { Start-Sleep -Milliseconds $HoldMs }
         [CobUi]::Up()
         Start-Sleep -Milliseconds $WaitMs
         Write-Output "drag=$X,$Y -> $X2,$Y2"

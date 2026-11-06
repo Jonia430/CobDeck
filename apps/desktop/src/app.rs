@@ -73,6 +73,7 @@ mod search;
 mod settings;
 mod shell;
 mod ssh;
+mod transfers;
 mod workspaces;
 
 use self::connections::Connections;
@@ -80,6 +81,7 @@ use self::editor::EditorLineIndex;
 use self::editor_model::*;
 use self::image_model::*;
 use self::nav::*;
+use self::transfers::{DragOutJob, PendingUploadConflict};
 
 use crate::find;
 use crate::fonts::TERMINAL_FONT_FAMILY;
@@ -88,6 +90,7 @@ use crate::runtime;
 use crate::starship;
 use crate::storage;
 use crate::theme;
+use crate::transfer;
 use crate::ui::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::ui::text_field::TextField;
 use crate::ui::tooltip::TextTooltip;
@@ -198,6 +201,7 @@ pub(super) enum KeyboardOwner {
     DiscardConfirm,
     SettingsResetConfirm,
     MoveConflictConfirm,
+    UploadConflictConfirm,
     ContextMenu,
     Palette,
     Rename,
@@ -238,6 +242,7 @@ pub(super) struct ModalSurfaces {
     pub agent_explain: bool,
     pub discard: bool,
     pub move_conflict: bool,
+    pub upload_conflict: bool,
     pub workspace_close: bool,
     pub new_tab_input: bool,
     pub ssh_delete: bool,
@@ -281,6 +286,8 @@ impl ModalSurfaces {
             DiscardConfirm
         } else if self.move_conflict {
             MoveConflictConfirm
+        } else if self.upload_conflict {
+            UploadConflictConfirm
         } else if self.workspace_close {
             WorkspaceCloseConfirm
         } else if self.new_tab_input {
@@ -1484,6 +1491,15 @@ pub struct CobDeckApp {
     /// A discard click waiting for confirmation in the modal.
     pending_discard: Option<PendingDiscard>,
     pending_move_conflict: Option<PendingMoveConflict>,
+    /// An upload drop whose target names already exist; the overwrite dialog
+    /// is open until it is answered.
+    pending_upload_conflict: Option<PendingUploadConflict>,
+    /// Upload/download rows shown above the FILES tree.
+    transfers: transfer::TransferQueue,
+    /// FILES row under an OS file drag, painted as the upload target.
+    external_drop_row: Option<String>,
+    /// A drag-out download is staging remote content for the Windows drop loop.
+    drag_out: Option<DragOutJob>,
     fs: Option<LocalFs>,
     files_watcher: Option<RecommendedWatcher>,
     files_focus: gpui::FocusHandle,
@@ -1811,6 +1827,10 @@ impl CobDeckApp {
             pending_workspace_close: None,
             pending_discard: None,
             pending_move_conflict: None,
+            pending_upload_conflict: None,
+            transfers: transfer::TransferQueue::default(),
+            external_drop_row: None,
+            drag_out: None,
             fs: None,
             files_watcher: None,
             files_focus,
@@ -2092,6 +2112,11 @@ fn editor_byte_to_utf16(text: &str, offset: usize) -> usize {
 
 impl Drop for CobDeckApp {
     fn drop(&mut self) {
+        // A drag-out that never reached the OS has no other owner; stop its
+        // staging task and remove the partial local copies.
+        if let Some(job) = self.drag_out.take() {
+            job.abort();
+        }
         // A startup loading window never initialized local sessions; writing
         // its empty editor list would erase the real local workspace state.
         if self.startup_remote.is_some() {
@@ -2375,6 +2400,10 @@ impl Render for CobDeckApp {
             .pending_move_conflict
             .is_some()
             .then(|| self.move_conflict_modal(cx));
+        let upload_conflict_modal = self
+            .pending_upload_conflict
+            .is_some()
+            .then(|| self.upload_conflict_modal(cx));
         let palette_modal = self.palette_open.then(|| self.palette_modal(cx));
         let file_dialog_modal = self
             .file_dialog
@@ -2447,10 +2476,38 @@ impl Render for CobDeckApp {
                 move |paths, _window, cx| {
                     let paths = paths.paths().to_vec();
                     let _ = view.update(cx, |this, cx| {
-                        this.handle_dropped_files(paths, cx);
+                        this.handle_external_drop(paths, None, cx);
                     });
                 }
             })
+            // Dragging a remote file row past the window edge starts a native
+            // drag: the selection is staged locally, then handed to OLE. The
+            // listener runs for every move (capture phase), including the
+            // out-of-window coordinates Windows still delivers while the
+            // button is captured.
+            .on_drag_move::<FileDrag>(cx.listener(
+                |this, event: &gpui::DragMoveEvent<FileDrag>, window, cx| {
+                    let size = window.bounds().size;
+                    let position = event.event.position;
+                    let outside = position.x < px(0.0)
+                        || position.y < px(0.0)
+                        || position.x > size.width
+                        || position.y > size.height;
+                    if !outside {
+                        // Back inside the window: the drop is an in-app one, so
+                        // stop any staging download started on the way out.
+                        if this.drag_out.is_some() {
+                            this.cancel_drag_out_staging();
+                        }
+                        return;
+                    }
+                    if this.drag_out.is_some() {
+                        return;
+                    }
+                    let drag = event.drag(cx).clone();
+                    this.begin_drag_out(&drag, window, cx);
+                },
+            ))
             .child(self.titlebar(window, cx))
             .child(
                 div()
@@ -2501,6 +2558,7 @@ impl Render for CobDeckApp {
             .children(close_workspace_modal)
             .children(discard_modal)
             .children(move_conflict_modal)
+            .children(upload_conflict_modal)
             .children(file_dialog_modal)
             .children(hunk_modal)
             .children(settings_modal)

@@ -136,6 +136,15 @@ impl CobDeckApp {
             return;
         }
 
+        if self.pending_upload_conflict.is_some() {
+            if key == "escape" {
+                self.pending_upload_conflict = None;
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+
         if self.pending_workspace_close.is_some() {
             if key == "escape" {
                 self.pending_workspace_close = None;
@@ -286,11 +295,9 @@ impl CobDeckApp {
                     self.tree.explorer.selected_paths()
                 };
                 if !paths.is_empty() {
-                    // Ctrl+X stays in-app: a CF_HDROP cut needs the private
-                    // preferred-drop-effect format to move instead of copy.
-                    if !remote && key == "c" {
-                        self.copy_local_files_to_system_clipboard(&paths, remote);
-                    }
+                    // Copy and cut both reach the OS clipboard; a cut adds the
+                    // preferred-drop-effect format so Explorer moves the files.
+                    self.write_local_files_to_system_clipboard(&paths, remote, key == "x");
                     self.file_clipboard = Some(FileClipboard {
                         paths,
                         cut: key == "x",

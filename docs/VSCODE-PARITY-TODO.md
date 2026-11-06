@@ -11,6 +11,8 @@
 > **2026-11-04 阶段一收口**：真实窗口帧预算基准与自动化冒烟已完成（见下方 2026-11-04 条目），阶段一全部结束；期间修复了 SEARCH 面板本地结果被硬截断为 100 条的缺陷。
 >
 > **2026-11-06 阶段二 Agent 范围收口**：Agent 支持只对齐 Herdr 内置的 6 个（Claude Code / Codex / Gemini / OpenCode / Cursor / Amp，均已实现），**不再扩展**。S1 剩余项只在这五个 CLI 装上后核对，不作为收口阻塞；S2 的额外屏幕区域不实现；S3（aider / crush / goose 等）不做；S4（BusyBox `ps`、容器内 sshd）已完成合成覆盖（见下方 2026-11-06 条目）。
+>
+> **2026-11-06 S7 完成**：SFTP 拖拽上传/下载已实现（Windows 优先）：拖入落到悬停目录、同名覆盖/跳过确认、流式进度与取消、拖出经本地暂存后交给 Windows 拖放；实现与测试见“已完成：SFTP 拖拽上传/下载”。
 
 ## 2026-10-29 已修复
 
@@ -138,7 +140,7 @@
 5. **S5 ConPTY vs SSH 语义（P8，决策项）**：默认按“接受与 Ghostty 的已知偏差”收口并写清文档；只有出现明确用户影响时才 patch/vendor `alacritty_terminal` 暴露 `resize_pull_scrollback`。
    - 2026-10-31 决定：接受已知偏差，不 fork/patch 依赖；原因、现状与 resize 测试契约见 [RESIZE.md](RESIZE.md)。出现明确用户影响时再评估。
 6. **S6 支撑：FilesService 统一 Local/Remote（P0）**：统一 list/stat/read/write 与 create/rename/delete/copy，迁移 FILES、搜索、编辑器保存，删除分散的 `LocalFs`/`RemoteFs` 分支。它是 S7 的前置。2026-11-04 已完成后端门面、FILES 树/渲染与编辑器打开/保存；2026-11-05 完成搜索/替换引擎、Quick Open 名称搜索、工作区恢复读取、复制/移动冲突流程与上传。剩余直连后端调用（下载、本地 reveal、本地文件 undo、diff 读取）已于同日全部走服务，见下方“2026-11-05 已完成”。
-7. **S7 SFTP 拖拽上传/下载（PRODUCT 3.2，未排期）**：上传先行（资源管理器 → 远程目录行，悬停目录即目标），下载随后（远程文件拖出到资源管理器/桌面）；覆盖重名/覆盖确认、进度、取消、单文件失败不阻断、断线/权限错误可见、临时文件清理。Windows 优先，复用现有 SSH/SFTP 与 OLE / `CF_HDROP`。
+7. **S7 SFTP 拖拽上传/下载（PRODUCT 3.2，2026-11-06 完成）**：上传落到悬停的远程目录，同名弹出覆盖/跳过；下载把远程文件拖出到资源管理器/桌面，后台流式下载 + 传输条进度/取消，单文件失败不阻断，临时目录延迟清理。Windows 优先，复用现有 SSH/SFTP 与 OLE / `CF_HDROP`。实现与测试见本文“已完成：SFTP 拖拽上传/下载”。
 
 穿插验证项（不阻塞阶段二功能）：真实窗口帧预算已由 `scripts\smoke.ps1` 自动化（2026-11-04），100k 文件大仓库的批量选择响应仍需人工实测。
 
@@ -262,19 +264,20 @@
 - [x] **回归**：在现有「编号 token 恰好一次」之外，新增 `synchronized_status_repaint_and_flood_survive_resizes`（同步块/CUP 状态栏 + 8 组宽度 + 每轮 60 行输出，token 恰好一次、同步块不提前上屏）与 `tui_scroll_region_output_never_duplicates`（DECSTBM 滚动区 + 状态栏 + 连续列宽，断言不重复）；不断言与 Ghostty 像素级一致。
 - [x] **Grid live / PTY settled（2026-11-05）**：无序拖动分割线时不再把每个中间宽度同步给程序。actor 把 Resize 合并成每 tick 只应用最新值（网格实时跟随 pane、软折行可回弹），PTY 在尺寸稳定 150ms 后或 `HoldPty(false)`（拖动结束）时才同步一次，且宽度钳制 ≥20 列；拖动期间由 `begin_split_drag`/`end_split_drag` 挂起同步。新增 `rapid_resizes_coalesce_and_sync_the_pty_only_once`、`hold_pty_pauses_sync_until_release`、`settled_pty_size_is_clamped_to_a_usable_minimum_width`；`TerminalView` 的尺寸探针改经 `Arc<Mutex>` 交接给 `render`，不再在 paint 中重入实体。取舍与 Ghostty 对比见 [RESIZE.md](RESIZE.md)。2026-11-06 修正：`Window::refresh` 在 paint 中是空操作（`not_drawing()` 为假），探针结果改为用 `window.defer` 在绘制结束后立即应用，否则 resize 要等下一次无关重绘，见 [CODE-REVIEW-2026-11-01.md](CODE-REVIEW-2026-11-01.md) §9.21。
 
-## 待排期：SFTP 拖拽上传/下载（2026-10-30 记录，未实现）
+## 已完成：SFTP 拖拽上传/下载（2026-10-30 记录，2026-11-06 实现）
 
-目标与边界见 [PRODUCT.md](PRODUCT.md) 3.2；先记录，不排入阶段一/阶段二。
+目标与边界见 [PRODUCT.md](PRODUCT.md) 3.2。
 
-- [ ] 本地文件拖到远程 FILES 的**指定目录**（悬停目录，而不是当前选中的远程目录）上传；
-- [ ] 远程文件拖出应用窗口，到资源管理器/桌面/任意文件夹，下载到用户实际放下的位置；
-- [ ] 重名/覆盖确认、进度、取消、单文件失败不阻断、断线/权限错误可见、临时文件清理；
-- [ ] 复用现有 SSH/SFTP 与 Windows OLE 拖放 / `CF_HDROP`，不新增组件或服务端；
-- [ ] Windows 优先；macOS/Linux 的拖出方案后续评估。
+- [x] 本地文件/文件夹拖到远程 FILES 的**指定目录**上传：远程树的 `on_drag_move::<ExternalPaths>` 按行高与滚动偏移定位指针下的行并高亮，行上的 `on_drop::<ExternalPaths>` 用该行目录（文件行取父目录）作为目标；树外仍用当前选中的远程目录；
+- [x] 远程文件/文件夹拖出应用窗口，到资源管理器/桌面/任意文件夹：拖过窗口边界时先把选中内容流式下载到 `%TEMP%/<slug>-drag/` 的独立暂存目录（每项一个子目录，避免同名冲突），再用 shell 数据对象 + `IDropSource` + `DoDragDrop` 交给 Windows，实际落点由操作系统决定；
+- [x] 重名/覆盖确认：上传前异步检查目标名，存在时弹出 **覆盖 / 跳过已有 / 取消**；覆盖按文件替换（目录按文件合并），跳过保留整个同名目录/文件；上传时单个文件失败只标记该项，其余继续；拖出下载改为整批：任一文件失败就取消这次拖出并把错误留在传输行，避免把缺文件的集合交给资源管理器；断线/权限错误显示在传输行；暂存目录在投放后 30 分钟删除，启动时清理超过 24 小时的遗留目录；
+- [x] 进度/取消：FILES 顶部传输条按项显示进度与 ✕；`RemoteFs::upload_stream` / `download_stream` 每 64 KiB 报告进度并检查取消，上传写远端临时文件后 rename，取消/失败不留下半成品；拖出下载在松开鼠标或 `Esc` 时取消；
+- [x] 复用现有 SSH/SFTP 与 Windows OLE 拖放 / `CF_HDROP`，不新增组件或服务端（新增 `windows` crate 依赖仅用于 `IDropSource` 与 `DoDragDrop`）；
+- [x] Windows 优先；macOS/Linux 的拖出方案仍未实现（`drag_out` 返回显式错误，拖入上传与右键下载不受影响）。
 
-> 当前状态（2026-11-05 复核）：
-> - 上传已有基础实现：把本地文件拖进窗口会按 FILES **当前选中的远程目录**上传（同名拒绝），也可右键 **Upload file…** 选文件；悬停目录定位、进度、取消、单文件失败不阻断仍缺——`handle_dropped_files` 遇到第一个错误就中止整批。
-> - 下载只有右键 **Download file…**：现在保存到本机 Downloads（`dirs::download_dir()`，回退 home），`create_new` 保证不覆盖同名文件；拖出下载未实现。
+> 测试：`cob-remote` 的 `sftp_e2e` 覆盖流式上传/下载、进度、取消清理、覆盖替换与 `list_all`；`transfer` 模块覆盖队列、取消、驱逐、落点与冲突判定；`drag_out` 覆盖暂存目录清理与真实 shell 数据对象的 `CF_HDROP` 查询；新增 opt-in 的 `cobdeck transfers::remote_e2e` 在真实主机上跑递归上传（Skip/Overwrite）、staging 下载文件+目录和取消清理。
+>
+> 真实主机验证（2026-11-07，Alibaba Cloud Linux 8 / OpenSSH / procps-ng 3.3.15）：`remote_probe_e2e`、`fs_service::remote_e2e` 与 `transfers::remote_e2e` 全部通过；真实窗口连上该主机并打开远程 FILES，拖出链路触发到 `DoDragDrop`（staging 下载完成、shell 数据对象可以渲染 `CF_HDROP`）。但自动化会话运行在受限令牌下（不能写 `%TEMP%`；OLE 投放被 UIPI 拒绝，目标返回 effect=0），"松手后落到资源管理器/桌面"和"从资源管理器拖入 FILES"仍需在普通桌面会话人工验收——这是测试沙箱的限制，不是传输代码路径失败。
 
 ## 待排期：兼容性测试（2026-11-03 记录，未实现）
 
@@ -329,3 +332,12 @@
 - [x] SSH e2e 的合成服务器改为按列名（`pid,ppid,args`）识别探测命令，不再绑定某一条 `ps` 参数，后续调整命令链不会误伤测试；
 - [x] 验证：`cargo test -p cob-agent` 88 通过、0 失败；`scripts/test.ps1 -Package cob-ssh` 9 通过、0 失败（1 个真实主机 e2e 仍为 ignored）；`cargo test --workspace` 全绿、`cargo fmt --all -- --check` 通过，改动文件的 clippy 无新增 warning；
 - [ ] 真实 BusyBox 主机 / 容器内 sshd 的实机验证仍缺环境，未排期；有环境时优先跑 `crates/cob-ssh/tests/remote_probe_e2e.rs` 同款流程。
+
+## 2026-11-06 已完成：LIMITATIONS 第一批（远程搜索上下文 / 远程 `.gitignore` / 剪贴板剪切）
+
+从 [LIMITATIONS.md](LIMITATIONS.md) 挑出可改、可测、不依赖真机的三项先修；终端 scrollback 搜索仍待单独设计（要改 `cob-term` 搜索 API + session 请求/响应，按终端契约单独排）。
+
+- [x] 远程搜索 context lines：`SearchPlan` 仅在 SEARCH 面板的 Matches 模式加 `grep -C n`（n = `context_lines`，上限 20，与本地一致）；解析 `./path-line-text` 上下文行和 `--` 分组，两个命中之间的上下文同时归属两者的 before/after，与本地 walker 一致；`RemoteContentHit` 增加前后上下文，经 `remote_content_hit` 进入 `SearchHit`。测试：`remote_matches_request_and_attach_context_lines`、`context_and_separator_lines_are_not_hits`；
+- [x] 远程 FILES 应用 `.gitignore`：`RemoteFs::list` 读取工作区根到当前目录链上的每个 `.gitignore` 与根 `.git/info/exclude`，按各自目录相对匹配，深层文件覆盖浅层，`!` 白名单生效；设置里的 exclude 仍优先，内置依赖目录过滤不变。每次列目录都通过 SFTP 取（不缓存，关注正确性）；远程**搜索**仍不读 `.gitignore`。测试：`gitignore_rules_match_relative_to_their_directory`、`a_deeper_gitignore_can_whitelist_what_a_parent_ignored`；
+- [x] 剪贴板剪切到资源管理器：本地 FILES 的 `Ctrl+X` 与右键 Cut 现在除 `CF_HDROP` 外写入私有格式 `Preferred DropEffect = DROPEFFECT_MOVE`，从资源管理器/桌面粘贴时移动文件；复制路径不变，SSH 远程路径仍只在应用内。手动验收：`cargo test -p cobdeck system_clipboard -- --ignored`（会替换系统剪贴板）；
+- [x] 验证：`cargo test -p cob-search` 25 通过、`cargo test -p cob-remote` 8 通过、`cargo test -p cobdeck` 189 通过、`cargo fmt --all -- --check` 通过。

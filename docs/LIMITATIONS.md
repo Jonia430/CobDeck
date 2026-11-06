@@ -14,9 +14,9 @@
 - 终端响铃是可视的（面板边框短暂闪烁），不发声；像素尺寸查询只支持 CSI 14 t（文本区），CSI 16 t（单元格）底层 alacritty_terminal 不解析；
 - 分屏目录：Windows / Linux 本地读取 shell 进程的实时 cwd，跟随手动 `cd`；macOS 本地无法读取进程 cwd，回退到 pane 创建目录。远程分屏需要在服务器上找到交互 shell 并读取其 cwd（Linux `readlink /proc/<pid>/cwd`，或 `lsof` / `pwdx`），探测失败时回退到 workspace 根；
 - 终端高度增大时会从 scrollback 回拉行；本地 ConPTY 与 SSH 行为一致，尚未实现 Ghostty 的 ConPTY no-pull（`alacritty_terminal` 未暴露该策略，见 `RESIZE.md`）；
-- 远程 FILES 只使用内置依赖目录过滤，不读取远程 `.gitignore`；远程搜索的 context lines 明确降级，因为 grep 输出无法区分上下文行与命中行；
-- 系统文件剪贴板：本地 FILES 的**复制**（`Ctrl+C` 或右键 Copy）会同时写入 Windows `CF_HDROP`，可直接粘贴到资源管理器/其他应用；**剪切**（`Ctrl+X`）与 SSH 远程文件只在本应用内部生效（远程路径在本机不存在，剪切到资源管理器还需要 `CFSTR_PREFERREDDROPEFFECT`）；
-- SSH 文件拖拽：本地文件拖入窗口只会按当前选中的远程目录上传，不能精确落到悬停目录；远程文件也还不能拖出窗口直接下载到资源管理器。目标见 [PRODUCT.md](PRODUCT.md) 3.2（已记录，未实现）；
+- 远程 FILES 会读取工作区根目录到当前目录链上的 `.gitignore` 与 `.git/info/exclude` 并应用到列表（每次列目录都通过 SFTP 取，不缓存）；远程**搜索**仍只使用内置依赖目录过滤，不读取 `.gitignore`。远程搜索的 context lines 已通过 `grep -C` 返回并解析（`./path-line-text`），与本地使用同一套结果渲染；
+- 系统文件剪贴板：本地 FILES 的**复制**（`Ctrl+C` 或右键 Copy）会同时写入 Windows `CF_HDROP`，可直接粘贴到资源管理器/其他应用；**剪切**（`Ctrl+X`）额外写入 `Preferred DropEffect = DROPEFFECT_MOVE`，从资源管理器/桌面粘贴时移动文件；SSH 远程文件只在本应用内部生效（远程路径在本机不存在）；
+- SSH 文件拖拽（S7，2026-11-06 实现）：拖入可落到悬停的远程目录，拖出会把远程内容先下载到本机临时目录再交给 Windows 拖放。仍是 **Windows 优先**：macOS/Linux 的拖出 API 未实现；拖出是“先完整下载、再投放”（任一文件下载失败会取消整次拖出，避免把缺失的文件交给资源管理器），超大目录需要在按住鼠标期间等待下载完成（松开即取消）；递归上传/下载会跳过符号链接；投放成功后临时目录保留 30 分钟，启动时清理超过 24 小时的遗留目录；右侧 **Download file…** 仍是单文件、下载到本机 Downloads 目录；
 - 多仓库/多根 workspace 尚未实现；GIT 面板只保留变更/暂存、提交、分支和提交历史，工作树与单文件时间线已移除；
 - hot exit 备份覆盖所有本地工作区（包括被 stash 的非活动工作区），备份写入是原子的（临时文件 + fsync + rename），删除工作区时会一并删除它的备份；关闭仍有未保存文件的本地工作区会被拒绝，先保存或关闭这些文件；远程工作区不写本地 hot exit 备份；macOS 没有回收站 restore API，删除撤销会给出明确的不支持提示；
 - 少量诊断错误/提示仍为英文；

@@ -69,6 +69,7 @@ impl CobDeckApp {
         self.inline_file_edit = None;
         self.file_undo.clear();
         self.file_error = None;
+        self.external_drop_row = None;
         if self.is_remote() {
             // A remote window has no local filesystem at all: FILES reads the
             // active pane's RemoteFs, and a watcher would be meaningless.
@@ -275,7 +276,6 @@ impl CobDeckApp {
             multiple: false,
             prompt: Some("Upload file".into()),
         });
-        let exists_label = self.tr("already exists", "已存在").to_string();
         cx.spawn(async move |this, cx| {
             let Ok(result) = receiver.await else {
                 return;
@@ -286,48 +286,19 @@ impl CobDeckApp {
             let Some(source) = paths.into_iter().next() else {
                 return;
             };
-            let Some(name) = source.file_name().and_then(|name| name.to_str()) else {
-                return;
-            };
-            let target = if directory.is_empty() {
-                name.to_string()
-            } else {
-                format!("{directory}/{name}")
-            };
-            let target_for_task = target.clone();
-            let (tx, rx) = async_channel::bounded(1);
-            let service_for_task = service.clone();
-            runtime::runtime().spawn(async move {
-                let result = match service_for_task.exists(&target_for_task).resolve().await {
-                    // Same rule as a local drop: never replace an existing
-                    // file without telling the user.
-                    Ok(true) => Err(format!("{exists_label}: {target_for_task}")),
-                    Ok(false) => service_for_task
-                        .upload(source, target_for_task.clone())
-                        .resolve()
-                        .await
-                        .map_err(|error| error.to_string()),
-                    Err(error) => Err(error.to_string()),
-                };
-                let _ = tx.send(result).await;
-            });
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
+            // The picker feeds the same upload path as a drag-and-drop drop:
+            // overwrite confirmation, streaming progress and cancellation all
+            // come from the transfer engine.
             let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(()) => {
-                        this.refresh_tree_dir(&directory, cx);
-                        this.tree.explorer.select_only(&target);
-                    }
-                    Err(error) => this.tree.error = Some(error),
-                }
-                cx.notify();
+                this.handle_external_drop(vec![source], Some(directory.clone()), cx);
             });
         })
         .detach();
     }
 
+    /// Copy OS files into a local workspace root. Remote uploads go through
+    /// [`Self::handle_external_drop`] because they need a target directory and
+    /// the transfer queue.
     pub(super) fn handle_dropped_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if paths.is_empty() {
             return;
@@ -335,67 +306,6 @@ impl CobDeckApp {
         let Some(service) = self.files_service() else {
             return;
         };
-        if service.is_remote() {
-            let selected = self
-                .tree
-                .selected_path()
-                .map(str::to_string)
-                .unwrap_or_default();
-            let directory = if !selected.is_empty() && self.remote_is_dir(&selected) {
-                selected
-            } else {
-                selected
-                    .rsplit_once('/')
-                    .map(|(parent, _)| parent.to_string())
-                    .unwrap_or_default()
-            };
-            let directory_for_ui = directory.clone();
-            let exists_label = self.tr("already exists", "已存在").to_string();
-            let (tx, rx) = async_channel::bounded(1);
-            let service_for_task = service.clone();
-            runtime::runtime().spawn(async move {
-                for source in paths {
-                    let Some(name) = source.file_name().and_then(|name| name.to_str()) else {
-                        continue;
-                    };
-                    let target = if directory.is_empty() {
-                        name.to_string()
-                    } else {
-                        format!("{directory}/{name}")
-                    };
-                    // Dragging onto an existing remote name must not silently
-                    // overwrite it; the local drop path reports the same rule.
-                    let written = match service_for_task.exists(&target).resolve().await {
-                        Ok(true) => Err(format!("{exists_label}: {target}")),
-                        Ok(false) => service_for_task
-                            .upload(source, target.clone())
-                            .resolve()
-                            .await
-                            .map_err(|error| error.to_string()),
-                        Err(error) => Err(error.to_string()),
-                    };
-                    if let Err(error) = written {
-                        let _ = tx.send(Err(error)).await;
-                        return;
-                    }
-                }
-                let _ = tx.send(Ok(())).await;
-            });
-            cx.spawn(async move |this, cx| {
-                let Ok(result) = rx.recv().await else {
-                    return;
-                };
-                let _ = this.update(cx, |this, cx| {
-                    match result {
-                        Ok(()) => this.refresh_tree_dir(&directory_for_ui, cx),
-                        Err(path) => this.tree.error = Some(format!("upload failed: {path}")),
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-            return;
-        }
         let root = service.root_path();
         let mut copied = 0;
         let mut undo_operations = Vec::new();
@@ -865,10 +775,17 @@ impl CobDeckApp {
         cx.notify();
     }
 
-    /// Mirror a local FILES copy into the OS clipboard as `CF_HDROP` so the
-    /// files can be pasted into Explorer or another application. Remote paths
-    /// only exist on the server, so they stay in the in-app clipboard.
-    pub(super) fn copy_local_files_to_system_clipboard(&self, paths: &[String], remote: bool) {
+    /// Mirror a local FILES copy/cut into the OS clipboard as `CF_HDROP` so
+    /// the files can be pasted into Explorer or another application. A cut
+    /// also advertises `DROPEFFECT_MOVE`, so the target moves the files.
+    /// Remote paths only exist on the server, so they stay in the in-app
+    /// clipboard.
+    pub(super) fn write_local_files_to_system_clipboard(
+        &self,
+        paths: &[String],
+        remote: bool,
+        cut: bool,
+    ) {
         if remote || paths.is_empty() {
             return;
         }
@@ -876,7 +793,12 @@ impl CobDeckApp {
             return;
         };
         let absolute: Vec<PathBuf> = paths.iter().map(|path| fs.root().join(path)).collect();
-        if !crate::clipboard::copy_files(&absolute) {
+        let accepted = if cut {
+            crate::clipboard::cut_files(&absolute)
+        } else {
+            crate::clipboard::copy_files(&absolute)
+        };
+        if !accepted {
             log::debug!(
                 "system clipboard did not accept {} file path(s)",
                 absolute.len()
@@ -2073,11 +1995,18 @@ impl CobDeckApp {
     pub(super) fn file_list_view(&self, remote: bool, cx: &mut Context<Self>) -> AnyElement {
         let rows = self.file_rows(remote);
         let count = rows.len();
-        let scroll = if remote {
-            self.tree_scroll.clone()
-        } else {
-            self.tree_scroll.clone()
-        };
+        // Rows are 24 px each; an OS drag is tracked at the list level so the
+        // highlighted target always matches the row under the pointer, even
+        // between two rows that both have a drop listener.
+        let drop_rows: Rc<Vec<Option<String>>> = Rc::new(
+            rows.iter()
+                .map(|row| match row {
+                    FileListRow::Tree { path, .. } => Some(path.clone()),
+                    FileListRow::InlineNew { .. } => None,
+                })
+                .collect(),
+        );
+        let scroll = self.tree_scroll.clone();
         let processor = cx.processor(move |this, range: Range<usize>, _window, cx| {
             let mut items = Vec::with_capacity(range.len());
             for index in range {
@@ -2089,6 +2018,8 @@ impl CobDeckApp {
             }
             items
         });
+        let view = cx.entity().downgrade();
+        let scroll_for_drag = scroll.clone();
         div()
             .id(if remote {
                 "remote-file-list-wrap"
@@ -2098,6 +2029,28 @@ impl CobDeckApp {
             .relative()
             .flex_1()
             .min_h(px(0.0))
+            .when(remote, |this| {
+                this.on_drag_move::<ExternalPaths>(
+                    move |event: &gpui::DragMoveEvent<ExternalPaths>, _window, cx| {
+                        let position = event.event.position;
+                        let target = if event.bounds.contains(&position) {
+                            let scroll_y = scroll_for_drag.0.borrow().base_handle.offset().y;
+                            let relative = position.y - event.bounds.top() + scroll_y;
+                            let index = (f32::from(relative) / 24.0).floor();
+                            if index < 0.0 {
+                                None
+                            } else {
+                                drop_rows.get(index as usize).cloned().flatten()
+                            }
+                        } else {
+                            None
+                        };
+                        let _ = view.update(cx, |this, cx| {
+                            this.set_external_drop_row(target, cx);
+                        });
+                    },
+                )
+            })
             .child(
                 uniform_list(
                     if remote {
@@ -2211,6 +2164,11 @@ impl CobDeckApp {
         let ordered_for_click = ordered;
         let name = name.to_string();
         let is_dir = kind.is_dir();
+        // A remote row is also a drop target for files dragged out of
+        // Explorer: a directory receives into itself, a file into its parent.
+        let drop_directory = remote.then(|| crate::transfer::drop_target_for_row(&path, is_dir));
+        let external_drop_view = cx.entity().downgrade();
+        let drag_start_view = external_drop_view.clone();
         let icon = if is_dir || has_nested {
             if expanded { "▾" } else { "▸" }
         } else {
@@ -2276,9 +2234,20 @@ impl CobDeckApp {
             .gap_1()
             .cursor_pointer()
             .when(selected, |this| this.bg(rgba(theme::selected())))
+            .when(
+                remote
+                    && cx.has_active_drag()
+                    && self.external_drop_row.as_deref() == Some(path.as_str()),
+                |this| this.bg(rgba(theme::accent_bg())),
+            )
             .hover(|style| style.bg(rgba(theme::hover())))
             .when(!editing, |this| {
-                this.on_drag((*drag).clone(), |drag, _, _, cx| {
+                this.on_drag((*drag).clone(), move |drag, _, _, cx| {
+                    // An OS-file drop highlight left from the previous drag
+                    // must not survive into an in-app file drag.
+                    let _ = drag_start_view.update(cx, |this, cx| {
+                        this.set_external_drop_row(None, cx);
+                    });
                     cx.new(|_| FileDragGhost {
                         label: drag.label.clone(),
                     })
@@ -2294,6 +2263,15 @@ impl CobDeckApp {
                             cx,
                         )
                     });
+                })
+                .when_some(drop_directory.clone(), |this, directory| {
+                    this.on_drop::<ExternalPaths>(move |paths, _window, cx| {
+                        let paths = paths.paths().to_vec();
+                        let directory = directory.clone();
+                        let _ = external_drop_view.update(cx, |this, cx| {
+                            this.handle_external_drop(paths, Some(directory.clone()), cx);
+                        });
+                    })
                 })
             })
             .on_mouse_down(
@@ -2626,6 +2604,7 @@ impl CobDeckApp {
             .flex()
             .flex_col()
             .child(self.files_header(remote, &root, width, cx))
+            .child(self.render_transfers(cx))
             .child(
                 div()
                     .id("file-tree-scroll")

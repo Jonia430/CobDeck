@@ -55,6 +55,21 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Ole",
     "Win32_UI_Shell",
 ] }
+# Native drag-out (S7): a shell data object plus an IDropSource handed to OLE.
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+# `#[implement]` expands to paths that name `windows_core` directly; without a
+# direct dependency it would resolve to the unrelated 0.62 copy in the graph.
+windows-core = "0.61"
 
 # GPUI gates its windowing/render backends behind per-platform features. The
 # Windows entry above intentionally enables only the manifest; Linux needs the

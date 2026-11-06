@@ -112,6 +112,8 @@ pub enum RemoteFsError {
         mtime: u64,
         size: u64,
     },
+    /// The transfer was cancelled by the user; no error banner is needed.
+    Cancelled,
     Sftp(String),
 }
 
@@ -126,6 +128,7 @@ impl std::fmt::Display for RemoteFsError {
             Self::Conflict { current_etag, .. } => {
                 write!(f, "remote file changed on disk (etag {current_etag})")
             }
+            Self::Cancelled => write!(f, "transfer cancelled"),
             Self::Sftp(error) => write!(f, "SFTP error: {error}"),
         }
     }
@@ -221,10 +224,57 @@ fn join_abs(base: &str, name: &str) -> String {
 pub struct RemoteFs {
     control: SshControl,
     root: String,
-    /// Extra gitignore-style exclusions from settings. `.gitignore` files are
-    /// not fetched over SFTP; the remote listing applies these patterns and
-    /// the hard-coded dependency directories only.
+    /// Extra gitignore-style exclusions from settings, applied before any
+    /// `.gitignore` rule. `.gitignore` and `.git/info/exclude` are fetched
+    /// over SFTP while listing a directory.
     excludes: Vec<String>,
+}
+
+/// One `.gitignore` source. `base` is the workspace-relative directory the
+/// patterns belong to; git matches patterns relative to that directory and a
+/// deeper file overrides a shallower one.
+struct IgnoreRule {
+    base: String,
+    matcher: ignore::gitignore::Gitignore,
+}
+
+impl IgnoreRule {
+    /// `Some(true)` ignores, `Some(false)` explicitly un-ignores, `None` means
+    /// this file has no opinion about the path.
+    fn decision(&self, relative: &str, is_dir: bool) -> Option<bool> {
+        let path = if self.base.is_empty() {
+            relative
+        } else {
+            relative
+                .strip_prefix(self.base.as_str())?
+                .strip_prefix('/')?
+        };
+        match self.matcher.matched(std::path::Path::new(path), is_dir) {
+            ignore::Match::Ignore(_) => Some(true),
+            ignore::Match::Whitelist(_) => Some(false),
+            ignore::Match::None => None,
+        }
+    }
+}
+
+/// Parse one `.gitignore`/`exclude` file. Patterns are stored relative to
+/// `base`, so the matcher itself is built at the filesystem root.
+fn parse_ignore_rule(base: &str, contents: &str) -> Option<IgnoreRule> {
+    let mut builder = ignore::gitignore::GitignoreBuilder::new("");
+    for line in contents.lines() {
+        let _ = builder.add_line(None, line);
+    }
+    builder.build().ok().map(|matcher| IgnoreRule {
+        base: base.to_string(),
+        matcher,
+    })
+}
+
+/// Read one ignore file over SFTP. A missing or unreadable file is normal and
+/// must not fail the directory listing.
+async fn read_ignore_rule(sftp: &SftpSession, base: &str, abs: &str) -> Option<IgnoreRule> {
+    let bytes = sftp.read(abs).await.ok()?;
+    parse_ignore_rule(base, &String::from_utf8_lossy(&bytes))
 }
 
 impl RemoteFs {
@@ -272,6 +322,44 @@ impl RemoteFs {
             .collect();
     }
 
+    /// `.gitignore` matchers that apply to direct children of `dir`, ordered
+    /// from highest to lowest precedence: the directory's own file first, then
+    /// each ancestor up to the workspace root, then `.git/info/exclude`.
+    /// Missing files are simply absent; a failed read (permissions, a
+    /// directory in the way) is treated the same way instead of failing the
+    /// whole listing.
+    async fn gitignore_rules(&self, dir: &str, sftp: &SftpSession) -> Vec<IgnoreRule> {
+        let mut bases = vec![String::new()];
+        if !dir.is_empty() {
+            let mut current = String::new();
+            for part in dir.split('/').filter(|part| !part.is_empty()) {
+                current = if current.is_empty() {
+                    part.to_string()
+                } else {
+                    format!("{current}/{part}")
+                };
+                bases.push(current.clone());
+            }
+        }
+        let mut rules = Vec::new();
+        for base in bases.iter().rev() {
+            let abs = if base.is_empty() {
+                format!("{}/.gitignore", self.root)
+            } else {
+                format!("{}/{base}/.gitignore", self.root)
+            };
+            if let Some(rule) = read_ignore_rule(sftp, base, &abs).await {
+                rules.push(rule);
+            }
+        }
+        if let Some(rule) =
+            read_ignore_rule(sftp, "", &format!("{}/.git/info/exclude", self.root)).await
+        {
+            rules.push(rule);
+        }
+        rules
+    }
+
     pub async fn list(
         &self,
         relative: &str,
@@ -285,6 +373,7 @@ impl RemoteFs {
         }
         let mut entries = Vec::new();
         let mut truncated = false;
+        let ignore_rules = self.gitignore_rules(&path, &sftp).await;
         let matcher = if self.excludes.is_empty() {
             None
         } else {
@@ -305,11 +394,18 @@ impl RemoteFs {
                 continue;
             }
             let relative = join_rel(&path, &name);
-            if matcher.as_ref().is_some_and(|matcher| {
+            let settings_ignored = matcher.as_ref().is_some_and(|matcher| {
                 matcher
                     .matched_path_or_any_parents(&relative, is_dir)
                     .is_ignore()
-            }) {
+            });
+            // Settings excludes win; then the nearest `.gitignore` decides,
+            // and its answer (ignore or explicit `!` whitelist) is final.
+            let gitignored = ignore_rules
+                .iter()
+                .find_map(|rule| rule.decision(&relative, is_dir))
+                .unwrap_or(false);
+            if settings_ignored || gitignored {
                 continue;
             }
             if !show_hidden && name.starts_with('.') {
@@ -405,6 +501,177 @@ impl RemoteFs {
             eol,
             etag,
         })
+    }
+
+    /// Stream one local file into the workspace.
+    ///
+    /// The target is written through a sibling temp file and renamed, so a
+    /// cancelled or failed upload never leaves a partial file under the real
+    /// name. `progress` receives the number of bytes written so far.
+    pub async fn upload_stream(
+        &self,
+        source: &std::path::Path,
+        relative: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+        progress: &mut (dyn FnMut(u64) + Send),
+    ) -> Result<(), RemoteFsError> {
+        let (rel, target) = self.resolve_parent(relative).await?;
+        let parent = target
+            .rsplit_once('/')
+            .map(|(parent, _)| parent.to_string())
+            .ok_or_else(|| RemoteFsError::BadPath(rel.clone()))?;
+        let temp = format!("{parent}/{}", self.temp_file_name("upload"));
+        let sftp = self.sftp().await?;
+        // A replacing upload keeps the target's permissions, like a save does.
+        let existing_mode = if sftp.try_exists(&target).await? {
+            let metadata = sftp.metadata(&target).await?;
+            if metadata.file_type().is_dir() {
+                return Err(RemoteFsError::IsDirectory(rel));
+            }
+            metadata.permissions
+        } else {
+            None
+        };
+        let mut input = tokio::fs::File::open(source)
+            .await
+            .map_err(|error| RemoteFsError::Sftp(error.to_string()))?;
+        let result = async {
+            let mut file = sftp.create(&temp).await?;
+            let mut buffer = vec![0u8; 64 * 1024];
+            let mut done = 0u64;
+            loop {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(RemoteFsError::Cancelled);
+                }
+                let read = input
+                    .read(&mut buffer)
+                    .await
+                    .map_err(|error| RemoteFsError::Sftp(error.to_string()))?;
+                if read == 0 {
+                    break;
+                }
+                file.write_all(&buffer[..read]).await?;
+                done += read as u64;
+                progress(done);
+            }
+            file.flush().await?;
+            drop(file);
+            if let Some(mode) = existing_mode
+                && let Err(error) = sftp
+                    .set_metadata(
+                        &temp,
+                        FileAttributes {
+                            permissions: Some(mode),
+                            ..FileAttributes::default()
+                        },
+                    )
+                    .await
+            {
+                log::warn!("could not preserve permissions on {target}: {error}");
+            }
+            replace_remote_file(&sftp, &temp, &target).await
+        }
+        .await;
+        if result.is_err() {
+            let _ = sftp.remove_file(&temp).await;
+        }
+        result
+    }
+
+    /// Stream one remote file to a local path.
+    ///
+    /// `create_new` keeps a name that appeared after the caller's existence
+    /// check from being overwritten, and a cancelled or failed transfer removes
+    /// the partial local file again.
+    pub async fn download_stream(
+        &self,
+        relative: &str,
+        target: &std::path::Path,
+        cancel: &std::sync::atomic::AtomicBool,
+        progress: &mut (dyn FnMut(u64) + Send),
+    ) -> Result<(), RemoteFsError> {
+        let (rel, abs) = self.resolve_read(relative).await?;
+        let sftp = self.sftp().await?;
+        let metadata = sftp.metadata(&abs).await?;
+        if metadata.file_type().is_dir() {
+            return Err(RemoteFsError::IsDirectory(rel));
+        }
+        let mut source = sftp.open(&abs).await?;
+        // Open before the transfer block: a pre-existing target must fail
+        // without the cleanup below deleting a file this call did not create.
+        let mut out = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)
+            .await
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::AlreadyExists => {
+                    RemoteFsError::Exists(target.display().to_string())
+                }
+                _ => RemoteFsError::Sftp(error.to_string()),
+            })?;
+        let result = async {
+            let mut buffer = vec![0u8; 64 * 1024];
+            let mut done = 0u64;
+            loop {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(RemoteFsError::Cancelled);
+                }
+                let read = source.read(&mut buffer).await?;
+                if read == 0 {
+                    break;
+                }
+                out.write_all(&buffer[..read])
+                    .await
+                    .map_err(|error| RemoteFsError::Sftp(error.to_string()))?;
+                done += read as u64;
+                progress(done);
+            }
+            out.flush()
+                .await
+                .map_err(|error| RemoteFsError::Sftp(error.to_string()))?;
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(target).await;
+        }
+        result
+    }
+
+    /// An unfiltered directory listing for recursive transfers.
+    ///
+    /// [`Self::list`] hides `.git`, dependency directories, ignored patterns
+    /// and dotfiles because the FILES panel should; moving a directory must not
+    /// silently drop those entries.
+    pub async fn list_all(&self, relative: &str) -> Result<Vec<RemoteEntry>, RemoteFsError> {
+        let (path, abs) = self.resolve_read(relative).await?;
+        let sftp = self.sftp().await?;
+        let metadata = sftp.metadata(&abs).await?;
+        if !metadata.file_type().is_dir() {
+            return Err(RemoteFsError::BadPath(path));
+        }
+        let mut entries = Vec::new();
+        for entry in sftp.read_dir(&abs).await? {
+            let name = entry.file_name();
+            let file_type = entry.file_type();
+            let kind = match file_type {
+                FileType::Dir => RemoteKind::Dir,
+                FileType::File => RemoteKind::File,
+                FileType::Symlink => RemoteKind::Symlink,
+                FileType::Other => RemoteKind::Other,
+            };
+            let metadata = entry.metadata();
+            entries.push(RemoteEntry {
+                path: join_rel(&path, &name),
+                name,
+                kind,
+                size: (kind == RemoteKind::File).then_some(metadata.len()),
+                mtime: metadata.modified().ok().and_then(to_secs),
+                has_children: matches!(kind, RemoteKind::Dir),
+            });
+        }
+        Ok(entries)
     }
 
     /// Metadata for one remote entry.
@@ -1016,5 +1283,38 @@ mod tests {
         assert!(looks_binary(&[0, 1, 2]));
         assert!(!looks_binary(b"plain text\n"));
         assert!(is_image_extension("PNG".to_ascii_lowercase().as_str()));
+    }
+
+    #[test]
+    fn gitignore_rules_match_relative_to_their_directory() {
+        let root = parse_ignore_rule("", "*.log\nbuild/\n").expect("root rule");
+        assert_eq!(root.decision("debug.log", false), Some(true));
+        assert_eq!(root.decision("build", true), Some(true));
+        assert_eq!(root.decision("src/main.rs", false), None);
+
+        // A nested file only speaks about paths below its own directory.
+        let nested = parse_ignore_rule("src", "secret.txt\n").expect("nested rule");
+        assert_eq!(nested.decision("src/secret.txt", false), Some(true));
+        assert_eq!(nested.decision("other/secret.txt", false), None);
+    }
+
+    #[test]
+    fn a_deeper_gitignore_can_whitelist_what_a_parent_ignored() {
+        let parent = parse_ignore_rule("", "*.log\n").expect("parent");
+        let child = parse_ignore_rule("logs", "!keep.log\n").expect("child");
+        // The listing walks deepest first, so the child's whitelist is final.
+        let rules = [child, parent];
+        assert_eq!(
+            rules
+                .iter()
+                .find_map(|rule| rule.decision("logs/keep.log", false)),
+            Some(false)
+        );
+        assert_eq!(
+            rules
+                .iter()
+                .find_map(|rule| rule.decision("logs/drop.log", false)),
+            Some(true)
+        );
     }
 }

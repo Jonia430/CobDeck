@@ -614,6 +614,104 @@ async fn sftp_list_read_write_rename_delete() {
     .expect("save with etag");
     assert_eq!(fs.read_file("bom.txt").await.unwrap().text, "second\n");
 
+    // Streaming transfers report progress, keep the target atomic, and clean
+    // up their partial temp file when cancelled.
+    let staging = tempfile::tempdir().unwrap();
+    let source = staging.path().join("streamed.txt");
+    let payload = "streamed line\n".repeat(2_000);
+    fs::write(&source, &payload).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut uploaded = 0u64;
+    fs.upload_stream(&source, "streamed.txt", &cancel, &mut |done| {
+        uploaded = done
+    })
+    .await
+    .expect("stream upload");
+    assert_eq!(uploaded, payload.len() as u64);
+    assert_eq!(
+        fs.read_file("streamed.txt")
+            .await
+            .expect("read upload")
+            .text,
+        payload
+    );
+
+    // A second upload replaces the target atomically.
+    let replacement = "replacement\n";
+    fs::write(&source, replacement).unwrap();
+    fs.upload_stream(&source, "streamed.txt", &cancel, &mut |_| {})
+        .await
+        .expect("replace by stream");
+    assert_eq!(
+        fs.read_file("streamed.txt")
+            .await
+            .expect("read replaced")
+            .text,
+        replacement
+    );
+    fs::write(&source, &payload).unwrap();
+    fs.upload_stream(&source, "streamed.txt", &cancel, &mut |_| {})
+        .await
+        .expect("restore payload");
+
+    let downloaded = staging.path().join("downloaded.txt");
+    let mut reported = 0u64;
+    fs.download_stream("streamed.txt", &downloaded, &cancel, &mut |done| {
+        reported = done
+    })
+    .await
+    .expect("stream download");
+    assert_eq!(reported, payload.len() as u64);
+    assert_eq!(fs::read_to_string(&downloaded).unwrap(), payload);
+
+    let cancelled = std::sync::atomic::AtomicBool::new(true);
+    assert!(matches!(
+        fs.upload_stream(&source, "streamed.txt", &cancelled, &mut |_| {})
+            .await,
+        Err(cob_remote::RemoteFsError::Cancelled)
+    ));
+    assert_eq!(
+        fs.read_file("streamed.txt")
+            .await
+            .expect("target kept")
+            .text,
+        payload
+    );
+    // A name that already exists locally is refused and left untouched.
+    let existing = staging.path().join("existing.txt");
+    fs::write(&existing, "keep me\n").unwrap();
+    assert!(matches!(
+        fs.download_stream("streamed.txt", &existing, &cancel, &mut |_| {})
+            .await,
+        Err(cob_remote::RemoteFsError::Exists(_))
+    ));
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "keep me\n");
+
+    let cancelled_download = staging.path().join("cancelled.txt");
+    assert!(matches!(
+        fs.download_stream("streamed.txt", &cancelled_download, &cancelled, &mut |_| {})
+            .await,
+        Err(cob_remote::RemoteFsError::Cancelled)
+    ));
+    assert!(
+        !cancelled_download.exists(),
+        "a cancelled download must not leave a partial local file"
+    );
+
+    // `list_all` is the transfer listing: unlike the FILES listing it keeps
+    // dotfiles and dependency directories, so moving a directory is lossless.
+    fs.write_file(".hidden.txt", b"hidden\n").await.unwrap();
+    let all = fs.list_all("").await.expect("unfiltered listing");
+    assert!(all.iter().any(|entry| entry.name == ".hidden.txt"));
+    let filtered = fs.list("", false).await.expect("filtered listing");
+    assert!(
+        !filtered
+            .entries
+            .iter()
+            .any(|entry| entry.name == ".hidden.txt")
+    );
+    fs.delete_file(".hidden.txt").await.unwrap();
+
     // Mutations never follow a symlink: deleting or moving the link leaves the
     // target alone, and copying a link is refused.
     if symlink_file(

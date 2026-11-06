@@ -76,21 +76,28 @@ impl SearchPlan {
         let options = &self.options;
         // `-r` (not `-R`): symlinks inside the tree must not be followed, or a
         // link can expose files outside the remote workspace root.
-        let mut flags = vec!["-r", "-I"];
+        let mut flags: Vec<String> = vec!["-r".into(), "-I".into()];
         match self.mode {
-            SearchMode::Files { .. } => flags.push("-l"),
-            SearchMode::Matches { .. } | SearchMode::Content { .. } => flags.push("-n"),
+            SearchMode::Files { .. } => flags.push("-l".into()),
+            SearchMode::Matches { .. } | SearchMode::Content { .. } => flags.push("-n".into()),
         }
         // Smart case is applied here, not left to the caller: a query with an
         // uppercase character is case-sensitive on both backends.
         if !options.effective_case_sensitive(query) {
-            flags.push("-i");
+            flags.push("-i".into());
         }
         if options.whole_word {
-            flags.push("-w");
+            flags.push("-w".into());
         }
-        flags.push(if options.regex { "-E" } else { "-F" });
-        flags.push("--binary-files=without-match");
+        flags.push(if options.regex { "-E" } else { "-F" }.into());
+        flags.push("--binary-files=without-match".into());
+        // Context lines only matter to the SEARCH panel; the command palette
+        // parses the same output shape and would just render more rows. The cap
+        // matches the local walker (`SearchOptions::context_lines.min(20)`).
+        let context = options.context_lines.min(20);
+        if context > 0 && matches!(self.mode, SearchMode::Matches { .. }) {
+            flags.push(format!("-C {context}"));
+        }
 
         let include = glob_flags(&options.include, "--include", quote);
         let exclude = glob_flags(&options.exclude, "--exclude", quote);
@@ -129,12 +136,6 @@ impl SearchPlan {
             .map(str::trim)
             .filter(|line| !line.is_empty())
             .collect();
-        let contents: Vec<&str> = content_text
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect();
-
         let mut ranked = Vec::new();
         for line in names.iter().take(caps.name_lines) {
             let Some(path) = line.strip_prefix("./") else {
@@ -155,10 +156,11 @@ impl SearchPlan {
             .map(|(_, path, name)| RemoteFileHit { path, name })
             .collect();
 
+        let contents = parse_grep_lines(content_text, caps.content_hits);
         let truncated = names.len() >= caps.name_lines || contents.len() >= caps.content_hits;
         Some(RemoteSearchOutput {
             files,
-            contents: parse_grep_lines(content_text, caps.content_hits),
+            contents,
             truncated,
         })
     }
@@ -193,6 +195,10 @@ pub struct RemoteContentHit {
     pub path: String,
     pub line: usize,
     pub preview: String,
+    /// `grep -C` context, in file order. Empty when the request did not ask
+    /// for context or the match sits at the group boundary.
+    pub context_before: Vec<String>,
+    pub context_after: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -203,13 +209,65 @@ pub struct RemoteSearchOutput {
     pub truncated: bool,
 }
 
-/// Parse `grep -n` output (`./path:line:text`) into content hits.
+/// Parse `grep -n` output (`./path:line:text`) into content hits, attaching
+/// `grep -C` context (`./path-line-text`) to the neighbouring match. A `--`
+/// line ends one context group; grep emits it when matches are not adjacent.
 pub fn parse_grep_lines(output: &str, limit: usize) -> Vec<RemoteContentHit> {
-    output
-        .lines()
-        .filter_map(parse_grep_line)
-        .take(limit)
-        .collect()
+    let mut hits = Vec::new();
+    let mut group: Vec<GrepEntry> = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "--" {
+            flush_group(&mut group, &mut hits, limit);
+            continue;
+        }
+        if let Some(hit) = parse_grep_line(line) {
+            group.push(GrepEntry::Match(hit));
+        } else if let Some(text) = parse_grep_context_line(line) {
+            group.push(GrepEntry::Context(text));
+        }
+    }
+    flush_group(&mut group, &mut hits, limit);
+    hits.truncate(limit);
+    hits
+}
+
+enum GrepEntry {
+    Match(RemoteContentHit),
+    Context(String),
+}
+
+/// Turn one grep context group into hits. Context between two matches belongs
+/// to both (`context_after` of the first, `context_before` of the second),
+/// matching the local walker, which slices the same file lines both ways.
+fn flush_group(group: &mut Vec<GrepEntry>, hits: &mut Vec<RemoteContentHit>, limit: usize) {
+    for (index, entry) in group.iter().enumerate() {
+        if hits.len() >= limit {
+            break;
+        }
+        let GrepEntry::Match(hit) = entry else {
+            continue;
+        };
+        let mut hit = hit.clone();
+        for entry in group[..index].iter().rev() {
+            let GrepEntry::Context(text) = entry else {
+                break;
+            };
+            hit.context_before.push(text.clone());
+        }
+        hit.context_before.reverse();
+        for entry in &group[index + 1..] {
+            let GrepEntry::Context(text) = entry else {
+                break;
+            };
+            hit.context_after.push(text.clone());
+        }
+        hits.push(hit);
+    }
+    group.clear();
 }
 
 fn parse_grep_line(line: &str) -> Option<RemoteContentHit> {
@@ -228,7 +286,27 @@ fn parse_grep_line(line: &str) -> Option<RemoteContentHit> {
         path: path.to_string(),
         line: line_number,
         preview: parts.next().unwrap_or("").trim_end().to_string(),
+        context_before: Vec::new(),
+        context_after: Vec::new(),
     })
+}
+
+/// `grep -C` prints context as `./path-line-text`. Ambiguity with a hyphenated
+/// path or text is inherent to this format; the numeric second field is what
+/// distinguishes it from any other line.
+fn parse_grep_context_line(line: &str) -> Option<String> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut parts = line.splitn(3, '-');
+    let raw_path = parts.next()?;
+    parts.next()?.parse::<usize>().ok()?;
+    let path = raw_path.trim_start_matches("./");
+    if path.is_empty() || path_is_hidden(path) {
+        return None;
+    }
+    Some(parts.next().unwrap_or("").trim_end().to_string())
 }
 
 /// Parse `grep -l` output into workspace-relative paths.
@@ -326,6 +404,50 @@ mod tests {
             .unwrap();
         assert!(parsed.truncated);
         assert_eq!(parsed.files.len(), 2);
+    }
+
+    #[test]
+    fn remote_matches_request_and_attach_context_lines() {
+        let options = SearchOptions {
+            context_lines: 2,
+            ..SearchOptions::default()
+        };
+        let command = plan(options.clone(), SearchMode::Matches { limit: 100 })
+            .remote_command("/srv/app", "hit", quote);
+        assert!(command.contains("-C 2"), "{command}");
+
+        // The command palette reuses the content parser; context there would
+        // only add rows it never displays.
+        let command = plan(options, SearchMode::Content { limit: 10 })
+            .remote_command("/srv/app", "hit", quote);
+        assert!(!command.contains(" -C "), "{command}");
+
+        let output = "./a.rs\n__COBDECK_FILE_SEARCH__\n\
+                      ./a.rs-1-before\n\
+                      ./a.rs:2:hit one\n\
+                      ./a.rs-3-middle\n\
+                      ./a.rs:4:hit two\n\
+                      ./a.rs-5-after\n\
+                      --\n\
+                      ./b.rs:9:other\n";
+        let parsed = plan(SearchOptions::default(), SearchMode::Matches { limit: 100 })
+            .parse_remote(output, "hit", ParseCaps::default())
+            .unwrap();
+        assert_eq!(parsed.contents.len(), 3);
+        // Context between two hits belongs to both, like the local walker.
+        assert_eq!(parsed.contents[0].context_before, vec!["before"]);
+        assert_eq!(parsed.contents[0].context_after, vec!["middle"]);
+        assert_eq!(parsed.contents[1].context_before, vec!["middle"]);
+        assert_eq!(parsed.contents[1].context_after, vec!["after"]);
+        assert!(parsed.contents[2].context_before.is_empty());
+        assert_eq!(parsed.contents[2].path, "b.rs");
+    }
+
+    #[test]
+    fn context_and_separator_lines_are_not_hits() {
+        assert!(parse_grep_lines("./a.rs-3:only context\n", 10).is_empty());
+        assert!(parse_grep_lines("./a.rs-3-only context\n", 10).is_empty());
+        assert!(parse_grep_lines("--\n", 10).is_empty());
     }
 
     #[test]

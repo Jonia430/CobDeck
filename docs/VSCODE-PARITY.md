@@ -1022,7 +1022,8 @@ pub struct SearchMatch {
 - [x] 2026-10-31 阶段一决策收口：Search Editor 与 Entity 级渲染隔离**不做**。Entity 隔离不可行的依据：GPUI 0.2.2 在父视图渲染时强制子视图重绘（prepaint 缓存要求 `!window.refreshing`），且子视图通知会把祖先标脏，拆 Entity 无法避免拖动分界线时的整树重建；数据层虚拟化已把每帧构造限制在可见行。
 - [x] 2026-11-01 代码评审 P0 修复（详见 [CODE-REVIEW-2026-11-01.md](CODE-REVIEW-2026-11-01.md) §9）：本地/远程保存改为 rename 覆盖而不是先删后改名；本地与 SFTP 的 delete/rename/copy 不再跟随末级符号链接；远程 etag 加入内容哈希（同秒同长度改动可检测），写前置校验带 `force`，冲突横幅 Reload / Force 在本地和远程都可用；远程编辑器保存按 tab id 匹配并有 in-flight 状态，写盘失败不会关闭标签；远程新建文件走 `create_file`，上传/拖放先查重；diff 标签保存保留原编码/行尾/etag；hot exit 覆盖所有本地工作区、原子写、删除工作区时清理备份；远程 SCM 与本地一致（`add -A`、smart commit 只 stage 过滤后的路径、失败保留提交消息、Commit & Push 真正 push）；主题调色板经 `Command::SetPalette` 进入终端单元格；模态统一由 `modal_is_open` 门控快捷键；命令面板默认 `Ctrl+Shift+P`。
 - [x] 2026-11-04：真实窗口帧预算基准与自动化冒烟完成（`scripts\smoke.ps1` + `scripts\ui.ps1` + `scripts\bench-fixture.ps1`）；同时修复 SEARCH 面板本地结果被截断为 100 条的缺陷。数据见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) 的 2026-11-04 条目。
-- [x] FilesService 统一门面（S6，S7 SFTP 拖拽的前置）：2026-11-05 搜索/替换、Quick Open、复制/移动、上传、恢复读取、下载、reveal、文件 undo 与 diff 远端读取全部迁移。仍未完成的是 S7 拖拽上传/下载本身。多仓库/多根 workspace、Search Editor、Entity 级渲染隔离已于 2026-10-31 决定不做；回收站、stash 内容查看与大文件/长行/图片边界已完成。
+- [x] FilesService 统一门面（S6）：2026-11-05 搜索/替换、Quick Open、复制/移动、上传、恢复读取、下载、reveal、文件 undo 与 diff 远端读取全部迁移。
+- [x] 2026-11-06 S7 SFTP 拖拽上传/下载：拖入按悬停目录上传并弹覆盖/跳过确认；拖出把远程内容流式暂存到本地后经 Windows OLE 交给资源管理器；传输条显示进度、支持逐项取消，单文件失败不阻断。实现见 `apps/desktop/src/app/transfers.rs` 与 `drag_out.rs`，细节见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md)。多仓库/多根 workspace、Search Editor、Entity 级渲染隔离已于 2026-10-31 决定不做；回收站、stash 内容查看与大文件/长行/图片边界已完成。
 
 ### Phase 0 验收
 

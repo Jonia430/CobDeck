@@ -11,11 +11,24 @@ use std::path::PathBuf;
 /// platform accepted them; unsupported platforms always return false.
 #[cfg(windows)]
 pub fn copy_files(paths: &[PathBuf]) -> bool {
-    imp::copy_files(paths)
+    imp::put_files(paths, false)
+}
+
+/// Like [`copy_files`], but also advertises `DROPEFFECT_MOVE` through the
+/// private "Preferred DropEffect" format, so Explorer and other drop targets
+/// move the files instead of copying them.
+#[cfg(windows)]
+pub fn cut_files(paths: &[PathBuf]) -> bool {
+    imp::put_files(paths, true)
 }
 
 #[cfg(not(windows))]
 pub fn copy_files(_paths: &[PathBuf]) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn cut_files(_paths: &[PathBuf]) -> bool {
     false
 }
 
@@ -29,15 +42,19 @@ mod imp {
 
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
     };
-    use windows_sys::Win32::System::Ole::CF_HDROP;
+    use windows_sys::Win32::System::Ole::{CF_HDROP, DROPEFFECT_MOVE};
     use windows_sys::Win32::UI::Shell::DROPFILES;
 
-    pub fn copy_files(paths: &[PathBuf]) -> bool {
+    /// Explorer reads this private clipboard format to decide whether a
+    /// `CF_HDROP` paste is a copy or a move.
+    const PREFERRED_DROP_EFFECT: &str = "Preferred DropEffect";
+
+    pub fn put_files(paths: &[PathBuf], cut: bool) -> bool {
         let paths: Vec<PathBuf> = paths
             .iter()
             .filter(|path| path.is_absolute())
@@ -67,13 +84,49 @@ mod imp {
             EmptyClipboard();
             // On success the clipboard owns the block; do not free it.
             let stored = SetClipboardData(u32::from(CF_HDROP), memory);
+            let moved = !cut || set_preferred_drop_effect(DROPEFFECT_MOVE);
             CloseClipboard();
             if stored.is_null() {
                 GlobalFree(memory);
                 return false;
             }
+            if cut && !moved {
+                // The files are still on the clipboard as a copy; dropping
+                // them somewhere copies instead of moves, which is safe.
+                log::debug!("clipboard did not accept the preferred drop effect");
+            }
             true
         }
+    }
+
+    /// Write the `DWORD` preferred drop effect (copy/move/link) next to the
+    /// `CF_HDROP` payload. Must be called while the clipboard is open.
+    unsafe fn set_preferred_drop_effect(effect: u32) -> bool {
+        let name: Vec<u16> = PREFERRED_DROP_EFFECT
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let format = unsafe { RegisterClipboardFormatW(name.as_ptr()) };
+        if format == 0 {
+            return false;
+        }
+        let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, size_of::<u32>()) };
+        if memory.is_null() {
+            return false;
+        }
+        let target = unsafe { GlobalLock(memory).cast::<u32>() };
+        if target.is_null() {
+            unsafe { GlobalFree(memory) };
+            return false;
+        }
+        unsafe { *target = effect };
+        unsafe { GlobalUnlock(memory) };
+        let stored = unsafe { SetClipboardData(format, memory) };
+        if stored.is_null() {
+            unsafe { GlobalFree(memory) };
+            return false;
+        }
+        true
     }
 
     /// Another process can hold the clipboard for a few milliseconds; retry
@@ -173,6 +226,37 @@ mod imp {
         /// `cargo test -p cobdeck system_clipboard -- --ignored`.
         #[test]
         #[ignore = "replaces the system clipboard"]
+        fn system_clipboard_cut_advertises_move() {
+            use windows_sys::Win32::System::DataExchange::GetClipboardData;
+
+            let path = std::env::temp_dir().join(format!("cobdeck-cut-{}.txt", std::process::id()));
+            std::fs::write(&path, b"probe").expect("temp file");
+            assert!(crate::clipboard::cut_files(std::slice::from_ref(&path)));
+
+            unsafe {
+                assert!(OpenClipboard(std::ptr::null_mut()) != 0);
+                let name: Vec<u16> = PREFERRED_DROP_EFFECT
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let format = RegisterClipboardFormatW(name.as_ptr());
+                assert_ne!(format, 0);
+                let handle = GetClipboardData(format);
+                assert!(!handle.is_null(), "no preferred drop effect");
+                let pointer = GlobalLock(handle).cast::<u32>();
+                assert!(!pointer.is_null());
+                let effect = *pointer;
+                GlobalUnlock(handle);
+                CloseClipboard();
+                assert_eq!(effect, DROPEFFECT_MOVE);
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+
+        /// Replaces the real clipboard; run deliberately:
+        /// `cargo test -p cobdeck system_clipboard -- --ignored`.
+        #[test]
+        #[ignore = "replaces the system clipboard"]
         fn system_clipboard_round_trip() {
             use windows_sys::Win32::System::DataExchange::GetClipboardData;
             use windows_sys::Win32::UI::Shell::DragQueryFileW;
@@ -180,7 +264,7 @@ mod imp {
             let path =
                 std::env::temp_dir().join(format!("cobdeck-clipboard-{}.txt", std::process::id()));
             std::fs::write(&path, b"probe").expect("temp file");
-            assert!(super::copy_files(std::slice::from_ref(&path)));
+            assert!(crate::clipboard::copy_files(std::slice::from_ref(&path)));
 
             unsafe {
                 assert!(OpenClipboard(std::ptr::null_mut()) != 0);

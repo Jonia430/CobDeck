@@ -2,6 +2,7 @@
 
 mod app;
 mod clipboard;
+mod drag_out;
 mod find;
 mod fonts;
 mod fs_service;
@@ -11,6 +12,7 @@ mod runtime;
 mod starship;
 mod storage;
 mod theme;
+mod transfer;
 mod ui;
 
 use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
@@ -154,6 +156,9 @@ fn main() {
     // Remote images are decoded from temp copies; drop the ones no tab can
     // still be showing so the directory does not grow forever.
     image_cache::prune(&image_cache::dir(), image_cache::MAX_AGE);
+    // Drag-out staging directories are deleted after the shell finishes the
+    // copy; remove the ones left behind by a crash or a long-running instance.
+    drag_out::prune(&drag_out::dir(), drag_out::MAX_AGE);
 
     gpui::Application::new().run(|cx| {
         fonts::install(cx);

@@ -1187,8 +1187,8 @@ fn remote_content_hit(hit: cob_search::plan::RemoteContentHit) -> cob_search::Se
         match_len: 0,
         start: 0,
         end: 0,
-        context_before: Vec::new(),
-        context_after: Vec::new(),
+        context_before: hit.context_before,
+        context_after: hit.context_after,
     }
 }
 
@@ -1260,6 +1260,7 @@ fn map_remote_error(error: RemoteFsError) -> FsError {
             mtime,
             size,
         },
+        RemoteFsError::Cancelled => FsError::Io("transfer cancelled".to_string()),
         RemoteFsError::Sftp(message) => FsError::Io(message),
     }
 }
