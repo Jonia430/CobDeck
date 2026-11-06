@@ -32,7 +32,7 @@
 - resize 和输出进入**同一个有序队列**：先消化已到达的输出，再对网格做 reflow，最后通知 PTY/SSH；
 - 帧发布是 latest-wins，快速输出时中间帧可以被丢弃，但字节永远不会被丢弃或重放。
 
-详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/RESIZE.md](docs/RESIZE.md)。
+详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/RESIZE.md](docs/RESIZE.md)；主题与显示层的边界、自定义主题方案见 [docs/THEMING.md](docs/THEMING.md)。
 
 ## 目录结构
 

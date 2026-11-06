@@ -1,0 +1,418 @@
+# 主题系统设计与待办
+
+更新于 2026-11-06。目标：把**显示层**从**内核**里彻底剥离，让主题成为可外部编辑、可热加载的显示数据；让同类组件只有一份交互实现；改主题/改外观只改显示效果，不改终端/会话/行模型/文件/Git 的任何行为。
+
+相关：[ARCHITECTURE.md](ARCHITECTURE.md)（会话数据流与 `SetPalette` 契约）、[CODE-REVIEW-2026-11-01.md](CODE-REVIEW-2026-11-01.md)（P0-17 主题调色板到不了终端单元格的修复记录）。
+
+## 1. 目标与非目标
+
+### 定位：内核轻，外观后置
+
+当前实现是**轻量原生**路线：单进程、无 Node/WebView/Electron/Tauri 运行时，release 是一个约 41 MB 的单 exe（含内嵌字体与预编译 shader）。内核（VT、会话 actor、PTY/SSH、文件、Git）只负责功能，**外观不在任何正确性路径上**。
+
+因此确立三条不可退让的约束：
+
+1. **外观可后置**：不投入外观优化时，应用必须完整可用（默认主题即可）；
+2. **外观可替换**：换主题、换皮肤、加动效只改显示层，不得要求改内核，也不得改变交互语义；
+3. **外观可关闭**：关闭主题/动效（回退默认、减少动效）不影响任何会话、文件、Git 行为。
+
+换句话说：**功能与外观是两个可独立演进的层**，本方案（P0–P4）先解决“换皮不改逻辑”，P5 解决“同类组件只有一份交互实现”，P6 才是“前端级观感”。
+
+### 目标
+
+1. **内核零主题依赖**：`cob-term` / `cob-session` / `cob-ssh` / `cob-git` 不认识 `Theme`，只认纯数据 `Palette`。这条现在成立，后续不得破坏。
+2. **主题是数据不是代码**：新增一个主题 = 放一个 `themes/*.toml`，不改代码、不发版。
+3. **显示层是 `(state, theme)` 的函数**：渲染只读快照，不读全局可变状态；同一个状态配不同主题，只应产生不同像素。
+4. **主题只覆盖显示**：颜色、字体、安全子集内的度量、语法色。不参与布局语义、会话判定、Git 判定、键位。
+5. **失败安全**：坏主题回退内置主题并给出可读错误，绝不黑屏、崩溃或静默回退。
+6. **交互实现唯一**：同类组件（列表行、按钮、弹层、输入框）只有一份 hover/选中/焦点/键盘实现，feature 只传语义 props（见 §5.5、P5）。
+
+### 非目标（本期不做）
+
+- CSS / 脚本化皮肤、动画、阴影（GPUI 0.2.2 未暴露或代价过高）；
+- 在线主题市场、主题订阅；
+- 每个 pane 独立主题（进程级即可，P2 保留窗口级能力）；
+- 主题改变终端解析、键位、布局算法；
+- 直接导入 VS Code 的 `*-color-theme.json`（token 模型不同，记入后续可能）。
+
+## 2. 现状审计（2026-11-06）
+
+### 2.1 已经成立的部分
+
+- **内核侧**：`FrameCell` 直接携带解析后的 `Rgb`（[frame.rs](../crates/cob-term/src/frame.rs:31)），颜色在 `Terminal::frame()` 里按当前 `Palette` 解析进 cell（[terminal.rs](../crates/cob-term/src/terminal.rs:302)）。UI 只画快照，不重涂单元格。
+- **入口唯一**：主题切换走 `SessionHandle::set_palette` → `Command::SetPalette` → actor 重解析并重发帧（[actor.rs](../crates/cob-session/src/actor.rs:185)、[terminal.rs](../crates/cob-term/src/terminal.rs:124)）。只动颜色，不动字节/网格。
+- **UI 单入口**：`apps/desktop/src` 内 801 处 `theme::*` 调用，`theme.rs` 之外 **0 处** `rgb(0x…)` 颜色字面量，所有颜色经 `rgba(hex)` 进 GPUI。
+- **已有 14 个内置主题** + 对比度/终端可读性单测（[theme.rs](../apps/desktop/src/theme.rs:581)）。
+
+### 2.2 缺口（本方案要解决）
+
+| # | 缺口 | 证据 | 影响 |
+|---|---|---|---|
+| G1 | 主题是封闭枚举，新增要改代码发版 | `enum Theme` [cob-config/lib.rs:26](../crates/cob-config/src/lib.rs:26)；未知 key 静默回退默认 [lib.rs:179](../crates/cob-config/src/lib.rs:179) | 无法让用户或设计者自己加主题 |
+| G2 | 只有 18 个可调输入，其余 40+ 槽位由 `mix()` 写死推导 | `ThemeSpec::palette()` [theme.rs:49](../apps/desktop/src/theme.rs:49) | 无法精确指定 diff 底色、选中色、tab 色、overlay |
+| G3 | 全局单例 `LazyLock<RwLock<ActiveTheme>>` | [theme.rs:474](../apps/desktop/src/theme.rs:474) | 每帧数百次加锁读；无法 hover 预览、快照测试、按窗口定主题 |
+| G4 | 行模型把颜色烘进缓存 | `FileBadge.color` [app.rs:978](../apps/desktop/src/app.rs:978)、`git_label_color` [app.rs:2558](../apps/desktop/src/app.rs:2558)、`FileRowsKey.theme` [app.rs:1001](../apps/desktop/src/app.rs:1001) | 主题一变必须重建模型——**显示反向耦合进逻辑** |
+| G5 | 主题只覆盖颜色 | `TerminalElement` 的字体/字号与 palette 分开传入 [terminal.rs](../apps/desktop/src/ui/terminal.rs:35) | 圆角、密度、终端内边距、光标、语法色无法主题化 |
+| G6 | 同类组件交互重复实现 | 105 处 `.hover(`、139 处 `.cursor_pointer()`；FILES/GIT/SEARCH/SETTINGS/CONNECTIONS 各有一套行渲染 | 改一次外观/交互要改 N 处，容易不一致，长期变成屎山（§5.5、P5） |
+
+## 3. 目标架构
+
+```text
+cob-term / cob-session / cob-ssh / cob-git          只认 Palette（纯数据）
+        ▲  Command::SetPalette（唯一入口，保持不变）
+        │
+cob-theme（新增，纯 crate，无 gpui）
+        ThemeDoc(TOML) ──parse/validate──► Theme ──resolve──► ThemeSnapshot
+                                                          ├─ Palette       (UiPalette + terminal::Palette)
+                                                          ├─ UiMetrics     (圆角/内边距/滚动条…)
+                                                          ├─ SyntaxColors  (预留)
+                                                          └─ TerminalStyle (palette + 字体 + 度量)
+        ▲
+apps/desktop   渲染层：只读 ThemeSnapshot，不写颜色字面量，不再有全局单例
+```
+
+依赖方向（新增约束）：
+
+- `cob-theme` → `cob-term`（复用 `Rgb` / `Palette`）、`serde`、`toml`；**不依赖** `gpui`、`cob-config`、`cob-session`。
+- `cob-config` → `cob-theme`（只为了 `ThemeId` 类型）。
+- `apps/desktop` → `cob-theme` + `cob-config`。
+- `cob-term` / `cob-session` / `cob-ssh` / `cob-git` **不得**依赖 `cob-theme`。
+
+数据流：`themes/*.toml` → `ThemeDoc`（解析 + 校验）→ `Theme`（已解析的颜色）→ `ThemeSnapshot`（派生完成、可直接绘制）→ 渲染层读快照 + 向各 pane 推 `palette`。
+
+## 4. 主题模型
+
+### 4.1 三层 token
+
+| 层 | 字段（沿用现有 `UiPalette` 命名，迁移成本最低） | 是否可被主题直接写 | 缺省来源 |
+|---|---|---|---|
+| foundation | `bg` `panel` `panel_alt` `surface` `border` `text` `muted` | 是（必填 7 个） | 无，缺一即报错 |
+| semantic | `accent` `danger` `warn` `info` `success` `selection_bg` `hover` | 是（可选） | 从 foundation `mix()` 派生 |
+| component | `editor_bg` `input_bg` `hover_strong` `selected` `tab_active_bg` `tab_inactive_bg` `border_soft/strong` `separator` `text_secondary` `faint` `dim` `disabled` `accent_*` `danger_*` `warn_bg` `success_text` `diff_*` `overlay` | 是（可选，优先级最高） | 从 foundation + semantic 派生 |
+
+规则：
+
+- 组件只能引用**本身所在层的 token**；feature 专属颜色（如 diff）必须落成 component token，不得在组件里现算。
+- 派生顺序：显式值 > semantic 派生 > foundation 派生。任一 component 值都可单独覆盖，覆盖后不再参与派生。
+- 现有 `mix()` 的 light/dark 经验值原样保留（[theme.rs:57-127](../apps/desktop/src/theme.rs:57)），确保 14 个内置主题视觉不回退。
+
+### 4.2 主题文件格式（TOML，`schema = 1`）
+
+```toml
+schema = 1
+
+[meta]
+name = "Aurora"
+scheme = "dark"                # dark | light
+author = "you"
+extends = "cobdeck"            # 可选：以内置主题为基底，再覆盖下面的字段
+font_family = "CaskaydiaMono Nerd Font Mono"   # 可选；未注册则告警并回退
+
+[foundation]
+bg = "#0b0e14"
+panel = "#11151c"
+panel_alt = "#0e1218"
+surface = "#161c25"
+border = "#1f2733"
+text = "#d7dde7"
+muted = "#8a94a6"
+
+[semantic]
+accent = "#7ad7ff"
+danger = "#ff6b81"
+warn = "#f2c14e"
+info = "#7aa2f7"
+# success 省略时取 ANSI green
+
+[components]
+# 只写想改的，其余自动派生
+selection_bg = "#1d3a52"
+diff_added_bg = "#12261a"
+diff_removed_bg = "#2a1518"
+
+[terminal]
+# ANSI 0–15，顺序固定；省略时由 foundation/semantic 派生
+ansi = ["#151a20", "#ff6b81", "#8bd49c", "#f2c14e", "#7aa2f7", "#bb9af7", "#7dcfff", "#c8d0da",
+        "#4a5566", "#ff8787", "#a9e6b8", "#f2d29b", "#9ab8ff", "#d0b5ff", "#a4e8f0", "#e6edf3"]
+cursor = "#7ad7ff"
+background = "#0b0e14"         # 省略则等于 foundation.bg
+foreground = "#d7dde7"         # 省略则等于 foundation.text
+
+[metrics]
+radius_sm = 4.0
+radius_md = 6.0
+terminal_padding = 6.0
+scrollbar_width = 8.0
+
+[syntax]                       # 预留：本期只用于 Markdown 代码块与 diff 文本
+keyword = "#bb9af7"
+string = "#8bd49c"
+comment = "#5c6773"
+```
+
+### 4.3 校验规则
+
+| 级别 | 规则 | 处理 |
+|---|---|---|
+| 错误 | `schema` 不支持；`meta.name` / `meta.scheme` / 7 个 foundation 缺失；颜色格式非法；`ansi` 长度 ≠ 16；`extends` 循环 | 该文件不加载，记入错误列表 |
+| 错误 | 用户文件 key 与内置主题 key 相同 | 拒绝（内置 key 保留），避免“覆盖了一半” |
+| 告警 | 未知字段 / 未知 section | 加载成功，设置页显示告警 |
+| 告警 | `text/bg` 对比度 < 4.0，`muted/bg` < 2.2，light 主题 ANSI black 太浅 | 加载成功并标注，不阻止（设计自由优先） |
+| 一致性 | `terminal.background` 未显式指定时必须等于 `foundation.bg`，`foreground` 同理 | 现有单测 [theme.rs:615](../apps/desktop/src/theme.rs:615) 改为“未覆盖时相等” |
+
+解析失败只影响该文件：其余主题正常加载，当前主题若失效则回退内置 `cobdeck` 并保留用户原 key（不静默改写 `settings.json`）。
+
+### 4.4 标识与向后兼容
+
+- `ThemeId(String)`：内置为 `"cobdeck"` / `"tokyo-night"` …；用户主题为 `"file:aurora"`（文件名 stem）。
+- `AppSettings.theme` 从 `Theme` 改为 `ThemeId`（[cob-config/lib.rs:529](../crates/cob-config/src/lib.rs:529)），serde 直接接受旧的 14 个 key；未知 key **保留原字符串**而非回退默认，这样用户恢复主题文件后立即生效。
+- 旧的 `theme::CATALOG` / `theme::spec()` / `Theme::ALL` 保留为兼容层（设置页仍在用，[settings.rs:443](../apps/desktop/src/app/settings.rs:443)），P2 结束后删除。
+
+## 5. 显示层改造
+
+### 5.1 去掉全局单例（P2）
+
+- 新增 `ThemeSnapshot { palette, metrics, syntax, terminal, revision }`，全局只保留 `RwLock<Arc<ThemeSnapshot>>`；渲染方 `snapshot()` 拿到 `Arc` 克隆，一帧内所有颜色/度量都来自同一份快照。
+- `CobDeckApp` 持有 `theme: Arc<ThemeSnapshot>`，`apply_theme(cx)` 作为唯一入口：构建快照 → `revision += 1` → 推 palette 到所有 pane → `cx.notify()`。现有 `select_theme` + `repaint_theme` 合并进它（[settings.rs:334](../apps/desktop/src/app/settings.rs:334)、[settings.rs:388](../apps/desktop/src/app/settings.rs:388)）。
+- 迁移期保留 `theme::bg()` 宏访问器作为 shim（内部读快照），按模块替换为 `let p = &self.theme.palette; rgba(p.bg)`。P2 完成后删除 `accessors!` 与 `ActiveTheme`。
+- 多窗口：主题仍是进程级（`settings.json` 共享），但快照可按窗口传入，为将来的窗口级主题留口。
+
+### 5.2 模型去色（P3）
+
+| 现在 | 改为 |
+|---|---|
+| `FileBadge { color: u32 }` [app.rs:978](../apps/desktop/src/app.rs:978) | `FileBadge { tone: Tone }`，`Tone::Custom(u32)` 仅承载 `settings.explorer.badges[].color` 这类用户数据 |
+| `git_label_color(label) -> u32` [app.rs:2558](../apps/desktop/src/app.rs:2558) | 纯函数 `git_tone(label) -> Tone`；颜色在 paint 时用 `tone_color(&palette, tone)` 解析 |
+| `git_badge` 里的 `blend(…, theme::panel(), 0.35)` [files.rs:2435](../apps/desktop/src/app/files.rs:2435) | 模型只存 `(tone, inherited: bool)`，混合在 paint 时做 |
+| `FileRowsKey.theme: Theme` [app.rs:1007](../apps/desktop/src/app.rs:1007) | `theme_revision: u64`，主题切换**不**使行模型失效 |
+| `status_color(status)` [app.rs:2504](../apps/desktop/src/app.rs:2504) | 保留为 `Tone` 映射，paint 时解析 |
+
+`agent_tag: Option<(String, u32)>`（Agent 品牌色）与 `explorer.badges[].color`（用户配置色）是**允许的例外**：前者来自 `cob-agent` 目录而非主题，后者是用户数据；在本文档与代码注释里标注。
+
+审计范围：所有 `RefCell<Option<…>>` / revision 缓存（`FileRowsKey`、`SearchRowsCache`、`DiffListRow`、`PreviewCache`、`shaped_lines`）都要确认缓存键不含颜色；含颜色的键统一改为 `theme_revision`。
+
+### 5.3 终端样式（P4）
+
+- 保持内核接口不变：**actor 只接收 `Palette`**（`Command::SetPalette`）。
+- 显示层新增 `TerminalStyle { palette, font_family, font_size, padding, cursor }`，由 `TerminalView::apply_style` 一次性应用：更新自身度量 + 向 `SessionHandle` 推 palette。一个快照驱动两边，避免“文字变色、光标还是旧色”的中间帧。
+- 优先级：`settings.font_size`（显式用户选择）> 主题 `font_size`（若将来加入）> 内置默认。现有设置页字号仍是唯一字号入口。
+
+### 5.4 度量与命中测试的硬约束
+
+编辑行高 18px、搜索/SCM 行高 22px、终端 cell 尺寸都参与**点击/滚动命中计算**，目前分散在各处。任何进主题的度量必须满足：
+
+1. **单一来源**：绘制与命中测试读同一个值（终端已有 `metrics()`，[terminal_view.rs:610](../apps/desktop/src/ui/terminal_view.rs:610) 与 [terminal.rs:53](../apps/desktop/src/ui/terminal.rs:53) 共用 `grid_size`）。
+2. **缓存键包含度量修订号**：`uniform_list` 的 item height 与行索引缓存必须随 `metrics.revision` 失效。
+3. P4 只开放安全子集（圆角、内边距、滚动条宽度、终端 padding、字体族）；**行高由 P5 的 kit 统一来源，把行高/密度做成主题可调项留到 P6**，且必须先完成第 1 条。
+
+### 5.5 组件基座（kit）与交互一致性（P5）
+
+主题解决“颜色从哪来”，但不解决**同一个交互被写了几遍**。当前实测：
+
+- 105 处 `.hover(…)`、139 处 `.cursor_pointer()`、13 处 `bg(theme::selected())` 分散在 `app/` 的各个 feature 模块；
+- FILES / SCM / SEARCH / SETTINGS / CONNECTIONS 各自维护自己的行渲染函数（`FileListRow`、`GitPanelRow`、`SearchListRow`、设置项行、连接行），hover、选中、键盘激活、右键菜单各写一套；
+- 结果是：改一次交互或加一次动效要改 N 处，且很容易出现“FILES 行能键盘操作、GIT 行不能”这类不一致。
+
+正面先例已经存在：`ui/text_field.rs`（1628 行）是全应用所有输入框的**唯一**实现，`ui/tooltip.rs`、`ui/terminal.rs` 同理。kit 就是把这种“一个东西只有一份实现”的模式推广到所有交互组件。
+
+#### 原则（进 code review checklist）
+
+1. **一个交互只实现一次**：hover / pressed / focused / selected / disabled 的状态与视觉由 kit 计算，feature 只传语义 props。
+2. **相似组件共用同一实现，不复制**。Rust 没有类继承，等价做法是「单一基础类型 + props 枚举 + 共享状态机」：对外表现为“同类组件同一个入口”，差异只能通过 props 表达。**禁止**复制出第二个行渲染函数。
+3. **feature 模块不写颜色和交互样式**：不出现 `.hover(`、`.cursor_pointer()`、选中背景、focus ring；这些只允许出现在 `ui/kit/`。
+4. **键盘语义统一**：Enter/Space 激活、方向键移动、Home/End、右键菜单键、Esc 关闭——在 kit 里实现一次，所有使用处自动一致。
+5. **外观与结构分离**：kit 只读 `ThemeSnapshot`（Palette + Metrics），feature 不传颜色；需要状态色时传 `Tone`，不传 hex。
+
+#### 第一批 kit 组件（按现有重复度排序）
+
+| 组件 | 收编的现有重复实现 |
+|---|---|
+| `Row`（列表行） | FILES 树行、GIT 用户/文件夹行、SEARCH 结果/分组/文件/上下文行、连接列表行、设置项行 |
+| `Button` / `IconButton` | 工具栏、对话框、状态栏、dock rail 的按钮（各自写 hover/按下） |
+| `Toggle` / `Checkbox` | 设置页各开关 |
+| `Overlay` | 对话框、右键菜单、命令面板、SSH 表单（遮罩、Esc、点击外部、焦点） |
+| `Tabs` | 编辑器标签栏、设置页标签 |
+| `Surface` / `Panel` | 侧栏、dock、编辑器面板的容器与描边/圆角/阴影 |
+| `Tooltip` | 已有，收编进 kit |
+| `TextField` | 已有唯一实现，保持不动，只改为从快照取色 |
+| `ScrollArea` | 滚动条、淡出、惯性（惯性留 P6） |
+
+#### `Row` 的 props 草案
+
+```rust
+pub struct RowProps {
+    pub id: ElementId,
+    pub depth: usize,
+    pub leading: Option<Leading>,   // icon / git badge / status dot
+    pub title: SharedString,
+    pub subtitle: Option<SharedString>,
+    pub trailing: Option<AnyElement>,
+    pub state: RowState,            // selected / active / disabled / editing
+    pub tone: Option<Tone>,         // 状态色，不给 hex
+    pub on_click: Option<ClickHandler>,
+    pub on_context: Option<ContextHandler>,
+    pub drag: Option<FileDrag>,
+}
+
+// kit 内部：一个状态机 + 一份视觉，所有列表共用
+impl Row {
+    fn interaction(window: &Window, props: &RowProps) -> Interaction { /* hover/press/focus */ }
+    fn chrome(interaction: Interaction, palette: &Palette) -> Chrome { /* bg/border/text */ }
+}
+```
+
+feature 只负责：数据（path、label、badge）、点击后做什么、拖拽载荷。**长什么样、怎么响应键盘，不归 feature。**
+
+#### 强制手段
+
+- **审计测试** `interaction_styling_lives_in_kit`（同 P0-2 的源码扫描方式）：`app/**` 里出现 `.hover(` / `.cursor_pointer()` / `theme::selected` 即失败；允许清单随迁移递减，最终归零。
+- **PR checklist**：新增列表/按钮/弹层时先问“能不能用 kit”，不能用才扩展 kit 的 props 或新增 kit 组件；不允许在 feature 里复制一份。
+- **迁移顺序**：dock/palette/context_menu → FILES/SCM/SEARCH/连接行 → 设置/对话框 → 编辑器工具栏 → 其它。每步一次构建 + 测试。
+- **行高度量统一**：kit 内部统一行高/内边距/圆角来源，P4 的 `Metrics` 直接接入（对应 §5.4 的单一来源要求）。
+
+### 5.6 语法色（P3，预留）
+
+`[syntax]` 本期只定义 token（keyword/string/comment/number/function/type/constant/invalid），只被 Markdown 代码块与 diff 文本消费；不新增编辑器语法高亮功能。真正的编辑器高亮是独立特性，届时直接复用这套 token。
+
+## 6. 设置与交互
+
+- **Settings → General → 主题**：列表分“内置 / 用户”，卡片显示名称、明暗、主要 swatch；当前主题打勾；悬停可预览（P2 后快照可临时替换）。
+- 新增两个入口（设置页按钮 + 命令面板）：
+  - **Reload themes**：重新扫描目录、重建快照、保留当前主题（若失效则回退并提示）；
+  - **Open themes folder**：用系统文件管理器打开 `<config>/cobdeck/themes/`（无目录则先创建）。
+- 错误展示：设置页主题区顶部 banner，列出“文件名: 行: 原因”，最多 5 条 + “还有 N 条”。
+- 自动重载：本期只在打开设置页时检查目录 mtime（无新依赖）；文件 watch 留待后续。
+- 主题切换序列固定为：`apply_theme` → 所有 pane `set_palette` → `cx.notify()`；禁止组件各自重涂单元格。
+
+## 7. 阶段待办
+
+> 顺序即依赖顺序。P1 可独立交付（用户能写自定义主题，不动 801 处调用点）；P2–P5 是结构调整，每步保持 `cargo test --workspace` 绿；P6 是可选的外观投资，P7 随时可做。
+
+### P0 边界固化（0.5 天，无行为变化）
+
+- [ ] **P0-1** 新增 `scripts/check-layers.ps1`：`cargo metadata` + `ConvertFrom-Json`，断言 `cob-term` / `cob-session` / `cob-ssh` / `cob-git` 的依赖闭包不含 `cob-theme` 与 `gpui`；在 `scripts/test.ps1` 末尾调用（增量 < 1s）。
+- [ ] **P0-2** `apps/desktop` 新增单测 `no_colour_literals_outside_theme`：用 `CARGO_MANIFEST_DIR` 遍历 `src`，断言 `rgb(0x` / `hsla(` 只允许出现在 `theme.rs`、`ui/terminal.rs`（`Rgb→Hsla` 转换）与 `markdown.rs`/`find.rs` 的 `rgba()` 包装里。允许清单写在测试内并注明原因。
+- [ ] **P0-3** 更新 [ARCHITECTURE.md](ARCHITECTURE.md) 第 58 行附近，补一句“主题是显示数据，内核只认 `Palette`；扩展见 THEMING.md”。
+- [ ] **P0-4** 本文档合入，README / CLAUDE.md 的文档索引加链接。
+
+**验收**：`cargo test --workspace` 绿；`scripts/check-layers.ps1` 通过；故意在 `cob-term` 加 `cob-theme` 依赖时脚本失败。
+
+### P1 主题包与运行时加载（2–3 天）
+
+- [ ] **P1-1** 新建 `crates/cob-theme`：依赖 `cob-term`、`serde`、`toml`、`thiserror` + workspace 的 `log`；`lib.rs` 暴露 `ThemeDoc` / `Theme` / `ThemeSnapshot` / `ThemeId` / `load_dir` / `builtins`。workspace `Cargo.toml` 加成员与 `toml = "0.8"`。
+- [ ] **P1-2** 把 [theme.rs](../apps/desktop/src/theme.rs) 的 `ThemeSpec`、`palette()` 派生、`mix`、light/dark 规则搬进 `cob-theme`（`resolve.rs` / `derive.rs`），带原样单测。
+- [ ] **P1-3** 14 个内置主题写成 `crates/cob-theme/build/themes/*.toml`（或 `apps/desktop/resources/themes/`，二选一并在文档固定），`builtins()` 用 `include_str!` 注册；`CATALOG` 由 `builtins()` 生成，设置页视觉不变。
+- [ ] **P1-4** 用户目录加载：`<config>/cobdeck/themes/*.toml`，`load_all() -> LoadedThemes { themes, errors }`；跳过非 `.toml`、隐藏文件；单文件失败不影响其他。
+- [ ] **P1-5** `theme.rs` 变薄适配层：`set_theme(ThemeId)`、`spec()` 兼容 shim、`CATALOG` 由内置生成。
+- [ ] **P1-6** `cob-config`：`AppSettings.theme: ThemeId`，serde 兼容旧 key，未知 key 保留；`deserialize_theme` 删除或改为 `ThemeId` 解析。
+- [ ] **P1-7** 设置页：主题列表分内置/用户、Reload themes、Open themes folder、错误 banner。
+- [ ] **P1-8** 单测：内置 14 个 TOML 全部解析且 `resolve` 成功；`extends` 继承与循环检测；`ansi` 长度校验；未知字段只告警；坏文件隔离；旧 `settings.json`（`"theme":"tokyo-night"`）仍解析为同一主题；用户主题 key 冲突被拒绝。
+
+**验收**：`cargo test -p cob-theme` + workspace 绿；手动放一个自定义主题 → 设置页出现 → 切换后 UI 与终端同时变色 → 改文件点 Reload 生效 → 写坏一个字段只影响该主题且 banner 报错。
+
+### P2 去掉全局单例（3–5 天）
+
+- [ ] **P2-1** `ThemeSnapshot` + `snapshot() -> Arc<ThemeSnapshot>`；`revision: u64` 每次应用自增。
+- [ ] **P2-2** `CobDeckApp.theme: Arc<ThemeSnapshot>`；`apply_theme(cx)` 成为唯一入口（合并 `set_theme` / `repaint_theme` / 字号应用后的重绘路径）。
+- [ ] **P2-3** 按模块替换 801 处 `theme::*`：`shell.rs` → `modals.rs` → `settings.rs` → `editor.rs` → `files.rs` → `scm.rs` → `search.rs` → `ssh.rs`/`remote.rs` → `connections.rs` → `ui/text_field.rs` → `markdown.rs` → `app.rs`。每模块一次构建 + 测试。
+- [ ] **P2-4** 删除 `ActiveTheme`、`accessors!`、`read()`；`theme.rs` 只保留 `Tone`/`rgba` 工具或整体并入 `ui/palette.rs`。
+- [ ] **P2-5** 性能对比：`scripts/smoke.ps1` 帧预算不高于基线 1.05×（基线见 VSCODE-PARITY-TODO 2026-11-04 条目）。
+
+**验收**：`grep -rn "theme::" apps/desktop/src` 只剩快照字段访问；切换主题所有面板与终端即时变色；帧预算不回归。
+
+### P3 模型去色与语法 token（2 天）
+
+- [ ] **P3-1** `Tone` 枚举 + `tone_color(&Palette, Tone) -> u32`；`Tone::Custom(u32)` 只给用户数据用。
+- [ ] **P3-2** `FileBadge.color` → `FileBadge.tone`；`FileRowsKey.theme` → `theme_revision`；`build_file_rows` 不再调用 `theme::`。
+- [ ] **P3-3** `git_label_color` → `git_tone`；目录聚合的 `blend` 移到 paint。
+- [ ] **P3-4** 审计所有带 revision 的缓存，确认键里没有颜色；含颜色的改为 `theme_revision`。
+- [ ] **P3-5** `[syntax]` token 接入 Markdown 代码块与 diff 文本；`markdown.rs` 的颜色全部走快照。
+- [ ] **P3-6** 单测 `changing_theme_does_not_rebuild_file_rows`：同一 FILES 状态，改 `theme_revision` 后行模型内容相等（仅绘制不同）。
+
+**验收**：切换主题后 FILES/GIT 徽标颜色正确且不触发模型重建；diff 新增/删除底色随主题变化。
+
+### P4 皮肤：字体与安全度量（2–3 天）
+
+- [ ] **P4-1** `UiMetrics` 进快照（`radius_sm/md`、`border_width`、`terminal_padding`、`scrollbar_width`），先在按钮/卡片/终端三处试点。
+- [ ] **P4-2** `TerminalStyle` + `TerminalView::apply_style`；内核仍只收 `Palette`。
+- [ ] **P4-3** 度量单一来源：编辑/搜索/SCM 行高抽常量并让命中测试引用；`uniform_list` item height 与行索引缓存加 `metrics.revision`。
+- [ ] **P4-4** 字体：主题可指定 `font_family`，未注册则告警并回退内置 Nerd Font（提示见设置页）。
+- [ ] **P4-5** 单测：`apply_style` 后 grid 重算正确（沿用 reflow 断言“每个 token 恰好出现一次”）；度量变化使缓存失效。
+
+**验收**：改圆角/内边距只影响外观；改字号后终端不串行、点击命中不偏移；帧预算不回归。
+
+### P5 组件基座与交互一致性（3–4 天）
+
+目标：把 §5.5 的“同类组件只有一份实现”落地；这是防止外观工作变成屎山的关键一步。
+
+- [ ] **P5-1** 新建 `ui/kit/`（`mod.rs` + `surface.rs` + `row.rs` + `button.rs` + `overlay.rs` + `tabs.rs`），只依赖 `ThemeSnapshot`，不出现颜色字面量。
+- [ ] **P5-2** `Row` 基础实现：`RowProps` + `Interaction` 状态机 + 键盘语义（Enter/Space/方向键/Home/End/右键菜单键）；先接 FILES 树。
+- [ ] **P5-3** 迁移 SCM / SEARCH / CONNECTIONS / SETTINGS 行到 `kit::Row`，删除各自的 hover/selected/cursor 代码与重复行渲染函数。
+- [ ] **P5-4** `Button` / `IconButton` / `Toggle`：统一工具栏、对话框、状态栏、dock rail、设置页开关。
+- [ ] **P5-5** `Overlay`：统一对话框/右键菜单/命令面板的遮罩、Esc、点击外部、焦点归还；确保都进了 `keyboard_owner()`。
+- [ ] **P5-6** `Tabs`：编辑器标签栏与设置页标签共用一份 hover/选中/关闭按钮实现。
+- [ ] **P5-7** 审计测试 `interaction_styling_lives_in_kit`：`app/**` 出现 `.hover(` / `.cursor_pointer()` / `theme::selected` 即失败；允许清单随迁移递减至 0。
+- [ ] **P5-8** 键盘一致性单测：同一 `kit::Row` 在 FILES/GIT/SEARCH/连接列表中的 Enter/Space/方向键行为一致（用一个共享测试辅助）。
+
+**验收**：`grep` 结果里 `.hover(` / `cursor_pointer` 只出现在 `ui/kit/`（允许清单为空）；四类列表的行高、hover、选中、focus 视觉一致；键盘操作由同一组测试覆盖；外观关闭（默认主题 + 无动效）时所有交互仍完整可用。
+
+### P6 动效与材质（可选，3–5 天，依赖 P5）
+
+目标：把“前端级丝滑”做到 GPUI 0.2.2 能力范围内，并用数据控制预算（能力矩阵见本轮讨论，不重复展开）。
+
+- [ ] **P6-1** `ui/motion.rs`：`MotionSpec { duration, easing, spring }` 进 `ThemeSnapshot.motion`；`Animated<T>`、presence 状态机（进出场）、`reduced_motion`。
+- [ ] **P6-2** `ui/material.rs`：elevation 阶梯（`BoxShadow`）、渐变描边、半透明面板（毛玻璃用“半透明 + 渐变 + 噪点 + 高光边”近似）、focus ring。
+- [ ] **P6-3** `ui/scroll.rs`：滚动条淡出 + 惯性滚动（wheel delta + `on_next_frame`）。
+- [ ] **P6-4** 只在小面积使用动效：命令面板/菜单/Toast/Tab 指示条/徽标/终端光标；禁止动画终端、编辑器与大列表。
+- [ ] **P6-5** 帧预算闸门：动画期间 `FrameBudget` P95 构造 > 8 ms 自动降级；跟随 Windows `SPI_GETCLIENTAREAANIMATION` 提供“减少动效”。
+- [ ] **P6-6** 3 个高风险 spike（命令面板、Tab 指示条、毛玻璃近似）在真实窗口录 GIF + 帧预算数据，结论回写本文档。
+
+**验收**：动画期间帧预算 P95 < 8 ms；无输入延迟回归；reduce-motion 下功能与可读性不变；终端/编辑器区域零动效。
+
+### P7 作者体验（1–2 天，可与 P4/P5 并行）
+
+- [ ] **P7-1** `docs/theme.schema.json`（JSON Schema）供编辑器补全；文档给出 VS Code `"$schema"` 写法。
+- [ ] **P7-2** 本文档补“写一个主题”教程：目录、最小示例、字段表、常见错误、明暗主题注意事项；补“加一个 kit 组件”的步骤（props → 状态机 → 视觉 → 单测）。
+- [ ] **P7-3** 设置页错误明细可展开（文件、行号、原因），支持“复制错误”。
+- [ ] **P7-4** 打开设置页时按目录 mtime 自动重载；可选 `COBDECK_THEME_DIR` 环境变量（自动化/截图用）。
+
+**验收**：按文档从零写一个主题到生效 ≤ 5 分钟；坏主题的错误能被定位到文件与行；按文档新增一个 kit 组件无需改 feature 的样式代码。
+
+## 8. 风险与对策
+
+| 风险 | 对策 |
+|---|---|
+| 801 处机械改动引入回归 | 按模块小步提交，每步 `cargo test --workspace`；shim 保证编译期可回退 |
+| 去单例后行为差异（预览/多窗口） | 快照按帧不变；预览走“临时快照 + 不落盘”，失败即还原 |
+| 度量变化破坏命中测试 | 见 §5.4：单一来源 + 缓存键带修订号；行高不在 P4 开放 |
+| 用户主题对比度灾难 | 只告警不阻止，UI 标注“可读性风险”；内置主题保持严格单测 |
+| 新增 `toml` 依赖 | 若坚持零新依赖，可改 `serde_json`（`themes/*.json`）；推荐 TOML，便于手写与注释（见 D5） |
+| 主题切换掉帧 | 快照构建在 UI 线程但只做颜色数学（微秒级）；文件扫描在 Reload 时一次性完成，目录仅含少量文件 |
+| `FileRowsKey` 用 `Theme` 的兼容 | P1 阶段先保留，P3 换 `theme_revision`；两阶段之间不改变语义 |
+| 基座迁移期间两套实现并存 | 按模块切换，审计允许清单逐个递减；新代码一律走 kit，不新增旧模式 |
+| kit 抽象过度 / props 膨胀 | 只保留已出现 ≥3 次的变体；先用 FILES + SEARCH 两个模块验证再推广 |
+| 复制粘贴绕过 kit | `interaction_styling_lives_in_kit` 审计测试 + review checklist；新增列表/按钮/弹层先问“能不能用 kit” |
+
+## 9. 总验收清单
+
+- [ ] `cargo test --workspace` 全绿（新增测试见各阶段）。
+- [ ] `scripts/check-layers.ps1` 通过。
+- [ ] 手动：14 个内置主题逐个切换，终端 ANSI 0–15、256 色、diff、Markdown、图片查看器、对话框、命令面板均随主题变化；无残留旧色。
+- [ ] 手动：自定义主题（含 `extends`）加载、热重载、错误提示、回退默认。
+- [ ] `scripts/smoke.ps1` 帧预算与 2026-11-04 基线相比 ≤ 1.05×。
+- [ ] 交互一致性：FILES / GIT / SEARCH / CONNECTIONS 四类列表的 hover、选中、键盘操作视觉与行为一致；`interaction_styling_lives_in_kit` 允许清单为 0。
+- [ ] 关闭外观（默认主题 + 减少动效）后所有功能与交互不变；外观不是任何功能的前置条件。
+- [ ] 关闭主题功能（回退默认）不影响任何会话/文件/Git 行为。
+
+## 10. 待确认决策
+
+| ID | 决策 | 建议 |
+|---|---|---|
+| D1 | 主题作用域：进程级 / 窗口级 | 进程级（与 `settings.json` 一致），P2 保留窗口级能力 |
+| D2 | 度量是否进主题、开放范围 | P4 只开圆角/内边距/滚动条/字体；行高由 P5 的 kit 统一，密度进主题留到 P6 |
+| D3 | 用户主题能否覆盖内置同名 key | 不能，内置 key 保留，冲突报错 |
+| D4 | 本期是否实现编辑器语法高亮 | 不实现，只定义 `[syntax]` token |
+| D5 | 主题文件格式：TOML / JSON | TOML（新增 `toml` 依赖，可注释、手写友好） |
+| D6 | 未知主题 key 的处理 | 保留字符串不静默改写，解析失败回退默认并提示 |
+| D7 | 是否强制所有交互组件走 kit | 强制；允许清单逐步归零，feature 不再自带 hover/选中样式 |
+| D8 | feature 是否允许传自定义颜色 | 不允许传 hex；只允许 `Tone`（含用户数据 `Tone::Custom`），主题外无颜色 |

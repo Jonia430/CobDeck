@@ -148,6 +148,7 @@ Agent attribution is **process-only** — typed commands never create an agent. 
 - `docs/PRD.md` — the original product requirements (copied verbatim).
 - `docs/PRODUCT.md` — confirmed product intent, the native+SSH architecture decision, PRD mapping and the guardrails future refactors must preserve.
 - `docs/ARCHITECTURE.md` — crate boundaries, session data flow, resize ordering, SSH, remote window model, thread model.
+- `docs/THEMING.md` — theme/display isolation design and phased TODO: token model, runtime theme packs, `cob-theme` crate, model color removal, metrics guardrails.
 - `docs/RESIZE.md` — why the single-actor design replaced snapshot replay, with the regression-test evidence.
 - `docs/MIGRATION.md` — Web→native capability map and the invariants inherited from the old implementation (layout, session metadata, agent heuristics, file/Git safety rules).
 - `docs/AGENT-STATUS.md` — process attribution, SSH remote probing, screen manifests, status judgment order and coverage matrix.
