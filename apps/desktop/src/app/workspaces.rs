@@ -41,10 +41,15 @@ impl CobDeckApp {
         cx.notify();
     }
 
-    pub(super) fn persist_layouts(&mut self) {
-        // Snapshot this window's previous view before applying the live
-        // layouts; the diff against it decides which entries to write.
-        let previous = self.stored_layouts.clone();
+    /// Record the live layouts in memory and schedule a debounced write.
+    ///
+    /// `layouts.json` is a full read + serialize + `fsync` write (2.3-3.6 ms
+    /// warm, 155 ms on a cold cache), and a tab switch or split used to pay
+    /// for it on the UI thread every time. The snapshot is taken here; the
+    /// write lands after a short quiet period so a burst of layout changes
+    /// costs one write. `flush_layouts` writes immediately when the process
+    /// cannot wait (exit, workspace deletion).
+    pub(super) fn persist_layouts(&mut self, cx: &mut Context<Self>) {
         let active_id = self.workspaces.active_id().map(str::to_string);
         if let Some(id) = active_id.as_deref() {
             if self.layout.tabs.is_empty() {
@@ -64,21 +69,43 @@ impl CobDeckApp {
         for (id, space) in hidden {
             self.stored_layouts.spaces.insert(id, space);
         }
-        // Merge only the entries this window changed over a fresh read, so a
-        // second window's layouts (and unrelated workspaces) survive.
-        let mut merged = load_layout_store(&self.state_path);
-        for (id, space) in &self.stored_layouts.spaces {
-            if previous.spaces.get(id) != Some(space) {
-                merged.spaces.insert(id.clone(), space.clone());
-            }
+        if self.stored_layouts.spaces == self.layouts_flushed.spaces {
+            return;
         }
-        for id in previous.spaces.keys() {
-            if !self.stored_layouts.spaces.contains_key(id) {
-                merged.spaces.remove(id);
-            }
+        self.layouts_write_generation = self.layouts_write_generation.wrapping_add(1);
+        let generation = self.layouts_write_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.layouts_write_generation == generation {
+                    this.flush_layouts();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Write the layout store now. Merge only the entries this window changed
+    /// over a fresh read, so a second window's layouts (and unrelated
+    /// workspaces) survive.
+    pub(super) fn flush_layouts(&mut self) {
+        // Diff against what this window last wrote, not against the previous
+        // call: several debounced snapshots may have accumulated since then.
+        let previous = self.layouts_flushed.clone();
+        if self.stored_layouts.spaces == previous.spaces {
+            return;
         }
-        if let Err(error) = save_layout_store(&self.state_path, &merged) {
-            self.error = Some(format!("cannot save layout: {error}"));
+        let merged = merge_layout_changes(
+            load_layout_store(&self.state_path),
+            &previous,
+            &self.stored_layouts,
+        );
+        match save_layout_store(&self.state_path, &merged) {
+            Ok(()) => self.layouts_flushed = self.stored_layouts.clone(),
+            Err(error) => self.error = Some(format!("cannot save layout: {error}")),
         }
     }
 
@@ -392,7 +419,7 @@ impl CobDeckApp {
         }
         self.seed_connections();
         self.persist_state();
-        self.persist_layouts();
+        self.persist_layouts(cx);
         self.scan_agents(cx);
         self.record_last_session();
     }
@@ -435,13 +462,13 @@ impl CobDeckApp {
                 self.sync_workspace_fs(cx);
                 self.record_local_workspace();
                 self.persist_state();
-                self.persist_layouts();
+                self.persist_layouts(cx);
                 cx.notify();
             }
             return;
         };
 
-        self.persist_layouts();
+        self.persist_layouts(cx);
         self.persist_workspace_state();
         let space = SpaceRuntime::take_active(self);
         self.spaces.insert(current.clone(), space);
@@ -472,7 +499,7 @@ impl CobDeckApp {
         self.record_local_workspace();
         self.apply_font_size(cx);
         self.persist_state();
-        self.persist_layouts();
+        self.persist_layouts(cx);
         self.scan_agents(cx);
         cx.notify();
     }
@@ -572,7 +599,10 @@ impl CobDeckApp {
         self.sync_workspace_fs(cx);
         self.record_local_workspace();
         self.persist_state();
-        self.persist_layouts();
+        self.persist_layouts(cx);
+        // The workspace is gone; do not let its layout resurrect after a crash
+        // inside the debounce window.
+        self.flush_layouts();
         self.scan_agents(cx);
         cx.notify();
     }
@@ -753,9 +783,77 @@ fn orphan_from_backup(entry: BackupEntry, root: Option<&Path>) -> OpenFile {
     }
 }
 
+/// Apply this window's layout changes since `previous` onto `merged`, which
+/// was just read from disk. Entries this window did not touch are left alone,
+/// so another window's workspaces survive the write; entries this window
+/// dropped are removed only when the previous snapshot had them.
+fn merge_layout_changes(
+    mut merged: LayoutStore,
+    previous: &LayoutStore,
+    current: &LayoutStore,
+) -> LayoutStore {
+    for (id, space) in &current.spaces {
+        if previous.spaces.get(id) != Some(space) {
+            merged.spaces.insert(id.clone(), space.clone());
+        }
+    }
+    for id in previous.spaces.keys() {
+        if !current.spaces.contains_key(id) {
+            merged.spaces.remove(id);
+        }
+    }
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn space_with_tab(id: &str) -> StoredSpace {
+        let mut layout = Layout::new();
+        layout.add_tab(TabLayout::new(
+            format!("t-{id}"),
+            "shell",
+            format!("p-{id}"),
+        ));
+        StoredSpace {
+            layout,
+            panes: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_debounced_layout_write_merges_other_windows_and_its_own_removals() {
+        let previous = LayoutStore {
+            version: 1,
+            spaces: HashMap::from([
+                ("a".to_string(), space_with_tab("a")),
+                ("removed".to_string(), space_with_tab("removed")),
+            ]),
+        };
+        let current = LayoutStore {
+            version: 1,
+            spaces: HashMap::from([
+                ("a".to_string(), space_with_tab("a2")),
+                ("added".to_string(), space_with_tab("added")),
+            ]),
+        };
+        // Another window wrote `other-window` while this one was debouncing.
+        let on_disk = LayoutStore {
+            version: 1,
+            spaces: HashMap::from([
+                ("a".to_string(), space_with_tab("a")),
+                ("removed".to_string(), space_with_tab("removed")),
+                ("other-window".to_string(), space_with_tab("other")),
+            ]),
+        };
+
+        let merged = merge_layout_changes(on_disk, &previous, &current);
+        assert_eq!(merged.spaces.get("a"), current.spaces.get("a"));
+        assert!(merged.spaces.contains_key("added"));
+        assert!(!merged.spaces.contains_key("removed"));
+        assert!(merged.spaces.contains_key("other-window"));
+    }
 
     fn content(path: &str, text: &str) -> FileContent {
         FileContent {

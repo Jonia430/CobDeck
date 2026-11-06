@@ -17,7 +17,7 @@ impl CobDeckApp {
             self.show_dock = true;
             self.dock_tab = tab;
             if tab == DockTab::Git {
-                self.refresh_git(cx);
+                self.refresh_git_visible_async(cx);
             }
         }
         if tab != DockTab::Files || !self.show_dock {
@@ -36,7 +36,7 @@ impl CobDeckApp {
             self.inline_file_edit = None;
         }
         if tab == DockTab::Git {
-            self.refresh_git(cx);
+            self.refresh_git_visible_async(cx);
         }
         cx.notify();
     }
@@ -46,6 +46,10 @@ impl CobDeckApp {
         self.show_dock = !self.show_dock;
         if !self.show_dock {
             self.inline_file_edit = None;
+        } else if self.dock_tab == DockTab::Git {
+            // Activation only fetches branch/log/stash while the GIT panel is
+            // visible, so revealing it has to refresh them here.
+            self.refresh_git_visible_async(cx);
         }
         cx.notify();
     }

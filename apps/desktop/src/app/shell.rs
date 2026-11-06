@@ -601,7 +601,7 @@ impl CobDeckApp {
                         if is_double {
                             let _ = reset_entity.update(cx, |this, cx| {
                                 this.layout.set_ratio(&reset_tab, &reset_split, 0.5);
-                                this.persist_layouts();
+                                this.persist_layouts(cx);
                                 cx.notify();
                             });
                         }
@@ -609,7 +609,7 @@ impl CobDeckApp {
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, _event, _window, cx| {
-                            this.persist_layouts();
+                            this.persist_layouts(cx);
                             this.end_split_drag(cx);
                             cx.notify();
                         }),
@@ -617,7 +617,7 @@ impl CobDeckApp {
                     .on_mouse_up_out(
                         MouseButton::Left,
                         cx.listener(|this, _event, _window, cx| {
-                            this.persist_layouts();
+                            this.persist_layouts(cx);
                             this.end_split_drag(cx);
                             cx.notify();
                         }),

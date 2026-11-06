@@ -231,12 +231,12 @@ impl CobDeckApp {
             // without running the usual focus path.
             self.focus_active(window, cx);
             self.persist_state();
-            self.persist_layouts();
+            self.persist_layouts(cx);
             self.scan_agents(cx);
         } else {
             self.sync_workspace_fs(cx);
             self.persist_state();
-            self.persist_layouts();
+            self.persist_layouts(cx);
             self.scan_agents(cx);
             self.open_remote_home_workspace(window, cx);
         }
@@ -817,7 +817,7 @@ impl CobDeckApp {
                             self.focus_pending = Some(new_pane_id);
                             self.ensure_remote_workspace(cx);
                         }
-                        self.persist_layouts();
+                        self.persist_layouts(cx);
                     } else {
                         // The user closed the reserved half while it was
                         // connecting.
@@ -1264,7 +1264,7 @@ impl CobDeckApp {
         // takes its "same workspace" early return and skips persistence. Save
         // the new workspace explicitly so it survives closing the window.
         self.persist_state();
-        self.persist_layouts();
+        self.persist_layouts(cx);
     }
 
     /// Full-screen loading state for the launch-time remote reconnect.

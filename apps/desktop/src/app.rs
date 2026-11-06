@@ -1517,6 +1517,11 @@ pub struct CobDeckApp {
     /// Read-only "Explain agent state" overlay for the active pane.
     agent_explain_open: bool,
     stored_layouts: LayoutStore,
+    /// The layout store as this window last wrote it. Debounced writes diff
+    /// against this to merge only the entries this window changed.
+    layouts_flushed: LayoutStore,
+    /// Bumped for every scheduled layout write; a stale timer does nothing.
+    layouts_write_generation: u64,
     workspace_states: WorkspaceStateStore,
     /// Editor state as this window last flushed, for delta writes.
     workspace_states_saved: WorkspaceStateStore,
@@ -1857,6 +1862,8 @@ impl CobDeckApp {
             palette_generation: 0,
             palette_busy: false,
             agent_explain_open: false,
+            layouts_flushed: stored_layouts.clone(),
+            layouts_write_generation: 0,
             stored_layouts,
             workspace_states_saved: workspace_states.clone(),
             workspace_states,
@@ -2030,6 +2037,9 @@ impl Drop for CobDeckApp {
         // workspaces to the shared file in the meantime.
         self.capture_active_editor_state();
         self.flush_workspace_states();
+        // A debounced layout write may still be pending; the process is going
+        // away, so land it now.
+        self.flush_layouts();
     }
 }
 

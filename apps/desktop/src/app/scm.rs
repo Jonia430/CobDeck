@@ -9,6 +9,46 @@ use super::*;
 
 use cob_gitcmd::{GitCommand, PathPlatform};
 
+/// Input for one background refresh in [`CobDeckApp::sync_git_async`]: reuse
+/// an open repository or open one from the workspace root.
+enum LocalGitStart {
+    Existing(GitRepo),
+    Open(PathBuf),
+}
+
+/// Branch, log and stash data, fetched only while the GIT panel is visible.
+struct LocalGitDetails {
+    branches: Vec<String>,
+    branch_details: Vec<GitBranch>,
+    log: Vec<GitCommit>,
+    stashes: Vec<GitStash>,
+}
+
+/// Everything one background refresh produces.
+struct LocalGitRefresh {
+    repo: GitRepo,
+    status: Result<GitStatus, cob_git::GitError>,
+    details: Option<LocalGitDetails>,
+}
+
+/// What a background local refresh should do beyond reading the status.
+#[derive(Clone, Copy)]
+struct GitRefreshOptions {
+    /// Fetch branch, log and stash data; only the GIT panel paints them.
+    details: bool,
+    /// A failed status clears the previous snapshot instead of leaving it
+    /// visible next to the error (activation cannot trust the old context).
+    clear_on_error: bool,
+    /// Recompute the active editor's Quick Diff gutter after a status read.
+    quick_diff: bool,
+}
+
+/// The GIT panel is the only consumer of the branch, log and stash lists, so
+/// activation refreshes them only when that panel is actually on screen.
+fn git_panel_visible(show_dock: bool, tab: DockTab) -> bool {
+    show_dock && tab == DockTab::Git
+}
+
 impl CobDeckApp {
     /// Render one row of the virtualized SCM list. Only the visible slice is
     /// built each frame, which keeps dragging/resizing smooth even when the
@@ -1337,6 +1377,190 @@ impl CobDeckApp {
         }
     }
 
+    /// Refresh Git for a pane/tab switch without blocking the UI thread.
+    ///
+    /// Activating a tab used to run `GitRepo::new` plus status, branches, the
+    /// detailed branch list, the log and the stash list synchronously: six to
+    /// eight `git` processes, measured at about 450 ms on Windows. Only the
+    /// cheap context selection (which repository, which remote connection)
+    /// happens here; the repository work runs on a worker and lands only if
+    /// no newer activation has superseded it. Branch, log and stash are
+    /// fetched only while the GIT panel is visible, because only that panel
+    /// paints them.
+    pub(super) fn sync_git_async(&mut self, cx: &mut Context<Self>) {
+        // A context switch supersedes any in-flight refresh, whether it came
+        // from a save or from an earlier activation.
+        self.git_async_generation = self.git_async_generation.wrapping_add(1);
+        self.remote_git_generation = self.remote_git_generation.wrapping_add(1);
+
+        if let Some(remote) = self.active_remote_git() {
+            self.remote_git = Some(remote);
+            self.git = None;
+            self.set_git_status(None);
+            self.git_error = None;
+            self.sync_scm_snapshot();
+            if self.git_panel_visible() {
+                self.refresh_remote_git(cx);
+            }
+            return;
+        }
+        self.remote_git = None;
+        if self.is_remote() {
+            // Without an active remote pane there is nothing to run
+            // `git -C` against; never fall through to a local repository.
+            self.git = None;
+            self.set_git_status(None);
+            self.git_error = None;
+            self.sync_scm_snapshot();
+            return;
+        }
+        let Some(root) = self.workspaces.active_root() else {
+            self.git = None;
+            self.set_git_status(None);
+            self.git_error = Some("no workspace".to_string());
+            self.sync_scm_snapshot();
+            return;
+        };
+
+        // A pane switch never changes the local repository root, so an
+        // already-open `GitRepo` can be reused instead of re-running
+        // `rev-parse` on the UI thread. The panel-visible flag decides whether
+        // the three extra detail commands run; a Quick Diff recompute is only
+        // worth its own subprocess when the panel that asked for them is open.
+        let details = self.git_panel_visible();
+        let start = match self.git.clone() {
+            Some(repo) => LocalGitStart::Existing(repo),
+            None => LocalGitStart::Open(root),
+        };
+        self.spawn_local_git_refresh(
+            start,
+            GitRefreshOptions {
+                details,
+                clear_on_error: true,
+                quick_diff: details,
+            },
+            cx,
+        );
+    }
+
+    /// Opening the GIT panel needs branches, the commit graph and stashes in
+    /// addition to status, but the click must not block on them.
+    pub(super) fn refresh_git_visible_async(&mut self, cx: &mut Context<Self>) {
+        if self.remote_git.is_some() {
+            self.refresh_remote_git(cx);
+            return;
+        }
+        if self.is_remote() {
+            return;
+        }
+        let Some(repo) = self.git.clone() else {
+            return;
+        };
+        self.git_async_generation = self.git_async_generation.wrapping_add(1);
+        self.spawn_local_git_refresh(
+            LocalGitStart::Existing(repo),
+            GitRefreshOptions {
+                details: true,
+                clear_on_error: true,
+                quick_diff: true,
+            },
+            cx,
+        );
+    }
+
+    /// Run one local repository refresh on a worker thread and apply the
+    /// result unless a newer generation superseded it. The caller must bump
+    /// `git_async_generation` first; the value captured here is the ticket
+    /// this refresh has to present on landing.
+    fn spawn_local_git_refresh(
+        &mut self,
+        start: LocalGitStart,
+        options: GitRefreshOptions,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.git_async_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let repo = match start {
+                LocalGitStart::Existing(repo) => Ok(repo),
+                LocalGitStart::Open(root) => GitRepo::new(root),
+            };
+            let result = repo
+                .map(|repo| {
+                    let status = repo.status();
+                    let details = options.details.then(|| LocalGitDetails {
+                        branches: repo.branches().unwrap_or_default(),
+                        branch_details: repo.branches_detailed().unwrap_or_default(),
+                        log: repo.log(15).unwrap_or_default(),
+                        stashes: repo.stash_list().unwrap_or_default(),
+                    });
+                    LocalGitRefresh {
+                        repo,
+                        status,
+                        details,
+                    }
+                })
+                .map_err(|error| error.to_string());
+            let _ = tx.send_blocking(result);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.git_async_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(refresh) => {
+                        this.git = Some(refresh.repo);
+                        let status_ok = match refresh.status {
+                            Ok(status) => {
+                                this.set_git_status(Some(status));
+                                this.git_error = None;
+                                true
+                            }
+                            Err(error) => {
+                                if options.clear_on_error {
+                                    this.set_git_status(None);
+                                }
+                                this.git_error = Some(error.to_string());
+                                false
+                            }
+                        };
+                        if let Some(details) = refresh.details {
+                            this.git_branches = details.branches;
+                            this.git_branch_details = details.branch_details;
+                            this.git_log = details.log;
+                            this.git_stashes = details.stashes;
+                        }
+                        this.sync_scm_snapshot();
+                        if status_ok {
+                            this.close_stale_git_views(cx);
+                            if options.quick_diff {
+                                this.refresh_quick_diff();
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        this.git = None;
+                        this.set_git_status(None);
+                        this.git_error = Some(error);
+                        this.sync_scm_snapshot();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Branch list, commit graph and stash list are painted only by the GIT
+    /// panel; nothing else reads them.
+    fn git_panel_visible(&self) -> bool {
+        git_panel_visible(self.show_dock, self.dock_tab)
+    }
+
     /// Settings that affect SCM grouping. Kept in one place so the UI and the
     /// snapshot always agree.
     pub(super) fn scm_options(&self) -> ScmOptions {
@@ -1395,33 +1619,15 @@ impl CobDeckApp {
             return;
         };
         self.git_async_generation = self.git_async_generation.wrapping_add(1);
-        let generation = self.git_async_generation;
-        let (tx, rx) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            let _ = tx.send_blocking(repo.status());
-        });
-        cx.spawn(async move |this, cx| {
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.git_async_generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(status) => {
-                        this.set_git_status(Some(status));
-                        this.sync_scm_snapshot();
-                        this.git_error = None;
-                        this.close_stale_git_views(cx);
-                        this.refresh_quick_diff();
-                    }
-                    Err(error) => this.git_error = Some(error.to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.spawn_local_git_refresh(
+            LocalGitStart::Existing(repo),
+            GitRefreshOptions {
+                details: false,
+                clear_on_error: false,
+                quick_diff: true,
+            },
+            cx,
+        );
     }
 
     pub(super) fn refresh_git(&mut self, cx: &mut Context<Self>) {
@@ -2900,5 +3106,15 @@ mod tests {
         )
         .unwrap();
         assert!(command.ends_with(" commit --no-edit"), "{command}");
+    }
+
+    #[test]
+    fn branch_log_and_stash_are_only_fetched_for_the_visible_git_panel() {
+        // A pane/tab switch should not pay for three extra `git` processes
+        // while a hidden or non-Git dock cannot paint their data.
+        assert!(git_panel_visible(true, DockTab::Git));
+        assert!(!git_panel_visible(false, DockTab::Git));
+        assert!(!git_panel_visible(true, DockTab::Files));
+        assert!(!git_panel_visible(true, DockTab::Search));
     }
 }

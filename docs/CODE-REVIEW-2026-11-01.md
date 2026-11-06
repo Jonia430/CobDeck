@@ -788,7 +788,8 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | `5c7668d` | 第十四轮：C 类性能（§9.18） | FILES 行模型按修订缓存、远程选择器防抖、截断目录提示、编辑器粘贴上限 |
 | `cdf8909` | 第十四轮续：本地 Git 路径分批（§9.19） | `stage` / `unstage` / `discard` 按 24 KB 命令行预算分批 |
 | `c47d82d` | 第十五轮：D 类测试补齐（§9.20） | §5 的 `TEST-01 ~ 25` 全部有回归测试；同时修复 CRLF 且末行无换行时 hunk 补丁无法应用的问题，并关闭 `TERM-15` / `TERM-19` / `UI-13` |
-| 待提交（工作区） | 第十六轮：zoom 点击延迟（§9.21） | zoom 按钮按下不再触发 header 的同步 Git 激活；`activate_pane` / `activate_tab` 在目标已激活时只聚焦；尺寸探针改用 `defer` 在绘制后立即发 resize，不再依赖 paint 中无效的 `refresh` |
+| `5f7c2c0` | 第十六轮：zoom 点击延迟（§9.21） | zoom 按钮按下不再触发 header 的同步 Git 激活；`activate_pane` / `activate_tab` 在目标已激活时只聚焦；尺寸探针改用 `defer` 在绘制后立即发 resize，不再依赖 paint 中无效的 `refresh` |
+| 待提交（工作区） | 第十七轮：交互延迟 `PERF-01 ~ 03`（§9.21） | 切 tab / 点 pane 改为异步刷新 Git（worker + generation），分支/日志/储藏只在 GIT 面板可见时取；布局持久化改为 250 ms 去抖，退出和删除工作区时同步 flush；终端 paint 计时实测 0.52 ms 均值，P3 不做 |
 
 - P0：25 / 25 已修，全部有触发路径复核（P0-13 的报告描述已更正，见 §9.1）。
 - P1：已修 60 余条、部分修复 40 余条（§9.3–§9.15 相加）；2026-11-02 已按当前代码逐条复核，§9.7 第 3 项改为精确清单；2026-11-04 第十二轮再关闭 11 个 A 类 ID（§9.16）。 2026-11-05 第十五轮补齐 §5 的全部测试缺口（§9.20），`TEST-01 ~ 25` 已无待办，并同时关闭 `TERM-15` / `TERM-19` / `UI-13`。
@@ -858,9 +859,9 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 
 **5. 交互延迟（§9.21，2026-11-06 记录）**
 
-- [ ] `PERF-01`（P1）pane / tab 真实切换仍同步跑 6–8 个 git 子进程（实测 453 ms，GIT 面板打开时约翻倍）→ 激活路径改用已有的 `refresh_git_async` worker + generation
-- [ ] `PERF-02`（P2）`persist_layouts` 的读 + 序列化 + `fsync` 在 UI 线程（实测 2.3–3.6 ms，冷启动 155 ms）→ 去抖或后台写线程
-- [ ] `PERF-03`（P3，先测量）`TerminalElement::paint` 每帧重新 shape 可见行，无 `ShapedLine` 缓存 → 先用帧计时取证，再按 `(generation, 列数, cell 尺寸, palette)` 缓存
+- [x] `PERF-01`（P1）pane / tab 真实切换仍同步跑 6–8 个 git 子进程（实测 453 ms，GIT 面板打开时约翻倍）→ 激活路径改用 `sync_git_async`（worker + generation），分支/日志/储藏只在 GIT 面板可见时取；实测切 tab 1.14 ms（§9.21）
+- [x] `PERF-02`（P2）`persist_layouts` 的读 + 序列化 + `fsync` 在 UI 线程（实测 2.3–3.6 ms，冷启动 155 ms）→ 250 ms 去抖合并写；`Drop` 与删除工作区同步 `flush_layouts`
+- [x] `PERF-03`（P3，先测量）`TerminalElement::paint` 每帧重新 shape 可见行，无 `ShapedLine` 缓存 → 已加 paint 计时；145×42 网格、持续输出下平均 0.52 ms、最差 3.20 ms（600 帧），远低于帧预算，**决定不做缓存**
 
 ### 建议顺序
 
@@ -1302,13 +1303,13 @@ FILES 面板此前在 `file_list_view` 里每帧调用 `build_file_rows`，即�
 - 真实窗口：zoom 后铺满、tab 标题后出现粗体 **Z**、状态栏 `108×31`；再点一次还原 `54×31`；单窗格按钮仍置灰无效。
 - `cargo test -p cobdeck --bins`：175 passed / 2 ignored；`cargo test -p cob-layout`：10 passed；改动文件 clippy 无新增 warning；`cargo fmt --all` 已跑。
 
-### 遗留待办（本轮不做，后期优化）
+### 2026-11-06 落地（本轮完成 PERF-01 ~ 03）
 
-| ID | 优先级 | 问题 | 位置 | 建议做法 | 验收 |
-| --- | --- | --- | --- | --- | --- |
-| PERF-01 | P1 | pane / tab **真实**切换仍同步跑 6–8 个 git 子进程（实测 453 ms；GIT 面板打开时 `refresh_git` 再跑一遍，约翻倍）。zoom 按钮和「重复点击当前 pane」已绕开，切 tab、点未激活 pane 的 header 仍会卡 | `app/panes.rs::activate_pane` / `activate_tab`、`app/scm.rs::sync_git` | 复用已有的 `refresh_git_async`（worker + `git_async_generation`）：激活只做轻量定位，status / branches / log / stashes 全部下发 worker，按 generation 丢弃过期结果；branch / log / stash 可等 GIT 面板可见时再取 | 切 tab / 点 pane header 到首帧 < 50 ms；无过期结果覆盖新上下文 |
-| PERF-02 | P2 | 每次布局变更都在 UI 线程做 `layouts.json` 的读 + 全量序列化 + `fsync` 原子写（实测 2.3–3.6 ms，冷启动首次 155 ms）；split、关 tab、拖分隔条都走这里 | `app/workspaces.rs::persist_layouts`、`app.rs::save_layout_store`、`cob-persist` | 去抖 200–300 ms 合并写；或把序列化 + 写交给单个后台写线程（保留「读最新文件再合并」的多窗口语义），UI 线程只提交快照 | 连续拖动分隔条不产生逐次 fsync；退出 / 关闭工作区前必须 flush 一次 |
-| PERF-03 | P3（先测量） | `TerminalElement::paint` 每帧对每个可见行重新 `shape_line`，没有 `ShapedLine` 缓存；本机为 Intel UHD。zoom 前后单元格总量相当，因此**不是**本次卡顿主因 | `ui/terminal.rs::paint` / `text_segments` | 按 `(frame generation, 列数, cell 宽高, palette 版本)` 缓存每行 segment 的 `ShapedLine`，paint 复用；先用帧计时（`record_frame_time` 或 ETW）拿到 paint 耗时证据再动，避免无测量重构 | 大窗格连续输出时 frame 时间下降且内容一致；缓存按 generation 失效，不串帧 |
+| ID | 落地修复 | 证据 |
+| --- | --- | --- |
+| PERF-01 | `app/scm.rs::sync_git_async`：激活只做上下文选择（远程连接 / 本地 repo 复用），`GitRepo::new`、status、branches、branch details、log、stashes 全部进后台线程；`git_async_generation` 丢弃过期结果。分支/日志/储藏只在本窗口 GIT 面板可见时取（`git_panel_visible`）；打开 GIT 面板与 `Ctrl+Shift+E` 显示面板改走 `refresh_git_visible_async`，不再阻塞点击。同步 `sync_git` 仍用于工作区切换与显式操作，`refresh_git` 仍用于提交/暂存等需要立即反馈的动作 | 2 tab、隔离状态目录、debug build：点击 tab 2 → `tab switch: 1.14 ms`（旧路径为 453 ms 同步 git + 2.3 ms 持久化）。回归测试 `branch_log_and_stash_are_only_fetched_for_the_visible_git_panel` |
+| PERF-02 | `persist_layouts(cx)` 只更新内存快照并调度 250 ms 去抖写；`flush_layouts` 立即读最新文件、按「本窗口自上次写入以来的差异」合并后原子写；`Drop` 与删除工作区时同步 flush。连续布局变更只产生一次 fsync | 回归测试 `a_debounced_layout_write_merges_other_windows_and_its_own_removals`（另一窗口的条目保留、本窗口删除的条目移除） |
+| PERF-03 | 新增 `ui/terminal.rs::paint_stats`（与 `FrameBudget` 同一开关：debug 总是启用，release 需 `COBDECK_FRAME_BUDGET=1`），每 300 帧输出 `terminal paint: avg … ms, max … ms` | 145×42 网格、持续输出、2710×1525 物理 / 144 DPI、debug build：600 帧平均 0.52 ms、最差 3.20 ms，远低于 16.7 ms 帧预算，因此**不实现** `ShapedLine` 缓存（README/PERF-03 的验收条件“先测量再动”已满足） |
 
 说明：
 

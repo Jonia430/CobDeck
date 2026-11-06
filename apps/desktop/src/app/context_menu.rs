@@ -860,7 +860,7 @@ impl CobDeckApp {
                 }
             }
         }
-        self.persist_layouts();
+        self.persist_layouts(cx);
         cx.notify();
     }
 }

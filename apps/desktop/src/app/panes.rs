@@ -187,7 +187,7 @@ impl CobDeckApp {
                     .add_tab(TabLayout::new(tab_id, title, pane_id.clone()));
                 self.focus_pending = Some(pane_id);
                 self.error = None;
-                self.persist_layouts();
+                self.persist_layouts(cx);
                 cx.notify();
                 true
             }
@@ -392,7 +392,7 @@ impl CobDeckApp {
                     Err(error) => this.error = Some(format!("{error:#}")),
                 }
                 log::info!("local split: ready in {:?}", split_started.elapsed());
-                this.persist_layouts();
+                this.persist_layouts(cx);
                 cx.notify();
             });
         })
@@ -416,7 +416,7 @@ impl CobDeckApp {
             self.layout.remove_tab(&tab.id);
         }
         self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
-        self.persist_layouts();
+        self.persist_layouts(cx);
         cx.notify();
     }
 
@@ -434,7 +434,7 @@ impl CobDeckApp {
         }
         self.layout.remove_tab(tab_id);
         self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
-        self.persist_layouts();
+        self.persist_layouts(cx);
         cx.notify();
     }
 
@@ -445,9 +445,10 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         // Re-clicking the active tab only moves focus; the workspace panels
-        // already show this tab's pane. `sync_git` is several blocking `git`
-        // subprocesses, so it must not run for a no-op switch. Compare before
-        // `activate_tab` writes the new id.
+        // already show this tab's pane. Neither the Git refresh nor the
+        // layout write is free, so neither may run for a no-op switch. Compare
+        // before `activate_tab` writes the new id.
+        let switch_started = std::time::Instant::now();
         let unchanged = self.layout.active_tab.as_deref() == Some(tab_id);
         if self.layout.activate_tab(tab_id) {
             if let Some(pane_id) = self
@@ -461,7 +462,7 @@ impl CobDeckApp {
             if unchanged {
                 return;
             }
-            self.sync_git();
+            self.sync_git_async(cx);
             self.sync_tree(cx);
             if self.is_remote() {
                 self.ensure_remote_workspace(cx);
@@ -469,10 +470,11 @@ impl CobDeckApp {
             } else if self.active_remote_git().is_some() {
                 self.scan_remote_agents(cx);
             }
-            if self.dock_tab == DockTab::Git {
-                self.refresh_git(cx);
-            }
-            self.persist_layouts();
+            self.persist_layouts(cx);
+            log::debug!(
+                "tab switch: {:.2} ms",
+                switch_started.elapsed().as_secs_f64() * 1000.0
+            );
             cx.notify();
         }
     }
@@ -484,11 +486,13 @@ impl CobDeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Focus is cheap, the workspace refresh below is not: `sync_git` runs
-        // several `git` subprocesses (hundreds of milliseconds on Windows).
+        // Focus is cheap, the workspace refresh below is not: the Git refresh
+        // alone used to run several blocking `git` subprocesses (hundreds of
+        // milliseconds on Windows), and the layout write does an fsync.
         // Clicking the pane that is already active - its header buttons
-        // included - must not pay for it again; only a real pane/tab switch
-        // changes what the FILES/SEARCH/GIT panels show.
+        // included - must not pay for either again; only a real pane/tab
+        // switch changes what the FILES/SEARCH/GIT panels show.
+        let switch_started = std::time::Instant::now();
         let unchanged = self.layout.active_tab.as_deref() == Some(tab_id)
             && self
                 .layout
@@ -504,7 +508,7 @@ impl CobDeckApp {
         if unchanged {
             return;
         }
-        self.sync_git();
+        self.sync_git_async(cx);
         self.sync_tree(cx);
         if self.is_remote() {
             self.ensure_remote_workspace(cx);
@@ -512,10 +516,11 @@ impl CobDeckApp {
         } else if self.active_remote_git().is_some() {
             self.scan_remote_agents(cx);
         }
-        if self.dock_tab == DockTab::Git {
-            self.refresh_git(cx);
-        }
-        self.persist_layouts();
+        self.persist_layouts(cx);
+        log::debug!(
+            "pane switch: {:.2} ms",
+            switch_started.elapsed().as_secs_f64() * 1000.0
+        );
         cx.notify();
     }
 
@@ -549,7 +554,7 @@ impl CobDeckApp {
             self.layout.set_active_pane(tab_id, pane_id);
             self.focus_pending = Some(pane_id.to_string());
         }
-        self.persist_layouts();
+        self.persist_layouts(cx);
         cx.notify();
     }
 

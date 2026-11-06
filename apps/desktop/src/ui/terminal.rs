@@ -1,6 +1,9 @@
 //! The terminal renderer. It paints immutable frames; it never parses bytes.
 
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use cob_term::{Frame, FrameCell, Palette, Rgb};
 use gpui::{
@@ -124,6 +127,7 @@ impl Element for TerminalElement {
         if cols == 0 || rows == 0 {
             return;
         }
+        let paint_started = paint_stats::enabled().then(Instant::now);
         let origin = bounds.origin;
         window.paint_quad(gpui::fill(bounds, to_hsla(self.palette.background)));
 
@@ -234,6 +238,45 @@ impl Element for TerminalElement {
                     cx,
                 );
             }
+        }
+        if let Some(started) = paint_started {
+            paint_stats::record(started.elapsed());
+        }
+    }
+}
+
+/// Self-timing for the terminal paint pass.
+///
+/// GPUI's frame callback is not observable from the app, so the element times
+/// its own paint. Shaping every visible segment on every frame is the cost
+/// PERF-03 wants measured before a `ShapedLine` cache is worth its complexity.
+/// Enabled like `FrameBudget`: always in debug, or with
+/// `COBDECK_FRAME_BUDGET=1` in a release build (plus `RUST_LOG=cobdeck=debug`).
+mod paint_stats {
+    use super::*;
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+    static MAX_NS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn enabled() -> bool {
+        *ENABLED.get_or_init(|| {
+            cfg!(debug_assertions) || std::env::var_os("COBDECK_FRAME_BUDGET").is_some()
+        })
+    }
+
+    pub fn record(elapsed: std::time::Duration) {
+        let ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        let frames = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        let total = TOTAL_NS.fetch_add(ns, Ordering::Relaxed) + ns;
+        MAX_NS.fetch_max(ns, Ordering::Relaxed);
+        if frames.is_multiple_of(300) {
+            let average = total as f64 / frames as f64 / 1_000_000.0;
+            let peak = MAX_NS.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+            log::debug!(
+                "terminal paint: avg {average:.2} ms, max {peak:.2} ms over {frames} frames"
+            );
         }
     }
 }
