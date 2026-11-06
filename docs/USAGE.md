@@ -7,7 +7,7 @@
 ![CobDeck SSH 连接](ssh.png)
 
 - 启动后先恢复上次的窗口/工作区；首次使用或没有恢复的会话时，点击标签栏 **+**（或 `Ctrl+B c` / 命令面板）新建本地 shell。默认使用内置 Starship 的 `nerd-font-symbols` 预设（随应用内置 CaskaydiaMono Nerd Font Mono，无需系统安装字体），可在设置里切换 7 套 Starship 官方预设；
-- 新建 tab 用标签栏的 **+**、`Ctrl+B c` 或命令面板：默认标题按 Herdr 的编号规则取当前工作区里最小的空闲正整数（`1`、`2`、`3`…），本地与 SSH tab 都如此；双击标签可重命名。窗格标题栏只显示当前 shell 类型（如 `bash` / `fish` / `zsh` / `PowerShell 7`，手动重命名时显示新名称），右侧是左右/上下分屏和关闭按钮；
+- 新建 tab 用标签栏的 **+**、`Ctrl+B c` 或命令面板：默认标题按 Herdr 的编号规则取当前工作区里最小的空闲正整数（`1`、`2`、`3`…），本地与 SSH tab 都如此；双击标签可重命名。窗格标题栏只显示当前 shell 类型（如 `bash` / `fish` / `zsh` / `PowerShell 7`，手动重命名时显示新名称），右侧依次是 zoom（四个角括号图标）、左右/上下分屏和关闭按钮；
 - 右侧是独立纵向布局：打开文件时，编辑器在终端与 FILES/SEARCH/GIT 栏之间展开，不会替换面板；终端与编辑器之间是 1px 分隔线（拖动热区约 9px），鼠标在分隔线附近都能拖动；最右侧竖条切换 FILES / SEARCH / GIT，点击已激活项可收起面板；
 - 左侧栏、编辑器、FILES/GIT 栏之间都可以拖动分隔条调宽（双击分屏分隔条恢复 50%）；三个面板宽度都会写入 `settings.json`，下次启动恢复；
 - 编辑器标签页：右键标签提供 **关闭标签 / 关闭其他 / 关闭右侧 / 关闭左侧 / 关闭已保存 / 全部关闭**，以及 **复制路径 / 复制相对路径 / 在文件树中显示 / 固定预览标签**；标签过多时只在可见区域显示，鼠标滚轮在标签行上下滚动即左右移动标签（横向滚动也可），最右侧 `▾` 展开已打开文件列表，点击直接切换；关闭最后一个标签时焦点回到终端；
@@ -31,6 +31,7 @@
 - `Ctrl+,` 或状态栏左下角 SSH 入口左侧的 **⚙**：切换 English/中文（主窗口、设置、对话框、文件/编辑器/Git/SSH 控件）、调整终端字号、在 **主题** 下选择 UI 主题（终端单元格的前景/背景、ANSI 16 色与光标颜色随主题生效，已经不是固定内置暗色）和 Starship 官方提示符预设、禁用/启用 Agent、注册自定义 Agent、点击快捷键行按新组合键重绑，快捷键页也提供 **恢复默认**（弹窗确认后生效）；**Agent** 页的目录对齐 Herdr 支持的 Agent（Claude Code、Codex、GitHub Copilot CLI、Cursor Agent CLI、OpenCode、Pi、OMP、Droid、Devin CLI、Kimi Code CLI、Kilo Code CLI、Hermes、Qoder CLI、Qwen Code、Letta Code、MastraCode、Grok CLI、Antigravity CLI、Amp、Kiro CLI、Maki、Gemini CLI、Cline、Command Code、Crush、Muse Code、Prime Agent；不再列出内置 demo），未安装的显示 “未安装”，点 **刷新** 重新扫描当前机器/当前 SSH 主机的 PATH，运行中新装的 Agent 无需重启；**Editor & Source Control** 只保留日常会用到的 auto save 模式、删除确认、自动定位、preview tab 和搜索使用 `.gitignore`，并有一键 **恢复默认**（先弹窗确认；其余选项固定使用内置默认值）；设置写入 `settings.json`；文件嵌套与 badge 规则只在 `settings.json` 里配置：`explorer.file_nesting_patterns` 是 `{ "parent": "*.ts", "children": "${capture}.js" }` 数组（`children` 逗号分隔，规则按数组顺序生效），`explorer.badges` 是 `{ "pattern": "*.lock", "label": "L", "color": "#ff8800" }` 数组（`color` 省略则用主题强调色）；
 - 会话状态来自 OSC 7501/133 + 输出/静默启发式：`starting / working / thinking / waiting / blocked / idle / exited / error`，只在左侧工作区用彩色指示灯表示，不在窗格标题和状态栏重复显示文字；
 - 拖动分隔条调整比例，双击分隔条恢复 50%；
+- 窗格标题栏的分屏按钮左侧是 **zoom**（四个角括号图标）：点击后当前窗格占满整个窗格区域（其他窗格和分屏结构保持不变），图标变为强调色；再次点击还原。只有 tab 里有两个及以上窗格时可用，单窗格 tab 本身已经占满整个区域，按钮置灰且点击无效。处于 zoom 状态时，该 tab 的名称后面会显示加粗的大写 **Z**；切换焦点到其他窗格、继续分屏或关闭该窗格都会自动退出 zoom；zoom 状态随布局写入 `layouts.json`，重启后保留；
 - 标签/窗格标题双击或右键菜单重命名；右键菜单还提供关闭标签、分屏和关闭窗格；
 - 前缀键 `Ctrl+B`：`%` 左右分屏、`"` 上下分屏、`x` 关闭窗格、`c` 新 tab、`n`/`p` 切换 tab、方向键切换窗格；终端聚焦时前缀改为 `Ctrl+Alt+B`（`Ctrl+B` 留给 shell 的光标左移）；`Ctrl+Shift+B` 折叠侧栏；前缀会显示在底部状态栏，1.8 秒后自动取消；
 - 点击底部状态栏左侧 **⇄ SSH** 先打开远程主机快速选择（已保存主机 / `Connect to Host…`；远程窗口内还有 **打开本地窗口…**）。选择已保存且凭据可用的主机会直接重连，否则进入表单补密码：

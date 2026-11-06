@@ -250,6 +250,10 @@ pub struct TabLayout {
     pub root: Option<PaneNode>,
     #[serde(default)]
     pub active_pane: Option<String>,
+    /// The pane that temporarily fills the whole pane area ("zoom"). The split
+    /// tree is untouched, so clearing this restores the previous arrangement.
+    #[serde(default)]
+    pub zoomed_pane: Option<String>,
 }
 
 impl TabLayout {
@@ -264,6 +268,7 @@ impl TabLayout {
             title: title.into(),
             root: Some(PaneNode::leaf(pane_id.clone())),
             active_pane: Some(pane_id),
+            zoomed_pane: None,
         }
     }
 
@@ -288,18 +293,73 @@ impl TabLayout {
             .unwrap_or_default()
     }
 
+    /// The pane currently filling the tab's whole pane area, if any. A zoom
+    /// that no longer names a leaf of this tab is ignored, so a stale saved
+    /// value can never blank the pane area.
+    pub fn zoomed_pane(&self) -> Option<&str> {
+        self.zoomed_pane
+            .as_deref()
+            .filter(|pane_id| self.contains(pane_id))
+    }
+
+    pub fn is_zoomed(&self) -> bool {
+        self.zoomed_pane().is_some()
+    }
+
+    /// Zoom only changes anything when the tab has more than one pane; a
+    /// single pane already fills the whole pane area.
+    pub fn can_zoom(&self) -> bool {
+        self.leaves().len() > 1
+    }
+
+    /// Toggle zoom for one pane. Zooming focuses that pane. Returns whether the
+    /// pane is zoomed afterwards (false also means "not a pane of this tab" or
+    /// "the tab has only one pane").
+    pub fn toggle_zoom(&mut self, pane_id: &str) -> bool {
+        if !self.contains(pane_id) || !self.can_zoom() {
+            return false;
+        }
+        if self.zoomed_pane.as_deref() == Some(pane_id) {
+            self.zoomed_pane = None;
+            false
+        } else {
+            self.zoomed_pane = Some(pane_id.to_string());
+            self.active_pane = Some(pane_id.to_string());
+            true
+        }
+    }
+
+    pub fn clear_zoom(&mut self) {
+        self.zoomed_pane = None;
+    }
+
     pub fn ensure_active_pane(&mut self) {
-        let leaves = self.leaves();
+        let leaves: Vec<String> = self.leaves().into_iter().map(str::to_string).collect();
+        // A zoom needs a valid target and at least one hidden pane to reveal on
+        // unzoom; closing down to a single pane drops the leftover state.
+        if leaves.len() < 2
+            || self
+                .zoomed_pane
+                .as_deref()
+                .is_some_and(|zoomed| !leaves.iter().any(|leaf| leaf == zoomed))
+        {
+            self.zoomed_pane = None;
+        }
         if leaves.is_empty() {
             self.active_pane = None;
+            return;
+        }
+        // A restored zoom defines what is on screen, so focus follows it.
+        if let Some(zoomed) = self.zoomed_pane.clone() {
+            self.active_pane = Some(zoomed);
             return;
         }
         if self
             .active_pane
             .as_ref()
-            .is_none_or(|active| !leaves.contains(&active.as_str()))
+            .is_none_or(|active| !leaves.contains(active))
         {
-            self.active_pane = Some(leaves[0].to_string());
+            self.active_pane = Some(leaves[0].clone());
         }
     }
 }
@@ -434,6 +494,9 @@ impl Layout {
         if root.replace_leaf(pane_id, replacement).is_none() {
             return false;
         }
+        // Splitting is an explicit request to see two panes; a zoom that kept
+        // covering the new half would hide what was just created.
+        tab.clear_zoom();
         tab.ensure_active_pane();
         true
     }
@@ -497,8 +560,23 @@ impl Layout {
         if !tab.contains(pane_id) {
             return false;
         }
+        // Moving focus off the zoomed pane restores the split layout: keyboard
+        // pane cycling must not leave the newly focused pane invisible.
+        if tab
+            .zoomed_pane
+            .as_deref()
+            .is_some_and(|zoomed| zoomed != pane_id)
+        {
+            tab.zoomed_pane = None;
+        }
         tab.active_pane = Some(pane_id.to_string());
         true
+    }
+
+    /// Toggle zoom for a pane of `tab_id`. Returns whether it is zoomed now.
+    pub fn toggle_zoom(&mut self, tab_id: &str, pane_id: &str) -> bool {
+        self.tab_mut(tab_id)
+            .is_some_and(|tab| tab.toggle_zoom(pane_id))
     }
 
     pub fn pane_tab(&self, pane_id: &str) -> Option<&TabLayout> {
@@ -576,6 +654,109 @@ mod tests {
         }
         assert!(layout.swap_panes("t1", "p1", "p2"));
         assert_eq!(layout.tab("t1").unwrap().leaves(), vec!["p2", "p1"]);
+    }
+
+    #[test]
+    fn zoom_toggles_and_restores_the_split_layout() {
+        let mut layout = layout_with_tab();
+        assert!(!layout.tab("t1").unwrap().can_zoom());
+        // A single pane already fills the area, so it cannot zoom.
+        assert!(!layout.toggle_zoom("t1", "p1"));
+        assert!(!layout.tab("t1").unwrap().is_zoomed());
+
+        assert!(layout.split_pane("t1", "p1", SplitDirection::Row, "s1", "p2", 0.5));
+        assert!(!layout.tab("t1").unwrap().is_zoomed());
+
+        // Zooming the first pane focuses it and keeps the split tree intact.
+        assert!(layout.toggle_zoom("t1", "p1"));
+        let tab = layout.tab("t1").unwrap();
+        assert_eq!(tab.zoomed_pane(), Some("p1"));
+        assert!(tab.is_zoomed());
+        assert_eq!(tab.active_pane.as_deref(), Some("p1"));
+        assert_eq!(tab.leaves(), vec!["p1", "p2"]);
+
+        // The same pane toggles back to the normal layout.
+        assert!(!layout.toggle_zoom("t1", "p1"));
+        assert!(!layout.tab("t1").unwrap().is_zoomed());
+
+        // Zooming the second pane and switching focus away clears it.
+        assert!(layout.toggle_zoom("t1", "p2"));
+        assert!(layout.set_active_pane("t1", "p1"));
+        assert!(!layout.tab("t1").unwrap().is_zoomed());
+        assert_eq!(layout.tab("t1").unwrap().active_pane.as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn zoom_is_cleared_when_its_pane_goes_away_or_a_split_is_added() {
+        let mut layout = layout_with_tab();
+        assert!(layout.split_pane("t1", "p1", SplitDirection::Column, "s1", "p2", 0.5));
+        assert!(layout.toggle_zoom("t1", "p2"));
+        assert!(layout.split_pane("t1", "p2", SplitDirection::Row, "s2", "p3", 0.5));
+        assert!(!layout.tab("t1").unwrap().is_zoomed());
+
+        assert!(layout.toggle_zoom("t1", "p2"));
+        assert!(layout.remove_pane("t1", "p2"));
+        let tab = layout.tab("t1").unwrap();
+        assert_eq!(tab.zoomed_pane, None);
+        assert_eq!(tab.leaves(), vec!["p1", "p3"]);
+
+        // Zoom on a pane that is not part of the tab is refused.
+        assert!(!layout.toggle_zoom("t1", "gone"));
+        assert!(!layout.tab("t1").unwrap().is_zoomed());
+    }
+
+    #[test]
+    fn closing_down_to_one_pane_drops_the_zoom_state() {
+        let mut layout = layout_with_tab();
+        assert!(layout.split_pane("t1", "p1", SplitDirection::Row, "s1", "p2", 0.5));
+        assert!(layout.toggle_zoom("t1", "p2"));
+
+        assert!(layout.remove_pane("t1", "p1"));
+        let tab = layout.tab("t1").unwrap();
+        assert_eq!(tab.leaves(), vec!["p2"]);
+        assert!(!tab.can_zoom());
+        assert_eq!(tab.zoomed_pane, None);
+        assert!(!tab.is_zoomed());
+    }
+
+    #[test]
+    fn zoom_survives_serde_and_stale_values_are_dropped() {
+        let mut layout = layout_with_tab();
+        assert!(layout.split_pane("t1", "p1", SplitDirection::Row, "s1", "p2", 0.5));
+        assert!(layout.toggle_zoom("t1", "p2"));
+        let json = serde_json::to_string(&layout).unwrap();
+        let restored: Layout = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.tab("t1").unwrap().zoomed_pane(), Some("p2"));
+        assert_eq!(restored, layout);
+
+        // A saved zoom that names a removed pane is ignored, not fatal.
+        let json = r#"{
+            "tabs": [{
+                "id": "t1",
+                "title": "1",
+                "root": {"type": "leaf", "pane_id": "p1"},
+                "active_pane": "p1",
+                "zoomed_pane": "gone"
+            }],
+            "active_tab": "t1"
+        }"#;
+        let layout: Layout = serde_json::from_str(json).unwrap();
+        assert_eq!(layout.tab("t1").unwrap().zoomed_pane, None);
+        assert!(!layout.tab("t1").unwrap().is_zoomed());
+
+        // A single-pane tab cannot be zoomed even when the file says so.
+        let json = r#"{
+            "tabs": [{
+                "id": "t1",
+                "title": "1",
+                "root": {"type": "leaf", "pane_id": "p1"},
+                "active_pane": "p1",
+                "zoomed_pane": "p1"
+            }],
+            "active_tab": "t1"
+        }"#;
+        let layout: Layout = serde_json::from_str(json).unwrap();
+        assert_eq!(layout.tab("t1").unwrap().zoomed_pane, None);
     }
 
     #[test]

@@ -444,6 +444,11 @@ impl CobDeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Re-clicking the active tab only moves focus; the workspace panels
+        // already show this tab's pane. `sync_git` is several blocking `git`
+        // subprocesses, so it must not run for a no-op switch. Compare before
+        // `activate_tab` writes the new id.
+        let unchanged = self.layout.active_tab.as_deref() == Some(tab_id);
         if self.layout.activate_tab(tab_id) {
             if let Some(pane_id) = self
                 .layout
@@ -453,6 +458,9 @@ impl CobDeckApp {
                 self.focus_pending = Some(pane_id);
             }
             self.focus_active(window, cx);
+            if unchanged {
+                return;
+            }
             self.sync_git();
             self.sync_tree(cx);
             if self.is_remote() {
@@ -476,24 +484,39 @@ impl CobDeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.layout.set_active_pane(tab_id, pane_id) {
-            if let Some(pane) = self.panes.get(pane_id) {
-                pane.view.read(cx).focus(window);
-            }
-            self.sync_git();
-            self.sync_tree(cx);
-            if self.is_remote() {
-                self.ensure_remote_workspace(cx);
-                self.scan_remote_agents(cx);
-            } else if self.active_remote_git().is_some() {
-                self.scan_remote_agents(cx);
-            }
-            if self.dock_tab == DockTab::Git {
-                self.refresh_git(cx);
-            }
-            self.persist_layouts();
-            cx.notify();
+        // Focus is cheap, the workspace refresh below is not: `sync_git` runs
+        // several `git` subprocesses (hundreds of milliseconds on Windows).
+        // Clicking the pane that is already active - its header buttons
+        // included - must not pay for it again; only a real pane/tab switch
+        // changes what the FILES/SEARCH/GIT panels show.
+        let unchanged = self.layout.active_tab.as_deref() == Some(tab_id)
+            && self
+                .layout
+                .tab(tab_id)
+                .and_then(|tab| tab.active_pane.as_deref())
+                == Some(pane_id);
+        if !self.layout.set_active_pane(tab_id, pane_id) {
+            return;
         }
+        if let Some(pane) = self.panes.get(pane_id) {
+            pane.view.read(cx).focus(window);
+        }
+        if unchanged {
+            return;
+        }
+        self.sync_git();
+        self.sync_tree(cx);
+        if self.is_remote() {
+            self.ensure_remote_workspace(cx);
+            self.scan_remote_agents(cx);
+        } else if self.active_remote_git().is_some() {
+            self.scan_remote_agents(cx);
+        }
+        if self.dock_tab == DockTab::Git {
+            self.refresh_git(cx);
+        }
+        self.persist_layouts();
+        cx.notify();
     }
 
     pub(super) fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -503,6 +526,31 @@ impl CobDeckApp {
             }
             self.focus_pending = None;
         }
+    }
+
+    /// Toggle zoom for one pane: it fills the tab's whole pane area until the
+    /// zoom is toggled again. Only the view changes; the session keeps running
+    /// and the split tree (including the other panes) stays intact. A tab with
+    /// a single pane is already full-area, so zoom does nothing there.
+    pub(super) fn toggle_pane_zoom(&mut self, tab_id: &str, pane_id: &str, cx: &mut Context<Self>) {
+        if self
+            .layout
+            .tab(tab_id)
+            .is_none_or(|tab| !tab.contains(pane_id) || !tab.can_zoom())
+        {
+            return;
+        }
+        self.layout.toggle_zoom(tab_id, pane_id);
+        if self
+            .layout
+            .tab(tab_id)
+            .is_some_and(|tab| tab.zoomed_pane() == Some(pane_id))
+        {
+            self.layout.set_active_pane(tab_id, pane_id);
+            self.focus_pending = Some(pane_id.to_string());
+        }
+        self.persist_layouts();
+        cx.notify();
     }
 
     pub(super) fn split_active(

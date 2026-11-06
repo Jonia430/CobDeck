@@ -788,6 +788,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | `5c7668d` | 第十四轮：C 类性能（§9.18） | FILES 行模型按修订缓存、远程选择器防抖、截断目录提示、编辑器粘贴上限 |
 | `cdf8909` | 第十四轮续：本地 Git 路径分批（§9.19） | `stage` / `unstage` / `discard` 按 24 KB 命令行预算分批 |
 | `c47d82d` | 第十五轮：D 类测试补齐（§9.20） | §5 的 `TEST-01 ~ 25` 全部有回归测试；同时修复 CRLF 且末行无换行时 hunk 补丁无法应用的问题，并关闭 `TERM-15` / `TERM-19` / `UI-13` |
+| 待提交（工作区） | 第十六轮：zoom 点击延迟（§9.21） | zoom 按钮按下不再触发 header 的同步 Git 激活；`activate_pane` / `activate_tab` 在目标已激活时只聚焦；尺寸探针改用 `defer` 在绘制后立即发 resize，不再依赖 paint 中无效的 `refresh` |
 
 - P0：25 / 25 已修，全部有触发路径复核（P0-13 的报告描述已更正，见 §9.1）。
 - P1：已修 60 余条、部分修复 40 余条（§9.3–§9.15 相加）；2026-11-02 已按当前代码逐条复核，§9.7 第 3 项改为精确清单；2026-11-04 第十二轮再关闭 11 个 A 类 ID（§9.16）。 2026-11-05 第十五轮补齐 §5 的全部测试缺口（§9.20），`TEST-01 ~ 25` 已无待办，并同时关闭 `TERM-15` / `TERM-19` / `UI-13`。
@@ -855,6 +856,12 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 
 - [x] `apps/desktop/src/ui/terminal_view.rs`（滚动条拖拽、历史区方向键）、`crates/cob-session/src/actor.rs`（`Command::ScrollTo`）、`crates/cob-term/src/terminal.rs`（`Terminal::scroll_to`）：已随 `3a46e0d` 合入并跑过全量测试
 
+**5. 交互延迟（§9.21，2026-11-06 记录）**
+
+- [ ] `PERF-01`（P1）pane / tab 真实切换仍同步跑 6–8 个 git 子进程（实测 453 ms，GIT 面板打开时约翻倍）→ 激活路径改用已有的 `refresh_git_async` worker + generation
+- [ ] `PERF-02`（P2）`persist_layouts` 的读 + 序列化 + `fsync` 在 UI 线程（实测 2.3–3.6 ms，冷启动 155 ms）→ 去抖或后台写线程
+- [ ] `PERF-03`（P3，先测量）`TerminalElement::paint` 每帧重新 shape 可见行，无 `ShapedLine` 缓存 → 先用帧计时取证，再按 `(generation, 列数, cell 尺寸, palette)` 缓存
+
 ### 建议顺序
 
 1. ~~`FsOps`~~、~~`GitCommand`~~、~~`SearchPlan`~~、~~ENC-02 / ENC-03 / ENC-04~~：Phase 3 已完成（§9.9–§9.14）。
@@ -862,6 +869,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 3. ~~`§5` 的测试缺口~~：第十五轮已全部补齐（§9.20）。
 4. `render_diff_row` / `render_editor` 的元素树复用（需要子实体或增量 diff，单独设计）。
 5. 剩余 P1 行为项（`VSCODE-PARITY.md:1025` 的 FilesService 门面属于 S6，不在评审轮次内）。H 类文档漂移已于 2026-11-05 修正：`VSCODE-PARITY.md:1002` 的 `app.rs` 拆分、`VSCODE-PARITY-TODO.md:194` 的帧预算父项、已暂存侧 undo 的过期注记，以及本节的 REM-02 归类。
+6. 交互延迟：先 `PERF-01`（激活时的同步 Git，用户能直接感知的 450 ms），再 `PERF-02`（布局持久化 fsync），最后按测量结果决定是否做 `PERF-03`（终端逐帧 shaping 缓存）。见 §9.21。
 
 ## 9.8 第四轮：P1 数据丢失 / 崩溃类（2026-11-02）
 
@@ -1263,3 +1271,46 @@ FILES 面板此前在 `file_list_view` 里每帧调用 `build_file_rows`，即�
 
 - `cargo test --workspace`：542 passed / 0 failed / 3 ignored（本轮新增 12 条，另在 SFTP e2e 中追加断言）。
 - `cargo fmt --all -- --check` 通过；`cargo clippy --workspace --all-targets` 无新增 warning。
+
+## 9.21 第十六轮：zoom 点击延迟（2026-11-06）
+
+`zoom` 按钮（pane 标题栏，`apps/desktop/src/app/shell.rs`）上线后报告「点击到铺满 pane 明显卡」。用真实窗口（`scripts/ui.ps1` + 隔离 `COBDECK_STATE_DIR`，debug build，Intel UHD）加临时计时日志复现：两处阻塞都在点击路径上，与 zoom 的渲染无关。
+
+| 阶段（2 窗格，zoom 左侧窗格） | 修复前 | 修复后 |
+| --- | --- | --- |
+| 按下 → zoom 状态生效 | 先付 header 激活的 `sync_git` **453 ms**，再 2.3 ms 持久化 | **2.3 ms**（含 `persist_layouts`） |
+| 点击 → 铺满 pane 的渲染 | ≈460 ms（= 453 + 持久化 + 一帧） | **2.4 ms** |
+| 点击 → 终端 grid resize 发出 | **215 ms**（A/B；等下一次无关重绘，空闲时可能一直不发） | **≤10.6 ms**（绘制后立即应用） |
+| 点击 → 新 grid 的画面 | 382 ms | ≈23 ms |
+
+根因：
+
+1. **header 的 mouse-down 会在 zoom 之前跑激活。** `render_pane` 的 header 挂着 `on_mouse_down → activate_pane`，后者同步执行 `sync_git()`：`GitRepo::new` 的 `rev-parse --is-inside-work-tree`、`status` 的 `rev-parse --absolute-git-dir` + `git status`、`branches`、`branches_detailed`、`log`、`stash_list`，共 6–8 个 `git` 进程（本机实测 status 134 ms、for-each-ref 80 ms、log 84 ms、stash 76 ms）。header 里还有一句多余的 `set_active_pane`，而 `Layout::set_active_pane` 对合法 pane 恒返回 `true`，于是 `activate_pane` 的「是否真的切换」判断永远成立——每次点 header（含 zoom / 分屏 / 关闭按钮）都重跑一遍。
+2. **`Window::refresh()` 在 paint 里是空操作。** `TerminalView` 的尺寸探针量到新 bounds 后调 `window.refresh()`，但 GPUI 0.2.2 的 `Window::refresh` 开头是 `if self.invalidator.not_drawing()`，paint 阶段（`DrawPhase::Paint`）直接返回。于是 zoom 后 pane 区域立刻变大，但 grid 的 resize 要等下一次无关重绘才发出。
+
+落地修复：
+
+| 位置 | 修复 |
+| --- | --- |
+| `app/shell.rs` zoom 按钮 | 按下时 `stop_propagation`（仅 `can_zoom`），不进入 header 的激活路径；焦点仍由 `toggle_pane_zoom` 的 `focus_pending` 负责 |
+| `app/panes.rs::activate_pane` / `activate_tab` | 已是当前 pane / tab 时只聚焦，跳过 `sync_git` / `sync_tree` / `persist_layouts` |
+| `app/shell.rs` header | 删除多余的 `set_active_pane`（它让 `activate_pane` 的变更判断失效） |
+| `ui/terminal_view.rs` 尺寸探针 | 新增 `painted_bounds` 去重；几何变化时 `window.defer` 在本次绘制后立即 `apply_bounds`（发 `Command::Resize`），用 `WeakEntity` 防止 pane 已关闭时 panic；不再依赖 paint 中无效的 `refresh` |
+
+### 验证
+
+- 真实窗口：zoom 后铺满、tab 标题后出现粗体 **Z**、状态栏 `108×31`；再点一次还原 `54×31`；单窗格按钮仍置灰无效。
+- `cargo test -p cobdeck --bins`：175 passed / 2 ignored；`cargo test -p cob-layout`：10 passed；改动文件 clippy 无新增 warning；`cargo fmt --all` 已跑。
+
+### 遗留待办（本轮不做，后期优化）
+
+| ID | 优先级 | 问题 | 位置 | 建议做法 | 验收 |
+| --- | --- | --- | --- | --- | --- |
+| PERF-01 | P1 | pane / tab **真实**切换仍同步跑 6–8 个 git 子进程（实测 453 ms；GIT 面板打开时 `refresh_git` 再跑一遍，约翻倍）。zoom 按钮和「重复点击当前 pane」已绕开，切 tab、点未激活 pane 的 header 仍会卡 | `app/panes.rs::activate_pane` / `activate_tab`、`app/scm.rs::sync_git` | 复用已有的 `refresh_git_async`（worker + `git_async_generation`）：激活只做轻量定位，status / branches / log / stashes 全部下发 worker，按 generation 丢弃过期结果；branch / log / stash 可等 GIT 面板可见时再取 | 切 tab / 点 pane header 到首帧 < 50 ms；无过期结果覆盖新上下文 |
+| PERF-02 | P2 | 每次布局变更都在 UI 线程做 `layouts.json` 的读 + 全量序列化 + `fsync` 原子写（实测 2.3–3.6 ms，冷启动首次 155 ms）；split、关 tab、拖分隔条都走这里 | `app/workspaces.rs::persist_layouts`、`app.rs::save_layout_store`、`cob-persist` | 去抖 200–300 ms 合并写；或把序列化 + 写交给单个后台写线程（保留「读最新文件再合并」的多窗口语义），UI 线程只提交快照 | 连续拖动分隔条不产生逐次 fsync；退出 / 关闭工作区前必须 flush 一次 |
+| PERF-03 | P3（先测量） | `TerminalElement::paint` 每帧对每个可见行重新 `shape_line`，没有 `ShapedLine` 缓存；本机为 Intel UHD。zoom 前后单元格总量相当，因此**不是**本次卡顿主因 | `ui/terminal.rs::paint` / `text_segments` | 按 `(frame generation, 列数, cell 宽高, palette 版本)` 缓存每行 segment 的 `ShapedLine`，paint 复用；先用帧计时（`record_frame_time` 或 ETW）拿到 paint 耗时证据再动，避免无测量重构 | 大窗格连续输出时 frame 时间下降且内容一致；缓存按 generation 失效，不串帧 |
+
+说明：
+
+- 修复只改点击路径与尺寸交接，不改 zoom 的持久化语义（`zoomed_pane` 仍写 `layouts.json`）。
+- 剩下的 ≈180 ms 是 shell 收到新 PTY 尺寸后重画提示符（`docs/RESIZE.md` 的 150 ms quiet 设计），属于会话管线成本，不是按钮路径。

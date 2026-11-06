@@ -225,6 +225,7 @@
   - [x] 真实窗口 60fps 基准（2026-11-04）：`scripts\smoke.ps1` 在 release 构建下实测 100k 文件树、2001 个 Git 变更、10k 行 diff、20000 条搜索结果；元素构造平均 0.12–0.31 ms、最差 2.37 ms，均低于 16.7 ms。只覆盖构造阶段。
 - [x] 大文件/长行视口：普通编辑器 100k 行上限（超出显示提示，不再静默截断）、单行 4,000 列裁切、图片查看器 32 MB/32 MP 解码上限与降级提示（2026-10-31）。
 - [x] 真实窗口自动化冒烟（2026-11-04）：`scripts\ui.ps1`（wait/shot/click/type/scroll/drag）+ `scripts\smoke.ps1`（每阶段独立状态目录、截图、`frame budget` 报告）；目前覆盖启动、GIT、SEARCH 和 diff 打开/滚动。
+- [ ] 交互延迟（2026-11-06 记录）：pane / tab 激活仍同步跑 6–8 个 `git` 子进程（实测 453 ms）、`persist_layouts` 在 UI 线程做 `fsync`（2.3–3.6 ms，冷启动 155 ms）、终端 paint 每帧重新 shaping 且无缓存（先测量）。见 [CODE-REVIEW-2026-11-01.md](CODE-REVIEW-2026-11-01.md) §9.21 的 `PERF-01 ~ 03`。
 
 ## P7：PRD 产品缺口（原生 + SSH）
 
@@ -255,7 +256,7 @@
 - [x] **soft-wrap reflow**：`alacritty_terminal` 的列宽 reflow 足够保留内容；新增 `soft_wrapped_content_survives_continuous_column_changes`，用 16 条 70 字符长行穿过 9 组宽度（8–90 列），每步断言拼接后的内容与原始内容完全一致。注意：缩窄列时若光标停在满行行尾，alacritty 会把该逻辑行的前半段推进 scrollback（`display_offset = 0` 时不在视口），内容不丢，属于 alacritty 的光标锚定行为，不另做补偿。
 - [x] **ConPTY vs SSH 语义（2026-10-31 决定接受已知偏差）**：调查结论（2026-10-29）：`alacritty_terminal 0.26` 的 `Grid::grow_lines` 在增行时总是从 history 回拉（`from_history = min(history_size, lines_added)`），`Config` 没有 `resize_pull_scrollback` 开关，`Term::resize` 也不暴露该策略。因此在“不 fork/不 patch 依赖”的约束下无法实现 ConPTY 的 no-pull 语义；当前本地与 SSH 共用同一 VT 行为；actor 侧已用 `stream_resize_keeps_output_ordered_and_updates_dimensions`（SSH）和 `conpty_resize_updates_dimensions_and_keeps_the_prompt`（Windows 本地 ConPTY，缩/放后 prompt 不丢）验证 resize 与输出同队列、尺寸正确。按 S5 决定：接受与 Ghostty 的已知偏差（[RESIZE.md](RESIZE.md) 已写明），不 patch/vendor；只有出现明确用户影响时才重新评估。
 - [x] **回归**：在现有「编号 token 恰好一次」之外，新增 `synchronized_status_repaint_and_flood_survive_resizes`（同步块/CUP 状态栏 + 8 组宽度 + 每轮 60 行输出，token 恰好一次、同步块不提前上屏）与 `tui_scroll_region_output_never_duplicates`（DECSTBM 滚动区 + 状态栏 + 连续列宽，断言不重复）；不断言与 Ghostty 像素级一致。
-- [x] **Grid live / PTY settled（2026-11-05）**：无序拖动分割线时不再把每个中间宽度同步给程序。actor 把 Resize 合并成每 tick 只应用最新值（网格实时跟随 pane、软折行可回弹），PTY 在尺寸稳定 150ms 后或 `HoldPty(false)`（拖动结束）时才同步一次，且宽度钳制 ≥20 列；拖动期间由 `begin_split_drag`/`end_split_drag` 挂起同步。新增 `rapid_resizes_coalesce_and_sync_the_pty_only_once`、`hold_pty_pauses_sync_until_release`、`settled_pty_size_is_clamped_to_a_usable_minimum_width`；`TerminalView` 的尺寸探针改经 `Arc<Mutex>` 交接给 `render`，不再在 paint 中重入实体。取舍与 Ghostty 对比见 [RESIZE.md](RESIZE.md)。
+- [x] **Grid live / PTY settled（2026-11-05）**：无序拖动分割线时不再把每个中间宽度同步给程序。actor 把 Resize 合并成每 tick 只应用最新值（网格实时跟随 pane、软折行可回弹），PTY 在尺寸稳定 150ms 后或 `HoldPty(false)`（拖动结束）时才同步一次，且宽度钳制 ≥20 列；拖动期间由 `begin_split_drag`/`end_split_drag` 挂起同步。新增 `rapid_resizes_coalesce_and_sync_the_pty_only_once`、`hold_pty_pauses_sync_until_release`、`settled_pty_size_is_clamped_to_a_usable_minimum_width`；`TerminalView` 的尺寸探针改经 `Arc<Mutex>` 交接给 `render`，不再在 paint 中重入实体。取舍与 Ghostty 对比见 [RESIZE.md](RESIZE.md)。2026-11-06 修正：`Window::refresh` 在 paint 中是空操作（`not_drawing()` 为假），探针结果改为用 `window.defer` 在绘制结束后立即应用，否则 resize 要等下一次无关重绘，见 [CODE-REVIEW-2026-11-01.md](CODE-REVIEW-2026-11-01.md) §9.21。
 
 ## 待排期：SFTP 拖拽上传/下载（2026-10-30 记录，未实现）
 

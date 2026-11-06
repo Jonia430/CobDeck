@@ -84,6 +84,9 @@ pub struct TerminalView {
     /// instead of mutating the view mid-paint (which re-enters the entity and
     /// can drop the resize of that frame).
     pending_bounds: Arc<Mutex<Option<(Bounds<Pixels>, f32, f32)>>>,
+    /// Element bounds of the last paint. Comparing against it keeps the sizing
+    /// probe idempotent: repainting the same geometry never re-sends a resize.
+    painted_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     search_open: bool,
     search_query: String,
     search_matches: Vec<Selection>,
@@ -202,6 +205,7 @@ impl TerminalView {
             suppress_click_move: false,
             bounds: None,
             pending_bounds: Arc::new(Mutex::new(None)),
+            painted_bounds: Arc::new(Mutex::new(None)),
             search_open: false,
             search_query: String::new(),
             search_matches: Vec::new(),
@@ -233,6 +237,10 @@ impl TerminalView {
         line_height: f32,
     ) {
         self.bounds = Some(bounds);
+        *self
+            .painted_bounds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(bounds);
         let cell_size = (
             cell_width.round().max(1.0) as u16,
             line_height.round().max(1.0) as u16,
@@ -1244,6 +1252,7 @@ impl Render for TerminalView {
         let focus = self.focus_handle.clone();
         let entity = cx.entity();
         let pending_bounds = self.pending_bounds.clone();
+        let painted_bounds = self.painted_bounds.clone();
         div()
             .size_full()
             .relative()
@@ -1281,18 +1290,51 @@ impl Render for TerminalView {
                             cx,
                         );
                         // The sizing probe: the painted element only draws the
-                        // frame, while the view owns the session. Paint must
-                        // not re-enter the entity, so the measured bounds are
-                        // handed to `render` through the mutex and the window
-                        // is refreshed; the next render turns them into an
-                        // ordered resize command.
-                        let mut slot = pending_bounds
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        let next = Some((bounds, cell_width.into(), line_height.into()));
-                        if *slot != next {
-                            *slot = next;
-                            window.refresh();
+                        // frame, while the view owns the session. Paint must not
+                        // re-enter the entity, so the measured bounds go through
+                        // `pending_bounds` and a `defer` applies them right after
+                        // this draw.
+                        //
+                        // `Window::refresh` is ignored while a window is drawing.
+                        // An earlier version relied on it and therefore waited for
+                        // the next unrelated repaint: zooming a pane grew the pane
+                        // area, but the terminal kept the old row/column count
+                        // until something else happened to paint.
+                        let resized = {
+                            let mut painted = painted_bounds
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let resized = *painted != Some(bounds);
+                            if resized {
+                                *painted = Some(bounds);
+                            }
+                            resized
+                        };
+                        if resized {
+                            *pending_bounds
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                Some((bounds, cell_width.into(), line_height.into()));
+                            // Apply the grid resize after this draw, so the
+                            // session starts reflowing before the next frame
+                            // instead of waiting for an unrelated repaint. The
+                            // view is a weak handle: the pane can close first.
+                            let view = entity.downgrade();
+                            let slot = pending_bounds.clone();
+                            window.defer(cx, move |_window, cx| {
+                                let pending = slot
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .take();
+                                let Some((bounds, cell_width, line_height)) = pending else {
+                                    return;
+                                };
+                                let _ = view.update(cx, |this, _cx| {
+                                    let (cols, rows) =
+                                        grid_size(bounds, px(cell_width), px(line_height));
+                                    this.apply_bounds(bounds, cols, rows, cell_width, line_height);
+                                });
+                            });
                         }
                         // Window-wide listeners keep an active scrollbar drag
                         // following the pointer after it leaves the pane (or

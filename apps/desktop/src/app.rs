@@ -2200,10 +2200,14 @@ impl Render for CobDeckApp {
             }
         }
 
-        let active_root = self
-            .layout
-            .active()
-            .and_then(|tab| tab.root.clone().map(|root| (tab.id.clone(), root)));
+        let active_root = self.layout.active().and_then(|tab| {
+            // A zoomed pane replaces the whole split tree for painting; the
+            // layout itself keeps every pane so unzoom restores it.
+            match tab.zoomed_pane() {
+                Some(pane_id) => Some((tab.id.clone(), PaneNode::leaf(pane_id))),
+                None => tab.root.clone().map(|root| (tab.id.clone(), root)),
+            }
+        });
         let content = if let Some((tab_id, root)) = active_root {
             self.render_node(&tab_id, &root, window, cx)
         } else if self.is_remote() {

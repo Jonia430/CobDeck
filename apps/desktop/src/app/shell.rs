@@ -401,6 +401,9 @@ impl CobDeckApp {
             let title = tab.title.clone();
             let title_for_label = title.clone();
             let title_for_rename = title.clone();
+            // A zoomed pane keeps its split layout alive behind the zoom, so
+            // the tab advertises the state next to its name.
+            let tab_zoomed = tab.is_zoomed();
             let tab_id = tab.id.clone();
             let tab_id_for_close = tab.id.clone();
             let tab_id_for_rename = tab.id.clone();
@@ -469,6 +472,15 @@ impl CobDeckApp {
                             })
                             .child(title_for_label),
                     )
+                    .when(tab_zoomed, |this| {
+                        this.child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(rgba(theme::accent()))
+                                .child("Z"),
+                        )
+                    })
                     .child(
                         div()
                             .id(SharedString::from(format!("close-tab-{tab_id_for_close}")))
@@ -787,6 +799,19 @@ impl CobDeckApp {
             .tab(tab_id)
             .and_then(|tab| tab.active_pane.as_deref())
             == Some(pane_id);
+        let zoomed = self
+            .layout
+            .tab(tab_id)
+            .is_some_and(|tab| tab.zoomed_pane() == Some(pane_id));
+        // A single-pane tab is already full-area, so the button is inert.
+        let can_zoom = self.layout.tab(tab_id).is_some_and(|tab| tab.can_zoom());
+        let zoom_color = if zoomed {
+            theme::accent()
+        } else if can_zoom {
+            theme::muted()
+        } else {
+            theme::border_strong()
+        };
         // The header stays a shell label: agent names/status live in the
         // sidebar, and the host is already in the status bar. A user rename
         // still wins so double-click rename remains visible. Rename starts
@@ -820,7 +845,6 @@ impl CobDeckApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _event, window, cx| {
-                    this.layout.set_active_pane(&tab_id_owned, &pane_id_owned);
                     this.activate_pane(&tab_id_owned, &pane_id_owned, window, cx);
                 }),
             )
@@ -866,6 +890,46 @@ impl CobDeckApp {
                     .child(title_for_label),
             )
             .child(div().flex_1())
+            .child(
+                // Zoom sits left of the split buttons: it only changes how the
+                // pane area is painted, never the session or the split tree.
+                // With a single pane it is disabled, since that pane already
+                // fills the tab.
+                div()
+                    .id(SharedString::from(format!("zoom-pane-{pane_id}")))
+                    // Same box as the split buttons (their `text_xs` line box),
+                    // so the four header buttons line up and are equally easy
+                    // to click; the glyph is centred in it.
+                    .w(px(19.0))
+                    .h(px(19.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    // Zoom only changes the painting; it must not run the
+                    // header's activation (which refreshes the FILES/GIT
+                    // panels with blocking subprocesses) on the way down.
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        if can_zoom {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .when(can_zoom, |this| this.cursor_pointer())
+                    .when(can_zoom, |this| {
+                        this.hover(|style| style.bg(rgba(theme::hover_strong())))
+                    })
+                    .on_click(cx.listener({
+                        let tab_id = tab_id.to_string();
+                        let pane_id = pane_id.to_string();
+                        move |this, _event, _window, cx| {
+                            // Keep a fast double click from reaching the
+                            // header's rename-on-double-click handler.
+                            cx.stop_propagation();
+                            this.toggle_pane_zoom(&tab_id, &pane_id, cx);
+                        }
+                    }))
+                    .child(zoom_icon(zoom_color)),
+            )
             .child(
                 div()
                     .id(SharedString::from(format!("split-row-{pane_id}")))
@@ -1293,6 +1357,35 @@ impl CobDeckApp {
             ))
             .into_any_element()
     }
+}
+
+/// The pane zoom glyph: four corner brackets. It is drawn from bordered boxes
+/// instead of a font character so it matches in every UI font and theme. Its
+/// 10 px frame is the size the split glyphs render at next to it.
+fn zoom_icon(color: u32) -> gpui::Div {
+    let corner = |top: bool, bottom: bool, left: bool, right: bool| {
+        let mut corner = div().absolute().size(px(3.5)).border_color(rgba(color));
+        if top {
+            corner = corner.top_0().border_t(px(1.0));
+        }
+        if bottom {
+            corner = corner.bottom_0().border_b(px(1.0));
+        }
+        if left {
+            corner = corner.left_0().border_l(px(1.0));
+        }
+        if right {
+            corner = corner.right_0().border_r(px(1.0));
+        }
+        corner
+    };
+    div()
+        .relative()
+        .size(px(10.0))
+        .child(corner(true, false, true, false))
+        .child(corner(true, false, false, true))
+        .child(corner(false, true, true, false))
+        .child(corner(false, true, false, true))
 }
 
 /// `unique_title` appends ` #2`, ` #3`, … when several panes share a default
