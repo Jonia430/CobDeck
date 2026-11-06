@@ -558,6 +558,74 @@ impl CobDeckApp {
         cx.notify();
     }
 
+    /// Record which pane a dragged pane header is currently over.
+    ///
+    /// Every pane's drag-move listener fires for every mouse move and reports
+    /// its own bounds, so each pane derives the answer absolutely instead of
+    /// toggling on enter/leave; leaving the pane area clears the target.
+    pub(super) fn set_pane_drag_target(&mut self, target: Option<String>, cx: &mut Context<Self>) {
+        if self.pane_drag_target != target {
+            self.pane_drag_target = target;
+            cx.notify();
+        }
+    }
+
+    /// Whether a dragged pane header is currently over `this_pane`, which is
+    /// what makes that pane the swap target. Only panes of the same tab
+    /// qualify, and a pane is never its own target.
+    pub(super) fn pane_is_drag_target(
+        pointer: Point<Pixels>,
+        pane_bounds: Bounds<Pixels>,
+        drag_tab: &str,
+        drag_pane: &str,
+        this_tab: &str,
+        this_pane: &str,
+    ) -> bool {
+        drag_tab == this_tab && drag_pane != this_pane && pane_bounds.contains(&pointer)
+    }
+
+    /// Whether dropping `drag` on `target_pane` may swap the two panes: same
+    /// tab, two different panes. Cross-tab moves are a separate feature.
+    pub(super) fn pane_swap_allowed(
+        drag_tab: &str,
+        drag_pane: &str,
+        target_tab: &str,
+        target_pane: &str,
+    ) -> bool {
+        drag_tab == target_tab && drag_pane != target_pane
+    }
+
+    /// Swap the dragged pane with the pane it was dropped on.
+    ///
+    /// Both panes must belong to the same tab; a drop on the dragged pane
+    /// itself or on another tab is ignored. The swap only rewrites which leaf
+    /// holds which pane in the split tree - sizes and sessions are untouched -
+    /// and focus follows the dragged pane, which is where the user left it.
+    pub(super) fn drop_pane_drag(
+        &mut self,
+        drag: &PaneDrag,
+        target: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pane_drag_target = None;
+        let same_tab = self.layout.pane_tab(target).is_some_and(|tab| {
+            Self::pane_swap_allowed(&drag.tab_id, &drag.pane_id, &tab.id, target)
+                && tab.contains(&drag.pane_id)
+        });
+        if !same_tab || !self.layout.swap_panes(&drag.tab_id, &drag.pane_id, target) {
+            cx.notify();
+            return;
+        }
+        self.layout.set_active_pane(&drag.tab_id, &drag.pane_id);
+        if let Some(pane) = self.panes.get(&drag.pane_id) {
+            pane.view.read(cx).focus(window);
+        }
+        log::debug!("pane swap: {} <-> {}", drag.pane_id, target);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
     pub(super) fn split_active(
         &mut self,
         direction: SplitDirection,
@@ -844,5 +912,35 @@ mod tests {
     fn a_layout_with_nothing_open_owns_no_modal_keys() {
         assert_eq!(ModalSurfaces::default().owner(), KeyboardOwner::Layout);
         assert!(!ModalSurfaces::default().owner().is_modal());
+    }
+
+    #[test]
+    fn a_pane_drag_targets_only_another_pane_of_the_same_tab() {
+        let bounds = Bounds::new(
+            gpui::point(px(100.0), px(50.0)),
+            gpui::size(px(200.0), px(100.0)),
+        );
+        let inside = gpui::point(px(150.0), px(75.0));
+        let outside = gpui::point(px(400.0), px(75.0));
+        assert!(CobDeckApp::pane_is_drag_target(
+            inside, bounds, "t1", "p1", "t1", "p2"
+        ));
+        // Same pane, another tab, or outside the pane's bounds are not targets.
+        assert!(!CobDeckApp::pane_is_drag_target(
+            inside, bounds, "t1", "p1", "t1", "p1"
+        ));
+        assert!(!CobDeckApp::pane_is_drag_target(
+            inside, bounds, "t1", "p1", "t2", "p2"
+        ));
+        assert!(!CobDeckApp::pane_is_drag_target(
+            outside, bounds, "t1", "p1", "t1", "p2"
+        ));
+    }
+
+    #[test]
+    fn a_pane_drop_swaps_two_distinct_panes_of_one_tab() {
+        assert!(CobDeckApp::pane_swap_allowed("t1", "p1", "t1", "p2"));
+        assert!(!CobDeckApp::pane_swap_allowed("t1", "p1", "t1", "p1"));
+        assert!(!CobDeckApp::pane_swap_allowed("t1", "p1", "t2", "p2"));
     }
 }

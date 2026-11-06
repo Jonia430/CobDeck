@@ -300,14 +300,15 @@
 - [ ] 文档与许可证：安装包内附 `LICENSE`、字体/Starship 第三方许可证，README 增加安装/卸载说明；
 - [ ] 验收：在干净 Windows 10 22H2 和 Windows 11 x64 VM 上执行安装 → 首次启动到主窗口 → 打开本地 shell → 卸载；与「兼容性测试」待办共用测试记录。
 
-## 待排期：同 tab 内 pane 拖拽交换（2026-11-06 记录，未实现）
+## 2026-11-06 已完成：同 tab 内 pane 拖拽交换
 
-目标：同一个 tab 内，把一个 pane 拖到另一个 pane 的位置后松开，两个 pane 的**布局位置互换**；两边的 shell 会话、滚动历史和 Agent 状态都不重启，只是换到对方的位置。
+同一个 tab 内把一个 pane 拖到另一个 pane 上松开，两个 pane 的**布局位置互换**；两边的 shell 会话、滚动历史和 Agent 状态都不重启，只是换到对方的位置。
 
-- [ ] 拖拽入口：按住 pane 标题栏拖动，显示被拖 pane 的浮层/半透明预览；FILES/GIT 行拖到 pane 是“插入路径”，两种拖动负载必须区分，不能互相触发；
-- [ ] 目标命中：悬停到同 tab 的另一个 pane 上时高亮目标 pane，松开即交换；拖到自己、拖出 tab 或拖到非 pane 区域不生效；
-- [ ] 数据层：复用 `cob-layout::Layout::swap_panes(tab_id, a, b)`（已实现，含单测 `swap_and_ratio`），UI 只维护拖拽状态并调用它，不在视图层改 split 树；
-- [ ] 交换后：`persist_layouts(cx)` 落盘；焦点跟随被拖动的 pane；终端按新 bounds 重新发布尺寸（现有 `TerminalView` 尺寸探针会处理 grid resize，PTY 走 150 ms quiet 合并）；
-- [ ] zoom 状态下不参与交换（其他 pane 不可见，先还原 zoom 再拖）；
-- [ ] 测试：`cob-layout` 的交换单测已有；补 UI 层“指针坐标 → 目标 pane”的纯函数单测，以及真实窗口冒烟（两窗格交换后各自输出仍连续、焦点正确）；
-- [ ] 跨 tab 移动 pane 不在本条目范围，后续单独排期。
+- [x] 拖拽入口：按住窗格标题行的空白处（窗格名称与 zoom / 分屏 / 关闭按钮保留原有交互）移动即开始拖动，光标变成抓取手势；原 pane 留在原地，跟着鼠标的是它的半透明影子 `PaneDragGhost`（同形态标题条 + 提示文字）。负载类型 `PaneDrag` 与 FILES/GIT 的 `FileDrag` 不同，两种拖动互不触发，拖文件到终端仍是“插入路径”；
+- [x] 目标命中：每个 pane 在 `on_drag_move::<PaneDrag>` 里用自身 bounds 判断指针是否在自己上面（纯函数 `pane_is_drag_target`），同 tab 且不是自己才算目标；命中时目标 pane 标题条换成强调色，终端底部显示 **松开可交换位置 / Release to swap**。拖到自己、拖出窗格区域、拖到其他 tab 都不高亮也不交换；
+- [x] 数据层：松手走 `on_drop::<PaneDrag>` → `drop_pane_drag` → `cob-layout::Layout::swap_panes(tab_id, a, b)`（复用已有实现与 `swap_and_ratio` 单测），视图层不改 split 树；`PaneRuntime`、会话和滚动历史按 pane id 保持不变；
+- [x] 交换后：`persist_layouts(cx)` 防抖落盘；焦点跟随被拖动的 pane；终端由现有尺寸探针按新 bounds 重新发布 grid resize（PTY 仍走 150 ms quiet 合并）；
+- [x] zoom：处于 zoom 时其他 pane 不可见，无法成为目标，需先还原 zoom 再拖；zoom 状态本身不参与交换；
+- [x] 收尾：提示是否显示由 `cx.has_active_drag()` 把关，在分隔条（`occlude()`）上松手这类收不到 drop 的情况不会留下常驻提示；
+- [x] 测试：新增 `a_pane_drag_targets_only_another_pane_of_the_same_tab`、`a_pane_drop_swaps_two_distinct_panes_of_one_tab`；真实两窗格窗口拖动验收正常；
+- [ ] 跨 tab 移动 pane 不在本条范围，后续单独排期。

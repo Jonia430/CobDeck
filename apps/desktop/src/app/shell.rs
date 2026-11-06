@@ -803,6 +803,11 @@ impl CobDeckApp {
             .layout
             .tab(tab_id)
             .is_some_and(|tab| tab.zoomed_pane() == Some(pane_id));
+        // A dragged pane header is over this pane: releasing swaps the two.
+        // The drag check keeps a target that outlived its drag (a release
+        // over the splitter, which occludes the pane) from painting a hint.
+        let is_drag_target =
+            cx.has_active_drag() && self.pane_drag_target.as_deref() == Some(pane_id);
         // A single-pane tab is already full-area, so the button is inert.
         let can_zoom = self.layout.tab(tab_id).is_some_and(|tab| tab.can_zoom());
         let zoom_color = if zoomed {
@@ -826,6 +831,16 @@ impl CobDeckApp {
         let pane_id_rename = pane_id.to_string();
         let pane_id_for_menu = pane_id.to_string();
         let tab_id_for_menu = tab_id.to_string();
+        // The title row's empty middle is the drag handle: the name and the
+        // zoom/split/close buttons keep their own click behaviour.
+        let drag_payload = PaneDrag {
+            tab_id: tab_id.to_string(),
+            pane_id: pane_id.to_string(),
+            label: SharedString::from(title_for_label.clone()),
+        };
+        let drag_ghost_hint =
+            SharedString::from(self.tr("Drop it on another pane", "拖到另一个窗格上"));
+        let drag_entity = cx.entity().downgrade();
 
         let header = div()
             .id(SharedString::from(format!("pane-header-{pane_id}")))
@@ -834,14 +849,22 @@ impl CobDeckApp {
             .flex()
             .items_center()
             .gap_2()
-            .bg(rgba(if active {
+            .bg(rgba(if is_drag_target {
+                theme::accent_bg()
+            } else if active {
                 theme::tab_active_bg()
             } else {
                 theme::tab_inactive_bg()
             }))
             .border_b_1()
-            .border_color(rgba(theme::border()))
-            .cursor_pointer()
+            .border_color(rgba(if is_drag_target {
+                theme::accent_border()
+            } else {
+                theme::border()
+            }))
+            // No pointer cursor on the header itself: it would be painted
+            // after the children and override the drag handle's grab cursor
+            // (and the cursor the drag uses while moving). The label keeps it.
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _event, window, cx| {
@@ -882,6 +905,7 @@ impl CobDeckApp {
             .child(
                 div()
                     .text_xs()
+                    .cursor_pointer()
                     .text_color(rgba(if active {
                         theme::text()
                     } else {
@@ -889,7 +913,27 @@ impl CobDeckApp {
                     }))
                     .child(title_for_label),
             )
-            .child(div().flex_1())
+            .child(
+                // Pressing the empty part of the title row and moving swaps
+                // this pane with the pane it is dropped on. It is a separate
+                // element from the header so the name (double-click rename)
+                // and the four buttons below keep their own interactions; a
+                // click still activates the pane through the header.
+                div()
+                    .id(SharedString::from(format!("pane-drag-{pane_id}")))
+                    .flex_1()
+                    .h_full()
+                    .cursor(CursorStyle::OpenHand)
+                    .on_drag(drag_payload, move |drag, _offset, _window, cx| {
+                        // A stale target from the previous drag must not paint
+                        // a hint before the pointer has moved.
+                        let _ =
+                            drag_entity.update(cx, |this, cx| this.set_pane_drag_target(None, cx));
+                        let label = drag.label.clone();
+                        let hint = drag_ghost_hint.clone();
+                        cx.new(|_| PaneDragGhost { label, hint })
+                    }),
+            )
             .child(
                 // Zoom sits left of the split buttons: it only changes how the
                 // pane area is painted, never the session or the split tree.
@@ -1010,7 +1054,19 @@ impl CobDeckApp {
         let drop_tab_id = tab_id.to_string();
         let drop_pane_id = pane_id.to_string();
 
-        div()
+        // The pane a dragged header is over becomes the swap target. Each
+        // pane judges by its own bounds, so exactly one of them answers yes
+        // and moving off every pane clears the hint.
+        let move_entity = cx.entity().downgrade();
+        let move_tab_id = tab_id.to_string();
+        let move_pane_id = pane_id.to_string();
+        // A drop lands on the pane under the pointer, whatever element of it
+        // the pointer is over.
+        let swap_pane_id = pane_id.to_string();
+        let swap_hint = SharedString::from(self.tr("Release to swap", "松开可交换位置"));
+        let relative = div().relative();
+
+        relative
             .size_full()
             .flex()
             .flex_col()
@@ -1020,6 +1076,25 @@ impl CobDeckApp {
                     this.insert_dropped_paths(&drop_tab_id, &drop_pane_id, drag.clone(), window, cx)
                 });
             })
+            .on_drag_move::<PaneDrag>(move |event, _window, cx| {
+                let (drag_tab, drag_pane) = {
+                    let drag = event.drag(cx);
+                    (drag.tab_id.clone(), drag.pane_id.clone())
+                };
+                let over_this_pane = Self::pane_is_drag_target(
+                    event.event.position,
+                    event.bounds,
+                    &drag_tab,
+                    &drag_pane,
+                    &move_tab_id,
+                    &move_pane_id,
+                );
+                let target = over_this_pane.then(|| move_pane_id.clone());
+                let _ = move_entity.update(cx, |this, cx| this.set_pane_drag_target(target, cx));
+            })
+            .on_drop(cx.listener(move |this, drag: &PaneDrag, window, cx| {
+                this.drop_pane_drag(drag, &swap_pane_id, window, cx);
+            }))
             .child(header)
             .child(
                 div()
@@ -1029,6 +1104,31 @@ impl CobDeckApp {
                     .overflow_hidden()
                     .child(view),
             )
+            .when(is_drag_target, |this| {
+                // Painted over the terminal only while this pane is the drop
+                // target; it carries no listener, so it cannot eat input.
+                this.child(
+                    div()
+                        .absolute()
+                        .bottom(px(14.0))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgba(theme::panel_alt()))
+                                .border_1()
+                                .border_color(rgba(theme::accent_border()))
+                                .text_xs()
+                                .text_color(rgba(theme::text()))
+                                .child(swap_hint),
+                        ),
+                )
+            })
             .into_any_element()
     }
 

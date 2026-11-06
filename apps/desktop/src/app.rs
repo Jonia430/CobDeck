@@ -1148,6 +1148,69 @@ struct SplitDrag {
     split_id: String,
 }
 
+/// Payload of a pane-header drag.
+///
+/// Swapping is limited to panes of one tab, so the payload names the tab it
+/// came from as well as the pane; the label is only there for the ghost. The
+/// type also keeps this drag apart from a `FileDrag` from FILES/GIT, so neither
+/// drop handler can see the other's payload.
+#[derive(Clone, Debug)]
+struct PaneDrag {
+    tab_id: String,
+    pane_id: String,
+    label: SharedString,
+}
+
+/// Translucent stand-in that follows the cursor while a pane is dragged. The
+/// original pane stays where it is: only the release swaps the two panes.
+struct PaneDragGhost {
+    label: SharedString,
+    hint: SharedString,
+}
+
+impl Render for PaneDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(260.0))
+            .h(px(150.0))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded_md()
+            .border_1()
+            .border_color(rgba(theme::accent_border()))
+            .bg(rgba(theme::panel()))
+            .opacity(0.75)
+            .child(
+                // Same shape as the real pane header, so the ghost reads as
+                // "this pane" rather than as a generic drag chip.
+                div()
+                    .h(px(27.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .bg(rgba(theme::tab_active_bg()))
+                    .border_b_1()
+                    .border_color(rgba(theme::border()))
+                    .text_xs()
+                    .text_color(rgba(theme::text()))
+                    .child(self.label.clone()),
+            )
+            .child(
+                div()
+                    .flex_grow()
+                    .flex_shrink()
+                    .flex_basis(px(0.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(self.hint.clone()),
+            )
+    }
+}
+
 #[derive(Clone, Debug)]
 struct SidebarResizeDrag;
 
@@ -1347,6 +1410,10 @@ pub struct CobDeckApp {
     /// Layout leaves whose session is still opening (an SSH split reserves its
     /// half of the split immediately and fills it when the connection lands).
     pending_panes: HashSet<String>,
+    /// Pane currently under a dragged pane header. It is the drop target: the
+    /// release swaps the two panes and the pane paints the "release to swap"
+    /// hint while this names it. `None` means "no valid target".
+    pane_drag_target: Option<String>,
     next_id: u64,
     ssh: SshForm,
     show_ssh: bool,
@@ -1704,6 +1771,7 @@ impl CobDeckApp {
             layout: Layout::new(),
             panes: HashMap::new(),
             pending_panes: HashSet::new(),
+            pane_drag_target: None,
             next_id: 0,
             ssh,
             show_ssh: false,
