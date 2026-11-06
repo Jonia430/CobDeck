@@ -103,7 +103,10 @@ impl ServerHandler for EchoHandler {
         session: &mut russh::server::Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
-        let is_probe = String::from_utf8_lossy(command).contains("ps -axo");
+        // Match the probe by its column list rather than by a specific `ps`
+        // flag form, so adding fallbacks to `PS_COMMAND` does not break the
+        // synthetic server.
+        let is_probe = String::from_utf8_lossy(command).contains("pid,ppid,args");
         let stdout: &[u8] = if self.synthetic_ps && is_probe {
             SYNTHETIC_PS.as_bytes()
         } else {

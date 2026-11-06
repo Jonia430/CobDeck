@@ -9,6 +9,8 @@
 > **2026-10-31 阶段二启动**：shell / 终端 / Agent 打磨按下方 S1–S7 顺序推进，S1（真实 Agent UI 验证）优先；S1 的 Claude Code 部分已完成，其余 agent 待安装后继续。
 >
 > **2026-11-04 阶段一收口**：真实窗口帧预算基准与自动化冒烟已完成（见下方 2026-11-04 条目），阶段一全部结束；期间修复了 SEARCH 面板本地结果被硬截断为 100 条的缺陷。
+>
+> **2026-11-06 阶段二 Agent 范围收口**：Agent 支持只对齐 Herdr 内置的 6 个（Claude Code / Codex / Gemini / OpenCode / Cursor / Amp，均已实现），**不再扩展**。S1 剩余项只在这五个 CLI 装上后核对，不作为收口阻塞；S2 的额外屏幕区域不实现；S3（aider / crush / goose 等）不做；S4（BusyBox `ps`、容器内 sshd）已完成合成覆盖（见下方 2026-11-06 条目）。
 
 ## 2026-10-29 已修复
 
@@ -124,13 +126,15 @@
 
 阶段一已收口（2026-11-04 补齐真实窗口基准）。阶段二按以下顺序推进，每项完成时保持 `cargo test --workspace` 全绿并更新 [AGENT-STATUS.md](AGENT-STATUS.md) 的验证记录：
 
-1. **S1 真实 Agent UI 验证（P3，最高优先级）**：先 Claude Code，再 Codex，再 Gemini / OpenCode / Cursor / Amp。逐项核对审批框、transcript viewer、窄窗口换行、`/btw`、启动与退出清徽标；用命令面板 **Explain agent state** 观察命中规则、可见证据和判定层。误报/漏报固化为 `cob-agent::detect` 的合成屏幕测试，并记录到 AGENT-STATUS.md。
-   - Claude Code（2.1.316）已完成（2026-10-31）：采集器、逐场景结论与三处规则修正见 [AGENT-STATUS.md](AGENT-STATUS.md)。其余 agent 待安装后沿用 `agent_ui_capture.rs` 逐项核对。
+1. **S1 真实 Agent UI 验证（P3，最高优先级）**：先 Claude Code，再 Codex，再 Gemini / OpenCode / Cursor / Amp（**仅这 6 个，范围已冻结**）。逐项核对审批框、transcript viewer、窄窗口换行、`/btw`、启动与退出清徽标；用命令面板 **Explain agent state** 观察命中规则、可见证据和判定层。误报/漏报固化为 `cob-agent::detect` 的合成屏幕测试，并记录到 AGENT-STATUS.md。
+   - Claude Code（2.1.316）已完成（2026-10-31）：采集器、逐场景结论与三处规则修正见 [AGENT-STATUS.md](AGENT-STATUS.md)。其余五个 agent 待安装后沿用 `agent_ui_capture.rs` 逐项核对；未安装时不另找替代品，也不影响阶段二其余项收口。
 2. **S2 屏幕清单缺失区域（P4，由 S1 结论驱动）**：`osc_progress`（OSC 9;4）、`prompt_box_body`、`after_last_prompt_marker` / `before_current_prompt_marker`、`last_non_empty_above_prompt_box`。目前用 `whole_recent` / `bottom_non_empty_lines` 近似；只有 S1 证明近似会误判时才实现，避免为对齐而过度设计。
    - 2026-10-31：S1 只发现 `/btw` 的 `bottom_non_empty_lines` 近似问题，已改用整屏匹配修正；暂无证据表明需要新增这些区域，保持不实现。
-3. **S3 更多 agent 清单（P4）**：aider / crush / goose。先在真实 UI 采集屏幕，再新增清单与合成测试；禁止直接照搬 Herdr 的 TOML 而不验证。
-4. **S4 远端边缘环境**：BusyBox `ps`（字段/列差异）、容器内 sshd（进程树布局不同）、fish 登录 shell（`$$` 不可用）。产物是 `identify_agent_from_ps` 的合成输入测试、`probe_agent` 的安全降级，以及可选的真实主机 e2e。
-   - 2026-11-01 完成 fish：探测命令改为 `sh -c '…'`，从探测 shell 向上走最多 4 层找到同时拥有交互 shell 兄弟的 sshd 根；合成测试覆盖 `fish -c sh -c …` 与非 shell 兄弟。BusyBox/容器仍待测。
+   - 2026-11-06：随 Agent 范围冻结，**决定不实现**。真要实现需要让 `cob-term` 帧快照额外暴露 OSC 9;4 进度与提示符行范围，改动终端内核换不来可验证的收益；若将来真实误判出现，先在 `detect.rs` 里加合成用例，再按需打开。
+3. **S3 更多 agent 清单（P4，2026-11-06 取消）**：原计划的 aider / crush / goose 不做。Agent 支持只覆盖 Herdr 内置的 6 个，不新增清单；这条只保留为决策记录。
+4. **S4 远端边缘环境（2026-11-06 完成合成覆盖）**：BusyBox `ps`（字段/列差异）、容器内 sshd（进程树布局不同）、fish 登录 shell（`$$` 不可用）。产物是 `identify_agent_from_ps` 的合成输入测试、`probe_agent` 的安全降级，以及可选的真实主机 e2e。
+   - 2026-11-01 完成 fish：探测命令改为 `sh -c '…'`，从探测 shell 向上走最多 4 层找到同时拥有交互 shell 兄弟的 sshd 根；合成测试覆盖 `fish -c sh -c …` 与非 shell 兄弟。
+   - 2026-11-06 完成 BusyBox / 容器：`ps` 命令链改为全程宽输出（`-ww` / `-w`，避免无 TTY 时 80 列截断），去掉 BusyBox 语义不同的 `-e`；`probe_root` 遇到 sshd 命名的祖先就停止，不再爬到监听器（容器里 `sshd -D` 常是 PID 1，会串到其他会话）；BusyBox applet 登录 shell（`busybox sh` / `ash` / `hush`）纳入识别。真实 BusyBox/容器主机仍未实测（见下方 2026-11-06 条目）。
 5. **S5 ConPTY vs SSH 语义（P8，决策项）**：默认按“接受与 Ghostty 的已知偏差”收口并写清文档；只有出现明确用户影响时才 patch/vendor `alacritty_terminal` 暴露 `resize_pull_scrollback`。
    - 2026-10-31 决定：接受已知偏差，不 fork/patch 依赖；原因、现状与 resize 测试契约见 [RESIZE.md](RESIZE.md)。出现明确用户影响时再评估。
 6. **S6 支撑：FilesService 统一 Local/Remote（P0）**：统一 list/stat/read/write 与 create/rename/delete/copy，迁移 FILES、搜索、编辑器保存，删除分散的 `LocalFs`/`RemoteFs` 分支。它是 S7 的前置。2026-11-04 已完成后端门面、FILES 树/渲染与编辑器打开/保存；2026-11-05 完成搜索/替换引擎、Quick Open 名称搜索、工作区恢复读取、复制/移动冲突流程与上传。剩余直连后端调用（下载、本地 reveal、本地文件 undo、diff 读取）已于同日全部走服务，见下方“2026-11-05 已完成”。
@@ -239,10 +243,10 @@
 - [x] **本地 pane 的进程归属**（P1，2026-10-29；2026-11-01 收口）：Windows ConPTY 没有 Unix 前台进程组（Herdr 的 Windows beta 也明确不支持），改为扫描 pane shell 的后代进程：直接可执行名、`node`/`bun`/python 脚本宿主（包路径/脚本名）、`sh -c`/`cmd /c`/`powershell -Command` 包装；最深的匹配胜出。独立监听线程每 750ms 扫描，**进程是唯一归属来源，输入命令不参与**；agent 进程退出后徽标清除。Windows 用 Toolhelp + `ProcessCommandLineInformation`，Linux 用 `/proc`；macOS 暂未枚举本地进程，本地 pane 不显示 Agent（SSH pane 仍由远端探测归属）。纯规则在 `cob-agent::process`，平台枚举在 `cob-session::process`；测试覆盖包装链、误报、监听线程与 actor 端到端。
 - [x] **SSH 远端进程归属**（P2，2026-10-29）：`SshControl::probe_agent` 在 exec 通道执行 `echo $$; ps -axo/-eo/-A -o …`，用 exec shell 的父进程（连接 sshd）作为根，交互 shell 是它的另一个子进程；`cob-agent::identify_agent_from_ps` 复用本地匹配规则，`Unavailable` 不清除徽标。桌面每 2 秒探测一次，pane 关闭后由 `Weak` 自动停止。详见 [AGENT-STATUS.md](AGENT-STATUS.md) P2。
 - [x] **状态诊断入口**（P3，2026-10-29）：`SessionMeta.diagnostics` 暴露屏幕清单与否、命中规则、`visible_*`、集成上报状态/年龄和判定层；命令面板新增 **Explain agent state** 只读弹窗，展示 agent 来源（builtin/user/process）与上述证据。
-- [x] **真实 SSH 主机验证**（P3，2026-10-29）：Alibaba Cloud Linux 8 + OpenSSH + procps-ng 3.3.15 上验证了 `Snapshot(None)` 基线、改名 `claude` 进程的 `Direct` 归属和退出后清除；固化为 `crates/cob-ssh/tests/remote_probe_e2e.rs`（opt-in，凭据只从环境变量读取）。fish 已由 `sh -c` 包装 + 合成快照覆盖（2026-11-01）；BusyBox/容器仍待测。
+- [x] **真实 SSH 主机验证**（P3，2026-10-29）：Alibaba Cloud Linux 8 + OpenSSH + procps-ng 3.3.15 上验证了 `Snapshot(None)` 基线、改名 `claude` 进程的 `Direct` 归属和退出后清除；固化为 `crates/cob-ssh/tests/remote_probe_e2e.rs`（opt-in，凭据只从环境变量读取）。fish 已由 `sh -c` 包装 + 合成快照覆盖（2026-11-01）；BusyBox/容器已由合成输入覆盖（2026-11-06），真实 BusyBox/容器主机仍未实测。
 - [x] **真实 Agent UI 验证（Claude Code 部分）**（P3，2026-10-31）：Claude Code 2.1.316 逐条核对审批框、transcript viewer、窄窗口换行、`/btw`、启动与退出清徽标；修正 `permission_prompt`、新增 `workspace_trust`、把 `/btw` 改为 `Skip`，并固化 4 个合成屏幕测试。证据见 [AGENT-STATUS.md](AGENT-STATUS.md)。
-- [ ] **真实 Agent UI 验证（其余 agent）**：Codex / Gemini / OpenCode / Cursor / Amp 仍未实测（当前开发机未安装），沿用 `agent_ui_capture.rs` 的采集流程。
-- [ ] **更多 agent 的屏幕清单**：当前内置 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp；`aider`/`crush`/`goose` 等仍用通用启发式。继续移植 Herdr 的对应 TOML 前需按真实 UI 验证，避免误报 blocked。`osc_progress` 区域和 `prompt_box_body`/prompt marker 区域尚未实现。
+- [ ] **真实 Agent UI 验证（其余 agent）**：Codex / Gemini / OpenCode / Cursor / Amp 仍未实测（当前开发机未安装），沿用 `agent_ui_capture.rs` 的采集流程。范围仅这五个（Herdr 内置集合），不再扩大。
+- [x] **更多 agent 的屏幕清单**（2026-11-06 定为不做）：当前内置 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 已覆盖 Herdr 的内置集合；`aider`/`crush`/`goose` 等继续走通用启发式，不再新增清单。`osc_progress` 区域和 `prompt_box_body`/prompt marker 区域同样决定不实现（见 S2）。
 - [x] 文件内容全屏：已支持（PRD P2 已完成），保留验收。
 - [x] 本地布局/会话恢复：已支持 `layouts.json` / `workspace-state.json`，保留验收；跨设备同步按已确认架构不做。
 
@@ -312,3 +316,16 @@
 - [x] 收尾：提示是否显示由 `cx.has_active_drag()` 把关，在分隔条（`occlude()`）上松手这类收不到 drop 的情况不会留下常驻提示；
 - [x] 测试：新增 `a_pane_drag_targets_only_another_pane_of_the_same_tab`、`a_pane_drop_swaps_two_distinct_panes_of_one_tab`；真实两窗格窗口拖动验收正常；
 - [ ] 跨 tab 移动 pane 不在本条范围，后续单独排期。
+
+## 2026-11-06 已完成：S4 远端边缘环境（BusyBox `ps` / 容器内 sshd）
+
+真实 BusyBox 主机和容器环境仍然没有，本轮用合成快照把已知的布局差异和危险路径固化，暂不改协议或依赖。
+
+- [x] 宽输出：`PS_COMMAND` 的每条降级命令都带 `-ww` / `-w`。exec 通道没有 TTY，procps 和 BusyBox 默认按 80 列截断 `args`，`node …/node_modules/@anthropic-ai/claude-code/cli.js` 这类长路径会被切掉，直接导致漏判。命令链为 procps/BSD `-ww -axo` → BusyBox 兼容 `-w -A -o` → BusyBox 默认全进程 `-w -o` → 无宽输出 `-A -o`；
+- [x] 去掉 `-e` 形式：BusyBox 的 `-e` 是「显示环境变量」，会把 `KEY=value` 混进命令行，环境里恰好出现 `…/claude` 时可能误判成 agent 包装；
+- [x] 根节点上界：`probe_root` 走到 **sshd 命名的祖先就停**，不再越过连接进程继续爬到监听器。容器里 `sshd -D` 常是 PID 1，监听器的其他子进程属于别的会话；旧逻辑在连接进程没有可见兄弟时会把别人的 agent 算到本 pane。现在这种情况下返回 `Unavailable`（保留现有徽标，不清除）；
+- [x] BusyBox 登录 shell：`is_shell_process` 接受 BusyBox applet（`busybox sh` / `ash` / `hush` / `yash` 等），但不接受 `busybox httpd` 这类非 shell applet；
+- [x] 合成测试（`cob-agent::process`）：`remote_probe_parses_a_busybox_snapshot`、`remote_probe_recognizes_a_busybox_applet_login_shell`、`a_busybox_non_shell_applet_does_not_anchor_the_root`、`a_busybox_default_ps_without_ppid_is_unavailable`、`a_container_sshd_as_pid_one_does_not_widen_the_root`、`a_renamed_container_root_is_found_through_its_shell_sibling`、`a_container_namespace_boundary_is_unavailable`、`the_probe_never_climbs_from_the_connection_to_the_listener`；
+- [x] SSH e2e 的合成服务器改为按列名（`pid,ppid,args`）识别探测命令，不再绑定某一条 `ps` 参数，后续调整命令链不会误伤测试；
+- [x] 验证：`cargo test -p cob-agent` 88 通过、0 失败；`scripts/test.ps1 -Package cob-ssh` 9 通过、0 失败（1 个真实主机 e2e 仍为 ignored）；`cargo test --workspace` 全绿、`cargo fmt --all -- --check` 通过，改动文件的 clippy 无新增 warning；
+- [ ] 真实 BusyBox 主机 / 容器内 sshd 的实机验证仍缺环境，未排期；有环境时优先跑 `crates/cob-ssh/tests/remote_probe_e2e.rs` 同款流程。

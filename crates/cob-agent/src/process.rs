@@ -53,8 +53,19 @@ const SCRIPT_EXTENSIONS: &[&str] = &[
 /// `sh` is present on any host that runs a POSIX agent CLI; the extra process
 /// level is handled by walking up to the sshd root in
 /// [`identify_agent_from_ps`].
-pub const PS_COMMAND: &str = "sh -c 'echo $$; ps -axo pid,ppid,args 2>/dev/null || \
-ps -eo pid,ppid,args 2>/dev/null || ps -A -o pid,ppid,args 2>/dev/null'";
+///
+/// Every form asks for wide output: an exec channel has no TTY, so both procps
+/// and BusyBox otherwise trim the `args` column to 80 columns and cut an agent
+/// script path in half (`node …/node_modules/@anthropic-ai/claude-code/cli.js`
+/// does not fit). `-ww` is unlimited for procps/BSD, `-w` is the BusyBox and
+/// procps wide flag, and the last forms keep working on `ps` implementations
+/// that reject `-w`. The second form is the BusyBox-compatible one; the third
+/// relies on BusyBox listing every process by default. `-e` is deliberately
+/// not used: on BusyBox it means "show environment", which would append
+/// `KEY=value` tokens to the command line.
+pub const PS_COMMAND: &str = "sh -c 'echo $$; ps -ww -axo pid,ppid,args 2>/dev/null || \
+ps -w -A -o pid,ppid,args 2>/dev/null || ps -w -o pid,ppid,args 2>/dev/null || \
+ps -A -o pid,ppid,args 2>/dev/null'";
 
 /// Result of reading a remote process snapshot. `Unavailable` must not clear an
 /// existing badge: a missing or unparsable `ps` says nothing about the agent.
@@ -248,10 +259,14 @@ fn probe_root(shell_pid: u32, processes: &[ProcessEntry]) -> Option<(u32, u32)> 
         let other_children = processes
             .iter()
             .any(|entry| entry.parent == parent && entry.pid != child);
-        // The connection sshd is usually identifiable by name; requiring
-        // another child keeps a truncated or exec-only snapshot Unavailable.
-        if is_sshd_process(parent_entry) && other_children {
-            return Some((parent, child));
+        // The nearest sshd-named ancestor is this connection's root. Never
+        // climb past it to a listener/master: a container commonly runs
+        // `sshd -D` as PID 1, and the listener's other children belong to
+        // other sessions, so attributing one of their agents here would be
+        // wrong. Requiring another child keeps a truncated or exec-only
+        // snapshot Unavailable.
+        if is_sshd_process(parent_entry) {
+            return other_children.then_some((parent, child));
         }
         // Fallback for renamed/containerised servers: the interactive shell
         // sibling identifies the root without relying on the sshd name.
@@ -272,18 +287,41 @@ fn is_sshd_process(entry: &ProcessEntry) -> bool {
     name == "sshd" || name == "sshd-session" || name == "dropbear"
 }
 
+/// Shell executable names, including the BusyBox applets.
+fn is_shell_name(name: &str) -> bool {
+    matches!(
+        name,
+        "sh" | "bash"
+            | "dash"
+            | "zsh"
+            | "ksh"
+            | "ksh93"
+            | "mksh"
+            | "ash"
+            | "hush"
+            | "csh"
+            | "tcsh"
+            | "fish"
+            | "yash"
+    )
+}
+
 /// A shell executable, optionally invoked as a login shell (`-bash`,
-/// `-fish`). Used only to recognise the interactive sibling of the probe.
+/// `-fish`), or a BusyBox applet (`busybox sh`, the Alpine login shell). Used
+/// only to recognise the interactive sibling of the probe.
 fn is_shell_process(entry: &ProcessEntry) -> bool {
     let name = entry.name.trim_start_matches('-').to_ascii_lowercase();
-    matches!(
-        name.as_str(),
-        "sh" | "bash" | "dash" | "zsh" | "ksh" | "ksh93" | "mksh" | "ash" | "csh" | "tcsh" | "fish"
-    ) || (name == "busybox"
-        && entry
-            .command
-            .as_deref()
-            .is_some_and(|command| command.split_whitespace().nth(1) == Some("sh")))
+    if is_shell_name(&name) {
+        return true;
+    }
+    name == "busybox"
+        && entry.command.as_deref().is_some_and(|command| {
+            command
+                .split_whitespace()
+                .skip(1)
+                .find(|token| !token.starts_with('-'))
+                .is_some_and(|applet| is_shell_name(applet.trim_start_matches('-')))
+        })
 }
 
 fn parse_ps_line(line: &str) -> Option<ProcessEntry> {
@@ -885,6 +923,148 @@ mod tests {
         assert_eq!(
             identify_agent_from_ps(&output, &registry()),
             ProcessProbe::Snapshot(None)
+        );
+    }
+
+    #[test]
+    fn remote_probe_parses_a_busybox_snapshot() {
+        // Alpine: BusyBox `ps` prints its own header and the login shell is a
+        // plain `-ash`; an agent under it must still be attributed.
+        let output = "910\n  PID  PPID COMMAND\n\
+             1 0 init\n\
+             900 1 sshd: me@pts/0\n\
+             901 900 -ash\n\
+             910 900 sh -c echo $$; ps -w -o pid,ppid,args\n\
+             920 910 ps -w -o pid,ppid,args\n\
+             930 901 node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js\n";
+        let probe = identify_agent_from_ps(output, &registry());
+        let ProcessProbe::Snapshot(Some(found)) = probe else {
+            panic!("expected an agent, got {probe:?}");
+        };
+        assert_eq!(found.agent.id, "claude");
+        assert_eq!(found.pid, 930);
+        assert_eq!(found.kind, ProcessMatchKind::Wrapper);
+    }
+
+    #[test]
+    fn remote_probe_recognizes_a_busybox_applet_login_shell() {
+        // `busybox sh` is the Alpine login shell; it must count as a shell
+        // sibling so the connection root can be found.
+        let output = format!(
+            "910\n{REMOTE_HEADER}\n\
+             900 700 sshd: me@pts/0\n\
+             901 900 busybox sh\n\
+             910 900 sh -c echo $$; ps\n\
+             930 901 claude\n"
+        );
+        assert_eq!(interactive_shell_pid_from_ps(&output), Some(901));
+        let probe = identify_agent_from_ps(&output, &registry());
+        let ProcessProbe::Snapshot(Some(found)) = probe else {
+            panic!("expected the busybox shell branch to be attributed, got {probe:?}");
+        };
+        assert_eq!(found.pid, 930);
+    }
+
+    #[test]
+    fn a_busybox_non_shell_applet_does_not_anchor_the_root() {
+        // Only shell applets identify the interactive session; `busybox httpd`
+        // must not make a renamed container root look trustworthy.
+        let output = format!(
+            "910\n{REMOTE_HEADER}\n\
+             900 1 containerd-shim\n\
+             901 900 busybox httpd -f\n\
+             910 900 sh -c echo $$; ps\n"
+        );
+        assert_eq!(
+            identify_agent_from_ps(&output, &registry()),
+            ProcessProbe::Unavailable
+        );
+    }
+
+    #[test]
+    fn a_busybox_default_ps_without_ppid_is_unavailable() {
+        // BusyBox `ps` without `-o` prints `PID USER TIME COMMAND`; the process
+        // tree cannot be rebuilt, so the probe must not report "no agent".
+        let output = "910\n  PID  USER     TIME  COMMAND\n\
+                      900  me       0:00 sshd: me@pts/0\n\
+                      910  me       0:00 sh -c echo $$; ps\n";
+        assert_eq!(
+            identify_agent_from_ps(output, &registry()),
+            ProcessProbe::Unavailable
+        );
+    }
+
+    #[test]
+    fn a_container_sshd_as_pid_one_does_not_widen_the_root() {
+        // `sshd -D` is PID 1 in many containers and OpenSSH 9.8+ names the
+        // connection process `sshd-session`. The connection process is the
+        // root; PID 1 would include other sessions as well.
+        let output = format!(
+            "910\n{REMOTE_HEADER}\n\
+             1 0 sshd -D\n\
+             900 1 sshd-session: me@pts/0\n\
+             901 900 -ash\n\
+             910 900 sh -c echo $$; ps\n\
+             930 901 claude\n"
+        );
+        let probe = identify_agent_from_ps(&output, &registry());
+        let ProcessProbe::Snapshot(Some(found)) = probe else {
+            panic!("expected an agent, got {probe:?}");
+        };
+        assert_eq!(found.pid, 930);
+    }
+
+    #[test]
+    fn a_renamed_container_root_is_found_through_its_shell_sibling() {
+        // Container supervisors can replace the sshd process name; the
+        // interactive shell sibling still identifies the root.
+        let output = format!(
+            "910\n{REMOTE_HEADER}\n\
+             900 1 containerd-shim\n\
+             901 900 -ash\n\
+             910 900 sh -c echo $$; ps\n\
+             930 901 claude\n"
+        );
+        let probe = identify_agent_from_ps(&output, &registry());
+        let ProcessProbe::Snapshot(Some(found)) = probe else {
+            panic!("expected an agent, got {probe:?}");
+        };
+        assert_eq!(found.pid, 930);
+    }
+
+    #[test]
+    fn a_container_namespace_boundary_is_unavailable() {
+        // The exec shell's parent (the host's sshd) is not visible from inside
+        // the container, so there is no trustworthy root.
+        let output = format!(
+            "910\n{REMOTE_HEADER}\n\
+             901 1 -ash\n\
+             910 700 sh -c echo $$; ps\n\
+             930 901 claude\n"
+        );
+        assert_eq!(
+            identify_agent_from_ps(&output, &registry()),
+            ProcessProbe::Unavailable
+        );
+    }
+
+    #[test]
+    fn the_probe_never_climbs_from_the_connection_to_the_listener() {
+        // If the connection process has no visible sibling, walking up to the
+        // listener would attribute another login session's agent to this pane.
+        // Staying Unavailable leaves the existing badge alone instead.
+        let output = format!(
+            "910\n{REMOTE_HEADER}\n\
+             1 0 sshd -D\n\
+             800 1 sshd: other@pts/1\n\
+             801 800 -bash\n\
+             805 801 claude\n\
+             900 1 sshd: me@notty\n\
+             910 900 sh -c echo $$; ps\n"
+        );
+        assert_eq!(
+            identify_agent_from_ps(&output, &registry()),
+            ProcessProbe::Unavailable
         );
     }
 
