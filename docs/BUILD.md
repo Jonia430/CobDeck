@@ -60,6 +60,14 @@
 
 签名只证明“谁构建的、文件没被改过”，**不等于**能跳过 SmartScreen：SmartScreen 的信誉是另一套机制，只认受公开信任的 CA 签发、且已有下载信誉的证书（EV 证书建立信誉最快）。所以自签名证书照样会弹“Windows 已保护你的电脑”。开发机上要消掉这个提示，只能关闭 Windows 安全中心 → 应用和浏览器控制 → 基于声誉的保护里的“检查应用和文件”，或者从终端启动 exe（不经过 Explorer 的 SmartScreen 检查）。证书文件（`*.pfx`、`*.cer`、`certs/`）已在 `.gitignore` 里，私钥不要提交。
 
+下载的 zip 解压后，exe 会继承 Mark-of-the-Web，这是“未知发布者”提示的直接来源；exe 的清单是 `asInvoker`，不会请求管理员权限。只影响本机时可以先解除锁定：
+
+```powershell
+Unblock-File .\\CobDeck.exe          # 或在资源管理器里：属性 → 解除锁定 → 确定
+```
+
+面向分发的正确做法仍然是受信任 CA 的代码签名（`-Pfx`），安装包与签名见 `docs/VSCODE-PARITY-TODO.md` 的“Windows 安装程序”。
+
 ## MSVC 工具链
 
 安装 Visual Studio Build Tools 的 “Desktop development with C++” 后：

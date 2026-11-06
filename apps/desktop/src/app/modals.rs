@@ -51,8 +51,8 @@ impl CobDeckApp {
                         )
                     } else {
                         self.tr(
-                            "The system trash is unavailable here, so the file will be deleted permanently and cannot be restored.",
-                            "当前无法使用系统回收站，文件将被永久删除且无法恢复。",
+                            "The system trash could not be confirmed here. If Windows cannot recycle the file, it will ask before deleting it permanently.",
+                            "当前无法确认系统回收站，删除时若必须永久删除，Windows 会再次确认。",
                         )
                     }),
             )

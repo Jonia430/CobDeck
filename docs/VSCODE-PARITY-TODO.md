@@ -117,6 +117,7 @@
 5. **A5 验证收口**
    - GUI 冒烟：FILES 虚拟化拖放、内联输入 IME、搜索替换、Open Editors、目录 Git 装饰——已完成（2026-10-31），期间修复 Replace All 的行索引越界崩溃；
    - 回收站验收（2026-10-31 通过）：删除对话框只问一次——`can_recycle` 探测 `$Recycle.Bin\<SID>` 可写时承诺“移到回收站”，不可写时直接提示“永久删除且无法撤销”，Shell 不再弹第二个框；Low 完整性会话走 `Permanent` 分支并跳过 `Ctrl+Z`，普通权限窗口的“删除→检查回收站→Ctrl+Z 还原”已人工验证；
+   - **2026-11-06 修订**：探测只用于对话框措辞，不再决定是否永久删除。删除一律先交给 Shell（`SHFileOperationW` + `FOF_ALLOWUNDO`）；探测不可写时附加 `FOF_WANTNUKEWARNING`，由 Windows 在真正永久删除前再确认。`TrashPrompt::Silent` 的调用方（撤销、Git 丢弃、测试）在回收站不可写时直接失败、文件保留，绝不静默销毁；`newest_recycle_entry` 在 `$Recycle.Bin` 根目录不可列举时回退到当前用户自己的 SID 文件夹；`can_recycle` 在卷已有回收站根目录时会补建缺失的 per-user 文件夹。
    - `cargo test --workspace` 全绿（2026-10-31：346 通过、2 ignored）。
 
 ### 阶段二：shell / 终端 / Agent 打磨（阶段一完成后再排）

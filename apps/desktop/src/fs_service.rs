@@ -15,7 +15,8 @@ use std::time::Duration;
 use async_channel::Receiver;
 use cob_fs::DeleteOutcome;
 use cob_fs::{
-    Entry, EntryKind, FileContent, FsError, LineEnding, Listing, LocalFs, TextEncoding, WriteResult,
+    Entry, EntryKind, FileContent, FsError, LineEnding, Listing, LocalFs, TextEncoding,
+    TrashPrompt, WriteResult,
 };
 use cob_remote::{RemoteEntry, RemoteFs, RemoteFsError, RemoteKind, RemoteListing};
 use cob_search::SearchOptions;
@@ -654,8 +655,11 @@ impl FilesService {
                 let path = path.to_string();
                 let (tx, rx) = async_channel::bounded(1);
                 std::thread::spawn(move || {
-                    let result = if to_trash && fs.can_recycle() {
-                        fs.delete_to_trash(&path)
+                    // The probe only decides whether the shell has to ask
+                    // first; Windows remains the authority on whether the bin
+                    // can take the entry. A failed probe must not destroy it.
+                    let result = if to_trash {
+                        fs.delete_to_trash_with(&path, TrashPrompt::ConfirmPermanent)
                     } else {
                         fs.delete(&path, recursive)
                             .map(|_| DeleteOutcome::Permanent)

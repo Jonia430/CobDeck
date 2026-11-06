@@ -21,5 +21,6 @@
 - hot exit 备份覆盖所有本地工作区（包括被 stash 的非活动工作区），备份写入是原子的（临时文件 + fsync + rename），删除工作区时会一并删除它的备份；关闭仍有未保存文件的本地工作区会被拒绝，先保存或关闭这些文件；远程工作区不写本地 hot exit 备份；macOS 没有回收站 restore API，删除撤销会给出明确的不支持提示；
 - 少量诊断错误/提示仍为英文；
 - Starship 只内置 Windows 版；Linux/macOS 使用 `PATH` 中的 `starship`，未安装时提示符回退到系统原有提示符；
-- 还没有安装包和自动更新；已有自签名/CA PFX 的签名脚本，但正式分发尚未使用受信任证书签名；
+- 还没有安装包和自动更新；已有自签名/CA PFX 的签名脚本，但正式分发尚未使用受信任证书签名。下载的 zip 解压出的 exe 会带 Mark-of-the-Web，双击时由 Windows SmartScreen 提示“未知发布者”（exe 清单本身是 `asInvoker`，不需要管理员）。开发机可对解压后的 exe 执行 `Unblock-File`，或从终端启动以跳过 Explorer 的 SmartScreen；要彻底消除提示只能使用受信任 CA 的代码签名证书；
+- 本地删除默认移入系统回收站。若当前进程写不了 `$Recycle.Bin`（沙箱/低完整性、网络盘、安全软件阻止写探测），CobDeck 不会静默永久删除：删除会失败并提示，或由 Windows 在真正永久删除前再确认一次；探测只是提示，最终以 Shell 的结果为准；
 - Linux/macOS 的 GPUI 构建尚未在真实机器上回归。

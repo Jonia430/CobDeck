@@ -229,6 +229,22 @@ pub enum DeleteOutcome {
     Permanent,
 }
 
+/// How a recycle attempt may interact with the user when the system trash
+/// cannot take the entry.
+///
+/// A writability probe can be wrong (a sandboxed launch, security software
+/// blocking writes to `$Recycle.Bin`, or a volume whose bin folder has not
+/// been created yet), so the shell is still asked to recycle. The prompt only
+/// decides what happens when Windows itself knows it has to destroy the entry:
+/// `Silent` refuses, `ConfirmPermanent` shows the same question Explorer does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrashPrompt {
+    /// Never show UI. The delete fails and the entry stays on disk.
+    Silent,
+    /// Let the shell ask before it permanently deletes.
+    ConfirmPermanent,
+}
+
 #[derive(Clone)]
 pub struct LocalFs {
     root: PathBuf,
@@ -786,24 +802,39 @@ impl LocalFs {
     /// Delete a workspace entry, preferring the system trash.
     ///
     /// The final component is not followed, so a symlink is moved rather than
-    /// its target. The shell never shows UI here: CobDeck owns the single
-    /// confirmation, and [`LocalFs::can_recycle`] already told the caller
-    /// whether the entry will be recycled or destroyed.
+    /// its target. Never shows UI: when the shell cannot recycle the entry the
+    /// delete fails and the entry is left alone (see [`TrashPrompt::Silent`]).
     pub fn delete_to_trash(&self, relative: &str) -> Result<DeleteOutcome, FsError> {
+        self.delete_to_trash_with(relative, TrashPrompt::Silent)
+    }
+
+    /// Delete a workspace entry into the system trash, asking the user through
+    /// the Windows confirmation only when the entry would otherwise be
+    /// destroyed. The entry is never permanently deleted behind the caller's
+    /// back: without `ConfirmPermanent` an unusable trash is an error.
+    pub fn delete_to_trash_with(
+        &self,
+        relative: &str,
+        prompt: TrashPrompt,
+    ) -> Result<DeleteOutcome, FsError> {
         let (_path, target) = self.resolve_parent(relative)?;
         #[cfg(windows)]
         {
             let before = newest_recycle_entry(&target).map(|entry| entry.0);
-            let recycled = if self.can_recycle() {
-                windows_trash(&target)?;
-                // The shell can still fall back to a permanent delete (size
-                // limits, a race on the bin folder). Trust the recycle-bin
-                // metadata, not the return code, before promising an undo.
-                newest_recycle_entry(&target).map(|entry| entry.0) != before
-            } else {
-                remove_entry(&target)?;
-                false
-            };
+            let recyclable = self.can_recycle();
+            if !recyclable && prompt == TrashPrompt::Silent {
+                return Err(FsError::Unsupported(format!(
+                    "the system trash is not writable for {}",
+                    target.display()
+                )));
+            }
+            // The shell recycles when it can; `ConfirmPermanent` only changes
+            // what happens when Windows has to destroy the entry instead.
+            windows_trash(&target, recyclable)?;
+            // The shell can still fall back to a permanent delete (size
+            // limits, a race on the bin folder). Trust the recycle-bin
+            // metadata, not the return code, before promising an undo.
+            let recycled = newest_recycle_entry(&target).map(|entry| entry.0) != before;
             Ok(if recycled {
                 DeleteOutcome::Recycled
             } else {
@@ -812,6 +843,7 @@ impl LocalFs {
         }
         #[cfg(not(windows))]
         {
+            let _ = prompt;
             trash::delete(&target).map_err(|error| FsError::Io(error.to_string()))?;
             Ok(DeleteOutcome::Recycled)
         }
@@ -1160,18 +1192,18 @@ fn shell_wide_path(target: &Path) -> Vec<u16> {
     from
 }
 
-/// Send `target` to the Windows Recycle Bin without any shell UI.
+/// Send `target` to the Windows Recycle Bin.
 ///
-/// The shell is silent on purpose: CobDeck owns the single confirmation, and
-/// the modal already told the user whether the entry will be recycled or
-/// destroyed (see [`LocalFs::can_recycle`]). Keeping
-/// `FOF_WANTNUKEWARNING` around would make Windows ask a second time, with a
-/// different wording, whenever the bin is unreachable.
+/// When `recyclable` is true the shell is silent: CobDeck's own dialog already
+/// explained what happens. When the writability probe failed, the shell is
+/// still asked to recycle (the probe can be wrong), and only if Windows knows
+/// it has to destroy the entry does it ask the user first. `FOF_NOERRORUI`
+/// keeps a failure from opening a shell error box; the error comes back here.
 ///
 /// `fs::canonicalize` returns a verbatim `\\?\` path, which the shell API
 /// rejects, so the prefix is removed before the call.
 #[cfg(windows)]
-fn windows_trash(target: &Path) -> Result<(), FsError> {
+fn windows_trash(target: &Path, recyclable: bool) -> Result<(), FsError> {
     use std::ptr::{null, null_mut};
 
     #[repr(C)]
@@ -1195,6 +1227,15 @@ fn windows_trash(target: &Path) -> Result<(), FsError> {
     const FOF_SILENT: u16 = 0x0004;
     const FOF_NOCONFIRMATION: u16 = 0x0010;
     const FOF_ALLOWUNDO: u16 = 0x0040;
+    const FOF_NOERRORUI: u16 = 0x0400;
+    const FOF_WANTNUKEWARNING: u16 = 0x4000;
+
+    let mut flags = FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_ALLOWUNDO;
+    if !recyclable {
+        // Partially overrides FOF_NOCONFIRMATION: Windows asks only when the
+        // entry is about to be destroyed rather than recycled.
+        flags |= FOF_WANTNUKEWARNING;
+    }
 
     let from = shell_wide_path(target);
 
@@ -1203,7 +1244,7 @@ fn windows_trash(target: &Path) -> Result<(), FsError> {
         w_func: FO_DELETE,
         p_from: from.as_ptr(),
         p_to: null(),
-        f_flags: FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO,
+        f_flags: flags,
         any_operations_aborted: 0,
         name_mappings: null_mut(),
         progress_title: null(),
@@ -1238,10 +1279,13 @@ fn windows_recycle_available(target: &Path) -> bool {
     };
     let bin = volume.join("$Recycle.Bin").join(sid);
     if !bin.is_dir() {
-        // No per-user bin folder on this volume (a network share or removable
-        // media, for example): Windows would delete permanently, so report
-        // that instead of promising a restore.
-        return false;
+        // The shell creates the per-user folder on the first delete on a fresh
+        // volume, so a missing folder alone is not a reason to give up. Only
+        // create it when the volume already has a bin root; never fabricate
+        // `$Recycle.Bin` on a network share or removable media.
+        if !volume.join("$Recycle.Bin").is_dir() || fs::create_dir(&bin).is_err() {
+            return false;
+        }
     }
     probe_writable(&bin)
 }
@@ -1332,22 +1376,6 @@ fn current_user_sid() -> Option<String> {
     }
 }
 
-/// Destroy a file, directory tree or symlink without touching the trash. The
-/// final component is not followed, so a symlink is unlinked instead of its
-/// target.
-#[cfg(windows)]
-fn remove_entry(target: &Path) -> Result<(), FsError> {
-    let file_type = fs::symlink_metadata(target)?.file_type();
-    if file_type.is_symlink() {
-        fs::remove_dir(target).or_else(|_| fs::remove_file(target))?;
-    } else if file_type.is_dir() {
-        fs::remove_dir_all(target)?;
-    } else {
-        fs::remove_file(target)?;
-    }
-    Ok(())
-}
-
 /// Newest recycle-bin entry of `target`: its deletion time, the `$I` metadata
 /// file and the `$R` payload.
 #[cfg(windows)]
@@ -1357,15 +1385,23 @@ fn newest_recycle_entry(target: &Path) -> Option<(u64, PathBuf, PathBuf)> {
     let target_key = normalize_recycle_path(&target.to_string_lossy());
     let mut best: Option<(u64, PathBuf, PathBuf)> = None;
 
-    let sid_dirs = fs::read_dir(&recycle_bin).ok()?;
-    for sid_dir in sid_dirs.flatten() {
-        let Ok(file_type) = sid_dir.file_type() else {
-            continue;
-        };
-        if !file_type.is_dir() {
-            continue;
-        }
-        let sid_path = sid_dir.path();
+    // Listing `$Recycle.Bin` is not granted to every account; when it fails,
+    // fall back to the current user's own folder, which the user always owns.
+    // Without this fallback every delete looked permanent (and offered no
+    // undo) even though the shell had recycled the entry.
+    let sid_dirs: Vec<PathBuf> = match fs::read_dir(&recycle_bin) {
+        Ok(entries) => entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+            .collect(),
+        Err(_) => current_user_sid()
+            .map(|sid| recycle_bin.join(sid))
+            .filter(|path| path.is_dir())
+            .into_iter()
+            .collect(),
+    };
+    for sid_path in sid_dirs {
         let Ok(entries) = fs::read_dir(&sid_path) else {
             continue;
         };
@@ -1803,25 +1839,28 @@ mod tests {
         assert!(!sid.contains('\\'), "{sid}");
     }
 
-    /// A host without a writable `$Recycle.Bin` must report `Permanent` so the
-    /// UI never offers an undo it cannot honour. A normal Windows host sends
-    /// the temporary file to the trash instead; both outcomes are accepted.
+    /// A host without a writable `$Recycle.Bin` must fail the delete instead
+    /// of destroying the entry: the UI can then ask before doing something the
+    /// system trash could not. A normal Windows host sends the temporary file
+    /// to the trash instead; both outcomes are accepted.
     #[cfg(windows)]
     #[test]
     fn delete_reports_what_happened_to_the_entry() {
         let root = temp_dir("trash-outcome");
         let fs = LocalFs::new(&root).unwrap();
         fs.create_file("gone.txt").unwrap();
-        let outcome = fs.delete_to_trash("gone.txt").unwrap();
-        assert!(!root.join("gone.txt").exists());
-        assert_eq!(
-            outcome,
-            if fs.can_recycle() {
-                DeleteOutcome::Recycled
-            } else {
-                DeleteOutcome::Permanent
-            }
-        );
+        let outcome = fs.delete_to_trash("gone.txt");
+        if fs.can_recycle() {
+            assert!(!root.join("gone.txt").exists());
+            assert!(matches!(
+                outcome,
+                Ok(DeleteOutcome::Recycled) | Ok(DeleteOutcome::Permanent)
+            ));
+        } else {
+            // Fail closed: the entry must still exist and no undo is promised.
+            assert!(outcome.is_err());
+            assert!(root.join("gone.txt").exists());
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
