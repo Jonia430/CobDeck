@@ -572,22 +572,6 @@ impl CobDeckApp {
                     },
                     cx,
                 ));
-                if remote {
-                    let can_download = self
-                        .tree
-                        .selected_path()
-                        .is_some_and(|path| !self.remote_is_dir(path));
-                    items.push(self.context_item_enabled(
-                        "ctx-files-download",
-                        self.tr("Download file…", "下载文件…"),
-                        false,
-                        can_download,
-                        move |this, _window, cx| {
-                            this.download_remote_file(cx);
-                        },
-                        cx,
-                    ));
-                }
                 items.push(separator());
                 items.push(self.context_item(
                     "ctx-files-refresh",

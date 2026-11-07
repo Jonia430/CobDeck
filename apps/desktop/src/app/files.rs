@@ -249,65 +249,6 @@ impl CobDeckApp {
         cx.notify();
     }
 
-    pub(super) fn download_remote_file(&mut self, cx: &mut Context<Self>) {
-        let Some(service) = self.files_service() else {
-            return;
-        };
-        if !service.is_remote() {
-            return;
-        }
-        let Some(path) = self.tree.selected_path().map(str::to_string) else {
-            return;
-        };
-        if self.remote_is_dir(&path) {
-            return;
-        }
-        let name = path.rsplit('/').next().unwrap_or("download").to_string();
-        // The remote workspace root is a POSIX path on the server, so it can
-        // never be the local target. Downloads land in the user's Downloads
-        // folder.
-        let Some(dir) = download_dir() else {
-            self.tree.error = Some(self.tr(
-                "No downloads folder is available on this machine.",
-                "这台电脑上没有可用的下载目录。",
-            ));
-            return;
-        };
-        let target = dir.join(&name);
-        if target.exists() {
-            self.tree.error = Some(format!(
-                "{} {}",
-                self.tr("A local file already exists:", "本地已有同名文件："),
-                target.display()
-            ));
-            return;
-        }
-        let path_for_task = path.clone();
-        let target_for_task = target.clone();
-        cx.spawn(async move |this, cx| {
-            // Stream over SFTP to the local copy on the runtime, never on the
-            // UI thread: a large download used to freeze the window.
-            let result = service
-                .download(&path_for_task, target_for_task.clone())
-                .resolve()
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(()) => {
-                        this.tree.error = None;
-                        this.tree.explorer.select_only(&path_for_task);
-                    }
-                    Err(error) => this.tree.error = Some(error.to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Load and expand every ancestor of `path`, then select it. Missing
-    /// directories are loaded on demand so "Reveal in Explorer" works for a
-    /// file opened from search or the editor.
     pub(super) fn reveal_local_path(&mut self, path: &str) {
         let Some(service) = self.files_service() else {
             return;
@@ -2671,13 +2612,6 @@ fn path_char_budget(width: f32) -> usize {
     // px_2 padding on both sides, the gap and the 20 px refresh button.
     let text_width = (width - 52.0).max(64.0);
     (text_width / 6.5).floor() as usize
-}
-
-/// Where a remote "Download file…" lands. The remote workspace root is a
-/// server path, so it can never be the local target; fall back to the home
-/// directory when the shell does not expose a Downloads folder.
-fn download_dir() -> Option<PathBuf> {
-    dirs::download_dir().or_else(dirs::home_dir)
 }
 
 /// Fit `path` into `max_chars` by dropping leading segments and marking the

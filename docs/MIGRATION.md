@@ -33,7 +33,7 @@
 | 文件新建/重命名/删除 / 路径插入 | ✅ | `cob-fs` + FILES toolbar |
 | 文件树 Git 装饰 | ✅ | status badges |
 | 文件拖拽（本地复制 / 远程上传） | ⛔ 2026-11-07 移除 | 拖拽上传/下载连同 `ExternalPaths` 传输路径已删除 |
-| SSH 远程文件上传/下载 | 部分 | 保留 FILES 右键 **Download file…**（SFTP 流式，无大小上限）；上传与拖入已移除 |
+| SSH 远程文件上传/下载 | ⛔ 2026-11-07 移除 | 拖拽上传/下载与右键 Download 均已删除；远程文件仅剩编辑器打开/保存 |
 | 全文搜索 / 命令面板 | ✅ | `cob-search` + palette |
 | 终端鼠标选择 / 复制选中 / TUI 鼠标上报 | ✅ | `terminal_view` |
 | 终端内搜索（可见区域） / 链接 / IME | ✅ / ✅ / ⏳ | `terminal_view` |

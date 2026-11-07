@@ -678,7 +678,7 @@ impl RemoteFs {
                 std::io::ErrorKind::AlreadyExists => {
                     RemoteFsError::Exists(target.display().to_string())
                 }
-                _ => RemoteFsError::Sftp(error.to_string()),
+                _ => RemoteFsError::Sftp(format!("{}: {error}", target.display())),
             })?;
         let result = async {
             let mut buffer = vec![0u8; 64 * 1024];
@@ -691,15 +691,15 @@ impl RemoteFs {
                 if read == 0 {
                     break;
                 }
-                out.write_all(&buffer[..read])
-                    .await
-                    .map_err(|error| RemoteFsError::Sftp(error.to_string()))?;
+                out.write_all(&buffer[..read]).await.map_err(|error| {
+                    RemoteFsError::Sftp(format!("{}: {error}", target.display()))
+                })?;
                 done += read as u64;
                 progress(done);
             }
             out.flush()
                 .await
-                .map_err(|error| RemoteFsError::Sftp(error.to_string()))?;
+                .map_err(|error| RemoteFsError::Sftp(format!("{}: {error}", target.display())))?;
             Ok(())
         }
         .await;

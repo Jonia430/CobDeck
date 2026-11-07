@@ -27,3 +27,4 @@ certs/
 
 # Local screenshot, not part of the app
 /linux_service.png
+tmp/

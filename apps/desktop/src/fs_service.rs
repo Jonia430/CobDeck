@@ -245,30 +245,6 @@ impl FilesService {
         }
     }
 
-    /// Copy a file out of the workspace to a local path (remote "Download
-    /// file…"). The local backend is already this machine, so only the remote
-    /// one produces bytes; the caller picks the target and checks the name.
-    pub(super) fn download(&self, path: &str, target: PathBuf) -> FsReply<()> {
-        match self {
-            Self::Local(_) => FsReply::Ready(Err(FsError::Unsupported(
-                "the local workspace is already on this machine".to_string(),
-            ))),
-            Self::Remote(fs) => {
-                let fs = fs.clone();
-                let path = path.to_string();
-                pending(async move {
-                    // Stream instead of `read_file`: this is a transfer, not an
-                    // editor read, so the editor's size cap does not apply.
-                    // `download_stream` keeps `create_new` semantics and removes
-                    // the partial target when the transfer fails.
-                    let cancel = std::sync::atomic::AtomicBool::new(false);
-                    fs.download_stream(&path, &target, &cancel, &mut |_| {})
-                        .await
-                })
-            }
-        }
-    }
-
     pub(super) fn copy(&self, from: &str, to: &str) -> FsReply<()> {
         match self {
             Self::Local(fs) => FsReply::Ready(fs.copy(from, to)),
@@ -1585,22 +1561,6 @@ mod tests {
     }
 
     #[test]
-    fn download_answers_only_for_the_remote_backend() {
-        let dir = workspace("download-local");
-        let target = dir.join("elsewhere.md");
-        let result = service(&dir)
-            .download("readme.md", target.clone())
-            .into_ready()
-            .expect("the local backend answers synchronously");
-        assert!(matches!(result, Err(FsError::Unsupported(_))));
-        assert!(
-            !target.exists(),
-            "a refused download must not create the local file"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn a_local_service_has_no_remote_handle() {
         let dir = workspace("remote-handle");
         assert!(service(&dir).remote().is_none());
@@ -1762,28 +1722,6 @@ mod remote_e2e {
             let rewritten = service.read_file("sub/a.txt").resolve().await.unwrap();
             assert!(rewritten.content.text.contains("omega"), "replace landed");
 
-            // Write a remote file, then download it back.
-            let local = std::env::temp_dir().join(format!(
-                "{}-service-e2e-local-{}",
-                cob_brand::SLUG,
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&local);
-            std::fs::create_dir_all(&local).unwrap();
-            service
-                .remote()
-                .expect("remote backend")
-                .write_file("sub/upload.txt", b"uploaded\n")
-                .await
-                .unwrap();
-            let target = local.join("download.txt");
-            service
-                .download("sub/upload.txt", target.clone())
-                .resolve()
-                .await
-                .unwrap();
-            assert_eq!(std::fs::read(&target).unwrap(), b"uploaded\n");
-
             // Copy, then move through the shared paste path.
             service
                 .copy("sub/a.txt", "sub/b.txt")
@@ -1808,7 +1746,6 @@ mod remote_e2e {
             service.delete("sub", true, false).resolve().await.unwrap();
             assert!(matches!(service.exists("sub").resolve().await, Ok(false)));
             exec(&control, &format!("rm -rf {root}")).await;
-            let _ = std::fs::remove_dir_all(&local);
         });
     }
 }
