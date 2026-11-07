@@ -127,6 +127,16 @@ impl TransferQueue {
     pub(crate) fn clear_finished(&mut self) {
         self.jobs.retain(TransferJob::is_running);
     }
+
+    /// Remove a job row outright.
+    ///
+    /// A drag-out that never reached the OS has no transfer to report, so the
+    /// row is dropped instead of being left behind as "cancelled".
+    pub(crate) fn remove(&mut self, id: u64) -> bool {
+        let before = self.jobs.len();
+        self.jobs.retain(|job| job.id != id);
+        before != self.jobs.len()
+    }
 }
 
 /// Where a row's upload lands: a directory row receives into itself, a file
@@ -232,6 +242,17 @@ mod tests {
         let names = vec!["a.txt".to_string(), "b.txt".to_string()];
         let existing = vec!["b.txt".to_string(), "c.txt".to_string()];
         assert_eq!(conflicting_names(&names, &existing), vec!["b.txt"]);
+    }
+
+    #[test]
+    fn removing_a_job_drops_its_row() {
+        let mut queue = TransferQueue::default();
+        let staged = queue.start(TransferDirection::Download, "drag".to_string(), None);
+        let kept = queue.start(TransferDirection::Upload, "upload".to_string(), Some(4));
+        assert!(queue.remove(staged));
+        assert_eq!(queue.jobs().len(), 1);
+        assert_eq!(queue.jobs()[0].id, kept);
+        assert!(!queue.remove(staged), "a removed id is ignored");
     }
 
     #[test]

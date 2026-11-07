@@ -12,6 +12,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::runtime;
 use async_channel::Receiver;
 use cob_fs::DeleteOutcome;
 use cob_fs::{
@@ -21,9 +22,6 @@ use cob_fs::{
 use cob_remote::{RemoteEntry, RemoteFs, RemoteFsError, RemoteKind, RemoteListing};
 use cob_search::SearchOptions;
 use cob_search::plan::{ParseCaps, SearchMode, SearchPlan, parse_grep_lines};
-use tokio::io::AsyncWriteExt;
-
-use crate::runtime;
 
 /// A result that a synchronous local backend can return immediately and an
 /// asynchronous remote backend delivers through a channel.
@@ -284,27 +282,13 @@ impl FilesService {
                 let fs = fs.clone();
                 let path = path.to_string();
                 pending(async move {
-                    let file = fs.read_file(&path).await?;
-                    // `create_new` keeps a name that appeared after the caller's
-                    // existence check from being overwritten.
-                    let mut out = tokio::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&target)
+                    // Stream instead of `read_file`: this is a transfer, not an
+                    // editor read, so the editor's size cap does not apply.
+                    // `download_stream` keeps `create_new` semantics and removes
+                    // the partial target when the transfer fails.
+                    let cancel = std::sync::atomic::AtomicBool::new(false);
+                    fs.download_stream(&path, &target, &cancel, &mut |_| {})
                         .await
-                        .map_err(|error| match error.kind() {
-                            std::io::ErrorKind::AlreadyExists => {
-                                RemoteFsError::Exists(target.display().to_string())
-                            }
-                            _ => RemoteFsError::Sftp(error.to_string()),
-                        })?;
-                    out.write_all(&file.bytes)
-                        .await
-                        .map_err(|error| RemoteFsError::Sftp(error.to_string()))?;
-                    out.flush()
-                        .await
-                        .map_err(|error| RemoteFsError::Sftp(error.to_string()))?;
-                    Ok(())
                 })
             }
         }

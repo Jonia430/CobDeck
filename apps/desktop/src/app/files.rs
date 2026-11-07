@@ -389,8 +389,8 @@ impl CobDeckApp {
         let path_for_task = path.clone();
         let target_for_task = target.clone();
         cx.spawn(async move |this, cx| {
-            // Read over SFTP and write the local copy on the runtime, never on
-            // the UI thread: a large download used to freeze the window.
+            // Stream over SFTP to the local copy on the runtime, never on the
+            // UI thread: a large download used to freeze the window.
             let result = service
                 .download(&path_for_task, target_for_task.clone())
                 .resolve()
@@ -2254,6 +2254,7 @@ impl CobDeckApp {
                     });
                     cx.new(|_| FileDragGhost {
                         label: drag.label.clone(),
+                        remote: drag.remote,
                     })
                 })
                 .on_drop::<FileDrag>(move |drag, window, cx| {
@@ -2608,7 +2609,6 @@ impl CobDeckApp {
             .flex()
             .flex_col()
             .child(self.files_header(remote, &root, width, cx))
-            .child(self.render_transfers(cx))
             .child(
                 div()
                     .id("file-tree-scroll")
@@ -2684,6 +2684,9 @@ impl CobDeckApp {
                         )
                     }),
             )
+            // Progress lives below the tree so it never pushes the file list
+            // down while a transfer starts or finishes.
+            .child(self.render_transfers(cx))
             .into_any_element()
     }
 

@@ -320,7 +320,7 @@
 - [x] zoom：处于 zoom 时其他 pane 不可见，无法成为目标，需先还原 zoom 再拖；zoom 状态本身不参与交换；
 - [x] 收尾：提示是否显示由 `cx.has_active_drag()` 把关，在分隔条（`occlude()`）上松手这类收不到 drop 的情况不会留下常驻提示；
 - [x] 测试：新增 `a_pane_drag_targets_only_another_pane_of_the_same_tab`、`a_pane_drop_swaps_two_distinct_panes_of_one_tab`；真实两窗格窗口拖动验收正常；
-- [ ] 跨 tab 移动 pane 不在本条范围，后续单独排期。
+- [x] 跨 tab 移动 pane：2026-11-07 产品决定**不做**（同 tab 交换已覆盖整理布局的需求；跨 tab 需要迁移会话归属与重写布局模型，收益不足）。
 
 ## 2026-11-06 已完成：S4 远端边缘环境（BusyBox `ps` / 容器内 sshd）
 
@@ -369,3 +369,4 @@
 - GIT-15 远程 non-UTF-8 路径不可表示（SFTP 文件名为 UTF-8 字符串）。
 - `render_diff_row` / `render_editor` 元素树复用、Markdown 预览元素树重建（GPUI 结构性成本，测量后接受）。
 - 多仓库/多根 workspace、Search Editor、Entity 级渲染隔离（产品决定不做）。
+- 跨 tab 移动 pane（产品决定不做；同 tab 内交换已支持）。

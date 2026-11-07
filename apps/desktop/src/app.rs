@@ -1263,22 +1263,44 @@ struct FileDrag {
     label: String,
 }
 
+/// Translucent stand-in that follows the cursor while a FILES/GIT row is
+/// dragged, like the shell's own drag image. For a remote selection the glyph
+/// is a download arrow, because dropping outside the window downloads it.
 struct FileDragGhost {
     label: String,
+    remote: bool,
 }
 
 impl Render for FileDragGhost {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .max_w(px(300.0))
             .px_2()
             .py_1()
+            .flex()
+            .items_center()
+            .gap_1()
             .rounded_md()
             .bg(rgba(theme::panel()))
             .border_1()
             .border_color(rgba(theme::accent_border()))
-            .text_xs()
-            .text_color(rgba(theme::text()))
-            .child(self.label.clone())
+            .opacity(0.82)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_sm()
+                    .text_color(rgba(theme::accent()))
+                    .child(if self.remote { "↓" } else { "▤" }),
+            )
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgba(theme::text()))
+                    .child(self.label.clone()),
+            )
     }
 }
 
@@ -1525,6 +1547,11 @@ pub struct CobDeckApp {
     external_drop_row: Option<String>,
     /// A drag-out download is staging remote content for the Windows drop loop.
     drag_out: Option<DragOutJob>,
+    /// Generation of the pending out-of-window handoff; `None` when the
+    /// pointer is inside or no drag is active. A quick exit that comes back
+    /// invalidates the generation before any staging starts.
+    drag_out_arm: Option<u64>,
+    drag_out_seq: u64,
     fs: Option<LocalFs>,
     files_watcher: Option<RecommendedWatcher>,
     files_focus: gpui::FocusHandle,
@@ -1864,6 +1891,8 @@ impl CobDeckApp {
             transfers: transfer::TransferQueue::default(),
             external_drop_row: None,
             drag_out: None,
+            drag_out_arm: None,
+            drag_out_seq: 0,
             fs: None,
             files_watcher: None,
             files_focus,
@@ -2523,11 +2552,14 @@ impl Render for CobDeckApp {
                     });
                 }
             })
-            // Dragging a remote file row past the window edge starts a native
-            // drag: the selection is staged locally, then handed to OLE. The
-            // listener runs for every move (capture phase), including the
-            // out-of-window coordinates Windows still delivers while the
-            // button is captured.
+            // Dragging a file row past the window edge becomes a native drag:
+            // a remote selection is staged locally first, a local one is
+            // handed to OLE as absolute paths. The handoff is armed after a
+            // short delay, so dragging out and straight back in is treated as
+            // an abandoned gesture — no download starts and no progress row
+            // appears. The listener runs for every move (capture phase),
+            // including the out-of-window coordinates Windows still delivers
+            // while the button is captured.
             .on_drag_move::<FileDrag>(cx.listener(
                 |this, event: &gpui::DragMoveEvent<FileDrag>, window, cx| {
                     let size = window.bounds().size;
@@ -2537,18 +2569,20 @@ impl Render for CobDeckApp {
                         || position.x > size.width
                         || position.y > size.height;
                     if !outside {
-                        // Back inside the window: the drop is an in-app one, so
-                        // stop any staging download started on the way out.
+                        // Back inside the window: the drop is an in-app one.
+                        // Drop the pending handoff and stop (and forget) any
+                        // staging download started on the way out.
+                        this.drag_out_arm = None;
                         if this.drag_out.is_some() {
-                            this.cancel_drag_out_staging();
+                            this.cancel_drag_out_staging(cx);
                         }
                         return;
                     }
-                    if this.drag_out.is_some() {
+                    if this.drag_out.is_some() || this.drag_out_arm.is_some() {
                         return;
                     }
                     let drag = event.drag(cx).clone();
-                    this.begin_drag_out(&drag, window, cx);
+                    this.arm_drag_out(drag, window, cx);
                 },
             ))
             .child(self.titlebar(window, cx))

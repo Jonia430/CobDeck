@@ -28,6 +28,9 @@ pub(super) struct PendingUploadConflict {
 pub(super) struct DragOutJob {
     pub staging: PathBuf,
     pub cancel: Arc<AtomicBool>,
+    /// The transfer row this staging job owns. Completions check it so a
+    /// cancelled job cannot remove or clear a newer drag's row.
+    pub transfer: u64,
 }
 
 impl DragOutJob {
@@ -49,12 +52,28 @@ enum TransferEvent {
 /// 64 KiB, which is far more often than a progress bar can show.
 const PROGRESS_STEP: u64 = 256 * 1024;
 
+/// How long the pointer must stay outside the window before a drag becomes a
+/// native one. A quick excursion that comes back is an abandoned gesture: no
+/// staging work starts and no progress row is ever shown.
+const DRAG_OUT_ARM_DELAY: Duration = Duration::from_millis(220);
+
 fn join_remote(directory: &str, name: &str) -> String {
     if directory.is_empty() {
         name.to_string()
     } else {
         format!("{directory}/{name}")
     }
+}
+
+/// Absolute local paths for a drag-out: the payload stores workspace- or
+/// repo-relative paths plus their root.
+fn local_drag_paths(drag: &FileDrag) -> Vec<PathBuf> {
+    let root = PathBuf::from(drag.root.as_str());
+    drag.paths
+        .iter()
+        .map(|path| root.join(path))
+        .filter(|path| path.is_absolute())
+        .collect()
 }
 
 fn last_segment(path: &str) -> &str {
@@ -455,7 +474,7 @@ impl CobDeckApp {
             .into_any_element()
     }
 
-    /// The transfer strip above the FILES tree. It is not a modal: the tree
+    /// The transfer strip below the FILES tree. It is not a modal: the tree
     /// stays usable while a transfer runs.
     pub(super) fn render_transfers(&self, cx: &mut Context<Self>) -> AnyElement {
         let jobs = self.transfers.jobs();
@@ -572,7 +591,7 @@ impl CobDeckApp {
         div()
             .flex()
             .flex_col()
-            .border_b_1()
+            .border_t_1()
             .border_color(rgba(theme::border()))
             .bg(rgba(theme::panel()))
             .child(header)
@@ -583,10 +602,78 @@ impl CobDeckApp {
     /// Stop the staging download when the pointer re-enters the window: the
     /// user is back to an in-app drop (a pane path insert or a FILES move) and
     /// the native drag must not take over.
-    pub(super) fn cancel_drag_out_staging(&mut self) {
+    ///
+    /// Nothing has been handed to the OS yet, so the progress row is removed
+    /// rather than left behind as a completed or cancelled transfer.
+    pub(super) fn cancel_drag_out_staging(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = self.drag_out.as_ref() {
             job.cancel.store(true, Ordering::Relaxed);
+            if self.transfers.remove(job.transfer) {
+                cx.notify();
+            }
         }
+    }
+
+    /// Arm the native handoff after the pointer has left the window.
+    ///
+    /// Remote selections are staged (downloaded) before the Windows drop loop
+    /// starts; local selections are handed to the OS as absolute paths. The
+    /// arming delay keeps an accidental out-and-back from starting either.
+    pub(super) fn arm_drag_out(
+        &mut self,
+        drag: FileDrag,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !drag_out::supported() || drag.paths.is_empty() {
+            return;
+        }
+        self.drag_out_seq = self.drag_out_seq.wrapping_add(1);
+        let generation = self.drag_out_seq;
+        self.drag_out_arm = Some(generation);
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(DRAG_OUT_ARM_DELAY).await;
+            let local_paths: Option<Vec<PathBuf>> = this
+                .update_in(cx, |this, window, cx| {
+                    if this.drag_out_arm != Some(generation) {
+                        return None;
+                    }
+                    this.drag_out_arm = None;
+                    if !cx.has_active_drag() {
+                        return None;
+                    }
+                    let position = window.mouse_position();
+                    let size = window.bounds().size;
+                    let outside = position.x < px(0.0)
+                        || position.y < px(0.0)
+                        || position.x > size.width
+                        || position.y > size.height;
+                    if !outside {
+                        return None;
+                    }
+                    if drag.remote {
+                        this.begin_drag_out(&drag, window, cx);
+                        None
+                    } else {
+                        // The internal drag must end before the OS takes over.
+                        cx.stop_active_drag(window);
+                        Some(local_drag_paths(&drag))
+                    }
+                })
+                .ok()
+                .flatten();
+            if let Some(paths) = local_paths {
+                // Outside any `App` borrow: `DoDragDrop` pumps Windows
+                // messages and can re-enter GPUI while the drag loop runs.
+                if let DragOutcome::Failed(message) = drag_out::drag_files(&paths) {
+                    let _ = this.update_in(cx, |this, _window, cx| {
+                        this.tree.error = Some(message);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     /// Set which FILES row carries the drop highlight while an OS drag is over
@@ -643,6 +730,7 @@ impl CobDeckApp {
         self.drag_out = Some(DragOutJob {
             staging: staging.clone(),
             cancel: cancel.clone(),
+            transfer: id,
         });
         let paths: Vec<String> = drag.paths.iter().cloned().collect();
 
@@ -709,13 +797,23 @@ impl CobDeckApp {
                         let top_level = match result {
                             Ok(paths) => paths,
                             Err(error) => {
-                                let state = match error {
-                                    StageError::Cancelled => TransferState::Cancelled,
-                                    StageError::Message(message) => TransferState::Failed(message),
-                                };
                                 let _ = this.update_in(cx, |this, _window, cx| {
-                                    this.transfers.finish(id, state);
-                                    this.drag_out = None;
+                                    match error {
+                                        // The user came back (or released)
+                                        // before anything reached the OS, so
+                                        // there is no transfer to report.
+                                        StageError::Cancelled => {
+                                            this.transfers.remove(id);
+                                        }
+                                        StageError::Message(message) => {
+                                            this.transfers
+                                                .finish(id, TransferState::Failed(message));
+                                        }
+                                    }
+                                    if this.drag_out.as_ref().is_some_and(|job| job.transfer == id)
+                                    {
+                                        this.drag_out = None;
+                                    }
                                     cx.notify();
                                 });
                                 drag_out::discard(&staging);
@@ -746,8 +844,10 @@ impl CobDeckApp {
                         let escape = drag_out::escape_down();
                         if cancel.load(Ordering::Relaxed) || !outside || !button || escape {
                             let _ = this.update_in(cx, |this, _window, cx| {
-                                this.transfers.finish(id, TransferState::Cancelled);
-                                this.drag_out = None;
+                                this.transfers.remove(id);
+                                if this.drag_out.as_ref().is_some_and(|job| job.transfer == id) {
+                                    this.drag_out = None;
+                                }
                                 cx.notify();
                             });
                             drag_out::discard(&staging);
@@ -758,16 +858,21 @@ impl CobDeckApp {
                         let _ = this.update_in(cx, |this, _window, cx| {
                             match &outcome {
                                 DragOutcome::Dropped => {
-                                    this.transfers.finish(id, TransferState::Finished)
+                                    this.transfers.finish(id, TransferState::Finished);
                                 }
+                                // Dropping on nothing discards the staged copy;
+                                // leave no progress row for an abandoned drag.
                                 DragOutcome::Cancelled => {
-                                    this.transfers.finish(id, TransferState::Cancelled)
+                                    this.transfers.remove(id);
                                 }
-                                DragOutcome::Failed(message) => this
-                                    .transfers
-                                    .finish(id, TransferState::Failed(message.clone())),
+                                DragOutcome::Failed(message) => {
+                                    this.transfers
+                                        .finish(id, TransferState::Failed(message.clone()));
+                                }
                             }
-                            this.drag_out = None;
+                            if this.drag_out.as_ref().is_some_and(|job| job.transfer == id) {
+                                this.drag_out = None;
+                            }
                             cx.notify();
                         });
                         match outcome {
