@@ -21,7 +21,17 @@ fn is_remote_root(root: &Path) -> bool {
 pub struct Workspace {
     pub id: String,
     pub name: String,
-    pub root: PathBuf,
+    /// The root path. Private because its meaning depends on `remote`: a local
+    /// root is an `OS` path, a remote root is a POSIX string. Use
+    /// [`Workspace::local_root`] or [`Workspace::remote_root`] instead of
+    /// treating every root as a local `Path`.
+    #[serde(default)]
+    root: PathBuf,
+    /// True for a root that lives on an SSH host. Local state files omit the
+    /// field; remote state files write it, and `WorkspaceSet::load_remote`
+    /// also forces it so old remote files keep working.
+    #[serde(default, skip_serializing_if = "is_false")]
+    remote: bool,
     pub created_at: u64,
     /// List ordinary terminal panes in the sidebar. Off by default: the
     /// sidebar is an agent monitor, and terminals only appear when the user
@@ -42,6 +52,7 @@ impl Workspace {
             id: id.into(),
             name,
             root,
+            remote: false,
             created_at: now_secs(),
             show_terminals: false,
         }
@@ -62,9 +73,34 @@ impl Workspace {
             id: id.into(),
             name,
             root: PathBuf::from(root),
+            remote: true,
             created_at: now_secs(),
             show_terminals: false,
         }
+    }
+
+    /// The local folder, or `None` when this workspace lives on an SSH host.
+    pub fn local_root(&self) -> Option<&Path> {
+        (!self.remote).then_some(self.root.as_path())
+    }
+
+    /// The POSIX root on the SSH host, or `None` for a local workspace.
+    pub fn remote_root(&self) -> Option<&str> {
+        if self.remote {
+            self.root.to_str()
+        } else {
+            None
+        }
+    }
+
+    /// The root as a string, for display and containment checks. Never use
+    /// the result as a local `Path` for a remote workspace.
+    pub fn root_display(&self) -> String {
+        self.root.to_string_lossy().into_owned()
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote
     }
 }
 
@@ -112,6 +148,12 @@ fn default_next_id() -> u64 {
     1
 }
 
+/// Keep local `state.json` files byte-compatible: only remote workspaces write
+/// the flag.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl Default for WorkspaceSet {
     fn default() -> Self {
         Self {
@@ -150,8 +192,16 @@ impl WorkspaceSet {
             .and_then(|id| self.workspaces.iter().find(|workspace| workspace.id == id))
     }
 
-    pub fn active_root(&self) -> Option<PathBuf> {
-        self.active().map(|workspace| workspace.root.clone())
+    /// Root of the active workspace when this set belongs to a local window.
+    /// A remote set returns `None`, so a POSIX root can never be fed to local
+    /// path APIs.
+    pub fn active_local_root(&self) -> Option<&Path> {
+        self.active().and_then(Workspace::local_root)
+    }
+
+    /// Root of the active workspace when this set belongs to a remote window.
+    pub fn active_remote_root(&self) -> Option<&str> {
+        self.active().and_then(Workspace::remote_root)
     }
 
     pub fn get(&self, id: &str) -> Option<&Workspace> {
@@ -177,11 +227,11 @@ impl WorkspaceSet {
         let canonical = fs::canonicalize(&root)
             .map_err(|error| WorkspaceError::Canonicalize(root.clone(), error.to_string()))?;
         let canonical = simplify_path(canonical);
-        if let Some(existing) = self
-            .workspaces
-            .iter()
-            .find(|workspace| same_path(&workspace.root, &canonical))
-        {
+        if let Some(existing) = self.workspaces.iter().find(|workspace| {
+            workspace
+                .local_root()
+                .is_some_and(|root| same_path(root, &canonical))
+        }) {
             let existing = existing.clone();
             self.active_workspace = Some(existing.id.clone());
             return Ok(existing);
@@ -206,7 +256,7 @@ impl WorkspaceSet {
         if let Some(existing) = self
             .workspaces
             .iter()
-            .find(|workspace| workspace.root.to_string_lossy() == root.as_str())
+            .find(|workspace| workspace.remote_root() == Some(root.as_str()))
         {
             let existing = existing.clone();
             self.active_workspace = Some(existing.id.clone());
@@ -324,7 +374,11 @@ impl WorkspaceSet {
                     next_id: state.next_id,
                 };
                 for workspace in &mut set.workspaces {
-                    workspace.root = simplify_path(workspace.root.clone());
+                    // Only local roots use OS path semantics. A remote root is
+                    // a POSIX string and must stay byte-for-byte as saved.
+                    if !workspace.remote {
+                        workspace.root = simplify_path(workspace.root.clone());
+                    }
                 }
                 set.validate_active();
                 Some(set)
@@ -342,6 +396,11 @@ impl WorkspaceSet {
     /// must not put SFTP outside that subtree.
     pub fn load_remote(path: &Path) -> Option<Self> {
         let mut set = Self::load(path)?;
+        // Remote state files written by older builds have no `remote` flag;
+        // this whole set belongs to an SSH window, so mark every root remote.
+        for workspace in &mut set.workspaces {
+            workspace.remote = true;
+        }
         set.workspaces
             .retain(|workspace| is_remote_root(&workspace.root));
         set.validate_active();
@@ -516,8 +575,8 @@ mod tests {
         let mut set = WorkspaceSet::new_default(first.clone()).unwrap();
         let first_id = set.active_id().unwrap().to_string();
         assert_eq!(
-            set.active().unwrap().root,
-            simplify_path(fs::canonicalize(&first).unwrap())
+            set.active().unwrap().local_root(),
+            Some(simplify_path(fs::canonicalize(&first).unwrap()).as_path())
         );
 
         let added = set.add_local(second.clone()).unwrap();
@@ -552,8 +611,8 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded.active().unwrap().name, "My Workspace");
         assert_eq!(
-            loaded.active().unwrap().root,
-            simplify_path(fs::canonicalize(&root).unwrap())
+            loaded.active().unwrap().local_root(),
+            Some(simplify_path(fs::canonicalize(&root).unwrap()).as_path())
         );
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(state_dir);
@@ -665,7 +724,7 @@ mod tests {
         let added = set.add_remote("/srv/app/").unwrap();
         assert_eq!(set.active_id(), Some(added.id.as_str()));
         assert_eq!(added.name, "app");
-        assert_eq!(added.root.to_string_lossy(), "/srv/app");
+        assert_eq!(added.remote_root(), Some("/srv/app"));
 
         let duplicate = set.add_remote("/srv//app").unwrap();
         assert_eq!(duplicate.id, added.id);
@@ -686,7 +745,23 @@ mod tests {
 
         let root = set.add_remote("/").unwrap();
         assert_eq!(root.name, "/");
-        assert_eq!(root.root.to_string_lossy(), "/");
+        assert_eq!(root.remote_root(), Some("/"));
+    }
+
+    #[test]
+    fn a_remote_root_is_never_exposed_as_a_local_path() {
+        let mut set = WorkspaceSet::default();
+        set.add_remote("/srv/app").unwrap();
+        assert!(set.active_local_root().is_none());
+        assert_eq!(set.active_remote_root(), Some("/srv/app"));
+        assert!(set.active().unwrap().is_remote());
+
+        let root = temp_dir("local-accessor");
+        let mut local = WorkspaceSet::new_default(root.clone()).unwrap();
+        assert!(local.active_remote_root().is_none());
+        assert!(local.active_local_root().is_some());
+        assert!(!local.active().unwrap().is_remote());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -706,8 +781,8 @@ mod tests {
         assert_eq!(loaded.active().unwrap().name, "Remote work");
         assert_eq!(loaded.active_id(), Some(active.as_str()));
         assert_eq!(
-            loaded.active().unwrap().root.to_string_lossy(),
-            "/home/dev/work"
+            loaded.active().unwrap().remote_root(),
+            Some("/home/dev/work")
         );
 
         let _ = fs::remove_dir_all(state_dir);
@@ -758,7 +833,7 @@ mod tests {
         let merged = WorkspaceSet::load(&path).unwrap();
         assert_eq!(merged.get(&a).unwrap().name, "renamed-a");
         assert_eq!(merged.get(&b).unwrap().name, "renamed-b");
-        assert_eq!(merged.get(&c).unwrap().root.to_string_lossy(), "/srv/c");
+        assert_eq!(merged.get(&c).unwrap().remote_root(), Some("/srv/c"));
 
         let _ = fs::remove_dir_all(state_dir);
     }

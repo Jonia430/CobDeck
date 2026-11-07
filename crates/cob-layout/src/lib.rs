@@ -4,6 +4,8 @@
 //! which panes exist, how they are nested, and how much space each side gets.
 //! The GPUI layer renders it; sessions live in a separate pane runtime map.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub const MIN_RATIO: f32 = 0.12;
@@ -227,19 +229,48 @@ impl PaneNode {
     }
 
     pub fn normalize(&mut self) {
+        self.normalize_with_ids(&mut HashSet::new());
+    }
+
+    /// Clamp ratios and make every split id unique and non-empty. `used` is
+    /// shared across a whole [`Layout`] so two tabs cannot address the same
+    /// split id.
+    fn normalize_with_ids(&mut self, used: &mut HashSet<String>) {
         match self {
             Self::Leaf { .. } => {}
             Self::Split {
+                split_id,
                 ratio,
                 first,
                 second,
                 ..
             } => {
                 *ratio = ratio.clamp(MIN_RATIO, MAX_RATIO);
-                first.normalize();
-                second.normalize();
+                if split_id.is_empty() || !used.insert(split_id.clone()) {
+                    *split_id = next_generated_id('s', used);
+                }
+                first.normalize_with_ids(used);
+                second.normalize_with_ids(used);
             }
         }
+    }
+}
+
+/// Generate the next free id of one kind (`t1`, `s2`, `p3`, …). Used only to
+/// repair persisted layouts that contain empty or duplicate ids.
+fn next_generated_id(prefix: char, used: &mut HashSet<String>) -> String {
+    let mut next = used
+        .iter()
+        .filter_map(|id| id.strip_prefix(prefix)?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    loop {
+        let candidate = format!("{prefix}{next}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        next += 1;
     }
 }
 
@@ -584,9 +615,30 @@ impl Layout {
     }
 
     pub fn normalize(&mut self) {
+        let mut used_tabs = HashSet::new();
+        let mut used_panes = HashSet::new();
+        let mut used_splits = HashSet::new();
         for tab in &mut self.tabs {
+            if tab.id.is_empty() || !used_tabs.insert(tab.id.clone()) {
+                tab.id = next_generated_id('t', &mut used_tabs);
+            }
+            // Two leaves with one pane id would resolve to the same
+            // `PaneRuntime`, so closing one would blank the other. Keep the
+            // first occurrence (its saved pane config still matches) and drop
+            // the aliases; an empty id cannot be spawned at all.
+            let leaves: Vec<String> = tab.leaves().into_iter().map(str::to_string).collect();
+            for leaf in leaves {
+                if !leaf.is_empty() && used_panes.insert(leaf.clone()) {
+                    continue;
+                }
+                if matches!(&tab.root, Some(PaneNode::Leaf { pane_id }) if pane_id == &leaf) {
+                    tab.root = None;
+                } else if let Some(root) = tab.root.as_mut() {
+                    root.remove_leaf(&leaf);
+                }
+            }
             if let Some(root) = tab.root.as_mut() {
-                root.normalize();
+                root.normalize_with_ids(&mut used_splits);
             }
             tab.ensure_active_pane();
         }
@@ -809,5 +861,80 @@ mod tests {
         };
         assert!(*ratio <= MAX_RATIO);
         assert!(*ratio >= MIN_RATIO);
+    }
+
+    #[test]
+    fn duplicate_pane_ids_are_dropped_so_one_runtime_cannot_alias_two_leaves() {
+        let mut layout = Layout::new();
+        layout.tabs.push(TabLayout {
+            id: "t1".into(),
+            title: "1".into(),
+            root: Some(PaneNode::Split {
+                split_id: "s1".into(),
+                direction: SplitDirection::Row,
+                ratio: 0.5,
+                first: Box::new(PaneNode::leaf("p1")),
+                second: Box::new(PaneNode::leaf("p1")),
+            }),
+            active_pane: Some("p1".into()),
+            zoomed_pane: None,
+        });
+        layout.tabs.push(TabLayout::new("t2", "2", "p1"));
+        layout.normalize();
+
+        let mut seen = HashSet::new();
+        for tab in &layout.tabs {
+            for leaf in tab.leaves() {
+                assert!(seen.insert(leaf.to_string()), "duplicate leaf {leaf}");
+            }
+        }
+        // The first occurrence keeps the id (and its saved pane config).
+        assert_eq!(layout.tab("t1").unwrap().leaves(), vec!["p1"]);
+        assert!(layout.tab("t2").unwrap().leaves().is_empty());
+    }
+
+    #[test]
+    fn duplicate_and_empty_tab_ids_get_fresh_ids() {
+        let mut layout = Layout::new();
+        layout.tabs.push(TabLayout::new("t1", "1", "p1"));
+        layout.tabs.push(TabLayout::new("t1", "2", "p2"));
+        layout.tabs.push(TabLayout::new("", "3", "p3"));
+        layout.normalize();
+
+        let ids: HashSet<&str> = layout.tabs.iter().map(|tab| tab.id.as_str()).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.iter().all(|id| !id.is_empty()));
+        assert_eq!(layout.tabs[0].id, "t1");
+    }
+
+    #[test]
+    fn duplicate_and_empty_split_ids_get_fresh_ids() {
+        let mut layout = Layout::new();
+        layout.tabs.push(TabLayout {
+            id: "t1".into(),
+            title: "1".into(),
+            root: Some(PaneNode::Split {
+                split_id: String::new(),
+                direction: SplitDirection::Row,
+                ratio: 0.5,
+                first: Box::new(PaneNode::leaf("p1")),
+                second: Box::new(PaneNode::Split {
+                    split_id: "s1".into(),
+                    direction: SplitDirection::Column,
+                    ratio: 0.5,
+                    first: Box::new(PaneNode::leaf("p2")),
+                    second: Box::new(PaneNode::leaf("p3")),
+                }),
+            }),
+            active_pane: Some("p1".into()),
+            zoomed_pane: None,
+        });
+        layout.normalize();
+
+        let tab = layout.tab("t1").unwrap();
+        let ids: HashSet<&str> = tab.split_ids().into_iter().collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.iter().all(|id| !id.is_empty()));
+        assert_eq!(tab.leaves().len(), 3);
     }
 }

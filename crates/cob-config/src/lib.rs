@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cob_agent::{AgentDefinition, normalize_list};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -21,12 +22,14 @@ pub enum Language {
 /// Built-in color themes. The palette itself lives in the desktop crate so the
 /// settings layer stays free of rendering dependencies; this is only the
 /// durable identifier.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+///
+/// Serialization goes through [`Theme::key`] instead of a serde rename so the
+/// default theme follows the product slug: a brand rename must not leave an
+/// old name hard-coded in `settings.json`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Theme {
     /// The built-in palette; its key is the product slug.
     #[default]
-    #[serde(rename = "cobdeck", alias = "hive")]
     CobDeck,
     CatppuccinMocha,
     TokyoNight,
@@ -83,11 +86,26 @@ impl Theme {
 
     pub fn from_key(key: &str) -> Option<Self> {
         // Settings written before the rename used the old product slug for the
-        // default palette; keep loading them as the same theme.
-        if key == cob_brand::LEGACY_SLUG {
+        // default palette; keep loading them as the same theme. `"hive"` was
+        // written by an early build that used the short name, before the slug
+        // settled on `"hive-deck"`.
+        if key == cob_brand::LEGACY_SLUG || key == "hive" {
             return Some(Self::CobDeck);
         }
         Self::ALL.into_iter().find(|theme| theme.key() == key)
+    }
+}
+
+impl Serialize for Theme {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.key())
+    }
+}
+
+impl<'de> Deserialize<'de> for Theme {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let key = String::deserialize(deserializer)?;
+        Self::from_key(&key).ok_or_else(|| D::Error::unknown_variant(&key, &[]))
     }
 }
 
@@ -522,7 +540,12 @@ impl Default for ScmSettings {
     }
 }
 
+/// Deserialization always runs [`AppSettings::normalize`] through
+/// [`AppSettingsRaw`], so a value parsed from disk can never be less valid than
+/// one produced by the UI. Explicit `normalize()` calls remain for values built
+/// in code (tests, defaults, programmatic edits).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(from = "AppSettingsRaw")]
 pub struct AppSettings {
     #[serde(default)]
     pub language: Language,
@@ -565,6 +588,75 @@ pub struct AppSettings {
     pub search: SearchSettings,
     #[serde(default)]
     pub scm: ScmSettings,
+}
+
+/// Field-for-field mirror of [`AppSettings`] used only by serde. It exists so
+/// the `from` conversion runs normalization for every deserialization,
+/// including `serde_json::from_value` in the multi-window merge.
+#[derive(Deserialize)]
+struct AppSettingsRaw {
+    #[serde(default)]
+    language: Language,
+    #[serde(default, deserialize_with = "deserialize_theme")]
+    theme: Theme,
+    #[serde(default, deserialize_with = "deserialize_shell_prompt")]
+    shell_prompt: ShellPrompt,
+    #[serde(default = "default_font_size")]
+    font_size: f32,
+    #[serde(default)]
+    disabled_agents: Vec<String>,
+    #[serde(default)]
+    agents: Vec<AgentDefinition>,
+    #[serde(default)]
+    shortcuts: BTreeMap<String, String>,
+    #[serde(default)]
+    window_width: Option<f32>,
+    #[serde(default)]
+    window_height: Option<f32>,
+    #[serde(default)]
+    window_size_seeded: bool,
+    #[serde(default = "default_sidebar_width")]
+    sidebar_width: f32,
+    #[serde(default = "default_editor_width")]
+    editor_width: f32,
+    #[serde(default = "default_dock_width")]
+    dock_width: f32,
+    #[serde(default = "default_remember_ssh")]
+    remember_ssh_sessions: bool,
+    #[serde(default)]
+    explorer: ExplorerSettings,
+    #[serde(default)]
+    editor: EditorSettings,
+    #[serde(default)]
+    search: SearchSettings,
+    #[serde(default)]
+    scm: ScmSettings,
+}
+
+impl From<AppSettingsRaw> for AppSettings {
+    fn from(raw: AppSettingsRaw) -> Self {
+        AppSettings {
+            language: raw.language,
+            theme: raw.theme,
+            shell_prompt: raw.shell_prompt,
+            font_size: raw.font_size,
+            disabled_agents: raw.disabled_agents,
+            agents: raw.agents,
+            shortcuts: raw.shortcuts,
+            window_width: raw.window_width,
+            window_height: raw.window_height,
+            window_size_seeded: raw.window_size_seeded,
+            sidebar_width: raw.sidebar_width,
+            editor_width: raw.editor_width,
+            dock_width: raw.dock_width,
+            remember_ssh_sessions: raw.remember_ssh_sessions,
+            explorer: raw.explorer,
+            editor: raw.editor,
+            search: raw.search,
+            scm: raw.scm,
+        }
+        .normalize()
+    }
 }
 
 fn default_font_size() -> f32 {
@@ -613,14 +705,22 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Return this value with every option clamped, trimmed and deduplicated.
+    /// Deserialization and [`Self::save`] already apply the same repair; this
+    /// is for values assembled in code.
     pub fn normalize(mut self) -> Self {
+        self.normalize_in_place();
+        self
+    }
+
+    fn normalize_in_place(&mut self) {
         self.font_size = self.font_size.clamp(10.0, 22.0);
         self.window_width = self.window_width.map(|width| width.clamp(760.0, 3840.0));
         self.window_height = self.window_height.map(|height| height.clamp(480.0, 2160.0));
         self.sidebar_width = self.sidebar_width.clamp(200.0, 360.0);
         self.editor_width = self.editor_width.clamp(320.0, 1200.0);
         self.dock_width = self.dock_width.clamp(240.0, 560.0);
-        self.agents = normalize_list(self.agents);
+        self.agents = normalize_list(std::mem::take(&mut self.agents));
         self.disabled_agents.sort();
         self.disabled_agents.dedup();
         if self.shortcuts.is_empty() {
@@ -679,7 +779,6 @@ impl AppSettings {
                 ))
             })
             .collect();
-        self
     }
 
     pub fn disabled(&self, id: &str) -> bool {
@@ -702,7 +801,7 @@ impl AppSettings {
             return Self::default();
         };
         match serde_json::from_str::<Self>(&text) {
-            Ok(settings) => settings.normalize(),
+            Ok(settings) => settings,
             Err(error) => {
                 let backup = path.with_file_name(format!("settings.json.broken-{}", now_secs()));
                 let _ = fs::rename(path, &backup);
@@ -715,9 +814,12 @@ impl AppSettings {
         }
     }
 
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        let text = serde_json::to_string_pretty(&self.clone().normalize())
-            .map_err(|error| error.to_string())?;
+    /// Normalize in place, then write. Taking `&mut self` keeps the value in
+    /// memory identical to the file: a caller that edited fields directly
+    /// cannot persist clamped values and keep unclamped ones.
+    pub fn save(&mut self, path: &Path) -> Result<(), String> {
+        self.normalize_in_place();
+        let text = serde_json::to_string_pretty(self).map_err(|error| error.to_string())?;
         cob_persist::write_atomic(path, text.as_bytes()).map_err(|error| error.to_string())
     }
 
@@ -726,9 +828,7 @@ impl AppSettings {
     /// the defaults as another window's settings.
     pub fn load_for_merge(path: &Path) -> Option<Self> {
         let text = fs::read_to_string(path).ok()?;
-        serde_json::from_str::<Self>(&text)
-            .ok()
-            .map(Self::normalize)
+        serde_json::from_str::<Self>(&text).ok()
     }
 
     /// Keep fields another window changed while this window was open.
@@ -757,7 +857,7 @@ impl AppSettings {
             }
         }
         if let Ok(settings) = serde_json::from_value::<Self>(serde_json::Value::Object(merged)) {
-            *self = settings.normalize();
+            *self = settings;
         }
     }
 }
