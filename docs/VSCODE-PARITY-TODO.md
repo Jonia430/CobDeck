@@ -1,6 +1,6 @@
 # VS Code 对齐待办事项
 
-更新于 2026-11-06。产品需求见 [PRD.md](PRD.md)，已确认的产品意图与架构取舍见 [PRODUCT.md](PRODUCT.md)；本文只记录实现待办，不改变 PRD 的产品目标。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
+更新于 2026-11-07。产品需求见 [PRD.md](PRD.md)，已确认的产品意图与架构取舍见 [PRODUCT.md](PRODUCT.md)；本文只记录实现待办，不改变 PRD 的产品目标。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
 
 > **优先级（2026-10-30 调整）**：**阶段一 = VS Code 对齐（功能 + 渲染性能）**，按下方 A1–A5 顺序推进；**阶段二 = shell / 终端 / Agent 打磨**（P3 真实 UI 验证、P7 剩余、P8）。Agent 归属、SSH 远端探测和诊断入口已完成并冻结，不在阶段一继续扩展。
 >
@@ -13,6 +13,8 @@
 > **2026-11-06 阶段二 Agent 范围收口**：Agent 支持只对齐 Herdr 内置的 6 个（Claude Code / Codex / Gemini / OpenCode / Cursor / Amp，均已实现），**不再扩展**。S1 剩余项只在这五个 CLI 装上后核对，不作为收口阻塞；S2 的额外屏幕区域不实现；S3（aider / crush / goose 等）不做；S4（BusyBox `ps`、容器内 sshd）已完成合成覆盖（见下方 2026-11-06 条目）。
 >
 > **2026-11-06 S7 完成**：SFTP 拖拽上传/下载已实现（Windows 优先）：拖入落到悬停目录、同名覆盖/跳过确认、流式进度与取消、拖出经本地暂存后交给 Windows 拖放；实现与测试见“已完成：SFTP 拖拽上传/下载”。
+>
+> **2026-11-07 代码评审收口**：`CODE-REVIEW-2026-11-01.md` §9.7 的剩余 P1 已全部处理并提交（逐条落地、测试与接受理由见该文档 §9.22）。当前代码侧不再有评审遗留；剩余工作只有需外部环境/独立排期的四类：真实 Agent UI（其余 5 个 CLI 未安装）、真实 BusyBox/容器主机、干净 VM 兼容性与安装包、THEMING 外观系统（独立计划，见 `docs/THEMING.md`）。
 
 ## 2026-10-29 已修复
 
@@ -343,3 +345,27 @@
 - [x] 剪贴板剪切到资源管理器：本地 FILES 的 `Ctrl+X` 与右键 Cut 现在除 `CF_HDROP` 外写入私有格式 `Preferred DropEffect = DROPEFFECT_MOVE`，从资源管理器/桌面粘贴时移动文件；复制路径不变，SSH 远程路径仍只在应用内。手动验收：`cargo test -p cobdeck system_clipboard -- --ignored`（会替换系统剪贴板）；
 - [x] 界面提示本地化：应用自己生成的错误/提示（Git 面板、SEARCH、命令面板、编辑器、SSH 表单、工作区对话框、自定义 Agent 弹窗、最近工作区标题）全部改走 `tr`；仅 Git/SSH/文件系统后端直接返回的错误文本可能仍为英文（已在 LIMITATIONS 写明）；
 - [x] 验证：`cargo test -p cob-term` 32 通过、`cargo test -p cob-session --lib` 40 通过、`cargo test -p cob-search` 25 通过、`cargo test -p cob-remote` 8 通过、`cargo test -p cobdeck` 188 通过、`cargo fmt --all -- --check` 通过。
+
+## 当前剩余待办（2026-11-07）
+
+代码评审遗留已收口，以下按“外部环境 / 独立计划 / 已接受限制”列出剩余项：
+
+**需要外部环境或人工验收**
+- [ ] 真实 Agent UI 核对：Codex / Gemini / OpenCode / Cursor / Amp（开发机未安装，范围已冻结为这 5 个）。
+- [ ] 真实 BusyBox 主机 / 容器内 sshd 的实机验证（合成测试已覆盖）。
+- [ ] 干净 Windows 10 22H2 / 11 x64 VM 兼容性测试（6 项，含缩放、4K、WARP）。
+- [ ] Inno Setup 安装包（9 项：安装位置、依赖检查、快捷方式、升级卸载、签名、许可证、VM 验收）。
+- [ ] 100k 文件仓库的批量选择响应实测（滚动/展开帧预算已自动化）。
+- [ ] SFTP 拖入/拖出在普通桌面会话的投放验收（自动化会话受 UIPI/OLE 限制）。
+- [ ] 远程窗口 GUI 冒烟：FILES 粘贴/上传、SEARCH 替换、编辑器保存（服务层与 e2e 已通过）。
+
+**独立计划**
+- [ ] `docs/THEMING.md` P0–P7：主题扩展、`cob-theme`、`ThemeSnapshot`、`ui/kit`、动效与文档（54 个未完成条目，尚未开始）。
+
+**已接受的限制（不再作为待办跟踪）**
+- 远程删除永久、无回收站；SSH 窗口暂不支持 stash 界面。
+- keyboard-interactive 一次性验证码无输入 UI（`~/.ssh/config` 与 Agent 已支持）。
+- 远程搜索不读取 `.gitignore`（远程 FILES 会读取）。
+- GIT-15 远程 non-UTF-8 路径不可表示（SFTP 文件名为 UTF-8 字符串）。
+- `render_diff_row` / `render_editor` 元素树复用、Markdown 预览元素树重建（GPUI 结构性成本，测量后接受）。
+- 多仓库/多根 workspace、Search Editor、Entity 级渲染隔离（产品决定不做）。

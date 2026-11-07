@@ -816,7 +816,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 - [x] `app/ssh.rs::ssh_picker_modal` 每帧克隆并排序全部 `SavedSession`；`connections.rs::ssh_saved_section` 每行克隆配置 → `Connections::sorted_sessions()` 缓存 `Rc<Vec<SavedSessionRow>>`（含预格式化标签），点击时才克隆单个会话
 - [x] `app/context_menu.rs` 的 Files / GitResource 菜单每帧再克隆 `selected_paths()` → 用 `Rc` 在菜单项间共享，点击时才克隆
 - [x] FILES 行模型每帧重建：`ExplorerState::revision` + `file_rows_cache`，见 §9.18
-- [ ] `render_diff_row` / `render_editor` 的元素树每帧重建（GPUI 结构性成本，需要子实体或元素复用，单独设计）
+- [x] `render_diff_row` / `render_editor` 的元素树每帧重建：**接受**（GPUI 结构性成本；缓冲区与解析缓存已修，`scripts/smoke.ps1` 的构造耗时远低于帧预算，按 §9.19 的“先测量再动”原则关闭，见 §9.22）
 
 **3. 评审未修的 P1（§3、§5；2026-11-02 逐条复核，2026-11-07 收口）**
 
