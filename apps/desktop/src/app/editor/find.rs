@@ -281,13 +281,13 @@ impl CobDeckApp {
             .flex_shrink_0()
             .text_xs()
             .text_color(rgba(if active {
-                theme::accent()
+                self.theme.accent
             } else {
-                theme::muted()
+                self.theme.muted
             }))
-            .when(active, |this| this.bg(rgba(theme::accent_bg_dim())))
+            .when(active, |this| this.bg(rgba(self.theme.accent_bg_dim)))
             .cursor_pointer()
-            .hover(|style| style.bg(rgba(theme::hover_strong())))
+            .hover(|style| style.bg(rgba(self.theme.hover_strong)))
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 match option {
                     FindOption::Case => this.find.case_sensitive = !this.find.case_sensitive,
@@ -317,13 +317,13 @@ impl CobDeckApp {
             .flex_shrink_0()
             .text_xs()
             .text_color(rgba(if enabled {
-                theme::text_secondary()
+                self.theme.text_secondary
             } else {
-                theme::disabled()
+                self.theme.disabled
             }))
             .when(enabled, |this| {
                 this.cursor_pointer()
-                    .hover(|style| style.bg(rgba(theme::hover_strong())))
+                    .hover(|style| style.bg(rgba(self.theme.hover_strong)))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.find_step(forward, cx);
                     }))
@@ -366,9 +366,9 @@ impl CobDeckApp {
             .w(px(360.0))
             .p_2()
             .rounded_md()
-            .bg(rgba(theme::panel_alt()))
+            .bg(rgba(self.theme.panel_alt))
             .border_1()
-            .border_color(rgba(theme::border_strong()))
+            .border_color(rgba(self.theme.border_strong))
             .flex()
             .flex_col()
             .gap_1()
@@ -391,9 +391,9 @@ impl CobDeckApp {
                             .w(px(18.0))
                             .flex_shrink_0()
                             .text_xs()
-                            .text_color(rgba(theme::muted()))
+                            .text_color(rgba(self.theme.muted))
                             .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(theme::text())))
+                            .hover(|style| style.text_color(rgba(self.theme.text)))
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.find.replace_open = !this.find.replace_open;
                                 cx.notify();
@@ -433,7 +433,7 @@ impl CobDeckApp {
                         div()
                             .flex_shrink_0()
                             .text_xs()
-                            .text_color(rgba(theme::muted()))
+                            .text_color(rgba(self.theme.muted))
                             .child(count),
                     )
                     .child(self.find_nav_button("find-prev", "↑", false, total > 0, cx))
@@ -444,9 +444,9 @@ impl CobDeckApp {
                             .px_1()
                             .flex_shrink_0()
                             .text_xs()
-                            .text_color(rgba(theme::muted()))
+                            .text_color(rgba(self.theme.muted))
                             .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(theme::text())))
+                            .hover(|style| style.text_color(rgba(self.theme.text)))
                             .on_click(cx.listener(|this, _event, window, cx| {
                                 this.close_find(window, cx);
                             }))
@@ -501,13 +501,13 @@ impl CobDeckApp {
             .flex_shrink_0()
             .text_xs()
             .text_color(rgba(if enabled {
-                theme::text_secondary()
+                self.theme.text_secondary
             } else {
-                theme::disabled()
+                self.theme.disabled
             }))
             .when(enabled, |this| {
                 this.cursor_pointer()
-                    .hover(|style| style.bg(rgba(theme::hover_strong())))
+                    .hover(|style| style.bg(rgba(self.theme.hover_strong)))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         if all {
                             this.replace_all(cx);

@@ -27,9 +27,9 @@ impl CobDeckApp {
                     .py_1()
                     .rounded_sm()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .hover(|style| style.bg(rgba(self.theme.hover)))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.image_zoom_by(1.0 / IMAGE_ZOOM_BUTTON_STEP, &metrics_out, cx);
                     }))
@@ -40,7 +40,7 @@ impl CobDeckApp {
                     .w(px(42.0))
                     .text_center()
                     .text_xs()
-                    .text_color(rgba(theme::text_secondary()))
+                    .text_color(rgba(self.theme.text_secondary))
                     .child(label),
             )
             .child(
@@ -50,9 +50,9 @@ impl CobDeckApp {
                     .py_1()
                     .rounded_sm()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .hover(|style| style.bg(rgba(self.theme.hover)))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.image_zoom_by(IMAGE_ZOOM_BUTTON_STEP, &metrics_in, cx);
                     }))
@@ -65,9 +65,9 @@ impl CobDeckApp {
                     .py_1()
                     .rounded_sm()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .hover(|style| style.bg(rgba(self.theme.hover)))
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.image_set_zoom(Some(1.0), cx);
                     }))
@@ -80,9 +80,9 @@ impl CobDeckApp {
                     .py_1()
                     .rounded_sm()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .hover(|style| style.bg(rgba(self.theme.hover)))
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.image_set_zoom(None, cx);
                     }))
@@ -140,13 +140,13 @@ impl CobDeckApp {
             .child(
                 div()
                     .text_sm()
-                    .text_color(rgba(theme::warn()))
+                    .text_color(rgba(self.theme.warn))
                     .child(detail),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .child(self.tr("Open it in an external viewer.", "请用外部程序打开。")),
             )
             .into_any_element()

@@ -19,7 +19,6 @@ use gpui::{
 };
 
 use super::tooltip::TextTooltip;
-use crate::theme;
 
 const MULTILINE_PADDING_X: f32 = 8.0;
 const MULTILINE_PADDING_Y: f32 = 6.0;
@@ -478,7 +477,8 @@ impl TextField {
     /// Selected text needs a stronger tint than `accent_bg` (a 10% mix):
     /// otherwise `Ctrl+A` in a short field was nearly invisible.
     fn selection_background() -> Hsla {
-        let mut color = Hsla::from(gpui::rgb(theme::accent()));
+        let theme = crate::theme::snapshot();
+        let mut color = Hsla::from(gpui::rgb(theme.accent));
         color.a = 0.35;
         color
     }
@@ -487,6 +487,7 @@ impl TextField {
     /// `value`. Masked fields hit-test the bullet string, which has one glyph
     /// per character, and map the result back to the real string.
     fn index_for_position(&self, position: Point<Pixels>, masked: bool, window: &Window) -> usize {
+        let theme = crate::theme::snapshot();
         let bounds = self.bounds.get();
         if bounds.size.width <= px(0.0) {
             return self.caret;
@@ -500,7 +501,7 @@ impl TextField {
             return 0;
         }
         let (font, font_size) = Self::text_metrics(window);
-        let color = Hsla::from(gpui::rgb(theme::text()));
+        let color = Hsla::from(gpui::rgb(theme.text));
         let shaped = window.text_system().shape_line(
             display.clone(),
             font_size,
@@ -531,6 +532,7 @@ impl TextField {
         value: &str,
         window: &Window,
     ) -> usize {
+        let theme = crate::theme::snapshot();
         if bounds.size.width <= px(0.0) || lines.is_empty() {
             return 0;
         }
@@ -547,11 +549,7 @@ impl TextField {
         let shaped = window.text_system().shape_line(
             text.to_string().into(),
             font_size,
-            &[Self::run_for(
-                text,
-                font,
-                Hsla::from(gpui::rgb(theme::text())),
-            )],
+            &[Self::run_for(text, font, Hsla::from(gpui::rgb(theme.text)))],
             None,
         );
         let x = f32::from(position.x - bounds.origin.x) - MULTILINE_PADDING_X;
@@ -573,12 +571,13 @@ impl TextField {
         window: &Window,
         focused: bool,
     ) -> (SharedString, Rc<Vec<VisualLine>>, f32) {
+        let theme = crate::theme::snapshot();
         let width = (self.effective_wrap_width() - 2.0 * MULTILINE_PADDING_X).max(40.0);
         let (font, font_size) = Self::text_metrics(window);
         let color = if self.value.is_empty() && !focused {
-            theme::faint()
+            theme.faint
         } else {
-            theme::text()
+            theme.text
         };
         let key = LineCacheKey {
             revision: self.value_revision,
@@ -924,6 +923,7 @@ fn text_span(color: u32, text: &str) -> gpui::AnyElement {
 
 impl TextField {
     fn render_multiline(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::snapshot();
         let focused = self.focus.is_focused(window);
         let empty = self.value.is_empty();
         let (value, lines, height) = self.shaped_lines(window, focused);
@@ -936,12 +936,12 @@ impl TextField {
         let entity = cx.entity();
         let (font, font_size) = Self::text_metrics(window);
         let text_color = Hsla::from(gpui::rgb(if empty && !focused {
-            theme::faint()
+            theme.faint
         } else {
-            theme::text()
+            theme.text
         }));
         let selection_color = Self::selection_background();
-        let caret_color = Hsla::from(gpui::rgb(theme::accent()));
+        let caret_color = Hsla::from(gpui::rgb(theme.accent));
         let lines_for_click = lines.clone();
         let value_for_click = value.clone();
         let lines_for_drag = lines.clone();
@@ -954,12 +954,12 @@ impl TextField {
             .w_full()
             .text_sm()
             .rounded_md()
-            .bg(gpui::rgb(theme::input_bg()))
+            .bg(gpui::rgb(theme.input_bg))
             .border_1()
             .border_color(gpui::rgb(if focused {
-                theme::accent()
+                theme.accent
             } else {
-                theme::border_strong()
+                theme.border_strong
             }))
             .cursor(CursorStyle::IBeam)
             .track_focus(&self.focus)
@@ -1249,6 +1249,7 @@ impl EntityInputHandler for TextField {
 
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = crate::theme::snapshot();
         // Masked values keep the single-line renderer so the bullets never
         // wrap; compact inline editors stay single-line so their list row
         // height does not change. A secret field also stays single-line when
@@ -1261,16 +1262,16 @@ impl Render for TextField {
         let empty = self.value.is_empty();
         let composing = self.marked_range.is_some();
         let color = if empty && !focused {
-            theme::faint()
+            theme.faint
         } else {
-            theme::text()
+            theme.text
         };
         let caret = || {
             div()
                 .w(px(2.0))
                 .h(px(15.0))
                 .flex_shrink_0()
-                .bg(gpui::rgb(theme::accent()))
+                .bg(gpui::rgb(theme.accent))
                 .into_any_element()
         };
 
@@ -1324,7 +1325,7 @@ impl Render for TextField {
                     content = content.child(
                         div()
                             .bg(Self::selection_background())
-                            .text_color(gpui::rgb(theme::text()))
+                            .text_color(gpui::rgb(theme.text))
                             .child(self.value[selection.clone()].to_string()),
                     );
                     if !caret_at_start {
@@ -1369,12 +1370,12 @@ impl Render for TextField {
             .flex()
             .items_center()
             .rounded_md()
-            .bg(gpui::rgb(theme::input_bg()))
+            .bg(gpui::rgb(theme.input_bg))
             .border_1()
             .border_color(gpui::rgb(if focused {
-                theme::accent()
+                theme.accent
             } else {
-                theme::border_strong()
+                theme.border_strong
             }))
             .cursor(CursorStyle::IBeam)
             .track_focus(&self.focus)
@@ -1426,9 +1427,7 @@ impl Render for TextField {
                     .min_w(px(0.0))
                     .overflow_hidden()
                     .items_center()
-                    .when(empty_value, |this| {
-                        this.text_color(gpui::rgb(theme::faint()))
-                    })
+                    .when(empty_value, |this| this.text_color(gpui::rgb(theme.faint)))
                     .child(content),
             )
             .child(
@@ -1459,12 +1458,9 @@ impl TextField {
     /// mask here: the field already owns `masked`, so no caller has to keep a
     /// sibling toggle in sync with it.
     fn secret_eye(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = crate::theme::snapshot();
         let masked = self.masked;
-        let color = if masked {
-            theme::muted()
-        } else {
-            theme::accent()
-        };
+        let color = if masked { theme.muted } else { theme.accent };
         let tooltip = self.secret.clone().unwrap_or_default();
 
         let eye = canvas(
@@ -1492,12 +1488,13 @@ impl TextField {
                     .justify_center()
                     .rounded_md()
                     .cursor_pointer()
-                    .hover(|style| style.bg(gpui::rgb(theme::hover())))
-                    .tooltip(move |_window, cx| {
-                        cx.new(|_| TextTooltip {
-                            lines: vec![tooltip.to_string()],
-                        })
-                        .into()
+                    .hover(|style| style.bg(gpui::rgb(theme.hover)))
+                    .tooltip({
+                        let theme = theme.clone();
+                        move |_window, cx| {
+                            cx.new(|_| TextTooltip::new(theme.clone(), vec![tooltip.to_string()]))
+                                .into()
+                        }
                     })
                     .on_mouse_down(
                         MouseButton::Left,

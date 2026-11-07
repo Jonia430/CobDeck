@@ -7,7 +7,9 @@
 //! the whole shell — panels, editor, dialogs and the terminal ANSI palette —
 //! without restarting anything.
 
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use cob_term::Palette as TerminalPalette;
@@ -15,26 +17,67 @@ use gpui::Rgba;
 
 pub use cob_theme::{Scheme, ThemeId, UiPalette, mix};
 
-struct ActiveTheme {
-    ui: UiPalette,
-    terminal: TerminalPalette,
+/// One immutable application of a theme: everything a paint needs, taken
+/// together. Render code reads it instead of the process-wide accessors, so a
+/// frame can never mix colours from two themes and a window can be painted
+/// deterministically in a test. `revision` changes on every apply, so a cached
+/// model can compare it instead of holding a colour.
+#[derive(Clone, Debug)]
+pub struct ThemeSnapshot {
+    pub revision: u64,
+    /// The resolved theme (id, name, metrics, syntax, palette).
+    pub data: Arc<cob_theme::ThemeData>,
 }
 
-fn active_from(palette: UiPalette) -> ActiveTheme {
-    ActiveTheme {
-        terminal: palette.terminal.clone(),
-        ui: palette,
+impl ThemeSnapshot {
+    fn new(data: cob_theme::ThemeData) -> Self {
+        let revision = LAST_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
+        Self {
+            revision,
+            data: Arc::new(data),
+        }
+    }
+
+    /// The ANSI palette the terminal actor resolves cells with.
+    pub fn terminal(&self) -> TerminalPalette {
+        self.data.palette.terminal.clone()
+    }
+
+    /// The modal scrim: the window background at 80% opacity.
+    pub fn overlay(&self) -> Rgba {
+        with_alpha(self.data.palette.overlay, 0xcc)
+    }
+
+    /// Translucent window background used by the "process exited" badge.
+    pub fn bg_overlay(&self) -> Rgba {
+        with_alpha(self.data.palette.bg, 0xe0)
     }
 }
 
+/// Field access (`theme.accent`) reads the UI palette directly.
+impl Deref for ThemeSnapshot {
+    type Target = UiPalette;
+
+    fn deref(&self) -> &Self::Target {
+        &self.data.palette
+    }
+}
+
+struct ActiveTheme {
+    snapshot: Arc<ThemeSnapshot>,
+}
+
+static LAST_REVISION: AtomicU64 = AtomicU64::new(0);
+
 static ACTIVE: LazyLock<RwLock<ActiveTheme>> = LazyLock::new(|| {
     let mut themes = cob_theme::builtins().themes;
-    let palette = themes
+    let data = themes
         .drain(..)
         .next()
-        .expect("the built-in theme catalogue cannot be empty")
-        .palette;
-    RwLock::new(active_from(palette))
+        .expect("the built-in theme catalogue cannot be empty");
+    RwLock::new(ActiveTheme {
+        snapshot: Arc::new(ThemeSnapshot::new(data)),
+    })
 });
 
 /// The loaded catalogue plus the last load's diagnostics.
@@ -74,7 +117,7 @@ fn read() -> std::sync::RwLockReadGuard<'static, ActiveTheme> {
 }
 
 /// Load the built-in catalogue plus user themes from `dir`, then apply `id`.
-pub fn configure(dir: &Path, id: &ThemeId) {
+pub fn configure(dir: &Path, id: &ThemeId) -> Arc<ThemeSnapshot> {
     let loaded = cob_theme::load_all(dir);
     {
         let mut catalog = catalog_write();
@@ -83,35 +126,49 @@ pub fn configure(dir: &Path, id: &ThemeId) {
         catalog.errors = loaded.errors;
         catalog.warnings = loaded.warnings;
     }
-    set_theme_id(id);
+    set_theme_id(id)
 }
 
 /// Re-scan the configured theme directory and re-apply `id`.
-pub fn reload(id: &ThemeId) {
+pub fn reload(id: &ThemeId) -> Arc<ThemeSnapshot> {
     let dir = catalog_read().dir.clone();
     if dir.as_os_str().is_empty() {
-        set_theme_id(id);
-        return;
+        return set_theme_id(id);
     }
-    configure(&dir, id);
+    configure(&dir, id)
 }
 
 /// Apply a theme by id. An unknown id keeps the default palette and leaves the
 /// stored key alone, so restoring the theme file makes it active on reload.
-pub fn set_theme_id(id: &ThemeId) {
+pub fn set_theme_id(id: &ThemeId) -> Arc<ThemeSnapshot> {
     let catalog = catalog_read();
-    let palette = catalog
+    let data = catalog
         .themes
         .iter()
         .find(|theme| &theme.id == id)
         .or_else(|| catalog.themes.first())
-        .map(|theme| theme.palette.clone());
+        .cloned();
     drop(catalog);
-    if let Some(palette) = palette {
-        *ACTIVE
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = active_from(palette);
+    let Some(data) = data else {
+        return snapshot();
+    };
+    let mut active = ACTIVE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Re-applying an unchanged theme must not bump the revision: caches keyed
+    // on it would otherwise rebuild on every settings-page open.
+    if active.snapshot.data.as_ref() == &data {
+        return active.snapshot.clone();
     }
+    let snapshot = Arc::new(ThemeSnapshot::new(data));
+    active.snapshot = snapshot.clone();
+    snapshot
+}
+
+/// The palette, metrics and syntax colours currently in effect. Callers that
+/// paint should hold this rather than the process-wide accessors.
+pub fn snapshot() -> Arc<ThemeSnapshot> {
+    read().snapshot.clone()
 }
 
 /// Every theme the settings page can offer, built-in and user-defined.
@@ -119,91 +176,11 @@ pub fn catalog() -> Arc<Vec<cob_theme::ThemeData>> {
     catalog_read().themes.clone()
 }
 
-pub fn data(id: &ThemeId) -> Option<cob_theme::ThemeData> {
-    catalog_read()
-        .themes
-        .iter()
-        .find(|theme| &theme.id == id)
-        .cloned()
-}
-
-pub fn display_name(id: &ThemeId) -> String {
-    data(id)
-        .map(|theme| theme.name)
-        .unwrap_or_else(|| id.as_str().to_string())
-}
-
 /// `(errors, warnings)` from the last load, for the settings banner.
 pub fn problems() -> (usize, usize) {
     let catalog = catalog_read();
     (catalog.errors.len(), catalog.warnings.len())
 }
-
-pub fn terminal_palette() -> TerminalPalette {
-    read().terminal.clone()
-}
-
-/// The modal scrim: the window background at 80% opacity.
-pub fn overlay() -> Rgba {
-    with_alpha(read().ui.overlay, 0xcc)
-}
-
-/// Translucent window background used by the "process exited" badge.
-pub fn bg_overlay() -> Rgba {
-    with_alpha(read().ui.bg, 0xe0)
-}
-
-macro_rules! accessors {
-    ($($name:ident),* $(,)?) => {
-        $(
-            pub fn $name() -> u32 {
-                read().ui.$name
-            }
-        )*
-    };
-}
-
-accessors!(
-    bg,
-    panel,
-    panel_alt,
-    editor_bg,
-    input_bg,
-    hover,
-    hover_strong,
-    selected,
-    selection_bg,
-    tab_active_bg,
-    tab_inactive_bg,
-    border,
-    border_soft,
-    border_strong,
-    separator,
-    text,
-    text_secondary,
-    muted,
-    faint,
-    dim,
-    disabled,
-    accent,
-    accent_hover,
-    accent_bg,
-    accent_bg_dim,
-    accent_border,
-    accent_border_strong,
-    danger,
-    danger_text,
-    danger_bg,
-    danger_border,
-    warn,
-    warn_bg,
-    success_text,
-    diff_added_bg,
-    diff_removed_bg,
-    diff_added_highlight_bg,
-    diff_removed_highlight_bg,
-    info,
-);
 
 /// Blend two colors, `t == 0` keeping `a` and `t == 1` returning `b`. Used to
 /// dim aggregated decorations (for example a directory's Git status).

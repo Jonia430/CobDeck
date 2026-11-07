@@ -3,11 +3,20 @@
 use gpui::prelude::*;
 use gpui::{Context, Render, Window, div, px};
 
+use std::sync::Arc;
+
 use crate::theme;
 
 /// Minimal multi-line text tooltip for decorations and controls.
 pub struct TextTooltip {
     pub lines: Vec<String>,
+    theme: Arc<theme::ThemeSnapshot>,
+}
+
+impl TextTooltip {
+    pub fn new(theme: Arc<theme::ThemeSnapshot>, lines: Vec<String>) -> Self {
+        Self { lines, theme }
+    }
 }
 
 impl Render for TextTooltip {
@@ -19,11 +28,11 @@ impl Render for TextTooltip {
             .px_2()
             .py_1()
             .max_w(px(420.0))
-            .bg(gpui::rgb(theme::panel_alt()))
+            .bg(gpui::rgb(self.theme.panel_alt))
             .border_1()
-            .border_color(gpui::rgb(theme::border_strong()))
+            .border_color(gpui::rgb(self.theme.border_strong))
             .text_xs()
-            .text_color(gpui::rgb(theme::text_secondary()))
+            .text_color(gpui::rgb(self.theme.text_secondary))
             .children(self.lines.iter().cloned().map(|line| div().child(line)))
     }
 }

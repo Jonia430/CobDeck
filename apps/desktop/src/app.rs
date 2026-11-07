@@ -1184,6 +1184,7 @@ struct PaneDrag {
 struct PaneDragGhost {
     label: SharedString,
     hint: SharedString,
+    theme: Arc<theme::ThemeSnapshot>,
 }
 
 impl Render for PaneDragGhost {
@@ -1196,8 +1197,8 @@ impl Render for PaneDragGhost {
             .overflow_hidden()
             .rounded_md()
             .border_1()
-            .border_color(rgba(theme::accent_border()))
-            .bg(rgba(theme::panel()))
+            .border_color(rgba(self.theme.accent_border))
+            .bg(rgba(self.theme.panel))
             .opacity(0.75)
             .child(
                 // Same shape as the real pane header, so the ghost reads as
@@ -1207,11 +1208,11 @@ impl Render for PaneDragGhost {
                     .px_2()
                     .flex()
                     .items_center()
-                    .bg(rgba(theme::tab_active_bg()))
+                    .bg(rgba(self.theme.tab_active_bg))
                     .border_b_1()
-                    .border_color(rgba(theme::border()))
+                    .border_color(rgba(self.theme.border))
                     .text_xs()
-                    .text_color(rgba(theme::text()))
+                    .text_color(rgba(self.theme.text))
                     .child(self.label.clone()),
             )
             .child(
@@ -1223,7 +1224,7 @@ impl Render for PaneDragGhost {
                     .items_center()
                     .justify_center()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .child(self.hint.clone()),
             )
     }
@@ -1238,7 +1239,9 @@ struct EditorResizeDrag;
 #[derive(Clone, Debug)]
 struct DockResizeDrag;
 
-struct DragGhost;
+struct DragGhost {
+    theme: Arc<theme::ThemeSnapshot>,
+}
 
 /// Drag payload for a file row.
 ///
@@ -1259,6 +1262,7 @@ struct FileDrag {
 /// dragged, like the shell's own drag image.
 struct FileDragGhost {
     label: String,
+    theme: Arc<theme::ThemeSnapshot>,
 }
 
 impl Render for FileDragGhost {
@@ -1271,15 +1275,15 @@ impl Render for FileDragGhost {
             .items_center()
             .gap_1()
             .rounded_md()
-            .bg(rgba(theme::panel()))
+            .bg(rgba(self.theme.panel))
             .border_1()
-            .border_color(rgba(theme::accent_border()))
+            .border_color(rgba(self.theme.accent_border))
             .opacity(0.82)
             .child(
                 div()
                     .flex_shrink_0()
                     .text_sm()
-                    .text_color(rgba(theme::accent()))
+                    .text_color(rgba(self.theme.accent))
                     .child("▤"),
             )
             .child(
@@ -1288,7 +1292,7 @@ impl Render for FileDragGhost {
                     .overflow_hidden()
                     .truncate()
                     .text_xs()
-                    .text_color(rgba(theme::text()))
+                    .text_color(rgba(self.theme.text))
                     .child(self.label.clone()),
             )
     }
@@ -1296,7 +1300,7 @@ impl Render for FileDragGhost {
 
 impl Render for DragGhost {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().w(px(2.0)).h(px(28.0)).bg(rgba(theme::accent()))
+        div().w(px(2.0)).h(px(28.0)).bg(rgba(self.theme.accent))
     }
 }
 
@@ -1389,6 +1393,7 @@ fn sidebar_agent_label(agent_name: &str, session_title: Option<&str>, pane_title
 }
 
 fn collect_sidebar_sessions(
+    theme: &theme::ThemeSnapshot,
     workspace_id: &str,
     layout: &Layout,
     panes: Option<&HashMap<String, PaneRuntime>>,
@@ -1413,7 +1418,7 @@ fn collect_sidebar_sessions(
                         (title != agent.name).then(|| {
                             (
                                 agent.name.clone(),
-                                parse_hex_color(&agent.color).unwrap_or(theme::muted()),
+                                parse_hex_color(&agent.color).unwrap_or(theme.muted),
                             )
                         })
                     });
@@ -1645,6 +1650,9 @@ pub struct CobDeckApp {
     /// Settings as this window last loaded or saved them; a save merges
     /// changes other windows made in the meantime.
     settings_baseline: AppSettings,
+    /// The applied theme. Every colour this window paints is read from here;
+    /// `apply_theme` is the only place that replaces it.
+    theme: Arc<theme::ThemeSnapshot>,
     settings_path: PathBuf,
     starship: Option<starship::Tools>,
     show_settings: bool,
@@ -1992,6 +2000,7 @@ impl CobDeckApp {
             workspace_state_path,
             settings_baseline: settings.clone(),
             settings,
+            theme: theme::snapshot(),
             settings_path,
             starship,
             show_settings: false,
@@ -2359,7 +2368,7 @@ impl Render for CobDeckApp {
                 .items_center()
                 .justify_center()
                 .gap_3()
-                .text_color(rgba(theme::muted()))
+                .text_color(rgba(self.theme.muted))
                 .child(if no_workspace {
                     self.tr("No remote folder is open.", "还没有打开远程目录。")
                 } else {
@@ -2372,13 +2381,13 @@ impl Render for CobDeckApp {
                             .px_3()
                             .py_2()
                             .rounded_md()
-                            .bg(rgba(theme::accent_bg()))
+                            .bg(rgba(self.theme.accent_bg))
                             .border_1()
-                            .border_color(rgba(theme::accent_border()))
+                            .border_color(rgba(self.theme.accent_border))
                             .text_sm()
-                            .text_color(rgba(theme::accent()))
+                            .text_color(rgba(self.theme.accent))
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgba(theme::accent_hover())))
+                            .hover(|style| style.bg(rgba(self.theme.accent_hover)))
                             .on_click(cx.listener(|this, _event, window, cx| {
                                 this.open_workspace_modal(window, cx);
                             }))
@@ -2392,7 +2401,7 @@ impl Render for CobDeckApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgba(theme::muted()))
+                .text_color(rgba(self.theme.muted))
                 .child(self.tr(
                     "No session. Press + in the tab bar.",
                     "没有会话。点击标签栏的 + 新建。",
@@ -2472,8 +2481,8 @@ impl Render for CobDeckApp {
             .flex_col()
             .w(px(root_width))
             .h(px(root_height))
-            .bg(rgba(theme::bg()))
-            .text_color(rgba(theme::text()))
+            .bg(rgba(self.theme.bg))
+            .text_color(rgba(self.theme.text))
             .font_family("Segoe UI")
             .capture_key_down(cx.listener(Self::capture_key))
             // The editor resizer drag is tracked on the root: the pointer can
@@ -2636,16 +2645,16 @@ fn rgba(hex: u32) -> Rgba {
     rgb(hex)
 }
 
-fn status_color(status: SessionStatus) -> u32 {
+fn status_color(theme: &theme::ThemeSnapshot, status: SessionStatus) -> u32 {
     match status {
-        SessionStatus::Starting => theme::muted(),
-        SessionStatus::Working => theme::accent(),
-        SessionStatus::Thinking => theme::info(),
-        SessionStatus::Waiting => theme::warn(),
-        SessionStatus::Blocked => theme::danger(),
-        SessionStatus::Idle => theme::muted(),
-        SessionStatus::Exited => theme::faint(),
-        SessionStatus::Error => theme::danger(),
+        SessionStatus::Starting => theme.muted,
+        SessionStatus::Working => theme.accent,
+        SessionStatus::Thinking => theme.info,
+        SessionStatus::Waiting => theme.warn,
+        SessionStatus::Blocked => theme.danger,
+        SessionStatus::Idle => theme.muted,
+        SessionStatus::Exited => theme.faint,
+        SessionStatus::Error => theme.danger,
     }
 }
 
@@ -2690,14 +2699,14 @@ fn git_label_rank(label: &str) -> u8 {
     }
 }
 
-fn git_label_color(label: &str) -> u32 {
+fn git_label_color(theme: &theme::ThemeSnapshot, label: &str) -> u32 {
     match label {
-        "!" | "D" => theme::danger(),
-        "M" | "T" => theme::warn(),
-        "R" | "C" => theme::info(),
-        "A" => theme::accent(),
-        "U" => theme::success_text(),
-        _ => theme::muted(),
+        "!" | "D" => theme.danger,
+        "M" | "T" => theme.warn,
+        "R" | "C" => theme.info,
+        "A" => theme.accent,
+        "U" => theme.success_text,
+        _ => theme.muted,
     }
 }
 
@@ -3165,11 +3174,12 @@ fn parse_hex_color(value: &str) -> Option<u32> {
     u32::from_str_radix(&expanded, 16).ok()
 }
 
-fn field_label_string(text: String) -> impl IntoElement {
-    div().text_xs().text_color(rgba(theme::faint())).child(text)
+fn field_label_string(theme: &theme::ThemeSnapshot, text: String) -> impl IntoElement {
+    div().text_xs().text_color(rgba(theme.faint)).child(text)
 }
 
 fn seg_button(
+    theme: &theme::ThemeSnapshot,
     label: String,
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
@@ -3180,29 +3190,26 @@ fn seg_button(
         .py_1()
         .rounded_md()
         .bg(rgba(if active {
-            theme::accent_bg()
+            theme.accent_bg
         } else {
-            theme::input_bg()
+            theme.input_bg
         }))
         .border_1()
         .border_color(rgba(if active {
-            theme::accent_border()
+            theme.accent_border
         } else {
-            theme::border_soft()
+            theme.border_soft
         }))
         .text_xs()
-        .text_color(rgba(if active {
-            theme::accent()
-        } else {
-            theme::muted()
-        }))
+        .text_color(rgba(if active { theme.accent } else { theme.muted }))
         .cursor_pointer()
-        .hover(|style| style.text_color(rgba(theme::text())))
+        .hover(|style| style.text_color(rgba(theme.text)))
         .on_click(on_click)
         .child(label)
 }
 
 fn stepper_button(
+    theme: &theme::ThemeSnapshot,
     id: &'static str,
     label: &'static str,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
@@ -3212,13 +3219,9 @@ fn stepper_button(
         .px_3()
         .py_1()
         .text_sm()
-        .text_color(rgba(theme::muted()))
+        .text_color(rgba(theme.muted))
         .cursor_pointer()
-        .hover(|style| {
-            style
-                .bg(rgba(theme::hover()))
-                .text_color(rgba(theme::text()))
-        })
+        .hover(|style| style.bg(rgba(theme.hover)).text_color(rgba(theme.text)))
         .on_click(on_click)
         .child(label)
 }

@@ -326,7 +326,7 @@ impl CobDeckApp {
                 rows: 28,
                 label: pane.title.clone(),
                 starship: self.starship_launch(),
-                palette: theme::terminal_palette(),
+                palette: self.theme.terminal(),
                 agents: Some(resolve_registry(
                     &self.settings.agents,
                     &self.settings.disabled_agents,

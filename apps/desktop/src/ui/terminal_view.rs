@@ -26,7 +26,6 @@ const SEARCH_MATCH_LIMIT: usize = 2000;
 /// Minimum spacing between scrollback rescans while output streams.
 const SEARCH_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-use crate::theme;
 use crate::ui::terminal::{Selection, TerminalElement, grid_size, metrics};
 use crate::ui::text_field::TextField;
 
@@ -296,7 +295,7 @@ impl TerminalView {
     }
 
     pub fn palette(&self) -> Palette {
-        theme::terminal_palette()
+        crate::theme::snapshot().terminal()
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1238,6 +1237,7 @@ impl EntityInputHandler for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = crate::theme::snapshot();
         let palette = self.palette();
         let family = terminal_font_family();
         let font: Font = gpui::font(family);
@@ -1281,9 +1281,9 @@ impl Render for TerminalView {
         let search_bounds = self.search_bounds.clone();
         let dragging = self.scrollbar_grab.is_some();
         let thumb_color = if dragging {
-            gpui::rgb(theme::muted())
+            gpui::rgb(theme.muted)
         } else {
-            gpui::rgb(theme::faint())
+            gpui::rgb(theme.faint)
         };
         let scrollbar = (!frame.modes.mouse_reporting() && !frame.modes.alternate_screen)
             .then(|| scrollbar_thumb(frame.history_size, frame.display_offset, frame.rows))
@@ -1341,7 +1341,7 @@ impl Render for TerminalView {
                     .left(px(0.0))
                     .size_full()
                     .border_1()
-                    .border_color(gpui::rgb(theme::accent()))
+                    .border_color(gpui::rgb(theme.accent))
             }))
             .child(
                 canvas(
@@ -1494,15 +1494,15 @@ impl Render for TerminalView {
                             .gap_2()
                             .text_xs()
                             .child(div().flex_1().min_w(px(0.0)).child(field))
-                            .child(div().text_color(gpui::rgb(theme::muted())).child(count))
+                            .child(div().text_color(gpui::rgb(theme.muted)).child(count))
                             .child(
                                 div()
                                     .id("terminal-search-close")
                                     .px_1()
                                     .text_sm()
-                                    .text_color(gpui::rgb(theme::muted()))
+                                    .text_color(gpui::rgb(theme.muted))
                                     .cursor_pointer()
-                                    .hover(|style| style.text_color(gpui::rgb(theme::text())))
+                                    .hover(|style| style.text_color(gpui::rgb(theme.text)))
                                     .on_click(cx.listener(|this, _event, window, cx| {
                                         this.close_search(window, cx);
                                     }))
@@ -1535,8 +1535,8 @@ impl Render for TerminalView {
                         .bottom_2()
                         .p_2()
                         .rounded_md()
-                        .bg(gpui::rgb(theme::danger_bg()))
-                        .text_color(gpui::rgb(theme::danger_text()))
+                        .bg(gpui::rgb(theme.danger_bg))
+                        .text_color(gpui::rgb(theme.danger_text))
                         .text_sm()
                         .child(self.error.clone().unwrap_or_default()),
                 )
@@ -1551,8 +1551,8 @@ impl Render for TerminalView {
                         .p_2()
                         .flex()
                         .justify_center()
-                        .bg(theme::bg_overlay())
-                        .text_color(gpui::rgb(theme::muted()))
+                        .bg(theme.bg_overlay())
+                        .text_color(gpui::rgb(theme.muted))
                         .text_sm()
                         .child(match self.exit {
                             Some(Some(code)) => format!("process exited with code {code}"),

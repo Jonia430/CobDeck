@@ -501,7 +501,7 @@ impl CobDeckApp {
         let handle = Arc::new(terminal);
         // SSH sessions are created by `cob-ssh`, which knows nothing about the
         // UI theme; give the actor the active palette before its first frame.
-        handle.set_palette(theme::terminal_palette());
+        handle.set_palette(self.theme.terminal());
         let title = self.unique_title(handle.label());
         let kind = handle.kind();
         let search_placeholder = self.tr("search…", "搜索…");
@@ -1317,9 +1317,9 @@ impl CobDeckApp {
         let panel = div()
             .w(px(480.0))
             .rounded_lg()
-            .bg(rgba(theme::panel()))
+            .bg(rgba(self.theme.panel))
             .border_1()
-            .border_color(rgba(theme::border_strong()))
+            .border_color(rgba(self.theme.border_strong))
             .p_5()
             .flex()
             .flex_col()
@@ -1328,19 +1328,19 @@ impl CobDeckApp {
                 div()
                     .text_lg()
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgba(theme::text()))
+                    .text_color(rgba(self.theme.text))
                     .child(self.tr("Restoring remote session", "正在恢复远程会话")),
             )
             .child(
                 div()
                     .text_sm()
-                    .text_color(rgba(theme::text_secondary()))
+                    .text_color(rgba(self.theme.text_secondary))
                     .child(label),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .child(self.tr(
                         "Reconnecting with the saved credentials and reopening the last remote workspace.",
                         "正在使用已保存的凭据重新连接，并打开上次的远程工作区。",
@@ -1357,12 +1357,12 @@ impl CobDeckApp {
                             .px_3()
                             .py_2()
                             .rounded_md()
-                            .bg(rgba(theme::input_bg()))
+                            .bg(rgba(self.theme.input_bg))
                             .border_1()
-                            .border_color(rgba(theme::border_soft()))
+                            .border_color(rgba(self.theme.border_soft))
                             .text_sm()
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgba(theme::hover_strong())))
+                            .hover(|style| style.bg(rgba(self.theme.hover_strong)))
                             .on_click(cx.listener(|this, _event, window, cx| {
                                 this.cancel_remote_restore(window, cx);
                             }))
@@ -1379,7 +1379,7 @@ impl CobDeckApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(theme::overlay())
+            .bg(self.theme.overlay())
             .child(panel)
             .into_any_element()
     }
@@ -1404,18 +1404,23 @@ impl CobDeckApp {
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .hover(|style| style.bg(rgba(self.theme.hover)))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.pick_remote_dir(&path, window, cx);
                     }))
-                    .child(div().text_xs().text_color(rgba(theme::accent())).child("▸"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(self.theme.accent))
+                            .child("▸"),
+                    )
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.0))
                             .truncate()
                             .text_sm()
-                            .text_color(rgba(theme::text()))
+                            .text_color(rgba(self.theme.text))
                             .child(name),
                     )
                     .child(
@@ -1423,7 +1428,7 @@ impl CobDeckApp {
                             .max_w(px(300.0))
                             .truncate()
                             .text_xs()
-                            .text_color(rgba(theme::dim()))
+                            .text_color(rgba(self.theme.dim))
                             .child(full),
                     )
                     .into_any_element(),
@@ -1466,9 +1471,9 @@ impl CobDeckApp {
                         .py_1()
                         .text_xs()
                         .text_color(rgba(if self.remote_picker.error.is_some() {
-                            theme::danger_text()
+                            self.theme.danger_text
                         } else {
-                            theme::dim()
+                            self.theme.dim
                         }))
                         .child(status),
                 )
@@ -1512,18 +1517,23 @@ impl CobDeckApp {
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .hover(|style| style.bg(rgba(self.theme.hover)))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.pick_remote_dir(&drill, window, cx);
                     }))
-                    .child(div().text_xs().text_color(rgba(theme::muted())).child("↺"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(self.theme.muted))
+                            .child("↺"),
+                    )
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.0))
                             .truncate()
                             .text_sm()
-                            .text_color(rgba(theme::text_secondary()))
+                            .text_color(rgba(self.theme.text_secondary))
                             .child(path),
                     )
                     .into_any_element(),
@@ -1543,7 +1553,7 @@ impl CobDeckApp {
                 div()
                     .px_2()
                     .text_xs()
-                    .text_color(rgba(theme::faint()))
+                    .text_color(rgba(self.theme.faint))
                     .child(self.tr("RECENT ON THIS HOST", "此主机最近目录")),
             )
             .children(rows)

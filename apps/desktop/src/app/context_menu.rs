@@ -111,11 +111,11 @@ impl CobDeckApp {
     ) -> AnyElement {
         let id = id.into();
         let color = if !enabled {
-            theme::disabled()
+            self.theme.disabled
         } else if danger {
-            theme::danger()
+            self.theme.danger
         } else {
-            theme::text()
+            self.theme.text
         };
         let index = self.context_menu_actions.borrow().len();
         let selected = self.context_menu.as_ref().and_then(|menu| menu.selected) == Some(index);
@@ -134,10 +134,12 @@ impl CobDeckApp {
             .items_center()
             .text_xs()
             .text_color(rgba(color))
-            .when(selected && enabled, |this| this.bg(rgba(theme::selected())))
+            .when(selected && enabled, |this| {
+                this.bg(rgba(self.theme.selected))
+            })
             .when(enabled, |this| {
                 this.cursor_pointer()
-                    .hover(|style| style.bg(rgba(theme::selected())))
+                    .hover(|style| style.bg(rgba(self.theme.selected)))
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -234,7 +236,7 @@ impl CobDeckApp {
                         .mx_2()
                         .my_1()
                         .h(px(1.0))
-                        .bg(rgba(theme::separator()))
+                        .bg(rgba(self.theme.separator))
                         .into_any_element()
                 };
                 for (id, label, scope, enabled) in [
@@ -440,7 +442,7 @@ impl CobDeckApp {
                         .mx_2()
                         .my_1()
                         .h(px(1.0))
-                        .bg(rgba(theme::separator()))
+                        .bg(rgba(self.theme.separator))
                         .into_any_element()
                 };
                 items.push(self.context_item(
@@ -813,9 +815,9 @@ impl CobDeckApp {
             .max_h(px(420.0))
             .py_1()
             .rounded_md()
-            .bg(rgba(theme::panel_alt()))
+            .bg(rgba(self.theme.panel_alt))
             .border_1()
-            .border_color(rgba(theme::border_strong()))
+            .border_color(rgba(self.theme.border_strong))
             .flex()
             .flex_col()
             .overflow_y_scroll()

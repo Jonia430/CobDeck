@@ -15,7 +15,6 @@ use gpui::{
 };
 
 use crate::fonts::TERMINAL_FONT_FAMILY;
-use crate::theme;
 
 /// Previewing a huge file would stall the frame; the text editor truncates at
 /// 5 MB, this keeps the renderer well below that.
@@ -102,11 +101,11 @@ impl PreviewCache {
 }
 
 /// The notice shown instead of a document that is too large to parse.
-pub fn render_too_large() -> AnyElement {
+pub fn render_too_large(theme: &crate::theme::ThemeSnapshot) -> AnyElement {
     div()
         .p_4()
         .text_sm()
-        .text_color(rgba(theme::muted()))
+        .text_color(rgba(theme.muted))
         .child(format!(
             "Preview is disabled for files over {} KB.",
             MAX_PREVIEW_BYTES / 1024
@@ -116,12 +115,16 @@ pub fn render_too_large() -> AnyElement {
 
 /// Render already parsed blocks into a column of elements that wraps at
 /// `width`.
-pub fn render_blocks(blocks: &[Block], width: f32) -> AnyElement {
+pub fn render_blocks(
+    theme: &crate::theme::ThemeSnapshot,
+    blocks: &[Block],
+    width: f32,
+) -> AnyElement {
     if blocks.is_empty() {
         return div()
             .p_4()
             .text_sm()
-            .text_color(rgba(theme::muted()))
+            .text_color(rgba(theme.muted))
             .child("Nothing to preview")
             .into_any_element();
     }
@@ -130,7 +133,7 @@ pub fn render_blocks(blocks: &[Block], width: f32) -> AnyElement {
     // each one a unique, deterministic slot.
     let mut link_id = 0usize;
     for block in blocks {
-        children.push(render_block(block, &mut link_id));
+        children.push(render_block(theme, block, &mut link_id));
     }
     // A definite width is what makes the paragraphs wrap; inside a scroll
     // container a percentage resolves against the content width instead.
@@ -141,32 +144,41 @@ pub fn render_blocks(blocks: &[Block], width: f32) -> AnyElement {
         .p_4()
         .w(px(width))
         .text_sm()
-        .text_color(rgba(theme::text()))
+        .text_color(rgba(theme.text))
         .children(children)
         .into_any_element()
 }
 
-fn render_block(block: &Block, link_id: &mut usize) -> AnyElement {
+fn render_block(
+    theme: &crate::theme::ThemeSnapshot,
+    block: &Block,
+    link_id: &mut usize,
+) -> AnyElement {
     match block {
-        Block::Heading { level, text } => heading(*level, text, link_id),
-        Block::Paragraph(text) => paragraph(text, link_id),
-        Block::Quote(lines) => quote(lines, link_id),
+        Block::Heading { level, text } => heading(theme, *level, text, link_id),
+        Block::Paragraph(text) => paragraph(theme, text, link_id),
+        Block::Quote(lines) => quote(theme, lines, link_id),
         Block::List {
             ordered,
             start,
             items,
-        } => list(*ordered, *start, items, link_id),
-        Block::Code(lines) => code(lines),
+        } => list(theme, *ordered, *start, items, link_id),
+        Block::Code(lines) => code(theme, lines),
         Block::Rule => div()
             .h(px(1.0))
             .w_full()
-            .bg(rgba(theme::border()))
+            .bg(rgba(theme.border))
             .into_any_element(),
-        Block::Table { header, rows } => table(header, rows, link_id),
+        Block::Table { header, rows } => table(theme, header, rows, link_id),
     }
 }
 
-fn heading(level: usize, text: &str, link_id: &mut usize) -> AnyElement {
+fn heading(
+    theme: &crate::theme::ThemeSnapshot,
+    level: usize,
+    text: &str,
+    link_id: &mut usize,
+) -> AnyElement {
     let (size, weight) = match level {
         1 => (26.0, FontWeight::BOLD),
         2 => (21.0, FontWeight::BOLD),
@@ -178,34 +190,34 @@ fn heading(level: usize, text: &str, link_id: &mut usize) -> AnyElement {
     div()
         .text_size(px(size))
         .font_weight(weight)
-        .text_color(rgba(theme::text()))
+        .text_color(rgba(theme.text))
         .when(level <= 2, |this| {
             this.pb_1()
                 .border_b_1()
-                .border_color(rgba(theme::border_soft()))
+                .border_color(rgba(theme.border_soft))
         })
-        .child(styled(plain, &spans, &links, link_id))
+        .child(styled(theme, plain, &spans, &links, link_id))
         .into_any_element()
 }
 
-fn paragraph(text: &str, link_id: &mut usize) -> AnyElement {
+fn paragraph(theme: &crate::theme::ThemeSnapshot, text: &str, link_id: &mut usize) -> AnyElement {
     let (plain, spans, links) = inline(text);
     div()
         .text_sm()
-        .text_color(rgba(theme::text()))
-        .child(styled(plain, &spans, &links, link_id))
+        .text_color(rgba(theme.text))
+        .child(styled(theme, plain, &spans, &links, link_id))
         .into_any_element()
 }
 
-fn quote(lines: &[String], link_id: &mut usize) -> AnyElement {
+fn quote(theme: &crate::theme::ThemeSnapshot, lines: &[String], link_id: &mut usize) -> AnyElement {
     let mut children = Vec::with_capacity(lines.len());
     for line in lines {
         let (plain, spans, links) = inline(line);
         children.push(
             div()
                 .text_sm()
-                .text_color(rgba(theme::text_secondary()))
-                .child(styled(plain, &spans, &links, link_id))
+                .text_color(rgba(theme.text_secondary))
+                .child(styled(theme, plain, &spans, &links, link_id))
                 .into_any_element(),
         );
     }
@@ -216,7 +228,7 @@ fn quote(lines: &[String], link_id: &mut usize) -> AnyElement {
             div()
                 .w(px(3.0))
                 .flex_shrink_0()
-                .bg(rgba(theme::accent_border())),
+                .bg(rgba(theme.accent_border)),
         )
         .child(
             div()
@@ -233,7 +245,13 @@ fn quote(lines: &[String], link_id: &mut usize) -> AnyElement {
         .into_any_element()
 }
 
-fn list(ordered: bool, start: usize, items: &[ListItem], link_id: &mut usize) -> AnyElement {
+fn list(
+    theme: &crate::theme::ThemeSnapshot,
+    ordered: bool,
+    start: usize,
+    items: &[ListItem],
+    link_id: &mut usize,
+) -> AnyElement {
     let mut children = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let marker = if ordered {
@@ -253,7 +271,7 @@ fn list(ordered: bool, start: usize, items: &[ListItem], link_id: &mut usize) ->
                         .w(px(18.0))
                         .flex_shrink_0()
                         .text_sm()
-                        .text_color(rgba(theme::muted()))
+                        .text_color(rgba(theme.muted))
                         .child(marker),
                 )
                 .child(
@@ -261,8 +279,8 @@ fn list(ordered: bool, start: usize, items: &[ListItem], link_id: &mut usize) ->
                         .flex_1()
                         .min_w(px(0.0))
                         .text_sm()
-                        .text_color(rgba(theme::text()))
-                        .child(styled(plain, &spans, &links, link_id)),
+                        .text_color(rgba(theme.text))
+                        .child(styled(theme, plain, &spans, &links, link_id)),
                 )
                 .into_any_element(),
         );
@@ -275,13 +293,13 @@ fn list(ordered: bool, start: usize, items: &[ListItem], link_id: &mut usize) ->
         .into_any_element()
 }
 
-fn code(lines: &[String]) -> AnyElement {
+fn code(theme: &crate::theme::ThemeSnapshot, lines: &[String]) -> AnyElement {
     let mut children = Vec::with_capacity(lines.len());
     for line in lines {
         children.push(
             div()
                 .text_xs()
-                .text_color(rgba(theme::text_secondary()))
+                .text_color(rgba(theme.text_secondary))
                 .child(if line.is_empty() {
                     " ".to_string()
                 } else {
@@ -293,9 +311,9 @@ fn code(lines: &[String]) -> AnyElement {
     div()
         .p_2()
         .rounded_md()
-        .bg(rgba(theme::panel()))
+        .bg(rgba(theme.panel))
         .border_1()
-        .border_color(rgba(theme::border_soft()))
+        .border_color(rgba(theme.border_soft))
         .font_family(TERMINAL_FONT_FAMILY)
         .flex()
         .flex_col()
@@ -314,12 +332,18 @@ fn table_columns(header: &[String], rows: &[Vec<String>]) -> usize {
         .max(1)
 }
 
-fn table(header: &[String], rows: &[Vec<String>], link_id: &mut usize) -> AnyElement {
+fn table(
+    theme: &crate::theme::ThemeSnapshot,
+    header: &[String],
+    rows: &[Vec<String>],
+    link_id: &mut usize,
+) -> AnyElement {
     let columns = table_columns(header, rows);
     let mut children = Vec::new();
-    let mut head = div().flex().bg(rgba(theme::panel()));
+    let mut head = div().flex().bg(rgba(theme.panel));
     for index in 0..columns {
         head = head.child(table_cell(
+            theme,
             header.get(index).map(String::as_str).unwrap_or(""),
             true,
             link_id,
@@ -330,9 +354,10 @@ fn table(header: &[String], rows: &[Vec<String>], link_id: &mut usize) -> AnyEle
         let mut cells = div()
             .flex()
             .border_t_1()
-            .border_color(rgba(theme::border_soft()));
+            .border_color(rgba(theme.border_soft));
         for index in 0..columns {
             cells = cells.child(table_cell(
+                theme,
                 row.get(index).map(String::as_str).unwrap_or(""),
                 false,
                 link_id,
@@ -344,14 +369,19 @@ fn table(header: &[String], rows: &[Vec<String>], link_id: &mut usize) -> AnyEle
         .flex()
         .flex_col()
         .border_1()
-        .border_color(rgba(theme::border_soft()))
+        .border_color(rgba(theme.border_soft))
         .rounded_md()
         .overflow_hidden()
         .children(children)
         .into_any_element()
 }
 
-fn table_cell(text: &str, header: bool, link_id: &mut usize) -> AnyElement {
+fn table_cell(
+    theme: &crate::theme::ThemeSnapshot,
+    text: &str,
+    header: bool,
+    link_id: &mut usize,
+) -> AnyElement {
     let (plain, spans, links) = inline(text);
     div()
         .flex_1()
@@ -361,12 +391,10 @@ fn table_cell(text: &str, header: bool, link_id: &mut usize) -> AnyElement {
         .text_xs()
         .when(header, |this| {
             this.font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgba(theme::text()))
+                .text_color(rgba(theme.text))
         })
-        .when(!header, |this| {
-            this.text_color(rgba(theme::text_secondary()))
-        })
-        .child(styled(plain, &spans, &links, link_id))
+        .when(!header, |this| this.text_color(rgba(theme.text_secondary)))
+        .child(styled(theme, plain, &spans, &links, link_id))
         .into_any_element()
 }
 
@@ -377,6 +405,7 @@ fn table_cell(text: &str, header: bool, link_id: &mut usize) -> AnyElement {
 /// link ranges open in the system browser; `link_id` keeps those hitboxes
 /// stable across frames.
 fn styled(
+    theme: &crate::theme::ThemeSnapshot,
     plain: String,
     spans: &[(Range<usize>, SpanStyle)],
     links: &[(Range<usize>, String)],
@@ -385,7 +414,7 @@ fn styled(
     let text = StyledText::new(plain).with_highlights(
         spans
             .iter()
-            .map(|(range, style)| (range.clone(), highlight(*style))),
+            .map(|(range, style)| (range.clone(), highlight(theme, *style))),
     );
     if links.is_empty() {
         return text.into_any_element();
@@ -403,7 +432,7 @@ fn styled(
         .into_any_element()
 }
 
-fn highlight(style: SpanStyle) -> HighlightStyle {
+fn highlight(theme: &crate::theme::ThemeSnapshot, style: SpanStyle) -> HighlightStyle {
     match style {
         SpanStyle::Bold => HighlightStyle {
             font_weight: Some(FontWeight::BOLD),
@@ -414,22 +443,22 @@ fn highlight(style: SpanStyle) -> HighlightStyle {
             ..Default::default()
         },
         SpanStyle::Code => HighlightStyle {
-            color: Some(rgba(theme::accent())),
-            background_color: Some(rgba(theme::panel_alt())),
+            color: Some(rgba(theme.accent)),
+            background_color: Some(rgba(theme.panel_alt)),
             ..Default::default()
         },
         SpanStyle::Link => HighlightStyle {
-            color: Some(rgba(theme::accent())),
+            color: Some(rgba(theme.accent)),
             underline: Some(UnderlineStyle {
                 thickness: px(1.0),
-                color: Some(rgba(theme::accent())),
+                color: Some(rgba(theme.accent)),
                 wavy: false,
             }),
             ..Default::default()
         },
         // Images are not loaded in the preview; show the alt text instead.
         SpanStyle::Image => HighlightStyle {
-            color: Some(rgba(theme::muted())),
+            color: Some(rgba(theme.muted)),
             font_style: Some(FontStyle::Italic),
             ..Default::default()
         },

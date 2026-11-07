@@ -67,7 +67,7 @@ impl CobDeckApp {
                 .flex()
                 .items_center()
                 .text_xs()
-                .text_color(rgba(theme::faint()))
+                .text_color(rgba(self.theme.faint))
                 .child(self.tr("No changes", "没有更改"))
                 .into_any_element(),
             GitPanelRow::Folder {
@@ -124,9 +124,9 @@ impl CobDeckApp {
             .items_center()
             .gap_1()
             .text_xs()
-            .text_color(rgba(theme::muted()))
+            .text_color(rgba(self.theme.muted))
             .cursor_pointer()
-            .hover(|style| style.bg(rgba(theme::hover())))
+            .hover(|style| style.bg(rgba(self.theme.hover)))
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 this.scm.toggle_section(kind);
                 this.git_rows_revision = this.git_rows_revision.wrapping_add(1);
@@ -144,7 +144,7 @@ impl CobDeckApp {
                         .id(SharedString::from(format!("git-section-action-{id}")))
                         .px_1()
                         .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(theme::text())))
+                        .hover(|style| style.text_color(rgba(self.theme.text)))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             cx.stop_propagation();
                             match kind {
@@ -182,6 +182,7 @@ impl CobDeckApp {
         let display = name.to_string();
         let staged = kind == ScmSectionKind::Staged;
         let section = kind.id();
+        let drag_theme = self.theme.clone();
         let mut row = div()
             .id(SharedString::from(format!("git-{section}-{}", file.path)))
             .pl(px(8.0 + depth as f32 * 14.0))
@@ -191,15 +192,16 @@ impl CobDeckApp {
             .items_center()
             .gap_1()
             .cursor_pointer()
-            .on_drag((*drag).clone(), |drag, _, _, cx| {
+            .on_drag((*drag).clone(), move |drag, _, _, cx| {
                 cx.new(|_| FileDragGhost {
                     label: drag.label.clone(),
+                    theme: drag_theme.clone(),
                 })
             })
             .when(self.scm.is_selected(kind, &file.path), |this| {
-                this.bg(rgba(theme::selected()))
+                this.bg(rgba(self.theme.selected))
             })
-            .hover(|style| style.bg(rgba(theme::hover())))
+            .hover(|style| style.bg(rgba(self.theme.hover)))
             .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
                 let (ctrl, shift) = match event {
                     ClickEvent::Mouse(event) => (
@@ -249,7 +251,7 @@ impl CobDeckApp {
                 div()
                     .w(px(12.0))
                     .text_xs()
-                    .text_color(rgba(git_label_color(&label)))
+                    .text_color(rgba(git_label_color(&self.theme, &label)))
                     .child(label),
             )
             .child(
@@ -257,7 +259,7 @@ impl CobDeckApp {
                     .flex_1()
                     .overflow_hidden()
                     .text_xs()
-                    .text_color(rgba(theme::text()))
+                    .text_color(rgba(self.theme.text))
                     .child(display),
             );
         if staged {
@@ -267,9 +269,9 @@ impl CobDeckApp {
                         .id(SharedString::from(format!("git-unstage-{}", file.path)))
                         .px_1()
                         .text_xs()
-                        .text_color(rgba(theme::muted()))
+                        .text_color(rgba(self.theme.muted))
                         .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(theme::text())))
+                        .hover(|style| style.text_color(rgba(self.theme.text)))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             cx.stop_propagation();
                             this.git_unstage(path.clone(), cx);
@@ -281,9 +283,9 @@ impl CobDeckApp {
                         .id(SharedString::from(format!("git-hunks-{}", file.path)))
                         .px_1()
                         .text_xs()
-                        .text_color(rgba(theme::muted()))
+                        .text_color(rgba(self.theme.muted))
                         .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(theme::text())))
+                        .hover(|style| style.text_color(rgba(self.theme.text)))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             cx.stop_propagation();
                             this.open_hunks(hunk_path.clone(), true, cx);
@@ -298,9 +300,9 @@ impl CobDeckApp {
                         )))
                         .px_1()
                         .text_xs()
-                        .text_color(rgba(theme::muted()))
+                        .text_color(rgba(self.theme.muted))
                         .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(theme::danger())))
+                        .hover(|style| style.text_color(rgba(self.theme.danger)))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             cx.stop_propagation();
                             this.pending_discard = Some(PendingDiscard {
@@ -322,7 +324,7 @@ impl CobDeckApp {
                             .id(SharedString::from(format!("git-ours-{}", file.path)))
                             .px_1()
                             .text_xs()
-                            .text_color(rgba(theme::accent()))
+                            .text_color(rgba(self.theme.accent))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
@@ -339,7 +341,7 @@ impl CobDeckApp {
                             .id(SharedString::from(format!("git-theirs-{}", file.path)))
                             .px_1()
                             .text_xs()
-                            .text_color(rgba(theme::info()))
+                            .text_color(rgba(self.theme.info))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
@@ -360,7 +362,7 @@ impl CobDeckApp {
                     )))
                     .px_1()
                     .text_xs()
-                    .text_color(rgba(theme::accent()))
+                    .text_color(rgba(self.theme.accent))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         cx.stop_propagation();
@@ -380,9 +382,9 @@ impl CobDeckApp {
                             )))
                             .px_1()
                             .text_xs()
-                            .text_color(rgba(theme::muted()))
+                            .text_color(rgba(self.theme.muted))
                             .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(theme::text())))
+                            .hover(|style| style.text_color(rgba(self.theme.text)))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
                                 this.open_hunks(hunk_path.clone(), false, cx);
@@ -397,9 +399,9 @@ impl CobDeckApp {
                             )))
                             .px_1()
                             .text_xs()
-                            .text_color(rgba(theme::muted()))
+                            .text_color(rgba(self.theme.muted))
                             .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(theme::danger())))
+                            .hover(|style| style.text_color(rgba(self.theme.danger)))
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
                                 this.pending_discard = Some(PendingDiscard {
@@ -435,7 +437,7 @@ impl CobDeckApp {
             .items_center()
             .gap_1()
             .cursor_pointer()
-            .hover(|style| style.bg(rgba(theme::hover())))
+            .hover(|style| style.bg(rgba(self.theme.hover)))
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 if !this.git_tree_collapsed.remove(&key_for_click) {
                     this.git_tree_collapsed.insert(key_for_click.clone());
@@ -447,7 +449,7 @@ impl CobDeckApp {
                 div()
                     .w(px(12.0))
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .child(if collapsed { "▸" } else { "▾" }),
             )
             .child(
@@ -455,13 +457,13 @@ impl CobDeckApp {
                     .flex_1()
                     .overflow_hidden()
                     .text_xs()
-                    .text_color(rgba(theme::text_secondary()))
+                    .text_color(rgba(self.theme.text_secondary))
                     .child(display),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgba(theme::faint()))
+                    .text_color(rgba(self.theme.faint))
                     .child(count.to_string()),
             )
             .into_any_element()
@@ -479,11 +481,11 @@ impl CobDeckApp {
                 .child(
                     div()
                         .text_sm()
-                        .text_color(rgba(theme::text()))
+                        .text_color(rgba(self.theme.text))
                         .child(self.tr("Git unavailable", "Git 不可用")),
                 )
                 .child(
-                    div().text_xs().text_color(rgba(theme::muted())).child(
+                    div().text_xs().text_color(rgba(self.theme.muted)).child(
                         self.git_error
                             .clone()
                             .unwrap_or_else(|| "not a git repository".to_string()),
@@ -516,13 +518,13 @@ impl CobDeckApp {
             .items_center()
             .gap_2()
             .border_b_1()
-            .border_color(rgba(theme::border()))
+            .border_color(rgba(self.theme.border))
             .child(
                 div()
                     .id("git-branch")
                     .flex_1()
                     .text_sm()
-                    .text_color(rgba(theme::text()))
+                    .text_color(rgba(self.theme.text))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.show_branches = !this.show_branches;
@@ -534,7 +536,7 @@ impl CobDeckApp {
                 this.child(
                     div()
                         .text_xs()
-                        .text_color(rgba(theme::accent()))
+                        .text_color(rgba(self.theme.accent))
                         .child(format!("↑{ahead}")),
                 )
             })
@@ -542,7 +544,7 @@ impl CobDeckApp {
                 this.child(
                     div()
                         .text_xs()
-                        .text_color(rgba(theme::danger()))
+                        .text_color(rgba(self.theme.danger))
                         .child(format!("↓{behind}")),
                 )
             })
@@ -552,12 +554,12 @@ impl CobDeckApp {
                     .px_1()
                     .text_xs()
                     .text_color(rgba(if tree_view {
-                        theme::accent()
+                        self.theme.accent
                     } else {
-                        theme::muted()
+                        self.theme.muted
                     }))
                     .cursor_pointer()
-                    .hover(|style| style.text_color(rgba(theme::text())))
+                    .hover(|style| style.text_color(rgba(self.theme.text)))
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.git_tree_view = !this.git_tree_view;
                         this.git_rows_revision = this.git_rows_revision.wrapping_add(1);
@@ -576,9 +578,9 @@ impl CobDeckApp {
                     .id("git-actions")
                     .px_1()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .cursor_pointer()
-                    .hover(|style| style.text_color(rgba(theme::text())))
+                    .hover(|style| style.text_color(rgba(self.theme.text)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -599,7 +601,7 @@ impl CobDeckApp {
                     .id("git-refresh")
                     .px_1()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.refresh_git(cx);
@@ -640,44 +642,44 @@ impl CobDeckApp {
                         .gap_2()
                         .text_xs()
                         .cursor_pointer()
-                        .when(is_current, |this| this.bg(rgba(theme::selected())))
-                        .hover(|style| style.bg(rgba(theme::hover())))
+                        .when(is_current, |this| this.bg(rgba(self.theme.selected)))
+                        .hover(|style| style.bg(rgba(self.theme.hover)))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.switch_git_branch(candidate_name.clone(), cx);
                         }))
                         .child(
                             div()
                                 .text_color(rgba(if is_current {
-                                    theme::accent()
+                                    self.theme.accent
                                 } else {
-                                    theme::muted()
+                                    self.theme.muted
                                 }))
                                 .child(if is_current { "●" } else { "○" }),
                         )
                         .child(
                             div()
                                 .flex_1()
-                                .text_color(rgba(theme::text()))
+                                .text_color(rgba(self.theme.text))
                                 .child(candidate.name.clone()),
                         )
                         .when_some(upstream, |this, upstream| {
                             this.child(
                                 div()
-                                    .text_color(rgba(theme::faint()))
+                                    .text_color(rgba(self.theme.faint))
                                     .child(format!("→ {upstream}")),
                             )
                         })
                         .when(ahead > 0, |this| {
                             this.child(
                                 div()
-                                    .text_color(rgba(theme::accent()))
+                                    .text_color(rgba(self.theme.accent))
                                     .child(format!("↑{ahead}")),
                             )
                         })
                         .when(behind > 0, |this| {
                             this.child(
                                 div()
-                                    .text_color(rgba(theme::danger()))
+                                    .text_color(rgba(self.theme.danger))
                                     .child(format!("↓{behind}")),
                             )
                         })
@@ -689,8 +691,8 @@ impl CobDeckApp {
                                         candidate.name
                                     )))
                                     .px_1()
-                                    .text_color(rgba(theme::muted()))
-                                    .hover(|style| style.text_color(rgba(theme::danger())))
+                                    .text_color(rgba(self.theme.muted))
+                                    .hover(|style| style.text_color(rgba(self.theme.danger)))
                                     .on_click(cx.listener(
                                         move |this, event: &ClickEvent, _window, cx| {
                                             cx.stop_propagation();
@@ -713,9 +715,9 @@ impl CobDeckApp {
                     .items_center()
                     .gap_2()
                     .text_xs()
-                    .text_color(rgba(theme::accent()))
+                    .text_color(rgba(self.theme.accent))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .hover(|style| style.bg(rgba(self.theme.hover)))
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.start_new_branch(window, cx);
                     }))
@@ -742,8 +744,8 @@ impl CobDeckApp {
                                         .px_2()
                                         .py_0p5()
                                         .rounded_sm()
-                                        .bg(rgba(theme::accent_bg()))
-                                        .text_color(rgba(theme::accent()))
+                                        .bg(rgba(self.theme.accent_bg))
+                                        .text_color(rgba(self.theme.accent))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _event, _window, cx| {
                                             this.commit_new_branch(cx);
@@ -755,7 +757,7 @@ impl CobDeckApp {
                                         .id("git-branch-cancel")
                                         .px_2()
                                         .py_0p5()
-                                        .text_color(rgba(theme::muted()))
+                                        .text_color(rgba(self.theme.muted))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _event, _window, cx| {
                                             this.branch_input = None;
@@ -766,7 +768,7 @@ impl CobDeckApp {
                                 ),
                         )
                         .when_some(self.branch_error.clone(), |this, error| {
-                            this.child(div().text_color(rgba(theme::danger())).child(error))
+                            this.child(div().text_color(rgba(self.theme.danger)).child(error))
                         })
                         .into_any_element(),
                 );
@@ -921,7 +923,7 @@ impl CobDeckApp {
                     .px_3()
                     .py_2()
                     .text_xs()
-                    .text_color(rgba(theme::faint()))
+                    .text_color(rgba(self.theme.faint))
                     .child(self.tr("No commits", "没有提交"))
                     .into_any_element(),
             );
@@ -940,7 +942,7 @@ impl CobDeckApp {
                         .items_center()
                         .gap_2()
                         .cursor_pointer()
-                        .hover(|style| style.bg(rgba(theme::hover())))
+                        .hover(|style| style.bg(rgba(self.theme.hover)))
                         .on_click(cx.listener(move |this, _event, window, cx| {
                             this.open_commit(hash_for_click.clone(), window, cx);
                         }))
@@ -948,14 +950,14 @@ impl CobDeckApp {
                             div()
                                 .w(px(8.0))
                                 .text_xs()
-                                .text_color(rgba(theme::accent()))
+                                .text_color(rgba(self.theme.accent))
                                 .child("●"),
                         )
                         .child(
                             div()
                                 .w(px(54.0))
                                 .text_xs()
-                                .text_color(rgba(theme::accent()))
+                                .text_color(rgba(self.theme.accent))
                                 .child(hash),
                         )
                         .child(
@@ -963,10 +965,15 @@ impl CobDeckApp {
                                 .flex_1()
                                 .overflow_hidden()
                                 .text_xs()
-                                .text_color(rgba(theme::text()))
+                                .text_color(rgba(self.theme.text))
                                 .child(subject),
                         )
-                        .child(div().text_xs().text_color(rgba(theme::muted())).child(date))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(self.theme.muted))
+                                .child(date),
+                        )
                         .into_any_element(),
                 );
             }
@@ -977,14 +984,14 @@ impl CobDeckApp {
             .px_2()
             .py_1()
             .border_t_1()
-            .border_color(rgba(theme::border()))
+            .border_color(rgba(self.theme.border))
             .flex()
             .items_center()
             .gap_1()
             .text_xs()
-            .text_color(rgba(theme::muted()))
+            .text_color(rgba(self.theme.muted))
             .cursor_pointer()
-            .hover(|style| style.bg(rgba(theme::hover())))
+            .hover(|style| style.bg(rgba(self.theme.hover)))
             .on_click(cx.listener(|this, _event, _window, cx| {
                 this.git_graph_open = !this.git_graph_open;
                 cx.notify();
@@ -998,7 +1005,7 @@ impl CobDeckApp {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgba(theme::faint()))
+                    .text_color(rgba(self.theme.faint))
                     .child(if graph_open {
                         self.tr("collapse", "收起")
                     } else {
@@ -1025,7 +1032,7 @@ impl CobDeckApp {
                     .gap_2()
                     .text_xs()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .hover(|style| style.bg(rgba(self.theme.hover)))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.open_stash(open_commit.clone(), cx);
                     }))
@@ -1033,15 +1040,15 @@ impl CobDeckApp {
                         div()
                             .flex_1()
                             .truncate()
-                            .text_color(rgba(theme::text()))
+                            .text_color(rgba(self.theme.text))
                             .child(name),
                     )
-                    .child(div().text_color(rgba(theme::faint())).child(date))
+                    .child(div().text_color(rgba(self.theme.faint)).child(date))
                     .child(
                         div()
                             .id(SharedString::from(format!("git-stash-apply-{index}")))
                             .px_1()
-                            .text_color(rgba(theme::accent()))
+                            .text_color(rgba(self.theme.accent))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
@@ -1053,7 +1060,7 @@ impl CobDeckApp {
                         div()
                             .id(SharedString::from(format!("git-stash-pop-{index}")))
                             .px_1()
-                            .text_color(rgba(theme::accent()))
+                            .text_color(rgba(self.theme.accent))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
@@ -1065,7 +1072,7 @@ impl CobDeckApp {
                         div()
                             .id(SharedString::from(format!("git-stash-drop-{index}")))
                             .px_1()
-                            .text_color(rgba(theme::danger()))
+                            .text_color(rgba(self.theme.danger))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
@@ -1090,7 +1097,7 @@ impl CobDeckApp {
                 div()
                     .p_2()
                     .border_b_1()
-                    .border_color(rgba(theme::border()))
+                    .border_color(rgba(self.theme.border))
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -1103,7 +1110,7 @@ impl CobDeckApp {
                                 div()
                                     .flex_1()
                                     .text_xs()
-                                    .text_color(rgba(theme::faint()))
+                                    .text_color(rgba(self.theme.faint))
                                     .child(format!(
                                         "{} ({})",
                                         self.tr(
@@ -1121,11 +1128,13 @@ impl CobDeckApp {
                                     .text_xs()
                                     .cursor_pointer()
                                     .text_color(rgba(if self.git_amend {
-                                        theme::accent()
+                                        self.theme.accent
                                     } else {
-                                        theme::muted()
+                                        self.theme.muted
                                     }))
-                                    .when(self.git_amend, |this| this.bg(rgba(theme::accent_bg())))
+                                    .when(self.git_amend, |this| {
+                                        this.bg(rgba(self.theme.accent_bg))
+                                    })
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.git_amend = !this.git_amend;
                                         cx.notify();
@@ -1136,7 +1145,7 @@ impl CobDeckApp {
                                 this.child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgba(theme::muted()))
+                                        .text_color(rgba(self.theme.muted))
                                         .child("sign-off"),
                                 )
                             }),
@@ -1155,9 +1164,9 @@ impl CobDeckApp {
                                     div()
                                         .text_xs()
                                         .text_color(rgba(match validation.severity {
-                                            ValidationSeverity::Error => theme::danger(),
-                                            ValidationSeverity::Warning => theme::warn(),
-                                            ValidationSeverity::Info => theme::muted(),
+                                            ValidationSeverity::Error => self.theme.danger,
+                                            ValidationSeverity::Warning => self.theme.warn,
+                                            ValidationSeverity::Info => self.theme.muted,
                                         }))
                                         .child(validation.message),
                                 )
@@ -1172,8 +1181,8 @@ impl CobDeckApp {
                             .overflow_hidden()
                             .rounded_sm()
                             .border_1()
-                            .border_color(rgba(theme::accent_border_strong()))
-                            .bg(rgba(theme::accent_bg()))
+                            .border_color(rgba(self.theme.accent_border_strong))
+                            .bg(rgba(self.theme.accent_bg))
                             .child(
                                 div()
                                     .id("git-commit")
@@ -1184,9 +1193,9 @@ impl CobDeckApp {
                                     .justify_center()
                                     .gap_1()
                                     .text_xs()
-                                    .text_color(rgba(theme::accent()))
+                                    .text_color(rgba(self.theme.accent))
                                     .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(theme::accent_hover())))
+                                    .hover(|style| style.bg(rgba(self.theme.accent_hover)))
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.git_commit(cx);
                                     }))
@@ -1197,7 +1206,7 @@ impl CobDeckApp {
                                 div()
                                     .w(px(1.0))
                                     .h_full()
-                                    .bg(rgba(theme::accent_border_strong())),
+                                    .bg(rgba(self.theme.accent_border_strong)),
                             )
                             .child(
                                 div()
@@ -1208,9 +1217,9 @@ impl CobDeckApp {
                                     .items_center()
                                     .justify_center()
                                     .text_xs()
-                                    .text_color(rgba(theme::accent()))
+                                    .text_color(rgba(self.theme.accent))
                                     .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(theme::accent_hover())))
+                                    .hover(|style| style.bg(rgba(self.theme.accent_hover)))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -1267,14 +1276,14 @@ impl CobDeckApp {
                         .px_2()
                         .py_1()
                         .border_t_1()
-                        .border_color(rgba(theme::border()))
+                        .border_color(rgba(self.theme.border))
                         .flex()
                         .items_center()
                         .gap_1()
                         .text_xs()
-                        .text_color(rgba(theme::muted()))
+                        .text_color(rgba(self.theme.muted))
                         .cursor_pointer()
-                        .hover(|style| style.bg(rgba(theme::hover())))
+                        .hover(|style| style.bg(rgba(self.theme.hover)))
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.git_stashes_open = !this.git_stashes_open;
                             cx.notify();
@@ -1309,7 +1318,7 @@ impl CobDeckApp {
                         .px_2()
                         .py_1()
                         .text_xs()
-                        .text_color(rgba(theme::danger()))
+                        .text_color(rgba(self.theme.danger))
                         .child(error.clone().unwrap_or_default()),
                 )
             })
@@ -2295,12 +2304,12 @@ impl CobDeckApp {
                     .into_any_element(),
                 div()
                     .text_sm()
-                    .text_color(rgba(theme::danger()))
+                    .text_color(rgba(self.theme.danger))
                     .child(path)
                     .into_any_element(),
                 div()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .child(detail)
                     .into_any_element(),
             ],

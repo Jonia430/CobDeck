@@ -248,8 +248,8 @@ impl CobDeckApp {
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .when(active, |this| this.bg(rgba(theme::selected())))
-                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .when(active, |this| this.bg(rgba(self.theme.selected)))
+                    .hover(|style| style.bg(rgba(self.theme.hover)))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.palette_execute(index, window, cx);
                     }))
@@ -258,9 +258,9 @@ impl CobDeckApp {
                             .w(px(14.0))
                             .text_xs()
                             .text_color(rgba(if active {
-                                theme::accent()
+                                self.theme.accent
                             } else {
-                                theme::muted()
+                                self.theme.muted
                             }))
                             .child(icon),
                     )
@@ -269,7 +269,7 @@ impl CobDeckApp {
                             .max_w(px(280.0))
                             .overflow_hidden()
                             .text_sm()
-                            .text_color(rgba(theme::text()))
+                            .text_color(rgba(self.theme.text))
                             .child(label),
                     )
                     .child(
@@ -277,7 +277,7 @@ impl CobDeckApp {
                             .flex_1()
                             .overflow_hidden()
                             .text_xs()
-                            .text_color(rgba(theme::faint()))
+                            .text_color(rgba(self.theme.faint))
                             .child(detail),
                     )
                     .into_any_element(),
@@ -288,7 +288,7 @@ impl CobDeckApp {
                 div()
                     .p_3()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .child(if self.palette_busy {
                         "searching…"
                     } else {
@@ -303,9 +303,9 @@ impl CobDeckApp {
             .max_h(px(520.0))
             .mt(px(80.0))
             .rounded_lg()
-            .bg(rgba(theme::panel()))
+            .bg(rgba(self.theme.panel))
             .border_1()
-            .border_color(rgba(theme::border_strong()))
+            .border_color(rgba(self.theme.border_strong))
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -324,7 +324,7 @@ impl CobDeckApp {
                     .px_3()
                     .py_1()
                     .text_xs()
-                    .text_color(rgba(theme::danger()))
+                    .text_color(rgba(self.theme.danger))
                     .child(error.clone()),
             );
         }
@@ -333,9 +333,9 @@ impl CobDeckApp {
                 .px_3()
                 .py_2()
                 .border_t_1()
-                .border_color(rgba(theme::border()))
+                .border_color(rgba(self.theme.border))
                 .text_xs()
-                .text_color(rgba(theme::dim()))
+                .text_color(rgba(self.theme.dim))
                 .child(self.tr(
                     "↑↓ select · Enter open · Esc close · ? content search",
                     "↑↓ 选择 · Enter 打开 · Esc 关闭 · ? 搜索内容",
@@ -351,7 +351,7 @@ impl CobDeckApp {
             .flex()
             .items_start()
             .justify_center()
-            .bg(theme::overlay())
+            .bg(self.theme.overlay())
             // Clicking the backdrop dismisses the palette, like VS Code.
             // Clicks inside the panel are stopped there so the panel itself
             // stays open (a click on a row still runs that row's action).

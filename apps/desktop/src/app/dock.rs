@@ -84,7 +84,7 @@ impl CobDeckApp {
                 .h_full()
                 .flex()
                 .flex_col()
-                .bg(rgba(theme::panel()))
+                .bg(rgba(self.theme.panel))
                 .on_drag_move::<DockResizeDrag>(cx.listener(
                     |this, event: &gpui::DragMoveEvent<DockResizeDrag>, window, cx| {
                         let width = f32::from(event.bounds.right() - event.event.position.x);
@@ -102,6 +102,7 @@ impl CobDeckApp {
         let resizer = self
             .show_dock
             .then(|| div().w(px(SPLITTER_WIDTH)).h_full().flex_shrink_0());
+        let drag_theme = self.theme.clone();
         // Painted after the dock panel and extending into it, so the grab
         // area never overlaps the terminal scrollbar on the left.
         let resizer_handle = self.show_dock.then(|| {
@@ -118,7 +119,11 @@ impl CobDeckApp {
                 .w(px(SPLITTER_GRAB_WIDTH))
                 .h_full()
                 .cursor(CursorStyle::ResizeLeftRight)
-                .on_drag(DockResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
+                .on_drag(DockResizeDrag, move |_, _, _, cx| {
+                    cx.new(|_| DragGhost {
+                        theme: drag_theme.clone(),
+                    })
+                })
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|this, _event, _window, cx| {
@@ -140,8 +145,8 @@ impl CobDeckApp {
                         .left_0()
                         .w(px(SPLITTER_WIDTH))
                         .h_full()
-                        .bg(rgba(theme::border_strong()))
-                        .group_hover(group, |style| style.bg(rgba(theme::accent_border()))),
+                        .bg(rgba(self.theme.border_strong))
+                        .group_hover(group, |style| style.bg(rgba(self.theme.accent_border))),
                 )
         });
 
@@ -162,8 +167,8 @@ impl CobDeckApp {
                 .justify_center()
                 .gap_0p5()
                 .cursor_pointer()
-                .when(active, |this| this.bg(rgba(theme::selected())))
-                .hover(|style| style.bg(rgba(theme::hover())))
+                .when(active, |this| this.bg(rgba(self.theme.selected)))
+                .hover(|style| style.bg(rgba(self.theme.hover)))
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     this.toggle_dock_tab(tab, cx);
                 }))
@@ -171,9 +176,9 @@ impl CobDeckApp {
                     div()
                         .text_sm()
                         .text_color(rgba(if active {
-                            theme::accent()
+                            self.theme.accent
                         } else {
-                            theme::muted()
+                            self.theme.muted
                         }))
                         .child(glyph),
                 )
@@ -181,9 +186,9 @@ impl CobDeckApp {
                     div()
                         .text_xs()
                         .text_color(rgba(if active {
-                            theme::text()
+                            self.theme.text
                         } else {
-                            theme::muted()
+                            self.theme.muted
                         }))
                         .child(label),
                 )
@@ -238,9 +243,9 @@ impl CobDeckApp {
                     .items_center()
                     .gap_1()
                     .py_2()
-                    .bg(rgba(theme::panel()))
+                    .bg(rgba(self.theme.panel))
                     .border_l_1()
-                    .border_color(rgba(theme::border()))
+                    .border_color(rgba(self.theme.border))
                     .child(files_button)
                     .child(search_button)
                     .child(git_button)

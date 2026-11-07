@@ -512,7 +512,7 @@ impl CobDeckApp {
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .hover(|style| style.bg(rgba(self.theme.hover)))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.open_recent_entry(entry_for_click.clone(), window, cx);
                     }))
@@ -526,14 +526,14 @@ impl CobDeckApp {
                                 div()
                                     .truncate()
                                     .text_sm()
-                                    .text_color(rgba(theme::text_secondary()))
+                                    .text_color(rgba(self.theme.text_secondary))
                                     .child(title),
                             )
                             .child(
                                 div()
                                     .truncate()
                                     .text_xs()
-                                    .text_color(rgba(theme::dim()))
+                                    .text_color(rgba(self.theme.dim))
                                     .child(detail),
                             ),
                     )
@@ -543,9 +543,9 @@ impl CobDeckApp {
                                 .flex_shrink_0()
                                 .px_1()
                                 .rounded_sm()
-                                .bg(rgba(theme::accent_bg()))
+                                .bg(rgba(self.theme.accent_bg))
                                 .text_xs()
-                                .text_color(rgba(theme::accent()))
+                                .text_color(rgba(self.theme.accent))
                                 .child("SSH"),
                         )
                     })
@@ -556,12 +556,12 @@ impl CobDeckApp {
                             .px_1()
                             .rounded_sm()
                             .text_xs()
-                            .text_color(rgba(theme::dim()))
+                            .text_color(rgba(self.theme.dim))
                             .cursor_pointer()
                             .hover(|style| {
                                 style
-                                    .bg(rgba(theme::hover()))
-                                    .text_color(rgba(theme::text()))
+                                    .bg(rgba(self.theme.hover))
+                                    .text_color(rgba(self.theme.text))
                             })
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 // The row itself opens the entry; forgetting
@@ -579,7 +579,10 @@ impl CobDeckApp {
             .flex()
             .flex_col()
             .gap_1()
-            .child(field_label_string(self.tr("RECENT", "最近打开")))
+            .child(field_label_string(
+                &self.theme,
+                self.tr("RECENT", "最近打开"),
+            ))
             .child(
                 div()
                     .id("workspace-recents")
@@ -625,16 +628,16 @@ impl CobDeckApp {
                 div()
                     .text_sm()
                     .text_color(rgba(if remember {
-                        theme::accent()
+                        self.theme.accent
                     } else {
-                        theme::muted()
+                        self.theme.muted
                     }))
                     .child(if remember { "[x]" } else { "[ ]" }),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .child(remember_label),
             )
             .into_any_element()
@@ -668,7 +671,7 @@ impl CobDeckApp {
         }
         div()
             .text_xs()
-            .text_color(rgba(theme::info()))
+            .text_color(rgba(self.theme.info))
             .child(self.tr(
                 "The encrypted secret saved for this session will be used.",
                 "将使用此会话已加密保存的密码或口令。",

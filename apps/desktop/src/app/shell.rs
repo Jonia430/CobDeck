@@ -15,6 +15,7 @@ impl CobDeckApp {
             let show_terminals = workspace.show_terminals;
             let sessions = if is_active {
                 collect_sidebar_sessions(
+                    &self.theme,
                     &workspace.id,
                     &self.layout,
                     Some(&self.panes),
@@ -24,6 +25,7 @@ impl CobDeckApp {
                 )
             } else if let Some(space) = self.spaces.get(&workspace.id) {
                 collect_sidebar_sessions(
+                    &self.theme,
                     &workspace.id,
                     &space.layout,
                     Some(&space.panes),
@@ -33,6 +35,7 @@ impl CobDeckApp {
                 )
             } else if let Some(stored) = self.stored_layouts.spaces.get(&workspace.id) {
                 collect_sidebar_sessions(
+                    &self.theme,
                     &workspace.id,
                     &stored.layout,
                     None,
@@ -61,8 +64,8 @@ impl CobDeckApp {
                 .items_center()
                 .gap_1()
                 .cursor_pointer()
-                .when(is_active, |this| this.bg(rgba(theme::selected())))
-                .hover(|style| style.bg(rgba(theme::hover())))
+                .when(is_active, |this| this.bg(rgba(self.theme.selected)))
+                .hover(|style| style.bg(rgba(self.theme.hover)))
                 .on_click(cx.listener(move |this, _event, window, cx| {
                     this.switch_workspace(&workspace_id, window, cx);
                 }))
@@ -92,9 +95,9 @@ impl CobDeckApp {
                         .items_center()
                         .justify_center()
                         .text_xs()
-                        .text_color(rgba(theme::muted()))
+                        .text_color(rgba(self.theme.muted))
                         .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(theme::text())))
+                        .hover(|style| style.text_color(rgba(self.theme.text)))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             cx.stop_propagation();
                             toggle_workspace_fold(&mut this.collapsed_workspaces, &toggle_id);
@@ -103,9 +106,9 @@ impl CobDeckApp {
                         .child(if expanded { "▾" } else { "▸" }),
                 )
                 .child(div().size(px(5.0)).rounded_full().bg(if is_active {
-                    rgba(theme::accent())
+                    rgba(self.theme.accent)
                 } else {
-                    rgba(theme::disabled())
+                    rgba(self.theme.disabled)
                 }))
                 .child(
                     div()
@@ -115,9 +118,9 @@ impl CobDeckApp {
                         .truncate()
                         .text_sm()
                         .text_color(if is_active {
-                            rgba(theme::text())
+                            rgba(self.theme.text)
                         } else {
-                            rgba(theme::text_secondary())
+                            rgba(self.theme.text_secondary)
                         })
                         .child(workspace_name),
                 )
@@ -126,7 +129,7 @@ impl CobDeckApp {
                         .px_1()
                         .rounded_sm()
                         .text_xs()
-                        .text_color(rgba(theme::dim()))
+                        .text_color(rgba(self.theme.dim))
                         .child(session_count.to_string()),
                 )
                 .child(
@@ -135,12 +138,12 @@ impl CobDeckApp {
                         .px_1()
                         .rounded_sm()
                         .text_xs()
-                        .text_color(rgba(theme::muted()))
+                        .text_color(rgba(self.theme.muted))
                         .cursor_pointer()
                         .hover(|style| {
                             style
-                                .bg(rgba(theme::danger_bg()))
-                                .text_color(rgba(theme::danger()))
+                                .bg(rgba(self.theme.danger_bg))
+                                .text_color(rgba(self.theme.danger))
                         })
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             cx.stop_propagation();
@@ -164,7 +167,7 @@ impl CobDeckApp {
                     .mr_2()
                     .pl(px(4.0))
                     .border_l_1()
-                    .border_color(rgba(theme::border()))
+                    .border_color(rgba(self.theme.border))
                     .flex()
                     .flex_col();
 
@@ -179,7 +182,7 @@ impl CobDeckApp {
                             .px_2()
                             .py_1()
                             .text_xs()
-                            .text_color(rgba(theme::dim()))
+                            .text_color(rgba(self.theme.dim))
                             .child(empty_label),
                     );
                 } else {
@@ -211,13 +214,17 @@ impl CobDeckApp {
                                 .items_center()
                                 .gap_2()
                                 .cursor_pointer()
-                                .when(active, |this| this.bg(rgba(theme::selected())))
-                                .hover(|style| style.bg(rgba(theme::hover())))
+                                .when(active, |this| this.bg(rgba(self.theme.selected)))
+                                .hover(|style| style.bg(rgba(self.theme.hover)))
                                 .tooltip({
                                     let status_label = self.tr_status(status);
+                                    let tooltip_theme = self.theme.clone();
                                     move |_window, cx| {
-                                        cx.new(|_| TextTooltip {
-                                            lines: vec![status_label.clone()],
+                                        cx.new(|_| {
+                                            TextTooltip::new(
+                                                tooltip_theme.clone(),
+                                                vec![status_label.clone()],
+                                            )
                                         })
                                         .into()
                                     }
@@ -234,7 +241,7 @@ impl CobDeckApp {
                                     div()
                                         .size(px(6.0))
                                         .rounded_full()
-                                        .bg(rgba(status_color(status))),
+                                        .bg(rgba(status_color(&self.theme, status))),
                                 )
                                 .child(
                                     div()
@@ -243,9 +250,9 @@ impl CobDeckApp {
                                         .truncate()
                                         .text_sm()
                                         .text_color(if active {
-                                            rgba(theme::text())
+                                            rgba(self.theme.text)
                                         } else {
-                                            rgba(theme::text_secondary())
+                                            rgba(self.theme.text_secondary)
                                         })
                                         .child(session.title),
                                 )
@@ -267,7 +274,7 @@ impl CobDeckApp {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .bg(rgba(theme::panel()))
+            .bg(rgba(self.theme.panel))
             .on_drag_move::<SidebarResizeDrag>(cx.listener(
                 |this, event: &gpui::DragMoveEvent<SidebarResizeDrag>, _window, cx| {
                     let width = f32::from(event.event.position.x - event.bounds.origin.x);
@@ -286,7 +293,7 @@ impl CobDeckApp {
                         div()
                             .flex_1()
                             .text_xs()
-                            .text_color(rgba(theme::faint()))
+                            .text_color(rgba(self.theme.faint))
                             .child(self.tr("WORKSPACE", "工作区")),
                     )
                     .child(
@@ -295,12 +302,12 @@ impl CobDeckApp {
                             .px_1()
                             .rounded_sm()
                             .text_xs()
-                            .text_color(rgba(theme::muted()))
+                            .text_color(rgba(self.theme.muted))
                             .cursor_pointer()
                             .hover(|style| {
                                 style
-                                    .bg(rgba(theme::hover()))
-                                    .text_color(rgba(theme::text()))
+                                    .bg(rgba(self.theme.hover))
+                                    .text_color(rgba(self.theme.text))
                             })
                             .on_click(cx.listener(|this, _event, window, cx| {
                                 this.open_workspace_modal(window, cx);
@@ -324,7 +331,7 @@ impl CobDeckApp {
                                 .px_5()
                                 .py_1()
                                 .text_xs()
-                                .text_color(rgba(theme::dim()))
+                                .text_color(rgba(self.theme.dim))
                                 .child(self.tr("no workspace", "没有工作区")),
                         )
                     }),
@@ -336,9 +343,9 @@ impl CobDeckApp {
                         .mb_2()
                         .p_2()
                         .rounded_md()
-                        .bg(rgba(theme::danger_bg()))
+                        .bg(rgba(self.theme.danger_bg))
                         .text_xs()
-                        .text_color(rgba(theme::danger_text()))
+                        .text_color(rgba(self.theme.danger_text))
                         .child(self.error.clone().unwrap_or_default()),
                 )
             })
@@ -346,6 +353,7 @@ impl CobDeckApp {
 
     pub(super) fn sidebar_gutter(&self, cx: &mut Context<Self>) -> AnyElement {
         let group = SharedString::from("sidebar-splitter");
+        let drag_theme = self.theme.clone();
         div()
             .relative()
             .w(px(SPLITTER_WIDTH))
@@ -364,7 +372,11 @@ impl CobDeckApp {
                     .w(px(SPLITTER_GRAB_WIDTH))
                     .h_full()
                     .cursor(CursorStyle::ResizeLeftRight)
-                    .on_drag(SidebarResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
+                    .on_drag(SidebarResizeDrag, move |_, _, _, cx| {
+                        cx.new(|_| DragGhost {
+                            theme: drag_theme.clone(),
+                        })
+                    })
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, _event, _window, cx| {
@@ -386,8 +398,8 @@ impl CobDeckApp {
                             .right_0()
                             .w(px(SPLITTER_WIDTH))
                             .h_full()
-                            .bg(rgba(theme::border_strong()))
-                            .group_hover(group, |style| style.bg(rgba(theme::accent_border()))),
+                            .bg(rgba(self.theme.border_strong))
+                            .group_hover(group, |style| style.bg(rgba(self.theme.accent_border))),
                     ),
             )
             .into_any_element()
@@ -423,10 +435,10 @@ impl CobDeckApp {
                     .items_center()
                     .gap_2()
                     .border_r_1()
-                    .border_color(rgba(theme::border()))
+                    .border_color(rgba(self.theme.border))
                     .cursor_pointer()
-                    .when(is_active, |this| this.bg(rgba(theme::panel_alt())))
-                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .when(is_active, |this| this.bg(rgba(self.theme.panel_alt)))
+                    .hover(|style| style.bg(rgba(self.theme.hover)))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -458,17 +470,17 @@ impl CobDeckApp {
                         }
                     }))
                     .child(div().size(px(6.0)).rounded_full().bg(if exited {
-                        rgba(theme::danger())
+                        rgba(self.theme.danger)
                     } else {
-                        rgba(theme::accent())
+                        rgba(self.theme.accent)
                     }))
                     .child(
                         div()
                             .text_sm()
                             .text_color(if is_active {
-                                rgba(theme::text())
+                                rgba(self.theme.text)
                             } else {
-                                rgba(theme::muted())
+                                rgba(self.theme.muted)
                             })
                             .child(title_for_label),
                     )
@@ -477,7 +489,7 @@ impl CobDeckApp {
                             div()
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(rgba(theme::accent()))
+                                .text_color(rgba(self.theme.accent))
                                 .child("Z"),
                         )
                     })
@@ -487,11 +499,11 @@ impl CobDeckApp {
                             .px_1()
                             .rounded_sm()
                             .text_xs()
-                            .text_color(rgba(theme::muted()))
+                            .text_color(rgba(self.theme.muted))
                             .hover(|style| {
                                 style
-                                    .text_color(rgba(theme::text()))
-                                    .bg(rgba(theme::hover_strong()))
+                                    .text_color(rgba(self.theme.text))
+                                    .bg(rgba(self.theme.hover_strong))
                             })
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -506,9 +518,9 @@ impl CobDeckApp {
             .h(px(38.0))
             .flex()
             .items_center()
-            .bg(rgba(theme::panel()))
+            .bg(rgba(self.theme.panel))
             .border_b_1()
-            .border_color(rgba(theme::border()))
+            .border_color(rgba(self.theme.border))
             .children(tabs)
             .child(
                 div()
@@ -517,12 +529,12 @@ impl CobDeckApp {
                     .h_full()
                     .flex()
                     .items_center()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .cursor_pointer()
                     .hover(|style| {
                         style
-                            .bg(rgba(theme::hover()))
-                            .text_color(rgba(theme::text()))
+                            .bg(rgba(self.theme.hover))
+                            .text_color(rgba(self.theme.text))
                     })
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.open_new_tab_dialog(window, cx);
@@ -570,6 +582,7 @@ impl CobDeckApp {
                 let first_el = self.render_node(tab_id, first, window, cx);
                 let second_el = self.render_node(tab_id, second, window, cx);
                 let entity = cx.entity();
+                let drag_theme = self.theme.clone();
                 let drag = SplitDrag {
                     tab_id: tab_id.to_string(),
                     split_id: split_id.clone(),
@@ -631,7 +644,9 @@ impl CobDeckApp {
                             let _ = hold_entity.update(cx, |this, cx| {
                                 this.begin_split_drag(cx);
                             });
-                            cx.new(|_| DragGhost)
+                            cx.new(|_| DragGhost {
+                                theme: drag_theme.clone(),
+                            })
                         }
                     });
                 let container = match direction {
@@ -666,9 +681,9 @@ impl CobDeckApp {
                                         .left_0()
                                         .w(px(SPLITTER_WIDTH))
                                         .h_full()
-                                        .bg(rgba(theme::border_strong()))
+                                        .bg(rgba(self.theme.border_strong))
                                         .group_hover(group_name, |style| {
-                                            style.bg(rgba(theme::accent_border()))
+                                            style.bg(rgba(self.theme.accent_border))
                                         }),
                                 ),
                         ),
@@ -702,9 +717,9 @@ impl CobDeckApp {
                                         .left_0()
                                         .w_full()
                                         .h(px(SPLITTER_WIDTH))
-                                        .bg(rgba(theme::border_strong()))
+                                        .bg(rgba(self.theme.border_strong))
                                         .group_hover(group_name, |style| {
-                                            style.bg(rgba(theme::accent_border()))
+                                            style.bg(rgba(self.theme.accent_border))
                                         }),
                                 ),
                         ),
@@ -760,13 +775,13 @@ impl CobDeckApp {
                             .px_2()
                             .flex()
                             .items_center()
-                            .bg(rgba(theme::tab_active_bg()))
+                            .bg(rgba(self.theme.tab_active_bg))
                             .border_b_1()
-                            .border_color(rgba(theme::border()))
+                            .border_color(rgba(self.theme.border))
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgba(theme::muted()))
+                                    .text_color(rgba(self.theme.muted))
                                     .child(message.clone()),
                             ),
                     )
@@ -779,7 +794,7 @@ impl CobDeckApp {
                             .items_center()
                             .justify_center()
                             .text_xs()
-                            .text_color(rgba(theme::muted()))
+                            .text_color(rgba(self.theme.muted))
                             .child(message),
                     )
                     .into_any_element();
@@ -790,7 +805,7 @@ impl CobDeckApp {
                 .items_center()
                 .justify_center()
                 .text_xs()
-                .text_color(rgba(theme::muted()))
+                .text_color(rgba(self.theme.muted))
                 .child(self.tr("pane unavailable", "窗格不可用"))
                 .into_any_element();
         };
@@ -811,11 +826,11 @@ impl CobDeckApp {
         // A single-pane tab is already full-area, so the button is inert.
         let can_zoom = self.layout.tab(tab_id).is_some_and(|tab| tab.can_zoom());
         let zoom_color = if zoomed {
-            theme::accent()
+            self.theme.accent
         } else if can_zoom {
-            theme::muted()
+            self.theme.muted
         } else {
-            theme::border_strong()
+            self.theme.border_strong
         };
         // The header stays a shell label: agent names/status live in the
         // sidebar, and the host is already in the status bar. A user rename
@@ -840,6 +855,7 @@ impl CobDeckApp {
         };
         let drag_ghost_hint =
             SharedString::from(self.tr("Drop it on another pane", "拖到另一个窗格上"));
+        let drag_theme = self.theme.clone();
         let drag_entity = cx.entity().downgrade();
 
         let header = div()
@@ -850,17 +866,17 @@ impl CobDeckApp {
             .items_center()
             .gap_2()
             .bg(rgba(if is_drag_target {
-                theme::accent_bg()
+                self.theme.accent_bg
             } else if active {
-                theme::tab_active_bg()
+                self.theme.tab_active_bg
             } else {
-                theme::tab_inactive_bg()
+                self.theme.tab_inactive_bg
             }))
             .border_b_1()
             .border_color(rgba(if is_drag_target {
-                theme::accent_border()
+                self.theme.accent_border
             } else {
-                theme::border()
+                self.theme.border
             }))
             // No pointer cursor on the header itself: it would be painted
             // after the children and override the drag handle's grab cursor
@@ -907,9 +923,9 @@ impl CobDeckApp {
                     .text_xs()
                     .cursor_pointer()
                     .text_color(rgba(if active {
-                        theme::text()
+                        self.theme.text
                     } else {
-                        theme::muted()
+                        self.theme.muted
                     }))
                     .child(title_for_label),
             )
@@ -931,7 +947,11 @@ impl CobDeckApp {
                             drag_entity.update(cx, |this, cx| this.set_pane_drag_target(None, cx));
                         let label = drag.label.clone();
                         let hint = drag_ghost_hint.clone();
-                        cx.new(|_| PaneDragGhost { label, hint })
+                        cx.new(|_| PaneDragGhost {
+                            label,
+                            hint,
+                            theme: drag_theme.clone(),
+                        })
                     }),
             )
             .child(
@@ -960,7 +980,7 @@ impl CobDeckApp {
                     })
                     .when(can_zoom, |this| this.cursor_pointer())
                     .when(can_zoom, |this| {
-                        this.hover(|style| style.bg(rgba(theme::hover_strong())))
+                        this.hover(|style| style.bg(rgba(self.theme.hover_strong)))
                     })
                     .on_click(cx.listener({
                         let tab_id = tab_id.to_string();
@@ -980,11 +1000,11 @@ impl CobDeckApp {
                     .px_1()
                     .rounded_sm()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .hover(|style| {
                         style
-                            .bg(rgba(theme::hover_strong()))
-                            .text_color(rgba(theme::text()))
+                            .bg(rgba(self.theme.hover_strong))
+                            .text_color(rgba(self.theme.text))
                     })
                     .cursor_pointer()
                     .on_click(cx.listener({
@@ -1008,11 +1028,11 @@ impl CobDeckApp {
                     .px_1()
                     .rounded_sm()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .hover(|style| {
                         style
-                            .bg(rgba(theme::hover_strong()))
-                            .text_color(rgba(theme::text()))
+                            .bg(rgba(self.theme.hover_strong))
+                            .text_color(rgba(self.theme.text))
                     })
                     .cursor_pointer()
                     .on_click(cx.listener({
@@ -1036,11 +1056,11 @@ impl CobDeckApp {
                     .px_1()
                     .rounded_sm()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .hover(|style| {
                         style
-                            .bg(rgba(theme::hover_strong()))
-                            .text_color(rgba(theme::text()))
+                            .bg(rgba(self.theme.hover_strong))
+                            .text_color(rgba(self.theme.text))
                     })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -1120,11 +1140,11 @@ impl CobDeckApp {
                                 .px_3()
                                 .py_1()
                                 .rounded_md()
-                                .bg(rgba(theme::panel_alt()))
+                                .bg(rgba(self.theme.panel_alt))
                                 .border_1()
-                                .border_color(rgba(theme::accent_border()))
+                                .border_color(rgba(self.theme.accent_border))
                                 .text_xs()
-                                .text_color(rgba(theme::text()))
+                                .text_color(rgba(self.theme.text))
                                 .child(swap_hint),
                         ),
                 )
@@ -1206,11 +1226,11 @@ impl CobDeckApp {
             .flex()
             .items_center()
             .gap_3()
-            .bg(rgba(theme::panel()))
+            .bg(rgba(self.theme.panel))
             .border_t_1()
-            .border_color(rgba(theme::border()))
+            .border_color(rgba(self.theme.border))
             .text_xs()
-            .text_color(rgba(theme::muted()))
+            .text_color(rgba(self.theme.muted))
             .child(
                 div()
                     .flex()
@@ -1225,19 +1245,22 @@ impl CobDeckApp {
                             .items_center()
                             .justify_center()
                             .rounded_sm()
-                            .text_color(rgba(theme::muted()))
+                            .text_color(rgba(self.theme.muted))
                             .cursor_pointer()
                             .hover(|style| {
                                 style
-                                    .bg(rgba(theme::hover()))
-                                    .text_color(rgba(theme::text()))
+                                    .bg(rgba(self.theme.hover))
+                                    .text_color(rgba(self.theme.text))
                             })
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.open_settings(cx);
                             }))
-                            .tooltip(move |_window, cx| {
-                                let lines = settings_tooltip.clone();
-                                cx.new(|_| TextTooltip { lines }).into()
+                            .tooltip({
+                                let theme = self.theme.clone();
+                                move |_window, cx| {
+                                    let lines = settings_tooltip.clone();
+                                    cx.new(|_| TextTooltip::new(theme.clone(), lines)).into()
+                                }
                             })
                             .child("⚙"),
                     )
@@ -1246,7 +1269,7 @@ impl CobDeckApp {
                             .w(px(1.0))
                             .h(px(13.0))
                             .mx_1()
-                            .bg(rgba(theme::border())),
+                            .bg(rgba(self.theme.border)),
                     )
                     .child(
                         div()
@@ -1258,16 +1281,16 @@ impl CobDeckApp {
                             .items_center()
                             .gap_1()
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgba(theme::hover())))
+                            .hover(|style| style.bg(rgba(self.theme.hover)))
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.open_ssh_picker(cx);
                             }))
                             .child(
                                 div()
                                     .text_color(rgba(if ssh_label.is_some() {
-                                        theme::accent()
+                                        self.theme.accent
                                     } else {
-                                        theme::muted()
+                                        self.theme.muted
                                     }))
                                     .child("⇄"),
                             )
@@ -1276,9 +1299,9 @@ impl CobDeckApp {
                                     .max_w(px(190.0))
                                     .overflow_hidden()
                                     .text_color(rgba(if ssh_label.is_some() {
-                                        theme::text()
+                                        self.theme.text
                                     } else {
-                                        theme::muted()
+                                        self.theme.muted
                                     }))
                                     .child(ssh_label.unwrap_or_else(|| "SSH".to_string())),
                             ),
@@ -1290,13 +1313,13 @@ impl CobDeckApp {
             .when(self.prefix_active, |this| {
                 this.child(
                     div()
-                        .text_color(rgba(theme::accent()))
+                        .text_color(rgba(self.theme.accent))
                         .child("PREFIX  % split · \" split down · x close · c tab"),
                 )
             })
             .child(
                 div()
-                    .text_color(rgba(theme::dim()))
+                    .text_color(rgba(self.theme.dim))
                     .child(format!("v{} · gpui", cob_brand::VERSION)),
             )
     }
@@ -1322,16 +1345,16 @@ impl CobDeckApp {
             .rounded_md()
             .text_sm()
             .text_color(rgba(if enabled {
-                theme::text_secondary()
+                self.theme.text_secondary
             } else {
-                theme::disabled()
+                self.theme.disabled
             }))
             .when(enabled, |this| {
                 this.cursor_pointer()
                     .hover(|style| {
                         style
-                            .bg(rgba(theme::hover_strong()))
-                            .text_color(rgba(theme::text()))
+                            .bg(rgba(self.theme.hover_strong))
+                            .text_color(rgba(self.theme.text))
                     })
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         if forward {
@@ -1361,18 +1384,18 @@ impl CobDeckApp {
                 .justify_center()
                 .text_sm()
                 .text_color(rgba(if danger {
-                    theme::muted()
+                    self.theme.muted
                 } else {
-                    theme::text_secondary()
+                    self.theme.text_secondary
                 }))
                 .cursor_pointer()
                 .hover(move |style| {
                     if danger {
                         style
-                            .bg(rgba(theme::danger_bg()))
-                            .text_color(rgba(theme::danger()))
+                            .bg(rgba(self.theme.danger_bg))
+                            .text_color(rgba(self.theme.danger))
                     } else {
-                        style.bg(rgba(theme::hover_strong()))
+                        style.bg(rgba(self.theme.hover_strong))
                     }
                 })
                 .window_control_area(area)
@@ -1397,9 +1420,9 @@ impl CobDeckApp {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .bg(rgba(theme::panel()))
+            .bg(rgba(self.theme.panel))
             .border_b_1()
-            .border_color(rgba(theme::border()))
+            .border_color(rgba(self.theme.border))
             .child(
                 div()
                     .id("titlebar-drag")
@@ -1416,7 +1439,7 @@ impl CobDeckApp {
                         div()
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgba(theme::text()))
+                            .text_color(rgba(self.theme.text))
                             .child(cob_brand::NAME),
                     ),
             )

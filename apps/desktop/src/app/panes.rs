@@ -286,7 +286,7 @@ impl CobDeckApp {
         let program = config.program.clone();
         let args = config.args.clone();
         let cwd = config.cwd.clone();
-        config.palette = theme::terminal_palette();
+        config.palette = self.theme.terminal();
         let handle = Arc::new(spawn_local(config).map_err(|error| format!("{error:#}"))?);
         let pane_id = self.install_local_pane(cx, handle, cwd, program, args);
         if let Some(pane) = self.panes.get(&pane_id) {
@@ -368,7 +368,7 @@ impl CobDeckApp {
             .or_else(|| pane.cwd.clone())
             .or_else(|| self.shell_cwd(None));
         let mut config = self.local_session_config(cwd);
-        config.palette = theme::terminal_palette();
+        config.palette = self.theme.terminal();
         let program = config.program.clone();
         let args = config.args.clone();
         let spawn_cwd = config.cwd.clone();

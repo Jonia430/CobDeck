@@ -128,7 +128,12 @@ pub struct SyntaxColors {
 }
 
 /// A fully resolved theme: every colour and metric a renderer needs.
-#[derive(Clone, Debug)]
+///
+/// `PartialEq` lets the render layer keep the current snapshot when the same
+/// theme is applied again (a settings page opening, a reload with unchanged
+/// files), so applying an unchanged theme does not bump the revision and
+/// invalidate caches.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ThemeData {
     pub id: ThemeId,
     pub name: String,

@@ -7,8 +7,6 @@ use std::ops::Range;
 
 use gpui::{HighlightStyle, Hsla, rgb};
 
-use crate::theme;
-
 /// A guard so a search for an empty-ish string in a huge file cannot build an
 /// unbounded match list.
 pub const MAX_FIND_MATCHES: usize = 10_000;
@@ -172,16 +170,16 @@ fn next_boundary(text: &str, mut offset: usize) -> usize {
 
 /// Background for a match: the selected one is accented, the rest are a plain
 /// highlight.
-pub fn highlight(current: bool) -> HighlightStyle {
+pub fn highlight(theme: &crate::theme::ThemeSnapshot, current: bool) -> HighlightStyle {
     if current {
         HighlightStyle {
-            background_color: Some(color(theme::accent_bg())),
-            color: Some(color(theme::accent_border_strong())),
+            background_color: Some(color(theme.accent_bg)),
+            color: Some(color(theme.accent_border_strong)),
             ..Default::default()
         }
     } else {
         HighlightStyle {
-            background_color: Some(color(theme::selected())),
+            background_color: Some(color(theme.selected)),
             ..Default::default()
         }
     }
@@ -314,7 +312,7 @@ mod tests {
 
     #[test]
     fn clipping_rebases_ranges() {
-        let style = highlight(false);
+        let style = highlight(&crate::theme::snapshot(), false);
         let highlights = vec![(0..4, style), (6..9, style), (20..22, style)];
         assert_eq!(clip(&highlights, 5, 10), vec![(1..4, style)]);
         assert_eq!(clip(&highlights, 0, 10), vec![(0..4, style), (6..9, style)]);

@@ -44,7 +44,12 @@ fn diff_span_text(
         .into_any_element()
 }
 
-fn diff_cursor_text(text: &str, column: usize, color: u32) -> AnyElement {
+fn diff_cursor_text(
+    theme: &theme::ThemeSnapshot,
+    text: &str,
+    column: usize,
+    color: u32,
+) -> AnyElement {
     let caret = text
         .char_indices()
         .nth(column)
@@ -61,13 +66,13 @@ fn diff_cursor_text(text: &str, column: usize, color: u32) -> AnyElement {
                 .w(px(2.0))
                 .h(px(15.0))
                 .flex_shrink_0()
-                .bg(rgba(theme::accent())),
+                .bg(rgba(theme.accent)),
         )
         .child(text[caret..].to_string())
         .into_any_element()
 }
 
-fn diff_gutter(line: Option<usize>, changed: bool) -> AnyElement {
+fn diff_gutter(theme: &theme::ThemeSnapshot, line: Option<usize>, changed: bool) -> AnyElement {
     div()
         .w(px(38.0))
         .flex_shrink_0()
@@ -75,9 +80,9 @@ fn diff_gutter(line: Option<usize>, changed: bool) -> AnyElement {
         .text_right()
         .text_xs()
         .text_color(rgba(if changed {
-            theme::text_secondary()
+            theme.text_secondary
         } else {
-            theme::dim()
+            theme.dim
         }))
         .child(line.map(|line| line.to_string()).unwrap_or_default())
         .into_any_element()
@@ -96,6 +101,7 @@ fn diff_cell_text(text: Option<&String>, color: u32) -> AnyElement {
 }
 
 fn diff_context_row(
+    theme: &theme::ThemeSnapshot,
     old_line: usize,
     new_line: usize,
     old_text: Option<&String>,
@@ -113,8 +119,8 @@ fn diff_context_row(
                 .min_w(px(0.0))
                 .h_full()
                 .overflow_hidden()
-                .child(diff_gutter(Some(old_line), false))
-                .child(diff_cell_text(old_text, theme::text_secondary())),
+                .child(diff_gutter(theme, Some(old_line), false))
+                .child(diff_cell_text(old_text, theme.text_secondary)),
         )
         .child(
             div()
@@ -124,7 +130,7 @@ fn diff_context_row(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().w(px(1.0)).h_full().bg(rgba(theme::border_soft()))),
+                .child(div().w(px(1.0)).h_full().bg(rgba(theme.border_soft))),
         )
         .child(
             div()
@@ -133,8 +139,8 @@ fn diff_context_row(
                 .min_w(px(0.0))
                 .h_full()
                 .overflow_hidden()
-                .child(diff_gutter(Some(new_line), false))
-                .child(diff_cell_text(new_text, theme::text_secondary())),
+                .child(diff_gutter(theme, Some(new_line), false))
+                .child(diff_cell_text(new_text, theme.text_secondary)),
         )
         .into_any_element()
 }
@@ -1289,7 +1295,7 @@ impl CobDeckApp {
             .min_w(px(0.0))
             .overflow_hidden()
             .border_b_1()
-            .border_color(rgba(theme::border()))
+            .border_color(rgba(self.theme.border))
             .child(
                 div()
                     .px_2()
@@ -1308,14 +1314,14 @@ impl CobDeckApp {
                                 div()
                                     .whitespace_nowrap()
                                     .text_sm()
-                                    .text_color(rgba(theme::text()))
+                                    .text_color(rgba(self.theme.text))
                                     .child(diff.path.clone()),
                             )
                             .child(
                                 div()
                                     .whitespace_nowrap()
                                     .text_xs()
-                                    .text_color(rgba(theme::muted()))
+                                    .text_color(rgba(self.theme.muted))
                                     .child(format!("{old_label} → {new_label} · {stats}")),
                             ),
                     )
@@ -1323,7 +1329,7 @@ impl CobDeckApp {
                         this.child(
                             div()
                                 .text_xs()
-                                .text_color(rgba(theme::accent()))
+                                .text_color(rgba(self.theme.accent))
                                 .child(busy_label.clone().unwrap_or_default()),
                         )
                     })
@@ -1339,12 +1345,12 @@ impl CobDeckApp {
                                         .px_1()
                                         .rounded_sm()
                                         .text_xs()
-                                        .text_color(rgba(theme::muted()))
+                                        .text_color(rgba(self.theme.muted))
                                         .cursor_pointer()
                                         .hover(|style| {
                                             style
-                                                .bg(rgba(theme::hover()))
-                                                .text_color(rgba(theme::text()))
+                                                .bg(rgba(self.theme.hover))
+                                                .text_color(rgba(self.theme.text))
                                         })
                                         .on_click(cx.listener(|this, _event, _window, cx| {
                                             this.diff_nav(-1, cx);
@@ -1356,7 +1362,7 @@ impl CobDeckApp {
                                         .w(px(52.0))
                                         .text_center()
                                         .text_xs()
-                                        .text_color(rgba(theme::text_secondary()))
+                                        .text_color(rgba(self.theme.text_secondary))
                                         .child(format!("{current} / {total}")),
                                 )
                                 .child(
@@ -1365,12 +1371,12 @@ impl CobDeckApp {
                                         .px_1()
                                         .rounded_sm()
                                         .text_xs()
-                                        .text_color(rgba(theme::muted()))
+                                        .text_color(rgba(self.theme.muted))
                                         .cursor_pointer()
                                         .hover(|style| {
                                             style
-                                                .bg(rgba(theme::hover()))
-                                                .text_color(rgba(theme::text()))
+                                                .bg(rgba(self.theme.hover))
+                                                .text_color(rgba(self.theme.text))
                                         })
                                         .on_click(cx.listener(|this, _event, _window, cx| {
                                             this.diff_nav(1, cx);
@@ -1390,9 +1396,9 @@ impl CobDeckApp {
                                     .px_1()
                                     .rounded_sm()
                                     .text_xs()
-                                    .text_color(rgba(theme::accent()))
+                                    .text_color(rgba(self.theme.accent))
                                     .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(theme::accent_bg())))
+                                    .hover(|style| style.bg(rgba(self.theme.accent_bg)))
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.diff_undo_revert(cx);
                                     }))
@@ -1407,9 +1413,9 @@ impl CobDeckApp {
                             .py_1()
                             .rounded_sm()
                             .text_xs()
-                            .text_color(rgba(theme::accent()))
+                            .text_color(rgba(self.theme.accent))
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgba(theme::accent_bg())))
+                            .hover(|style| style.bg(rgba(self.theme.accent_bg)))
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.editor_fullscreen = !this.editor_fullscreen;
                                 this.focus_editor_pending = true;
@@ -1426,9 +1432,9 @@ impl CobDeckApp {
                             .id("diff-close")
                             .px_1()
                             .text_xs()
-                            .text_color(rgba(theme::muted()))
+                            .text_color(rgba(self.theme.muted))
                             .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(theme::text())))
+                            .hover(|style| style.text_color(rgba(self.theme.text)))
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.close_open_file(cx);
                             }))
@@ -1443,20 +1449,20 @@ impl CobDeckApp {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .bg(rgba(theme::danger_bg()))
+                        .bg(rgba(self.theme.danger_bg))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .text_xs()
-                                .text_color(rgba(theme::danger_text()))
+                                .text_color(rgba(self.theme.danger_text))
                                 .child(error.clone().unwrap_or_default()),
                         )
                         .child(
                             div()
                                 .id("diff-reload")
                                 .text_xs()
-                                .text_color(rgba(theme::accent()))
+                                .text_color(rgba(self.theme.accent))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.diff_reload_active(cx);
@@ -1471,8 +1477,8 @@ impl CobDeckApp {
                         .px_2()
                         .py_1()
                         .text_xs()
-                        .text_color(rgba(theme::danger_text()))
-                        .bg(rgba(theme::danger_bg()))
+                        .text_color(rgba(self.theme.danger_text))
+                        .bg(rgba(self.theme.danger_bg))
                         .child(file.error.clone().unwrap_or_default()),
                 )
             })
@@ -1482,8 +1488,8 @@ impl CobDeckApp {
                         .px_2()
                         .py_1()
                         .text_xs()
-                        .text_color(rgba(theme::warn()))
-                        .bg(rgba(theme::warn_bg()))
+                        .text_color(rgba(self.theme.warn))
+                        .bg(rgba(self.theme.warn_bg))
                         .child(self.tr(
                             "file changed on disk; saving is paused",
                             "文件已在磁盘上变化，保存已暂停",
@@ -1532,7 +1538,7 @@ impl CobDeckApp {
                 .items_center()
                 .justify_center()
                 .text_sm()
-                .text_color(rgba(theme::muted()))
+                .text_color(rgba(self.theme.muted))
                 .child(self.tr(
                     "binary or non-UTF-8 file; no side-by-side diff",
                     "二进制或非 UTF-8 文件，无法并排对比",
@@ -1546,7 +1552,7 @@ impl CobDeckApp {
                 .items_center()
                 .justify_center()
                 .text_sm()
-                .text_color(rgba(theme::warn()))
+                .text_color(rgba(self.theme.warn))
                 .child(self.tr(
                     "file is too large for a side-by-side diff",
                     "文件过大，无法并排对比",
@@ -1560,7 +1566,7 @@ impl CobDeckApp {
                 .items_center()
                 .justify_center()
                 .text_sm()
-                .text_color(rgba(theme::muted()))
+                .text_color(rgba(self.theme.muted))
                 .child(self.tr("no textual changes", "没有文本更改"))
                 .into_any_element();
         }
@@ -1571,15 +1577,15 @@ impl CobDeckApp {
             .flex_shrink_0()
             .items_center()
             .border_b_1()
-            .border_color(rgba(theme::border()))
-            .bg(rgba(theme::panel_alt()))
+            .border_color(rgba(self.theme.border))
+            .bg(rgba(self.theme.panel_alt))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
                     .px_2()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .child(old_label),
             )
             .child(div().w(px(24.0)).flex_shrink_0())
@@ -1589,7 +1595,7 @@ impl CobDeckApp {
                     .min_w(px(0.0))
                     .px_2()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .child(new_label),
             );
 
@@ -1736,6 +1742,7 @@ impl CobDeckApp {
             DiffListRow::Context { old_line, new_line } => {
                 let borrowed = view.borrow();
                 diff_context_row(
+                    &self.theme,
                     old_line + 1,
                     new_line + 1,
                     borrowed.diff.old_lines.get(old_line),
@@ -1778,11 +1785,11 @@ impl CobDeckApp {
             .items_center()
             .gap_2()
             .px_2()
-            .bg(rgba(theme::panel_alt()))
+            .bg(rgba(self.theme.panel_alt))
             .text_xs()
-            .text_color(rgba(theme::muted()))
+            .text_color(rgba(self.theme.muted))
             .cursor_pointer()
-            .hover(|style| style.bg(rgba(theme::hover())))
+            .hover(|style| style.bg(rgba(self.theme.hover)))
             .on_click(cx.listener(move |_this, _event, _window, cx| {
                 let mut borrowed = gap_view.borrow_mut();
                 if !borrowed.expanded_gaps.remove(&gap_index) {
@@ -1809,17 +1816,17 @@ impl CobDeckApp {
         let removed = matches!(row.kind, DiffRowKind::Removed | DiffRowKind::Modified);
         let added = matches!(row.kind, DiffRowKind::Added | DiffRowKind::Modified);
         let left_color = if removed {
-            theme::danger_text()
+            self.theme.danger_text
         } else {
-            theme::text_secondary()
+            self.theme.text_secondary
         };
         let right_color = if added {
-            theme::success_text()
+            self.theme.success_text
         } else {
-            theme::text_secondary()
+            self.theme.text_secondary
         };
-        let left_bg = removed.then(|| theme::diff_removed_bg());
-        let right_bg = added.then(|| theme::diff_added_bg());
+        let left_bg = removed.then(|| self.theme.diff_removed_bg);
+        let right_bg = added.then(|| self.theme.diff_added_bg);
         let left_text = row.old_text.as_deref().unwrap_or("");
         // The right side is the live working-tree file, not a snapshot from the
         // last diff, so typing appears immediately.
@@ -1833,9 +1840,9 @@ impl CobDeckApp {
         let (left_highlight, right_highlight) = if row.kind == DiffRowKind::Modified {
             let (old_range, new_range) = changed_char_ranges(left_text, right_text);
             let left =
-                (!old_range.is_empty()).then(|| (old_range, theme::diff_removed_highlight_bg()));
+                (!old_range.is_empty()).then(|| (old_range, self.theme.diff_removed_highlight_bg));
             let right =
-                (!new_range.is_empty()).then(|| (new_range, theme::diff_added_highlight_bg()));
+                (!new_range.is_empty()).then(|| (new_range, self.theme.diff_added_highlight_bg));
             (left, right)
         } else {
             (None, None)
@@ -1843,7 +1850,7 @@ impl CobDeckApp {
         let left_content = diff_span_text(left_text, left_highlight, left_color);
         let active_cursor = cursor.filter(|(line, _)| row.new_line == Some(*line));
         let right_content = if let Some((_, column)) = active_cursor {
-            diff_cursor_text(right_text, column, right_color)
+            diff_cursor_text(&self.theme, right_text, column, right_color)
         } else {
             diff_span_text(right_text, right_highlight, right_color)
         };
@@ -1859,7 +1866,7 @@ impl CobDeckApp {
             .h_full()
             .overflow_hidden()
             .when_some(left_bg, |this, color| this.bg(rgba(color)))
-            .child(diff_gutter(row.old_line, removed))
+            .child(diff_gutter(&self.theme, row.old_line, removed))
             .child(
                 div()
                     .flex_1()
@@ -1883,7 +1890,7 @@ impl CobDeckApp {
             .h_full()
             .overflow_hidden()
             .when_some(right_bg, |this, color| this.bg(rgba(color)))
-            .child(diff_gutter(row.new_line, added))
+            .child(diff_gutter(&self.theme, row.new_line, added))
             .child(
                 div()
                     .flex_1()
@@ -1965,9 +1972,9 @@ impl CobDeckApp {
                     .items_center()
                     .justify_center()
                     .text_sm()
-                    .text_color(rgba(theme::accent()))
+                    .text_color(rgba(self.theme.accent))
                     .cursor_pointer()
-                    .hover(|style| style.text_color(rgba(theme::danger())))
+                    .hover(|style| style.text_color(rgba(self.theme.danger)))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         cx.stop_propagation();
                         this.diff_revert_hunk(&revert_view, hunk_index, cx);
@@ -1982,7 +1989,7 @@ impl CobDeckApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(div().w(px(1.0)).h_full().bg(rgba(theme::border_soft())))
+                .child(div().w(px(1.0)).h_full().bg(rgba(self.theme.border_soft)))
                 .into_any_element(),
         };
 

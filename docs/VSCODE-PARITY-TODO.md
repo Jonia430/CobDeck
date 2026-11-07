@@ -376,7 +376,7 @@
 - [ ] 远程窗口 GUI 冒烟：FILES 粘贴/上传、SEARCH 替换、编辑器保存（服务层与 e2e 已通过）。
 
 **独立计划**
-- [ ] `docs/THEMING.md` P0–P7：主题扩展、`cob-theme`、`ThemeSnapshot`、`ui/kit`、动效与文档（46 个未完成条目）。2026-11-07：P0 完成；P1 基本完成（`cob-theme` crate、TOML 内置主题、用户目录/extends、`ThemeId` 进入 settings、设置页选择与重载）；下一阶段是 P2 `ThemeSnapshot` 与 P3 行模型去色。
+- [ ] `docs/THEMING.md` P0–P7：主题扩展、`cob-theme`、`ThemeSnapshot`、`ui/kit`、动效与文档（42 个未完成条目）。2026-11-07：P0 完成；P1 基本完成（`cob-theme` crate、TOML 内置主题、用户目录/extends、`ThemeId` 进入 settings、设置页选择与重载）；P2 完成（`ThemeSnapshot` 进入 `CobDeckApp`，801 处 `theme::*` 全部改为快照字段，全局访问器已删除；仅剩在真实窗口跑一次帧预算对比）；下一阶段是 P3 行模型去色。
 
 **已接受的限制（不再作为待办跟踪）**
 - 远程删除永久、无回收站；SSH 窗口暂不支持 stash 界面。

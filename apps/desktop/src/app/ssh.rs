@@ -604,11 +604,11 @@ impl CobDeckApp {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(field_label_string(self.tr("SSH AGENT", "SSH AGENT")))
+                .child(field_label_string(&self.theme, self.tr("SSH AGENT", "SSH AGENT")))
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgba(theme::faint()))
+                        .text_color(rgba(self.theme.faint))
                         .child(self.tr(
                             "Uses the keys already loaded in OpenSSH's agent (or Pageant on Windows). No password is stored.",
                             "使用 OpenSSH agent（Windows 上可回退 Pageant）中已加载的密钥；不会保存密码。",
@@ -620,18 +620,22 @@ impl CobDeckApp {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(field_label_string(self.tr("PRIVATE KEY", "私钥")))
+                .child(field_label_string(
+                    &self.theme,
+                    self.tr("PRIVATE KEY", "私钥"),
+                ))
                 .child(key_path)
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgba(theme::faint()))
+                        .text_color(rgba(self.theme.faint))
                         .child(self.tr(
                             "Leave blank for ~/.ssh/id_ed25519",
                             "留空使用 ~/.ssh/id_ed25519",
                         )),
                 )
                 .child(field_label_string(
+                    &self.theme,
                     self.tr("PASSPHRASE (OPTIONAL)", "口令（可选）"),
                 ))
                 .child(password)
@@ -641,7 +645,10 @@ impl CobDeckApp {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(field_label_string(self.tr("PASSWORD", "密码 / 口令")))
+                .child(field_label_string(
+                    &self.theme,
+                    self.tr("PASSWORD", "密码 / 口令"),
+                ))
                 .child(password)
                 .into_any_element()
         };
@@ -649,9 +656,9 @@ impl CobDeckApp {
         let panel = div()
             .w(px(520.0))
             .rounded_lg()
-            .bg(rgba(theme::panel()))
+            .bg(rgba(self.theme.panel))
             .border_1()
-            .border_color(rgba(theme::border_strong()))
+            .border_color(rgba(self.theme.border_strong))
             .p_5()
             .flex()
             .flex_col()
@@ -660,7 +667,7 @@ impl CobDeckApp {
                 div()
                     .text_lg()
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgba(theme::text()))
+                    .text_color(rgba(self.theme.text))
                     .child(if self.editing_saved_ssh.is_some() {
                         self.tr("Edit SSH session", "编辑 SSH 会话")
                     } else {
@@ -670,7 +677,7 @@ impl CobDeckApp {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .child(self.tr(
                         "A dedicated remote window opens for this host; it never mixes local and remote panes.",
                         "连接后会为该主机打开独立的远程窗口，本地与远程窗格不会混在一起。",
@@ -687,7 +694,7 @@ impl CobDeckApp {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label_string(self.tr("HOST", "主机")))
+                            .child(field_label_string(&self.theme, self.tr("HOST", "主机")))
                             .child(host),
                     )
                     .child(
@@ -696,7 +703,7 @@ impl CobDeckApp {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(field_label_string(self.tr("PORT", "端口")))
+                            .child(field_label_string(&self.theme, self.tr("PORT", "端口")))
                             .child(port),
                     ),
             )
@@ -705,14 +712,14 @@ impl CobDeckApp {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(field_label_string(self.tr("USER", "用户")))
+                    .child(field_label_string(&self.theme, self.tr("USER", "用户")))
                     .child(user),
             )
             .child(
                 div()
                     .flex()
                     .gap_1()
-                    .child(seg_button(
+                    .child(seg_button(&self.theme,
                         self.tr("Password", "密码"),
                         !use_key && !use_agent,
                         cx.listener(|this, _event, _window, cx| {
@@ -721,7 +728,7 @@ impl CobDeckApp {
                             cx.notify();
                         }),
                     ))
-                    .child(seg_button(
+                    .child(seg_button(&self.theme,
                         self.tr("Private key", "私钥"),
                         use_key,
                         cx.listener(|this, _event, _window, cx| {
@@ -730,7 +737,7 @@ impl CobDeckApp {
                             cx.notify();
                         }),
                     ))
-                    .child(seg_button(
+                    .child(seg_button(&self.theme,
                         self.tr("SSH agent", "SSH Agent"),
                         use_agent,
                         cx.listener(|this, _event, _window, cx| {
@@ -746,7 +753,7 @@ impl CobDeckApp {
                 this.child(
                     div()
                         .text_xs()
-                        .text_color(rgba(theme::info()))
+                        .text_color(rgba(self.theme.info))
                         .child(self.tr(
                             "Editing a saved session: leave the password/passphrase empty to keep it, or type a new one to replace it. Connecting saves the change.",
                             "正在编辑已保存会话：密码/口令留空表示保留原值，输入新值则替换；连接成功后会写回该会话。",
@@ -768,16 +775,16 @@ impl CobDeckApp {
                         div()
                             .text_sm()
                             .text_color(rgba(if trust_new {
-                                theme::accent()
+                                self.theme.accent
                             } else {
-                                theme::muted()
+                                self.theme.muted
                             }))
                             .child(if trust_new { "[x]" } else { "[ ]" }),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgba(theme::muted()))
+                            .text_color(rgba(self.theme.muted))
                             .child(self.tr("Trust a new host key", "信任新主机密钥")),
                     ),
             )
@@ -786,9 +793,9 @@ impl CobDeckApp {
                     div()
                         .p_2()
                         .rounded_md()
-                        .bg(rgba(theme::danger_bg()))
+                        .bg(rgba(self.theme.danger_bg))
                         .text_xs()
-                        .text_color(rgba(theme::danger_text()))
+                        .text_color(rgba(self.theme.danger_text))
                         .child(error.clone().unwrap_or_default()),
                 )
             })
@@ -804,12 +811,12 @@ impl CobDeckApp {
                             .px_3()
                             .py_2()
                             .rounded_md()
-                            .bg(rgba(theme::input_bg()))
+                            .bg(rgba(self.theme.input_bg))
                             .border_1()
-                            .border_color(rgba(theme::border_soft()))
+                            .border_color(rgba(self.theme.border_soft))
                             .text_sm()
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgba(theme::hover_strong())))
+                            .hover(|style| style.bg(rgba(self.theme.hover_strong)))
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.close_ssh(cx);
                                 cx.notify();
@@ -822,13 +829,13 @@ impl CobDeckApp {
                             .px_3()
                             .py_2()
                             .rounded_md()
-                            .bg(rgba(theme::accent_bg()))
+                            .bg(rgba(self.theme.accent_bg))
                             .border_1()
-                            .border_color(rgba(theme::accent_border()))
+                            .border_color(rgba(self.theme.accent_border))
                             .text_sm()
-                            .text_color(rgba(theme::accent()))
+                            .text_color(rgba(self.theme.accent))
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgba(theme::accent_hover())))
+                            .hover(|style| style.bg(rgba(self.theme.accent_hover)))
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.connect_ssh(cx);
                             }))
@@ -849,7 +856,7 @@ impl CobDeckApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(theme::overlay())
+            .bg(self.theme.overlay())
             .child(panel)
     }
 
@@ -871,7 +878,7 @@ impl CobDeckApp {
                     .items_center()
                     .gap_3()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .hover(|style| style.bg(rgba(self.theme.hover)))
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.close_ssh_picker(cx);
                         if let Err(error) = this.open_local_window(cx) {
@@ -882,7 +889,7 @@ impl CobDeckApp {
                     .child(
                         div()
                             .w(px(18.0))
-                            .text_color(rgba(theme::accent()))
+                            .text_color(rgba(self.theme.accent))
                             .child("▣"),
                     )
                     .child(
@@ -894,18 +901,15 @@ impl CobDeckApp {
                             .child(
                                 div()
                                     .text_sm()
-                                    .text_color(rgba(theme::text()))
+                                    .text_color(rgba(self.theme.text))
                                     .child(self.tr("Open Local Window…", "打开本地窗口…")),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgba(theme::dim()))
-                                    .child(self.tr(
-                                        "A separate local window, independent of this SSH host",
-                                        "一个独立的本地窗口，与该 SSH 主机互不影响",
-                                    )),
-                            ),
+                            .child(div().text_xs().text_color(rgba(self.theme.dim)).child(
+                                self.tr(
+                                    "A separate local window, independent of this SSH host",
+                                    "一个独立的本地窗口，与该 SSH 主机互不影响",
+                                ),
+                            )),
                     )
                     .into_any_element(),
             );
@@ -920,14 +924,14 @@ impl CobDeckApp {
                 .items_center()
                 .gap_3()
                 .cursor_pointer()
-                .hover(|style| style.bg(rgba(theme::hover())))
+                .hover(|style| style.bg(rgba(self.theme.hover)))
                 .on_click(cx.listener(|this, _event, window, cx| {
                     this.open_ssh(window, cx);
                 }))
                 .child(
                     div()
                         .w(px(18.0))
-                        .text_color(rgba(theme::accent()))
+                        .text_color(rgba(self.theme.accent))
                         .child("+"),
                 )
                 .child(
@@ -939,13 +943,13 @@ impl CobDeckApp {
                         .child(
                             div()
                                 .text_sm()
-                                .text_color(rgba(theme::text()))
+                                .text_color(rgba(self.theme.text))
                                 .child(self.tr("Connect to Host…", "连接到主机…")),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgba(theme::dim()))
+                                .text_color(rgba(self.theme.dim))
                                 .child(self.tr(
                                     "Enter host, user, port and authentication",
                                     "输入主机、用户、端口和认证方式",
@@ -987,7 +991,7 @@ impl CobDeckApp {
                     .items_center()
                     .gap_3()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgba(theme::hover())))
+                    .hover(|style| style.bg(rgba(self.theme.hover)))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.connect_saved_session(
                             sessions_for_connect[index].session.clone(),
@@ -999,9 +1003,9 @@ impl CobDeckApp {
                         div()
                             .w(px(18.0))
                             .text_color(rgba(if can_connect {
-                                theme::accent()
+                                self.theme.accent
                             } else {
-                                theme::muted()
+                                self.theme.muted
                             }))
                             .child("⇄"),
                     )
@@ -1015,14 +1019,14 @@ impl CobDeckApp {
                                 div()
                                     .truncate()
                                     .text_sm()
-                                    .text_color(rgba(theme::text()))
+                                    .text_color(rgba(self.theme.text))
                                     .child(label),
                             )
                             .child(
                                 div()
                                     .truncate()
                                     .text_xs()
-                                    .text_color(rgba(theme::dim()))
+                                    .text_color(rgba(self.theme.dim))
                                     .child(auth_label),
                             ),
                     )
@@ -1039,12 +1043,12 @@ impl CobDeckApp {
                             .justify_center()
                             .rounded_sm()
                             .text_xs()
-                            .text_color(rgba(theme::muted()))
+                            .text_color(rgba(self.theme.muted))
                             .cursor_pointer()
                             .hover(|style| {
                                 style
-                                    .bg(rgba(theme::hover()))
-                                    .text_color(rgba(theme::text()))
+                                    .bg(rgba(self.theme.hover))
+                                    .text_color(rgba(self.theme.text))
                             })
                             .on_click(cx.listener(move |this, _event, window, cx| {
                                 cx.stop_propagation();
@@ -1070,12 +1074,12 @@ impl CobDeckApp {
                             .justify_center()
                             .rounded_sm()
                             .text_xs()
-                            .text_color(rgba(theme::muted()))
+                            .text_color(rgba(self.theme.muted))
                             .cursor_pointer()
                             .hover(|style| {
                                 style
-                                    .bg(rgba(theme::danger_bg()))
-                                    .text_color(rgba(theme::danger()))
+                                    .bg(rgba(self.theme.danger_bg))
+                                    .text_color(rgba(self.theme.danger))
                             })
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
@@ -1096,7 +1100,7 @@ impl CobDeckApp {
                     .px_2()
                     .py_2()
                     .text_xs()
-                    .text_color(rgba(theme::faint()))
+                    .text_color(rgba(self.theme.faint))
                     .child(self.tr(
                         "No saved hosts yet. Connect once and choose Save this session.",
                         "还没有已保存主机。连接一次并勾选“保存此会话”即可。",
@@ -1108,9 +1112,9 @@ impl CobDeckApp {
         let panel = div()
             .w(px(520.0))
             .rounded_lg()
-            .bg(rgba(theme::panel()))
+            .bg(rgba(self.theme.panel))
             .border_1()
-            .border_color(rgba(theme::border_strong()))
+            .border_color(rgba(self.theme.border_strong))
             .p_5()
             .flex()
             .flex_col()
@@ -1124,7 +1128,7 @@ impl CobDeckApp {
                             .flex_1()
                             .text_lg()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(rgba(theme::text()))
+                            .text_color(rgba(self.theme.text))
                             .child(self.tr("Remote", "远程")),
                     )
                     .child(
@@ -1134,9 +1138,9 @@ impl CobDeckApp {
                             .py_1()
                             .rounded_sm()
                             .text_xs()
-                            .text_color(rgba(theme::muted()))
+                            .text_color(rgba(self.theme.muted))
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgba(theme::hover())))
+                            .hover(|style| style.bg(rgba(self.theme.hover)))
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.close_ssh_picker(cx);
                             }))
@@ -1146,7 +1150,7 @@ impl CobDeckApp {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .child(self.tr(
                         "A connection opens its own window. Pick a saved host to reconnect, or enter a new one.",
                         "连接会在独立窗口打开。选择已保存主机可直接重连，或输入新主机。",
@@ -1165,7 +1169,7 @@ impl CobDeckApp {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgba(theme::faint()))
+                    .text_color(rgba(self.theme.faint))
                     .child(self.tr(
                         "Saved passwords are encrypted on Windows (DPAPI).",
                         "已保存密码在 Windows 上通过 DPAPI 加密。",
@@ -1181,7 +1185,7 @@ impl CobDeckApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(theme::overlay())
+            .bg(self.theme.overlay())
             .child(panel)
             .into_any_element()
     }
@@ -1200,12 +1204,12 @@ impl CobDeckApp {
                 div()
                     .text_lg()
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(rgba(theme::text()))
+                    .text_color(rgba(self.theme.text))
                     .child(self.tr("Delete SSH session", "删除 SSH 会话"))
                     .into_any_element(),
                 div()
                     .text_sm()
-                    .text_color(rgba(theme::text_secondary()))
+                    .text_color(rgba(self.theme.text_secondary))
                     .child(match self.settings.language {
                         Language::En => format!("Remove \"{label}\"?"),
                         Language::Zh => format!("要删除“{label}”吗？"),
@@ -1213,7 +1217,7 @@ impl CobDeckApp {
                     .into_any_element(),
                 div()
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .child(self.tr(
                         "The saved password or key passphrase will be deleted. The key file itself is not touched.",
                         "已保存的密码或私钥口令会一并删除；私钥文件本身不会被删除。",

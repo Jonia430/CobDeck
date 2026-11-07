@@ -713,14 +713,14 @@ impl CobDeckApp {
                 .flex_shrink_0()
                 .cursor_pointer()
                 .when(active, |this| {
-                    this.bg(rgba(theme::accent_bg()))
-                        .text_color(rgba(theme::accent()))
+                    this.bg(rgba(self.theme.accent_bg))
+                        .text_color(rgba(self.theme.accent))
                         .border_1()
-                        .border_color(rgba(theme::accent_border()))
+                        .border_color(rgba(self.theme.accent_border))
                 })
                 .when(!active, |this| {
-                    this.text_color(rgba(theme::muted()))
-                        .hover(|style| style.bg(rgba(theme::hover())))
+                    this.text_color(rgba(self.theme.muted))
+                        .hover(|style| style.bg(rgba(self.theme.hover)))
                 })
                 .on_click(cx.listener(move |this, _event, window, cx| action(this, window, cx)))
                 .child(label)
@@ -802,7 +802,7 @@ impl CobDeckApp {
                             .w(px(16.0))
                             .flex_shrink_0()
                             .text_xs()
-                            .text_color(rgba(theme::muted()))
+                            .text_color(rgba(self.theme.muted))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _event, window, cx| {
                                 this.file_search.replace_open = !this.file_search.replace_open;
@@ -901,16 +901,16 @@ impl CobDeckApp {
                                         .flex_1()
                                         .h(px(20.0))
                                         .rounded_sm()
-                                        .bg(rgba(theme::input_bg()))
+                                        .bg(rgba(self.theme.input_bg))
                                         .border_1()
-                                        .border_color(rgba(theme::border_strong()))
+                                        .border_color(rgba(self.theme.border_strong))
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .text_xs()
-                                        .text_color(rgba(theme::text_secondary()))
+                                        .text_color(rgba(self.theme.text_secondary))
                                         .cursor_pointer()
-                                        .hover(|style| style.bg(rgba(theme::hover())))
+                                        .hover(|style| style.bg(rgba(self.theme.hover)))
                                         .on_click(cx.listener(|this, _event, _window, cx| {
                                             this.replace_selected_file_search_hit(cx);
                                         }))
@@ -922,16 +922,16 @@ impl CobDeckApp {
                                         .flex_1()
                                         .h(px(20.0))
                                         .rounded_sm()
-                                        .bg(rgba(theme::accent_bg()))
+                                        .bg(rgba(self.theme.accent_bg))
                                         .border_1()
-                                        .border_color(rgba(theme::accent_border()))
+                                        .border_color(rgba(self.theme.accent_border))
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .text_xs()
-                                        .text_color(rgba(theme::accent()))
+                                        .text_color(rgba(self.theme.accent))
                                         .cursor_pointer()
-                                        .hover(|style| style.bg(rgba(theme::accent_hover())))
+                                        .hover(|style| style.bg(rgba(self.theme.accent_hover)))
                                         .on_click(cx.listener(|this, _event, _window, cx| {
                                             this.replace_all_file_search(cx);
                                         }))
@@ -961,9 +961,9 @@ impl CobDeckApp {
                                         .id("search-preserve-case")
                                         .text_xs()
                                         .text_color(rgba(if self.file_search.preserve_case {
-                                            theme::accent()
+                                            self.theme.accent
                                         } else {
-                                            theme::muted()
+                                            self.theme.muted
                                         }))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _event, _window, cx| {
@@ -981,9 +981,9 @@ impl CobDeckApp {
                                         .id("search-multiline")
                                         .text_xs()
                                         .text_color(rgba(if self.file_search.multiline {
-                                            theme::accent()
+                                            self.theme.accent
                                         } else {
-                                            theme::muted()
+                                            self.theme.muted
                                         }))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _event, _window, cx| {
@@ -998,14 +998,14 @@ impl CobDeckApp {
                                         .id("search-context-less")
                                         .px_1()
                                         .text_xs()
-                                        .text_color(rgba(theme::muted()))
+                                        .text_color(rgba(self.theme.muted))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _event, _window, cx| {
                                             this.adjust_search_context(-1, cx);
                                         }))
                                         .child("−"),
                                 )
-                                .child(div().text_xs().text_color(rgba(theme::faint())).child(
+                                .child(div().text_xs().text_color(rgba(self.theme.faint)).child(
                                     format!(
                                         "{} {}",
                                         self.tr("context", "上下文"),
@@ -1017,7 +1017,7 @@ impl CobDeckApp {
                                         .id("search-context-more")
                                         .px_1()
                                         .text_xs()
-                                        .text_color(rgba(theme::muted()))
+                                        .text_color(rgba(self.theme.muted))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _event, _window, cx| {
                                             this.adjust_search_context(1, cx);
@@ -1029,7 +1029,7 @@ impl CobDeckApp {
                                         .id("search-max")
                                         .px_1()
                                         .text_xs()
-                                        .text_color(rgba(theme::muted()))
+                                        .text_color(rgba(self.theme.muted))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _event, _window, cx| {
                                             this.cycle_search_max(cx);
@@ -1055,7 +1055,7 @@ impl CobDeckApp {
                             div()
                                 .flex_1()
                                 .text_xs()
-                                .text_color(rgba(theme::dim()))
+                                .text_color(rgba(self.theme.dim))
                                 .child(summary),
                         )
                         .when(self.file_search.replace_undo.is_some(), |this| {
@@ -1063,7 +1063,7 @@ impl CobDeckApp {
                                 div()
                                     .id("search-undo-replace")
                                     .text_xs()
-                                    .text_color(rgba(theme::accent()))
+                                    .text_color(rgba(self.theme.accent))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.undo_search_replace(cx);
@@ -1079,7 +1079,7 @@ impl CobDeckApp {
                         .px_2()
                         .pb_1()
                         .text_xs()
-                        .text_color(rgba(theme::danger()))
+                        .text_color(rgba(self.theme.danger))
                         .child(error),
                 )
             })
@@ -1089,7 +1089,7 @@ impl CobDeckApp {
                         .px_2()
                         .pb_1()
                         .text_xs()
-                        .text_color(rgba(theme::info()))
+                        .text_color(rgba(self.theme.info))
                         .child(notice),
                 )
             })
@@ -1110,7 +1110,7 @@ impl CobDeckApp {
                                 div()
                                     .p_3()
                                     .text_xs()
-                                    .text_color(rgba(theme::faint()))
+                                    .text_color(rgba(self.theme.faint))
                                     .child(self.tr(
                                         "no results · F4 jumps between matches",
                                         "没有结果 · F4 在命中之间跳转",
@@ -1199,7 +1199,7 @@ impl CobDeckApp {
             .items_center()
             .gap_1()
             .cursor_pointer()
-            .hover(|style| style.bg(rgba(theme::hover())))
+            .hover(|style| style.bg(rgba(self.theme.hover)))
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 if !this.file_search.collapsed_files.remove(&path_for_click) {
                     this.file_search
@@ -1213,7 +1213,7 @@ impl CobDeckApp {
                 div()
                     .w(px(12.0))
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .child(if collapsed { "▸" } else { "▾" }),
             )
             .child(
@@ -1222,13 +1222,13 @@ impl CobDeckApp {
                     .min_w(px(0.0))
                     .truncate()
                     .text_xs()
-                    .text_color(rgba(theme::text()))
+                    .text_color(rgba(self.theme.text))
                     .child(path.to_string()),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgba(theme::faint()))
+                    .text_color(rgba(self.theme.faint))
                     .child(count.to_string()),
             )
             .into_any_element()
@@ -1245,8 +1245,8 @@ impl CobDeckApp {
             .items_center()
             .gap_1()
             .cursor_pointer()
-            .when(selected, |this| this.bg(rgba(theme::selected())))
-            .hover(|style| style.bg(rgba(theme::hover())))
+            .when(selected, |this| this.bg(rgba(self.theme.selected)))
+            .hover(|style| style.bg(rgba(self.theme.hover)))
             .on_click(cx.listener(move |this, _event, window, cx| {
                 this.file_search.index = index;
                 this.open_file_search_hit(index, window, cx);
@@ -1256,7 +1256,7 @@ impl CobDeckApp {
                     .flex_1()
                     .truncate()
                     .text_xs()
-                    .text_color(rgba(theme::text_secondary()))
+                    .text_color(rgba(self.theme.text_secondary))
                     .child(format!("▤ {name}")),
             )
             .into_any_element()
@@ -1279,8 +1279,8 @@ impl CobDeckApp {
             .items_center()
             .gap_1()
             .cursor_pointer()
-            .when(selected, |this| this.bg(rgba(theme::selected())))
-            .hover(|style| style.bg(rgba(theme::hover())))
+            .when(selected, |this| this.bg(rgba(self.theme.selected)))
+            .hover(|style| style.bg(rgba(self.theme.hover)))
             .on_click(cx.listener(move |this, _event, window, cx| {
                 this.file_search.index = index;
                 this.open_file_search_hit(index, window, cx);
@@ -1291,7 +1291,7 @@ impl CobDeckApp {
                     .flex_shrink_0()
                     .text_right()
                     .text_xs()
-                    .text_color(rgba(theme::faint()))
+                    .text_color(rgba(self.theme.faint))
                     .child(line.to_string()),
             )
             .child(
@@ -1301,9 +1301,9 @@ impl CobDeckApp {
                     .truncate()
                     .text_xs()
                     .text_color(rgba(if selected {
-                        theme::text()
+                        self.theme.text
                     } else {
-                        theme::text_secondary()
+                        self.theme.text_secondary
                     }))
                     .child(preview.to_string()),
             )
@@ -1331,10 +1331,10 @@ impl CobDeckApp {
             .items_center()
             .truncate()
             .text_xs()
-            .text_color(rgba(theme::faint()))
+            .text_color(rgba(self.theme.faint))
             .cursor_pointer()
-            .when(selected, |this| this.bg(rgba(theme::selected())))
-            .hover(|style| style.bg(rgba(theme::hover())))
+            .when(selected, |this| this.bg(rgba(self.theme.selected)))
+            .hover(|style| style.bg(rgba(self.theme.hover)))
             .on_click(cx.listener(move |this, _event, window, cx| {
                 this.file_search.index = index;
                 this.open_file_search_hit(index, window, cx);

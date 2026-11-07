@@ -1786,7 +1786,7 @@ impl CobDeckApp {
                     .badge(&row.path, &row.name)
                     .map(|(label, color)| FileBadge {
                         label: label.to_string(),
-                        color: color.unwrap_or(theme::accent()),
+                        color: color.unwrap_or(self.theme.accent),
                         tooltip: None,
                     });
             let drag = if row.selected && !selected_paths.is_empty() {
@@ -1938,7 +1938,7 @@ impl CobDeckApp {
                 div()
                     .w(px(12.0))
                     .text_xs()
-                    .text_color(rgba(theme::muted()))
+                    .text_color(rgba(self.theme.muted))
                     .child(icon),
             )
             .child(self.inline_edit_cell(edit.input.clone()))
@@ -1989,7 +1989,7 @@ impl CobDeckApp {
                 .flex_1()
                 .overflow_hidden()
                 .text_sm()
-                .text_color(rgba(theme::text_secondary()))
+                .text_color(rgba(self.theme.text_secondary))
                 .child(name)
                 .into_any_element(),
         };
@@ -2017,14 +2017,17 @@ impl CobDeckApp {
             if lines.is_empty() {
                 element.into_any_element()
             } else {
+                let tooltip_theme = self.theme.clone();
                 element
                     .tooltip(move |_window, cx| {
                         let lines = lines.clone();
-                        cx.new(|_| TextTooltip { lines }).into()
+                        cx.new(|_| TextTooltip::new(tooltip_theme.clone(), lines))
+                            .into()
                     })
                     .into_any_element()
             }
         });
+        let drag_theme = self.theme.clone();
         div()
             .id(SharedString::from(row_id))
             .h(px(24.0))
@@ -2034,12 +2037,13 @@ impl CobDeckApp {
             .items_center()
             .gap_1()
             .cursor_pointer()
-            .when(selected, |this| this.bg(rgba(theme::selected())))
-            .hover(|style| style.bg(rgba(theme::hover())))
+            .when(selected, |this| this.bg(rgba(self.theme.selected)))
+            .hover(|style| style.bg(rgba(self.theme.hover)))
             .when(!editing, |this| {
                 this.on_drag((*drag).clone(), move |drag, _, _, cx| {
                     cx.new(|_| FileDragGhost {
                         label: drag.label.clone(),
+                        theme: drag_theme.clone(),
                     })
                 })
                 .on_drop::<FileDrag>(move |drag, window, cx| {
@@ -2124,9 +2128,9 @@ impl CobDeckApp {
                     .w(px(12.0))
                     .text_xs()
                     .text_color(rgba(if is_dir || has_nested {
-                        theme::muted()
+                        self.theme.muted
                     } else {
-                        theme::dim()
+                        self.theme.dim
                     }))
                     .child(icon);
                 if has_nested && !is_dir {
@@ -2149,7 +2153,7 @@ impl CobDeckApp {
                     div()
                         .w(px(10.0))
                         .text_xs()
-                        .text_color(rgba(theme::danger()))
+                        .text_color(rgba(self.theme.danger))
                         .child("!"),
                 )
             })
@@ -2191,7 +2195,11 @@ impl CobDeckApp {
             label: file.label.clone(),
             // Dimmed toward the panel so an aggregated directory status reads as
             // inherited rather than tracked for the directory itself.
-            color: theme::blend(git_label_color(&file.label), theme::panel(), 0.35),
+            color: theme::blend(
+                git_label_color(&self.theme, &file.label),
+                self.theme.panel,
+                0.35,
+            ),
             tooltip: Some(breakdown),
         })
     }
@@ -2214,7 +2222,7 @@ impl CobDeckApp {
         tooltip.push_str(&file.path);
         FileBadge {
             label: file.label.clone(),
-            color: git_label_color(&file.label),
+            color: git_label_color(&self.theme, &file.label),
             tooltip: Some(tooltip),
         }
     }
@@ -2270,7 +2278,7 @@ impl CobDeckApp {
             .items_center()
             .gap_2()
             .border_b_1()
-            .border_color(rgba(theme::border()))
+            .border_color(rgba(self.theme.border))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -2308,13 +2316,16 @@ impl CobDeckApp {
                     .truncate()
                     .text_xs()
                     .text_color(rgba(if remote {
-                        theme::info()
+                        self.theme.info
                     } else {
-                        theme::faint()
+                        self.theme.faint
                     }))
-                    .tooltip(move |_window, cx| {
-                        let lines = vec![tooltip_text.clone()];
-                        cx.new(|_| TextTooltip { lines }).into()
+                    .tooltip({
+                        let theme = self.theme.clone();
+                        move |_window, cx| {
+                            let lines = vec![tooltip_text.clone()];
+                            cx.new(|_| TextTooltip::new(theme.clone(), lines)).into()
+                        }
                     })
                     .child(label),
             )
@@ -2334,15 +2345,18 @@ impl CobDeckApp {
                     .justify_center()
                     .cursor_pointer()
                     .text_sm()
-                    .text_color(rgba(theme::faint()))
+                    .text_color(rgba(self.theme.faint))
                     .hover(|style| {
                         style
-                            .bg(rgba(theme::hover()))
-                            .text_color(rgba(theme::text()))
+                            .bg(rgba(self.theme.hover))
+                            .text_color(rgba(self.theme.text))
                     })
-                    .tooltip(move |_window, cx| {
-                        let lines = vec![refresh_label.clone()];
-                        cx.new(|_| TextTooltip { lines }).into()
+                    .tooltip({
+                        let theme = self.theme.clone();
+                        move |_window, cx| {
+                            let lines = vec![refresh_label.clone()];
+                            cx.new(|_| TextTooltip::new(theme.clone(), lines)).into()
+                        }
                     })
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         if !this.finish_inline_file_edit(window, cx) {
@@ -2373,7 +2387,7 @@ impl CobDeckApp {
                 .flex_1()
                 .p_3()
                 .text_xs()
-                .text_color(rgba(theme::muted()))
+                .text_color(rgba(self.theme.muted))
                 .child(message)
                 .into_any_element();
         };
@@ -2419,7 +2433,7 @@ impl CobDeckApp {
                             div()
                                 .p_2()
                                 .text_xs()
-                                .text_color(rgba(theme::muted()))
+                                .text_color(rgba(self.theme.muted))
                                 .child(self.tr("loading…", "加载中…")),
                         )
                     })
@@ -2430,7 +2444,7 @@ impl CobDeckApp {
                                 div()
                                     .p_3()
                                     .text_xs()
-                                    .text_color(rgba(theme::faint()))
+                                    .text_color(rgba(self.theme.faint))
                                     .child(self.tr("empty folder", "空目录")),
                             )
                         },
@@ -2440,7 +2454,7 @@ impl CobDeckApp {
                             div()
                                 .p_2()
                                 .text_xs()
-                                .text_color(rgba(theme::warn()))
+                                .text_color(rgba(self.theme.warn))
                                 .child(
                                     self.tr(
                                         "This folder has more entries than can be listed; only the first 2,000 are shown.",
@@ -2455,7 +2469,7 @@ impl CobDeckApp {
                             div()
                                 .p_2()
                                 .text_xs()
-                                .text_color(rgba(theme::danger()))
+                                .text_color(rgba(self.theme.danger))
                                 .child(self.tree.error.clone().unwrap_or_default()),
                         )
                     }),
@@ -2488,7 +2502,7 @@ impl CobDeckApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(theme::overlay())
+            .bg(self.theme.overlay())
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _event, _window, cx| {
                 // Clicking the backdrop cancels, like the other modal dialogs.
                 this.pending_move_conflict = None;
@@ -2499,9 +2513,9 @@ impl CobDeckApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .w(px(440.0))
                     .rounded_lg()
-                    .bg(rgba(theme::panel()))
+                    .bg(rgba(self.theme.panel))
                     .border_1()
-                    .border_color(rgba(theme::border_strong()))
+                    .border_color(rgba(self.theme.border_strong))
                     .p_5()
                     .flex()
                     .flex_col()
@@ -2515,7 +2529,7 @@ impl CobDeckApp {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgba(theme::text_secondary()))
+                            .text_color(rgba(self.theme.text_secondary))
                             .child(format!(
                                 "{} {count} {} {}",
                                 self.tr("Moving", "移动"),
@@ -2530,7 +2544,7 @@ impl CobDeckApp {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgba(theme::muted()))
+                            .text_color(rgba(self.theme.muted))
                             .child(if pending.remote {
                                 self.tr(
                                     "Overwrite permanently deletes the existing remote entry. Keep both adds a copy suffix.",
@@ -2554,9 +2568,9 @@ impl CobDeckApp {
                                     .px_3()
                                     .py_2()
                                     .rounded_md()
-                                    .bg(rgba(theme::input_bg()))
+                                    .bg(rgba(self.theme.input_bg))
                                     .border_1()
-                                    .border_color(rgba(theme::border_soft()))
+                                    .border_color(rgba(self.theme.border_soft))
                                     .text_sm()
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _event, _window, cx| {
@@ -2571,11 +2585,11 @@ impl CobDeckApp {
                                     .px_3()
                                     .py_2()
                                     .rounded_md()
-                                    .bg(rgba(theme::accent_bg()))
+                                    .bg(rgba(self.theme.accent_bg))
                                     .border_1()
-                                    .border_color(rgba(theme::accent_border()))
+                                    .border_color(rgba(self.theme.accent_border))
                                     .text_sm()
-                                    .text_color(rgba(theme::accent()))
+                                    .text_color(rgba(self.theme.accent))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.resolve_move_conflict(false, cx);
@@ -2588,11 +2602,11 @@ impl CobDeckApp {
                                     .px_3()
                                     .py_2()
                                     .rounded_md()
-                                    .bg(rgba(theme::danger_bg()))
+                                    .bg(rgba(self.theme.danger_bg))
                                     .border_1()
-                                    .border_color(rgba(theme::danger_border()))
+                                    .border_color(rgba(self.theme.danger_border))
                                     .text_sm()
-                                    .text_color(rgba(theme::danger_text()))
+                                    .text_color(rgba(self.theme.danger_text))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.resolve_move_conflict(true, cx);
