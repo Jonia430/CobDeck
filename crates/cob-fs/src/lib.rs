@@ -5,6 +5,8 @@
 //! symlink cannot escape the workspace. The final component is never followed
 //! for mutations.
 
+pub mod image;
+
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -140,6 +142,10 @@ impl LineEnding {
 pub struct FileContent {
     pub path: String,
     pub abs_path: PathBuf,
+    /// Canonical workspace root for a local read. `None` for remote content
+    /// and for buffers assembled without a file system; image probing uses it
+    /// to resolve the relative path through the same containment rules.
+    pub root: Option<PathBuf>,
     pub text: String,
     pub etag: String,
     pub mtime: u64,
@@ -464,6 +470,7 @@ impl LocalFs {
             return Ok(FileContent {
                 path,
                 abs_path: abs,
+                root: Some(self.root.clone()),
                 text: String::new(),
                 etag,
                 mtime,
@@ -490,6 +497,7 @@ impl LocalFs {
         Ok(FileContent {
             path,
             abs_path: abs,
+            root: Some(self.root.clone()),
             text,
             etag,
             mtime,
