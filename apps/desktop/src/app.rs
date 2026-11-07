@@ -83,7 +83,6 @@ use self::image_model::*;
 use self::nav::*;
 use self::transfers::{DragOutJob, PendingUploadConflict};
 
-use crate::find;
 use crate::fonts::TERMINAL_FONT_FAMILY;
 use crate::markdown;
 use crate::runtime;
@@ -94,6 +93,13 @@ use crate::transfer;
 use crate::ui::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::ui::text_field::TextField;
 use crate::ui::tooltip::TextTooltip;
+
+/// Every SSH entry point (login form, startup restore, new tab/split) asks for
+/// the same initial terminal size and uses the same connect deadline, so the
+/// three flows cannot drift apart.
+pub(super) const SSH_TERMINAL_COLS: u16 = 110;
+pub(super) const SSH_TERMINAL_ROWS: u16 = 32;
+pub(super) const SSH_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 const TITLEBAR_HEIGHT: f32 = 30.0;
 const TITLEBAR_NAV_BUTTON: f32 = 30.0;
@@ -628,6 +634,9 @@ struct FindState {
     error: Option<String>,
     /// Which match is highlighted and targeted by replace.
     index: Option<usize>,
+    /// How many occurrences the last Replace All changed, shown until the
+    /// query or document changes again.
+    replaced: Option<usize>,
     /// What `matches` was computed for; a mismatch means it must be rescanned.
     signature: Option<FindSignature>,
 }
@@ -953,6 +962,16 @@ struct ContextMenuState {
     x: f32,
     y: f32,
     target: ContextMenuTarget,
+    /// Keyboard-highlighted row. `None` until an arrow key is pressed, so the
+    /// mouse-only path paints exactly as before.
+    selected: Option<usize>,
+}
+
+/// One row of the context menu, captured while the menu is built so the
+/// keyboard handler can run the same action a mouse click would.
+struct ContextMenuAction {
+    enabled: bool,
+    run: Rc<dyn Fn(&mut CobDeckApp, &mut Window, &mut Context<CobDeckApp>)>,
 }
 
 /// A move that would overwrite existing entries. Copy conflicts auto-rename;
@@ -1453,6 +1472,12 @@ pub struct CobDeckApp {
     /// Pane whose `RemoteFs` is being resolved, so repeated frames do not
     /// open the same SFTP channel twice.
     remote_fs_pending: Option<String>,
+    /// Bounded retry state for the first SFTP connection to a pane. A flaky
+    /// network or a server that is still starting the subsystem must not leave
+    /// FILES/GIT unavailable until the user switches panes.
+    remote_fs_retries: u32,
+    remote_fs_retry_pane: Option<String>,
+    remote_fs_retry_generation: u64,
     rename: Option<RenameState>,
     context_menu: Option<ContextMenuState>,
     focus_pending: Option<String>,
@@ -1526,6 +1551,8 @@ pub struct CobDeckApp {
     /// Scroll state of the context menu panel, for long menus such as the
     /// open-editors list.
     context_menu_scroll: ScrollHandle,
+    /// Actions collected by the last context-menu paint, in visual order.
+    context_menu_actions: std::cell::RefCell<Vec<ContextMenuAction>>,
     /// Scroll state of the virtualized side-by-side diff row list.
     diff_scroll: UniformListScrollHandle,
     /// The last hunk revert, so a diff tab can undo it. `load_diff` replaces
@@ -1589,6 +1616,8 @@ pub struct CobDeckApp {
     remote_git: Option<RemoteGit>,
     remote_git_generation: u64,
     hunks: Option<HunkView>,
+    /// Keyboard selection inside the hunk dialog (Up/Down + Enter).
+    hunk_selection: usize,
     palette_open: bool,
     palette_input: Entity<TextField>,
     palette_query: String,
@@ -1781,7 +1810,7 @@ impl CobDeckApp {
                 cx,
             )
         });
-        let find_query = cx.new(|cx| TextField::new("", "find", false, cx));
+        let find_query = cx.new(|cx| TextField::new("", "find", false, cx).select_all_on_type());
         let find_replacement = cx.new(|cx| TextField::new("", "replace with", false, cx));
         let mut app = Self {
             layout: Layout::new(),
@@ -1802,8 +1831,12 @@ impl CobDeckApp {
             remote_picker: RemotePickerState::default(),
             remote_home_generation: 0,
             remote_fs_pending: None,
+            remote_fs_retries: 0,
+            remote_fs_retry_pane: None,
+            remote_fs_retry_generation: 0,
             rename: None,
             context_menu: None,
+            context_menu_actions: std::cell::RefCell::new(Vec::new()),
             focus_pending: None,
             error: None,
             prefix_active: false,
@@ -1904,6 +1937,7 @@ impl CobDeckApp {
                 matches: Vec::new(),
                 error: None,
                 index: None,
+                replaced: None,
                 signature: None,
             },
             editor_ime_marked: None,
@@ -1941,6 +1975,7 @@ impl CobDeckApp {
             remote_git: None,
             remote_git_generation: 0,
             hunks: None,
+            hunk_selection: 0,
             palette_open: false,
             palette_input,
             palette_query: String::new(),
@@ -1972,13 +2007,21 @@ impl CobDeckApp {
             last_window_save: Instant::now() - Duration::from_secs(1),
             last_window_active: true,
         };
+        if let Some(warning) = app.connections.take_warnings().into_iter().next() {
+            app.error = Some(match warning.backup {
+                Some(backup) => format!("{} ({})", warning.message, backup.display()),
+                None => warning.message,
+            });
+        }
         if app.is_remote() {
             // A host key that could not be persisted is reported even while
-            // the folder picker is open; the session itself is usable.
+            // the folder picker is open; the session itself is usable. Keep a
+            // connection-store warning when the host itself has none.
             app.error = app
                 .pending_remote_session
                 .as_ref()
-                .and_then(|session| session.warning.clone());
+                .and_then(|session| session.warning.clone())
+                .or(app.error.take());
             app.apply_font_size(cx);
             app.record_last_session();
             // Reuse this host's existing workspace; a host that has never
@@ -2058,7 +2101,7 @@ impl CobDeckApp {
     /// where a manual 60fps baseline can be measured.
     fn record_frame_time(&mut self, elapsed: Duration) {
         static ENABLED: LazyLock<bool> = LazyLock::new(|| {
-            cfg!(debug_assertions) || std::env::var_os("COBDECK_FRAME_BUDGET").is_some()
+            cfg!(debug_assertions) || std::env::var_os(cob_brand::FRAME_BUDGET_ENV).is_some()
         });
         if !*ENABLED {
             return;
@@ -2798,124 +2841,8 @@ fn save_last_session(state_path: &Path, session: &LastSession) {
     }
 }
 
-/// Resolve `state.json`, preferring the per-user config directory and falling
-/// back to a portable directory beside the executable or in the cwd.
-///
-/// Every candidate first gets the pre-rename directory copied into it, so an
-/// upgrade keeps workspaces, saved sessions and settings instead of silently
-/// starting from scratch.
 fn app_state_path() -> PathBuf {
-    // An explicit `COBDECK_STATE_DIR` wins: portable installs and automated
-    // smoke/benchmark runs keep every file the app writes in one isolated
-    // directory. It is also the variable the app hands to child shells.
-    if let Some(dir) = state_dir_override() {
-        if writable_dir(&dir) {
-            return storage::state(&dir);
-        }
-        log::warn!(
-            "ignoring {}={}: the directory is not writable",
-            cob_brand::STATE_DIR_ENV,
-            dir.display()
-        );
-    }
-    if let Some(config) = dirs::config_dir() {
-        if let Some(path) = state_path_under(&config, cob_brand::SLUG, cob_brand::LEGACY_SLUG) {
-            return path;
-        }
-    }
-    if let Some(exe_dir) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(PathBuf::from))
-    {
-        let current = format!(".{}", cob_brand::SLUG);
-        let legacy = format!(".{}", cob_brand::LEGACY_SLUG);
-        if let Some(path) = state_path_under(&exe_dir, &current, &legacy) {
-            return path;
-        }
-    }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let current = format!(".{}", cob_brand::SLUG);
-    let legacy = format!(".{}", cob_brand::LEGACY_SLUG);
-    state_path_under(&cwd, &current, &legacy).unwrap_or_else(|| storage::state(&cwd.join(current)))
-}
-
-/// `COBDECK_STATE_DIR` when it names a directory; empty values are ignored so
-/// an unset-but-present variable (some shells inherit one) is not treated as
-/// the current directory.
-fn state_dir_override() -> Option<PathBuf> {
-    state_dir_override_from(std::env::var_os(cob_brand::STATE_DIR_ENV))
-}
-
-fn state_dir_override_from(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
-    value.filter(|value| !value.is_empty()).map(PathBuf::from)
-}
-
-/// Pick `<base>/<name>/state.json` when that directory is writable, migrating
-/// data from `<base>/<legacy>` first.
-fn state_path_under(base: &Path, name: &str, legacy: &str) -> Option<PathBuf> {
-    let dir = base.join(name);
-    if !writable_dir(&dir) {
-        return None;
-    }
-    migrate_legacy_state(&base.join(legacy), &dir);
-    Some(storage::state(&dir))
-}
-
-/// Copy a pre-rename state directory once. Existing files in the new
-/// directory always win, so a partially migrated or newer install is kept.
-fn migrate_legacy_state(legacy: &Path, current: &Path) {
-    if storage::state(current).exists() || !legacy.is_dir() {
-        return;
-    }
-    match copy_missing(legacy, current) {
-        Ok(0) => {}
-        Ok(copied) => log::info!(
-            "{}: migrated {copied} file(s) from {}",
-            cob_brand::NAME,
-            legacy.display()
-        ),
-        Err(error) => log::warn!(
-            "{}: could not migrate state from {}: {error}",
-            cob_brand::NAME,
-            legacy.display()
-        ),
-    }
-}
-
-/// Recursively copy files that do not exist yet, returning how many were
-/// written. Directories are created as needed.
-fn copy_missing(source: &Path, target: &Path) -> std::io::Result<usize> {
-    std::fs::create_dir_all(target)?;
-    let mut copied = 0;
-    for entry in std::fs::read_dir(source)? {
-        let entry = entry?;
-        let from = entry.path();
-        let to = target.join(entry.file_name());
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            copied += copy_missing(&from, &to)?;
-        } else if file_type.is_file() && !to.exists() {
-            std::fs::copy(&from, &to)?;
-            copied += 1;
-        }
-    }
-    Ok(copied)
-}
-
-/// Some sandboxed/portable launches cannot write to AppData even though the
-/// directory can be created. Probe with a real file before choosing the path.
-fn writable_dir(dir: &Path) -> bool {
-    if std::fs::create_dir_all(dir).is_err() {
-        return false;
-    }
-    let probe = dir.join(".write-probe");
-    match std::fs::write(&probe, b"probe") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(probe);
-            true
-        }
-        Err(_) => false,
-    }
+    storage::state_path()
 }
 
 fn display_path(path: &Path) -> String {
@@ -4172,73 +4099,6 @@ mod tests {
         assert_eq!(
             image_anchor_zoom((100.0, 100.0), (100.0, 100.0), 2.0, 4.0),
             (100.0, 100.0)
-        );
-    }
-
-    #[test]
-    fn legacy_state_directory_is_copied_once() {
-        let root = std::env::temp_dir().join(format!("cobdeck-migrate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let legacy = root.join(cob_brand::LEGACY_SLUG);
-        let current = root.join(cob_brand::SLUG);
-        std::fs::create_dir_all(legacy.join("nested")).unwrap();
-        std::fs::write(legacy.join("state.json"), b"old-state").unwrap();
-        std::fs::write(legacy.join("settings.json"), b"old-settings").unwrap();
-        std::fs::write(legacy.join("nested").join("extra"), b"extra").unwrap();
-
-        migrate_legacy_state(&legacy, &current);
-
-        assert_eq!(
-            std::fs::read(current.join("state.json")).unwrap(),
-            b"old-state"
-        );
-        assert_eq!(
-            std::fs::read(current.join("settings.json")).unwrap(),
-            b"old-settings"
-        );
-        assert_eq!(
-            std::fs::read(current.join("nested").join("extra")).unwrap(),
-            b"extra"
-        );
-
-        // A state file that already exists in the new location is never
-        // replaced by the legacy copy.
-        std::fs::write(current.join("state.json"), b"new-state").unwrap();
-        std::fs::write(legacy.join("state.json"), b"stale-state").unwrap();
-        migrate_legacy_state(&legacy, &current);
-        assert_eq!(
-            std::fs::read(current.join("state.json")).unwrap(),
-            b"new-state"
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn state_path_uses_the_product_slug_and_migrates() {
-        let root = std::env::temp_dir().join(format!("cobdeck-state-path-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let legacy = root.join(cob_brand::LEGACY_SLUG);
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::write(legacy.join("state.json"), b"state").unwrap();
-
-        let path = state_path_under(&root, cob_brand::SLUG, cob_brand::LEGACY_SLUG).unwrap();
-
-        assert_eq!(path, root.join(cob_brand::SLUG).join("state.json"));
-        assert_eq!(std::fs::read(&path).unwrap(), b"state");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn state_dir_override_ignores_an_empty_value() {
-        assert_eq!(state_dir_override_from(None), None);
-        assert_eq!(
-            state_dir_override_from(Some(std::ffi::OsString::new())),
-            None
-        );
-        assert_eq!(
-            state_dir_override_from(Some(std::ffi::OsString::from("D:\\tmp\\cobdeck"))),
-            Some(PathBuf::from("D:\\tmp\\cobdeck"))
         );
     }
 

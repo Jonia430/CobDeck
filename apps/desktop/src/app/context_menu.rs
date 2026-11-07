@@ -19,6 +19,26 @@ fn context_menu_size(target: &ContextMenuTarget, editor_count: usize) -> (f32, f
     }
 }
 
+/// Move the keyboard highlight over the enabled rows. `enabled` holds the
+/// visual indices of rows that can run; `current` is the highlight before the
+/// move (an index into `enabled`). Wraps from the first/last enabled row.
+pub(super) fn next_enabled_index(
+    enabled: &[usize],
+    current: Option<usize>,
+    up: bool,
+) -> Option<usize> {
+    if enabled.is_empty() {
+        return None;
+    }
+    let next = match (current, up) {
+        (Some(position), true) => position.saturating_sub(1),
+        (Some(position), false) => (position + 1).min(enabled.len() - 1),
+        (None, true) => enabled.len() - 1,
+        (None, false) => 0,
+    };
+    enabled.get(next).copied()
+}
+
 impl CobDeckApp {
     pub(super) fn begin_rename(
         &mut self,
@@ -64,6 +84,7 @@ impl CobDeckApp {
             x: x.clamp(8.0, max_x),
             y: y.clamp(8.0, max_y),
             target,
+            selected: None,
         });
         cx.notify();
     }
@@ -96,6 +117,15 @@ impl CobDeckApp {
         } else {
             theme::text()
         };
+        let index = self.context_menu_actions.borrow().len();
+        let selected = self.context_menu.as_ref().and_then(|menu| menu.selected) == Some(index);
+        let action = Rc::new(action);
+        self.context_menu_actions
+            .borrow_mut()
+            .push(ContextMenuAction {
+                enabled,
+                run: action.clone(),
+            });
         div()
             .id(id)
             .px_3()
@@ -104,6 +134,7 @@ impl CobDeckApp {
             .items_center()
             .text_xs()
             .text_color(rgba(color))
+            .when(selected && enabled, |this| this.bg(rgba(theme::selected())))
             .when(enabled, |this| {
                 this.cursor_pointer()
                     .hover(|style| style.bg(rgba(theme::selected())))
@@ -129,6 +160,9 @@ impl CobDeckApp {
         _window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // Rebuilt with every paint; the keyboard handler uses the last list,
+        // which matches exactly what was on screen when the key was pressed.
+        self.context_menu_actions.borrow_mut().clear();
         let Some(menu) = self.context_menu.as_ref() else {
             return div().into_any_element();
         };
@@ -676,10 +710,20 @@ impl CobDeckApp {
                     |this, _window, cx| this.git_remote(GitRemote::Push, cx),
                     cx,
                 ));
-                items.push(self.context_item(
+                let stash_available = self.remote_git.is_none();
+                items.push(self.context_item_enabled(
                     "ctx-git-stash",
-                    self.tr("Stash changes", "储藏更改"),
+                    if stash_available {
+                        self.tr("Stash changes", "储藏更改").to_string()
+                    } else {
+                        self.tr(
+                            "Stash changes (not available over SSH)",
+                            "储藏更改（SSH 窗口暂不支持）",
+                        )
+                        .to_string()
+                    },
                     false,
+                    stash_available,
                     |this, _window, cx| this.stash_changes(cx),
                     cx,
                 ));
@@ -863,5 +907,23 @@ impl CobDeckApp {
         }
         self.persist_layouts(cx);
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_enabled_index;
+
+    #[test]
+    fn keyboard_navigation_skips_disabled_rows_and_stops_at_the_edges() {
+        let enabled = [0, 2, 5];
+        assert_eq!(next_enabled_index(&enabled, None, false), Some(0));
+        assert_eq!(next_enabled_index(&enabled, None, true), Some(5));
+        assert_eq!(next_enabled_index(&enabled, Some(0), false), Some(2));
+        assert_eq!(next_enabled_index(&enabled, Some(2), false), Some(5));
+        // The highlight stays on the last/first enabled row.
+        assert_eq!(next_enabled_index(&enabled, Some(2), false), Some(5));
+        assert_eq!(next_enabled_index(&enabled, Some(0), true), Some(0));
+        assert_eq!(next_enabled_index(&[], None, false), None);
     }
 }

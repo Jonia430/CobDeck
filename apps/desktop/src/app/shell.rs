@@ -1136,7 +1136,7 @@ impl CobDeckApp {
     /// of repeating the host. A manual pane rename still takes precedence.
     pub(super) fn pane_header_label(&self, pane: &PaneRuntime) -> String {
         let default_title = match pane.kind {
-            SessionKind::Local => pane.session.label.clone(),
+            SessionKind::Local => pane.session.label().to_string(),
             SessionKind::Ssh => pane
                 .ssh_control
                 .as_ref()
@@ -1147,7 +1147,7 @@ impl CobDeckApp {
             return pane.title.clone();
         }
         match pane.kind {
-            SessionKind::Local => pane.session.label.clone(),
+            SessionKind::Local => pane.session.label().to_string(),
             SessionKind::Ssh => self
                 .remote
                 .as_ref()

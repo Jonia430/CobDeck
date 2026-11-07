@@ -262,7 +262,7 @@ mod paint_stats {
 
     pub fn enabled() -> bool {
         *ENABLED.get_or_init(|| {
-            cfg!(debug_assertions) || std::env::var_os("COBDECK_FRAME_BUDGET").is_some()
+            cfg!(debug_assertions) || std::env::var_os(cob_brand::FRAME_BUDGET_ENV).is_some()
         })
     }
 

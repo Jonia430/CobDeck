@@ -274,6 +274,14 @@ impl TextField {
         cx.notify();
     }
 
+    /// Select the whole value so the next keystroke replaces it.
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.anchor = Some(0);
+        self.caret = self.value.len();
+        self.typing = false;
+        cx.notify();
+    }
+
     /// Show or hide a masked value. Masking also selects the single-line
     /// renderer, so the shaped line cache must be invalidated.
     pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
@@ -366,12 +374,6 @@ impl TextField {
             (self.caret, anchor)
         };
         (start < end).then_some(start..end)
-    }
-
-    fn select_all(&mut self) {
-        self.anchor = Some(0);
-        self.caret = self.value.len();
-        self.typing = false;
     }
 
     fn set_caret(&mut self, caret: usize, extend: bool) {
@@ -660,7 +662,7 @@ impl TextField {
         let shift = keystroke.modifiers.shift;
         if keystroke.modifiers.control || keystroke.modifiers.platform {
             match keystroke.key.as_str() {
-                "a" => self.select_all(),
+                "a" => self.select_all(cx),
                 "c" => {
                     if let Some(selection) = self.selection() {
                         let text = self.value[selection].to_string();

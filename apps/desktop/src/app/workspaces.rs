@@ -869,6 +869,7 @@ mod tests {
         FileContent {
             path: path.to_string(),
             abs_path: PathBuf::from(path),
+            root: None,
             text: text.to_string(),
             etag: String::new(),
             mtime: 0,

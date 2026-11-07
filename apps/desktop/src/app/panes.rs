@@ -120,6 +120,25 @@ impl CobDeckApp {
         }
     }
 
+    /// Push the current settings excludes into every live remote file system.
+    /// `RemoteFs` is cloned into a `FilesService` on demand, so the stored
+    /// pane copy is the one that must be updated.
+    pub(super) fn apply_remote_excludes(&mut self) {
+        let excludes = self.settings.search.exclude.clone();
+        for pane in self.panes.values_mut() {
+            if let Some(fs) = pane.remote_fs.as_mut() {
+                fs.set_excludes(excludes.clone());
+            }
+        }
+        for space in self.spaces.values_mut() {
+            for pane in space.panes.values_mut() {
+                if let Some(fs) = pane.remote_fs.as_mut() {
+                    fs.set_excludes(excludes.clone());
+                }
+            }
+        }
+    }
+
     pub(super) fn active_remote_git(&self) -> Option<RemoteGit> {
         let (_, pane_id) = self.active_ids()?;
         let pane = self.panes.get(&pane_id)?;
@@ -139,7 +158,7 @@ impl CobDeckApp {
     /// layouts restored without a workspace.
     pub(super) fn shell_cwd(&self, pane_cwd: Option<PathBuf>) -> Option<PathBuf> {
         preferred_shell_cwd(
-            self.workspaces.active_root(),
+            self.workspaces.active_local_root().map(Path::to_path_buf),
             pane_cwd,
             std::env::current_dir().ok(),
         )
@@ -288,8 +307,8 @@ impl CobDeckApp {
         program: Option<String>,
         args: Vec<String>,
     ) -> String {
-        let title = self.unique_title(&handle.label);
-        let kind = handle.kind;
+        let title = self.unique_title(handle.label());
+        let kind = handle.kind();
         let search_placeholder = self.tr("search…", "搜索…");
         let view = cx.new(|cx| TerminalView::new(handle.clone(), search_placeholder, cx));
         self.subscribe_terminal_meta(&view, cx);

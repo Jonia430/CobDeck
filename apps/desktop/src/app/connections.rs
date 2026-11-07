@@ -7,7 +7,9 @@
 
 use super::*;
 
-use cob_connections::{RecentEntry, RecentStore, SavedAuth, SavedSession, SavedSessions};
+use cob_connections::{
+    LoadWarning, RecentEntry, RecentStore, SavedAuth, SavedSession, SavedSessions,
+};
 
 /// One saved session as the SSH picker and the connect form show it.
 pub(crate) struct SavedSessionRow {
@@ -27,17 +29,31 @@ pub(crate) struct Connections {
     sorted: RefCell<Option<Rc<Vec<SavedSessionRow>>>>,
     recent_path: PathBuf,
     saved_path: PathBuf,
+    /// Corrupt files that were backed up during load. The app shows them once
+    /// so a user who lost their connection list knows where the copy went.
+    warnings: Vec<LoadWarning>,
 }
 
 impl Connections {
     pub(crate) fn load(state_path: &Path) -> Self {
+        let recent_path = crate::storage::recents(state_path);
+        let saved_path = crate::storage::ssh_sessions(state_path);
+        let recent = RecentStore::load(&recent_path);
+        let saved = SavedSessions::load(&saved_path);
+        let warnings = recent.warnings.into_iter().chain(saved.warnings).collect();
         Self {
-            recent: RecentStore::load_or_default(&crate::storage::recents(state_path)),
-            saved: SavedSessions::load_or_default(&crate::storage::ssh_sessions(state_path)),
+            recent: recent.store,
+            saved: saved.store,
             sorted: RefCell::new(None),
-            recent_path: crate::storage::recents(state_path),
-            saved_path: crate::storage::ssh_sessions(state_path),
+            recent_path,
+            saved_path,
+            warnings,
         }
+    }
+
+    /// Take the load warnings so they are reported exactly once.
+    pub(crate) fn take_warnings(&mut self) -> Vec<LoadWarning> {
+        std::mem::take(&mut self.warnings)
     }
 
     /// Seed the picker with the workspaces that already exist, then promote the
@@ -46,11 +62,13 @@ impl Connections {
     pub(crate) fn seed(&mut self, workspaces: &WorkspaceSet) {
         if self.recent.is_empty() {
             for workspace in workspaces.workspaces().iter().rev() {
-                self.recent.record_local(workspace.root.clone());
+                if let Some(root) = workspace.local_root() {
+                    self.recent.record_local(root.to_path_buf());
+                }
             }
         }
-        if let Some(root) = workspaces.active_root() {
-            self.recent.record_local(root);
+        if let Some(root) = workspaces.active_local_root() {
+            self.recent.record_local(root.to_path_buf());
         }
         self.save_recent();
     }
@@ -227,19 +245,19 @@ impl Connections {
 impl CobDeckApp {
     pub(crate) fn seed_connections(&mut self) {
         self.connections.seed(&self.workspaces);
-        if let Some(root) = self.workspaces.active_root() {
-            self.connections.record_local(&root);
+        if let Some(root) = self.workspaces.active_local_root() {
+            self.connections.record_local(root);
         }
     }
 
     pub(crate) fn record_local_workspace(&mut self) {
-        // Remote roots look like `PathBuf`s but are POSIX strings; they must
-        // never enter the local recents list.
+        // Remote roots are POSIX strings; they must never enter the local
+        // recents list.
         if self.is_remote() {
             return;
         }
-        if let Some(root) = self.workspaces.active_root() {
-            self.connections.record_local(&root);
+        if let Some(root) = self.workspaces.active_local_root() {
+            self.connections.record_local(root);
         }
     }
 

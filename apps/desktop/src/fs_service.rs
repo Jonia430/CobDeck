@@ -1316,6 +1316,7 @@ fn content_from_remote(root: &str, file: cob_remote::RemoteFile) -> FileContent 
     let language = extension_of(&file.path);
     FileContent {
         abs_path: PathBuf::from(remote_abs_path(root, &file.path)),
+        root: None,
         path: file.path,
         line_count: file.text.lines().count().max(1),
         text: file.text,

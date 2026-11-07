@@ -83,7 +83,7 @@ impl CobDeckApp {
         }
         self.fs = self
             .workspaces
-            .active_root()
+            .active_local_root()
             .and_then(|root| LocalFs::new(root).ok());
         // A workspace switch must not merge the previous workspace's tree.
         self.tree = TreeState::default();
@@ -535,7 +535,7 @@ impl CobDeckApp {
 
     pub(super) fn start_files_watcher(&mut self, cx: &mut Context<Self>) {
         self.files_watcher = None;
-        let Some(root) = self.workspaces.active_root() else {
+        let Some(root) = self.workspaces.active_local_root() else {
             return;
         };
 
@@ -551,7 +551,7 @@ impl CobDeckApp {
                 return;
             }
         };
-        if let Err(error) = watcher.watch(&root, RecursiveMode::Recursive) {
+        if let Err(error) = watcher.watch(root, RecursiveMode::Recursive) {
             log::warn!("file watcher: {error}");
             return;
         }
@@ -593,7 +593,7 @@ impl CobDeckApp {
     }
 
     pub(super) fn handle_files_changed(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let Some(root) = self.workspaces.active_root() else {
+        let Some(root) = self.workspaces.active_local_root() else {
             return;
         };
         let mut refresh_root = false;
@@ -602,7 +602,7 @@ impl CobDeckApp {
         let mut relatives = Vec::new();
 
         for path in paths {
-            let Ok(relative) = path.strip_prefix(&root) else {
+            let Ok(relative) = path.strip_prefix(root) else {
                 continue;
             };
             let relative = relative.to_string_lossy().replace('\\', "/");
@@ -665,7 +665,9 @@ impl CobDeckApp {
                     continue;
                 }
                 match fs.stat(&editor.path) {
-                    Err(_) => {
+                    // Only a missing file means "deleted". A permission or I/O
+                    // error must not mark the buffer as an orphan or close it.
+                    Err(FsError::NotFound(_)) => {
                         editor.orphan = true;
                         editor.external_change = Some(ExternalChange {
                             mtime: 0,
@@ -676,6 +678,10 @@ impl CobDeckApp {
                             remove.push(index);
                         }
                     }
+                    Err(error) => {
+                        editor.error = Some(error.to_string());
+                        continue;
+                    }
                     Ok(_) => {
                         editor.orphan = false;
                         let Ok(content) = fs.read_file(&editor.path) else {
@@ -683,13 +689,7 @@ impl CobDeckApp {
                         };
                         if !editor.dirty() {
                             if content.etag != editor.etag {
-                                let cursor = editor.cursor;
-                                let preview = editor.tab_preview;
-                                let version = editor.version.wrapping_add(1);
-                                *editor = OpenFile::from_content(content);
-                                editor.version = version;
-                                editor.cursor = editor_floor_char_boundary(&editor.text, cursor);
-                                editor.tab_preview = preview;
+                                editor::replace_open_file_from_content(editor, content, true);
                                 reloaded = true;
                             }
                             editor.external_change = None;
@@ -2713,8 +2713,14 @@ impl CobDeckApp {
             .items_center()
             .justify_center()
             .bg(theme::overlay())
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _event, _window, cx| {
+                // Clicking the backdrop cancels, like the other modal dialogs.
+                this.pending_move_conflict = None;
+                cx.notify();
+            }))
             .child(
                 div()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .w(px(440.0))
                     .rounded_lg()
                     .bg(rgba(theme::panel()))

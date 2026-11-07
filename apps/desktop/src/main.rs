@@ -69,49 +69,10 @@ pub(crate) fn default_window_size(display_width: f32, display_height: f32) -> (f
     )
 }
 
-/// First writable location for a runtime file. Prefers the per-user data
-/// directory and falls back to a portable `.cobdeck` folder next to the
-/// executable or in the working directory, matching the state-file policy.
-///
-/// An explicit `COBDECK_STATE_DIR` (the same variable the app hands to child
-/// shells) keeps logs beside the state instead, so smoke and benchmark runs
-/// are fully self-contained.
-fn runtime_file(name: &str) -> Option<std::path::PathBuf> {
-    if let Some(dir) = std::env::var_os(cob_brand::STATE_DIR_ENV)
-        && !dir.is_empty()
-    {
-        let dir = std::path::PathBuf::from(dir);
-        if std::fs::create_dir_all(&dir).is_ok() {
-            return Some(dir.join(name));
-        }
-    }
-    let mut candidates = Vec::new();
-    if let Some(dir) = dirs::data_local_dir() {
-        candidates.push(dir.join(cob_brand::SLUG).join(name));
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.join(cob_brand::HIDDEN_DIR).join(name));
-    }
-    if let Ok(dir) = std::env::current_dir() {
-        candidates.push(dir.join(cob_brand::HIDDEN_DIR).join(name));
-    }
-    candidates.into_iter().find(|path| {
-        path.parent()
-            .is_some_and(|parent| std::fs::create_dir_all(parent).is_ok())
-            && std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .is_ok()
-    })
-}
-
 /// Panics raised inside GPUI/Win32 callbacks abort the process, and a GUI
 /// process has no console, so keep the message and a backtrace on disk.
 fn install_panic_hook() {
-    let path = runtime_file("panic.log");
+    let path = storage::runtime_file("panic.log");
     std::panic::set_hook(Box::new(move |info| {
         use std::io::Write as _;
         let message = format!("{info}");
@@ -138,7 +99,7 @@ fn install_panic_hook() {
 fn init_logging() {
     let mut builder =
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
-    if let Some(path) = runtime_file(cob_brand::LOG_FILE)
+    if let Some(path) = storage::runtime_file(cob_brand::LOG_FILE)
         && let Ok(file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

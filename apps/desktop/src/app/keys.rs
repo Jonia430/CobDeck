@@ -132,6 +132,12 @@ impl CobDeckApp {
                 self.pending_move_conflict = None;
                 cx.stop_propagation();
                 cx.notify();
+            } else if key == "enter" {
+                // The non-destructive choice is the default, matching the
+                // focused "Keep both" button.
+                self.resolve_move_conflict(false, cx);
+                cx.stop_propagation();
+                cx.notify();
             }
             return;
         }
@@ -429,24 +435,111 @@ impl CobDeckApp {
             return;
         }
 
-        if self.context_menu.is_some() && key == "escape" {
-            self.context_menu = None;
+        if self.context_menu.is_some() {
+            if key == "escape" {
+                self.context_menu = None;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if key == "up" || key == "down" {
+                let actions = self.context_menu_actions.borrow();
+                let enabled: Vec<usize> = actions
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, action)| action.enabled.then_some(index))
+                    .collect();
+                let current = self
+                    .context_menu
+                    .as_ref()
+                    .and_then(|menu| menu.selected)
+                    .and_then(|selected| enabled.iter().position(|&index| index == selected));
+                if let Some(next) = context_menu::next_enabled_index(&enabled, current, key == "up")
+                    && let Some(menu) = self.context_menu.as_mut()
+                {
+                    menu.selected = Some(next);
+                }
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if key == "enter" {
+                let action = self
+                    .context_menu
+                    .as_ref()
+                    .and_then(|menu| menu.selected)
+                    .and_then(|selected| {
+                        self.context_menu_actions
+                            .borrow()
+                            .get(selected)
+                            .filter(|action| action.enabled)
+                            .map(|action| action.run.clone())
+                    });
+                if let Some(action) = action {
+                    self.context_menu = None;
+                    action(self, window, cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            // The menu is modal: other keys must not reach the panes.
             cx.stop_propagation();
-            cx.notify();
             return;
         }
 
-        if self.custom_agent_form.is_some() && key == "escape" {
-            self.custom_agent_form = None;
-            cx.stop_propagation();
-            cx.notify();
+        if self.custom_agent_form.is_some() {
+            if key == "escape" {
+                self.custom_agent_form = None;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            // Enter submits unless an IME composition is active.
+            let composing = self.custom_agent_form.as_ref().is_some_and(|form| {
+                form.id.read(cx).is_composing()
+                    || form.name.read(cx).is_composing()
+                    || form.bin.read(cx).is_composing()
+                    || form.args.read(cx).is_composing()
+            });
+            if key == "enter" && !composing {
+                self.save_custom_agent(cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
             return;
         }
 
-        if self.hunks.is_some() && key == "escape" {
-            self.hunks = None;
-            cx.stop_propagation();
-            cx.notify();
+        if let Some(view) = self.hunks.as_ref() {
+            match key.as_str() {
+                "escape" => {
+                    self.hunks = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "up" | "down" => {
+                    let len = view.hunks.len();
+                    if len > 0 {
+                        self.hunk_selection = if key == "up" {
+                            self.hunk_selection.saturating_sub(1)
+                        } else {
+                            (self.hunk_selection + 1).min(len - 1)
+                        };
+                        self.hunk_scroll.scroll_to_item(self.hunk_selection);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+                "enter" => {
+                    let index = self.hunk_selection;
+                    if index < view.hunks.len() {
+                        self.apply_hunk(index, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }
             return;
         }
 

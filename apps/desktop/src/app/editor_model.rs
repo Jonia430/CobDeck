@@ -199,7 +199,7 @@ impl OpenFile {
     pub(super) fn from_content(content: FileContent) -> Self {
         let image = content.image;
         let image_limit = if image {
-            image_info::limit_for_path(&content.abs_path)
+            image_info::limit_for_content(&content)
         } else {
             None
         };
@@ -245,7 +245,7 @@ impl OpenFile {
                         image = false;
                     }
                 }
-                _ => image_limit = image_info::limit_for_path(&content.abs_path),
+                _ => image_limit = image_info::limit_for_content(&content),
             }
         }
         Self::from_parts(content, abs_path, image, image_limit, remote)

@@ -1347,14 +1347,14 @@ impl CobDeckApp {
             self.sync_scm_snapshot();
             return;
         }
-        let Some(root) = self.workspaces.active_root() else {
+        let Some(root) = self.workspaces.active_local_root() else {
             self.git = None;
             self.set_git_status(None);
             self.git_error = Some(self.tr("no workspace", "没有工作区"));
             self.sync_scm_snapshot();
             return;
         };
-        match GitRepo::new(root) {
+        match GitRepo::new(root.to_path_buf()) {
             Ok(repo) => {
                 self.set_git_status(repo.status().ok());
                 self.git_branches = repo.branches().unwrap_or_default();
@@ -1414,7 +1414,7 @@ impl CobDeckApp {
             self.sync_scm_snapshot();
             return;
         }
-        let Some(root) = self.workspaces.active_root() else {
+        let Some(root) = self.workspaces.active_local_root() else {
             self.git = None;
             self.set_git_status(None);
             self.git_error = Some(self.tr("no workspace", "没有工作区"));
@@ -1430,7 +1430,7 @@ impl CobDeckApp {
         let details = self.git_panel_visible();
         let start = match self.git.clone() {
             Some(repo) => LocalGitStart::Existing(repo),
-            None => LocalGitStart::Open(root),
+            None => LocalGitStart::Open(root.to_path_buf()),
         };
         self.spawn_local_git_refresh(
             start,
@@ -1934,6 +1934,7 @@ impl CobDeckApp {
                                 PathBuf::from(&remote_for_view.root),
                                 Some(remote_for_view),
                             ));
+                            this.hunk_selection = 0;
                             this.hunk_scroll.scroll_to_item(0);
                             this.git_error = None;
                         }
@@ -1952,6 +1953,7 @@ impl CobDeckApp {
         match repo.diff_hunks(&path, staged) {
             Ok(hunks) => {
                 self.hunks = Some(HunkView::new(path, staged, hunks, repo_root, None));
+                self.hunk_selection = 0;
                 self.hunk_scroll.scroll_to_item(0);
                 self.git_error = None;
             }
@@ -2140,6 +2142,18 @@ impl CobDeckApp {
             .and_then(|status| status.files.iter().find(|file| file.path == path))
             .is_some_and(|file| file.index == '?' || file.kind == "untracked");
         if let Some(remote) = self.remote_git.clone() {
+            // SFTP has no recycle bin. `git clean -f` would destroy an
+            // untracked file with no undo, so refuse when the user asked for
+            // recoverable deletes; the FILES panel's delete flow states that
+            // remote deletion is permanent before doing the same thing.
+            if untracked && !has_rename_source && self.settings.scm.discard_untracked_to_trash {
+                self.git_error = Some(self.tr(
+                    "Remote deletion is permanent. Delete the file from FILES instead, or turn off “Discard untracked to trash” to allow git clean.",
+                    "远程删除无法恢复。请改用 FILES 删除，或关闭“未跟踪文件丢弃到回收站”以允许 git clean。",
+                ).to_string());
+                cx.notify();
+                return;
+            }
             let command = remote_discard_command(&remote.root, &paths);
             match command {
                 Ok(command) => self.run_remote_git_paths_raw(command, paths, cx),
@@ -2742,6 +2756,17 @@ impl CobDeckApp {
     }
 
     pub(super) fn stash_changes(&mut self, cx: &mut Context<Self>) {
+        if self.remote_git.is_some() {
+            self.git_error = Some(
+                self.tr(
+                    "Stash is not available in SSH windows yet.",
+                    "SSH 窗口暂不支持储藏。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         if let Some(repo) = self.git.as_ref() {
             match repo.stash("CobDeck stash", true) {
                 Ok(_) => self.git_error = None,
@@ -2753,6 +2778,17 @@ impl CobDeckApp {
     }
 
     pub(super) fn apply_stash(&mut self, commit: String, pop: bool, cx: &mut Context<Self>) {
+        if self.remote_git.is_some() {
+            self.git_error = Some(
+                self.tr(
+                    "Stash is not available in SSH windows yet.",
+                    "SSH 窗口暂不支持储藏。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         if let Some(repo) = self.git.as_ref() {
             match repo.stash_apply(&commit, pop) {
                 Ok(_) => self.git_error = None,
@@ -2763,6 +2799,17 @@ impl CobDeckApp {
     }
 
     pub(super) fn drop_stash(&mut self, commit: String, cx: &mut Context<Self>) {
+        if self.remote_git.is_some() {
+            self.git_error = Some(
+                self.tr(
+                    "Stash is not available in SSH windows yet.",
+                    "SSH 窗口暂不支持储藏。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         if let Some(repo) = self.git.as_ref() {
             match repo.stash_drop(&commit) {
                 Ok(()) => self.git_error = None,

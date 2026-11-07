@@ -163,11 +163,17 @@ impl CobDeckApp {
             } else {
                 self.tr("Stage hunk", "暂存此 hunk")
             };
+            let selected = index == self.hunk_selection;
             rows.push(
                 div()
                     .rounded_md()
                     .border_1()
-                    .border_color(rgba(theme::border()))
+                    .border_color(rgba(if selected {
+                        theme::accent_border()
+                    } else {
+                        theme::border()
+                    }))
+                    .when(selected, |this| this.bg(rgba(theme::accent_bg())))
                     .p_2()
                     .flex()
                     .flex_col()
@@ -532,170 +538,6 @@ impl CobDeckApp {
                         ),
                     ),
             )
-            .into_any_element()
-    }
-
-    pub(super) fn palette_modal(&self, cx: &mut Context<Self>) -> AnyElement {
-        // Keep all results; slide the visible window so the selection is
-        // always on screen and later matches remain reachable.
-        let total = self.palette_results.len();
-        let start = if total <= palette::PALETTE_VISIBLE_ROWS {
-            0
-        } else {
-            let half = palette::PALETTE_VISIBLE_ROWS / 2;
-            self.palette_index
-                .saturating_sub(half)
-                .min(total - palette::PALETTE_VISIBLE_ROWS)
-        };
-        let mut rows = Vec::new();
-        for (offset, item) in self
-            .palette_results
-            .iter()
-            .skip(start)
-            .take(palette::PALETTE_VISIBLE_ROWS)
-            .enumerate()
-        {
-            let index = start + offset;
-            let active = index == self.palette_index;
-            let label = match item {
-                PaletteItem::Command { command, .. } => self.tr_command(*command),
-                _ => item.label().to_string(),
-            };
-            let detail = item.detail().to_string();
-            let icon = match item {
-                PaletteItem::Command { .. } => "›",
-                PaletteItem::File { .. } => "·",
-                PaletteItem::Content { .. } => "↦",
-            };
-            rows.push(
-                div()
-                    .id(SharedString::from(format!("palette-{index}")))
-                    .px_3()
-                    .py_2()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .when(active, |this| this.bg(rgba(theme::selected())))
-                    .hover(|style| style.bg(rgba(theme::hover())))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.palette_execute(index, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .w(px(14.0))
-                            .text_xs()
-                            .text_color(rgba(if active {
-                                theme::accent()
-                            } else {
-                                theme::muted()
-                            }))
-                            .child(icon),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(280.0))
-                            .overflow_hidden()
-                            .text_sm()
-                            .text_color(rgba(theme::text()))
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .text_xs()
-                            .text_color(rgba(theme::faint()))
-                            .child(detail),
-                    )
-                    .into_any_element(),
-            );
-        }
-        if rows.is_empty() {
-            rows.push(
-                div()
-                    .p_3()
-                    .text_xs()
-                    .text_color(rgba(theme::muted()))
-                    .child(if self.palette_busy {
-                        "searching…"
-                    } else {
-                        "no results"
-                    })
-                    .into_any_element(),
-            );
-        }
-
-        let mut panel = div()
-            .w(px(680.0))
-            .max_h(px(520.0))
-            .mt(px(80.0))
-            .rounded_lg()
-            .bg(rgba(theme::panel()))
-            .border_1()
-            .border_color(rgba(theme::border_strong()))
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(div().p_3().child(self.palette_input.clone()))
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .children(rows),
-            );
-        if let Some(error) = &self.palette_error {
-            panel = panel.child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .text_xs()
-                    .text_color(rgba(theme::danger()))
-                    .child(error.clone()),
-            );
-        }
-        panel = panel.child(
-            div()
-                .px_3()
-                .py_2()
-                .border_t_1()
-                .border_color(rgba(theme::border()))
-                .text_xs()
-                .text_color(rgba(theme::dim()))
-                .child(self.tr(
-                    "↑↓ select · Enter open · Esc close · ? content search",
-                    "↑↓ 选择 · Enter 打开 · Esc 关闭 · ? 搜索内容",
-                )),
-        );
-
-        div()
-            .absolute()
-            .occlude()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_start()
-            .justify_center()
-            .bg(theme::overlay())
-            // Clicking the backdrop dismisses the palette, like VS Code.
-            // Clicks inside the panel are stopped there so the panel itself
-            // stays open (a click on a row still runs that row's action).
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _event, window, cx| {
-                    cx.stop_propagation();
-                    this.close_palette(window, cx);
-                }),
-            )
-            .child(panel.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _event, _window, cx| {
-                    cx.stop_propagation();
-                }),
-            ))
             .into_any_element()
     }
 

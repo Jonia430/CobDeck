@@ -10,8 +10,8 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, FontStyle, FontWeight, HighlightStyle, Hsla, StyledText, UnderlineStyle, div, px,
-    rgb,
+    AnyElement, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveText, StyledText,
+    UnderlineStyle, div, px, rgb,
 };
 
 use crate::fonts::TERMINAL_FONT_FAMILY;
@@ -32,6 +32,9 @@ pub enum Block {
     Quote(Vec<String>),
     List {
         ordered: bool,
+        /// First number of an ordered list, as written in the source. Bullet
+        /// lists ignore it.
+        start: usize,
         items: Vec<ListItem>,
     },
     Code(Vec<String>),
@@ -123,8 +126,11 @@ pub fn render_blocks(blocks: &[Block], width: f32) -> AnyElement {
             .into_any_element();
     }
     let mut children = Vec::with_capacity(blocks.len());
+    // Link hitboxes need a stable id per rendered link; the block walk gives
+    // each one a unique, deterministic slot.
+    let mut link_id = 0usize;
     for block in blocks {
-        children.push(render_block(block));
+        children.push(render_block(block, &mut link_id));
     }
     // A definite width is what makes the paragraphs wrap; inside a scroll
     // container a percentage resolves against the content width instead.
@@ -140,23 +146,27 @@ pub fn render_blocks(blocks: &[Block], width: f32) -> AnyElement {
         .into_any_element()
 }
 
-fn render_block(block: &Block) -> AnyElement {
+fn render_block(block: &Block, link_id: &mut usize) -> AnyElement {
     match block {
-        Block::Heading { level, text } => heading(*level, text),
-        Block::Paragraph(text) => paragraph(text),
-        Block::Quote(lines) => quote(lines),
-        Block::List { ordered, items } => list(*ordered, items),
+        Block::Heading { level, text } => heading(*level, text, link_id),
+        Block::Paragraph(text) => paragraph(text, link_id),
+        Block::Quote(lines) => quote(lines, link_id),
+        Block::List {
+            ordered,
+            start,
+            items,
+        } => list(*ordered, *start, items, link_id),
         Block::Code(lines) => code(lines),
         Block::Rule => div()
             .h(px(1.0))
             .w_full()
             .bg(rgba(theme::border()))
             .into_any_element(),
-        Block::Table { header, rows } => table(header, rows),
+        Block::Table { header, rows } => table(header, rows, link_id),
     }
 }
 
-fn heading(level: usize, text: &str) -> AnyElement {
+fn heading(level: usize, text: &str, link_id: &mut usize) -> AnyElement {
     let (size, weight) = match level {
         1 => (26.0, FontWeight::BOLD),
         2 => (21.0, FontWeight::BOLD),
@@ -164,7 +174,7 @@ fn heading(level: usize, text: &str) -> AnyElement {
         4 => (16.0, FontWeight::SEMIBOLD),
         _ => (14.0, FontWeight::SEMIBOLD),
     };
-    let (plain, spans) = inline(text);
+    let (plain, spans, links) = inline(text);
     div()
         .text_size(px(size))
         .font_weight(weight)
@@ -174,28 +184,28 @@ fn heading(level: usize, text: &str) -> AnyElement {
                 .border_b_1()
                 .border_color(rgba(theme::border_soft()))
         })
-        .child(styled(plain, &spans))
+        .child(styled(plain, &spans, &links, link_id))
         .into_any_element()
 }
 
-fn paragraph(text: &str) -> AnyElement {
-    let (plain, spans) = inline(text);
+fn paragraph(text: &str, link_id: &mut usize) -> AnyElement {
+    let (plain, spans, links) = inline(text);
     div()
         .text_sm()
         .text_color(rgba(theme::text()))
-        .child(styled(plain, &spans))
+        .child(styled(plain, &spans, &links, link_id))
         .into_any_element()
 }
 
-fn quote(lines: &[String]) -> AnyElement {
+fn quote(lines: &[String], link_id: &mut usize) -> AnyElement {
     let mut children = Vec::with_capacity(lines.len());
     for line in lines {
-        let (plain, spans) = inline(line);
+        let (plain, spans, links) = inline(line);
         children.push(
             div()
                 .text_sm()
                 .text_color(rgba(theme::text_secondary()))
-                .child(styled(plain, &spans))
+                .child(styled(plain, &spans, &links, link_id))
                 .into_any_element(),
         );
     }
@@ -223,15 +233,15 @@ fn quote(lines: &[String]) -> AnyElement {
         .into_any_element()
 }
 
-fn list(ordered: bool, items: &[ListItem]) -> AnyElement {
+fn list(ordered: bool, start: usize, items: &[ListItem], link_id: &mut usize) -> AnyElement {
     let mut children = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let marker = if ordered {
-            format!("{}.", index + 1)
+            format!("{}.", start + index)
         } else {
             "•".to_string()
         };
-        let (plain, spans) = inline(&item.text);
+        let (plain, spans, links) = inline(&item.text);
         children.push(
             div()
                 .flex()
@@ -252,7 +262,7 @@ fn list(ordered: bool, items: &[ListItem]) -> AnyElement {
                         .min_w(px(0.0))
                         .text_sm()
                         .text_color(rgba(theme::text()))
-                        .child(styled(plain, &spans)),
+                        .child(styled(plain, &spans, &links, link_id)),
                 )
                 .into_any_element(),
         );
@@ -293,12 +303,27 @@ fn code(lines: &[String]) -> AnyElement {
         .into_any_element()
 }
 
-fn table(header: &[String], rows: &[Vec<String>]) -> AnyElement {
-    let columns = header.len().max(1);
+/// GFM lets a row carry more cells than the separator declared; render the
+/// widest row instead of silently dropping the extra cells.
+fn table_columns(header: &[String], rows: &[Vec<String>]) -> usize {
+    rows.iter()
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0)
+        .max(header.len())
+        .max(1)
+}
+
+fn table(header: &[String], rows: &[Vec<String>], link_id: &mut usize) -> AnyElement {
+    let columns = table_columns(header, rows);
     let mut children = Vec::new();
     let mut head = div().flex().bg(rgba(theme::panel()));
-    for cell in header {
-        head = head.child(table_cell(cell, true));
+    for index in 0..columns {
+        head = head.child(table_cell(
+            header.get(index).map(String::as_str).unwrap_or(""),
+            true,
+            link_id,
+        ));
     }
     children.push(head.into_any_element());
     for row in rows {
@@ -310,6 +335,7 @@ fn table(header: &[String], rows: &[Vec<String>]) -> AnyElement {
             cells = cells.child(table_cell(
                 row.get(index).map(String::as_str).unwrap_or(""),
                 false,
+                link_id,
             ));
         }
         children.push(cells.into_any_element());
@@ -325,8 +351,8 @@ fn table(header: &[String], rows: &[Vec<String>]) -> AnyElement {
         .into_any_element()
 }
 
-fn table_cell(text: &str, header: bool) -> AnyElement {
-    let (plain, spans) = inline(text);
+fn table_cell(text: &str, header: bool, link_id: &mut usize) -> AnyElement {
+    let (plain, spans, links) = inline(text);
     div()
         .flex_1()
         .min_w(px(0.0))
@@ -340,18 +366,41 @@ fn table_cell(text: &str, header: bool) -> AnyElement {
         .when(!header, |this| {
             this.text_color(rgba(theme::text_secondary()))
         })
-        .child(styled(plain, &spans))
+        .child(styled(plain, &spans, &links, link_id))
         .into_any_element()
 }
 
 /// Build the styled text element for a block. The element's own text style
 /// (size, colour) is inherited, only the spans override parts of it.
-fn styled(plain: String, spans: &[(Range<usize>, SpanStyle)]) -> StyledText {
-    StyledText::new(plain).with_highlights(
+///
+/// When the text contains links the result is an [`InteractiveText`] whose
+/// link ranges open in the system browser; `link_id` keeps those hitboxes
+/// stable across frames.
+fn styled(
+    plain: String,
+    spans: &[(Range<usize>, SpanStyle)],
+    links: &[(Range<usize>, String)],
+    link_id: &mut usize,
+) -> AnyElement {
+    let text = StyledText::new(plain).with_highlights(
         spans
             .iter()
             .map(|(range, style)| (range.clone(), highlight(*style))),
-    )
+    );
+    if links.is_empty() {
+        return text.into_any_element();
+    }
+    let id = *link_id;
+    *link_id += 1;
+    let ranges: Vec<Range<usize>> = links.iter().map(|(range, _)| range.clone()).collect();
+    let urls: Vec<String> = links.iter().map(|(_, url)| url.clone()).collect();
+    InteractiveText::new(("markdown-link", id), text)
+        .on_click(ranges, move |index, _window, cx| {
+            if let Some(url) = urls.get(index) {
+                cx.open_url(url);
+            }
+        })
+        .into_any_element()
 }
 
 fn highlight(style: SpanStyle) -> HighlightStyle {
@@ -437,6 +486,7 @@ pub fn parse(markdown: &str) -> Vec<Block> {
         }
         if let Some(first) = list_item(lines[index]) {
             let ordered = first.ordered;
+            let start = first.number;
             let mut items = Vec::new();
             while index < lines.len() {
                 if let Some(item) = list_item(lines[index]) {
@@ -464,7 +514,11 @@ pub fn parse(markdown: &str) -> Vec<Block> {
                     break;
                 }
             }
-            blocks.push(Block::List { ordered, items });
+            blocks.push(Block::List {
+                ordered,
+                start,
+                items,
+            });
             continue;
         }
         if trimmed.starts_with('|')
@@ -516,7 +570,22 @@ fn atx_heading(line: &str) -> Option<(usize, &str)> {
         return None;
     }
     let rest = line[level..].strip_prefix(' ')?;
-    Some((level, rest.trim()))
+    // A closing sequence of `#`s is decorative and must be preceded by space
+    // (so `C#` keeps its `#`).
+    let mut text = rest.trim();
+    while text.ends_with('#') {
+        let without = text.trim_end_matches('#');
+        if without.is_empty() {
+            text = "";
+            break;
+        }
+        if without.ends_with(char::is_whitespace) {
+            text = without.trim_end();
+        } else {
+            break;
+        }
+    }
+    Some((level, text))
 }
 
 fn is_rule(line: &str) -> bool {
@@ -533,6 +602,8 @@ fn is_rule(line: &str) -> bool {
 
 struct ParsedItem {
     ordered: bool,
+    /// The number written in the source; bullets carry 1.
+    number: usize,
     depth: usize,
     text: String,
 }
@@ -540,23 +611,25 @@ struct ParsedItem {
 fn list_item(line: &str) -> Option<ParsedItem> {
     let indent = line.len() - line.trim_start().len();
     let text = line.trim_start();
-    let (ordered, rest) = if let Some(rest) = text
+    let (ordered, number, rest) = if let Some(rest) = text
         .strip_prefix("- ")
         .or_else(|| text.strip_prefix("* "))
         .or_else(|| text.strip_prefix("+ "))
     {
-        (false, rest)
+        (false, 1, rest)
     } else {
         let digits = text.chars().take_while(|ch| ch.is_ascii_digit()).count();
         if digits == 0 || digits > 3 {
             return None;
         }
+        let number = text[..digits].parse::<usize>().ok()?;
         let rest = &text[digits..];
         let rest = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')'))?;
-        (true, rest.strip_prefix(' ')?)
+        (true, number, rest.strip_prefix(' ')?)
     };
     Some(ParsedItem {
         ordered,
+        number,
         depth: indent / 2,
         text: rest.trim().to_string(),
     })
@@ -584,13 +657,21 @@ fn table_cells(line: &str) -> Vec<String> {
         .collect()
 }
 
-/// Strip inline markup and return the plain text plus the styled spans.
+/// Strip inline markup and return the plain text, the styled spans, and the
+/// clickable link ranges with their targets.
 ///
 /// Only `*` emphasis is understood: `_` is too common inside identifiers
 /// (`COBDECK_STATE_DIR`) to treat as markup.
-pub fn inline(source: &str) -> (String, Vec<(Range<usize>, SpanStyle)>) {
+pub fn inline(
+    source: &str,
+) -> (
+    String,
+    Vec<(Range<usize>, SpanStyle)>,
+    Vec<(Range<usize>, String)>,
+) {
     let mut plain = String::with_capacity(source.len());
     let mut spans: Vec<(Range<usize>, SpanStyle)> = Vec::new();
+    let mut links: Vec<(Range<usize>, String)> = Vec::new();
     let mut index = 0;
     while index < source.len() {
         let rest = &source[index..];
@@ -637,6 +718,10 @@ pub fn inline(source: &str) -> (String, Vec<(Range<usize>, SpanStyle)>) {
                         let start = plain.len();
                         plain.push_str(&rest[1..label_end]);
                         spans.push((start..plain.len(), SpanStyle::Link));
+                        links.push((
+                            start..plain.len(),
+                            rest[label_end + 2..label_end + 2 + url_end].to_string(),
+                        ));
                         index += label_end + 1 + 1 + url_end + 1;
                         continue;
                     }
@@ -647,7 +732,7 @@ pub fn inline(source: &str) -> (String, Vec<(Range<usize>, SpanStyle)>) {
         plain.push(ch);
         index += ch.len_utf8();
     }
-    (plain, spans)
+    (plain, spans, links)
 }
 
 fn rgba(hex: u32) -> Hsla {
@@ -677,7 +762,7 @@ mod tests {
                 },
                 Block::Heading {
                     level: 3,
-                    text: "Three ###".to_string()
+                    text: "Three".to_string()
                 },
             ]
         );
@@ -691,6 +776,7 @@ mod tests {
             blocks[1],
             Block::List {
                 ordered: false,
+                start: 1,
                 items: vec![ListItem {
                     depth: 0,
                     text: "item".to_string()
@@ -706,6 +792,7 @@ mod tests {
             blocks[0],
             Block::List {
                 ordered: false,
+                start: 1,
                 items: vec![
                     ListItem {
                         depth: 0,
@@ -726,6 +813,7 @@ mod tests {
             blocks[1],
             Block::List {
                 ordered: true,
+                start: 1,
                 items: vec![
                     ListItem {
                         depth: 0,
@@ -738,6 +826,53 @@ mod tests {
                 ]
             }
         );
+    }
+
+    #[test]
+    fn ordered_lists_keep_their_source_start_and_closing_hashes_are_removed() {
+        let blocks = parse("3. three\n4. four\n\n## C#\n\n## Title ##\n");
+        assert_eq!(
+            blocks[0],
+            Block::List {
+                ordered: true,
+                start: 3,
+                items: vec![
+                    ListItem {
+                        depth: 0,
+                        text: "three".to_string()
+                    },
+                    ListItem {
+                        depth: 0,
+                        text: "four".to_string()
+                    },
+                ]
+            }
+        );
+        assert_eq!(
+            blocks[1],
+            Block::Heading {
+                level: 2,
+                text: "C#".to_string()
+            }
+        );
+        assert_eq!(
+            blocks[2],
+            Block::Heading {
+                level: 2,
+                text: "Title".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn table_columns_cover_the_widest_row() {
+        let header = vec!["a".to_string(), "b".to_string()];
+        let rows = vec![
+            vec!["1".to_string(), "2".to_string()],
+            vec!["3".to_string(), "4".to_string(), "5".to_string()],
+        ];
+        assert_eq!(table_columns(&header, &rows), 3);
+        assert_eq!(table_columns(&header, &[]), 2);
     }
 
     #[test]
@@ -773,8 +908,16 @@ mod tests {
 
     #[test]
     fn inline_markup_is_stripped_and_recorded() {
-        let (plain, spans) = inline("a **bold** and `code` and *it* and [link](https://x.y)");
+        let (plain, spans, links) =
+            inline("a **bold** and `code` and *it* and [link](https://x.y)");
         assert_eq!(plain, "a bold and code and it and link");
+        assert_eq!(
+            links,
+            vec![(
+                plain.find("link").unwrap()..plain.len(),
+                "https://x.y".to_string()
+            )]
+        );
         let styles: Vec<SpanStyle> = spans.iter().map(|(_, style)| *style).collect();
         assert_eq!(
             styles,
@@ -791,7 +934,7 @@ mod tests {
 
     #[test]
     fn underscores_are_left_alone() {
-        let (plain, spans) = inline("COBDECK_STATE_DIR and __init__");
+        let (plain, spans, _) = inline("COBDECK_STATE_DIR and __init__");
         assert_eq!(plain, "COBDECK_STATE_DIR and __init__");
         assert!(spans.is_empty());
     }
@@ -811,7 +954,7 @@ mod tests {
 
     #[test]
     fn images_become_alt_text() {
-        let (plain, spans) = inline("![overview](docs/overview.png)");
+        let (plain, spans, _) = inline("![overview](docs/overview.png)");
         assert_eq!(plain, "overview");
         assert_eq!(spans, vec![(0..8, SpanStyle::Image)]);
     }

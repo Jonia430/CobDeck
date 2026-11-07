@@ -85,10 +85,10 @@ impl CobDeckApp {
     /// Root of the active workspace as a remote path, when this is a remote
     /// window.
     pub(super) fn remote_root_string(&self) -> Option<String> {
-        self.is_remote()
-            .then(|| self.workspaces.active_root())
-            .flatten()
-            .map(|root| display_path(&root))
+        if !self.is_remote() {
+            return None;
+        }
+        self.workspaces.active_remote_root().map(str::to_string)
     }
 
     /// A control channel for work that is not tied to one pane (folder
@@ -144,29 +144,11 @@ impl CobDeckApp {
             control: session.control.clone(),
             config,
         };
-        let display = Bounds::maximized(None, cx);
-        let display_width = f32::from(display.size.width);
-        let display_height = f32::from(display.size.height);
-        let (default_width, default_height) =
-            crate::default_window_size(display_width, display_height);
-        let width = self.settings.window_width.unwrap_or(default_width);
-        let height = self.settings.window_height.unwrap_or(default_height);
-        let fitted = crate::initial_window_size(width, height, display_width, display_height);
-        let bounds = Bounds::centered(None, size(px(fitted.width), px(fitted.height)), cx);
+        let options = self.window_options(title, cx);
         let handle = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some(title.into()),
-                        appears_transparent: true,
-                        ..Default::default()
-                    }),
-                    window_min_size: Some(size(px(fitted.min_width), px(fitted.min_height))),
-                    ..Default::default()
-                },
-                move |window, cx| cx.new(|cx| CobDeckApp::new_remote(window, cx, remote, session)),
-            )
+            .open_window(options, move |window, cx| {
+                cx.new(|cx| CobDeckApp::new_remote(window, cx, remote, session))
+            })
             .map_err(|error| format!("cannot open the SSH window: {error}"))?;
         // Connecting should feel like VS Code: the new remote window comes to
         // the front instead of leaving focus on the local window.
@@ -176,7 +158,14 @@ impl CobDeckApp {
 
     /// Open a separate local window. A remote window never hosts local panes,
     /// so this is the way back to a local shell while staying connected.
-    pub(super) fn open_local_window(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+    /// Shared sizing and titlebar policy for every window this app opens.
+    /// Keeping it in one place stops the first window, later local windows and
+    /// remote windows from drifting apart.
+    pub(super) fn window_options(
+        &self,
+        title: impl Into<gpui::SharedString>,
+        cx: &mut Context<Self>,
+    ) -> WindowOptions {
         let display = Bounds::maximized(None, cx);
         let display_width = f32::from(display.size.width);
         let display_height = f32::from(display.size.height);
@@ -186,20 +175,24 @@ impl CobDeckApp {
         let height = self.settings.window_height.unwrap_or(default_height);
         let fitted = crate::initial_window_size(width, height, display_width, display_height);
         let bounds = Bounds::centered(None, size(px(fitted.width), px(fitted.height)), cx);
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            window_min_size: Some(size(px(fitted.min_width), px(fitted.min_height))),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn open_local_window(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let options = self.window_options(cob_brand::NAME, cx);
         let handle = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some(cob_brand::NAME.into()),
-                        appears_transparent: true,
-                        ..Default::default()
-                    }),
-                    window_min_size: Some(size(px(fitted.min_width), px(fitted.min_height))),
-                    ..Default::default()
-                },
-                |window, cx| cx.new(|cx| CobDeckApp::new(window, cx)),
-            )
+            .open_window(options, |window, cx| {
+                cx.new(|cx| CobDeckApp::new(window, cx))
+            })
             .map_err(|error| {
                 format!(
                     "{}: {error}",
@@ -220,10 +213,7 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         let active = self.workspaces.active_id().map(str::to_string);
-        let root = self
-            .workspaces
-            .active_root()
-            .map(|root| display_path(&root));
+        let root = self.workspaces.active_remote_root().map(str::to_string);
         if let (Some(id), Some(root)) = (active, root) {
             self.install_pending_remote_session(&id, &root, cx);
             self.switch_workspace(&id, window, cx);
@@ -302,8 +292,8 @@ impl CobDeckApp {
             port: saved.port,
             user: saved.user.clone(),
             auth,
-            cols: 110,
-            rows: 32,
+            cols: SSH_TERMINAL_COLS,
+            rows: SSH_TERMINAL_ROWS,
             scrollback: 10_000,
             accept_unknown_host_key: saved.accept_unknown_host_key,
             known_hosts_path: None,
@@ -313,11 +303,12 @@ impl CobDeckApp {
         self.startup_generation = self.startup_generation.wrapping_add(1);
         let generation = self.startup_generation;
         let (tx, rx) = async_channel::bounded(1);
-        let connect_config = config.clone();
+        let mut connect_config = config.clone();
+        connect_config.resolve_alias();
         runtime::runtime().spawn(async move {
             let result = async {
                 let session = tokio::time::timeout(
-                    Duration::from_secs(20),
+                    SSH_CONNECT_TIMEOUT,
                     cob_ssh::connect_session(connect_config),
                 )
                 .await
@@ -511,8 +502,8 @@ impl CobDeckApp {
         // SSH sessions are created by `cob-ssh`, which knows nothing about the
         // UI theme; give the actor the active palette before its first frame.
         handle.set_palette(theme::terminal_palette());
-        let title = self.unique_title(&handle.label);
-        let kind = handle.kind;
+        let title = self.unique_title(handle.label());
+        let kind = handle.kind();
         let search_placeholder = self.tr("search…", "搜索…");
         let view = cx.new(|cx| TerminalView::new(handle.clone(), search_placeholder.clone(), cx));
         self.subscribe_terminal_meta(&view, cx);
@@ -797,6 +788,10 @@ impl CobDeckApp {
                     space.panes.insert(pane_id.clone(), pane);
                     space.layout.add_tab(TabLayout::new(tab_id, title, pane_id));
                 }
+                // The tab only exists as a live pane until the layout is
+                // snapshotted; closing the window during a slow connection
+                // would otherwise lose it.
+                self.persist_layouts(cx);
                 cx.notify();
             }
             RemoteInsert::Split {
@@ -862,6 +857,10 @@ impl CobDeckApp {
         if self.remote_fs_pending.as_deref() == Some(pane_id.as_str()) {
             return;
         }
+        if self.remote_fs_retry_pane.as_deref() != Some(pane_id.as_str()) {
+            self.remote_fs_retries = 0;
+            self.remote_fs_retry_pane = Some(pane_id.clone());
+        }
         let root = pane
             .remote_root
             .clone()
@@ -903,10 +902,13 @@ impl CobDeckApp {
                 }
                 match result {
                     Ok((_, Ok(fs))) => {
+                        this.remote_fs_retries = 0;
                         // Store the server's canonical root so Git, search
                         // and drag-to-terminal paths agree with SFTP even
                         // when the workspace was a symlink.
                         let root = fs.root().to_string();
+                        let mut fs = fs;
+                        fs.set_excludes(this.settings.search.exclude.clone());
                         if let Some(pane) = this.panes.get_mut(&pane_id) {
                             pane.remote_root = Some(root.clone());
                             pane.remote_fs = Some(fs);
@@ -938,6 +940,7 @@ impl CobDeckApp {
                         if active {
                             this.error = Some(error);
                         }
+                        this.schedule_remote_fs_retry(pane_id.clone(), cx);
                         cx.notify();
                     }
                     Err(error) => {
@@ -949,9 +952,43 @@ impl CobDeckApp {
                         if active {
                             this.error = Some(error);
                         }
+                        this.schedule_remote_fs_retry(pane_id.clone(), cx);
                         cx.notify();
                     }
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// Retry a failed SFTP setup a bounded number of times with backoff.
+    /// Three attempts cover a server that is still starting the subsystem
+    /// without hammering a host that will never allow it.
+    fn schedule_remote_fs_retry(&mut self, pane_id: String, cx: &mut Context<Self>) {
+        const MAX_RETRIES: u32 = 3;
+        if self.remote_fs_retries >= MAX_RETRIES {
+            return;
+        }
+        self.remote_fs_retries += 1;
+        let attempt = self.remote_fs_retries;
+        self.remote_fs_retry_generation = self.remote_fs_retry_generation.wrapping_add(1);
+        let generation = self.remote_fs_retry_generation;
+        let delay = Duration::from_millis(500u64 << (attempt - 1));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.remote_fs_retry_generation != generation {
+                    return;
+                }
+                if this
+                    .layout
+                    .active()
+                    .and_then(|tab| tab.active_pane.as_deref())
+                    != Some(pane_id.as_str())
+                {
+                    return;
+                }
+                this.ensure_remote_workspace(cx);
             });
         })
         .detach();
@@ -1551,13 +1588,14 @@ fn expand_remote_tilde(query: &str, home: &str) -> String {
 /// a bounded channel. Callers that need extra work (a split's cwd probe) can
 /// run it concurrently and await both.
 fn connect_remote_session(
-    config: SshConfig,
+    mut config: SshConfig,
 ) -> async_channel::Receiver<Result<SshSession, String>> {
     let (tx, rx) = async_channel::bounded(1);
     runtime::runtime().spawn(async move {
+        config.resolve_alias();
         let started = Instant::now();
         let result =
-            tokio::time::timeout(Duration::from_secs(20), cob_ssh::connect_session(config)).await;
+            tokio::time::timeout(SSH_CONNECT_TIMEOUT, cob_ssh::connect_session(config)).await;
         let result = match result {
             Ok(Ok(session)) => Ok(session),
             Ok(Err(error)) => Err(format!("{error:#}")),

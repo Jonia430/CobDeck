@@ -195,14 +195,19 @@ impl CobDeckApp {
             port,
             user,
             auth,
-            cols: 110,
-            rows: 32,
+            cols: SSH_TERMINAL_COLS,
+            rows: SSH_TERMINAL_ROWS,
             scrollback: 10_000,
             accept_unknown_host_key: self.ssh.trust_new,
             known_hosts_path: None,
             known_hosts_fallback_path: Some(self.known_hosts_fallback.clone()),
         };
-        let config_for_save = config.clone();
+        // `~/.ssh/config` may map the typed alias to a real host, user and
+        // port. Resolve on a copy so the saved profile keeps the alias the
+        // user typed instead of silently turning into the target address.
+        let mut connect_config = config.clone();
+        connect_config.resolve_alias();
+        let config_for_save = config;
         let log_target = format!(
             "{}@{}:{}",
             config_for_save.user, config_for_save.host, config_for_save.port
@@ -233,8 +238,8 @@ impl CobDeckApp {
             // form busy forever; every step already renders, so nothing else
             // bounds the total time.
             let result = match tokio::time::timeout(
-                Duration::from_secs(20),
-                cob_ssh::connect_session(config),
+                SSH_CONNECT_TIMEOUT,
+                cob_ssh::connect_session(connect_config),
             )
             .await
             {
@@ -417,7 +422,8 @@ impl CobDeckApp {
         let registry = resolve_registry(&self.settings.agents, &self.settings.disabled_agents);
         let root = self
             .workspaces
-            .active_root()
+            .active_local_root()
+            .map(|root| root.to_path_buf())
             .or_else(|| self.active_pane().and_then(|pane| pane.cwd.clone()))
             .or_else(|| std::env::current_dir().ok());
         let (tx, rx) = async_channel::bounded(1);
@@ -956,7 +962,14 @@ impl CobDeckApp {
             let sessions_for_delete = sessions.clone();
             let label = row.label.clone();
             let auth_label = if session.is_key() {
-                self.tr("private key", "私钥").to_string()
+                if session.has_secret() {
+                    self.tr("private key + saved passphrase", "私钥 + 已保存口令")
+                } else {
+                    self.tr("private key (passphrase required)", "私钥（需要口令）")
+                }
+                .to_string()
+            } else if session.is_agent() {
+                self.tr("SSH agent", "SSH Agent").to_string()
             } else if session.has_secret() {
                 self.tr("saved password", "已保存密码").to_string()
             } else {

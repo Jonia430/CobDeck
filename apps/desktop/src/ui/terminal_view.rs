@@ -157,9 +157,10 @@ impl TerminalView {
         })
         .detach();
 
-        let events = session.events().clone();
+        // Events are single-consumer: hold the handle, not a cloned receiver.
+        let events = session.clone();
         cx.spawn(async move |this, cx| {
-            while let Ok(event) = events.recv().await {
+            while let Ok(event) = events.events().recv().await {
                 let result = this.update(cx, |this, cx| {
                     match event {
                         SessionEvent::Exited { code } => this.exit = Some(code),

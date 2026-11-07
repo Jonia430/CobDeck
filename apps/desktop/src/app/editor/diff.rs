@@ -1,0 +1,2060 @@
+use super::*;
+
+use cob_gitcmd::PathPlatform;
+
+use crate::fs_service::FilesService;
+
+/// Render a line split around its changed span, with the real characters
+/// intact. A whitespace-only span gets a minimum width so an added or removed
+/// space is still a visible block of stronger colour.
+fn diff_span_text(
+    text: &str,
+    highlight: Option<(Range<usize>, u32)>,
+    text_color: u32,
+) -> AnyElement {
+    let Some((range, color)) = highlight else {
+        return text.to_string().into_any_element();
+    };
+    let start = range.start.min(text.len());
+    let end = range.end.min(text.len()).max(start);
+    if start >= end {
+        return text.to_string().into_any_element();
+    }
+    let before = &text[..start];
+    let changed = &text[start..end];
+    let after = &text[end..];
+    let whitespace = changed.chars().all(char::is_whitespace);
+    div()
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .text_color(rgba(text_color))
+        .when(!before.is_empty(), |this| this.child(before.to_string()))
+        .child(
+            div()
+                .flex_shrink_0()
+                .h(px(16.0))
+                .flex()
+                .items_center()
+                .bg(rgba(color))
+                .when(whitespace, |this| this.min_w(px(8.0)))
+                .child(changed.to_string()),
+        )
+        .when(!after.is_empty(), |this| this.child(after.to_string()))
+        .into_any_element()
+}
+
+fn diff_cursor_text(text: &str, column: usize, color: u32) -> AnyElement {
+    let caret = text
+        .char_indices()
+        .nth(column)
+        .map(|(offset, _)| offset)
+        .unwrap_or(text.len());
+    div()
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .text_color(rgba(color))
+        .child(text[..caret].to_string())
+        .child(
+            div()
+                .w(px(2.0))
+                .h(px(15.0))
+                .flex_shrink_0()
+                .bg(rgba(theme::accent())),
+        )
+        .child(text[caret..].to_string())
+        .into_any_element()
+}
+
+fn diff_gutter(line: Option<usize>, changed: bool) -> AnyElement {
+    div()
+        .w(px(38.0))
+        .flex_shrink_0()
+        .pr_1()
+        .text_right()
+        .text_xs()
+        .text_color(rgba(if changed {
+            theme::text_secondary()
+        } else {
+            theme::dim()
+        }))
+        .child(line.map(|line| line.to_string()).unwrap_or_default())
+        .into_any_element()
+}
+
+fn diff_cell_text(text: Option<&String>, color: u32) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_xs()
+        .text_color(rgba(color))
+        .child(text.cloned().unwrap_or_default())
+        .into_any_element()
+}
+
+fn diff_context_row(
+    old_line: usize,
+    new_line: usize,
+    old_text: Option<&String>,
+    new_text: Option<&String>,
+) -> AnyElement {
+    div()
+        .flex()
+        .h(px(18.0))
+        .flex_shrink_0()
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .overflow_hidden()
+                .child(diff_gutter(Some(old_line), false))
+                .child(diff_cell_text(old_text, theme::text_secondary())),
+        )
+        .child(
+            div()
+                .w(px(24.0))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().w(px(1.0)).h_full().bg(rgba(theme::border_soft()))),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .overflow_hidden()
+                .child(diff_gutter(Some(new_line), false))
+                .child(diff_cell_text(new_text, theme::text_secondary())),
+        )
+        .into_any_element()
+}
+
+/// One line of the working-tree text, as `working_lines` would have split it.
+///
+/// `working_lines` strips one trailing newline, so the empty range an index
+/// reports after the final `\n` is not a line of the file.
+pub(super) fn diff_working_line<'a>(
+    text: &'a str,
+    lines: &EditorLineIndex,
+    line: usize,
+) -> Option<&'a str> {
+    let index = line.checked_sub(1)?;
+    let range = lines.range(index)?;
+    if range.is_empty() && range.start == text.len() {
+        return None;
+    }
+    text.get(range)
+}
+
+pub(super) fn diff_list_rows(diff: &FileDiff, expanded: &HashSet<usize>) -> Vec<DiffListRow> {
+    let mut rows = Vec::new();
+    for (hunk_index, hunk) in diff.hunks.iter().enumerate() {
+        if hunk_index > 0 {
+            let previous = &diff.hunks[hunk_index - 1];
+            let gap_index = hunk_index - 1;
+            let old_start = previous.old_start() + previous.old_len();
+            let new_start = previous.new_start() + previous.new_len();
+            let count = hunk.old_start().saturating_sub(old_start);
+            if count > 0 {
+                rows.push(DiffListRow::GapToggle { gap_index, count });
+                if expanded.contains(&gap_index) {
+                    for offset in 0..count {
+                        rows.push(DiffListRow::Context {
+                            old_line: old_start + offset,
+                            new_line: new_start + offset,
+                        });
+                    }
+                }
+            }
+        }
+        for row_index in hunk.first_row()..hunk.last_row() {
+            rows.push(DiffListRow::Line {
+                row_index,
+                revert_hunk: (row_index == hunk.first_change_row()).then_some(hunk_index),
+            });
+        }
+    }
+    rows
+}
+
+/// Flat index of the first line of `hunk_index`, mirroring [`diff_list_rows`].
+pub(super) fn diff_hunk_flat_index(
+    diff: &FileDiff,
+    expanded: &HashSet<usize>,
+    hunk_index: usize,
+) -> usize {
+    let mut index = 0;
+    for (position, hunk) in diff.hunks.iter().enumerate() {
+        if position > 0 {
+            let previous = &diff.hunks[position - 1];
+            let gap_index = position - 1;
+            let count = hunk
+                .old_start()
+                .saturating_sub(previous.old_start() + previous.old_len());
+            if count > 0 {
+                index += 1;
+                if expanded.contains(&gap_index) {
+                    index += count;
+                }
+            }
+        }
+        if position == hunk_index {
+            return index;
+        }
+        index += hunk.last_row() - hunk.first_row();
+    }
+    index
+}
+
+impl CobDeckApp {
+    pub(in crate::app) fn open_diff(
+        &mut self,
+        path: &str,
+        orig_path: Option<&str>,
+        staged: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // Keep the file we are leaving in the back history; the diff view
+        // itself is generated, so it never becomes a history entry.
+        self.remember_position(&NavPosition {
+            path: format!("diff: {path}"),
+            line: 0,
+            column: 0,
+        });
+        self.load_diff(path, orig_path, staged, None, cx);
+    }
+
+    /// Report a failed diff rebuild on the tab it was rebuilding. The tab is
+    /// marked busy before the reload and would otherwise stay busy forever,
+    /// silently ignoring every later hunk revert.
+    fn fail_diff_reload(&mut self, path: &str, staged: bool, message: String) {
+        let mut surfaced = false;
+        for file in &self.editors {
+            let Some(view) = file.diff.as_ref() else {
+                continue;
+            };
+            let matches = {
+                let borrowed = view.borrow();
+                borrowed.diff.path == path && borrowed.diff.staged == staged
+            };
+            if matches {
+                let mut borrowed = view.borrow_mut();
+                borrowed.busy = false;
+                borrowed.error = Some(message.clone());
+                surfaced = true;
+            }
+        }
+        if !surfaced {
+            self.git_error = Some(message);
+        }
+    }
+
+    /// Open or refresh a side-by-side diff tab.
+    ///
+    /// A user-initiated open (no hunk to focus) activates the tab only while
+    /// it is still the newest open request. A rebuild triggered by a hunk
+    /// revert refreshes the tab in place and never steals focus or recreates
+    /// a tab the user closed.
+    pub(in crate::app) fn load_diff(
+        &mut self,
+        path: &str,
+        orig_path: Option<&str>,
+        staged: bool,
+        focus_hunk: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let ticket = focus_hunk.is_none().then(|| self.begin_editor_open());
+        self.load_diff_inner(path, orig_path, staged, focus_hunk, ticket, cx);
+    }
+
+    /// Refresh a diff tab that is already on screen after a Git action. A
+    /// background refresh never activates a tab or recreates one the user
+    /// closed while the request was in flight.
+    pub(in crate::app) fn load_diff_inner(
+        &mut self,
+        path: &str,
+        orig_path: Option<&str>,
+        staged: bool,
+        focus_hunk: Option<usize>,
+        ticket: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(remote) = self.remote_git.clone() {
+            // Read the working side through the same service the rest of the
+            // window uses; only the pane's SFTP handle keeps the save path
+            // alive, so the diff does not open a second channel.
+            let service = self.files_service();
+            let remote_fs_for_update = service.as_ref().and_then(FilesService::remote).cloned();
+            let path = path.to_string();
+            let orig = orig_path.map(str::to_string);
+            let (tx, rx) = async_channel::bounded(1);
+            let orig_for_task = orig.clone();
+            let remote_for_task = remote.clone();
+            let path_for_update = path.clone();
+            runtime::runtime().spawn(async move {
+                let orig = orig_for_task;
+                let remote = remote_for_task;
+                let old_path = orig.clone().unwrap_or_else(|| path.clone());
+                let old_command = match cob_gitcmd::show_file(
+                    &remote.root,
+                    staged.then_some("HEAD"),
+                    &old_path,
+                    PathPlatform::Posix,
+                ) {
+                    Ok(command) => command.shell(shq),
+                    Err(error) => {
+                        let _ = tx.send(Err(error.to_string())).await;
+                        return;
+                    }
+                };
+                let old = match remote
+                    .control
+                    .exec(&old_command, Duration::from_secs(15), 2 * 1024 * 1024)
+                    .await
+                {
+                    Ok(output) => {
+                        let mut truncated = output.truncated;
+                        if output.timed_out || output.rejected {
+                            let _ = tx.send(Err("remote git show failed".to_string())).await;
+                            return;
+                        }
+                        let stderr = output.stderr_text();
+                        let bytes = if stderr.is_empty() {
+                            Some(output.stdout)
+                        } else if remote_show_missing(&stderr) {
+                            None
+                        } else {
+                            let _ = tx.send(Err(stderr)).await;
+                            return;
+                        };
+                        if bytes
+                            .as_ref()
+                            .is_some_and(|bytes| bytes.len() > 2 * 1024 * 1024)
+                        {
+                            truncated = true;
+                        }
+                        (bytes, truncated)
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Err(format!("{error:#}"))).await;
+                        return;
+                    }
+                };
+                let mut working_meta = None;
+                let new = if staged {
+                    let new_command =
+                        match cob_gitcmd::show_file(&remote.root, None, &path, PathPlatform::Posix)
+                        {
+                            Ok(command) => command.shell(shq),
+                            Err(error) => {
+                                let _ = tx.send(Err(error.to_string())).await;
+                                return;
+                            }
+                        };
+                    match remote
+                        .control
+                        .exec(&new_command, Duration::from_secs(15), 2 * 1024 * 1024)
+                        .await
+                    {
+                        Ok(output) => {
+                            if output.timed_out || output.rejected {
+                                let _ = tx.send(Err("remote git show failed".to_string())).await;
+                                return;
+                            }
+                            let stderr = output.stderr_text();
+                            if stderr.is_empty() {
+                                (Some(output.stdout), output.truncated)
+                            } else if remote_show_missing(&stderr) {
+                                (None, output.truncated)
+                            } else {
+                                let _ = tx.send(Err(stderr)).await;
+                                return;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = tx.send(Err(format!("{error:#}"))).await;
+                            return;
+                        }
+                    }
+                } else {
+                    let service = match service {
+                        Some(service) if service.is_remote() => Some(service),
+                        // The active pane has no SFTP handle yet; open one on
+                        // the connection the Git channel already holds.
+                        _ => RemoteFs::connect(remote.control.clone(), remote.root.clone())
+                            .await
+                            .ok()
+                            .map(FilesService::Remote),
+                    };
+                    match service {
+                        Some(service) => match service.read_raw(&path).resolve().await {
+                            Ok(file) => {
+                                let truncated = file.bytes.len() > 2 * 1024 * 1024;
+                                // Keep the real encoding, line ending and etag
+                                // so saving the diff does not rewrite the file
+                                // as UTF-8/LF or skip the conflict check.
+                                working_meta = Some(RemoteWorkingMeta {
+                                    encoding: file.encoding,
+                                    eol: file.eol,
+                                    etag: file.etag,
+                                    mtime: file.mtime,
+                                    size: file.size,
+                                });
+                                (Some(file.bytes), truncated)
+                            }
+                            Err(FsError::NotFound(_)) => (None, false),
+                            Err(FsError::TooLarge(_)) => (None, true),
+                            Err(error) => {
+                                let _ = tx.send(Err(error.to_string())).await;
+                                return;
+                            }
+                        },
+                        None => (None, false),
+                    }
+                };
+                let truncated = old.1 || new.1;
+                let diff = FileDiff::build(
+                    &path,
+                    &orig.clone().unwrap_or_else(|| path.clone()),
+                    staged,
+                    old.0.as_deref(),
+                    new.0.as_deref(),
+                    truncated,
+                );
+                let _ = tx.send(Ok((diff, working_meta))).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok((diff, working_meta)) => {
+                            // Keep an emptied diff open when its last revert can
+                            // still be undone, so the undo action stays reachable.
+                            let keep_for_undo = this
+                                .diff_revert_undo
+                                .as_ref()
+                                .is_some_and(|undo| undo.matches(&diff.path, staged));
+                            if diff.hunks.is_empty() && focus_hunk.is_some() && !keep_for_undo {
+                                let path = diff.path.clone();
+                                this.remove_diff_tab(&path, staged, cx);
+                                return;
+                            }
+                            let repo_root = PathBuf::from(&remote.root);
+                            let working = match (remote_fs_for_update.as_ref(), working_meta) {
+                                (Some(fs), Some(meta)) => remote_diff_working(&diff, fs, meta),
+                                _ => None,
+                            };
+                            let activated = this.apply_loaded_diff(
+                                OpenFile::from_file_diff(
+                                    diff,
+                                    orig,
+                                    Some(remote),
+                                    repo_root,
+                                    working,
+                                ),
+                                ticket,
+                                cx,
+                            );
+                            if activated && let Some(index) = focus_hunk {
+                                this.diff_focus_hunk(index, cx);
+                            }
+                        }
+                        Err(error) => this.fail_diff_reload(&path_for_update, staged, error),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+        let Some(repo) = self.git.as_ref() else {
+            self.git_error = Some(self.tr("not a git repository", "不是 Git 仓库"));
+            cx.notify();
+            return;
+        };
+        let repo_root = repo.root().to_path_buf();
+        match repo.file_diff(path, orig_path, staged) {
+            Ok(diff) => {
+                // Keep an emptied diff open when its last revert can still be
+                // undone, so the undo action stays reachable.
+                let keep_for_undo = self
+                    .diff_revert_undo
+                    .as_ref()
+                    .is_some_and(|undo| undo.matches(path, staged));
+                if diff.hunks.is_empty() && focus_hunk.is_some() && !keep_for_undo {
+                    self.remove_diff_tab(path, staged, cx);
+                    return;
+                }
+                let working = self
+                    .fs
+                    .as_ref()
+                    .and_then(|fs| local_diff_working(&diff, fs));
+                let activated = self.apply_loaded_diff(
+                    OpenFile::from_file_diff(
+                        diff,
+                        orig_path.map(str::to_string),
+                        None,
+                        repo_root,
+                        working,
+                    ),
+                    ticket,
+                    cx,
+                );
+                if activated && let Some(index) = focus_hunk {
+                    self.diff_focus_hunk(index, cx);
+                }
+            }
+            Err(error) => self.fail_diff_reload(path, staged, error.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub(in crate::app) fn diff_focus_hunk(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(view) = self.active_file().and_then(|file| file.diff.clone()) else {
+            return;
+        };
+        let mut borrowed = view.borrow_mut();
+        if borrowed.diff.hunks.is_empty() {
+            borrowed.current_hunk = None;
+            drop(borrowed);
+            cx.notify();
+            return;
+        }
+        let index = index.min(borrowed.diff.hunks.len() - 1);
+        borrowed.current_hunk = Some(index);
+        let flat = diff_hunk_flat_index(&borrowed.diff, &borrowed.expanded_gaps, index);
+        drop(borrowed);
+        self.diff_scroll.scroll_to_item(flat, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    /// Move to the next/previous changed block in the active side-by-side
+    /// diff, wrapping at the ends the way VS Code's diff review does.
+    pub(in crate::app) fn diff_nav(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(view) = self.active_file().and_then(|file| file.diff.clone()) else {
+            return;
+        };
+        let next = {
+            let borrowed = view.borrow();
+            let total = borrowed.diff.hunks.len();
+            if total == 0 {
+                return;
+            }
+            match borrowed.current_hunk {
+                Some(current) if delta < 0 => {
+                    if current == 0 {
+                        total - 1
+                    } else {
+                        current - 1
+                    }
+                }
+                Some(current) => (current + 1) % total,
+                None => {
+                    if delta < 0 {
+                        total - 1
+                    } else {
+                        0
+                    }
+                }
+            }
+        };
+        self.diff_focus_hunk(next, cx);
+    }
+
+    /// Whether `git status` reports unresolved conflicts for `path`. Rewriting
+    /// hunks of a conflicted file would mangle the conflict markers, so the
+    /// diff view asks the user to resolve them first.
+    fn diff_path_conflicted(&self, path: &str) -> bool {
+        self.git_status.as_ref().is_some_and(|status| {
+            status
+                .files
+                .iter()
+                .any(|file| file.path == path && file.kind == "conflict")
+        })
+    }
+
+    /// Turn a raw `git apply` failure into something the diff banner can show.
+    /// A patch that no longer applies almost always means the file changed
+    /// after the diff was built, so the actionable advice is to reload.
+    fn diff_revert_error(&self, error: &str) -> String {
+        let lower = error.to_lowercase();
+        if lower.contains("does not apply")
+            || lower.contains("patch failed")
+            || lower.contains("does not match index")
+            || lower.contains("corrupt patch")
+        {
+            self.tr(
+                "The change no longer applies; reload the diff and try again.",
+                "改动已无法应用，请重新加载 diff 后再试。",
+            )
+            .to_string()
+        } else {
+            error.to_string()
+        }
+    }
+
+    fn remember_diff_revert(
+        &mut self,
+        path: &str,
+        staged: bool,
+        patch: Option<String>,
+        remote: Option<RemoteGit>,
+    ) {
+        self.diff_revert_undo = patch.map(|patch| DiffRevertUndo {
+            path: path.to_string(),
+            staged,
+            patch,
+            remote,
+        });
+    }
+
+    /// Undo the last hunk revert by applying its patch forward to the same
+    /// side the revert ran against.
+    pub(in crate::app) fn diff_undo_revert(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.active_file().and_then(|file| file.diff.clone()) else {
+            return;
+        };
+        let (path, orig_path, staged, repo_root) = {
+            let borrowed = view.borrow();
+            (
+                borrowed.diff.path.clone(),
+                borrowed.orig_path.clone(),
+                borrowed.diff.staged,
+                borrowed.repo_root.clone(),
+            )
+        };
+        let Some(undo) = self.diff_revert_undo.take() else {
+            return;
+        };
+        if !undo.matches(&path, staged) || view.borrow().busy {
+            self.diff_revert_undo = Some(undo);
+            return;
+        }
+        {
+            let mut borrowed = view.borrow_mut();
+            borrowed.busy = true;
+            borrowed.error = None;
+        }
+        cx.notify();
+
+        let patch = undo.patch.clone();
+        let Some(remote) = undo.remote else {
+            // Same repository the diff tab records, not whichever workspace
+            // happens to be active now.
+            let result = match GitRepo::new(&repo_root) {
+                Ok(repo) => if staged {
+                    repo.apply_index_patch(&patch)
+                } else {
+                    repo.apply_worktree_patch(&patch)
+                }
+                .map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            match result {
+                Ok(()) => {
+                    self.refresh_git(cx);
+                    self.load_diff(&path, orig_path.as_deref(), staged, None, cx);
+                }
+                Err(error) => {
+                    let message = self.diff_revert_error(&error);
+                    let mut borrowed = view.borrow_mut();
+                    borrowed.busy = false;
+                    borrowed.error = Some(message);
+                    cx.notify();
+                }
+            }
+            return;
+        };
+
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let command = cob_gitcmd::apply(&remote.root, staged, false).shell(shq);
+            let result = remote
+                .control
+                .exec_with_stdin(
+                    &command,
+                    patch.as_bytes(),
+                    Duration::from_secs(20),
+                    64 * 1024,
+                )
+                .await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let outcome = match result {
+                Ok(output)
+                    if !output.timed_out
+                        && output.stderr.is_empty()
+                        && output.exit_status.unwrap_or(0) == 0 =>
+                {
+                    Ok(())
+                }
+                Ok(output) => Err(if output.stderr.is_empty() {
+                    "remote git apply failed".to_string()
+                } else {
+                    output.stderr_text()
+                }),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            let _ = this.update(cx, |this, cx| match outcome {
+                Ok(()) => {
+                    this.refresh_git(cx);
+                    this.load_diff(&path, orig_path.as_deref(), staged, None, cx);
+                }
+                Err(error) => {
+                    let message = this.diff_revert_error(&error);
+                    let mut borrowed = view.borrow_mut();
+                    borrowed.busy = false;
+                    borrowed.error = Some(message);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Rebuild the active diff tab. The diff banner offers this after a failed
+    /// apply so a stale view does not keep rejecting hunks.
+    pub(in crate::app) fn diff_reload_active(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.active_file().and_then(|file| file.diff.clone()) else {
+            return;
+        };
+        let (path, orig_path, staged, focus) = {
+            let borrowed = view.borrow();
+            (
+                borrowed.diff.path.clone(),
+                borrowed.orig_path.clone(),
+                borrowed.diff.staged,
+                borrowed.current_hunk,
+            )
+        };
+        {
+            let mut borrowed = view.borrow_mut();
+            borrowed.busy = false;
+            borrowed.error = None;
+        }
+        self.load_diff(&path, orig_path.as_deref(), staged, focus, cx);
+    }
+
+    /// Revert exactly one changed block, either in the working tree or in the
+    /// index for a staged diff.
+    ///
+    /// The tab is located by the `DiffView` the click was painted from, not by
+    /// its position in `editors`: the tab order can change between rendering
+    /// and the click, and reverting through a stale index would edit another
+    /// file's hunk.
+    pub(in crate::app) fn diff_revert_hunk(
+        &mut self,
+        view: &Rc<RefCell<DiffView>>,
+        hunk_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.editors.iter().any(|file| {
+            file.diff
+                .as_ref()
+                .is_some_and(|shown| Rc::ptr_eq(shown, view))
+        }) {
+            return;
+        }
+        let view = view.clone();
+        let (path, orig_path, staged, remote, repo_root) = {
+            let borrowed = view.borrow();
+            if borrowed.busy {
+                return;
+            }
+            if borrowed.diff.hunks.get(hunk_index).is_none() {
+                return;
+            }
+            (
+                borrowed.diff.path.clone(),
+                borrowed.orig_path.clone(),
+                borrowed.diff.staged,
+                borrowed.remote.clone(),
+                borrowed.repo_root.clone(),
+            )
+        };
+        if self.diff_path_conflicted(&path) {
+            let mut borrowed = view.borrow_mut();
+            borrowed.busy = false;
+            borrowed.error = Some(
+                self.tr(
+                    "This file has unresolved conflicts. Resolve them before discarding hunks.",
+                    "该文件存在未解决的冲突，请先解决冲突再丢弃改动。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        // Capture the forward patch before reverting: applying it again is the
+        // undo for both the index and the working-tree paths.
+        let undo_patch = view.borrow().diff.patch_for_hunk(hunk_index).ok();
+        {
+            let mut borrowed = view.borrow_mut();
+            borrowed.busy = true;
+            borrowed.error = None;
+        }
+        cx.notify();
+
+        let Some(remote) = remote else {
+            let result = {
+                let borrowed = view.borrow();
+                // Use the repository this tab was opened from. `self.git`
+                // follows the active workspace and may point at another repo
+                // after a workspace switch; applying the hunk there would
+                // modify the wrong file.
+                match GitRepo::new(&repo_root) {
+                    Ok(repo) => if staged {
+                        repo.revert_index_hunk(&borrowed.diff, hunk_index)
+                    } else {
+                        repo.revert_worktree_hunk(&borrowed.diff, hunk_index)
+                    }
+                    .map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                }
+            };
+            match result {
+                Ok(()) => {
+                    self.remember_diff_revert(&path, staged, undo_patch, None);
+                    self.refresh_git(cx);
+                    self.load_diff(&path, orig_path.as_deref(), staged, Some(hunk_index), cx);
+                }
+                Err(error) => {
+                    let message = self.diff_revert_error(&error);
+                    let mut borrowed = view.borrow_mut();
+                    borrowed.busy = false;
+                    borrowed.error = Some(message);
+                    cx.notify();
+                }
+            }
+            return;
+        };
+
+        if staged {
+            let patch = match view.borrow().diff.patch_for_hunk(hunk_index) {
+                Ok(patch) => patch,
+                Err(error) => {
+                    let mut borrowed = view.borrow_mut();
+                    borrowed.busy = false;
+                    borrowed.error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            };
+            let undo_remote = remote.clone();
+            let undo_patch_for_undo = undo_patch.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let command = cob_gitcmd::apply(&remote.root, true, true).shell(shq);
+                let result = remote
+                    .control
+                    .exec_with_stdin(
+                        &command,
+                        patch.as_bytes(),
+                        Duration::from_secs(20),
+                        64 * 1024,
+                    )
+                    .await;
+                let _ = tx.send(result).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let outcome = match result {
+                    Ok(output)
+                        if !output.timed_out
+                            && output.stderr.is_empty()
+                            && output.exit_status.unwrap_or(0) == 0 =>
+                    {
+                        Ok(())
+                    }
+                    Ok(output) => Err(if output.stderr.is_empty() {
+                        "remote git apply failed".to_string()
+                    } else {
+                        output.stderr_text()
+                    }),
+                    Err(error) => Err(format!("{error:#}")),
+                };
+                let _ = this.update(cx, |this, cx| match outcome {
+                    Ok(()) => {
+                        this.remember_diff_revert(
+                            &path,
+                            staged,
+                            undo_patch_for_undo,
+                            Some(undo_remote),
+                        );
+                        this.refresh_git(cx);
+                        this.load_diff(&path, orig_path.as_deref(), staged, Some(hunk_index), cx);
+                    }
+                    Err(error) => {
+                        let message = this.diff_revert_error(&error);
+                        let mut borrowed = view.borrow_mut();
+                        borrowed.busy = false;
+                        borrowed.error = Some(message);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let (bytes, delete) = match view.borrow().diff.reverted_worktree_bytes(hunk_index) {
+            Ok(result) => result,
+            Err(error) => {
+                let mut borrowed = view.borrow_mut();
+                borrowed.busy = false;
+                borrowed.error = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let Some(fs) = self.active_remote() else {
+            let mut borrowed = view.borrow_mut();
+            borrowed.busy = false;
+            borrowed.error = Some(self.tr(
+                "remote workspace is no longer connected",
+                "远程工作区已断开连接",
+            ));
+            cx.notify();
+            return;
+        };
+        let expected = view.borrow().diff.clone();
+        let path_for_task = path.clone();
+        let undo_remote = remote.clone();
+        let undo_patch_for_undo = undo_patch.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        runtime::runtime().spawn(async move {
+            let result = async {
+                if expected.new_exists {
+                    let current = fs
+                        .read_file(&path_for_task)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    if !expected.worktree_matches(&current.bytes) {
+                        return Err(
+                            "file changed on disk since the diff was loaded; reopen it".to_string()
+                        );
+                    }
+                } else {
+                    match fs.read_file(&path_for_task).await {
+                        Ok(_) => {
+                            return Err(
+                                "file changed on disk since the diff was loaded; reopen it"
+                                    .to_string(),
+                            );
+                        }
+                        Err(RemoteFsError::NotFound(_)) => {}
+                        Err(error) => return Err(error.to_string()),
+                    }
+                }
+                if delete {
+                    fs.delete_file(&path_for_task)
+                        .await
+                        .map_err(|error| error.to_string())
+                } else {
+                    fs.write_file(&path_for_task, &bytes)
+                        .await
+                        .map_err(|error| error.to_string())
+                }
+            }
+            .await;
+            let _ = tx.send(result).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => {
+                    this.remember_diff_revert(
+                        &path,
+                        staged,
+                        undo_patch_for_undo,
+                        Some(undo_remote),
+                    );
+                    this.refresh_git(cx);
+                    this.load_diff(&path, orig_path.as_deref(), staged, Some(hunk_index), cx);
+                }
+                Err(error) => {
+                    let message = this.diff_revert_error(&error);
+                    let mut borrowed = view.borrow_mut();
+                    borrowed.busy = false;
+                    borrowed.error = Some(message);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::app) fn open_commit(
+        &mut self,
+        hash: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let valid = hash == "HEAD"
+            || (hash.len() >= 4
+                && hash.len() <= 40
+                && hash.chars().all(|ch| ch.is_ascii_hexdigit()));
+        if !valid {
+            self.git_error = Some(self.tr("invalid commit id", "无效的提交 ID"));
+            cx.notify();
+            return;
+        }
+        self.remember_position(&NavPosition {
+            path: format!("commit: {hash}"),
+            line: 0,
+            column: 0,
+        });
+        let ticket = self.begin_editor_open();
+        if let Some(remote) = self.remote_git.clone() {
+            let command = match cob_gitcmd::show_commit(&remote.root, &hash) {
+                Ok(command) => command.shell(shq),
+                Err(error) => {
+                    self.git_error = Some(error.to_string());
+                    cx.notify();
+                    return;
+                }
+            };
+            let label = format!("commit {hash}");
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let result = remote
+                    .control
+                    .exec(&command, Duration::from_secs(15), 2 * 1024 * 1024)
+                    .await;
+                let _ = tx.send(result).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(output) => {
+                            if ticket == this.editor_open_seq {
+                                let binary = output.stdout.iter().any(|byte| *byte == 0);
+                                let text = output.stdout_text();
+                                this.set_active_file(
+                                    OpenFile::from_diff(
+                                        &label,
+                                        GitDiff {
+                                            path: label.clone(),
+                                            staged: false,
+                                            text,
+                                            binary,
+                                            truncated: output.truncated,
+                                        },
+                                    ),
+                                    false,
+                                    cx,
+                                );
+                                this.focus_editor_pending = true;
+                            }
+                        }
+                        Err(error) => this.git_error = Some(format!("{error:#}")),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        let Some(repo) = self.git.as_ref() else {
+            return;
+        };
+        match repo.show(&hash) {
+            Ok(text) => {
+                let label = format!("commit {hash}");
+                self.set_active_file(
+                    OpenFile::from_diff(
+                        &label,
+                        GitDiff {
+                            path: label.clone(),
+                            staged: false,
+                            text,
+                            binary: false,
+                            truncated: false,
+                        },
+                    ),
+                    false,
+                    cx,
+                );
+                self.focus_editor_pending = true;
+            }
+            Err(error) => self.git_error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    /// Open a read-only unified diff of one stash entry, the same way the
+    /// commit history renders `git show`.
+    pub(in crate::app) fn open_stash(&mut self, commit: String, cx: &mut Context<Self>) {
+        self.remember_position(&NavPosition {
+            path: format!("stash: {commit}"),
+            line: 0,
+            column: 0,
+        });
+        let ticket = self.begin_editor_open();
+        let stash = self.git_stashes.iter().find(|stash| stash.commit == commit);
+        let index = stash.map(|stash| stash.index).unwrap_or(0);
+        let name = stash.map(|stash| stash.name.clone()).unwrap_or_default();
+        let label = if name.is_empty() {
+            format!("stash@{{{index}}}")
+        } else {
+            format!("stash@{{{index}}}: {name}")
+        };
+        if let Some(remote) = self.remote_git.clone() {
+            let command = cob_gitcmd::stash_show(&remote.root, &commit, true).shell(shq);
+            let fallback = cob_gitcmd::stash_show(&remote.root, &commit, false).shell(shq);
+            let label_for_task = label.clone();
+            let (tx, rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
+                let mut result = remote
+                    .control
+                    .exec(&command, Duration::from_secs(15), 2 * 1024 * 1024)
+                    .await;
+                // Git older than 2.32 rejects --include-untracked.
+                let needs_fallback = match &result {
+                    Ok(output) => {
+                        !output.stderr.is_empty()
+                            && (output.stderr_text().contains("unknown option")
+                                || output.stderr_text().contains("usage:"))
+                    }
+                    Err(_) => false,
+                };
+                if needs_fallback {
+                    result = remote
+                        .control
+                        .exec(&fallback, Duration::from_secs(15), 2 * 1024 * 1024)
+                        .await;
+                }
+                let _ = tx.send(result).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(result) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(output) => {
+                            if ticket == this.editor_open_seq {
+                                let binary = output.stdout.iter().any(|byte| *byte == 0);
+                                let text = output.stdout_text();
+                                this.set_active_file(
+                                    OpenFile::from_diff(
+                                        &label_for_task,
+                                        GitDiff {
+                                            path: label_for_task.clone(),
+                                            staged: false,
+                                            text,
+                                            binary,
+                                            truncated: output.truncated,
+                                        },
+                                    ),
+                                    false,
+                                    cx,
+                                );
+                                this.focus_editor_pending = true;
+                            }
+                        }
+                        Err(error) => this.git_error = Some(format!("{error:#}")),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        let Some(repo) = self.git.as_ref() else {
+            self.git_error = Some(self.tr("not a git repository", "不是 Git 仓库"));
+            cx.notify();
+            return;
+        };
+        match repo.stash_diff(&commit) {
+            Ok(text) => {
+                let binary = text.as_bytes().contains(&0);
+                self.set_active_file(
+                    OpenFile::from_diff(
+                        &label,
+                        GitDiff {
+                            path: label.clone(),
+                            staged: false,
+                            text,
+                            binary,
+                            truncated: false,
+                        },
+                    ),
+                    false,
+                    cx,
+                );
+                self.focus_editor_pending = true;
+            }
+            Err(error) => self.git_error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    /// Recompute side-by-side rows after the editable right side changed. The
+    /// text is already visible; this only updates hunk alignment and colours.
+    pub(in crate::app) fn refresh_diff_models(&mut self, cx: &mut Context<Self>) {
+        for file in &mut self.editors {
+            let Some(view) = file.diff.as_ref() else {
+                continue;
+            };
+            if file.read_only {
+                continue;
+            }
+            let text = file.text.clone();
+            let mut borrowed = view.borrow_mut();
+            if borrowed.working_text == text {
+                continue;
+            }
+            borrowed.working_text = text.clone();
+            borrowed.diff.update_working_text(&text);
+            borrowed.expanded_gaps.clear();
+            borrowed.rows_revision = borrowed.rows_revision.wrapping_add(1);
+            borrowed.current_hunk = if borrowed.diff.hunks.is_empty() {
+                None
+            } else {
+                Some(
+                    borrowed
+                        .current_hunk
+                        .unwrap_or(0)
+                        .min(borrowed.diff.hunks.len() - 1),
+                )
+            };
+        }
+        cx.notify();
+    }
+
+    /// Header for the side-by-side diff tab: file identity, change navigation,
+    /// per-file discard, fullscreen and close.
+    pub(in crate::app) fn render_diff_header(
+        &self,
+        file: &OpenFile,
+        view: &Rc<RefCell<DiffView>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let borrowed = view.borrow();
+        let diff = &borrowed.diff;
+        let total = diff.hunks.len();
+        let current = borrowed.current_hunk.map(|index| index + 1).unwrap_or(0);
+        let busy = borrowed.busy;
+        let error = borrowed.error.clone();
+        let staged = diff.staged;
+        let old_label = if diff.old_exists {
+            if staged {
+                self.tr("HEAD", "HEAD")
+            } else {
+                self.tr("Index", "暂存区")
+            }
+        } else {
+            self.tr("(empty)", "（空）")
+        };
+        let new_label = if diff.new_exists {
+            if staged {
+                self.tr("Index", "暂存区")
+            } else {
+                self.tr("Working tree", "工作区")
+            }
+        } else {
+            self.tr("(deleted)", "（已删除）")
+        };
+        let stats = format!("+{} −{}", diff.additions, diff.deletions);
+        let busy_label = busy.then(|| self.tr("applying…", "正在应用…"));
+
+        div()
+            .flex()
+            .flex_col()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(rgba(theme::border()))
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_sm()
+                                    .text_color(rgba(theme::text()))
+                                    .child(diff.path.clone()),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .text_color(rgba(theme::muted()))
+                                    .child(format!("{old_label} → {new_label} · {stats}")),
+                            ),
+                    )
+                    .when(busy_label.is_some(), |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(theme::accent()))
+                                .child(busy_label.clone().unwrap_or_default()),
+                        )
+                    })
+                    .when(total > 0, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id("diff-prev")
+                                        .px_1()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .text_color(rgba(theme::muted()))
+                                        .cursor_pointer()
+                                        .hover(|style| {
+                                            style
+                                                .bg(rgba(theme::hover()))
+                                                .text_color(rgba(theme::text()))
+                                        })
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.diff_nav(-1, cx);
+                                        }))
+                                        .child("↑"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(52.0))
+                                        .text_center()
+                                        .text_xs()
+                                        .text_color(rgba(theme::text_secondary()))
+                                        .child(format!("{current} / {total}")),
+                                )
+                                .child(
+                                    div()
+                                        .id("diff-next")
+                                        .px_1()
+                                        .rounded_sm()
+                                        .text_xs()
+                                        .text_color(rgba(theme::muted()))
+                                        .cursor_pointer()
+                                        .hover(|style| {
+                                            style
+                                                .bg(rgba(theme::hover()))
+                                                .text_color(rgba(theme::text()))
+                                        })
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.diff_nav(1, cx);
+                                        }))
+                                        .child("↓"),
+                                ),
+                        )
+                    })
+                    .when(
+                        self.diff_revert_undo
+                            .as_ref()
+                            .is_some_and(|undo| undo.matches(&diff.path, staged)),
+                        |this| {
+                            this.child(
+                                div()
+                                    .id("diff-undo-revert")
+                                    .px_1()
+                                    .rounded_sm()
+                                    .text_xs()
+                                    .text_color(rgba(theme::accent()))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgba(theme::accent_bg())))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.diff_undo_revert(cx);
+                                    }))
+                                    .child(self.tr("Undo revert", "撤销还原")),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .id("diff-fullscreen")
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(rgba(theme::accent()))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgba(theme::accent_bg())))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.editor_fullscreen = !this.editor_fullscreen;
+                                this.focus_editor_pending = true;
+                                cx.notify();
+                            }))
+                            .child(if self.editor_fullscreen {
+                                self.tr("Restore", "还原")
+                            } else {
+                                self.tr("Fullscreen", "全屏")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("diff-close")
+                            .px_1()
+                            .text_xs()
+                            .text_color(rgba(theme::muted()))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgba(theme::text())))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.close_open_file(cx);
+                            }))
+                            .child("×"),
+                    ),
+            )
+            .when(error.is_some(), |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .bg(rgba(theme::danger_bg()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_xs()
+                                .text_color(rgba(theme::danger_text()))
+                                .child(error.clone().unwrap_or_default()),
+                        )
+                        .child(
+                            div()
+                                .id("diff-reload")
+                                .text_xs()
+                                .text_color(rgba(theme::accent()))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.diff_reload_active(cx);
+                                }))
+                                .child(self.tr("Reload", "重新加载")),
+                        ),
+                )
+            })
+            .when(file.error.is_some(), |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(rgba(theme::danger_text()))
+                        .bg(rgba(theme::danger_bg()))
+                        .child(file.error.clone().unwrap_or_default()),
+                )
+            })
+            .when(file.conflict.is_some(), |this| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(rgba(theme::warn()))
+                        .bg(rgba(theme::warn_bg()))
+                        .child(self.tr(
+                            "file changed on disk; saving is paused",
+                            "文件已在磁盘上变化，保存已暂停",
+                        )),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Side-by-side body: a column header plus a scroll area whose direct
+    /// children are diff rows and one collapsible child per unchanged gap.
+    pub(in crate::app) fn render_diff_body(
+        &self,
+        view: &Rc<RefCell<DiffView>>,
+        file: &OpenFile,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let borrowed = view.borrow();
+        let diff = &borrowed.diff;
+        let staged = diff.staged;
+        let editable = !file.read_only && !file.binary && !file.truncated;
+        let old_label = if diff.old_exists {
+            if staged {
+                self.tr("HEAD", "HEAD")
+            } else {
+                self.tr("Index", "暂存区")
+            }
+        } else {
+            self.tr("(empty)", "（空）")
+        };
+        let new_label = if diff.new_exists {
+            if staged {
+                self.tr("Index", "暂存区")
+            } else {
+                self.tr("Working tree", "工作区")
+            }
+        } else {
+            self.tr("(deleted)", "（已删除）")
+        };
+
+        if diff.binary {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(rgba(theme::muted()))
+                .child(self.tr(
+                    "binary or non-UTF-8 file; no side-by-side diff",
+                    "二进制或非 UTF-8 文件，无法并排对比",
+                ))
+                .into_any_element();
+        }
+        if diff.truncated {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(rgba(theme::warn()))
+                .child(self.tr(
+                    "file is too large for a side-by-side diff",
+                    "文件过大，无法并排对比",
+                ))
+                .into_any_element();
+        }
+        if diff.hunks.is_empty() {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(rgba(theme::muted()))
+                .child(self.tr("no textual changes", "没有文本更改"))
+                .into_any_element();
+        }
+
+        let column_header = div()
+            .flex()
+            .h(px(22.0))
+            .flex_shrink_0()
+            .items_center()
+            .border_b_1()
+            .border_color(rgba(theme::border()))
+            .bg(rgba(theme::panel_alt()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .px_2()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(old_label),
+            )
+            .child(div().w(px(24.0)).flex_shrink_0())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .px_2()
+                    .text_xs()
+                    .text_color(rgba(theme::muted()))
+                    .child(new_label),
+            );
+
+        // Flattening walks every hunk and pushes one row per diff line, so the
+        // list is reused until the diff or the expanded gaps change.
+        let revision = borrowed.rows_revision;
+        let cached = {
+            let cache = self.diff_rows_cache.borrow();
+            cache
+                .as_ref()
+                .filter(|(cached_view, cached_revision, _)| {
+                    Rc::ptr_eq(cached_view, view) && *cached_revision == revision
+                })
+                .map(|(_, _, rows)| rows.clone())
+        };
+        let rows = match cached {
+            Some(rows) => rows,
+            None => {
+                let rows = Rc::new(diff_list_rows(diff, &borrowed.expanded_gaps));
+                *self.diff_rows_cache.borrow_mut() = Some((view.clone(), revision, rows.clone()));
+                rows
+            }
+        };
+        let row_count = rows.len();
+        let view_for_rows = view.clone();
+        let processor = cx.processor(move |this, range: Range<usize>, _window, cx| {
+            let mut items = Vec::with_capacity(range.len());
+            let Some(file) = this.active_file() else {
+                return items;
+            };
+            // Cached per buffer version: splitting the whole file again for
+            // every painted slice was O(file lines) per frame.
+            let lines = this.editor_line_index(file);
+            let working = (file.text.as_str(), lines.as_ref());
+            // The diff caret is shown for the active tab even while the OS
+            // window focus is on another pane; clicking a right-side row sets
+            // it.
+            let cursor = if editable {
+                let (line, column) = file.cursor_line_column();
+                Some((line + 1, column))
+            } else {
+                None
+            };
+            for index in range {
+                if let Some(entry) = rows.get(index) {
+                    items.push(this.render_diff_list_row(
+                        &view_for_rows,
+                        *entry,
+                        working,
+                        cursor,
+                        editable,
+                        cx,
+                    ));
+                }
+            }
+            items
+        });
+
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(column_header)
+            .child(
+                div()
+                    .id("diff-scroll")
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .track_focus(&self.editor_focus)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, window, _cx| {
+                            window.focus(&this.editor_focus);
+                            this.focus_editor_pending = false;
+                        }),
+                    )
+                    .on_key_down(cx.listener(Self::editor_key))
+                    // Shift+wheel (or a horizontal trackpad swipe) pans both
+                    // diff halves; rows are clipped, so without this a long
+                    // line can never be read.
+                    .on_scroll_wheel(cx.listener(
+                        |this, event: &gpui::ScrollWheelEvent, _window, cx| {
+                            let delta = match event.delta {
+                                ScrollDelta::Pixels(delta) => {
+                                    if event.modifiers.shift {
+                                        -f32::from(delta.y)
+                                    } else {
+                                        f32::from(delta.x)
+                                    }
+                                }
+                                ScrollDelta::Lines(delta) => {
+                                    if event.modifiers.shift {
+                                        -delta.y * 40.0
+                                    } else {
+                                        delta.x * 40.0
+                                    }
+                                }
+                            };
+                            if delta == 0.0 {
+                                return;
+                            }
+                            let Some(view) = this.active_file().and_then(|file| file.diff.clone())
+                            else {
+                                return;
+                            };
+                            let mut view = view.borrow_mut();
+                            let next = (view.h_scroll - delta).max(0.0);
+                            if next != view.h_scroll {
+                                view.h_scroll = next;
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .font_family(TERMINAL_FONT_FAMILY)
+                    .child(
+                        uniform_list("diff-rows", row_count, processor)
+                            .size_full()
+                            .track_scroll(self.diff_scroll.clone()),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Render one flattened diff row without building the rest of the list.
+    fn render_diff_list_row(
+        &self,
+        view: &Rc<RefCell<DiffView>>,
+        entry: DiffListRow,
+        working: (&str, &EditorLineIndex),
+        cursor: Option<(usize, usize)>,
+        editable: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match entry {
+            DiffListRow::GapToggle { gap_index, count } => {
+                let expanded = view.borrow().expanded_gaps.contains(&gap_index);
+                self.render_diff_gap_toggle(view, gap_index, count, expanded, cx)
+            }
+            DiffListRow::Context { old_line, new_line } => {
+                let borrowed = view.borrow();
+                diff_context_row(
+                    old_line + 1,
+                    new_line + 1,
+                    borrowed.diff.old_lines.get(old_line),
+                    borrowed.diff.new_lines.get(new_line),
+                )
+            }
+            DiffListRow::Line {
+                row_index,
+                revert_hunk,
+            } => {
+                let borrowed = view.borrow();
+                let row = &borrowed.diff.rows[row_index];
+                self.render_diff_row(view, row, revert_hunk, working, cursor, editable, cx)
+            }
+        }
+    }
+
+    /// One 18px "N unchanged lines" bar. Expanded context lines are separate
+    /// flattened rows, so this row keeps the list height uniform.
+    fn render_diff_gap_toggle(
+        &self,
+        view: &Rc<RefCell<DiffView>>,
+        gap_index: usize,
+        count: usize,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let gap_view = view.clone();
+        let label = if expanded {
+            format!("⌃ {count} {}", self.tr("unchanged lines", "行未更改"))
+        } else {
+            format!("⋯ {count} {}", self.tr("unchanged lines", "行未更改"))
+        };
+        div()
+            .id(SharedString::from(format!("diff-gap-toggle-{gap_index}")))
+            .h(px(18.0))
+            .flex_shrink_0()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .bg(rgba(theme::panel_alt()))
+            .text_xs()
+            .text_color(rgba(theme::muted()))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(theme::hover())))
+            .on_click(cx.listener(move |_this, _event, _window, cx| {
+                let mut borrowed = gap_view.borrow_mut();
+                if !borrowed.expanded_gaps.remove(&gap_index) {
+                    borrowed.expanded_gaps.insert(gap_index);
+                }
+                borrowed.rows_revision = borrowed.rows_revision.wrapping_add(1);
+                drop(borrowed);
+                cx.notify();
+            }))
+            .child(label)
+            .into_any_element()
+    }
+
+    pub(in crate::app) fn render_diff_row(
+        &self,
+        view: &Rc<RefCell<DiffView>>,
+        row: &DiffRow,
+        revert_hunk: Option<usize>,
+        working: (&str, &EditorLineIndex),
+        cursor: Option<(usize, usize)>,
+        editable: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let removed = matches!(row.kind, DiffRowKind::Removed | DiffRowKind::Modified);
+        let added = matches!(row.kind, DiffRowKind::Added | DiffRowKind::Modified);
+        let left_color = if removed {
+            theme::danger_text()
+        } else {
+            theme::text_secondary()
+        };
+        let right_color = if added {
+            theme::success_text()
+        } else {
+            theme::text_secondary()
+        };
+        let left_bg = removed.then(|| theme::diff_removed_bg());
+        let right_bg = added.then(|| theme::diff_added_bg());
+        let left_text = row.old_text.as_deref().unwrap_or("");
+        // The right side is the live working-tree file, not a snapshot from the
+        // last diff, so typing appears immediately.
+        let right_text = row
+            .new_line
+            .and_then(|line| diff_working_line(working.0, working.1, line))
+            .unwrap_or_else(|| row.new_text.as_deref().unwrap_or(""));
+        // VS Code-style inline diff: the line keeps its light added/removed
+        // tint, and only the changed span (including a single space) gets the
+        // stronger shade.
+        let (left_highlight, right_highlight) = if row.kind == DiffRowKind::Modified {
+            let (old_range, new_range) = changed_char_ranges(left_text, right_text);
+            let left =
+                (!old_range.is_empty()).then(|| (old_range, theme::diff_removed_highlight_bg()));
+            let right =
+                (!new_range.is_empty()).then(|| (new_range, theme::diff_added_highlight_bg()));
+            (left, right)
+        } else {
+            (None, None)
+        };
+        let left_content = diff_span_text(left_text, left_highlight, left_color);
+        let active_cursor = cursor.filter(|(line, _)| row.new_line == Some(*line));
+        let right_content = if let Some((_, column)) = active_cursor {
+            diff_cursor_text(right_text, column, right_color)
+        } else {
+            diff_span_text(right_text, right_highlight, right_color)
+        };
+        let click_line = row.new_line;
+        // Both halves share one horizontal offset so a long line stays aligned
+        // side by side. The gutter never moves.
+        let h_scroll = view.borrow().h_scroll;
+
+        let left = div()
+            .flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .overflow_hidden()
+            .when_some(left_bg, |this, color| this.bg(rgba(color)))
+            .child(diff_gutter(row.old_line, removed))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(rgba(left_color))
+                    .child(
+                        div()
+                            .relative()
+                            .left(px(-h_scroll))
+                            .whitespace_nowrap()
+                            .child(left_content),
+                    ),
+            );
+        let right = div()
+            .flex()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .overflow_hidden()
+            .when_some(right_bg, |this, color| this.bg(rgba(color)))
+            .child(diff_gutter(row.new_line, added))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .text_color(rgba(right_color))
+                    .child(
+                        div()
+                            .relative()
+                            .left(px(-h_scroll))
+                            .whitespace_nowrap()
+                            .child(right_content),
+                    ),
+            )
+            .when(editable, |this| {
+                this.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        let Some(line) = click_line else {
+                            return;
+                        };
+                        let bounds = {
+                            let scroll = this.diff_scroll.0.borrow();
+                            scroll.base_handle.bounds()
+                        };
+                        let Some(file) = this.active_file_mut() else {
+                            return;
+                        };
+                        let width = f32::from(bounds.size.width);
+                        let text_left =
+                            f32::from(bounds.origin.x) + (width - 24.0) * 0.5 + 24.0 + 38.0;
+                        // Keep the caret inside the visible half even when the
+                        // font's real advance is a little wider than our
+                        // estimate; otherwise long lines park it past the clip.
+                        let right_width = ((width - 24.0) * 0.5 - 38.0).max(EDITOR_CHAR_WIDTH);
+                        let visible_columns =
+                            ((right_width - 10.0).max(0.0) / EDITOR_CHAR_WIDTH).floor() as usize;
+                        // The text is shifted left by the horizontal scroll
+                        // offset, so a click maps back by adding it.
+                        let max_column =
+                            visible_columns + (h_scroll / EDITOR_CHAR_WIDTH).floor() as usize;
+                        let column = ((((f32::from(event.position.x) - text_left + h_scroll)
+                            .max(0.0))
+                            / EDITOR_CHAR_WIDTH)
+                            .round() as usize)
+                            .min(max_column);
+                        let line_chars = file
+                            .text
+                            .split('\n')
+                            .nth(line.saturating_sub(1))
+                            .map(|text| text.chars().count())
+                            .unwrap_or(0);
+                        file.cursor =
+                            line_column_offset(&file.text, line - 1, column.min(line_chars));
+                        window.focus(&this.editor_focus);
+                        this.focus_editor_pending = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+            });
+
+        let middle = match revert_hunk {
+            Some(hunk_index) => {
+                let revert_view = view.clone();
+                div()
+                    // The element belongs to this specific diff view, not to
+                    // a tab position that can change between frames.
+                    .id(SharedString::from(format!(
+                        "diff-revert-{:p}-{hunk_index}",
+                        Rc::as_ptr(view)
+                    )))
+                    .w(px(24.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(rgba(theme::accent()))
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(rgba(theme::danger())))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.diff_revert_hunk(&revert_view, hunk_index, cx);
+                    }))
+                    .child("→")
+                    .into_any_element()
+            }
+            None => div()
+                .w(px(24.0))
+                .h_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().w(px(1.0)).h_full().bg(rgba(theme::border_soft())))
+                .into_any_element(),
+        };
+
+        div()
+            .flex()
+            .h(px(18.0))
+            .flex_shrink_0()
+            .w_full()
+            .child(left)
+            .child(middle)
+            .child(right)
+            .into_any_element()
+    }
+
+    /// Apply a diff that finished loading asynchronously.
+    ///
+    /// Returns whether the tab ended up active. A tab that is still open is
+    /// refreshed in place, so a background rebuild neither steals the active
+    /// tab nor drops content. A tab that no longer exists is created only when
+    /// this is still the newest open request; otherwise the result is stale
+    /// and is discarded.
+    fn apply_loaded_diff(
+        &mut self,
+        file: OpenFile,
+        ticket: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let identity = file.diff.as_ref().map(|view| {
+            let borrowed = view.borrow();
+            (borrowed.diff.path.clone(), borrowed.diff.staged)
+        });
+        let Some((path, staged)) = identity else {
+            // Generated views (commit/stash) are handled by their callers.
+            return false;
+        };
+        let current = ticket.is_some_and(|ticket| ticket == self.editor_open_seq);
+        let existing = self.editors.iter().position(|editor| {
+            editor.diff.as_ref().is_some_and(|view| {
+                let borrowed = view.borrow();
+                borrowed.diff.path == path && borrowed.diff.staged == staged
+            })
+        });
+        match existing {
+            Some(index) => {
+                // A dirty diff buffer is never discarded by a background
+                // rebuild. An explicit open still focuses the tab, matching
+                // `set_active_file`.
+                if !may_replace_editor(&self.editors[index], &file) {
+                    if current {
+                        self.active_editor = index;
+                        self.focus_editor_pending = true;
+                    }
+                    return current || index == self.active_editor;
+                }
+                self.editors[index] = file;
+                let active = current || index == self.active_editor;
+                if active {
+                    self.active_editor = index;
+                    self.focus_editor_pending = true;
+                }
+                *self.editor_lines_cache.borrow_mut() = None;
+                if active {
+                    self.diff_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                }
+                self.refresh_quick_diff();
+                active
+            }
+            None if current => {
+                self.set_active_file(file, false, cx);
+                true
+            }
+            None => false,
+        }
+    }
+}

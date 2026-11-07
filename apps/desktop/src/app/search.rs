@@ -600,12 +600,7 @@ impl CobDeckApp {
                 continue;
             }
             if let Ok(content) = fs.read_file(&editor.path) {
-                // Keep the version moving forward: a fresh `OpenFile` starts at
-                // 0, which would otherwise match the cached line index of the
-                // text we are replacing.
-                let version = editor.version.wrapping_add(1);
-                *editor = OpenFile::from_content(content);
-                editor.version = version;
+                editor::replace_open_file_from_content(editor, content, false);
                 reloaded = true;
             }
         }
