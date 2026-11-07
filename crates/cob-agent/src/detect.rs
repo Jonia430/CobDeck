@@ -167,16 +167,41 @@ pub fn detect(agent: &str, screen: &Screen) -> Option<ScreenDetection> {
     })
 }
 
-fn profile(agent: &str) -> Option<&'static Profile> {
-    match agent.to_ascii_lowercase().as_str() {
-        "claude" | "claude-code" => Some(&CLAUDE),
+/// Which manifest belongs to a built-in catalog id. Kept by id only; the
+/// aliases users and the process detector see are derived from
+/// [`builtin_catalog`](crate::builtin_catalog), so renaming or adding an alias
+/// in the catalog changes detection without a second table to edit.
+fn profile_for_id(id: &str) -> Option<&'static Profile> {
+    match id {
+        "claude" => Some(&CLAUDE),
         "codex" => Some(&CODEX),
         "gemini" => Some(&GEMINI),
-        "opencode" | "open-code" => Some(&OPENCODE),
-        "cursor" | "cursor-agent" => Some(&CURSOR),
-        "amp" | "amp-local" => Some(&AMP),
+        "opencode" => Some(&OPENCODE),
+        "cursor" => Some(&CURSOR),
+        "amp" => Some(&AMP),
         _ => None,
     }
+}
+
+/// Catalog id and every alias, lowercased, mapped to its manifest.
+static PROFILES: LazyLock<HashMap<String, &'static Profile>> = LazyLock::new(|| {
+    let mut profiles = HashMap::new();
+    for definition in crate::definition::builtin_catalog() {
+        let Some(profile) = profile_for_id(&definition.id) else {
+            continue;
+        };
+        profiles.insert(definition.id.to_ascii_lowercase(), profile);
+        for alias in &definition.aliases {
+            profiles
+                .entry(alias.to_ascii_lowercase())
+                .or_insert(profile);
+        }
+    }
+    profiles
+});
+
+fn profile(agent: &str) -> Option<&'static Profile> {
+    PROFILES.get(&agent.to_ascii_lowercase()).copied()
 }
 
 fn region_text(region: Region, screen: &Screen) -> String {
@@ -1147,14 +1172,69 @@ mod tests {
         let gemini =
             detect("gemini", &screen("", &["│ Apply this change"])).expect("gemini blocked rule");
         assert_eq!(gemini.state, ScreenState::Blocked);
+        assert_eq!(gemini.rule, "apply_or_allow_change");
 
         let opencode = detect("opencode", &screen("", &["△ Permission required"]))
             .expect("opencode blocked rule");
         assert_eq!(opencode.state, ScreenState::Blocked);
+        assert_eq!(opencode.rule, "permission_required");
 
         let working = detect("opencode", &screen("", &["working…", "esc to interrupt"]))
             .expect("opencode working rule");
         assert_eq!(working.state, ScreenState::Working);
+        assert_eq!(working.rule, "interrupt_hint_working");
+    }
+
+    /// Pins individual rules by id, not only by the state they produce. Rule
+    /// 30 (OpenCode progress bar) previously had no test at all, so deleting
+    /// it or shadowing it with a higher-priority rule stayed green.
+    #[test]
+    fn manifest_rules_are_asserted_by_id() {
+        let cases: &[(&str, &str, &[&str], &str)] = &[
+            (
+                "opencode",
+                "",
+                &["■■■■■■──────────"],
+                "progress_bar_working",
+            ),
+            ("opencode", "", &["⬝⬝⬝⬝"], "progress_bar_working"),
+            ("amp", "✳ - amp - ", &[], "osc_title_idle"),
+            ("amp", "✳ - amp - ", &["some output"], "osc_title_idle"),
+        ];
+        for (agent, title, lines, expected) in cases {
+            let detection = detect(agent, &screen(title, lines))
+                .unwrap_or_else(|| panic!("{agent} {title:?} matched no rule"));
+            assert_eq!(
+                detection.rule, *expected,
+                "{agent} {title:?} {lines:?} matched the wrong rule"
+            );
+        }
+    }
+
+    /// The manifest table is keyed by catalog id and aliases, so the two can
+    /// not drift apart: an agent shipped in the catalog resolves to its
+    /// manifest through every name users can type.
+    #[test]
+    fn every_manifest_is_reachable_from_the_catalog() {
+        for profile in [&CLAUDE, &CODEX, &GEMINI, &OPENCODE, &CURSOR, &AMP] {
+            assert!(
+                PROFILES.values().any(|value| std::ptr::eq(*value, profile)),
+                "a screen manifest has no catalog entry"
+            );
+        }
+        for definition in crate::definition::builtin_catalog() {
+            let Some(expected) = profile_for_id(&definition.id) else {
+                continue;
+            };
+            for name in std::iter::once(&definition.id).chain(definition.aliases.iter()) {
+                let found =
+                    profile(name).unwrap_or_else(|| panic!("catalog name {name} has no manifest"));
+                assert!(
+                    std::ptr::eq(found, expected),
+                    "catalog name {name} resolved to the wrong manifest"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1184,12 +1264,15 @@ mod tests {
         let blocked =
             detect("amp", &screen("Plugin confirmation needed", &[])).expect("amp blocked title");
         assert_eq!(blocked.state, ScreenState::Blocked);
+        assert_eq!(blocked.rule, "osc_title_plugin_confirmation_blocked");
 
         let working = detect("amp", &screen("⠋ amp", &[])).expect("amp working title");
         assert_eq!(working.state, ScreenState::Working);
+        assert_eq!(working.rule, "osc_title_working");
 
         let idle = detect("amp", &screen("✳ - amp - ", &[])).expect("amp idle title");
         assert_eq!(idle.state, ScreenState::Idle);
+        assert_eq!(idle.rule, "osc_title_idle");
     }
 
     #[test]

@@ -9,6 +9,13 @@ use crate::color::Rgb;
 use alacritty_terminal::term::TermMode;
 
 /// Per-cell SGR attributes that affect painting.
+///
+/// Only attributes the renderer must act on beyond colour live here. DIM,
+/// INVERSE and HIDDEN are intentionally absent: [`Palette::cell_colors`]
+/// already folds them into the final `fg`/`bg` of a [`FrameCell`], so carrying
+/// the flags would give the renderer a second way to apply them.
+///
+/// [`Palette::cell_colors`]: crate::Palette::cell_colors
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Style {
     pub bold: bool,
@@ -18,9 +25,6 @@ pub struct Style {
     /// means the underline (if any) uses the foreground colour.
     pub underline_color: Option<Rgb>,
     pub strikeout: bool,
-    pub dim: bool,
-    pub inverse: bool,
-    pub hidden: bool,
 }
 
 /// A single grid cell prepared for rendering.

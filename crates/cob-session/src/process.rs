@@ -7,7 +7,7 @@
 //! or a resize.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -111,8 +111,18 @@ fn subtree(shell_pid: u32, processes: &[ProcessEntry]) -> (Vec<ProcessEntry>, Ve
 }
 
 /// A shell that spawned a build or a test runner can have many descendants;
-/// only the first slice is classified with command lines.
+/// reading a command line costs an `OpenProcess` + query (or a `/proc` read)
+/// per process, so only a slice is classified. The slice is taken
+/// **deepest-first**: the agent a pane is running is normally the last process
+/// in the chain (`sh -c → node → agent`), and classifying breadth-first let a
+/// wide shallow tree of 128 helpers hide it. Taking the deepest slice means
+/// the cap can only drop shallow processes, which attribution never prefers.
+/// The command-line cache in [`cached_command_line`] keeps repeated polls cheap.
 const MAX_CLASSIFIED_DESCENDANTS: usize = 128;
+
+/// Reported once, not once per pane: on a platform without a process-table
+/// backend every local pane would otherwise log the same line every spawn.
+static UNSUPPORTED_WARNED: Once = Once::new();
 
 /// Consecutive snapshots without the shell before the watcher gives up. One
 /// missing snapshot right after startup is a race, a lasting absence means the
@@ -131,6 +141,16 @@ pub(crate) fn spawn_watcher(
     feed: CbSender<Feed>,
 ) {
     if !platform::SUPPORTED {
+        // Local process attribution has no backend on this platform (macOS
+        // today), so panes there never get a badge from the process tree. Say
+        // it once per process: one line per pane spawned would be noise.
+        UNSUPPORTED_WARNED.call_once(|| {
+            log::warn!(
+                "local process attribution is unsupported on {}; agent badges rely on screen \
+                 manifests only",
+                std::env::consts::OS
+            );
+        });
         return;
     }
     // A pane that just spawned should not wait out the shared snapshot cache.
@@ -218,29 +238,51 @@ fn scan(shell_pid: u32, registry: &[RegistryAgent]) -> Result<ScanOutcome, ()> {
     if !snapshot.iter().any(|entry| entry.pid == shell_pid) {
         return Ok(ScanOutcome::ShellMissing);
     }
+    Ok(ScanOutcome::Agents(classify_subtree(
+        shell_pid,
+        &snapshot,
+        registry,
+        cached_command_line,
+    )))
+}
 
-    let (mut processes, descendants) = subtree(shell_pid, &snapshot);
-    let index: HashMap<u32, usize> = processes
+/// Classify the shell's subtree, reading command lines through `command_line`.
+///
+/// `descendant_pids` returns breadth-first order; reversing it visits the
+/// deepest processes first, so [`MAX_CLASSIFIED_DESCENDANTS`] truncation can
+/// only drop shallow processes. The lookup is a parameter so tests can run the
+/// same classification against a synthetic tree without the OS.
+fn classify_subtree(
+    shell_pid: u32,
+    processes: &[ProcessEntry],
+    registry: &[RegistryAgent],
+    mut command_line: impl FnMut(u32) -> Option<String>,
+) -> Option<ProcessMatch> {
+    let (mut subtree, descendants) = subtree(shell_pid, processes);
+    let index: HashMap<u32, usize> = subtree
         .iter()
         .enumerate()
         .map(|(index, entry)| (entry.pid, index))
         .collect();
     let classified: Vec<u32> = std::iter::once(shell_pid)
-        .chain(descendants.into_iter().take(MAX_CLASSIFIED_DESCENDANTS))
+        .chain(
+            descendants
+                .into_iter()
+                .rev()
+                .take(MAX_CLASSIFIED_DESCENDANTS),
+        )
         .collect();
     for pid in classified {
         let Some(&position) = index.get(&pid) else {
             continue;
         };
-        let entry = &mut processes[position];
+        let entry = &mut subtree[position];
         if entry.command.is_some() || !needs_command_line(&entry.name) {
             continue;
         }
-        entry.command = cached_command_line(pid);
+        entry.command = command_line(pid);
     }
-    Ok(ScanOutcome::Agents(identify_agent(
-        shell_pid, &processes, registry,
-    )))
+    identify_agent(shell_pid, &subtree, registry)
 }
 
 #[cfg(windows)]
@@ -577,6 +619,48 @@ mod tests {
         // Order inside the slice is the snapshot order, which the tie-break in
         // `identify_agent` depends on.
         assert!(subtree.windows(2).all(|pair| pair[0].pid < pair[1].pid));
+    }
+
+    /// A pane running `bash → node → agent` deep under a wide helper tree: the
+    /// agent is the deepest descendant, beyond the classification cap when the
+    /// tree is walked breadth-first.
+    #[test]
+    fn the_deepest_descendant_is_classified_despite_the_cap() {
+        let depth = 200u32;
+        let mut processes = vec![ProcessEntry {
+            pid: 1,
+            parent: 0,
+            name: "bash".to_string(),
+            command: None,
+        }];
+        for pid in 2..=depth + 1 {
+            processes.push(ProcessEntry {
+                pid,
+                parent: pid - 1,
+                name: "node".to_string(),
+                command: None,
+            });
+        }
+        let deepest = depth + 1;
+        let registry = resolve_registry(&[], &[]);
+        let mut requested = Vec::new();
+        let found = classify_subtree(1, &processes, &registry, |pid| {
+            requested.push(pid);
+            if pid == deepest {
+                Some("node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js".to_string())
+            } else {
+                Some("node index.js".to_string())
+            }
+        })
+        .expect("a deep script-host agent must be attributed");
+        assert_eq!(found.agent.id, "claude");
+        assert_eq!(found.pid, deepest);
+        assert!(
+            requested.contains(&deepest),
+            "the deep agent's command line was never read"
+        );
+        // The cap still bounds the work: the shell plus one deepest slice.
+        assert_eq!(requested.len(), MAX_CLASSIFIED_DESCENDANTS + 1);
     }
 
     #[test]

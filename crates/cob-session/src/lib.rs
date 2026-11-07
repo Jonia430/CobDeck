@@ -12,8 +12,8 @@ mod shell;
 use std::path::PathBuf;
 
 pub use actor::{
-    Feed, FeedSender, FrameSink, SearchSnapshot, SessionEvent, SessionHandle, SessionId,
-    SessionKind, StreamCommand, StreamPeer, spawn_local, spawn_stream,
+    Feed, FeedSender, FrameSink, SearchSnapshot, SessionEvent, SessionEvents, SessionHandle,
+    SessionId, SessionKind, StreamCommand, StreamPeer, spawn_local, spawn_stream,
 };
 /// The single POSIX quoting rule shared by shell integration scripts and the
 /// remote command lines the UI builds.

@@ -181,3 +181,31 @@ impl Palette {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DIM, INVERSE and HIDDEN have exactly one representation: the resolved
+    /// `fg`/`bg`. `FrameCell::style` deliberately carries none of them.
+    #[test]
+    fn dim_inverse_and_hidden_are_resolved_into_the_cell_colors() {
+        let palette = Palette::default();
+        let fg = Color::Named(NamedColor::Foreground);
+        let bg = Color::Named(NamedColor::Background);
+        let (plain_fg, plain_bg) = palette.cell_colors(fg, bg, Flags::empty());
+
+        let (dim_fg, dim_bg) = palette.cell_colors(fg, bg, Flags::DIM);
+        assert_ne!(dim_fg, plain_fg);
+        assert_eq!(dim_fg, plain_fg.mix(palette.background, 0.35));
+        assert_eq!(dim_bg, plain_bg);
+
+        let (inverse_fg, inverse_bg) = palette.cell_colors(fg, bg, Flags::INVERSE);
+        assert_eq!(inverse_fg, plain_bg);
+        assert_eq!(inverse_bg, plain_fg);
+
+        let (hidden_fg, hidden_bg) = palette.cell_colors(fg, bg, Flags::HIDDEN);
+        assert_eq!(hidden_fg, hidden_bg);
+        assert_ne!(hidden_fg, plain_fg);
+    }
+}

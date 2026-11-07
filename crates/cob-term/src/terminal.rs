@@ -319,9 +319,6 @@ impl Terminal {
                     .underline_color()
                     .map(|color| self.palette.resolve(color, false)),
                 strikeout: flags.contains(Flags::STRIKEOUT),
-                dim: flags.contains(Flags::DIM),
-                inverse: flags.contains(Flags::INVERSE),
-                hidden: flags.contains(Flags::HIDDEN),
             };
             let mut zero = ['\0'; 2];
             let mut zero_len = 0u8;
@@ -593,6 +590,25 @@ mod tests {
         assert_eq!(frame.row_text(1).trim_end(), "world");
         assert_eq!(frame.cursor.row, 1);
         assert_eq!(frame.cursor.col, 5);
+    }
+
+    /// A DIM/INVERSE/HIDDEN cell is painted from its resolved colours; the
+    /// frame carries no attribute flags that could apply them a second time.
+    #[test]
+    fn dim_inverse_and_hidden_paint_from_resolved_colors() {
+        let mut term = Terminal::new(10, 2, 10);
+        term.feed(b"\x1b[2;7mX\x1b[0m ");
+
+        let frame = term.frame();
+        let inverse = *frame.cell(0, 0).expect("cell");
+        assert_eq!(inverse.ch, 'X');
+        assert_ne!(inverse.fg, inverse.bg, "inverse must swap fg and bg");
+
+        term.feed(b"\x1b[8mY");
+        let frame = term.frame();
+        let hidden = *frame.cell(0, 2).expect("cell");
+        assert_eq!(hidden.ch, 'Y');
+        assert_eq!(hidden.fg, hidden.bg, "a hidden cell paints its background");
     }
 
     #[test]

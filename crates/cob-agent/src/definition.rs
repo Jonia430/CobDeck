@@ -50,7 +50,12 @@ pub enum ShellKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentDefinition {
     pub id: String,
+    /// Canonical (English) display label. Built-in entries all carry one.
     pub name: String,
+    /// Optional Chinese display label. The UI picks between the two with
+    /// [`AgentDefinition::localized_name`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_zh: Option<String>,
     pub bin: String,
     #[serde(default)]
     pub aliases: Vec<String>,
@@ -66,8 +71,13 @@ pub struct AgentDefinition {
     pub launch: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Canonical (English) one-line description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Optional Chinese one-line description. The UI picks between the two
+    /// with [`AgentDefinition::localized_description`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description_zh: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -85,6 +95,7 @@ impl AgentDefinition {
         Self {
             id: id.into(),
             name: name.into(),
+            name_zh: None,
             bin: bin.into(),
             aliases: Vec::new(),
             packages: Vec::new(),
@@ -92,6 +103,7 @@ impl AgentDefinition {
             launch: None,
             env: BTreeMap::new(),
             description: None,
+            description_zh: None,
             color: None,
             icon: None,
             enabled: true,
@@ -121,6 +133,36 @@ impl AgentDefinition {
     pub fn with_description(mut self, description: &str) -> Self {
         self.description = Some(description.to_string());
         self
+    }
+
+    /// Set both localized labels at once (catalog entries carry both).
+    pub fn with_localized(mut self, name_zh: &str, description_zh: &str) -> Self {
+        self.name_zh = Some(name_zh.to_string());
+        self.description_zh = Some(description_zh.to_string());
+        self
+    }
+
+    /// The label to paint for the UI language: the Chinese translation when
+    /// `zh` is true and the definition carries one, the canonical English name
+    /// otherwise. User definitions without translations keep their own name.
+    pub fn localized_name(&self, zh: bool) -> &str {
+        if zh {
+            self.name_zh.as_deref().unwrap_or(&self.name)
+        } else {
+            &self.name
+        }
+    }
+
+    /// The description to paint for the UI language. Falls back to the English
+    /// description (which is itself optional) when no Chinese one exists.
+    pub fn localized_description(&self, zh: bool) -> Option<&str> {
+        if zh {
+            self.description_zh
+                .as_deref()
+                .or(self.description.as_deref())
+        } else {
+            self.description.as_deref()
+        }
     }
 }
 
@@ -163,10 +205,27 @@ impl std::fmt::Display for AgentField {
     }
 }
 
-static ID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,39}$").expect("valid id regex"));
-static ENV_KEY_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$").expect("valid env key regex"));
+/// Agent id pattern, built from [`AGENT_LIMITS::id`] so the constant is the
+/// single cap: changing it changes the regex.
+fn id_re(max: usize) -> Regex {
+    Regex::new(&format!(
+        r"^[a-z0-9][a-z0-9._-]{{0,{}}}$",
+        max.saturating_sub(1)
+    ))
+    .expect("valid id regex")
+}
+
+/// Environment key pattern, built from [`AGENT_LIMITS::env_key`].
+fn env_key_re(max: usize) -> Regex {
+    Regex::new(&format!(
+        r"^[A-Za-z_][A-Za-z0-9_]{{0,{}}}$",
+        max.saturating_sub(1)
+    ))
+    .expect("valid env key regex")
+}
+
+static ID_RE: LazyLock<Regex> = LazyLock::new(|| id_re(AGENT_LIMITS.id));
+static ENV_KEY_RE: LazyLock<Regex> = LazyLock::new(|| env_key_re(AGENT_LIMITS.env_key));
 /// Exactly the forms the renderer's `parse_hex_color` understands.
 static COLOR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$").expect("valid color regex")
@@ -196,6 +255,12 @@ pub fn validate_definition(input: AgentDefinition) -> Result<AgentDefinition, Ag
         return Err(AgentField::Id);
     }
     let name = clean_string(&input.name, AGENT_LIMITS.name).ok_or(AgentField::Name)?;
+    let name_zh = match input.name_zh.as_deref() {
+        Some(value) if !value.trim().is_empty() => {
+            Some(clean_string(value, AGENT_LIMITS.name).ok_or(AgentField::Name)?)
+        }
+        _ => None,
+    };
     let bin = clean_string(&input.bin, AGENT_LIMITS.bin).ok_or(AgentField::Bin)?;
 
     let mut aliases = Vec::new();
@@ -284,6 +349,15 @@ pub fn validate_definition(input: AgentDefinition) -> Result<AgentDefinition, Ag
         }
         _ => None,
     };
+    let description_zh = match input.description_zh.as_deref() {
+        Some(value) if !value.trim().is_empty() => {
+            if value.chars().count() > AGENT_LIMITS.description {
+                return Err(AgentField::Description);
+            }
+            Some(value.trim().to_string())
+        }
+        _ => None,
+    };
 
     let color = match input
         .color
@@ -313,6 +387,7 @@ pub fn validate_definition(input: AgentDefinition) -> Result<AgentDefinition, Ag
     Ok(AgentDefinition {
         id,
         name,
+        name_zh,
         bin,
         aliases,
         packages,
@@ -320,6 +395,7 @@ pub fn validate_definition(input: AgentDefinition) -> Result<AgentDefinition, Ag
         launch,
         env,
         description,
+        description_zh,
         color: Some(color),
         icon,
         enabled: input.enabled,
@@ -417,10 +493,38 @@ pub fn quote_shell_token(token: &str, kind: ShellKind) -> String {
             if cmd_safe {
                 token.to_string()
             } else {
-                format!("\"{}\"", token.replace('"', "\"\""))
+                quote_cmd_token(token)
             }
         }
     }
+}
+
+/// Quote one token for `cmd.exe`.
+///
+/// Double quotes alone do **not** stop `%VAR%` or `!VAR!` expansion, because
+/// the variable is expanded before the quotes are interpreted. The sigil is
+/// therefore moved outside the quotes (`"a%FOO%b"` becomes `"a"%"FOO"%"b"`):
+/// cmd concatenates the adjacent quoted segments, but a `%`/`!` that is not
+/// adjacent to a valid variable name is literal. Verified against cmd.exe with
+/// `%VAR%`, `%VAR%` alone, `!VAR!` and mixed tokens, with delayed expansion on
+/// and off, arriving intact as a program argument.
+fn quote_cmd_token(token: &str) -> String {
+    let mut quoted = String::with_capacity(token.len() + 2);
+    quoted.push('"');
+    for ch in token.chars() {
+        match ch {
+            // The cmd convention for a literal quote inside a quoted token.
+            '"' => quoted.push_str("\"\""),
+            '%' | '!' => {
+                quoted.push('"');
+                quoted.push(ch);
+                quoted.push('"');
+            }
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 pub fn resolve_argv(definition: &AgentDefinition) -> Vec<String> {
@@ -499,17 +603,23 @@ impl AgentRef {
     }
 }
 
+/// One built-in entry: the canonical English label/description plus the
+/// Chinese pair, so the UI can render either language through
+/// [`AgentDefinition::localized_name`] / [`AgentDefinition::localized_description`].
 fn catalog_entry(
     id: &str,
     name: &str,
+    name_zh: &str,
     command: &str,
     aliases: &[&str],
     description: &str,
+    description_zh: &str,
     color: &str,
 ) -> AgentDefinition {
     AgentDefinition::new(id, name, command)
         .with_aliases(aliases)
         .with_description(description)
+        .with_localized(name_zh, description_zh)
         .with_color(color)
 }
 
@@ -521,8 +631,10 @@ pub fn builtin_catalog() -> Vec<AgentDefinition> {
         catalog_entry(
             "claude",
             "Claude Code",
+            "Claude Code",
             "claude",
             &["claude", "claude-code"],
+            "Anthropic's terminal coding agent",
             "Anthropic 的终端编程 Agent",
             "#d97757",
         )
@@ -530,204 +642,263 @@ pub fn builtin_catalog() -> Vec<AgentDefinition> {
         catalog_entry(
             "codex",
             "Codex",
+            "Codex",
             "codex",
             &["codex"],
-            "OpenAI Codex CLI",
+            "OpenAI Codex command-line agent",
+            "OpenAI Codex 命令行 Agent",
             "#9ae6b4",
         )
         .with_packages(&["@openai/codex"]),
         catalog_entry(
             "copilot",
             "GitHub Copilot CLI",
+            "GitHub Copilot CLI",
             "copilot",
             &["copilot", "github-copilot", "ghcs"],
+            "GitHub's official command-line agent",
             "GitHub 官方命令行 Agent",
             "#a5b4fc",
         ),
         catalog_entry(
             "cursor",
             "Cursor Agent CLI",
+            "Cursor Agent CLI",
             "cursor-agent",
             &["cursor-agent"],
+            "Cursor's command-line agent",
             "Cursor 的命令行 Agent",
             "#7de0ff",
         ),
         catalog_entry(
             "opencode",
             "OpenCode",
+            "OpenCode",
             "opencode",
             &["opencode", "open-code"],
+            "Open-source terminal agent",
             "开源终端 Agent",
             "#c0a4ff",
         )
         .with_packages(&["opencode-ai"]),
-        catalog_entry("pi", "Pi", "pi", &["pi"], "Pi 终端编程 Agent", "#c084fc")
-            .with_packages(&["@earendil-works/pi-coding-agent", "pi-coding-agent"]),
+        catalog_entry(
+            "pi",
+            "Pi",
+            "Pi",
+            "pi",
+            &["pi"],
+            "Pi terminal coding agent",
+            "Pi 终端编程 Agent",
+            "#c084fc",
+        )
+        .with_packages(&["@earendil-works/pi-coding-agent", "pi-coding-agent"]),
         catalog_entry(
             "omp",
             "OMP",
+            "OMP",
             "omp",
             &["omp"],
+            "oh-my-pi terminal agent",
             "oh-my-pi 终端 Agent",
             "#f59e0b",
         ),
         catalog_entry(
             "droid",
             "Droid",
+            "Droid",
             "droid",
             &["droid"],
+            "Factory Droid command-line agent",
             "Factory Droid 命令行 Agent",
             "#4ade80",
         ),
         catalog_entry(
             "devin",
             "Devin CLI",
+            "Devin CLI",
             "devin",
             &["devin", "devin-cli"],
+            "Devin command-line agent",
             "Devin 命令行 Agent",
             "#60a5fa",
         ),
         catalog_entry(
             "kimi",
             "Kimi Code CLI",
+            "Kimi Code CLI",
             "kimi",
             &["kimi", "kimi-code"],
+            "Moonshot Kimi command-line agent",
             "Moonshot Kimi 命令行 Agent",
             "#f472b6",
         ),
         catalog_entry(
             "kilo",
             "Kilo Code CLI",
+            "Kilo Code CLI",
             "kilo",
             &["kilo", "kilo-code"],
+            "Kilo Code command-line agent",
             "Kilo Code 命令行 Agent",
             "#34d399",
         ),
         catalog_entry(
             "hermes",
             "Hermes Agent",
+            "Hermes Agent",
             "hermes",
             &["hermes", "hermes-agent"],
+            "Hermes terminal agent",
             "Hermes 终端 Agent",
             "#fbbf24",
         ),
         catalog_entry(
             "qoder",
             "Qoder CLI",
+            "Qoder CLI",
             "qodercli",
             &["qodercli", "qoder", "qoderclicn", "qodercn"],
+            "Qoder command-line agent",
             "Qoder 命令行 Agent",
             "#38bdf8",
         ),
         catalog_entry(
             "qwen",
             "Qwen Code",
+            "Qwen Code",
             "qwen",
             &["qwen", "qwen-code"],
+            "Qwen command-line agent",
             "Qwen 命令行 Agent",
             "#7aa2f7",
         ),
         catalog_entry(
             "letta",
             "Letta Code",
+            "Letta Code",
             "letta",
             &["letta", "letta-code"],
+            "Letta command-line agent",
             "Letta 命令行 Agent",
             "#94a3b8",
         ),
         catalog_entry(
             "mastracode",
             "MastraCode",
+            "MastraCode",
             "mastracode",
             &["mastracode"],
+            "MastraCode terminal agent",
             "MastraCode 终端 Agent",
             "#f87171",
         ),
         catalog_entry(
             "grok",
             "Grok CLI",
+            "Grok CLI",
             "grok",
             &["grok", "grok-build"],
+            "xAI Grok command-line agent",
             "xAI Grok 命令行 Agent",
             "#e5e7eb",
         ),
         catalog_entry(
             "antigravity",
             "Antigravity CLI",
+            "Antigravity CLI",
             "agy",
             &["agy", "antigravity", "antigravity-cli"],
+            "Google Antigravity command-line agent",
             "Google Antigravity 命令行 Agent",
             "#a78bfa",
         ),
         catalog_entry(
             "amp",
             "Amp",
+            "Amp",
             "amp",
             &["amp", "amp-local"],
             "Sourcegraph Amp",
+            "Sourcegraph Amp 终端 Agent",
             "#ff9b9b",
         ),
         catalog_entry(
             "kiro",
             "Kiro CLI",
+            "Kiro CLI",
             "kiro-cli",
             &["kiro-cli", "kiro"],
+            "Amazon Kiro command-line agent",
             "Amazon Kiro 命令行 Agent",
             "#fb923c",
         ),
         catalog_entry(
             "maki",
             "Maki",
+            "Maki",
             "maki",
             &["maki"],
+            "Maki terminal agent",
             "Maki 终端 Agent",
             "#facc15",
         ),
         catalog_entry(
             "gemini",
             "Gemini CLI",
+            "Gemini CLI",
             "gemini",
             &["gemini"],
+            "Google Gemini command-line agent",
             "Google Gemini 命令行 Agent",
             "#7cc4ff",
         ),
         catalog_entry(
             "cline",
             "Cline",
+            "Cline",
             "cline",
             &["cline"],
+            "Cline command-line agent",
             "Cline 命令行 Agent",
             "#22d3ee",
         ),
         catalog_entry(
             "command-code",
             "Command Code",
+            "Command Code",
             "command-code",
             &["command-code", "cmdc"],
+            "Command Code terminal agent",
             "Command Code 终端 Agent",
             "#c8f56a",
         ),
         catalog_entry(
             "crush",
             "Crush",
+            "Crush",
             "crush",
             &["crush"],
+            "Charm's terminal agent",
             "Charm 的终端 Agent",
             "#f0b866",
         ),
         catalog_entry(
             "muse",
             "Muse Code",
+            "Muse Code",
             "muse",
             &["muse", "muse-code", "muse-cli"],
+            "Muse command-line agent",
             "Muse 命令行 Agent",
             "#e879f9",
         ),
         catalog_entry(
             "prime-agent",
             "Prime Agent",
+            "Prime Agent",
             "prime-agent",
             &["prime-agent"],
+            "Prime Intellect's coding agent",
             "Prime Intellect 的编程 Agent",
             "#fda4af",
         ),
@@ -770,6 +941,9 @@ pub fn resolve_registry(
                 }
             }
             existing.definition.name = user.name.clone();
+            if user.name_zh.is_some() {
+                existing.definition.name_zh = user.name_zh.clone();
+            }
             existing.definition.bin = builtin_command;
             existing.definition.aliases = aliases;
             for package in &user.packages {
@@ -782,6 +956,9 @@ pub fn resolve_registry(
             existing.definition.env = user.env.clone();
             if user.description.is_some() {
                 existing.definition.description = user.description.clone();
+            }
+            if user.description_zh.is_some() {
+                existing.definition.description_zh = user.description_zh.clone();
             }
             if user.color.is_some() {
                 existing.definition.color = user.color.clone();
@@ -839,6 +1016,133 @@ mod tests {
             quote_shell_token(r"C:\tools\claude", ShellKind::Posix),
             r"'C:\tools\claude'"
         );
+    }
+
+    /// cmd.exe expands `%VAR%` and `!VAR!` even inside double quotes, so the
+    /// sigil is moved outside the quotes; adjacent quoted segments concatenate
+    /// back into one argument.
+    #[test]
+    fn cmd_quoting_moves_expansion_sigils_outside_the_quotes() {
+        assert_eq!(
+            quote_shell_token("100%done", ShellKind::Cmd),
+            "\"100\"%\"done\""
+        );
+        assert_eq!(
+            quote_shell_token("hi!there", ShellKind::Cmd),
+            "\"hi\"!\"there\""
+        );
+        assert_eq!(
+            quote_shell_token("%PATH%", ShellKind::Cmd),
+            "\"\"%\"PATH\"%\"\""
+        );
+        // A spaced token keeps the quotes and the segmentation.
+        assert_eq!(
+            quote_shell_token("a b%FOO%c", ShellKind::Cmd),
+            "\"a b\"%\"FOO\"%\"c\""
+        );
+        // Plain tokens stay bare.
+        assert_eq!(quote_shell_token("plain", ShellKind::Cmd), "plain");
+        assert_eq!(quote_shell_token("100%", ShellKind::Cmd), "\"100\"%\"\"");
+        // POSIX shells do not expand `%`, so the token stays bare there.
+        assert_eq!(quote_shell_token("100%done", ShellKind::Posix), "100%done");
+        // `!` is history expansion in an interactive POSIX shell: quoted.
+        assert_eq!(
+            quote_shell_token("hi!there", ShellKind::Posix),
+            "'hi!there'"
+        );
+        // A backslash still forces single quotes on the POSIX path.
+        assert_eq!(
+            quote_shell_token(r"C:\tools\claude", ShellKind::Posix),
+            r"'C:\tools\claude'"
+        );
+    }
+
+    #[test]
+    fn id_and_env_key_limits_come_from_the_limits_struct() {
+        // A small local limit proves the regex is built from its parameter,
+        // not from a hardcoded width.
+        assert!(id_re(5).is_match("abcde"));
+        assert!(!id_re(5).is_match("abcdef"));
+        assert!(env_key_re(4).is_match("A123"));
+        assert!(!env_key_re(4).is_match("A1234"));
+
+        // The shipped limits are the ones validation enforces.
+        let longest_id = format!("a{}", "b".repeat(AGENT_LIMITS.id - 1));
+        assert!(validate_definition(AgentDefinition::new(longest_id.clone(), "N", "n")).is_ok());
+        let too_long = format!("a{}", "b".repeat(AGENT_LIMITS.id));
+        assert_eq!(
+            validate_definition(AgentDefinition::new(too_long, "N", "n")).unwrap_err(),
+            AgentField::Id
+        );
+
+        let mut definition = AgentDefinition::new("test", "N", "n");
+        let longest_key = format!("A{}", "0".repeat(AGENT_LIMITS.env_key - 1));
+        definition.env.insert(longest_key, "v".into());
+        assert!(validate_definition(definition).is_ok());
+        let mut definition = AgentDefinition::new("test", "N", "n");
+        let too_long_key = format!("A{}", "0".repeat(AGENT_LIMITS.env_key));
+        definition.env.insert(too_long_key, "v".into());
+        assert_eq!(
+            validate_definition(definition).unwrap_err(),
+            AgentField::Env
+        );
+    }
+
+    #[test]
+    fn builtin_catalog_carries_both_languages() {
+        for agent in builtin_catalog() {
+            assert!(agent.name_zh.is_some(), "{} has no Chinese label", agent.id);
+            assert!(
+                agent.description.is_some(),
+                "{} has no English description",
+                agent.id
+            );
+            assert!(
+                agent.description_zh.is_some(),
+                "{} has no Chinese description",
+                agent.id
+            );
+            assert_eq!(agent.localized_name(false), agent.name);
+            assert_eq!(
+                agent.localized_name(true),
+                agent.name_zh.as_deref().expect("zh label")
+            );
+            assert_eq!(
+                agent.localized_description(true),
+                agent.description_zh.as_deref()
+            );
+        }
+
+        let claude = builtin_catalog()
+            .into_iter()
+            .find(|agent| agent.id == "claude")
+            .expect("claude");
+        assert_ne!(
+            claude.description, claude.description_zh,
+            "the two languages must actually differ"
+        );
+
+        // A user definition without translations keeps its own label and falls
+        // back to the English description.
+        let mut custom = AgentDefinition::new("mine", "Mine", "mine");
+        assert_eq!(custom.localized_name(true), "Mine");
+        assert_eq!(custom.localized_description(true), None);
+        custom.description = Some("My agent".to_string());
+        assert_eq!(custom.localized_description(true), Some("My agent"));
+    }
+
+    #[test]
+    fn validation_keeps_localized_fields() {
+        let mut definition = AgentDefinition::new("test", "Test", "test");
+        definition.name_zh = Some("测试".to_string());
+        definition.description_zh = Some("测试描述".to_string());
+        let validated = validate_definition(definition).expect("valid");
+        assert_eq!(validated.name_zh.as_deref(), Some("测试"));
+        assert_eq!(validated.description_zh.as_deref(), Some("测试描述"));
+
+        let mut broken = AgentDefinition::new("test", "Test", "test");
+        broken.name_zh = Some("bad\u{7}label".to_string());
+        assert_eq!(validate_definition(broken).unwrap_err(), AgentField::Name);
     }
 
     #[test]

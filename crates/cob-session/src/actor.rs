@@ -94,21 +94,51 @@ impl FrameSink {
 
 /// The UI-facing handle. Dropping it terminates the session.
 ///
-/// The frame slot, the wake signal and the event queue are private: a holder
-/// may read them, but cannot replace the stream or steal events from another
-/// consumer. The only writer is the session actor.
+/// Every field is private: a holder may read the frame slot, the wake signal,
+/// the event queue and the metadata, but cannot replace the stream, mutate the
+/// session identity or steal events from another consumer. The only writer is
+/// the session actor.
+///
+/// # Backpressure
+///
+/// Input and control calls ([`Self::write`], [`Self::paste`],
+/// [`Self::resize`], [`Self::scroll`], …) enqueue into a bounded command queue
+/// and **block while it is full**. That is deliberate: the actor is the single
+/// consumer, so a full queue means it is behind, and the producing thread waits
+/// instead of growing memory without limit. Input bytes are never dropped or
+/// reordered. The queue is sized generously (`COMMAND_CAPACITY`, 256), and resizes
+/// are coalesced by the actor, so in normal use a send returns immediately.
 pub struct SessionHandle {
-    pub id: SessionId,
-    pub label: String,
-    pub kind: SessionKind,
+    id: SessionId,
+    label: String,
+    kind: SessionKind,
     /// Direct PTY child for local sessions; `None` for stream sessions.
-    pub shell_pid: Option<u32>,
+    shell_pid: Option<u32>,
     frames: FrameSink,
     wake: Receiver<()>,
-    events: Receiver<SessionEvent>,
+    events: SessionEvents,
     meta: Arc<Mutex<SessionMeta>>,
     search: Arc<Mutex<SearchSnapshot>>,
     cmd: CbSender<Command>,
+}
+
+/// The session's lifecycle event stream.
+///
+/// Deliberately not `Clone`: the queue has exactly one consumer. A holder
+/// borrows it from [`SessionHandle::events`] and drains it with [`Self::recv`]
+/// or [`Self::try_recv`]; the owning handle keeps the queue alive.
+pub struct SessionEvents(Receiver<SessionEvent>);
+
+impl SessionEvents {
+    /// Wait for the next lifecycle event.
+    pub async fn recv(&self) -> Result<SessionEvent, async_channel::RecvError> {
+        self.0.recv().await
+    }
+
+    /// Take an already-queued event without blocking.
+    pub fn try_recv(&self) -> Result<SessionEvent, async_channel::TryRecvError> {
+        self.0.try_recv()
+    }
 }
 
 impl std::fmt::Debug for SessionHandle {
@@ -122,6 +152,26 @@ impl std::fmt::Debug for SessionHandle {
 }
 
 impl SessionHandle {
+    /// Stable id assigned when the session actor started.
+    pub fn id(&self) -> SessionId {
+        self.id
+    }
+
+    /// Display label the session was spawned with (the initial tab title).
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Local PTY session or stream session.
+    pub fn kind(&self) -> SessionKind {
+        self.kind
+    }
+
+    /// Direct PTY child for local sessions; `None` for stream sessions.
+    pub fn shell_pid(&self) -> Option<u32> {
+        self.shell_pid
+    }
+
     /// Latest-wins frame slot. Cloning the sink is how a view follows frames;
     /// nothing outside the actor can publish into it.
     pub fn frames(&self) -> &FrameSink {
@@ -134,9 +184,10 @@ impl SessionHandle {
         &self.wake
     }
 
-    /// Lifecycle events (title, clipboard, meta, exit). Exactly one consumer
-    /// should drain this; the events are notifications, not state.
-    pub fn events(&self) -> &Receiver<SessionEvent> {
+    /// Lifecycle events (clipboard, meta, search, exit). Exactly one consumer
+    /// should drain this; the events are notifications, not state, and the
+    /// stream is not cloneable.
+    pub fn events(&self) -> &SessionEvents {
         &self.events
     }
 
@@ -240,7 +291,10 @@ impl SessionHandle {
 
 impl Drop for SessionHandle {
     fn drop(&mut self) {
-        let _ = self.cmd.send(Command::Kill);
+        // Never block the dropping thread: `try_send` is enough because
+        // dropping `cmd` right afterwards closes the channel, and the actor
+        // treats a disconnected command queue as "killed" (`Actor::run` tail).
+        let _ = self.cmd.try_send(Command::Kill);
     }
 }
 
@@ -300,7 +354,9 @@ pub enum StreamCommand {
 /// The transport side of a stream session (SSH today).
 pub struct StreamPeer {
     feed: CbSender<Feed>,
-    pub commands: tokio::sync::mpsc::UnboundedReceiver<StreamCommand>,
+    /// Bounded: the actor blocks when the transport falls behind instead of
+    /// buffering user input without limit. See `STREAM_COMMAND_CAPACITY`.
+    pub commands: tokio::sync::mpsc::Receiver<StreamCommand>,
 }
 
 /// A cloneable handle an async transport uses to enqueue feed messages. When
@@ -386,24 +442,30 @@ impl Backend for LocalBackend {
 }
 
 struct StreamBackend {
-    commands: tokio::sync::mpsc::UnboundedSender<StreamCommand>,
+    commands: tokio::sync::mpsc::Sender<StreamCommand>,
 }
 
 impl Backend for StreamBackend {
     fn write(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        // The actor thread is a plain OS thread, so `blocking_send` is valid
+        // here: when the transport is behind, the actor waits (and with it the
+        // bounded command queue) instead of buffering input without limit.
         self.commands
-            .send(StreamCommand::Write(bytes.to_vec()))
+            .blocking_send(StreamCommand::Write(bytes.to_vec()))
             .map_err(|_| anyhow::anyhow!("ssh transport is closed"))
     }
 
     fn resize(&mut self, cols: u16, rows: u16) -> anyhow::Result<()> {
         self.commands
-            .send(StreamCommand::Resize(cols, rows))
+            .blocking_send(StreamCommand::Resize(cols, rows))
             .map_err(|_| anyhow::anyhow!("ssh transport is closed"))
     }
 
     fn close(&mut self) {
-        let _ = self.commands.send(StreamCommand::Close);
+        // The actor drops this sender when it exits, which closes the receiver
+        // and ends the transport task; a dropped `Close` only skips the eager
+        // channel close, so this must not block.
+        let _ = self.commands.try_send(StreamCommand::Close);
     }
 }
 
@@ -509,7 +571,7 @@ pub fn spawn_stream(
     scrollback: usize,
     label: String,
 ) -> anyhow::Result<(SessionHandle, StreamPeer)> {
-    let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (command_tx, command_rx) = tokio::sync::mpsc::channel(STREAM_COMMAND_CAPACITY);
     let (feed_tx, feed_rx) = crossbeam_channel::bounded(FEED_CAPACITY);
     let backend: Box<dyn Backend> = Box::new(StreamBackend {
         commands: command_tx,
@@ -553,7 +615,7 @@ fn spawn_actor(
     backend: Box<dyn Backend>,
     feed_rx: CbReceiver<Feed>,
 ) -> anyhow::Result<SessionHandle> {
-    let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+    let (cmd_tx, cmd_rx) = crossbeam_channel::bounded(COMMAND_CAPACITY);
     let (events_tx, events_rx) = async_channel::unbounded();
     let (frames, wake) = FrameSink::new();
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -603,7 +665,7 @@ fn spawn_actor(
         shell_pid: config.shell_pid,
         frames,
         wake,
-        events: events_rx,
+        events: SessionEvents(events_rx),
         meta,
         search,
         cmd: cmd_tx,
@@ -700,6 +762,21 @@ const SCREEN_POLL: Duration = Duration::from_millis(100);
 /// full queue blocks the reader, which is what makes the backpressure contract
 /// real. An unbounded queue grew without limit whenever the actor fell behind.
 const FEED_CAPACITY: usize = 128;
+
+/// Bounded queue between the UI and the actor for input and control commands.
+///
+/// It is deliberately generous: a keystroke burst, a wheel burst and a resize
+/// drag all enqueue small messages. When the actor is behind, [`SessionHandle`]
+/// senders block (backpressure) rather than growing the queue without limit;
+/// a bounded queue makes "the actor is the single consumer" a real contract.
+/// The local variant is a `crossbeam_channel`, the stream variant a bounded
+/// `tokio` channel with the same reasoning.
+const COMMAND_CAPACITY: usize = 256;
+
+/// Bounded queue between the actor and a stream transport (SSH). The actor
+/// blocks in `blocking_send` when the transport is behind, which propagates
+/// backpressure to the UI through [`COMMAND_CAPACITY`].
+const STREAM_COMMAND_CAPACITY: usize = 256;
 
 /// The grid follows the pane immediately; the PTY is only told about a size
 /// after it has stayed unchanged for this long. A split drag flushes earlier
@@ -1290,6 +1367,7 @@ mod tests {
     use cob_agent::SessionStatus;
     #[cfg(windows)]
     use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
 
     fn wait_for_text(handle: &SessionHandle, needle: &str, timeout: Duration) -> bool {
@@ -1443,6 +1521,160 @@ mod tests {
             "the tail of a flood was lost"
         );
         producer.join().expect("producer thread");
+    }
+
+    /// A backend whose writes wait for a gate, so a test can fill the command
+    /// queue deterministically instead of racing a fast actor.
+    struct GatedBackend {
+        gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        writes: Arc<AtomicUsize>,
+    }
+
+    impl Backend for GatedBackend {
+        fn write(&mut self, _bytes: &[u8]) -> anyhow::Result<()> {
+            let (lock, wake) = &*self.gate;
+            let mut open = lock.lock().expect("gate lock");
+            while !*open {
+                open = wake.wait(open).expect("gate wait");
+            }
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn resize(&mut self, _cols: u16, _rows: u16) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn close(&mut self) {}
+    }
+
+    #[test]
+    fn a_slow_actor_backpressures_the_command_queue() {
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let backend: Box<dyn Backend> = Box::new(GatedBackend {
+            gate: gate.clone(),
+            writes: writes.clone(),
+        });
+        let (_feed_tx, feed_rx) = crossbeam_channel::bounded(FEED_CAPACITY);
+        let handle = spawn_actor(
+            ActorConfig {
+                cols: 20,
+                rows: 4,
+                scrollback: 100,
+                label: "slow".to_string(),
+                kind: SessionKind::Local,
+                shell_pid: None,
+                palette: Palette::default(),
+            },
+            backend,
+            feed_rx,
+        )
+        .expect("spawn actor");
+
+        let total = COMMAND_CAPACITY * 2;
+        let sent = Arc::new(AtomicUsize::new(0));
+        let producer_sent = sent.clone();
+        let producer = thread::spawn(move || {
+            for _ in 0..total {
+                handle.write(b"x");
+                producer_sent.fetch_add(1, Ordering::SeqCst);
+            }
+            handle
+        });
+
+        // The actor takes one command and then blocks inside the gated write,
+        // so the producer can only fill the queue itself.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let before = sent.load(Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(50));
+            let after = sent.load(Ordering::SeqCst);
+            if after == before && before > 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the producer never stalled");
+        }
+        let queued = sent.load(Ordering::SeqCst);
+        assert!(
+            queued <= COMMAND_CAPACITY + 1,
+            "the command queue grew past its bound: {queued} accepted"
+        );
+        assert!(
+            queued < total,
+            "an unbounded queue accepted every write before the actor ran: {queued}"
+        );
+
+        // Opening the gate drains the queue; no input byte may be dropped.
+        {
+            let (lock, wake) = &*gate;
+            *lock.lock().expect("gate lock") = true;
+            wake.notify_all();
+        }
+        let _handle = producer.join().expect("producer thread");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while writes.load(Ordering::SeqCst) < total {
+            assert!(
+                Instant::now() < deadline,
+                "writes were dropped: {} of {total} reached the backend",
+                writes.load(Ordering::SeqCst)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(sent.load(Ordering::SeqCst), total);
+    }
+
+    #[test]
+    fn a_stalled_stream_transport_backpressures_the_actor() {
+        let (handle, mut peer) =
+            spawn_stream(40, 8, 200, "stream-backpressure".to_string()).expect("spawn stream");
+        let total = (COMMAND_CAPACITY + STREAM_COMMAND_CAPACITY) * 2;
+        let sent = Arc::new(AtomicUsize::new(0));
+        let producer_sent = sent.clone();
+        let producer = thread::spawn(move || {
+            for _ in 0..total {
+                handle.write(b"y");
+                producer_sent.fetch_add(1, Ordering::SeqCst);
+            }
+            handle
+        });
+
+        // Nobody drains `peer.commands`, so both bounded queues fill and the
+        // producer blocks. Without the bounds every write was buffered.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let before = sent.load(Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(50));
+            let after = sent.load(Ordering::SeqCst);
+            if after == before && before > 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the producer never stalled");
+        }
+        let queued = sent.load(Ordering::SeqCst);
+        assert!(
+            queued < total,
+            "the stream queues accepted every write: {queued}"
+        );
+
+        let mut forwarded = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match peer.commands.try_recv() {
+                Ok(StreamCommand::Write(_)) => forwarded += 1,
+                Ok(other) => panic!("unexpected stream command: {other:?}"),
+                Err(_) if forwarded == total => break,
+                Err(_) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the stream transport lost writes: {forwarded} of {total}"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        let _handle = producer.join().expect("producer thread");
+        assert_eq!(forwarded, total);
     }
 
     #[test]
