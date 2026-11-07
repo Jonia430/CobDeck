@@ -33,6 +33,18 @@ pub const AGENT_PATH_ENV: &str = "COBDECK_AGENT_PATH";
 /// Log file written inside the per-user data directory.
 pub const LOG_FILE: &str = "cobdeck.log";
 
+/// Environment variable that enables the per-frame budget counters in a
+/// release build. Set by the developer, never by the application.
+pub const FRAME_BUDGET_ENV: &str = "COBDECK_FRAME_BUDGET";
+
+/// Marker line that separates the file-name list from content matches in
+/// remote search output.
+pub const FILE_SEARCH_MARKER: &str = "__COBDECK_FILE_SEARCH__";
+
+/// Suffix appended to a product slug to derive the DPAPI entropy that binds a
+/// secret blob to this application's SSH credential store.
+pub const SECRET_ENTROPY_SUFFIX: &str = ".ssh.v1";
+
 /// Identifier and executable basename of the bundled scripted demo agent.
 pub const DEMO_AGENT: &str = "cobdeck-demo";
 
@@ -42,6 +54,27 @@ pub const HIDDEN_DIR: &str = ".cobdeck";
 /// Application version, taken from the workspace package version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// DPAPI entropy that binds a secret blob to `slug`'s SSH credential store.
+///
+/// Building the label here instead of inside the secret crate keeps the
+/// product identity in one place: a future rename only edits the constants
+/// above.
+pub fn secret_entropy_for(slug: &str) -> Vec<u8> {
+    format!("{slug}{SECRET_ENTROPY_SUFFIX}").into_bytes()
+}
+
+/// DPAPI entropy for the current product slug.
+pub fn secret_entropy() -> Vec<u8> {
+    secret_entropy_for(SLUG)
+}
+
+/// DPAPI entropy used by the pre-rename product. Existing blobs were bound to
+/// it, so decryption keeps a fallback; new blobs always use
+/// [`secret_entropy`].
+pub fn legacy_secret_entropy() -> Vec<u8> {
+    secret_entropy_for(LEGACY_SLUG)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -50,6 +83,27 @@ mod tests {
     fn reserved_environment_names_share_the_prefix() {
         assert!(STATE_DIR_ENV.starts_with(ENV_PREFIX));
         assert!(AGENT_PATH_ENV.starts_with(ENV_PREFIX));
+        assert!(FRAME_BUDGET_ENV.starts_with(ENV_PREFIX));
+    }
+
+    #[test]
+    fn remote_search_marker_is_product_specific() {
+        assert!(FILE_SEARCH_MARKER.starts_with("__"));
+        assert!(FILE_SEARCH_MARKER.ends_with("__"));
+        assert!(FILE_SEARCH_MARKER.contains(&SLUG.to_ascii_uppercase()));
+    }
+
+    #[test]
+    fn secret_entropy_is_derived_from_the_slugs() {
+        assert_eq!(
+            secret_entropy(),
+            format!("{SLUG}{SECRET_ENTROPY_SUFFIX}").into_bytes()
+        );
+        assert_eq!(
+            legacy_secret_entropy(),
+            format!("{LEGACY_SLUG}{SECRET_ENTROPY_SUFFIX}").into_bytes()
+        );
+        assert_ne!(secret_entropy(), legacy_secret_entropy());
     }
 
     #[test]

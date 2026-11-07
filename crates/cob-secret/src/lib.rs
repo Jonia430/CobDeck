@@ -19,12 +19,14 @@ const PREFIX: &str = "dpapi:v1:";
 
 /// Extra entropy binds the blob to this app's SSH storage. Another program
 /// running as the same user cannot simply move a DPAPI blob into this file.
+///
+/// The label is built by [`cob_brand`] so the product slug has a single
+/// authority.
 #[cfg(windows)]
 fn entropy() -> &'static [u8] {
     use std::sync::LazyLock;
 
-    static ENTROPY: LazyLock<Vec<u8>> =
-        LazyLock::new(|| format!("{}.ssh.v1", cob_brand::SLUG).into_bytes());
+    static ENTROPY: LazyLock<Vec<u8>> = LazyLock::new(cob_brand::secret_entropy);
     ENTROPY.as_slice()
 }
 
@@ -32,7 +34,9 @@ fn entropy() -> &'static [u8] {
 /// Decryption falls back to it so migrated profiles keep working; new blobs
 /// always use [`entropy`].
 #[cfg(windows)]
-const LEGACY_ENTROPY: &[u8] = b"hive-deck.ssh.v1";
+fn legacy_entropy() -> Vec<u8> {
+    cob_brand::legacy_secret_entropy()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecretError {
@@ -218,7 +222,7 @@ mod windows_dpapi {
     use std::io;
     use std::ptr;
 
-    use super::{LEGACY_ENTROPY, SecretError, entropy};
+    use super::{SecretError, entropy, legacy_entropy};
 
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
 
@@ -327,8 +331,34 @@ mod windows_dpapi {
         Ok(bytes)
     }
 
+    /// Decrypt with the current product entropy, then with the pre-rename
+    /// entropy so migrated profiles keep working.
+    ///
+    /// If both attempts fail, the error returned is the *primary* (current
+    /// key) failure with the legacy failure appended as context. Reporting
+    /// only the legacy error made a genuine DPAPI failure look like a stale
+    /// migration problem.
     pub fn unprotect(blob: &[u8]) -> Result<Vec<u8>, SecretError> {
-        unprotect_with(blob, entropy()).or_else(|_| unprotect_with(blob, LEGACY_ENTROPY))
+        match unprotect_with(blob, entropy()) {
+            Ok(plaintext) => Ok(plaintext),
+            Err(primary) => match unprotect_with(blob, &legacy_entropy()) {
+                Ok(plaintext) => Ok(plaintext),
+                Err(legacy) => Err(SecretError::Unprotect(format!(
+                    "{} (the pre-rename product key also failed: {})",
+                    unprotect_detail(&primary),
+                    unprotect_detail(&legacy)
+                ))),
+            },
+        }
+    }
+
+    /// The raw platform error text, without the public message wrapper, so a
+    /// combined error does not repeat "could not decrypt the saved secret".
+    fn unprotect_detail(error: &SecretError) -> String {
+        match error {
+            SecretError::Unprotect(detail) => detail.clone(),
+            other => other.to_string(),
+        }
     }
 
     fn unprotect_with(blob: &[u8], key: &[u8]) -> Result<Vec<u8>, SecretError> {
@@ -363,11 +393,27 @@ mod windows_dpapi {
 
         #[test]
         fn legacy_entropy_blobs_still_decrypt() {
-            let legacy = protect_with(b"legacy secret", LEGACY_ENTROPY).unwrap();
+            let legacy = protect_with(b"legacy secret", &legacy_entropy()).unwrap();
             assert_eq!(unprotect(&legacy).unwrap().as_slice(), b"legacy secret");
 
             let current = protect(b"current secret").unwrap();
             assert_eq!(unprotect(&current).unwrap().as_slice(), b"current secret");
+        }
+
+        #[test]
+        fn a_primary_and_legacy_failure_reports_the_primary_error() {
+            // A blob bound to neither key must surface the current-key failure
+            // (which is the actionable one) and mention the legacy attempt.
+            let foreign = protect_with(b"foreign", b"some-other-app").unwrap();
+            let error = unprotect(&foreign).unwrap_err().to_string();
+            assert!(
+                error.contains("pre-rename product key also failed"),
+                "unexpected error: {error}"
+            );
+            assert!(
+                !error.contains("could not decrypt the saved secret: could not decrypt"),
+                "the message must not repeat its own wrapper: {error}"
+            );
         }
     }
 }

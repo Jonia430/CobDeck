@@ -9,15 +9,15 @@ use crate::SearchOptions;
 use cob_fs::fuzzy_file_score;
 
 /// Separates the file-name list from the content matches in remote output.
-pub const MARKER: &str = "__COBDECK_FILE_SEARCH__";
+pub const MARKER: &str = cob_brand::FILE_SEARCH_MARKER;
 /// Names the remote `find` pipeline may emit before it is cut off.
 const NAME_LINE_LIMIT: usize = 1500;
-/// Directories both backends skip. Kept here so local and remote agree.
-const REMOTE_EXCLUDE_RE: &str =
-    "(^|/)(\\.git|node_modules|target|dist|build|\\.next|\\.venv|venv|__pycache__)(/|$)";
-const REMOTE_EXCLUDE_DIRS: &str = "--exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target \
-     --exclude-dir=dist --exclude-dir=build --exclude-dir=.next --exclude-dir=.venv \
-     --exclude-dir=venv --exclude-dir=__pycache__";
+/// Directories the remote backend skips by default.
+///
+/// This is the local walker's list (`crate::IGNORE_DIRS`), so both backends
+/// hide the same dependency/build directories. Callers can replace it with
+/// [`SearchPlan::with_exclude_dirs`] when settings say something different.
+pub const DEFAULT_EXCLUDE_DIRS: &[&str] = crate::IGNORE_DIRS;
 
 /// What the remote command should return.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,11 +36,37 @@ pub enum SearchMode {
 pub struct SearchPlan {
     options: SearchOptions,
     mode: SearchMode,
+    /// Directory names the remote grep skips. Seeded from
+    /// [`DEFAULT_EXCLUDE_DIRS`], replaceable with
+    /// [`Self::with_exclude_dirs`].
+    exclude_dirs: Vec<String>,
 }
 
 impl SearchPlan {
     pub fn new(options: SearchOptions, mode: SearchMode) -> Self {
-        Self { options, mode }
+        Self {
+            options,
+            mode,
+            exclude_dirs: DEFAULT_EXCLUDE_DIRS
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect(),
+        }
+    }
+
+    /// Replace the built-in directory names the remote backend skips.
+    ///
+    /// `SearchOptions::exclude` entries that name a plain directory are still
+    /// added on top, so settings excludes keep working without this call. Use
+    /// it when the caller has a trusted set that must replace the defaults;
+    /// pass an empty iterator to disable the built-in list entirely.
+    pub fn with_exclude_dirs(mut self, dirs: impl IntoIterator<Item = String>) -> Self {
+        self.exclude_dirs = dirs
+            .into_iter()
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect();
+        self
     }
 
     pub fn options(&self) -> &SearchOptions {
@@ -49,6 +75,48 @@ impl SearchPlan {
 
     pub fn mode(&self) -> SearchMode {
         self.mode
+    }
+
+    /// Directories to skip: the plan's list plus settings excludes that name a
+    /// plain directory (`target`, `target/`, `**/target`). A wildcard file glob
+    /// stays a `--exclude` and is not promoted to `--exclude-dir`.
+    fn effective_exclude_dirs(&self) -> Vec<String> {
+        let mut dirs = self.exclude_dirs.clone();
+        for pattern in &self.options.exclude {
+            if let Some(name) = directory_pattern_name(pattern)
+                && !dirs.iter().any(|existing| existing == &name)
+            {
+                dirs.push(name);
+            }
+        }
+        dirs
+    }
+
+    fn exclude_dir_flags(&self, quote: &impl Fn(&str) -> String) -> String {
+        let dirs = self.effective_exclude_dirs();
+        if dirs.is_empty() {
+            return String::new();
+        }
+        let flags = dirs
+            .iter()
+            .map(|name| format!("--exclude-dir={}", quote(name)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(" {flags}")
+    }
+
+    /// The `find | grep -v` filter that mirrors [`Self::exclude_dir_flags`].
+    fn exclude_dir_regex(&self) -> Option<String> {
+        let dirs = self.effective_exclude_dirs();
+        if dirs.is_empty() {
+            return None;
+        }
+        let alternation = dirs
+            .iter()
+            .map(|name| regex::escape(name))
+            .collect::<Vec<_>>()
+            .join("|");
+        Some(format!("(^|/)({alternation})(/|$)"))
     }
 
     /// POSIX shell command for `root`. `quote` is the app's single quoting
@@ -61,11 +129,21 @@ impl SearchPlan {
     ) -> String {
         let grep = self.grep_command(query, &quote);
         match self.mode {
-            SearchMode::Matches { .. } => format!(
-                "cd {} || exit 1; find . -type f 2>/dev/null | grep -vE {} | head -{NAME_LINE_LIMIT}; printf '\\n{MARKER}\\n'; {grep}",
-                quote(root),
-                quote(REMOTE_EXCLUDE_RE),
-            ),
+            SearchMode::Matches { .. } => {
+                // Errors are not redirected: the caller reads stderr and shows
+                // it, so a missing `find`/`grep` or an unreadable directory is
+                // visible instead of looking like an empty result.
+                let find = match self.exclude_dir_regex() {
+                    Some(regex) => {
+                        format!("find . -type f | grep -vE {}", quote(&regex))
+                    }
+                    None => "find . -type f".to_string(),
+                };
+                format!(
+                    "cd {} || exit 1; {find} | head -{NAME_LINE_LIMIT}; printf '\\n{MARKER}\\n'; {grep}",
+                    quote(root),
+                )
+            }
             SearchMode::Content { .. } | SearchMode::Files { .. } => {
                 format!("cd {} || exit 1; {grep}", quote(root))
             }
@@ -113,8 +191,11 @@ impl SearchPlan {
             | SearchMode::Content { limit }
             | SearchMode::Files { limit } => limit,
         };
+        let exclude_dirs = self.exclude_dir_flags(quote);
+        // No `2>/dev/null`: the caller surfaces stderr (a bad option, an
+        // unreadable file) instead of silently showing no matches.
         format!(
-            "grep {} {} {}{hidden} {REMOTE_EXCLUDE_DIRS} -e {} . 2>/dev/null | head -{limit}",
+            "grep {} {} {}{hidden}{exclude_dirs} -e {} . | head -{limit}",
             flags.join(" "),
             include,
             exclude,
@@ -332,6 +413,29 @@ fn glob_flags(patterns: &[String], flag: &str, quote: &impl Fn(&str) -> String) 
         .join(" ")
 }
 
+/// A settings exclude that names a plain directory. `**/target`, `target/`
+/// and `./target` all yield `target`; anything with a wildcard or a slash is
+/// a file pattern and stays a `--exclude`.
+fn directory_pattern_name(pattern: &str) -> Option<String> {
+    let pattern = pattern.trim();
+    let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+    let pattern = pattern.strip_prefix("**/").unwrap_or(pattern);
+    let pattern = pattern.strip_suffix('/').unwrap_or(pattern);
+    if pattern.is_empty() {
+        return None;
+    }
+    if pattern
+        .chars()
+        .any(|ch| matches!(ch, '*' | '?' | '[' | ']' | '{' | '}'))
+    {
+        return None;
+    }
+    if pattern.contains('/') {
+        return None;
+    }
+    Some(pattern.to_string())
+}
+
 fn path_is_hidden(path: &str) -> bool {
     path.split('/').any(|part| part.starts_with('.'))
 }
@@ -507,6 +611,80 @@ mod tests {
             .remote_command("/srv/app", "x", quote);
         assert!(command.contains("grep -r -I"), "{command}");
         assert!(!command.contains("grep -R "), "{command}");
+    }
+
+    #[test]
+    fn remote_commands_do_not_redirect_stderr() {
+        for mode in [
+            SearchMode::Matches { limit: 10 },
+            SearchMode::Content { limit: 10 },
+            SearchMode::Files { limit: 10 },
+        ] {
+            let command =
+                plan(SearchOptions::default(), mode).remote_command("/srv/app", "x", quote);
+            assert!(
+                !command.contains("2>/dev/null"),
+                "stderr must reach the caller: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_exclude_dirs_match_the_local_defaults_and_can_be_replaced() {
+        let command = plan(SearchOptions::default(), SearchMode::Content { limit: 5 })
+            .remote_command("/srv/app", "x", quote);
+        // The remote list now covers every directory the local walker hides.
+        for name in DEFAULT_EXCLUDE_DIRS {
+            assert!(
+                command.contains(&format!("--exclude-dir='{name}'")),
+                "{name} is missing from {command}"
+            );
+        }
+
+        let command = plan(SearchOptions::default(), SearchMode::Content { limit: 5 })
+            .with_exclude_dirs(vec!["vendor".to_string()])
+            .remote_command("/srv/app", "x", quote);
+        assert!(command.contains("--exclude-dir='vendor'"), "{command}");
+        assert!(!command.contains("--exclude-dir='target'"), "{command}");
+
+        let command = plan(SearchOptions::default(), SearchMode::Matches { limit: 5 })
+            .with_exclude_dirs(Vec::new())
+            .remote_command("/srv/app", "x", quote);
+        assert!(!command.contains("--exclude-dir"), "{command}");
+        // With no excludes the find step does not need the filter at all.
+        assert!(command.contains("find . -type f |"), "{command}");
+        assert!(!command.contains("grep -vE"), "{command}");
+    }
+
+    #[test]
+    fn settings_excludes_promote_plain_directories_only() {
+        let options = SearchOptions {
+            exclude: vec![
+                "**/vendor/".to_string(),
+                "*.lock".to_string(),
+                "src/generated".to_string(),
+            ],
+            ..SearchOptions::default()
+        };
+        let command =
+            plan(options, SearchMode::Content { limit: 5 }).remote_command("/srv/app", "x", quote);
+        assert!(command.contains("--exclude-dir='vendor'"), "{command}");
+        assert!(!command.contains("--exclude-dir='*.lock'"), "{command}");
+        assert!(
+            !command.contains("--exclude-dir='src/generated'"),
+            "{command}"
+        );
+        assert!(command.contains("--exclude='*.lock'"), "{command}");
+
+        // The name-list step applies the same directory set.
+        let options = SearchOptions {
+            exclude: vec!["vendor".to_string()],
+            ..SearchOptions::default()
+        };
+        let command =
+            plan(options, SearchMode::Matches { limit: 5 }).remote_command("/srv/app", "x", quote);
+        assert!(command.contains("grep -vE"), "{command}");
+        assert!(command.contains("vendor"), "{command}");
     }
 
     #[test]

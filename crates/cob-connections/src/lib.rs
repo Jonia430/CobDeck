@@ -25,6 +25,41 @@ pub const MAX_RECENT: usize = 10;
 const RECENT_VERSION: u32 = 1;
 const SESSIONS_VERSION: u32 = 1;
 
+/// A problem found while loading a persisted store.
+///
+/// The store still loads (with defaults, or with the entries that could be
+/// read); the broken file is moved aside and named by `backup`. The desktop
+/// shell should surface [`Loaded::warnings`] instead of letting the loss be a
+/// log-only event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadWarning {
+    /// The file that was read.
+    pub path: PathBuf,
+    /// Where the unreadable file was moved, when the backup succeeded.
+    pub backup: Option<PathBuf>,
+    /// Human-readable reason, suitable for a notice.
+    pub message: String,
+}
+
+/// A store plus any non-fatal problems found while loading it.
+#[derive(Clone, Debug)]
+pub struct Loaded<T> {
+    pub store: T,
+    pub warnings: Vec<LoadWarning>,
+}
+
+impl<T> Loaded<T> {
+    pub fn has_warnings(&self) -> bool {
+        !self.warnings.is_empty()
+    }
+
+    /// Drop the warnings and keep only the store, for callers that do not
+    /// present a notice.
+    pub fn into_store(self) -> T {
+        self.store
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RecentEntry {
@@ -224,35 +259,54 @@ impl RecentStore {
         true
     }
 
-    pub fn load_or_default(path: &Path) -> Self {
-        let Ok(text) = fs::read_to_string(path) else {
-            return Self::default();
+    /// Load recents and report any recovery.
+    ///
+    /// A missing file is a first run and produces no warning. An unreadable or
+    /// malformed file is moved aside and described in
+    /// [`Loaded::warnings`] so the shell can tell the user instead of losing
+    /// the list silently.
+    pub fn load(path: &Path) -> Loaded<Self> {
+        let (text, mut warnings) = read_text(path, "recent");
+        let Some(text) = text else {
+            return Loaded {
+                store: Self::default(),
+                warnings,
+            };
         };
-        match serde_json::from_str::<Self>(&text) {
+        let store = match serde_json::from_str::<Self>(&text) {
             Ok(mut store) => {
                 // A newer build may store fields this binary does not know.
                 // Loading and re-saving would erase them, so keep the file
                 // untouched and start with an empty list instead.
                 if store.version > RECENT_VERSION {
-                    backup_broken(
+                    warnings.push(broken_warning(
                         path,
                         "recent",
                         &format!(
                             "version {} is newer than this build's {RECENT_VERSION}",
                             store.version
                         ),
-                    );
-                    return Self::default();
+                    ));
+                    return Loaded {
+                        store: Self::default(),
+                        warnings,
+                    };
                 }
                 store.entries.truncate(MAX_RECENT);
                 store.version = RECENT_VERSION;
                 store
             }
             Err(error) => {
-                backup_broken(path, "recents", &error.to_string());
+                warnings.push(broken_warning(path, "recent", &error.to_string()));
                 Self::default()
             }
-        }
+        };
+        Loaded { store, warnings }
+    }
+
+    /// Backwards-compatible loader for callers that do not present notices.
+    pub fn load_or_default(path: &Path) -> Self {
+        Self::load(path).store
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -610,22 +664,30 @@ impl SavedSessions {
         true
     }
 
-    pub fn load_or_default(path: &Path) -> Self {
-        let Ok(text) = fs::read_to_string(path) else {
-            return Self::default();
+    /// Load saved profiles and report any recovery. See [`RecentStore::load`].
+    pub fn load(path: &Path) -> Loaded<Self> {
+        let (text, mut warnings) = read_text(path, "SSH session");
+        let Some(text) = text else {
+            return Loaded {
+                store: Self::default(),
+                warnings,
+            };
         };
-        match serde_json::from_str::<Self>(&text) {
+        let store = match serde_json::from_str::<Self>(&text) {
             Ok(mut store) => {
                 if store.version > SESSIONS_VERSION {
-                    backup_broken(
+                    warnings.push(broken_warning(
                         path,
                         "SSH session",
                         &format!(
                             "version {} is newer than this build's {SESSIONS_VERSION}",
                             store.version
                         ),
-                    );
-                    return Self::default();
+                    ));
+                    return Loaded {
+                        store: Self::default(),
+                        warnings,
+                    };
                 }
                 let max_id = store
                     .sessions
@@ -639,10 +701,16 @@ impl SavedSessions {
                 store
             }
             Err(error) => {
-                backup_broken(path, "SSH session", &error.to_string());
+                warnings.push(broken_warning(path, "SSH session", &error.to_string()));
                 Self::default()
             }
-        }
+        };
+        Loaded { store, warnings }
+    }
+
+    /// Backwards-compatible loader for callers that do not present notices.
+    pub fn load_or_default(path: &Path) -> Self {
+        Self::load(path).store
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -653,16 +721,88 @@ impl SavedSessions {
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
-    if cfg!(windows) {
-        left.to_string_lossy()
-            .eq_ignore_ascii_case(&right.to_string_lossy())
-    } else {
-        left == right
+    normalize_path_key(left) == normalize_path_key(right)
+}
+
+/// Compare two local paths lexically.
+///
+/// Separators, trailing separators, `.` and `..` are normalized without
+/// touching the filesystem (a recent entry may name a folder that no longer
+/// exists). Case is folded only on Windows, where the filesystem is normally
+/// case-insensitive; a POSIX path may legitimately contain `A` and `a`.
+fn normalize_path_key(path: &Path) -> String {
+    use std::path::Component;
+
+    let fold = |text: String| {
+        if cfg!(windows) {
+            text.to_lowercase()
+        } else {
+            text
+        }
+    };
+    let mut prefix = String::new();
+    let mut rooted = false;
+    let mut parts: Vec<String> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix_component) => {
+                prefix = fold(prefix_component.as_os_str().to_string_lossy().into_owned());
+            }
+            Component::RootDir => rooted = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.last().is_some_and(|part| part != "..") {
+                    parts.pop();
+                } else if !rooted {
+                    parts.push("..".to_string());
+                }
+                // `..` at a root is clamped, like `/..` in POSIX.
+            }
+            Component::Normal(name) => parts.push(fold(name.to_string_lossy().into_owned())),
+        }
     }
+    let mut key = prefix;
+    if rooted {
+        key.push('/');
+    }
+    key.push_str(&parts.join("/"));
+    key
 }
 
 fn same_remote_path(left: &str, right: &str) -> bool {
     left.trim_end_matches('/') == right.trim_end_matches('/')
+}
+
+/// Read one store. A missing file is a first run, not a problem to report.
+fn read_text(path: &Path, label: &str) -> (Option<String>, Vec<LoadWarning>) {
+    match fs::read_to_string(path) {
+        Ok(text) => (Some(text), Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, Vec::new()),
+        Err(error) => (
+            None,
+            vec![LoadWarning {
+                path: path.to_path_buf(),
+                backup: None,
+                message: format!("{label} state could not be read: {error}"),
+            }],
+        ),
+    }
+}
+
+fn broken_warning(path: &Path, label: &str, error: &str) -> LoadWarning {
+    let backup = backup_broken(path, label, error);
+    let message = match &backup {
+        Some(backup) => format!(
+            "{label} state was invalid ({error}) and was moved to {}",
+            backup.display()
+        ),
+        None => format!("{label} state was invalid ({error}) and could not be backed up"),
+    };
+    LoadWarning {
+        path: path.to_path_buf(),
+        backup,
+        message,
+    }
 }
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
@@ -670,7 +810,9 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     cob_persist::write_atomic(path, text.as_bytes()).map_err(|error| error.to_string())
 }
 
-fn backup_broken(path: &Path, label: &str, error: &str) {
+/// Move an unusable store aside. Returns the backup path when the rename
+/// succeeded, so the load result can point the user at it.
+fn backup_broken(path: &Path, label: &str, error: &str) -> Option<PathBuf> {
     let backup = path.with_file_name(format!(
         "{}.broken-{}",
         path.file_name()
@@ -678,11 +820,21 @@ fn backup_broken(path: &Path, label: &str, error: &str) {
             .unwrap_or("store.json"),
         now_secs()
     ));
-    let _ = fs::rename(path, &backup);
-    log::warn!(
-        "{label} state was invalid ({error}); moved to {}",
-        backup.display()
-    );
+    match fs::rename(path, &backup) {
+        Ok(()) => {
+            log::warn!(
+                "{label} state was invalid ({error}); moved to {}",
+                backup.display()
+            );
+            Some(backup)
+        }
+        Err(rename_error) => {
+            log::warn!(
+                "{label} state was invalid ({error}) and could not be moved aside ({rename_error})"
+            );
+            None
+        }
+    }
 }
 
 fn now_secs() -> u64 {
@@ -997,8 +1149,9 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = SavedSessions::load_or_default(&path);
-        assert!(loaded.is_empty());
+        let loaded = SavedSessions::load(&path);
+        assert!(loaded.store.is_empty());
+        assert!(loaded.has_warnings());
         assert!(!path.exists(), "the newer file must not be overwritten");
         let backup = fs::read_dir(&dir)
             .unwrap()
@@ -1062,5 +1215,89 @@ mod tests {
                 .contains("recents.json.broken")
         }));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn corrupt_store_load_reports_a_structured_warning() {
+        let dir = temp_dir("corrupt-warning");
+        let path = dir.join("recents.json");
+        fs::write(&path, "{not json").unwrap();
+        let loaded = RecentStore::load(&path);
+        assert!(loaded.store.is_empty());
+        assert_eq!(loaded.warnings.len(), 1);
+        let warning = &loaded.warnings[0];
+        assert_eq!(warning.path, path);
+        assert!(
+            warning
+                .backup
+                .as_ref()
+                .is_some_and(|backup| backup.exists()),
+            "the broken file must be preserved"
+        );
+        assert!(
+            warning.message.contains("invalid"),
+            "unexpected message: {}",
+            warning.message
+        );
+
+        // A missing file is a first run, not a warning.
+        let loaded = RecentStore::load(&dir.join("absent.json"));
+        assert!(!loaded.has_warnings());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_valid_store_loads_without_warnings() {
+        let dir = temp_dir("valid-warning");
+        let path = dir.join("ssh-sessions.json");
+        let mut store = SavedSessions::default();
+        store
+            .upsert("host", 22, "dev", false, None, SavedAuth::agent())
+            .unwrap();
+        store.save(&path).unwrap();
+        let loaded = SavedSessions::load(&path);
+        assert!(loaded.warnings.is_empty());
+        assert_eq!(loaded.store.sessions().len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn same_path_normalizes_lexically_without_touching_the_disk() {
+        assert!(same_path(
+            Path::new("/work/./project/"),
+            Path::new("/work/project")
+        ));
+        assert!(same_path(
+            Path::new("/work/a/../project"),
+            Path::new("/work/project")
+        ));
+        assert!(!same_path(
+            Path::new("/work/project"),
+            Path::new("/work/project2")
+        ));
+        // A path that does not exist must still compare, not error out.
+        assert!(same_path(
+            Path::new("/does/not/exist/"),
+            Path::new("/does/not/exist")
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn same_path_folds_case_and_separators_on_windows() {
+        assert!(same_path(
+            Path::new(r"C:\Work\Project\"),
+            Path::new("c:/work/project")
+        ));
+        assert!(!same_path(Path::new(r"C:\Work"), Path::new(r"D:\Work")));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn same_path_stays_case_sensitive_on_posix() {
+        assert!(!same_path(
+            Path::new("/work/Project"),
+            Path::new("/work/project")
+        ));
     }
 }

@@ -285,7 +285,14 @@ impl russh_sftp::server::Handler for TempFs {
             let entry = entry.map_err(|_| StatusCode::Failure)?;
             let name = entry.file_name().to_string_lossy().to_string();
             let metadata = entry.metadata().map_err(|_| StatusCode::Failure)?;
-            let attrs = file_attributes(&name, &metadata);
+            // A name with this fixture suffix is reported without any long
+            // attributes, like servers that answer `READDIR` with bare names.
+            // The client must fall back to `LSTAT` for it.
+            let attrs = if name.ends_with(".noattrs") {
+                FileAttributes::default()
+            } else {
+                file_attributes(&name, &metadata)
+            };
             entries.push((name, attrs));
         }
         Ok(Handle {
@@ -385,6 +392,10 @@ fn temp_root() -> tempfile::TempDir {
     fs::write(dir.path().join("hello.txt"), "hello remote\n").unwrap();
     fs::create_dir(dir.path().join("src")).unwrap();
     fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+    // An empty directory must not advertise an expand arrow.
+    fs::create_dir(dir.path().join("empty")).unwrap();
+    // The server reports this one with no long attributes at all.
+    fs::write(dir.path().join("mystery.noattrs"), "mystery bytes\n").unwrap();
     dir
 }
 
@@ -434,13 +445,47 @@ async fn sftp_list_read_write_rename_delete() {
         .await
         .expect("sftp connect");
     let listing = fs.list("", false).await.expect("list");
-    assert!(
+    let entry = |name: &str| {
         listing
             .entries
             .iter()
-            .any(|entry| entry.name == "hello.txt")
+            .find(|entry| entry.name == name)
+            .unwrap_or_else(|| panic!("{name} missing from listing"))
+    };
+    assert_eq!(entry("hello.txt").kind, cob_remote::RemoteKind::File);
+    assert_eq!(entry("src").kind, cob_remote::RemoteKind::Dir);
+    // A non-empty directory may be expanded; an empty one may not.
+    assert!(entry("src").has_children);
+    assert!(!entry("empty").has_children);
+
+    // The server omitted the long attributes for this entry. Without a
+    // fallback it would appear as a 0-byte `Other`; LSTAT recovers the file
+    // type and size.
+    let mystery = entry("mystery.noattrs");
+    assert_eq!(mystery.kind, cob_remote::RemoteKind::File);
+    assert_eq!(mystery.size, Some("mystery bytes\n".len() as u64));
+
+    // Settings excludes filter the FILES listing only.
+    fs.write_file("debug.log", b"ignored\n").await.unwrap();
+    let mut filtered_fs = fs.clone();
+    filtered_fs.set_excludes(vec!["*.log".to_string()]);
+    let filtered = filtered_fs.list("", false).await.expect("filtered list");
+    assert!(
+        !filtered
+            .entries
+            .iter()
+            .any(|entry| entry.name == "debug.log"),
+        "set_excludes must filter the listing"
     );
-    assert!(listing.entries.iter().any(|entry| entry.name == "src"));
+    assert!(
+        fs.list_all("")
+            .await
+            .expect("unfiltered")
+            .iter()
+            .any(|entry| entry.name == "debug.log"),
+        "transfers must still see excluded entries"
+    );
+    fs.delete_file("debug.log").await.unwrap();
 
     // Listing a file is refused; only directories are listed.
     assert!(matches!(
@@ -460,10 +505,16 @@ async fn sftp_list_read_write_rename_delete() {
         .expect("picker listing");
     assert_eq!(
         dirs,
-        vec![cob_remote::RemoteDirEntry {
-            name: "src".to_string(),
-            path: format!("{REMOTE_ROOT}/src"),
-        }]
+        vec![
+            cob_remote::RemoteDirEntry {
+                name: "empty".to_string(),
+                path: format!("{REMOTE_ROOT}/empty"),
+            },
+            cob_remote::RemoteDirEntry {
+                name: "src".to_string(),
+                path: format!("{REMOTE_ROOT}/src"),
+            },
+        ]
     );
     assert!(
         cob_remote::list_remote_dirs(&session.control, "relative/path")

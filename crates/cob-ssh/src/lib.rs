@@ -5,6 +5,8 @@
 //! SFTP channels through [`SshControl`], which is what the remote workspace
 //! uses. All channels must be drained; russh's per-channel queue is bounded.
 
+pub mod ssh_config;
+
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -101,8 +103,48 @@ impl fmt::Debug for SshConfig {
 }
 
 impl SshConfig {
+    /// `user@host`, with `:port` appended when the port is not the default.
+    /// Two accounts on different ports of the same host must stay distinct in
+    /// tab titles and the session picker.
     pub fn label(&self) -> String {
-        format!("{}@{}", self.user, self.host)
+        if self.port == 22 {
+            format!("{}@{}", self.user, self.host)
+        } else {
+            format!("{}@{}:{}", self.user, self.host, self.port)
+        }
+    }
+
+    /// Resolve `self.host` as an OpenSSH `Host` alias and apply its
+    /// `HostName`/`User`/`Port` values.
+    ///
+    /// The alias is replaced by the resolved host name, so the connection and
+    /// `known_hosts` check use the real target. Callers that let the user type
+    /// an alias should call this before [`connect_session`]; an explicit form
+    /// value should win by being applied after the stanza.
+    ///
+    /// `IdentityFile` is returned rather than applied: switching the
+    /// authentication method is the form's decision.
+    pub fn apply_ssh_config(
+        &mut self,
+        file: &ssh_config::SshConfigFile,
+    ) -> Option<ssh_config::SshHostOptions> {
+        let options = file.lookup(&self.host)?;
+        if let Some(host_name) = &options.host_name {
+            self.host.clone_from(host_name);
+        }
+        if let Some(user) = &options.user {
+            self.user.clone_from(user);
+        }
+        if let Some(port) = options.port {
+            self.port = port;
+        }
+        Some(options)
+    }
+
+    /// Load `~/.ssh/config` and apply the stanza for this host, if any.
+    pub fn resolve_alias(&mut self) -> Option<ssh_config::SshHostOptions> {
+        let file = ssh_config::load_default()?;
+        self.apply_ssh_config(&file)
     }
 }
 
@@ -120,20 +162,41 @@ struct ClientHandler {
     warning: Arc<Mutex<Option<String>>>,
 }
 
-/// Accept only if one of the candidate files already records this key. A key
-/// mismatch anywhere is fatal: a fallback must never mask a changed host key.
+/// Accept only if one of the candidate files already records this key.
+///
+/// A malformed or unreadable file must not hide a key recorded in the next
+/// candidate, so its error is remembered and the search continues. Only a key
+/// *mismatch* (`KeyChanged`) is immediately fatal, and a mismatch in any
+/// candidate stays fatal: a fallback must never mask a changed host key. When
+/// no candidate could be consulted at all, the first error is returned.
 fn check_known_hosts_paths(
     paths: &[PathBuf],
     host: &str,
     port: u16,
     public_key: &ssh_key::PublicKey,
 ) -> Result<bool, russh::keys::Error> {
+    let mut first_error: Option<russh::keys::Error> = None;
+    let mut consulted = false;
     for path in paths {
         match known_hosts::check_known_hosts_path(host, port, public_key, path) {
             Ok(true) => return Ok(true),
-            Ok(false) => {}
-            Err(error) => return Err(error),
+            Ok(false) => consulted = true,
+            // A changed host key is always fatal, including when it is found
+            // in the fallback file.
+            Err(error @ russh::keys::Error::KeyChanged { .. }) => return Err(error),
+            Err(error) => {
+                log::warn!(
+                    "could not read known_hosts candidate {}: {error}",
+                    path.display()
+                );
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
         }
+    }
+    if !consulted && let Some(error) = first_error {
+        return Err(error);
     }
     Ok(false)
 }
@@ -979,7 +1042,7 @@ mod tests {
 
     #[test]
     fn label_format() {
-        let config = SshConfig {
+        let mut config = SshConfig {
             host: "example.com".into(),
             port: 22,
             user: "dev".into(),
@@ -995,6 +1058,10 @@ mod tests {
         let debug = format!("{config:?}");
         assert!(!debug.contains("x\""));
         assert!(debug.contains("Password(***)"));
+
+        // The same account on a non-default port is a different target.
+        config.port = 2222;
+        assert_eq!(config.label(), "dev@example.com:2222");
     }
 
     #[test]
@@ -1052,6 +1119,66 @@ mod tests {
         let mut permissions = std::fs::metadata(&path).expect("metadata").permissions();
         permissions.set_readonly(false);
         let _ = std::fs::set_permissions(&path, permissions);
+    }
+
+    /// A broken primary file must not stop the fallback from being consulted.
+    #[test]
+    fn malformed_primary_known_hosts_falls_back_to_the_next_candidate() {
+        use russh::keys::ssh_key;
+        use russh::keys::ssh_key::rand_core::UnwrapErr;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let primary = dir.path().join("known_hosts");
+        // The line matches the host but carries an unparsable key, so the
+        // reader fails before it can reach the fallback.
+        std::fs::write(&primary, "build.test ssh-ed25519 not-base64!!\n").expect("malformed");
+
+        let mut rng = UnwrapErr(getrandom::SysRng);
+        let private =
+            ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).expect("test key");
+        let key = private.public_key().clone();
+        let fallback = dir.path().join("fallback-known_hosts");
+        known_hosts::learn_known_hosts_path("build.test", 22, &key, &fallback).expect("learn");
+
+        let accepted =
+            check_known_hosts_paths(&[primary.clone(), fallback], "build.test", 22, &key)
+                .expect("the fallback must be consulted");
+        assert!(accepted);
+
+        // With only the malformed candidate, the error is reported instead of
+        // a silent "unknown host".
+        assert!(
+            check_known_hosts_paths(&[primary], "build.test", 22, &key).is_err(),
+            "no candidate was readable, so the failure must surface"
+        );
+    }
+
+    /// A key mismatch anywhere is fatal; a later file must not mask it.
+    #[test]
+    fn a_changed_host_key_is_fatal_even_with_a_fallback() {
+        use russh::keys::ssh_key;
+        use russh::keys::ssh_key::rand_core::UnwrapErr;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let primary = dir.path().join("known_hosts");
+        let mut rng = UnwrapErr(getrandom::SysRng);
+        let recorded =
+            ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).expect("old key");
+        known_hosts::learn_known_hosts_path("changed.test", 22, recorded.public_key(), &primary)
+            .expect("learn");
+
+        let replacement =
+            ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).expect("new key");
+        let result = check_known_hosts_paths(
+            &[primary, dir.path().join("missing")],
+            "changed.test",
+            22,
+            replacement.public_key(),
+        );
+        assert!(
+            matches!(result, Err(russh::keys::Error::KeyChanged { .. })),
+            "unexpected result: {result:?}"
+        );
     }
 
     /// When the standard file cannot be written, the key goes to the

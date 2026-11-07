@@ -57,6 +57,55 @@ pub enum RemoteKind {
     Other,
 }
 
+fn remote_kind(file_type: FileType) -> RemoteKind {
+    match file_type {
+        FileType::Dir => RemoteKind::Dir,
+        FileType::File => RemoteKind::File,
+        FileType::Symlink => RemoteKind::Symlink,
+        FileType::Other => RemoteKind::Other,
+    }
+}
+
+/// Whether a `READDIR` reply actually carried usable attributes.
+///
+/// SFTP servers may answer with a bare name list. `russh-sftp` maps absent
+/// fields to `None`, which makes the type `Other`, the size `0` and the mtime
+/// unknown. Such an entry has to be re-read with `LSTAT` before it is shown.
+fn attrs_are_incomplete(attrs: &FileAttributes) -> bool {
+    attrs.permissions.is_none() || (attrs.file_type().is_file() && attrs.size.is_none())
+}
+
+/// Re-read attributes the listing did not provide.
+///
+/// `symlink_metadata` describes the entry itself, matching what a `READDIR`
+/// attribute set describes; following a link here could show the link as its
+/// target.
+async fn entry_attrs(sftp: &SftpSession, abs: &str, listed: FileAttributes) -> FileAttributes {
+    if !attrs_are_incomplete(&listed) {
+        return listed;
+    }
+    match sftp.symlink_metadata(abs).await {
+        Ok(attrs) => attrs,
+        // Keep the listed attributes when even the fallback fails; the entry
+        // is still shown (as `Other`) instead of disappearing.
+        Err(_) => listed,
+    }
+}
+
+/// Whether `abs` has at least one child.
+///
+/// `russh-sftp` reads the whole directory before returning its iterator (the
+/// crate exposes no "read one NAME packet" call), so this is a complete
+/// listing rather than a one-entry probe. That is still the only way to answer
+/// over the protocol, and it matches the local backend's
+/// `fs::read_dir(...).next()` check.
+async fn directory_has_children(sftp: &SftpSession, abs: &str) -> bool {
+    sftp.read_dir(abs)
+        .await
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false)
+}
+
 #[derive(Clone, Debug)]
 pub struct RemoteEntry {
     pub name: String,
@@ -314,6 +363,14 @@ impl RemoteFs {
         &self.root
     }
 
+    /// Set the settings-level excludes applied to [`Self::list`].
+    ///
+    /// Patterns use gitignore syntax and are matched against workspace-relative
+    /// paths, before `.gitignore` rules. The desktop shell should call this when
+    /// it builds the remote filesystem and again whenever
+    /// `settings.search.exclude`/`settings.explorer.exclude` changes; an empty
+    /// list clears the filter. [`Self::list_all`] deliberately ignores them
+    /// (a move or copy must not drop excluded entries).
     pub fn set_excludes(&mut self, excludes: Vec<String>) {
         self.excludes = excludes
             .into_iter()
@@ -360,6 +417,14 @@ impl RemoteFs {
         rules
     }
 
+    /// List one directory for the FILES tree.
+    ///
+    /// The 2,000-entry cap is applied while consuming the listing.
+    /// `russh-sftp` has already read the whole directory into memory before
+    /// `read_dir` returns (the crate has no incremental `READDIR` API), so the
+    /// cap bounds what this function keeps, not what the process allocates.
+    /// `RemoteListing::truncated` is surfaced by the panel; fixing the
+    /// allocation would require forking the crate.
     pub async fn list(
         &self,
         relative: &str,
@@ -388,7 +453,11 @@ impl RemoteFs {
             if name == ".git" || name == ".hg" || name == ".svn" {
                 continue;
             }
-            let file_type = entry.file_type();
+            // A listing may omit the long attributes; re-read those entries
+            // before deciding what they are.
+            let abs_child = join_abs(&abs, &name);
+            let attrs = entry_attrs(&sftp, &abs_child, entry.metadata()).await;
+            let file_type = attrs.file_type();
             let is_dir = file_type.is_dir();
             if is_dir && IGNORE_DIRS.iter().any(|ignored| ignored == &name) {
                 continue;
@@ -415,20 +484,21 @@ impl RemoteFs {
                 truncated = true;
                 break;
             }
-            let metadata = entry.metadata();
-            let kind = match file_type {
-                FileType::Dir => RemoteKind::Dir,
-                FileType::File => RemoteKind::File,
-                FileType::Symlink => RemoteKind::Symlink,
-                FileType::Other => RemoteKind::Other,
-            };
+            let kind = remote_kind(file_type);
+            // `is_dir` alone shows an expand arrow on empty directories. Ask
+            // the server whether there is at least one entry.
+            let has_children = is_dir && directory_has_children(&sftp, &abs_child).await;
             entries.push(RemoteEntry {
                 name: name.clone(),
                 path: join_rel(&path, &name),
                 kind,
-                size: (kind == RemoteKind::File).then_some(metadata.len()),
-                mtime: metadata.modified().ok().and_then(to_secs),
-                has_children: is_dir,
+                size: if kind == RemoteKind::File {
+                    attrs.size
+                } else {
+                    None
+                },
+                mtime: attrs.modified().ok().and_then(to_secs),
+                has_children,
             });
         }
         entries.sort_by(|left, right| {
@@ -654,21 +724,22 @@ impl RemoteFs {
         let mut entries = Vec::new();
         for entry in sftp.read_dir(&abs).await? {
             let name = entry.file_name();
-            let file_type = entry.file_type();
-            let kind = match file_type {
-                FileType::Dir => RemoteKind::Dir,
-                FileType::File => RemoteKind::File,
-                FileType::Symlink => RemoteKind::Symlink,
-                FileType::Other => RemoteKind::Other,
-            };
-            let metadata = entry.metadata();
+            let abs_child = join_abs(&abs, &name);
+            let attrs = entry_attrs(&sftp, &abs_child, entry.metadata()).await;
+            let kind = remote_kind(attrs.file_type());
+            let has_children =
+                kind == RemoteKind::Dir && directory_has_children(&sftp, &abs_child).await;
             entries.push(RemoteEntry {
                 path: join_rel(&path, &name),
                 name,
                 kind,
-                size: (kind == RemoteKind::File).then_some(metadata.len()),
-                mtime: metadata.modified().ok().and_then(to_secs),
-                has_children: matches!(kind, RemoteKind::Dir),
+                size: if kind == RemoteKind::File {
+                    attrs.size
+                } else {
+                    None
+                },
+                mtime: attrs.modified().ok().and_then(to_secs),
+                has_children,
             });
         }
         Ok(entries)
