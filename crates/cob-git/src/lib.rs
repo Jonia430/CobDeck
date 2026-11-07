@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 
 use cob_gitcmd::{GitCommand, PathPlatform};
 
-const DIFF_LIMIT: usize = 2 * 1024 * 1024;
-/// Files larger than this are not presented in the side-by-side viewer.
-const SIDE_LIMIT: usize = 2 * 1024 * 1024;
+/// Largest single file the diff viewer handles. A file larger than this is
+/// reported as truncated instead of being loaded into memory; the same limit
+/// caps `git diff` text so the viewer never sees more than one such file.
+const FILE_LIMIT: usize = 2 * 1024 * 1024;
 /// Lines of context shown around each change, matching Git's default.
 const CONTEXT_LINES: usize = 3;
 /// Hunk rows are not rendered past this point; the viewer shows a notice and
@@ -113,13 +114,13 @@ fn wait_with_timeout(
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(GitError(format!(
+                return Err(GitError::io(format!(
                     "git command timed out after {} seconds",
                     timeout.as_secs()
                 )));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(error) => return Err(GitError(error.to_string())),
+            Err(error) => return Err(GitError::io(error.to_string())),
         }
     };
     if let Some(writer) = writer {
@@ -134,19 +135,109 @@ fn wait_with_timeout(
     })
 }
 
+/// What a failed Git invocation actually was.
+///
+/// Git has no machine-readable error channel: a failed command exits with a
+/// status (normally 128 for fatal errors, 1 for ordinary failures) and prints
+/// a human-readable message. The exit status is used first; only the cases
+/// where Git shares a status code are resolved from the message, and each
+/// such fallback is documented on the classification that performs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitErrorKind {
+    /// The path is absent from the requested side (index, HEAD or worktree).
+    NotInIndex,
+    /// The filesystem or Git refused access because of permissions.
+    PermissionDenied,
+    /// A revision expression did not resolve to an object.
+    UnknownRevision,
+    /// Git could not be started, timed out, or a local filesystem read/write
+    /// failed.
+    Io,
+    /// Git ran and reported failure; [`GitError::message`] carries its stderr.
+    Git,
+}
+
 #[derive(Clone, Debug)]
-pub struct GitError(pub String);
+pub struct GitError {
+    kind: GitErrorKind,
+    message: String,
+}
+
+impl GitError {
+    /// An unclassified Git failure. Prefer one of the constructors below when
+    /// the kind is known.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            kind: GitErrorKind::Git,
+            message: message.into(),
+        }
+    }
+
+    pub fn with_kind(kind: GitErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    /// Git could not be spawned, timed out, or a local file operation failed.
+    pub fn io(message: impl Into<String>) -> Self {
+        Self::with_kind(GitErrorKind::Io, message)
+    }
+
+    pub fn permission_denied(message: impl Into<String>) -> Self {
+        Self::with_kind(GitErrorKind::PermissionDenied, message)
+    }
+
+    pub fn not_in_index(message: impl Into<String>) -> Self {
+        Self::with_kind(GitErrorKind::NotInIndex, message)
+    }
+
+    pub fn kind(&self) -> GitErrorKind {
+        self.kind
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Explicit text fallback for capabilities Git cannot be asked about.
+    ///
+    /// `git stash show --include-untracked` does not exist before Git 2.32
+    /// and there is no structured capability query for it; the only signal is
+    /// its "unknown option" / "usage:" message. This is deliberately narrow
+    /// and kept in one place so a changed message is fixed once.
+    pub fn is_unsupported_stash_option(&self) -> bool {
+        self.kind == GitErrorKind::Git
+            && (self.message.contains("unknown option") || self.message.contains("usage:"))
+    }
+}
 
 impl std::fmt::Display for GitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
 impl std::error::Error for GitError {}
 
+impl From<String> for GitError {
+    fn from(message: String) -> Self {
+        Self::new(message)
+    }
+}
+
+impl From<&str> for GitError {
+    fn from(message: &str) -> Self {
+        Self::new(message)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GitFile {
+    /// Workspace-relative path shown in the UI. A name that is not valid
+    /// UTF-8 arrives C-quoted; use [`GitFile::path_bytes`] for the exact
+    /// bytes that Git operations need.
     pub path: String,
     pub orig_path: Option<String>,
     pub index: char,
@@ -155,6 +246,18 @@ pub struct GitFile {
     pub unstaged: bool,
     pub kind: String,
     pub label: String,
+}
+
+impl GitFile {
+    /// Exact workspace-relative path bytes, decoding the C-quoted form used
+    /// for names that are not valid UTF-8.
+    pub fn path_bytes(&self) -> Vec<u8> {
+        decode_status_path(&self.path)
+    }
+
+    pub fn orig_path_bytes(&self) -> Option<Vec<u8>> {
+        self.orig_path.as_deref().map(decode_status_path)
+    }
 }
 
 /// A multi-step Git operation that owns the next commit. Mirrors the
@@ -269,9 +372,20 @@ impl GitHunk {
         self.new_lines
     }
 
+    /// Exact path bytes this hunk was parsed for.
+    fn path_bytes(&self) -> Vec<u8> {
+        decode_status_path(&self.path)
+    }
+
     /// Unified patch for this hunk, bound to the path it was parsed from.
     pub fn patch(&self) -> String {
-        cob_gitcmd::hunk_patch(&self.path, &self.header, &self.body)
+        let path = self.path_bytes();
+        let old = patch_path_bytes("a/", &path);
+        let new = patch_path_bytes("b/", &path);
+        format!(
+            "diff --git {old} {new}\n--- {old}\n+++ {new}\n{}\n{}",
+            self.header, self.body
+        )
     }
 }
 
@@ -369,6 +483,11 @@ pub struct FileDiff {
     pub staged: bool,
     pub old_exists: bool,
     pub new_exists: bool,
+    /// Git file modes (`0o100644`, `0o100755`, `0o120000`). `None` means the
+    /// side does not exist or the mode is unknown; `file_diff` fills the real
+    /// values from `git diff --raw`.
+    pub old_mode: Option<u32>,
+    pub new_mode: Option<u32>,
     pub old_lines: Vec<String>,
     pub new_lines: Vec<String>,
     pub old_ends_with_newline: bool,
@@ -386,16 +505,18 @@ pub struct FileDiff {
 }
 
 /// Quote a path for a patch header the way `git diff` does: C-style quoting
-/// only when the path contains characters Git would otherwise misparse.
-fn quote_patch_path(path: &str) -> String {
+/// only when the path contains characters Git would otherwise misparse. Patch
+/// headers are text, so a path that is not valid UTF-8 is emitted as Git's
+/// C-style escape, which `git apply` decodes back to the exact bytes.
+fn quote_patch_bytes(path: &[u8]) -> String {
     let needs_quotes = path
-        .bytes()
-        .any(|byte| byte == b'"' || byte == b'\\' || byte < 0x20 || byte >= 0x7f);
+        .iter()
+        .any(|byte| *byte == b'"' || *byte == b'\\' || *byte < 0x20 || *byte >= 0x7f);
     if !needs_quotes {
-        return path.to_string();
+        return String::from_utf8_lossy(path).into_owned();
     }
     let mut quoted = String::from("\"");
-    for &byte in path.as_bytes() {
+    for &byte in path {
         match byte {
             b'"' | b'\\' => {
                 quoted.push('\\');
@@ -414,6 +535,15 @@ fn quote_patch_path(path: &str) -> String {
     }
     quoted.push('"');
     quoted
+}
+
+/// `prefix` plus raw path bytes, quoted as one patch-header path. The prefix
+/// is part of the quoted string (`"a/..."`), exactly as Git writes it.
+fn patch_path_bytes(prefix: &str, path: &[u8]) -> String {
+    let mut bytes = Vec::with_capacity(prefix.len() + path.len());
+    bytes.extend_from_slice(prefix.as_bytes());
+    bytes.extend_from_slice(path);
+    quote_patch_bytes(&bytes)
 }
 
 /// Append one unified-diff line. `no_newline` emits Git's marker, which is
@@ -451,6 +581,8 @@ impl FileDiff {
             staged,
             old_exists: old.is_some(),
             new_exists: new.is_some(),
+            old_mode: old.map(|_| 0o100644),
+            new_mode: new.map(|_| 0o100644),
             old_lines: Vec::new(),
             new_lines: Vec::new(),
             old_ends_with_newline: false,
@@ -538,7 +670,7 @@ impl FileDiff {
     fn hunk(&self, index: usize) -> Result<&DiffHunk, GitError> {
         self.hunks
             .get(index)
-            .ok_or_else(|| GitError("hunk is out of range".into()))
+            .ok_or_else(|| GitError::new("hunk is out of range"))
     }
 
     /// The working-tree bytes that result from reverting exactly one hunk.
@@ -546,19 +678,17 @@ impl FileDiff {
     /// leaves a newly added file empty.
     pub fn reverted_worktree_bytes(&self, hunk_index: usize) -> Result<(Vec<u8>, bool), GitError> {
         if self.binary {
-            return Err(GitError(
-                "binary file cannot be reverted hunk by hunk".into(),
-            ));
+            return Err(GitError::new("binary file cannot be reverted hunk by hunk"));
         }
         if self.truncated {
-            return Err(GitError(
-                "diff is truncated; discard the whole file instead".into(),
+            return Err(GitError::new(
+                "diff is truncated; discard the whole file instead",
             ));
         }
         let hunk = self.hunk(hunk_index)?;
         let new_end = hunk.new_start + hunk.new_len;
         if hunk.old_start + hunk.old_len > self.old_lines.len() || new_end > self.new_lines.len() {
-            return Err(GitError("hunk is out of range".into()));
+            return Err(GitError::new("hunk is out of range"));
         }
         let mut lines = Vec::new();
         lines.extend_from_slice(&self.new_lines[..hunk.new_start]);
@@ -587,8 +717,8 @@ impl FileDiff {
     /// Unified patch for one hunk, used to revert a staged change in the index.
     pub fn patch_for_hunk(&self, hunk_index: usize) -> Result<String, GitError> {
         if self.binary || self.truncated {
-            return Err(GitError(
-                "binary or truncated diff cannot be reverted by hunk".into(),
+            return Err(GitError::new(
+                "binary or truncated diff cannot be reverted by hunk",
             ));
         }
         let hunk = self.hunk(hunk_index)?;
@@ -605,24 +735,33 @@ impl FileDiff {
         };
         let new_lines = if self.new_exists { hunk.new_len } else { 0 };
 
+        let old_raw = decode_status_path(&self.old_path);
+        let new_raw = decode_status_path(&self.path);
+        let old_header = patch_path_bytes("a/", &old_raw);
+        let new_header = patch_path_bytes("b/", &new_raw);
+        let old_mode = self.old_mode.unwrap_or(0o100644);
+        let new_mode = self.new_mode.unwrap_or(0o100644);
+
         let mut patch = String::new();
-        patch.push_str(&format!(
-            "diff --git {} {}\n",
-            quote_patch_path(&format!("a/{}", self.old_path)),
-            quote_patch_path(&format!("b/{}", self.path))
-        ));
+        patch.push_str(&format!("diff --git {old_header} {new_header}\n"));
         if !self.old_exists && self.new_exists {
-            patch.push_str("new file mode 100644\n");
+            patch.push_str(&format!("new file mode {new_mode:06o}\n"));
         } else if self.old_exists && !self.new_exists {
-            patch.push_str("deleted file mode 100644\n");
+            patch.push_str(&format!("deleted file mode {old_mode:06o}\n"));
+        } else if self.old_exists && self.new_exists && old_mode != new_mode {
+            // A content hunk that also changes the executable bit must carry
+            // both modes or `git apply` leaves the mode behind.
+            patch.push_str(&format!(
+                "old mode {old_mode:06o}\nnew mode {new_mode:06o}\n"
+            ));
         }
         let old_name = if self.old_exists {
-            quote_patch_path(&format!("a/{}", self.old_path))
+            old_header
         } else {
             "/dev/null".to_string()
         };
         let new_name = if self.new_exists {
-            quote_patch_path(&format!("b/{}", self.path))
+            new_header
         } else {
             "/dev/null".to_string()
         };
@@ -1277,11 +1416,11 @@ impl GitRepo {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, GitError> {
         let root = root.into();
         let root = std::fs::canonicalize(&root)
-            .map_err(|error| GitError(format!("workspace unavailable: {error}")))?;
+            .map_err(|error| GitError::new(format!("workspace unavailable: {error}")))?;
         let repo = Self { root };
         let inside = repo.run(&["rev-parse", "--is-inside-work-tree"])?;
         if inside.trim() != "true" {
-            return Err(GitError("not a git work tree".to_string()));
+            return Err(GitError::new("not a git work tree".to_string()));
         }
         Ok(repo)
     }
@@ -1296,8 +1435,14 @@ impl GitRepo {
         // collapses the directory to a trailing-slash path, which the view
         // cannot name.
         let root = self.root.to_string_lossy();
-        let output = self.run_command(&cob_gitcmd::status(&root))?;
-        let mut status = parse_status(&output, self.root.clone());
+        // `-z` gives raw path bytes, but reports them relative to the
+        // repository root. `--show-prefix` is the structured way to learn the
+        // workspace's place in the repository so the parser can strip it.
+        let prefix = self.run_bytes(&["rev-parse", "--show-prefix"])?;
+        let prefix = prefix.strip_suffix(b"\n").unwrap_or(&prefix);
+        let prefix = prefix.strip_suffix(b"\r").unwrap_or(prefix);
+        let output = self.run_command_bytes(&cob_gitcmd::status_raw(&root))?;
+        let mut status = parse_status_bytes_with_prefix(&output, self.root.clone(), prefix);
         status.operation = self.operation();
         Ok(status)
     }
@@ -1324,13 +1469,13 @@ impl GitRepo {
 
     pub fn diff(&self, path: &str, staged: bool) -> Result<GitDiff, GitError> {
         let root = self.root.to_string_lossy();
-        let command = cob_gitcmd::diff(&root, path, staged, PathPlatform::host())
-            .map_err(|error| GitError(error.to_string()))?;
-        let output = self.run_command(&command)?;
-        let bytes = output.as_bytes();
-        let binary = bytes.iter().any(|byte| *byte == 0);
-        let truncated = bytes.len() > DIFF_LIMIT;
-        let text = String::from_utf8_lossy(&bytes[..bytes.len().min(DIFF_LIMIT)]).to_string();
+        let raw_path = decode_status_path(path);
+        let command = cob_gitcmd::diff_bytes(&root, &raw_path, staged, PathPlatform::host())
+            .map_err(|error| GitError::new(error.to_string()))?;
+        let bytes = self.run_command_bytes(&command)?;
+        let binary = bytes.contains(&0);
+        let truncated = bytes.len() > FILE_LIMIT;
+        let text = String::from_utf8_lossy(&bytes[..bytes.len().min(FILE_LIMIT)]).to_string();
         Ok(GitDiff {
             path: path.to_string(),
             staged,
@@ -1347,21 +1492,23 @@ impl GitRepo {
         if paths.is_empty() {
             return Ok(());
         }
+        let raw_paths: Vec<Vec<u8>> = paths.iter().map(|path| decode_status_path(path)).collect();
         let root = self.root.to_string_lossy();
-        for batch in arg_batches(paths) {
-            let command = cob_gitcmd::stage_paths(&root, batch, PathPlatform::host())
-                .map_err(|error| GitError(error.to_string()))?;
-            self.run_command(&command)?;
+        for batch in arg_batches_bytes(&raw_paths) {
+            let command = cob_gitcmd::stage_paths_bytes(&root, batch, PathPlatform::host())
+                .map_err(|error| GitError::new(error.to_string()))?;
+            self.run_command_bytes(&command)?;
         }
         Ok(())
     }
 
     pub fn diff_hunks(&self, path: &str, staged: bool) -> Result<Vec<GitHunk>, GitError> {
         let root = self.root.to_string_lossy();
-        let command = cob_gitcmd::diff(&root, path, staged, PathPlatform::host())
-            .map_err(|error| GitError(error.to_string()))?;
-        let output = self.run_command(&command)?;
-        Ok(parse_hunks(path, staged, &output))
+        let raw_path = decode_status_path(path);
+        let command = cob_gitcmd::diff_bytes(&root, &raw_path, staged, PathPlatform::host())
+            .map_err(|error| GitError::new(error.to_string()))?;
+        let output = self.run_command_bytes(&command)?;
+        Ok(parse_hunks(path, staged, &String::from_utf8_lossy(&output)))
     }
 
     /// Whole-file, two-sided diff. Unstaged changes compare the index against
@@ -1372,16 +1519,21 @@ impl GitRepo {
         orig_path: Option<&str>,
         staged: bool,
     ) -> Result<FileDiff, GitError> {
-        check_rel(path)?;
+        let raw_path = decode_status_path(path);
         let old_path = orig_path.unwrap_or(path);
-        check_rel(old_path)?;
+        let raw_old_path = decode_status_path(old_path);
+        check_rel_bytes(&raw_path)?;
+        check_rel_bytes(&raw_old_path)?;
         let (old, new) = if staged {
             (
-                self.read_blob(Some("HEAD"), old_path)?,
-                self.read_blob(None, path)?,
+                self.read_blob(Some("HEAD"), &raw_old_path)?,
+                self.read_blob(None, &raw_path)?,
             )
         } else {
-            (self.read_blob(None, old_path)?, self.read_worktree(path)?)
+            (
+                self.read_blob(None, &raw_old_path)?,
+                self.read_worktree(&raw_path)?,
+            )
         };
         let truncated = matches!(old, RawSide::TooLarge) || matches!(new, RawSide::TooLarge);
         let old_bytes = match old {
@@ -1392,47 +1544,112 @@ impl GitRepo {
             RawSide::Data(bytes) => Some(bytes),
             _ => None,
         };
-        Ok(FileDiff::build(
+        let mut diff = FileDiff::build(
             path,
             old_path,
             staged,
             old_bytes.as_deref(),
             new_bytes.as_deref(),
             truncated,
-        ))
+        );
+        // `git diff --raw` reports the real modes; the fallback (a new file
+        // Git does not track yet) uses the worktree executable bit on POSIX.
+        let (old_mode, new_mode) = self.file_modes(&raw_path, staged);
+        if let Some(mode) = old_mode {
+            diff.old_mode = Some(mode);
+        }
+        match new_mode {
+            Some(mode) => diff.new_mode = Some(mode),
+            None if !staged && diff.new_exists => {
+                if let Some(mode) = self.worktree_mode(&raw_path) {
+                    diff.new_mode = Some(mode);
+                }
+            }
+            None => {}
+        }
+        Ok(diff)
+    }
+
+    /// The old/new file modes for one path from `git diff --raw -z`. Modes of
+    /// zero mean the side does not exist and are reported as `None`.
+    fn file_modes(&self, path: &[u8], staged: bool) -> (Option<u32>, Option<u32>) {
+        let root = self.root.to_string_lossy();
+        let Ok(command) = cob_gitcmd::diff_raw_bytes(&root, path, staged, PathPlatform::host())
+        else {
+            return (None, None);
+        };
+        match self.run_command_bytes(&command) {
+            Ok(output) => parse_raw_modes(&output),
+            Err(_) => (None, None),
+        }
+    }
+
+    /// A new file that Git does not track yet has no raw diff record; on
+    /// POSIX the executable bit can still be read from the filesystem.
+    fn worktree_mode(&self, path: &[u8]) -> Option<u32> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let metadata = fs::symlink_metadata(self.root.join(os_path(path))).ok()?;
+            if metadata.file_type().is_symlink() {
+                return Some(0o120000);
+            }
+            Some(if metadata.permissions().mode() & 0o111 != 0 {
+                0o100755
+            } else {
+                0o100644
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Some(0o100644)
+        }
     }
 
     /// Revert one hunk in the working tree by rewriting the file from the new
     /// side and the hunk's old side. The write is refused if the file changed
     /// since the diff was loaded.
     pub fn revert_worktree_hunk(&self, diff: &FileDiff, hunk_index: usize) -> Result<(), GitError> {
-        check_rel(&diff.path)?;
-        self.check_escape(&diff.path)?;
-        let current = self.read_worktree(&diff.path)?;
+        let raw_path = decode_status_path(&diff.path);
+        check_rel_bytes(&raw_path)?;
+        self.check_escape(&raw_path)?;
+        let current = self.read_worktree(&raw_path)?;
         let matches = match (&current, diff.new_exists) {
             (RawSide::Missing, false) => true,
             (RawSide::Data(bytes), true) => diff.worktree_matches(bytes),
             _ => false,
         };
         if !matches {
-            return Err(GitError(
-                "file changed on disk since the diff was loaded; reopen it".into(),
+            return Err(GitError::new(
+                "file changed on disk since the diff was loaded; reopen it",
             ));
         }
         let (bytes, delete) = diff.reverted_worktree_bytes(hunk_index)?;
-        let target = self.root.join(&diff.path);
+        let target = self.root.join(os_path(&raw_path));
         if delete {
             match fs::remove_file(&target) {
                 Ok(()) => return Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(error) => return Err(GitError(format!("cannot remove file: {error}"))),
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(GitError::permission_denied(format!(
+                        "cannot remove {}: {error}",
+                        diff.path
+                    )));
+                }
+                Err(error) => return Err(GitError::io(format!("cannot remove file: {error}"))),
             }
         }
         if let Some(parent) = target.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        fs::write(&target, bytes)
-            .map_err(|error| GitError(format!("cannot write {}: {error}", diff.path)))
+        fs::write(&target, bytes).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::PermissionDenied {
+                GitError::permission_denied(format!("cannot write {}: {error}", diff.path))
+            } else {
+                GitError::io(format!("cannot write {}: {error}", diff.path))
+            }
+        })
     }
 
     /// Revert one hunk in the index, used for staged changes.
@@ -1440,15 +1657,16 @@ impl GitRepo {
         // The index may have been staged again after the diff was loaded.
         // `git apply` would reject a mismatched context, but checking here
         // gives the user a reload message instead of a raw apply failure.
-        let current = self.read_blob(None, &diff.path)?;
+        let raw_path = decode_status_path(&diff.path);
+        let current = self.read_blob(None, &raw_path)?;
         let stale = match (&current, diff.new_exists) {
             (RawSide::Missing, false) => false,
             (RawSide::Data(bytes), true) => !diff.worktree_matches(bytes),
             _ => true,
         };
         if stale {
-            return Err(GitError(
-                "staged content changed since the diff was loaded; reopen it".into(),
+            return Err(GitError::new(
+                "staged content changed since the diff was loaded; reopen it",
             ));
         }
         let patch = diff.patch_for_hunk(hunk_index)?;
@@ -1473,21 +1691,14 @@ impl GitRepo {
             .map(|_| ())
     }
 
-    fn read_blob(&self, revision: Option<&str>, path: &str) -> Result<RawSide, GitError> {
+    fn read_blob(&self, revision: Option<&str>, path: &[u8]) -> Result<RawSide, GitError> {
         let root = self.root.to_string_lossy();
-        let command = cob_gitcmd::show_file(&root, revision, path, PathPlatform::host())
-            .map_err(|error| GitError(error.to_string()))?;
-        match self.run_bytes_command(&command) {
-            Ok(bytes) if bytes.len() > SIDE_LIMIT => Ok(RawSide::TooLarge),
+        let command = cob_gitcmd::show_file_bytes(&root, revision, path, PathPlatform::host())
+            .map_err(|error| GitError::new(error.to_string()))?;
+        match self.run_command_bytes(&command) {
+            Ok(bytes) if bytes.len() > FILE_LIMIT => Ok(RawSide::TooLarge),
             Ok(bytes) => Ok(RawSide::Data(bytes)),
-            Err(error)
-                if error.0.contains("does not exist")
-                    || error.0.contains("exists on disk, but not in")
-                    || error.0.contains("unknown revision")
-                    || error.0.contains("not in the working tree") =>
-            {
-                Ok(RawSide::Missing)
-            }
+            Err(error) if blob_side_missing(&error) => Ok(RawSide::Missing),
             Err(error) => Err(error),
         }
     }
@@ -1495,8 +1706,8 @@ impl GitRepo {
     /// Reject a path that resolves outside the working tree. `check_rel` is a
     /// lexical check; a symlinked directory or file inside the repository
     /// would otherwise make `root.join(path)` read or write anywhere.
-    fn check_escape(&self, path: &str) -> Result<(), GitError> {
-        let target = self.root.join(path);
+    fn check_escape(&self, path: &[u8]) -> Result<(), GitError> {
+        let target = self.root.join(os_path(path));
         // Resolve the deepest existing ancestor: a path that does not exist yet
         // cannot escape, and git will report the missing file itself.
         let mut probe = target.as_path();
@@ -1504,7 +1715,10 @@ impl GitRepo {
             match fs::canonicalize(probe) {
                 Ok(resolved) => {
                     if !resolved.starts_with(&self.root) {
-                        return Err(GitError(format!("unsafe git path: {path}")));
+                        return Err(GitError::new(format!(
+                            "unsafe git path: {}",
+                            String::from_utf8_lossy(path)
+                        )));
                     }
                     return Ok(());
                 }
@@ -1516,31 +1730,31 @@ impl GitRepo {
         }
     }
 
-    fn read_worktree(&self, path: &str) -> Result<RawSide, GitError> {
-        check_rel(path)?;
+    fn read_worktree(&self, path: &[u8]) -> Result<RawSide, GitError> {
+        check_rel_bytes(path)?;
         self.check_escape(path)?;
-        let target = self.root.join(path);
+        let target = self.root.join(os_path(path));
         let metadata = match fs::metadata(&target) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(RawSide::Missing);
             }
-            Err(error) => {
-                return Err(GitError(format!("cannot read {path}: {error}")));
-            }
+            Err(error) => return Err(worktree_read_error(path, error)),
         };
         if metadata.is_dir() {
-            return Err(GitError(format!("{path} is a directory")));
+            return Err(GitError::new(format!(
+                "{} is a directory",
+                String::from_utf8_lossy(path)
+            )));
         }
-        if metadata.len() > SIDE_LIMIT as u64 {
+        if metadata.len() > FILE_LIMIT as u64 {
             return Ok(RawSide::TooLarge);
         }
-        let mut file = fs::File::open(&target)
-            .map_err(|error| GitError(format!("cannot read {path}: {error}")))?;
+        let mut file = fs::File::open(&target).map_err(|error| worktree_read_error(path, error))?;
         let mut bytes = Vec::with_capacity(metadata.len() as usize);
         file.read_to_end(&mut bytes)
-            .map_err(|error| GitError(format!("cannot read {path}: {error}")))?;
-        if bytes.len() > SIDE_LIMIT {
+            .map_err(|error| worktree_read_error(path, error))?;
+        if bytes.len() > FILE_LIMIT {
             return Ok(RawSide::TooLarge);
         }
         Ok(RawSide::Data(bytes))
@@ -1550,7 +1764,7 @@ impl GitRepo {
     /// path and side come from the hunk itself, so a hunk cannot be applied to
     /// a different file than the one it was parsed for.
     pub fn stage_hunk(&self, hunk: &GitHunk) -> Result<(), GitError> {
-        check_rel(hunk.path())?;
+        check_rel_bytes(&hunk.path_bytes())?;
         let patch = hunk.patch();
         let root = self.root.to_string_lossy();
         self.run_stdin_command(&cob_gitcmd::apply(&root, true, hunk.staged()), &patch)
@@ -1564,13 +1778,19 @@ impl GitRepo {
     }
 
     fn unstage_without_head(&self, paths: &[String]) -> Result<(), GitError> {
-        for batch in arg_batches(paths) {
+        let raw_paths: Vec<Vec<u8>> = paths.iter().map(|path| decode_status_path(path)).collect();
+        for batch in arg_batches_bytes(&raw_paths) {
             for path in batch {
-                check_rel(path)?;
+                check_rel_bytes(path)?;
             }
-            let mut args = vec!["rm", "--cached", "-r", "--"];
-            args.extend(batch.iter().map(String::as_str));
-            self.run(&args)?;
+            let mut args: Vec<Vec<u8>> = vec![
+                b"rm".to_vec(),
+                b"--cached".to_vec(),
+                b"-r".to_vec(),
+                b"--".to_vec(),
+            ];
+            args.extend(batch.iter().cloned());
+            self.run_args_bytes(&args)?;
         }
         Ok(())
     }
@@ -1583,12 +1803,13 @@ impl GitRepo {
             return self.unstage_without_head(paths);
         }
         let root = self.root.to_string_lossy();
+        let raw_paths: Vec<Vec<u8>> = paths.iter().map(|path| decode_status_path(path)).collect();
         // `git reset` has no `--pathspec-from-file`, so a large selection is
         // split into command-line-sized batches instead.
-        for batch in arg_batches(paths) {
-            let command = cob_gitcmd::unstage_paths(&root, batch, PathPlatform::host())
-                .map_err(|error| GitError(error.to_string()))?;
-            self.run_command(&command)?;
+        for batch in arg_batches_bytes(&raw_paths) {
+            let command = cob_gitcmd::unstage_paths_bytes(&root, batch, PathPlatform::host())
+                .map_err(|error| GitError::new(error.to_string()))?;
+            self.run_command_bytes(&command)?;
         }
         Ok(())
     }
@@ -1601,7 +1822,7 @@ impl GitRepo {
     pub fn unstage_all(&self) -> Result<(), GitError> {
         let root = self.root.to_string_lossy();
         let reset_all = cob_gitcmd::unstage_paths(&root, &[".".to_string()], PathPlatform::host())
-            .map_err(|error| GitError(error.to_string()))?;
+            .map_err(|error| GitError::new(error.to_string()))?;
         match self.run_command(&reset_all) {
             Ok(_) => Ok(()),
             Err(error) => {
@@ -1626,10 +1847,10 @@ impl GitRepo {
     pub fn commit_with(&self, message: &str, options: CommitOptions) -> Result<String, GitError> {
         let message = message.trim();
         if message.is_empty() && !options.amend {
-            return Err(GitError("commit message is empty".to_string()));
+            return Err(GitError::new("commit message is empty".to_string()));
         }
         if message.chars().count() > 10_000 {
-            return Err(GitError("commit message is too long".to_string()));
+            return Err(GitError::new("commit message is too long".to_string()));
         }
 
         let flags = cob_gitcmd::CommitFlags {
@@ -1650,33 +1871,36 @@ impl GitRepo {
     }
 
     pub fn discard(&self, paths: &[String]) -> Result<(), GitError> {
-        for path in paths {
-            check_rel(path)?;
+        let raw_paths: Vec<Vec<u8>> = paths.iter().map(|path| decode_status_path(path)).collect();
+        for path in &raw_paths {
+            check_rel_bytes(path)?;
         }
         let status = self.status()?;
         let mut tracked = Vec::new();
         let mut untracked = Vec::new();
-        for path in paths {
+        for raw in raw_paths {
             if status
                 .files
                 .iter()
-                .find(|file| &file.path == path)
+                .find(|file| file.path_bytes() == raw)
                 .is_some_and(|file| file.index == '?')
             {
-                untracked.push(path.clone());
+                untracked.push(raw);
             } else {
-                tracked.push(path.clone());
+                tracked.push(raw);
             }
         }
-        for batch in arg_batches(&tracked) {
-            let mut args = vec!["restore", "--worktree", "--"];
-            args.extend(batch.iter().map(String::as_str));
-            self.run(&args)?;
+        let root = self.root.to_string_lossy();
+        let platform = PathPlatform::host();
+        for batch in arg_batches_bytes(&tracked) {
+            let command = cob_gitcmd::restore_worktree_paths_bytes(&root, batch, platform)
+                .map_err(|error| GitError::new(error.to_string()))?;
+            self.run_command_bytes(&command)?;
         }
-        for batch in arg_batches(&untracked) {
-            let mut args = vec!["clean", "-f", "--"];
-            args.extend(batch.iter().map(String::as_str));
-            self.run(&args)?;
+        for batch in arg_batches_bytes(&untracked) {
+            let command = cob_gitcmd::clean_paths_bytes(&root, batch, platform)
+                .map_err(|error| GitError::new(error.to_string()))?;
+            self.run_command_bytes(&command)?;
         }
         Ok(())
     }
@@ -1685,8 +1909,9 @@ impl GitRepo {
     /// that appears in the staged section. Unstages first so newly added files
     /// become untracked and can be removed by [`Self::discard`].
     pub fn discard_staged(&self, paths: &[String]) -> Result<(), GitError> {
-        for path in paths {
-            check_rel(path)?;
+        let raw_paths: Vec<Vec<u8>> = paths.iter().map(|path| decode_status_path(path)).collect();
+        for path in &raw_paths {
+            check_rel_bytes(path)?;
         }
         if paths.is_empty() {
             return Ok(());
@@ -1697,10 +1922,11 @@ impl GitRepo {
             self.unstage_without_head(paths)?;
             return self.discard(paths);
         }
-        for batch in arg_batches(paths) {
-            let mut args = vec!["reset", "--"];
-            args.extend(batch.iter().map(String::as_str));
-            self.run(&args)?;
+        let root = self.root.to_string_lossy();
+        for batch in arg_batches_bytes(&raw_paths) {
+            let command = cob_gitcmd::unstage_paths_bytes(&root, batch, PathPlatform::host())
+                .map_err(|error| GitError::new(error.to_string()))?;
+            self.run_command_bytes(&command)?;
         }
         self.discard(paths)
     }
@@ -1714,7 +1940,7 @@ impl GitRepo {
     pub fn switch_branch(&self, branch: &str) -> Result<(), GitError> {
         let root = self.root.to_string_lossy();
         let command =
-            cob_gitcmd::switch(&root, branch).map_err(|error| GitError(error.to_string()))?;
+            cob_gitcmd::switch(&root, branch).map_err(|error| GitError::new(error.to_string()))?;
         self.run_command(&command).map(|_| ())
     }
 
@@ -1732,8 +1958,8 @@ impl GitRepo {
 
     pub fn create_branch(&self, name: &str) -> Result<(), GitError> {
         let root = self.root.to_string_lossy();
-        let command =
-            cob_gitcmd::switch_create(&root, name).map_err(|error| GitError(error.to_string()))?;
+        let command = cob_gitcmd::switch_create(&root, name)
+            .map_err(|error| GitError::new(error.to_string()))?;
         self.run_command(&command).map(|_| ())
     }
 
@@ -1745,8 +1971,8 @@ impl GitRepo {
             return self.run(&["branch", "-D", "--", name]).map(|_| ());
         }
         let root = self.root.to_string_lossy();
-        let command =
-            cob_gitcmd::branch_delete(&root, name).map_err(|error| GitError(error.to_string()))?;
+        let command = cob_gitcmd::branch_delete(&root, name)
+            .map_err(|error| GitError::new(error.to_string()))?;
         self.run_command(&command).map(|_| ())
     }
 
@@ -1754,14 +1980,14 @@ impl GitRepo {
     pub fn publish_branch(&self, branch: &str) -> Result<String, GitError> {
         let root = self.root.to_string_lossy();
         let command = cob_gitcmd::push_upstream(&root, branch)
-            .map_err(|error| GitError(error.to_string()))?;
+            .map_err(|error| GitError::new(error.to_string()))?;
         self.run_command(&command)
     }
 
     pub fn set_upstream(&self, branch: &str, upstream: &str) -> Result<(), GitError> {
         check_branch_name(branch)?;
         if upstream.is_empty() || upstream.starts_with('-') {
-            return Err(GitError("invalid upstream".to_string()));
+            return Err(GitError::new("invalid upstream".to_string()));
         }
         self.run(&["branch", "--set-upstream-to", upstream, branch])
             .map(|_| ())
@@ -1774,18 +2000,21 @@ impl GitRepo {
             ConflictSide::Ours => "ours",
             ConflictSide::Theirs => "theirs",
         };
-        let checkout = cob_gitcmd::checkout_side(&root, side, path, PathPlatform::host())
-            .map_err(|error| GitError(error.to_string()))?;
-        self.run_command(&checkout)?;
+        let raw_path = decode_status_path(path);
+        let checkout =
+            cob_gitcmd::checkout_side_bytes(&root, side, &raw_path, PathPlatform::host())
+                .map_err(|error| GitError::new(error.to_string()))?;
+        self.run_command_bytes(&checkout)?;
         self.mark_resolved(path)
     }
 
     /// Mark a conflict as resolved without changing its content.
     pub fn mark_resolved(&self, path: &str) -> Result<(), GitError> {
         let root = self.root.to_string_lossy();
-        let command = cob_gitcmd::add_path(&root, path, PathPlatform::host())
-            .map_err(|error| GitError(error.to_string()))?;
-        self.run_command(&command).map(|_| ())
+        let raw_path = decode_status_path(path);
+        let command = cob_gitcmd::add_path_bytes(&root, &raw_path, PathPlatform::host())
+            .map_err(|error| GitError::new(error.to_string()))?;
+        self.run_command_bytes(&command).map(|_| ())
     }
 
     pub fn merge_continue(&self) -> Result<String, GitError> {
@@ -1827,7 +2056,7 @@ impl GitRepo {
     /// entry is added or dropped, so the commit is the only stable identity.
     fn stash_reference(&self, commit: &str) -> Result<String, GitError> {
         if commit.is_empty() || !commit.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(GitError("invalid stash id".to_string()));
+            return Err(GitError::new("invalid stash id".to_string()));
         }
         let output = self.run(&["stash", "list", "--format=%H%x09%gd"])?;
         output
@@ -1836,7 +2065,7 @@ impl GitRepo {
                 let (hash, reference) = line.split_once('\t')?;
                 (hash == commit).then(|| reference.to_string())
             })
-            .ok_or_else(|| GitError("the stash entry no longer exists".to_string()))
+            .ok_or_else(|| GitError::new("the stash entry no longer exists".to_string()))
     }
 
     pub fn stash(&self, message: &str, include_untracked: bool) -> Result<String, GitError> {
@@ -1881,7 +2110,7 @@ impl GitRepo {
             reference.as_str(),
         ]) {
             Ok(output) => Ok(output),
-            Err(error) if error.0.contains("unknown option") || error.0.contains("usage:") => {
+            Err(error) if error.is_unsupported_stash_option() => {
                 self.run(&["stash", "show", "--patch", "--no-color", reference.as_str()])
             }
             Err(error) => Err(error),
@@ -1902,7 +2131,10 @@ impl GitRepo {
         let root = self.root.to_string_lossy();
         match self.run_command(&cob_gitcmd::push(&root)) {
             Ok(output) => Ok(output),
-            Err(error) => {
+            // Only a push without an upstream is retried with `-u`. Retrying
+            // every failure re-ran authentication, network and non-fast-
+            // forward failures with a different command.
+            Err(error) if !self.has_upstream() => {
                 let branch = self
                     .run(&["rev-parse", "--abbrev-ref", "HEAD"])
                     .unwrap_or_default()
@@ -1916,7 +2148,15 @@ impl GitRepo {
                     Err(_) => Err(error),
                 }
             }
+            Err(error) => Err(error),
         }
+    }
+
+    /// Whether the current branch has a configured upstream. This is the
+    /// structured signal for the `push -u` retry; no error text is involved.
+    fn has_upstream(&self) -> bool {
+        self.run(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+            .is_ok()
     }
 
     pub fn log(&self, limit: usize) -> Result<Vec<GitCommit>, GitError> {
@@ -1931,7 +2171,7 @@ impl GitRepo {
                 || revision.len() > 40
                 || !revision.chars().all(|ch| ch.is_ascii_hexdigit()))
         {
-            return Err(GitError(format!("invalid revision: {revision}")));
+            return Err(GitError::new(format!("invalid revision: {revision}")));
         }
         self.run(&[
             "show",
@@ -1952,10 +2192,9 @@ impl GitRepo {
         self.run(&refs)
     }
 
-    fn run_bytes_command(&self, command: &GitCommand) -> Result<Vec<u8>, GitError> {
-        let args = command.args();
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.run_bytes(&refs)
+    /// Run a command whose path arguments must reach Git as exact bytes.
+    fn run_command_bytes(&self, command: &GitCommand) -> Result<Vec<u8>, GitError> {
+        self.run_args_bytes(&command.args_bytes())
     }
 
     fn run_stdin_command(&self, command: &GitCommand, input: &str) -> Result<String, GitError> {
@@ -1974,14 +2213,28 @@ impl GitRepo {
         command.args(args);
         let child = command
             .spawn()
-            .map_err(|error| GitError(format!("git not available: {error}")))?;
+            .map_err(|error| GitError::io(format!("git not available: {error}")))?;
         let output = wait_with_timeout(child, None, COMMAND_TIMEOUT)?;
         if output.status.success() {
             Ok(output.stdout)
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            Err(GitError(if stderr.is_empty() { stdout } else { stderr }))
+            Err(git_failure(&output))
+        }
+    }
+
+    fn run_args_bytes(&self, args: &[Vec<u8>]) -> Result<Vec<u8>, GitError> {
+        let mut command = pinned_command(&self.root);
+        for arg in args {
+            command.arg(os_argument(arg));
+        }
+        let child = command
+            .spawn()
+            .map_err(|error| GitError::io(format!("git not available: {error}")))?;
+        let output = wait_with_timeout(child, None, COMMAND_TIMEOUT)?;
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            Err(git_failure(&output))
         }
     }
 
@@ -1990,19 +2243,73 @@ impl GitRepo {
         command.args(args).stdin(Stdio::piped());
         let child = command
             .spawn()
-            .map_err(|error| GitError(format!("git not available: {error}")))?;
+            .map_err(|error| GitError::io(format!("git not available: {error}")))?;
         let output = wait_with_timeout(child, Some(input.to_string()), COMMAND_TIMEOUT)?;
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).to_string())
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            Err(GitError(if stderr.is_empty() {
-                "git command failed".to_string()
-            } else {
-                stderr
-            }))
+            Err(git_failure(&output))
         }
     }
+}
+
+/// One OS argument from raw repository bytes. POSIX passes the bytes through;
+/// Windows command lines are UTF-16, so the lossy form is the only option.
+fn os_argument(bytes: &[u8]) -> std::ffi::OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(bytes.to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        std::ffi::OsString::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+fn git_failure(output: &Output) -> GitError {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let message = if stderr.is_empty() {
+        if stdout.is_empty() {
+            "git command failed".to_string()
+        } else {
+            stdout
+        }
+    } else {
+        stderr
+    };
+    GitError::with_kind(classify_failure(output.status.code(), &message), message)
+}
+
+/// Map a failed Git invocation to a kind.
+///
+/// The exit status is used first: a process with no status (killed by a
+/// signal) is an I/O-level failure. Git uses status 128 for nearly every
+/// fatal error, so the remaining cases are resolved from its message, which
+/// is the only error channel Git offers.
+fn classify_failure(code: Option<i32>, message: &str) -> GitErrorKind {
+    if code.is_none() {
+        return GitErrorKind::Io;
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("permission denied")
+        || lower.contains("access is denied")
+        || lower.contains("operation not permitted")
+    {
+        return GitErrorKind::PermissionDenied;
+    }
+    if code == Some(128)
+        && (lower.contains("unknown revision")
+            || lower.contains("bad revision")
+            || lower.contains("invalid object name")
+            || lower.contains("not a valid object name")
+            || lower.contains("ambiguous argument")
+            || lower.contains("needed a single revision"))
+    {
+        return GitErrorKind::UnknownRevision;
+    }
+    GitErrorKind::Git
 }
 
 /// Parse `git diff` output into hunks bound to `path` and `staged`.
@@ -2025,15 +2332,14 @@ pub fn parse_hunks(path: &str, staged: bool, text: &str) -> Vec<GitHunk> {
                 new_lines,
                 body: String::new(),
             });
-        } else if let Some(hunk) = current.as_mut() {
-            if line.starts_with(' ')
+        } else if let Some(hunk) = current.as_mut()
+            && (line.starts_with(' ')
                 || line.starts_with('+')
                 || line.starts_with('-')
-                || line.starts_with('\\')
-            {
-                hunk.body.push_str(line);
-                hunk.body.push('\n');
-            }
+                || line.starts_with('\\'))
+        {
+            hunk.body.push_str(line);
+            hunk.body.push('\n');
         }
     }
     if let Some(hunk) = current {
@@ -2068,20 +2374,12 @@ fn parse_range(value: &str) -> (usize, usize) {
     }
 }
 
-/// Parse `git status --porcelain=v2 --branch` output. Shared by local and
-/// remote sessions so both panels behave identically.
+/// Parse the text `git status --porcelain=v2 --branch` output used by the SSH
+/// backend. Paths are workspace-relative because the command sets
+/// `status.relativePaths=true`; Git C-quotes unusual names, which the shared
+/// path codec decodes.
 pub fn parse_status(output: &str, root: PathBuf) -> GitStatus {
-    let mut status = GitStatus {
-        is_repo: true,
-        root,
-        branch: "detached".to_string(),
-        upstream: None,
-        ahead: 0,
-        behind: 0,
-        operation: GitOperation::None,
-        files: Vec::new(),
-        error: None,
-    };
+    let mut status = empty_status(root);
     for line in output.lines() {
         if let Some(rest) = line.strip_prefix("# branch.head ") {
             status.branch = rest.trim().to_string();
@@ -2105,50 +2403,39 @@ pub fn parse_status(output: &str, root: PathBuf) -> GitStatus {
             }
             continue;
         }
-        if line.starts_with("1 ") {
-            let fields: Vec<&str> = line.splitn(9, ' ').collect();
-            if fields.len() == 9 {
-                if let Some(file) = parse_file(fields[1], &unquote_status_path(fields[8]), None) {
-                    status.files.push(file);
-                }
+        if let Some(rest) = line.strip_prefix("1 ") {
+            let fields: Vec<&str> = rest.splitn(8, ' ').collect();
+            if fields.len() == 8
+                && let Some(file) = parse_file(fields[0], &status_text_path(fields[7]), None)
+            {
+                status.files.push(file);
             }
-        } else if line.starts_with("2 ") {
-            // A rename/copy record carries one more field than a normal entry
-            // (`<X><score>`, e.g. `R100`) before the tab-separated paths.
-            // Splitting into 9 used to fold that score into the path, which
-            // then never matched anything git could stage.
-            let fields: Vec<&str> = line.splitn(10, ' ').collect();
-            if fields.len() == 10 {
-                let (path, orig) = fields[9]
+        } else if let Some(rest) = line.strip_prefix("2 ") {
+            // `<X><score>` is its own field; the new and original paths are
+            // tab-separated after it.
+            let fields: Vec<&str> = rest.splitn(9, ' ').collect();
+            if fields.len() == 9 {
+                let (path, orig) = fields[8]
                     .split_once('\t')
-                    .map(|(path, orig)| (path, Some(orig.to_string())))
-                    .unwrap_or((fields[9], None));
+                    .map(|(path, orig)| (path, Some(orig)))
+                    .unwrap_or((fields[8], None));
                 if let Some(file) = parse_file(
-                    fields[1],
-                    &unquote_status_path(path),
-                    orig.as_deref().map(unquote_status_path),
+                    fields[0],
+                    &status_text_path(path),
+                    orig.map(status_text_path),
                 ) {
                     status.files.push(file);
                 }
             }
-        } else if line.starts_with("u ") {
-            let fields: Vec<&str> = line.splitn(11, ' ').collect();
-            if fields.len() == 11 {
-                if let Some(file) = parse_file("UU", &unquote_status_path(fields[10]), None) {
-                    status.files.push(file);
-                }
+        } else if let Some(rest) = line.strip_prefix("u ") {
+            let fields: Vec<&str> = rest.splitn(10, ' ').collect();
+            if fields.len() == 10
+                && let Some(file) = parse_file("UU", &status_text_path(fields[9]), None)
+            {
+                status.files.push(file);
             }
         } else if let Some(path) = line.strip_prefix("? ") {
-            status.files.push(GitFile {
-                path: unquote_status_path(path),
-                orig_path: None,
-                index: '?',
-                worktree: '?',
-                staged: false,
-                unstaged: true,
-                kind: "untracked".to_string(),
-                label: "U".to_string(),
-            });
+            status.files.push(untracked_file(status_text_path(path)));
         }
     }
     // A workspace below the repository root also sees changes above it; those
@@ -2156,30 +2443,212 @@ pub fn parse_status(output: &str, root: PathBuf) -> GitStatus {
     // must never reach `root.join(path)`.
     status
         .files
-        .retain(|file| is_workspace_relative(&file.path));
+        .retain(|file| is_workspace_relative_bytes(&decode_status_path(&file.path)));
     status
 }
 
-fn is_workspace_relative(path: &str) -> bool {
-    !path.is_empty()
-        && !Path::new(path).is_absolute()
-        && !path.split(['/', '\\']).any(|component| component == "..")
+/// Parse `git status --porcelain=v2 --branch -z` output.
+///
+/// With `-z`, Git reports paths relative to the repository root even for a
+/// subdirectory workspace. `prefix` is the workspace's repo-root-relative
+/// prefix (`git rev-parse --show-prefix`, ending in `/`), so entries outside
+/// the workspace are dropped and the rest become workspace-relative. Records
+/// are NUL-separated, and a rename/copy record is followed by its original
+/// path as a separate NUL-terminated record.
+pub fn parse_status_bytes(output: &[u8], root: PathBuf) -> GitStatus {
+    parse_status_bytes_with_prefix(output, root, b"")
 }
 
-/// `git status` quotes paths with C-style escapes when they contain
-/// non-ASCII bytes or control characters (the default `core.quotePath=true`).
-/// Staging the literal `"\344\270\255..."` string would fail with "pathspec
-/// did not match", so every path crossing this boundary is decoded first.
-fn unquote_status_path(path: &str) -> String {
-    if path.len() < 2 || !path.starts_with('"') || !path.ends_with('"') {
-        return path.to_string();
+pub fn parse_status_bytes_with_prefix(output: &[u8], root: PathBuf, prefix: &[u8]) -> GitStatus {
+    let mut status = empty_status(root);
+    let mut records: Vec<&[u8]> = output.split(|byte| *byte == 0).collect();
+    if records.last().is_some_and(|record| record.is_empty()) {
+        records.pop();
     }
+    let mut index = 0;
+    while index < records.len() {
+        let record = records[index];
+        index += 1;
+        if record.is_empty() {
+            continue;
+        }
+        if let Some(rest) = record.strip_prefix(b"# branch.head ") {
+            status.branch = utf8_lossy_trim(rest);
+            continue;
+        }
+        if let Some(rest) = record.strip_prefix(b"# branch.upstream ") {
+            let upstream = utf8_lossy_trim(rest);
+            if !upstream.is_empty() {
+                status.upstream = Some(upstream);
+            }
+            continue;
+        }
+        if let Some(rest) = record.strip_prefix(b"# branch.ab ") {
+            for token in String::from_utf8_lossy(rest).split_whitespace() {
+                if let Some(value) = token.strip_prefix('+') {
+                    status.ahead = value.parse().unwrap_or(0);
+                }
+                if let Some(value) = token.strip_prefix('-') {
+                    status.behind = value.parse().unwrap_or(0);
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = record.strip_prefix(b"1 ") {
+            let fields: Vec<&[u8]> = rest.splitn(8, |byte| *byte == b' ').collect();
+            if fields.len() == 8
+                && let Some(path) = workspace_path(fields[7], prefix)
+                && let Some(file) = parse_file_bytes(fields[0], path, None)
+            {
+                status.files.push(file);
+            }
+        } else if let Some(rest) = record.strip_prefix(b"2 ") {
+            // The rename/copy score (`R100`) is its own field; the new path is
+            // the last fixed field and the original path is the next record.
+            let fields: Vec<&[u8]> = rest.splitn(9, |byte| *byte == b' ').collect();
+            if fields.len() == 9 {
+                let orig = records
+                    .get(index)
+                    .copied()
+                    .and_then(|path| workspace_path(path, prefix));
+                if records.get(index).is_some() {
+                    index += 1;
+                }
+                if let Some(path) = workspace_path(fields[8], prefix)
+                    && let Some(file) = parse_file_bytes(fields[0], path, orig)
+                {
+                    status.files.push(file);
+                }
+            }
+        } else if let Some(rest) = record.strip_prefix(b"u ") {
+            let fields: Vec<&[u8]> = rest.splitn(10, |byte| *byte == b' ').collect();
+            if fields.len() == 10
+                && let Some(path) = workspace_path(fields[9], prefix)
+                && let Some(file) = parse_file_bytes(b"UU", path, None)
+            {
+                status.files.push(file);
+            }
+        } else if let Some(path) = record.strip_prefix(b"? ")
+            && let Some(path) = workspace_path(path, prefix)
+        {
+            status.files.push(untracked_file(status_path_string(path)));
+        }
+    }
+    status
+        .files
+        .retain(|file| is_workspace_relative_bytes(&decode_status_path(&file.path)));
+    status
+}
+
+fn empty_status(root: PathBuf) -> GitStatus {
+    GitStatus {
+        is_repo: true,
+        root,
+        branch: "detached".to_string(),
+        upstream: None,
+        ahead: 0,
+        behind: 0,
+        operation: GitOperation::None,
+        files: Vec::new(),
+        error: None,
+    }
+}
+
+fn untracked_file(path: String) -> GitFile {
+    GitFile {
+        path,
+        orig_path: None,
+        index: '?',
+        worktree: '?',
+        staged: false,
+        unstaged: true,
+        kind: "untracked".to_string(),
+        label: "U".to_string(),
+    }
+}
+
+/// The workspace-relative part of a repo-root-relative status path, or `None`
+/// when the entry belongs to another part of the repository.
+fn workspace_path<'a>(path: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    if prefix.is_empty() {
+        Some(path)
+    } else {
+        path.strip_prefix(prefix)
+    }
+}
+
+/// A workspace-relative path from the text porcelain form.
+fn status_text_path(path: &str) -> String {
+    status_path_string(&decode_status_path(path))
+}
+
+fn utf8_lossy_trim(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).trim().to_string()
+}
+
+fn is_workspace_relative_bytes(path: &[u8]) -> bool {
+    let drive_absolute = path.len() >= 2 && path[0].is_ascii_alphabetic() && path[1] == b':';
+    !path.is_empty()
+        && !path.starts_with(b"/")
+        && !path.starts_with(b"\\")
+        && !drive_absolute
+        && !path
+            .split(|byte| *byte == b'/' || *byte == b'\\')
+            .any(|component| component == b"..")
+}
+
+/// Render raw status path bytes as the `String` kept in [`GitFile::path`].
+///
+/// A valid UTF-8 name without control characters is kept exactly as it is, so
+/// ordinary paths look unchanged. Anything else (a name that is not UTF-8 on
+/// POSIX, a control character, or a leading quote) is C-quoted the way Git's
+/// default `core.quotePath` display does. The representation is reversible:
+/// [`decode_status_path`] recovers the exact bytes for every Git operation.
+fn status_path_string(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let needs_quote = text.starts_with('"') || text.chars().any(char::is_control);
+        if !needs_quote {
+            return text.to_string();
+        }
+    }
+    quote_status_path(bytes)
+}
+
+fn quote_status_path(bytes: &[u8]) -> String {
+    let mut quoted = String::from("\"");
+    for &byte in bytes {
+        match byte {
+            b'"' | b'\\' => {
+                quoted.push('\\');
+                quoted.push(byte as char);
+            }
+            0x07 => quoted.push_str("\\a"),
+            0x08 => quoted.push_str("\\b"),
+            0x09 => quoted.push_str("\\t"),
+            b'\n' => quoted.push_str("\\n"),
+            0x0b => quoted.push_str("\\v"),
+            0x0c => quoted.push_str("\\f"),
+            b'\r' => quoted.push_str("\\r"),
+            0x20..=0x7e => quoted.push(byte as char),
+            _ => quoted.push_str(&format!("\\{byte:03o}")),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// Recover the exact bytes from a [`GitFile::path`] representation.
+pub fn decode_status_path(path: &str) -> Vec<u8> {
     let bytes = path.as_bytes();
+    if bytes.len() < 2 || !bytes.starts_with(b"\"") || !bytes.ends_with(b"\"") {
+        return bytes.to_vec();
+    }
+    let end = bytes.len() - 1;
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 1;
-    while index + 1 < bytes.len() {
+    while index < end {
         let byte = bytes[index];
-        if byte == b'\\' && index + 2 < bytes.len() {
+        if byte == b'\\' && index + 1 < end {
             index += 1;
             match bytes[index] {
                 b'\\' => out.push(b'\\'),
@@ -2194,9 +2663,7 @@ fn unquote_status_path(path: &str) -> String {
                 b'0'..=b'7' => {
                     let mut value = (bytes[index] - b'0') as u32;
                     let mut digits = 1;
-                    while digits < 3
-                        && index + 2 < bytes.len()
-                        && (b'0'..=b'7').contains(&bytes[index + 1])
+                    while digits < 3 && index + 1 < end && (b'0'..=b'7').contains(&bytes[index + 1])
                     {
                         index += 1;
                         value = value * 8 + (bytes[index] - b'0') as u32;
@@ -2214,7 +2681,7 @@ fn unquote_status_path(path: &str) -> String {
         }
         index += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 pub fn parse_branches(output: &str) -> Vec<String> {
@@ -2295,7 +2762,7 @@ pub fn parse_stash_list(output: &str) -> Vec<GitStash> {
 }
 
 fn check_branch_name(branch: &str) -> Result<(), GitError> {
-    cob_gitcmd::check_branch(branch).map_err(|error| GitError(error.to_string()))
+    cob_gitcmd::check_branch(branch).map_err(|error| GitError::new(error.to_string()))
 }
 
 pub fn parse_log(output: &str) -> Vec<GitCommit> {
@@ -2311,6 +2778,15 @@ pub fn parse_log(output: &str) -> Vec<GitCommit> {
             })
         })
         .collect()
+}
+
+fn parse_file_bytes(xy: &[u8], path: &[u8], orig_path: Option<&[u8]>) -> Option<GitFile> {
+    let xy = std::str::from_utf8(xy).ok()?;
+    parse_file(
+        xy,
+        &status_path_string(path),
+        orig_path.map(status_path_string),
+    )
 }
 
 fn parse_file(xy: &str, path: &str, orig_path: Option<String>) -> Option<GitFile> {
@@ -2362,9 +2838,9 @@ fn parse_file(xy: &str, path: &str, orig_path: Option<String>) -> Option<GitFile
     })
 }
 
-/// Split a path list into batches that each fit one command line. Order is
-/// preserved, and an empty list yields no batches.
-fn arg_batches(paths: &[String]) -> Vec<&[String]> {
+/// Split a raw path list into batches that each fit one command line. Order
+/// is preserved, and an empty list yields no batches.
+fn arg_batches_bytes(paths: &[Vec<u8>]) -> Vec<&[Vec<u8>]> {
     let mut batches = Vec::new();
     let mut start = 0;
     let mut used = 0;
@@ -2384,10 +2860,82 @@ fn arg_batches(paths: &[String]) -> Vec<&[String]> {
     batches
 }
 
-fn check_rel(path: &str) -> Result<(), GitError> {
+fn check_rel_bytes(path: &[u8]) -> Result<(), GitError> {
     // One authority with the remote backend; Windows rejects drive paths and
     // alternate data streams, POSIX keeps `:` and `\` as legal file bytes.
-    cob_gitcmd::check_path(path, PathPlatform::host()).map_err(|error| GitError(error.to_string()))
+    cob_gitcmd::check_path_bytes(path, PathPlatform::host())
+        .map_err(|error| GitError::new(error.to_string()))
+}
+
+/// A filesystem path from raw repository bytes. POSIX keeps the bytes;
+/// Windows joins through the lossy text form because its paths are UTF-16.
+fn os_path(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+/// Old/new modes from the first record of `git diff --raw -z` output.
+/// Mode `0` means the side is absent, reported as `None`.
+fn parse_raw_modes(output: &[u8]) -> (Option<u32>, Option<u32>) {
+    let Some(record) = output.split(|byte| *byte == 0).next() else {
+        return (None, None);
+    };
+    let Some(rest) = record.strip_prefix(b":") else {
+        return (None, None);
+    };
+    let mut fields = rest.split(|byte| *byte == b' ');
+    let old = fields
+        .next()
+        .and_then(parse_git_mode)
+        .filter(|mode| *mode != 0);
+    let new = fields
+        .next()
+        .and_then(parse_git_mode)
+        .filter(|mode| *mode != 0);
+    (old, new)
+}
+
+fn parse_git_mode(bytes: &[u8]) -> Option<u32> {
+    u32::from_str_radix(std::str::from_utf8(bytes).ok()?, 8).ok()
+}
+
+fn worktree_read_error(path: &[u8], error: std::io::Error) -> GitError {
+    let message = format!("cannot read {}: {error}", String::from_utf8_lossy(path));
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        GitError::permission_denied(message)
+    } else {
+        GitError::io(message)
+    }
+}
+
+/// Whether a failed `git show <spec>` means the requested side is absent.
+///
+/// An unknown revision is treated as absent because `file_diff` only ever
+/// asks for the fixed `HEAD` revision: on a branch without a commit there is
+/// no old side. Permission errors are never reported as missing. Git shares
+/// exit status 128 for every fatal error and has no structured "path absent
+/// from index/tree" signal, so the remaining cases use a narrow text
+/// fallback, documented here and used only after the typed kinds are ruled
+/// out.
+fn blob_side_missing(error: &GitError) -> bool {
+    match error.kind() {
+        GitErrorKind::PermissionDenied => false,
+        GitErrorKind::UnknownRevision => true,
+        GitErrorKind::Git => {
+            error.message().contains("does not exist")
+                || error.message().contains("exists on disk, but not in")
+                || error.message().contains("not in the working tree")
+        }
+        GitErrorKind::NotInIndex => true,
+        GitErrorKind::Io => false,
+    }
 }
 
 #[cfg(test)]
@@ -2576,19 +3124,26 @@ mod tests {
     }
 
     #[test]
-    fn status_unquotes_non_ascii_paths() {
-        let status = parse_status(
-            "? \"\\344\\270\\255\\346\\226\\207.txt\"\n",
-            std::path::PathBuf::from("."),
-        );
+    fn status_keeps_utf8_paths_and_escapes_invalid_ones() {
+        // `-z` records are NUL-terminated and carry the path bytes directly.
+        let status = parse_status_bytes("? 中文.txt\0".as_bytes(), std::path::PathBuf::from("."));
         assert_eq!(status.files.len(), 1);
         assert_eq!(status.files[0].path, "中文.txt");
+        assert_eq!(status.files[0].path_bytes(), "中文.txt".as_bytes());
+
+        let raw = b"? bad-\xff-name\0";
+        let status = parse_status_bytes(raw, std::path::PathBuf::from("."));
+        assert_eq!(status.files.len(), 1);
+        // The UI string is valid UTF-8 and shows the escape, not U+FFFD.
+        assert_eq!(status.files[0].path, "\"bad-\\377-name\"");
+        assert!(!status.files[0].path.contains('\u{fffd}'));
+        // Git operations recover the exact bytes.
+        assert_eq!(status.files[0].path_bytes(), b"bad-\xff-name");
     }
 
     #[test]
     fn porcelain_v2_rename_keeps_both_paths() {
-        // `<X><score>` is its own field before the tab-separated paths; folding
-        // it into the path made the entry impossible to stage.
+        // `<X><score>` is its own field before the tab-separated paths.
         let status = parse_status(
             "2 R. N... 100644 100644 100644 aaaa bbbb R100 new name.txt\told name.txt\n",
             std::path::PathBuf::from("."),
@@ -2599,11 +3154,35 @@ mod tests {
     }
 
     #[test]
+    fn porcelain_v2_rename_keeps_both_paths_in_the_raw_status() {
+        // In the `-z` form the original path is the next NUL-terminated record.
+        let status = parse_status_bytes(
+            b"2 R. N... 100644 100644 100644 aaaa bbbb R100 new name.txt\0old name.txt\0",
+            std::path::PathBuf::from("."),
+        );
+        assert_eq!(status.files.len(), 1);
+        assert_eq!(status.files[0].path, "new name.txt");
+        assert_eq!(status.files[0].orig_path.as_deref(), Some("old name.txt"));
+    }
+
+    #[test]
+    fn a_workspace_prefix_is_stripped_from_raw_status_paths() {
+        let status = parse_status_bytes_with_prefix(
+            b"1 .M N... 100644 100644 100644 aaaa bbbb crates/pkg/a.txt\0\
+              1 .M N... 100644 100644 100644 aaaa bbbb root.txt\0",
+            std::path::PathBuf::from("/repo/crates/pkg"),
+            b"crates/pkg/",
+        );
+        assert_eq!(status.files.len(), 1);
+        assert_eq!(status.files[0].path, "a.txt");
+    }
+
+    #[test]
     fn arg_batches_keeps_each_batch_within_one_command_line() {
-        let paths: Vec<String> = (0..10)
-            .map(|index| format!("{index}-{}", "x".repeat(5_000)))
+        let paths: Vec<Vec<u8>> = (0..10)
+            .map(|index| format!("{index}-{}", "x".repeat(5_000)).into_bytes())
             .collect();
-        let batches = arg_batches(&paths);
+        let batches = arg_batches_bytes(&paths);
         assert!(batches.len() >= 3, "the list must be split");
         assert_eq!(
             batches.iter().map(|batch| batch.len()).sum::<usize>(),
@@ -2814,19 +3393,19 @@ mod tests {
 
     #[test]
     fn rejects_unsafe_paths() {
-        assert!(check_rel("../x").is_err());
-        assert!(check_rel("-rf").is_err());
-        assert!(check_rel("/etc/passwd").is_err());
-        assert!(check_rel("src/main.rs").is_ok());
+        assert!(check_rel_bytes(b"../x").is_err());
+        assert!(check_rel_bytes(b"-rf").is_err());
+        assert!(check_rel_bytes(b"/etc/passwd").is_err());
+        assert!(check_rel_bytes(b"src/main.rs").is_ok());
         #[cfg(windows)]
         {
             // Drive-absolute paths replace the root in `Path::join`, and a
             // colon also opens an NTFS alternate data stream.
-            assert!(check_rel("C:/Windows/win.ini").is_err());
-            assert!(check_rel("C:\\Windows\\win.ini").is_err());
-            assert!(check_rel("file.txt:stream").is_err());
+            assert!(check_rel_bytes(b"C:/Windows/win.ini").is_err());
+            assert!(check_rel_bytes(b"C:\\Windows\\win.ini").is_err());
+            assert!(check_rel_bytes(b"file.txt:stream").is_err());
             // Backslash is a path separator only on Windows.
-            assert!(check_rel("a\\..\\b").is_err());
+            assert!(check_rel_bytes(b"a\\..\\b").is_err());
         }
     }
 
@@ -2856,8 +3435,8 @@ mod tests {
         };
         if linked {
             assert!(matches!(
-                repo.read_worktree("escape.txt"),
-                Err(GitError(message)) if message.contains("unsafe git path")
+                repo.read_worktree(b"escape.txt"),
+                Err(error) if error.message().contains("unsafe git path")
             ));
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -3597,7 +4176,10 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "one\nthree\n").unwrap();
         repo.stage(&["a.txt".to_string()]).unwrap();
         let error = repo.revert_index_hunk(&diff, 0).unwrap_err();
-        assert!(error.0.contains("staged content changed"), "{error}");
+        assert!(
+            error.message().contains("staged content changed"),
+            "{error}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3679,6 +4261,151 @@ mod tests {
         // Applying the same patch forward restores the staged change.
         repo.apply_index_patch(&patch).unwrap();
         assert!(repo.run(&["show", ":a.txt"]).unwrap().contains("TWO"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unknown_revision_is_classified_from_the_failure() {
+        let Some((dir, repo)) = temp_repo("unknown-revision") else {
+            return;
+        };
+        let error = repo.show("deadbeef").unwrap_err();
+        assert_eq!(error.kind(), GitErrorKind::UnknownRevision, "{error}");
+        assert_eq!(error.to_string(), error.message());
+
+        // A path absent from a known tree stays a missing side, not an
+        // unknown revision.
+        assert!(matches!(
+            repo.read_blob(None, b"missing.txt"),
+            Ok(RawSide::Missing)
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_permission_denied_blob_read_is_not_reported_as_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some((dir, repo)) = temp_repo("permission") else {
+            return;
+        };
+        let path = dir.join("secret.txt");
+        std::fs::write(&path, b"secret\n").unwrap();
+        repo.stage(&["secret.txt".to_string()]).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o000);
+        std::fs::set_permissions(&path, permissions).unwrap();
+
+        // Root can read anything; the permission failure cannot be produced.
+        if std::fs::File::open(&path).is_ok() {
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+
+        let error = repo.read_worktree(b"secret.txt").unwrap_err();
+        assert_eq!(error.kind(), GitErrorKind::PermissionDenied, "{error}");
+        // A permission failure must surface through the diff path instead of
+        // turning into "the file is absent".
+        let error = repo.file_diff("secret.txt", None, false).unwrap_err();
+        assert_eq!(error.kind(), GitErrorKind::PermissionDenied, "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_new_executable_file_gets_its_real_mode() {
+        let Some((dir, repo)) = temp_repo("exec-mode") else {
+            return;
+        };
+        std::fs::write(dir.join("tool.sh"), b"#!/bin/sh\necho hi\n").unwrap();
+        // `update-index --chmod=+x` sets the index bit explicitly, so this
+        // works on Windows too (core.filemode is not involved).
+        assert!(repo.run(&["add", "tool.sh"]).is_ok());
+        assert!(repo.run(&["update-index", "--chmod=+x", "tool.sh"]).is_ok());
+
+        let diff = repo.file_diff("tool.sh", None, true).unwrap();
+        assert!(!diff.old_exists);
+        assert_eq!(diff.new_mode, Some(0o100755));
+        let patch = diff.patch_for_hunk(0).unwrap();
+        assert!(patch.contains("new file mode 100755"), "{patch}");
+
+        // `git apply` accepts the emitted header and removes the new entry.
+        repo.revert_index_hunk(&diff, 0).unwrap();
+        assert!(repo.run(&["diff", "--cached", "--quiet"]).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_mode_change_is_carried_into_the_patch() {
+        let Some((dir, repo)) = temp_repo("mode-change") else {
+            return;
+        };
+        std::fs::write(dir.join("tool.sh"), b"one\n").unwrap();
+        assert!(repo.run(&["add", "tool.sh"]).is_ok());
+        assert!(repo.run(&["update-index", "--chmod=+x", "tool.sh"]).is_ok());
+        repo.commit("executable").unwrap();
+
+        std::fs::write(dir.join("tool.sh"), b"two\n").unwrap();
+        assert!(repo.run(&["add", "tool.sh"]).is_ok());
+        assert!(repo.run(&["update-index", "--chmod=-x", "tool.sh"]).is_ok());
+
+        let diff = repo.file_diff("tool.sh", None, true).unwrap();
+        assert_eq!(diff.old_mode, Some(0o100755));
+        assert_eq!(diff.new_mode, Some(0o100644));
+        let patch = diff.patch_for_hunk(0).unwrap();
+        assert!(
+            patch.contains("old mode 100755\nnew mode 100644"),
+            "{patch}"
+        );
+
+        // Reverse-applying must undo both the content and the mode change.
+        repo.revert_index_hunk(&diff, 0).unwrap();
+        assert!(repo.run(&["diff", "--cached", "--quiet"]).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_path_is_staged_and_read_back_exactly() {
+        use std::os::unix::ffi::OsStrExt;
+        let Some((dir, repo)) = temp_repo("raw-path") else {
+            return;
+        };
+        let name: &[u8] = b"bad-\xff-name";
+        let path = dir.join(std::ffi::OsStr::from_bytes(name));
+        std::fs::write(&path, b"hello\n").unwrap();
+
+        let status = repo.status().unwrap();
+        let file = status
+            .files
+            .iter()
+            .find(|file| file.path_bytes().as_slice() == name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "status lost the raw path; saw {:?}",
+                    status
+                        .files
+                        .iter()
+                        .map(|file| &file.path)
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert!(!file.path.contains('\u{fffd}'));
+
+        // The public String API decodes the escaped form back to the exact
+        // bytes, so staging works without an app-layer change.
+        repo.stage(std::slice::from_ref(&file.path)).unwrap();
+        let status = repo.status().unwrap();
+        let staged = status
+            .files
+            .iter()
+            .find(|file| file.path_bytes().as_slice() == name)
+            .expect("the staged entry must keep its raw path");
+        assert!(staged.staged);
+
+        // Reading the index side of the diff also uses the exact bytes.
+        let diff = repo.file_diff(&file.path, None, true).unwrap();
+        assert!(!diff.binary);
+        assert_eq!(diff.new_lines, vec!["hello".to_string()]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
