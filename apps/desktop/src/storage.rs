@@ -181,6 +181,15 @@ pub(crate) fn layouts(state_path: &Path) -> PathBuf {
     sibling(state_path, LAYOUTS_FILE)
 }
 
+/// `<state_dir>/themes/`: user theme files live beside the settings they are
+/// selected in.
+pub(crate) fn themes_dir(state_path: &Path) -> PathBuf {
+    state_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("themes")
+}
+
 pub(crate) fn workspace_state(state_path: &Path) -> PathBuf {
     sibling(state_path, WORKSPACE_STATE_FILE)
 }

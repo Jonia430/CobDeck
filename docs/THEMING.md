@@ -1,6 +1,6 @@
 # 主题系统设计与待办
 
-更新于 2026-11-06。目标：把**显示层**从**内核**里彻底剥离，让主题成为可外部编辑、可热加载的显示数据；让同类组件只有一份交互实现；改主题/改外观只改显示效果，不改终端/会话/行模型/文件/Git 的任何行为。
+更新于 2026-11-07。目标：把**显示层**从**内核**里彻底剥离，让主题成为可外部编辑、可热加载的显示数据；让同类组件只有一份交互实现；改主题/改外观只改显示效果，不改终端/会话/行模型/文件/Git 的任何行为。
 
 相关：[ARCHITECTURE.md](ARCHITECTURE.md)（会话数据流与 `SetPalette` 契约）、[CODE-REVIEW-2026-11-01.md](CODE-REVIEW-2026-11-01.md)（P0-17 主题调色板到不了终端单元格的修复记录）。
 
@@ -290,23 +290,26 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 ### P0 边界固化（0.5 天，无行为变化）
 
-- [ ] **P0-1** 新增 `scripts/check-layers.ps1`：`cargo metadata` + `ConvertFrom-Json`，断言 `cob-term` / `cob-session` / `cob-ssh` / `cob-git` 的依赖闭包不含 `cob-theme` 与 `gpui`；在 `scripts/test.ps1` 末尾调用（增量 < 1s）。
-- [ ] **P0-2** `apps/desktop` 新增单测 `no_colour_literals_outside_theme`：用 `CARGO_MANIFEST_DIR` 遍历 `src`，断言 `rgb(0x` / `hsla(` 只允许出现在 `theme.rs`、`ui/terminal.rs`（`Rgb→Hsla` 转换）与 `markdown.rs`/`find.rs` 的 `rgba()` 包装里。允许清单写在测试内并注明原因。
-- [ ] **P0-3** 更新 [ARCHITECTURE.md](ARCHITECTURE.md) 第 58 行附近，补一句“主题是显示数据，内核只认 `Palette`；扩展见 THEMING.md”。
-- [ ] **P0-4** 本文档合入，README / CLAUDE.md 的文档索引加链接。
+- [x] **P0-1** 新增 `scripts/check-layers.ps1`：`cargo metadata` + `ConvertFrom-Json`，断言 `cob-term` / `cob-session` / `cob-ssh` / `cob-git` 的依赖闭包不含 `cob-theme` 与 `gpui`；在 `scripts/test.ps1` 末尾调用（增量 < 1s）。2026-11-07 完成并实测通过。
+- [x] **P0-2** `apps/desktop` 新增单测 `no_colour_literals_outside_theme`：用 `CARGO_MANIFEST_DIR` 遍历 `src`，断言颜色字面量只允许出现在 `theme.rs`。当前代码里颜色字面量是裸十六进制（6/8 位），不是 `rgb(0x` / `hsla(`；测试按实际写法匹配，允许清单写在测试内并注明原因。2026-11-07 完成。
+- [x] **P0-3** 更新 [ARCHITECTURE.md](ARCHITECTURE.md) 第 58 行附近，补一句“主题是显示数据，内核只认 `Palette`；扩展见 THEMING.md”。该句已存在，2026-11-07 核对。
+- [x] **P0-4** 本文档合入，README / CLAUDE.md 的文档索引加链接。README 与 CLAUDE.md 已链接，2026-11-07 核对。
 
 **验收**：`cargo test --workspace` 绿；`scripts/check-layers.ps1` 通过；故意在 `cob-term` 加 `cob-theme` 依赖时脚本失败。
 
 ### P1 主题包与运行时加载（2–3 天）
 
 - [ ] **P1-1** 新建 `crates/cob-theme`：依赖 `cob-term`、`serde`、`toml`、`thiserror` + workspace 的 `log`；`lib.rs` 暴露 `ThemeDoc` / `Theme` / `ThemeSnapshot` / `ThemeId` / `load_dir` / `builtins`。workspace `Cargo.toml` 加成员与 `toml = "0.8"`。
-- [ ] **P1-2** 把 [theme.rs](../apps/desktop/src/theme.rs) 的 `ThemeSpec`、`palette()` 派生、`mix`、light/dark 规则搬进 `cob-theme`（`resolve.rs` / `derive.rs`），带原样单测。
-- [ ] **P1-3** 14 个内置主题写成 `crates/cob-theme/build/themes/*.toml`（或 `apps/desktop/resources/themes/`，二选一并在文档固定），`builtins()` 用 `include_str!` 注册；`CATALOG` 由 `builtins()` 生成，设置页视觉不变。
-- [ ] **P1-4** 用户目录加载：`<config>/cobdeck/themes/*.toml`，`load_all() -> LoadedThemes { themes, errors }`；跳过非 `.toml`、隐藏文件；单文件失败不影响其他。
+  - 2026-11-07 进度：crate 已建并加入 workspace，`Theme` / `Scheme` / `ThemeSpec` / `UiPalette` / `CATALOG` / 派生规则已迁入，单测随迁通过；`ThemeDoc` / `ThemeId` / `ThemeData` / `load_dir` / `load_all` / `builtins` 已实现，`toml` 已接入。`ThemeSnapshot` 留待 P2。`UiPalette.overlay` 改为 RGB `u32`，由渲染层加 alpha，避免 crate 依赖 `gpui`。
+- [x] **P1-2** 把 [theme.rs](../apps/desktop/src/theme.rs) 的 `ThemeSpec`、`palette()` 派生、`mix`、light/dark 规则搬进 `cob-theme`（`resolve.rs` / `derive.rs`），带原样单测。2026-11-07 完成（派生入口为 `derive_palette(PaletteInputs)`，TOML 与内置目录共用同一函数）；`theme.rs` 只保留进程级 `ActiveTheme`、GPUI `Rgba` 转换与访问器。
+- [x] **P1-3** 14 个内置主题写成 `crates/cob-theme/themes/*.toml`，`builtins()` 用 `include_str!` 注册。2026-11-07 完成；`builtin_toml_matches_the_rust_catalogue` 逐字段断言 TOML 解析结果与现有 Rust `CATALOG` 调色板完全相等，视觉不变。（`CATALOG` 本身尚未切换为 `builtins()`，随 P1-6/P2 迁移。）
+- [x] **P1-4** 用户目录加载：`<config>/cobdeck/themes/*.toml`，`load_all() -> LoadedThemes { themes, errors, warnings }`；跳过非 `.toml`、隐藏文件；单文件失败不影响其他；支持 `extends`（内置或同目录用户主题）与循环检测。2026-11-07 完成。
 - [ ] **P1-5** `theme.rs` 变薄适配层：`set_theme(ThemeId)`、`spec()` 兼容 shim、`CATALOG` 由内置生成。
-- [ ] **P1-6** `cob-config`：`AppSettings.theme: ThemeId`，serde 兼容旧 key，未知 key 保留；`deserialize_theme` 删除或改为 `ThemeId` 解析。
+- [x] **P1-6** `cob-config`：`AppSettings.theme: ThemeId`，serde 兼容旧 key，未知 key 保留；`deserialize_theme` 删除或改为 `ThemeId` 解析。2026-11-07 完成：`ThemeId` 自带 serde（`hive-deck` / `hive` 映射到默认主题），未知 key 原样保留；`deserialize_theme` 已删除，`cob-config` 单测覆盖旧 key、未知 key 与主题往返。
 - [ ] **P1-7** 设置页：主题列表分内置/用户、Reload themes、Open themes folder、错误 banner。
+  - 2026-11-07 进度：列表已改为读取 `theme::catalog()`（内置 + `<config>/cobdeck/themes/*.toml`），选择保存 `ThemeId`；新增 **Reload themes** 按钮与错误/告警 banner（只显示计数）。内置/用户分组、Open themes folder 与可展开错误明细未做。
 - [ ] **P1-8** 单测：内置 14 个 TOML 全部解析且 `resolve` 成功；`extends` 继承与循环检测；`ansi` 长度校验；未知字段只告警；坏文件隔离；旧 `settings.json`（`"theme":"tokyo-night"`）仍解析为同一主题；用户主题 key 冲突被拒绝。
+  - 2026-11-07 进度：全部完成。`cob-theme` 覆盖内置解析、extends/循环、ANSI 长度、未知字段告警、坏文件隔离、颜色校验与 `ThemeId` 往返；`cob-config` 覆盖旧 `settings.json` key、未知 key 保留与主题往返。用户主题 id 统一为 `file:<stem>`，与内置 key 不可能冲突，因此“用户 key 冲突”由 id 规则结构性排除。
 
 **验收**：`cargo test -p cob-theme` + workspace 绿；手动放一个自定义主题 → 设置页出现 → 切换后 UI 与终端同时变色 → 改文件点 Reload 生效 → 写坏一个字段只影响该主题且 banner 报错。
 

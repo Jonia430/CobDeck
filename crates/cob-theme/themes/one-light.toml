@@ -1,0 +1,24 @@
+schema = 1
+
+[meta]
+key = "one-light"
+name = "One Light"
+scheme = "light"
+
+[foundation]
+bg = "#fafafa"
+panel = "#f0f0f1"
+panel_alt = "#e5e5e6"
+surface = "#dcdcdc"
+border = "#c9c9c9"
+text = "#383a42"
+muted = "#696c77"
+
+[semantic]
+accent = "#4078f2"
+danger = "#e45649"
+warn = "#c18401"
+info = "#0184bc"
+
+[terminal]
+ansi = ["#2a2c32", "#e45649", "#50a14f", "#c18401", "#4078f2", "#a626a4", "#0997b3", "#7c7d82", "#8d9098", "#b04e47", "#49824b", "#986e15", "#3e65bd", "#852c87", "#177b91", "#383a42"]

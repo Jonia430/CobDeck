@@ -1,0 +1,24 @@
+schema = 1
+
+[meta]
+key = "rose-pine"
+name = "Rosé Pine"
+scheme = "dark"
+
+[foundation]
+bg = "#191724"
+panel = "#1f1d2e"
+panel_alt = "#26233a"
+surface = "#2a273f"
+border = "#403d52"
+text = "#e0def4"
+muted = "#908caa"
+
+[semantic]
+accent = "#c4a7e7"
+danger = "#eb6f92"
+warn = "#f6c177"
+info = "#9ccfd8"
+
+[terminal]
+ansi = ["#393745", "#eb6f92", "#31748f", "#f6c177", "#9ccfd8", "#c4a7e7", "#ebbcba", "#b4b2c6", "#66637b", "#e890af", "#6694ad", "#efca9d", "#b0d4e0", "#ccb8eb", "#e8c6cb", "#e0def4"]

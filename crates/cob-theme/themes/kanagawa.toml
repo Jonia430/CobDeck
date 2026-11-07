@@ -1,0 +1,24 @@
+schema = 1
+
+[meta]
+key = "kanagawa"
+name = "Kanagawa"
+scheme = "dark"
+
+[foundation]
+bg = "#16161d"
+panel = "#1f1f28"
+panel_alt = "#2a2a37"
+surface = "#363646"
+border = "#54546d"
+text = "#dcd7ba"
+muted = "#727169"
+
+[semantic]
+accent = "#7e9cd8"
+danger = "#e46876"
+warn = "#e6c384"
+info = "#7fb4ca"
+
+[terminal]
+ansi = ["#363536", "#e46876", "#98bb6c", "#e6c384", "#7e9cd8", "#957fb8", "#7fb4ca", "#b0ad97", "#52514e", "#e2898a", "#acc383", "#e3c994", "#9aaecf", "#aa99b9", "#9bbfc5", "#dcd7ba"]

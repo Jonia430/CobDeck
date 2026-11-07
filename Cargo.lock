@@ -1095,8 +1095,8 @@ name = "cob-config"
 version = "0.1.0"
 dependencies = [
  "cob-agent",
- "cob-brand",
  "cob-persist",
+ "cob-theme",
  "log",
  "serde",
  "serde_json",
@@ -1247,6 +1247,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cob-theme"
+version = "0.1.0"
+dependencies = [
+ "cob-brand",
+ "cob-term",
+ "serde",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "cob-workspace"
 version = "0.1.0"
 dependencies = [
@@ -1278,6 +1288,7 @@ dependencies = [
  "cob-session",
  "cob-ssh",
  "cob-term",
+ "cob-theme",
  "cob-workspace",
  "dirs 6.0.0",
  "embed-resource",

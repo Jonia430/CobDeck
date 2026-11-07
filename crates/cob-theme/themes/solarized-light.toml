@@ -1,0 +1,24 @@
+schema = 1
+
+[meta]
+key = "solarized-light"
+name = "Solarized Light"
+scheme = "light"
+
+[foundation]
+bg = "#fdf6e3"
+panel = "#eee8d5"
+panel_alt = "#e6dfc8"
+surface = "#ddd6c1"
+border = "#cfc8b1"
+text = "#657b83"
+muted = "#839496"
+
+[semantic]
+accent = "#2aa198"
+danger = "#dc322f"
+warn = "#b58900"
+info = "#268bd2"
+
+[terminal]
+ansi = ["#4c5c62", "#dc322f", "#859900", "#b58900", "#268bd2", "#6c71c4", "#2aa198", "#9aa6a5", "#a2ada9", "#b84848", "#7b9027", "#9d8527", "#3986ba", "#6a74b1", "#3c9692", "#657b83"]

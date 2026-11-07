@@ -1,0 +1,24 @@
+schema = 1
+
+[meta]
+key = "gruvbox-dark"
+name = "Gruvbox Dark"
+scheme = "dark"
+
+[foundation]
+bg = "#1d2021"
+panel = "#282828"
+panel_alt = "#32302f"
+surface = "#3c3836"
+border = "#504945"
+text = "#ebdbb2"
+muted = "#a89984"
+
+[semantic]
+accent = "#b8bb26"
+danger = "#fb4934"
+warn = "#fabd2f"
+info = "#83a598"
+
+[terminal]
+ansi = ["#3e3e38", "#fb4934", "#b8bb26", "#fabd2f", "#83a598", "#d3869b", "#8ec07c", "#beb292", "#776f61", "#f6755a", "#c7c550", "#f6c656", "#a2b5a0", "#daa0a2", "#aac88c", "#ebdbb2"]

@@ -14,7 +14,7 @@
 >
 > **2026-11-06 S7 完成**：SFTP 拖拽上传/下载已实现（Windows 优先）：拖入落到悬停目录、同名覆盖/跳过确认、流式进度与取消、拖出经本地暂存后交给 Windows 拖放；实现与测试见“已完成：SFTP 拖拽上传/下载”。
 >
-> **2026-11-07 S7 撤销（产品决定）**：拖拽上传/下载、`TRANSFERS` 传输条、`drag_out.rs`、`transfer.rs`、`app/transfers.rs` 与 `ExternalPaths` 拖入路径全部移除；Windows 资源管理器不接受第三方虚拟文件组，而预暂存方案无法用于大文件，继续投入只会增加复杂度。保留 FILES 右键 **Download file…**（流式、无大小上限）以及应用内拖拽（终端路径插入、树内移动/复制）。下方 S7 与 2026-11-07 两节仅作历史记录。
+> **2026-11-07 S7 撤销（产品决定）**：拖拽上传/下载、`TRANSFERS` 传输条、`drag_out.rs`、`transfer.rs`、`app/transfers.rs` 与 `ExternalPaths` 拖入路径全部移除；Windows 资源管理器不接受第三方虚拟文件组，而预暂存方案无法用于大文件，继续投入只会增加复杂度。**右键 Download 也在同日移除**（改用另存为对话框后仍出现崩溃/权限问题，决定不再提供任何用户级传输入口）。保留 SFTP 浏览/编辑保存与 Git/搜索，以及应用内拖拽（终端路径插入、树内移动/复制）。下方 S7 与 2026-11-07 两节仅作历史记录。
 >
 > **2026-11-07 代码评审收口**：`CODE-REVIEW-2026-11-01.md` §9.7 的剩余 P1 已全部处理并提交（逐条落地、测试与接受理由见该文档 §9.22）。当前代码侧不再有评审遗留；剩余工作只有需外部环境/独立排期的四类：真实 Agent UI（其余 5 个 CLI 未安装）、真实 BusyBox/容器主机、干净 VM 兼容性与安装包、THEMING 外观系统（独立计划，见 `docs/THEMING.md`）。
 
@@ -376,7 +376,7 @@
 - [ ] 远程窗口 GUI 冒烟：FILES 粘贴/上传、SEARCH 替换、编辑器保存（服务层与 e2e 已通过）。
 
 **独立计划**
-- [ ] `docs/THEMING.md` P0–P7：主题扩展、`cob-theme`、`ThemeSnapshot`、`ui/kit`、动效与文档（54 个未完成条目，尚未开始）。
+- [ ] `docs/THEMING.md` P0–P7：主题扩展、`cob-theme`、`ThemeSnapshot`、`ui/kit`、动效与文档（46 个未完成条目）。2026-11-07：P0 完成；P1 基本完成（`cob-theme` crate、TOML 内置主题、用户目录/extends、`ThemeId` 进入 settings、设置页选择与重载）；下一阶段是 P2 `ThemeSnapshot` 与 P3 行模型去色。
 
 **已接受的限制（不再作为待办跟踪）**
 - 远程删除永久、无回收站；SSH 窗口暂不支持 stash 界面。

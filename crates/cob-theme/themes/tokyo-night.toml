@@ -1,0 +1,24 @@
+schema = 1
+
+[meta]
+key = "tokyo-night"
+name = "Tokyo Night"
+scheme = "dark"
+
+[foundation]
+bg = "#16161e"
+panel = "#1a1b26"
+panel_alt = "#1f2335"
+surface = "#24283b"
+border = "#2f3549"
+text = "#c0caf5"
+muted = "#737aa2"
+
+[semantic]
+accent = "#7aa2f7"
+danger = "#f7768e"
+warn = "#e0af68"
+info = "#7dcfff"
+
+[terminal]
+ansi = ["#313340", "#f7768e", "#9ece6a", "#e0af68", "#7aa2f7", "#bb9af7", "#7dcfff", "#9ba2c6", "#525774", "#e78fad", "#a8cd94", "#d6b792", "#8faef6", "#bda8f6", "#91cefc", "#c0caf5"]

@@ -332,7 +332,7 @@ impl CobDeckApp {
         self.settings_tab = SettingsTab::General;
         self.theme_menu_open = false;
         self.prompt_menu_open = false;
-        theme::set_theme(self.settings.theme);
+        theme::set_theme_id(&self.settings.theme);
         cx.notify();
     }
 
@@ -343,10 +343,10 @@ impl CobDeckApp {
         cx.notify();
     }
 
-    pub(super) fn select_theme(&mut self, value: Theme, cx: &mut Context<Self>) {
-        self.settings.theme = value;
+    pub(super) fn select_theme(&mut self, value: ThemeId, cx: &mut Context<Self>) {
+        self.settings.theme = value.clone();
         self.theme_menu_open = false;
-        theme::set_theme(value);
+        theme::set_theme_id(&value);
         self.save_settings();
         self.repaint_theme(cx);
     }
@@ -452,7 +452,27 @@ impl CobDeckApp {
                 let shell_prompt = self.settings.shell_prompt;
                 let prompt_open = self.prompt_menu_open;
                 let starship_ready = self.starship.is_some();
-                let current = theme::spec(self.settings.theme);
+                let current_accent = theme::data(&self.settings.theme)
+                    .map(|theme| theme.palette.accent)
+                    .unwrap_or_else(theme::accent);
+                let current_name = theme::display_name(&self.settings.theme);
+                let (theme_errors, theme_warnings) = theme::problems();
+                let theme_problem = if theme_errors > 0 {
+                    Some(format!(
+                        "{} ({theme_errors})",
+                        self.tr(
+                            "some theme files could not be loaded",
+                            "部分主题文件无法加载"
+                        )
+                    ))
+                } else if theme_warnings > 0 {
+                    Some(format!(
+                        "{} ({theme_warnings})",
+                        self.tr("some theme files have warnings", "部分主题文件有警告")
+                    ))
+                } else {
+                    None
+                };
                 let menu_open = self.theme_menu_open;
 
                 let mut prompt_options = Vec::new();
@@ -495,16 +515,21 @@ impl CobDeckApp {
                 }
 
                 let mut options = Vec::new();
-                for spec in &theme::CATALOG {
-                    let value = spec.theme;
+                for theme_data in theme::catalog().iter() {
+                    let value = theme_data.id.clone();
                     let selected = value == self.settings.theme;
-                    let scheme = match spec.scheme {
+                    let scheme = match theme_data.scheme {
                         theme::Scheme::Dark => self.tr("Dark", "深色"),
                         theme::Scheme::Light => self.tr("Light", "浅色"),
                     };
+                    let accent = theme_data.palette.accent;
+                    let name = theme_data.name.clone();
                     options.push(
                         div()
-                            .id(SharedString::from(format!("theme-option-{}", value.key())))
+                            .id(SharedString::from(format!(
+                                "theme-option-{}",
+                                theme_data.id
+                            )))
                             .px_2()
                             .py_1()
                             .rounded_sm()
@@ -516,9 +541,9 @@ impl CobDeckApp {
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
-                                this.select_theme(value, cx);
+                                this.select_theme(value.clone(), cx);
                             }))
-                            .child(div().size(px(8.0)).rounded_full().bg(rgba(spec.accent)))
+                            .child(div().size(px(8.0)).rounded_full().bg(rgba(accent)))
                             .child(
                                 div()
                                     .flex_1()
@@ -528,7 +553,7 @@ impl CobDeckApp {
                                     } else {
                                         theme::text()
                                     }))
-                                    .child(spec.name),
+                                    .child(name),
                             )
                             .child(
                                 div()
@@ -625,14 +650,14 @@ impl CobDeckApp {
                                                 div()
                                                     .size(px(8.0))
                                                     .rounded_full()
-                                                    .bg(rgba(current.accent)),
+                                                    .bg(rgba(current_accent)),
                                             )
                                             .child(
                                                 div()
                                                     .flex_1()
                                                     .text_sm()
                                                     .text_color(rgba(theme::text()))
-                                                    .child(current.name),
+                                                    .child(current_name.clone()),
                                             )
                                             .child(
                                                 div()
@@ -673,6 +698,40 @@ impl CobDeckApp {
                                         self.tr("applied immediately", "选择后立即生效"),
                                         self.tr("also recolors the terminal", "同时重设终端配色")
                                     )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("reload-themes")
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .text_xs()
+                                            .text_color(rgba(theme::accent()))
+                                            .bg(rgba(theme::accent_bg()))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgba(theme::accent_hover())))
+                                            .on_click(cx.listener(
+                                                |this, _event, _window, cx| {
+                                                    theme::reload(&this.settings.theme);
+                                                    this.repaint_theme(cx);
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .child(self.tr("Reload themes", "重新加载主题")),
+                                    )
+                                    .when_some(theme_problem, |this, problem| {
+                                        this.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgba(theme::warn()))
+                                                .child(problem),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -1253,7 +1312,7 @@ impl CobDeckApp {
                         .text_color(rgba(theme::muted()))
                         .child(format!(
                             "theme: {}\nstate: {}\nsettings: {}",
-                            theme::name(self.settings.theme),
+                            theme::display_name(&self.settings.theme),
                             self.state_path.display(),
                             self.settings_path.display()
                         )),

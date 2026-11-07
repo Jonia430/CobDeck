@@ -1,0 +1,24 @@
+schema = 1
+
+[meta]
+key = "solarized-dark"
+name = "Solarized Dark"
+scheme = "dark"
+
+[foundation]
+bg = "#002b36"
+panel = "#073642"
+panel_alt = "#0a3d4a"
+surface = "#0f4b59"
+border = "#586e75"
+text = "#93a1a1"
+muted = "#657b83"
+
+[semantic]
+accent = "#2aa198"
+danger = "#dc322f"
+warn = "#b58900"
+info = "#268bd2"
+
+[terminal]
+ansi = ["#183e47", "#dc322f", "#859900", "#b58900", "#268bd2", "#6c71c4", "#2aa198", "#738789", "#425f68", "#c65351", "#899b30", "#ab9030", "#4792c3", "#787fba", "#4aa19b", "#93a1a1"]

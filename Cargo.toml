@@ -20,6 +20,7 @@ members = [
     "crates/cob-ssh",
     "crates/cob-connections",
     "crates/cob-term",
+    "crates/cob-theme",
     "crates/cob-workspace",
 ]
 
@@ -34,6 +35,7 @@ authors = ["CobDeck contributors"]
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+toml = "0.8"
 regex = "1.13"
 sha1 = "0.11"
 crossbeam-channel = "0.5"
@@ -59,6 +61,7 @@ windows-sys = { version = "0.61", features = [
 
 cob-brand = { path = "crates/cob-brand" }
 cob-term = { path = "crates/cob-term" }
+cob-theme = { path = "crates/cob-theme" }
 cob-session = { path = "crates/cob-session" }
 cob-ssh = { path = "crates/cob-ssh" }
 cob-layout = { path = "crates/cob-layout" }

@@ -25,6 +25,7 @@ crates/cob-term  (pure)
 - `cob-term` 不依赖 GPUI、不依赖 PTY/SSH，可单测。
 - `cob-session` 不依赖 GPUI，只暴露 `SessionHandle` / `FrameSink` / `StreamPeer`。
 - `cob-ssh` 不依赖窗口，只把 SSH 通道桥成 `StreamPeer`。
+- `cob-theme` 只放显示数据：内置调色板、TOML 主题文档、派生与校验；不依赖 GPUI，内核四 crate 也不依赖它（`scripts/check-layers.ps1` 断言）。
 - `apps/desktop` 不解析 ANSI，只消费 `Frame` 并编码按键。
 - `cob-brand` 只放常量：产品名、slug、状态目录/环境变量/日志名；所有 crate 与 UI 从这一处取名。
 - `cob-fsops` 只放本地 / SFTP 共用的文件语义：同路径 no-op、目录移入自身、目标已存在、etag 冲突判定、临时文件名；真正的 IO 仍留在 `cob-fs` / `cob-remote`，两边通过同一个 `FsOps` trait 决定。
@@ -175,11 +176,11 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 
 ### 文件传输
 
-> 2026-11-07 产品决定：拖拽上传/下载（S7）已移除，`drag_out.rs`、`transfer.rs`、`app/transfers.rs` 与 `TRANSFERS` 传输条不再存在。不要在不经明确要求时重新引入。
+> 2026-11-07 产品决定：拖拽上传/下载（S7）与 FILES 右键 **Download file…** 均已移除；`drag_out.rs`、`transfer.rs`、`app/transfers.rs`、`TRANSFERS` 传输条和下载进度行不再存在。不要在不经明确要求时重新引入。
 
-- 远程文件导出只剩 FILES 右键 **Download file…**：`FilesService::download` 走 `RemoteFs::download_stream`（64 KiB 分块、取消标志、`create_new` 防覆盖，失败/取消删除半成品），直接流式写入本机 Downloads，无大小上限。
-- SFTP 写入（编辑器保存、新建文件）仍走 `RemoteFs::upload_stream` / `write_file` 等原子写入路径：同级临时文件 + rename，失败不破坏旧内容。
-- 应用内拖拽仍保留：FILES/GIT 行拖到终端 pane 插入路径、树内拖动移动/复制、GIT 资源拖动；这些不涉及 SFTP 传输队列。
+- 当前没有面向用户的批量上传/下载入口。远程文件只能在编辑器里打开/保存，文件树、Git 与搜索不受影响。
+- SFTP 写入（编辑器保存、新建文件）仍走 `RemoteFs::upload_stream` / `write_file` 等原子写入路径：同级临时文件 + rename，失败不破坏旧内容；`RemoteFs::download_stream` 保留为库能力与测试用途，但桌面层不再调用它。
+- 应用内拖拽仍保留：FILES/GIT 行拖到终端 pane 插入路径、树内拖动移动/复制、GIT 资源拖动。
 
 ### 启动恢复
 

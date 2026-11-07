@@ -45,7 +45,7 @@ impl Rgb {
 }
 
 /// The colors a terminal can draw.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Palette {
     /// ANSI 0-15.
     pub ansi: [Rgb; 16],

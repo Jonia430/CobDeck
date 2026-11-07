@@ -1,0 +1,24 @@
+schema = 1
+
+[meta]
+key = "catppuccin-mocha"
+name = "Catppuccin Mocha"
+scheme = "dark"
+
+[foundation]
+bg = "#11111b"
+panel = "#1e1e2e"
+panel_alt = "#181825"
+surface = "#313244"
+border = "#45475a"
+text = "#cdd6f4"
+muted = "#a6adc8"
+
+[semantic]
+accent = "#cba6f7"
+danger = "#f38ba8"
+warn = "#f9e2af"
+info = "#89b4fa"
+
+[terminal]
+ansi = ["#2f313e", "#f38ba8", "#a6e3a1", "#f9e2af", "#89b4fa", "#cba6f7", "#94e2d5", "#a4abc4", "#72768b", "#e8a2bf", "#b2dfba", "#ecdec4", "#9dbef8", "#ccb4f6", "#a5dede", "#cdd6f4"]

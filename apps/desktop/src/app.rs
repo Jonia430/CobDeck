@@ -16,7 +16,7 @@ use cob_agent::{
 };
 use cob_config::{
     AppSettings, AutoSaveMode, ExplorerSortOrder, Language, PostCommitCommand, ShellPrompt,
-    SmartCommitChanges, Theme, UntrackedChanges,
+    SmartCommitChanges, ThemeId, UntrackedChanges,
 };
 use cob_connections::SavedSession;
 use cob_explorer::{
@@ -1022,7 +1022,7 @@ struct FileRowsKey {
     explorer_revision: u64,
     git_status_revision: u64,
     language: Language,
-    theme: Theme,
+    theme: ThemeId,
     inline: Option<InlineRowsKey>,
 }
 
@@ -1751,7 +1751,7 @@ impl CobDeckApp {
         let settings_path = cob_config::settings_path(&global_state_path);
         let known_hosts_fallback = storage::known_hosts(&global_state_path);
         let settings = AppSettings::load_or_default(&settings_path);
-        theme::set_theme(settings.theme);
+        theme::configure(&storage::themes_dir(&global_state_path), &settings.theme);
         // Starship is injected into local PTYs only.
         let starship = if remote.is_none() {
             starship::install(&state_path)

@@ -1,0 +1,24 @@
+schema = 1
+
+[meta]
+key = "cobdeck"
+name = "CobDeck"
+scheme = "dark"
+
+[foundation]
+bg = "#080a0d"
+panel = "#0d1117"
+panel_alt = "#111821"
+surface = "#141b24"
+border = "#1c2430"
+text = "#d6dbe2"
+muted = "#8b95a5"
+
+[semantic]
+accent = "#c8f56a"
+danger = "#ff6b6b"
+warn = "#f0b866"
+info = "#7cc4ff"
+
+[terminal]
+ansi = ["#292b2f", "#ff6b6b", "#8bd49c", "#e6c07b", "#7aa2f7", "#bb9af7", "#7dcfff", "#a9adb3", "#5d6470", "#f38d8f", "#a2d6b1", "#e1c89a", "#96b3f1", "#c3aef1", "#98d3f6", "#d6dbe2"]

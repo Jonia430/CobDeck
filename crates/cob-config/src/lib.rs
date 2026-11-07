@@ -8,8 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cob_agent::{AgentDefinition, normalize_list};
-use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -19,95 +18,11 @@ pub enum Language {
     Zh,
 }
 
-/// Built-in color themes. The palette itself lives in the desktop crate so the
-/// settings layer stays free of rendering dependencies; this is only the
-/// durable identifier.
-///
-/// Serialization goes through [`Theme::key`] instead of a serde rename so the
-/// default theme follows the product slug: a brand rename must not leave an
-/// old name hard-coded in `settings.json`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Theme {
-    /// The built-in palette; its key is the product slug.
-    #[default]
-    CobDeck,
-    CatppuccinMocha,
-    TokyoNight,
-    Nord,
-    Dracula,
-    GruvboxDark,
-    RosePine,
-    SolarizedDark,
-    Kanagawa,
-    Vesper,
-    CatppuccinLatte,
-    SolarizedLight,
-    GruvboxLight,
-    OneLight,
-}
-
-impl Theme {
-    pub const ALL: [Self; 14] = [
-        Self::CobDeck,
-        Self::CatppuccinMocha,
-        Self::TokyoNight,
-        Self::Nord,
-        Self::Dracula,
-        Self::GruvboxDark,
-        Self::RosePine,
-        Self::SolarizedDark,
-        Self::Kanagawa,
-        Self::Vesper,
-        Self::CatppuccinLatte,
-        Self::SolarizedLight,
-        Self::GruvboxLight,
-        Self::OneLight,
-    ];
-
-    /// Stable key used by `settings.json`. Kept in sync with the serde rename.
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::CobDeck => cob_brand::SLUG,
-            Self::CatppuccinMocha => "catppuccin-mocha",
-            Self::TokyoNight => "tokyo-night",
-            Self::Nord => "nord",
-            Self::Dracula => "dracula",
-            Self::GruvboxDark => "gruvbox-dark",
-            Self::RosePine => "rose-pine",
-            Self::SolarizedDark => "solarized-dark",
-            Self::Kanagawa => "kanagawa",
-            Self::Vesper => "vesper",
-            Self::CatppuccinLatte => "catppuccin-latte",
-            Self::SolarizedLight => "solarized-light",
-            Self::GruvboxLight => "gruvbox-light",
-            Self::OneLight => "one-light",
-        }
-    }
-
-    pub fn from_key(key: &str) -> Option<Self> {
-        // Settings written before the rename used the old product slug for the
-        // default palette; keep loading them as the same theme. `"hive"` was
-        // written by an early build that used the short name, before the slug
-        // settled on `"hive-deck"`.
-        if key == cob_brand::LEGACY_SLUG || key == "hive" {
-            return Some(Self::CobDeck);
-        }
-        Self::ALL.into_iter().find(|theme| theme.key() == key)
-    }
-}
-
-impl Serialize for Theme {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.key())
-    }
-}
-
-impl<'de> Deserialize<'de> for Theme {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let key = String::deserialize(deserializer)?;
-        Self::from_key(&key).ok_or_else(|| D::Error::unknown_variant(&key, &[]))
-    }
-}
+/// Built-in color themes. The palette itself lives in `cob-theme` as display
+/// data with no rendering dependency; this re-export keeps the durable
+/// identifier (and its stable `settings.json` keys) available to the settings
+/// layer and to callers that already import `cob_config::Theme`.
+pub use cob_theme::{Theme, ThemeId};
 
 /// The shell prompt theme. `System` leaves the user's own prompt alone; every
 /// other variant selects a bundled Starship preset. The presets are copied
@@ -188,20 +103,6 @@ where
     Ok(value
         .as_deref()
         .and_then(ShellPrompt::from_key)
-        .unwrap_or_default())
-}
-
-/// Unknown or malformed theme names fall back to the default instead of
-/// invalidating the whole settings file (an old build may not know a newer
-/// theme).
-fn deserialize_theme<'de, D>(deserializer: D) -> Result<Theme, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<String>::deserialize(deserializer)?;
-    Ok(value
-        .as_deref()
-        .and_then(Theme::from_key)
         .unwrap_or_default())
 }
 
@@ -549,8 +450,8 @@ impl Default for ScmSettings {
 pub struct AppSettings {
     #[serde(default)]
     pub language: Language,
-    #[serde(default, deserialize_with = "deserialize_theme")]
-    pub theme: Theme,
+    #[serde(default)]
+    pub theme: ThemeId,
     #[serde(default, deserialize_with = "deserialize_shell_prompt")]
     pub shell_prompt: ShellPrompt,
     #[serde(default = "default_font_size")]
@@ -597,8 +498,8 @@ pub struct AppSettings {
 struct AppSettingsRaw {
     #[serde(default)]
     language: Language,
-    #[serde(default, deserialize_with = "deserialize_theme")]
-    theme: Theme,
+    #[serde(default)]
+    theme: ThemeId,
     #[serde(default, deserialize_with = "deserialize_shell_prompt")]
     shell_prompt: ShellPrompt,
     #[serde(default = "default_font_size")]
@@ -683,7 +584,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             language: Language::En,
-            theme: Theme::CobDeck,
+            theme: ThemeId::default(),
             shell_prompt: ShellPrompt::StarshipClassic,
             font_size: default_font_size(),
             disabled_agents: Vec::new(),
@@ -919,7 +820,7 @@ mod tests {
     #[test]
     fn defaults_are_normalized() {
         let settings = AppSettings::default().normalize();
-        assert_eq!(settings.theme, Theme::CobDeck);
+        assert_eq!(settings.theme, ThemeId::default());
         assert_eq!(settings.shell_prompt, ShellPrompt::StarshipClassic);
         assert_eq!(settings.font_size, 14.0);
         assert_eq!(settings.sidebar_width, 248.0);
@@ -970,7 +871,7 @@ mod tests {
     fn old_settings_get_layout_defaults() {
         let settings: AppSettings =
             serde_json::from_str(r#"{"language":"zh","font_size":15.0}"#).unwrap();
-        assert_eq!(settings.theme, Theme::CobDeck);
+        assert_eq!(settings.theme, ThemeId::default());
         assert_eq!(settings.shell_prompt, ShellPrompt::StarshipClassic);
         assert_eq!(settings.sidebar_width, 248.0);
         assert_eq!(settings.editor_width, 580.0);
@@ -981,24 +882,25 @@ mod tests {
     }
 
     #[test]
-    fn theme_roundtrip_and_unknown_fallback() {
+    fn theme_roundtrip_and_unknown_key_is_preserved() {
         let settings: AppSettings = serde_json::from_str(r#"{"theme":"tokyo-night"}"#).unwrap();
-        assert_eq!(settings.theme, Theme::TokyoNight);
+        assert_eq!(settings.theme, ThemeId::builtin("tokyo-night"));
         let json = serde_json::to_string(&settings).unwrap();
         assert!(json.contains("tokyo-night"));
 
         // A theme written by a newer build must not invalidate every other
-        // preference in this file.
+        // preference, and its key is kept so restoring the theme file takes
+        // effect without rewriting settings.
         let settings: AppSettings =
             serde_json::from_str(r#"{"theme":"some-future-theme","font_size":18.0}"#).unwrap();
-        assert_eq!(settings.theme, Theme::CobDeck);
+        assert_eq!(settings.theme, ThemeId::parse("some-future-theme"));
         assert_eq!(settings.font_size, 18.0);
     }
 
     #[test]
     fn legacy_theme_key_still_loads() {
         let settings: AppSettings = serde_json::from_str(r#"{"theme":"hive"}"#).unwrap();
-        assert_eq!(settings.theme, Theme::CobDeck);
+        assert_eq!(settings.theme, ThemeId::default());
     }
 
     #[test]
@@ -1067,7 +969,7 @@ mod tests {
         let path = dir.join("settings.json");
         let mut settings = AppSettings {
             language: Language::Zh,
-            theme: Theme::Nord,
+            theme: ThemeId::builtin("nord"),
             font_size: 16.0,
             ..AppSettings::default()
         };
@@ -1078,7 +980,7 @@ mod tests {
         settings.save(&path).unwrap();
         let loaded = AppSettings::load_or_default(&path);
         assert_eq!(loaded.language, Language::Zh);
-        assert_eq!(loaded.theme, Theme::Nord);
+        assert_eq!(loaded.theme, ThemeId::builtin("nord"));
         assert_eq!(loaded.font_size, 16.0);
         assert_eq!(loaded.agents.len(), 1);
         assert!(loaded.disabled("codex"));
@@ -1286,7 +1188,7 @@ mod tests {
     fn a_settings_save_keeps_another_windows_changes() {
         let baseline = AppSettings::default();
         let mut local = baseline.clone();
-        local.theme = Theme::Nord;
+        local.theme = ThemeId::builtin("nord");
         let mut disk = baseline.clone();
         disk.font_size = 18.0;
         disk.language = Language::Zh;
@@ -1295,7 +1197,7 @@ mod tests {
 
         // The local change wins; untouched fields take what the other window
         // wrote instead of being reset to this window's stale snapshot.
-        assert_eq!(local.theme, Theme::Nord);
+        assert_eq!(local.theme, ThemeId::builtin("nord"));
         assert_eq!(local.font_size, 18.0);
         assert_eq!(local.language, Language::Zh);
     }

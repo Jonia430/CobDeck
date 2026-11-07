@@ -54,4 +54,10 @@ if ($Package) {
 } else {
     & cargo test --workspace
 }
-exit $LASTEXITCODE
+$testExit = $LASTEXITCODE
+
+# Kernel crates must never grow a dependency on gpui or the theme model.
+& (Join-Path $PSScriptRoot 'check-layers.ps1')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+exit $testExit

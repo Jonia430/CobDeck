@@ -1703,7 +1703,7 @@ impl CobDeckApp {
             explorer_revision: self.tree.explorer.revision(),
             git_status_revision: self.git_status_revision,
             language: self.settings.language,
-            theme: self.settings.theme,
+            theme: self.settings.theme.clone(),
             inline: self.inline_file_edit.as_ref().map(|edit| InlineRowsKey {
                 remote: edit.remote,
                 parent: edit.parent.clone(),
