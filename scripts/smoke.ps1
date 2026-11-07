@@ -146,6 +146,7 @@ function Get-WindowGeometry([int]$processId) {
 function Start-App([string]$stateDir) {
     $env:COBDECK_STATE_DIR = $stateDir
     $env:RUST_LOG = 'cobdeck=debug'
+    # Keep in sync with `cob_brand::FRAME_BUDGET_ENV`.
     $env:COBDECK_FRAME_BUDGET = '1'
     $process = Start-Process -FilePath $exe -PassThru -WorkingDirectory $root
     Start-Sleep -Milliseconds 500

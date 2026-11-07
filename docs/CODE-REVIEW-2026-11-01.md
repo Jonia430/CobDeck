@@ -818,30 +818,28 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 - [x] FILES 行模型每帧重建：`ExplorerState::revision` + `file_rows_cache`，见 §9.18
 - [ ] `render_diff_row` / `render_editor` 的元素树每帧重建（GPUI 结构性成本，需要子实体或元素复用，单独设计）
 
-**3. 评审未修的 P1（§3、§5；2026-11-02 逐条复核）**
+**3. 评审未修的 P1（§3、§5；2026-11-02 逐条复核，2026-11-07 收口）**
 
-完全未修：
+以下条目在 2026-11-07 的第十九轮中逐条处理，落地内容与测试见 §9.22。标记为“接受”的条目是按产品/成本决定关闭，不是修复。
 
-- [ ] `EDT-19 / 20 / 26`
-- [ ] `REM-20 / 21 / 22 / 30 / 32 / 37 / 40 / 42 / 45 / 47 / 48 / 50`
-- [ ] `CFG-03 / 07 / 12`
-- [ ] `GIT-04 / 15`
-- [ ] `UI-02 / 04 / 14 / 22 / 25`
+- [x] `EDT-19 / 20 / 26`：Save All/Revert、dirty 文案、列表编号/表格宽列/可点击链接/ATX 尾 `#`、reload 路径统一
+- [x] `REM-20 / 21 / 22 / 30 / 32 / 37 / 40 / 42 / 45 / 47 / 48 / 50`：tab 落盘、SFTP 重试、共享尺寸/超时、label 端口、known_hosts 回退、真实 has_children、exclude 接线、attrs 回退、损坏告警、路径规范化、品牌熵、主错误保留
+- [x] `CFG-03 / 07 / 12`：本地/远程根分离访问器、反序列化即规范化、`storage.rs` 单一目录策略
+- [x] `GIT-04 / 15`：类型化 `GitErrorKind`、`status --porcelain=v2 -z` 与原始字节路径（远程受 SFTP 字符串限制，见 §9.22）
+- [x] `UI-02 / 04 / 14 / 22 / 25`：palette 模块归属、右键菜单键盘导航、图片探测进 `cob-fs`、口令提示、共享窗口选项
 - [x] 全部 `TEST-01 ~ 25` 已有对应测试，见 §9.20
-- [ ] `MAYBE-04 / 05`
+- [x] `MAYBE-04 / 05`：watcher 只把 `NotFound` 当删除；远程 attrs 缺失回退 `metadata`
 
-部分修复（仍有确定缺陷）：
-
-- [ ] `TERM-01 / 02 / 10`
-- [ ] `REM-02`（`grep -R` 已改为 `-r`；stderr 仍被丢弃，排除目录仍是固定列表）
-- [ ] `AGT-03 / 04 / 12 / 14 / 16 / 17`（AGT-16 的 POSIX 反斜杠已修，cmd 的 `%`/`!` 仍会展开）
-- [ ] `EDT-15 / 16 / 17 / 23 / 27`
-- [ ] `EDT-12`（远程移动冲突提示与安全覆盖已做；远程删除仍无回收站/撤销）
-- [ ] `REM-06 / 07 / 29`（REM-29 已接入 ssh-agent 与 keyboard-interactive 密码应答；`~/.ssh/config`、一次性验证码 UI 仍缺）
-- [ ] `CFG-05 / 06`
-- [ ] `GIT-08 / 19`（GIT-08 只剩 file mode）
-- [ ] `UI-05 / 11 / 12 / 26 / 27`（UI-05 的重命名框已有 Enter/Escape，自定义 Agent/Hunk 弹窗仍只有鼠标；UI-12 已 fail-closed，仍不限帧数）
-- [ ] `REM-36`（截断的目录已经在 FILES 面板提示；russh-sftp 2.4 的 `read_dir` 仍先读完整目录，库层无法提前停止）
+- [x] `TERM-01 / 02 / 10`：命令队列有界背压、句柄字段私有与单消费者事件流、颜色风格去重
+- [x] `REM-02`：去掉 `2>/dev/null`，排除目录来自 `IGNORE_DIRS` 与设置
+- [x] `AGT-03 / 04 / 12 / 14 / 16 / 17`：最深优先分类、平台告警、规则表由 catalog 派生、限额生效、cmd `%`/`!` 转义、双语内置目录
+- [x] `EDT-15 / 16 / 23`；`EDT-17` 见 §9.22 的接受说明；`EDT-27` 拆分为 `app/editor/{mod,diff,find,image,...}.rs`
+- [x] `EDT-12`：接受 SFTP 无回收站的永久删除（明确的确认文案；GIT 远程丢弃在“丢弃到回收站”开启时拒绝 `clean -f`）
+- [x] `REM-06 / 07 / 29`：远程丢弃安全拒绝、SSH 窗口把 stash 标记为不可用、`~/.ssh/config` 已接入（一次性验证码 UI 仍缺，见 §9.22）
+- [x] `CFG-05 / 06`：id 唯一性修复、主题 key 跟随 `cob-brand`
+- [x] `GIT-08 / 19`：真实文件模式、单一 `FILE_LIMIT`
+- [x] `UI-05 / 11 / 12 / 26 / 27`：对话框 Enter、图片动画帧上限、品牌常量与签名脚本
+- [x] `REM-36`：接受库层限制，保留截断提示
 
 已由 §9.17 关闭：`TERM-06 / 09 / 13`、`AGT-11 / 18`、`EDT-10 / 18 / 24 / 25`、`REM-01 / 03 / 04 / 10 / 13 / 14 / 15 / 17 / 27 / 49`、`UI-03 / 06 / 20 / 21`。
 
@@ -1315,3 +1313,67 @@ FILES 面板此前在 `file_list_view` 里每帧调用 `build_file_rows`，即�
 
 - 修复只改点击路径与尺寸交接，不改 zoom 的持久化语义（`zoomed_pane` 仍写 `layouts.json`）。
 - 剩下的 ≈180 ms 是 shell 收到新 PTY 尺寸后重画提示符（`docs/RESIZE.md` 的 150 ms quiet 设计），属于会话管线成本，不是按钮路径。
+
+## 9.22 第十九轮：§9.7 剩余 P1 收口（2026-11-07）
+
+按 §9.7「待办」逐条复核了当前代码（EDT-15、UI-11 已在更早轮次修好），本轮关闭剩余条目；少数条目按产品/成本决定标记为「接受」，理由见本节末尾。
+
+验证：`cargo test --workspace` 全绿（cobdeck 185 通过、4 ignored；cob-session 43、cob-agent 94、cob-term 34、cob-git 55、cob-gitcmd 10、cob-config 19、cob-layout 13、cob-workspace 14、cob-fs 44、cob-search 28、cob-ssh 18 通过 / 1 ignored、cob-remote 8），`cargo fmt --all -- --check` 通过。
+
+| 范围 | 落地修复 | 回归测试 |
+| --- | --- | --- |
+| TERM-01 | 命令队列有界：本地 UI→actor `crossbeam_channel::bounded(256)`，SSH actor→transport `tokio::mpsc::channel(256)`；写入保持阻塞发送，字节不丢弃、不重排；`SessionHandle::drop` 用 `try_send(Kill)` 避免析构阻塞 | `a_slow_actor_backpressures_the_command_queue` / `a_stalled_stream_transport_backpressures_the_actor` |
+| TERM-02 | `id`/`label`/`kind`/`shell_pid` 私有并提供访问器；事件流改为不可克隆的 `SessionEvents`（`recv`/`try_recv`），单消费者由类型保证 | 现有 actor/会话测试 |
+| TERM-10 | 删除 `Style` 的 `dim`/`inverse`/`hidden`（颜色已在 `cob-term` 解析），保留一份表示 | `dim_inverse_and_hidden_are_resolved_into_the_cell_colors` / `dim_inverse_and_hidden_paint_from_resolved_colors` |
+| AGT-03 | 进程后代按 BFS 逆序、最深优先分类后再应用 128 上限，深层脚本宿主不再被浅层进程挤掉 | `the_deepest_descendant_is_classified_despite_the_cap` |
+| AGT-04 | 不支持的平台只告警一次（`Once`），不再静默 | 现有平台分支 |
+| AGT-12 | `detect` 的 id/别名→清单映射由 `builtin_catalog()` 派生；规则 #30（`progress_bar_working`）与 #41（Amp `osc_title_idle`）按规则 id 断言 | `manifest_rules_are_asserted_by_id` / `every_manifest_is_reachable_from_the_catalog` |
+| AGT-14 | `ID_RE`/`ENV_KEY_RE` 由 `AGENT_LIMITS` 构造，限额可升可降 | `id_and_env_key_limits_come_from_the_limits_struct` |
+| AGT-16 | cmd 引号把 `%`/`!` 移出引号段，阻止变量展开；POSIX 反斜杠规则不变 | `cmd_quoting_moves_expansion_sigils_outside_the_quotes` |
+| AGT-17 | 内置目录补齐 `name_zh`/`description_zh`，新增 `localized_name`/`localized_description`；设置页按语言显示 | `builtin_catalog_carries_both_languages` / `validation_keeps_localized_fields` |
+| GIT-04 | `GitError` 增加 `GitErrorKind`（NotInIndex/PermissionDenied/UnknownRevision/Io/Git），按退出码优先、文本兜底分类；权限错误不再被当作“不在索引”；push 只在确有 upstream 时才重试 `-u` | `an_unknown_revision_is_classified_from_the_failure` / `a_permission_denied_blob_read_is_not_reported_as_missing`（Unix） |
+| GIT-08 | `FileDiff` 携带 `old_mode`/`new_mode`，hunk patch 输出真实模式；`git diff --raw -z` 解析模式，未跟踪文件用工作树权限兜底 | `a_new_executable_file_gets_its_real_mode` / `a_mode_change_is_carried_into_the_patch` |
+| GIT-15 | 本地 status 改用 `git status --porcelain=v2 -z` 并按字节解析，非 UTF-8 路径用可逆转义保存，所有路径操作以原始字节构建 argv；工作区前缀用 `rev-parse --show-prefix` 剥离 | `status_keeps_utf8_paths_and_escapes_invalid_ones` / `a_non_utf8_path_is_staged_and_read_back_exactly`（Unix）等 |
+| GIT-19 | `DIFF_LIMIT` 与 `SIDE_LIMIT` 合并为单一 `FILE_LIMIT = 2 MiB` | 现有 diff/大文件测试 |
+| REM-02 | 远程 find/grep 去掉 `2>/dev/null`；排除目录由 `cob_search::IGNORE_DIRS` 与 `SearchOptions.exclude` 编译，设置排除项对远程生效 | `remote_commands_do_not_redirect_stderr` / `settings_excludes_promote_plain_directories_only` |
+| REM-06 | “丢弃未跟踪文件到回收站”开启时，远程丢弃拒绝无条件 `git clean -f` 并提示改用 FILES 删除（该流程明确告知不可恢复） | 行为评审 |
+| REM-07 | SSH 窗口的 stash 菜单标记为不可用并在操作时给出提示，不再静默无操作；ahead/behind 已远程可用 | 行为评审 |
+| REM-20 | 远程新 tab 插入后也调用 `persist_layouts`（含非活动 `spaces`），慢连接期间关窗不再丢 tab | 现有布局落盘测试 |
+| REM-21 | 首次 SFTP 建立失败按 500/1000/2000 ms 退避重试最多 3 次，切换 pane 重置 | 行为评审 |
+| REM-22 | 三种 SSH 流程共用 `SSH_TERMINAL_COLS/ROWS` 与 `SSH_CONNECT_TIMEOUT`；连接流程本身仍保留各自的取消语义 | — |
+| REM-29 | 新增 `~/.ssh/config` 解析（Host/HostName/User/Port/IdentityFile、通配/否定/全局项），三条连接路径在连接前 `resolve_alias`；一次性验证码 UI 仍缺（见“接受”） | `ssh_config.rs` 8 条单测 |
+| REM-30 / 32 | label 在非 22 端口追加端口；known_hosts 主文件损坏时记录错误并继续回退，密钥变更仍立即失败 | `malformed_primary_known_hosts_falls_back_to_the_next_candidate` / `a_changed_host_key_is_fatal_even_with_a_fallback` |
+| REM-37 / 40 / 42 | `has_children` 真实探测；`set_excludes` 接入远程 FILES 并在设置保存时刷新全部 pane；readdir attrs 缺失/零值时回退 `symlink_metadata` | sftp e2e 的空目录、exclude、`*.noattrs` 断言 |
+| REM-45 / 47 / 48 / 50 | 损坏连接库返回 `LoadWarning` 并在应用启动时显示（含备份路径）；`same_path` 词法规范化；legacy 熵移入 `cob-brand`；DPAPI 主错误不再被 legacy 错误覆盖 | `a_primary_and_legacy_failure_reports_the_primary_error` 等 |
+| CFG-03 | `Workspace.root` 私有，新增 `local_root`/`remote_root`/`active_local_root`/`active_remote_root`；远程根不再经过本地 `PathBuf` 访问器，状态文件保留 `remote` 标记并向后兼容 | `a_remote_root_is_never_exposed_as_a_local_path` |
+| CFG-05 | `Layout::normalize` 修复空/重复的 tab、split、pane id：重复 pane 只保留第一次出现（其保存配置仍匹配），其余移除 | `duplicate_pane_ids_are_dropped_so_one_runtime_cannot_alias_two_leaves` 等 3 条 |
+| CFG-06 / 07 | 主题序列化走 `Theme::key()`（跟随 `cob-brand`），legacy `hive`/`hive-deck` 都可读；`AppSettings` 反序列化即 `normalize`，`save(&mut self)` 原地规范化后再写 | `every_theme_key_matches_its_serde_name` / `legacy_theme_key_still_loads` / 现有配置测试 |
+| CFG-12 | 状态目录、`COBDECK_STATE_DIR`、可写探测、legacy 迁移全部移入 `storage.rs`；`state_path()` 与 `runtime_file()` 共用一套策略，日志仍按文档留在 local data 目录 | 迁移/覆盖测试移到 `storage.rs` 后保持通过 |
+| EDT-16 | Find 打开时用单行选区预填并全选；Replace All 在结果栏显示替换计数，查询或文档变化后清除 | 行为评审 |
+| EDT-19 | 编辑器头部新增 **Save All** 与 **Revert**；dirty 显示“unsaved/未保存”，只有 `saving` 才显示“saving…” | 行为评审 |
+| EDT-20 | 有序列表保留源起始编号；表格按最宽行渲染；链接用 `InteractiveText` 点击后交给系统浏览器；ATX 标题剥离尾部 `#` | `ordered_lists_keep_their_source_start_and_closing_hashes_are_removed` / `table_columns_cover_the_widest_row` 等 |
+| EDT-23 | 移动冲突框支持点击遮罩取消、面板阻止穿透、Enter 执行非破坏性的“保留两者” | `keyboard_navigation_...`（UI-04 同文件） |
+| EDT-26 | 抽出 `reloaded_open_file` 与 `replace_open_file_from_content`，外部修改、冲突重载与搜索替换后的重载共用一个版本号/光标策略 | 现有编辑器/搜索测试 |
+| EDT-27 | `app/editor.rs` 拆为 `app/editor/{mod,diff,find,image,...}.rs`，方法原样迁移，测试仍在 `mod.rs` | `cargo test -p cobdeck` 计数不变 |
+| UI-02 | `palette_modal` 移入 `app/palette.rs`，palette 的模型与视图同属一个模块 | 现有 palette 测试 |
+| UI-04 | 右键菜单渲染时按可视顺序收集 `ContextMenuAction`，支持 Up/Down 跳过禁用项、Enter 执行；`next_enabled_index` 为纯函数并带单测 | `keyboard_navigation_skips_disabled_rows_and_stops_at_the_edges` |
+| UI-05 | 自定义 Agent 表单 Enter 提交（IME 组合中不提交）；hunk 弹窗支持 Up/Down 选择与 Enter 应用，选中行高亮 | 行为评审 |
+| UI-12 / 14 | 图片探测移入 `cob-fs::image`，本地文件经 `LocalFs` 包含校验后探测；GIF/APNG/动画 WebP 解析帧数，限制 500 帧且总解码像素 ≤ 3200 万 | cob-fs `image.rs` 22 条测试 |
+| UI-22 | 已保存的私钥资料显示“私钥 + 已保存口令 / 私钥（需要口令）”，SSH Agent 单独标注 | 行为评审 |
+| UI-25 | 本地/远程窗口共用 `CobDeckApp::window_options`（尺寸、titlebar、最小尺寸） | 现有窗口测试 |
+| UI-26 / 27 | `sign.ps1` 的 slug/名称集中为变量；`FRAME_BUDGET_ENV` 与 `FILE_SEARCH_MARKER` 移入 `cob-brand`，app、终端 paint 统计与搜索计划统一引用 | `cob-brand` 常量测试 |
+| MAYBE-04 / 05 | watcher 只把 `FsError::NotFound` 当删除，权限/I/O 错误保留缓冲区并显示错误；远程 readdir attrs 缺失回退 `metadata` | 行为评审 / sftp e2e |
+
+### 接受 / 延期
+
+- **EDT-12（远程删除撤销）**：SFTP 没有回收站，远程删除保持永久，删除对话框与 GIT 面板文案已明确说明；GIT 远程未跟踪丢弃在“丢弃到回收站”开启时拒绝 `clean -f`。本地回收站与 `Ctrl+Z` 不受影响。见 `LIMITATIONS.md`。
+- **EDT-17（Markdown 元素树每帧重建）**：缓冲区克隆与解析缓存已修；剩余的是 GPUI 元素树构造，`scripts/smoke.ps1` 的构造耗时远低于帧预算，按 §9.19 的“先测量再动”原则接受。
+- **REM-29 的一次性验证码 UI**：`~/.ssh/config` 与 SSH Agent/keyboard-interactive 已可用，但 keyboard-interactive 仍用保存的密码自动应答；要支持 OTP 需要 `cob-ssh` 增加提示回调并在 SSH 表单里加输入框，作为独立功能排期。
+- **REM-36**：`russh-sftp` 2.4 的 `read_dir` 在库内一次性读完目录，无法提前截断；保留 FILES 面板的“只显示前 2000 项”提示，不 fork 依赖。
+- **GIT-15 远程**：SFTP 文件名在 `russh-sftp` 中是 UTF-8 字符串，远程 non-UTF-8 路径无法表示；本地实现已完整。
+- **REM-22**：三种连接流程的取消/进度语义不同，本轮只统一了尺寸与超时；进一步合并需要在 SSH 表单、启动恢复与新 tab 之间统一生命周期，收益不足。
+- **`render_diff_row` / `render_editor` 元素树复用**：与 EDT-17 相同，按 §9.19 的测量结论接受。
+
+### 文档
+
+- `docs/LIMITATIONS.md` 已更新：`~/.ssh/config` 支持范围、远程删除/储藏限制、远程搜索排除项与 Markdown 链接/动画上限。

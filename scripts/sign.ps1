@@ -13,7 +13,7 @@
 # starting the binary from a terminal (that path does not go through Explorer).
 
 param(
-    [string]$Path = 'target\release\cobdeck.exe',
+    [string]$Path,
     [string]$Pfx,
     [securestring]$PfxPassword,
     [string]$TimestampServer = 'http://timestamp.digicert.com',
@@ -23,6 +23,14 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+
+# Product identity in one place. Override both variables when the brand in
+# `cob-brand` changes instead of editing every path and certificate subject.
+$BrandSlug = if ($env:COBDECK_BRAND_SLUG) { $env:COBDECK_BRAND_SLUG } else { 'cobdeck' }
+$BrandName = if ($env:COBDECK_BRAND_NAME) { $env:COBDECK_BRAND_NAME } else { 'CobDeck' }
+if (-not $Path) {
+    $Path = Join-Path 'target\release' "$BrandSlug.exe"
+}
 
 if (-not (Test-Path $Path)) {
     throw "executable not found: $Path"
@@ -56,7 +64,7 @@ try {
             Select-Object -First 1
         if (-not $cert -and $SelfSigned) {
             $cert = New-SelfSignedCertificate -Type CodeSigningCert `
-                -Subject 'CN=CobDeck Dev' `
+                -Subject "CN=$BrandName Dev" `
                 -CertStoreLocation Cert:\CurrentUser\My `
                 -NotAfter (Get-Date).AddYears(3) `
                 -KeyUsage DigitalSignature
