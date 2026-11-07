@@ -319,7 +319,8 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] **P2-2** `CobDeckApp.theme: Arc<ThemeSnapshot>`；`apply_theme(cx)` 成为唯一入口（合并 `set_theme` / `repaint_theme` / 字号应用后的重绘路径）（2026-11-07）。`select_theme`、打开设置页、Reload 按钮都走 `apply_theme` / `install_theme`；只有 revision 变化时才把新 ANSI 调色板推给每个 session actor 并重绘。
 - [x] **P2-3** 按模块替换 801 处 `theme::*`（2026-11-07）：`shell.rs` → `modals.rs` → `settings.rs` → `editor.rs` → `files.rs` → `scm.rs` → `search.rs` → `ssh.rs`/`remote.rs` → `connections.rs` → `ui/text_field.rs` → `terminal_view.rs` → `markdown.rs` → `app.rs`。方法内读 `self.theme.*`；自由函数（`status_color`、`git_label_color`、`field_label_string`、`seg_button`、`stepper_button`、diff/markdown 渲染链）改为接收 `&ThemeSnapshot`；拖拽 ghost、`TextTooltip`、`FileDragGhost` 持有 `Arc<ThemeSnapshot>`；`TextField`/`TerminalView` 每个 render 取一次 `theme::snapshot()`。
 - [x] **P2-4** 删除 `accessors!`、`read()` 上的全部自由访问器和 `terminal_palette`/`overlay`/`bg_overlay`/`data`/`display_name`（2026-11-07）。`theme.rs` 现在只剩：快照、目录加载（`configure`/`reload`/`catalog`/`problems`）、`set_theme_id`/`snapshot`、`blend`/`with_alpha` 和颜色字面量审计测试。`ActiveTheme` 仍作为 `snapshot()` 的进程默认值存在，供尚未接收快照的组件（`TextField`、`TerminalView`）读取。
-- [ ] **P2-5** 性能对比：`scripts/smoke.ps1` 帧预算不高于基线 1.05×（基线见 VSCODE-PARITY-TODO 2026-11-04 条目）。未跑：该脚本会移动真实鼠标/发送按键，需要独占交互桌面；从代码看每帧的锁获取次数下降（原来是每个颜色一次读锁，现在每个组件一次），无新增逐帧分配。
+- [x] **P2-5** 性能对比（2026-11-08）：`scripts/smoke.ps1` 真窗口基准，1615×909 逻辑窗口 / 150% DPI / 每阶段 300 帧。元素树构造耗时（ms，第二列为 2026-11-04 基线）：文件树 0.11–0.13 / 0.31；GIT 2001 变更 0.12–0.13 / 0.12；SEARCH 20000 命中 0.12–0.13 / 0.12；10k 行 diff 0.17 / 0.17。全部不高于基线，最差单帧 8.12 ms（文件树首轮，次轮 2.49），仍不到 16.7 ms 预算的一半。
+  首轮 bench 的 search 阶段出现过一次「0 results · timed out」（4 s 超时、0 帧可滚）；随后三次单独复跑都是 20000 results · 200 files、0.12–0.13 ms，直接调用 `cob_search::search` 扫同一 fixture 两种大小写均约 0.14 s。判定为冷 I/O 偶发，与主题改动无关（搜索在 worker 线程，不读主题），记录备查。
 
 **验收**：`grep -rn "theme::" apps/desktop/src` 只剩快照字段访问；切换主题所有面板与终端即时变色；帧预算不回归（P2-5 待实测）。
 
