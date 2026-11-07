@@ -573,15 +573,6 @@ impl CobDeckApp {
                     cx,
                 ));
                 if remote {
-                    items.push(self.context_item(
-                        "ctx-files-upload",
-                        self.tr("Upload file…", "上传文件…"),
-                        false,
-                        move |this, _window, cx| {
-                            this.upload_remote_file(cx);
-                        },
-                        cx,
-                    ));
                     let can_download = self
                         .tree
                         .selected_path()

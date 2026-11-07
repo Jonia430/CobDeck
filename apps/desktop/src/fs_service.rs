@@ -245,31 +245,6 @@ impl FilesService {
         }
     }
 
-    /// Copy a file from outside the workspace into it (drag-and-drop upload).
-    /// The caller checks for an existing name first. The local backend streams
-    /// with `std::fs::copy`; SFTP has to read the bytes and write them.
-    pub(super) fn upload(&self, source: PathBuf, relative: String) -> FsReply<()> {
-        match self {
-            Self::Local(fs) => {
-                let target = fs.root().join(&relative);
-                FsReply::Ready(
-                    std::fs::copy(&source, &target)
-                        .map(|_| ())
-                        .map_err(|error| FsError::Io(error.to_string())),
-                )
-            }
-            Self::Remote(fs) => {
-                let fs = fs.clone();
-                pending(async move {
-                    let bytes = tokio::fs::read(&source)
-                        .await
-                        .map_err(|error| RemoteFsError::Sftp(error.to_string()))?;
-                    fs.write_file(&relative, &bytes).await
-                })
-            }
-        }
-    }
-
     /// Copy a file out of the workspace to a local path (remote "Download
     /// file…"). The local backend is already this machine, so only the remote
     /// one produces bytes; the caller picks the target and checks the name.
@@ -1473,27 +1448,6 @@ mod tests {
     }
 
     #[test]
-    fn local_upload_copies_an_external_file_into_the_workspace() {
-        let dir = workspace("upload");
-        let source = std::env::temp_dir().join(format!(
-            "{}-fs-service-upload-source-{}.txt",
-            cob_brand::SLUG,
-            std::process::id()
-        ));
-        std::fs::write(&source, "uploaded").unwrap();
-        service(&dir)
-            .upload(source.clone(), "src/uploaded.txt".to_string())
-            .resolve_blocking()
-            .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(dir.join("src/uploaded.txt")).unwrap(),
-            "uploaded"
-        );
-        let _ = std::fs::remove_file(&source);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn copy_paste_uses_one_naming_rule_for_the_local_backend() {
         let dir = workspace("paste-copy");
         std::fs::create_dir_all(dir.join("dst")).unwrap();
@@ -1808,7 +1762,7 @@ mod remote_e2e {
             let rewritten = service.read_file("sub/a.txt").resolve().await.unwrap();
             assert!(rewritten.content.text.contains("omega"), "replace landed");
 
-            // Upload an outside file, then download it back.
+            // Write a remote file, then download it back.
             let local = std::env::temp_dir().join(format!(
                 "{}-service-e2e-local-{}",
                 cob_brand::SLUG,
@@ -1816,11 +1770,10 @@ mod remote_e2e {
             ));
             let _ = std::fs::remove_dir_all(&local);
             std::fs::create_dir_all(&local).unwrap();
-            let source = local.join("upload.txt");
-            std::fs::write(&source, b"uploaded\n").unwrap();
             service
-                .upload(source, "sub/upload.txt".to_string())
-                .resolve()
+                .remote()
+                .expect("remote backend")
+                .write_file("sub/upload.txt", b"uploaded\n")
                 .await
                 .unwrap();
             let target = local.join("download.txt");

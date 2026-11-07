@@ -142,15 +142,6 @@ impl CobDeckApp {
             return;
         }
 
-        if self.pending_upload_conflict.is_some() {
-            if key == "escape" {
-                self.pending_upload_conflict = None;
-                cx.stop_propagation();
-                cx.notify();
-            }
-            return;
-        }
-
         if self.pending_workspace_close.is_some() {
             if key == "escape" {
                 self.pending_workspace_close = None;

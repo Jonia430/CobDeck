@@ -173,13 +173,13 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 
 本地分屏通过 `SessionHandle::current_dir()` 读取 shell 进程的实时 cwd（Windows 读 PEB，Linux 读 `/proc/<pid>/cwd`；macOS 本地不支持，回退到创建目录），因此用户手动 `cd` 之后分屏会落在同一个目录。
 
-### 文件传输（S7）
+### 文件传输
 
-- 所有 SFTP 传输走 `RemoteFs::upload_stream` / `download_stream`：64 KiB 分块、逐块检查取消标志；上传写同级临时文件后 rename，取消/失败删除临时文件，目标要么是旧内容要么是完整新内容，不会出现半个文件。
-- 桌面层 `app/transfers.rs` 维护 `transfer::TransferQueue`：每个顶层项目一行，带独立取消标志和独立错误，单文件失败不影响其余项目；FILES 顶部只读这个模型，传输本身在 Tokio runtime 上执行。
-- 拖入：远程树用 `on_drag_move::<ExternalPaths>` 按行高与滚动偏移定位悬停行并高亮，行上的 `on_drop::<ExternalPaths>` 以该行目录（文件行取父目录）为目标；树外回退到当前选中的远程目录。同名目标先弹 `PendingUploadConflict`（覆盖/跳过/取消），上传策略对目录是“合并/整项跳过”。
-- 拖出：`drag_out.rs` 先把选中项下载到 `%TEMP%/<slug>-drag/<pid>-<serial>/<index>/<name>`（每项一个子目录，避免同名冲突），再用 shell 数据对象（`IShellFolder::GetUIObjectOf` → `IDataObject`）+ 自实现的 `IDropSource` + `DoDragDrop` 交给 Windows。`DoDragDrop` 必须在 `update_in` 闭包之外调用：OLE 的模态消息循环会重入 GPUI 的前台任务，若此时 `App` 正被借用会触发 RefCell panic。投放成功后暂存目录保留 30 分钟，启动时清理超过 24 小时的遗留目录。
-- 拖出仅 Windows（macOS/Linux 返回显式错误）；递归上传/下载跳过符号链接。
+> 2026-11-07 产品决定：拖拽上传/下载（S7）已移除，`drag_out.rs`、`transfer.rs`、`app/transfers.rs` 与 `TRANSFERS` 传输条不再存在。不要在不经明确要求时重新引入。
+
+- 远程文件导出只剩 FILES 右键 **Download file…**：`FilesService::download` 走 `RemoteFs::download_stream`（64 KiB 分块、取消标志、`create_new` 防覆盖，失败/取消删除半成品），直接流式写入本机 Downloads，无大小上限。
+- SFTP 写入（编辑器保存、新建文件）仍走 `RemoteFs::upload_stream` / `write_file` 等原子写入路径：同级临时文件 + rename，失败不破坏旧内容。
+- 应用内拖拽仍保留：FILES/GIT 行拖到终端 pane 插入路径、树内拖动移动/复制、GIT 资源拖动；这些不涉及 SFTP 传输队列。
 
 ### 启动恢复
 

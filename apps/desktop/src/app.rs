@@ -45,12 +45,11 @@ use cob_workspace::WorkspaceSet;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, ClickEvent, ClipboardItem, Context, Corners, CursorStyle,
-    ElementInputHandler, Entity, EntityInputHandler, ExternalPaths, HighlightStyle, Hsla,
-    ImgResourceLoader, KeyDownEvent, ListHorizontalSizingBehavior, MouseButton, MouseClickEvent,
-    MouseDownEvent, NavigationDirection, PathPromptOptions, Pixels, Point, Render, Resource, Rgba,
-    ScrollDelta, ScrollHandle, ScrollStrategy, SharedString, Size, StyledText, UTF16Selection,
-    UniformListScrollHandle, Window, WindowControlArea, canvas, deferred, div, img, px, relative,
-    rgb, uniform_list,
+    ElementInputHandler, Entity, EntityInputHandler, HighlightStyle, Hsla, ImgResourceLoader,
+    KeyDownEvent, ListHorizontalSizingBehavior, MouseButton, MouseClickEvent, MouseDownEvent,
+    NavigationDirection, Pixels, Point, Render, Resource, Rgba, ScrollDelta, ScrollHandle,
+    ScrollStrategy, SharedString, Size, StyledText, UTF16Selection, UniformListScrollHandle,
+    Window, WindowControlArea, canvas, deferred, div, img, px, relative, rgb, uniform_list,
 };
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -73,7 +72,6 @@ mod search;
 mod settings;
 mod shell;
 mod ssh;
-mod transfers;
 mod workspaces;
 
 use self::connections::Connections;
@@ -81,7 +79,6 @@ use self::editor::EditorLineIndex;
 use self::editor_model::*;
 use self::image_model::*;
 use self::nav::*;
-use self::transfers::{DragOutJob, PendingUploadConflict};
 
 use crate::fonts::TERMINAL_FONT_FAMILY;
 use crate::markdown;
@@ -89,7 +86,6 @@ use crate::runtime;
 use crate::starship;
 use crate::storage;
 use crate::theme;
-use crate::transfer;
 use crate::ui::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::ui::text_field::TextField;
 use crate::ui::tooltip::TextTooltip;
@@ -207,7 +203,6 @@ pub(super) enum KeyboardOwner {
     DiscardConfirm,
     SettingsResetConfirm,
     MoveConflictConfirm,
-    UploadConflictConfirm,
     ContextMenu,
     Palette,
     Rename,
@@ -248,7 +243,6 @@ pub(super) struct ModalSurfaces {
     pub agent_explain: bool,
     pub discard: bool,
     pub move_conflict: bool,
-    pub upload_conflict: bool,
     pub workspace_close: bool,
     pub new_tab_input: bool,
     pub ssh_delete: bool,
@@ -292,8 +286,6 @@ impl ModalSurfaces {
             DiscardConfirm
         } else if self.move_conflict {
             MoveConflictConfirm
-        } else if self.upload_conflict {
-            UploadConflictConfirm
         } else if self.workspace_close {
             WorkspaceCloseConfirm
         } else if self.new_tab_input {
@@ -1264,11 +1256,9 @@ struct FileDrag {
 }
 
 /// Translucent stand-in that follows the cursor while a FILES/GIT row is
-/// dragged, like the shell's own drag image. For a remote selection the glyph
-/// is a download arrow, because dropping outside the window downloads it.
+/// dragged, like the shell's own drag image.
 struct FileDragGhost {
     label: String,
-    remote: bool,
 }
 
 impl Render for FileDragGhost {
@@ -1290,7 +1280,7 @@ impl Render for FileDragGhost {
                     .flex_shrink_0()
                     .text_sm()
                     .text_color(rgba(theme::accent()))
-                    .child(if self.remote { "↓" } else { "▤" }),
+                    .child("▤"),
             )
             .child(
                 div()
@@ -1538,20 +1528,6 @@ pub struct CobDeckApp {
     /// A discard click waiting for confirmation in the modal.
     pending_discard: Option<PendingDiscard>,
     pending_move_conflict: Option<PendingMoveConflict>,
-    /// An upload drop whose target names already exist; the overwrite dialog
-    /// is open until it is answered.
-    pending_upload_conflict: Option<PendingUploadConflict>,
-    /// Upload/download rows shown above the FILES tree.
-    transfers: transfer::TransferQueue,
-    /// FILES row under an OS file drag, painted as the upload target.
-    external_drop_row: Option<String>,
-    /// A drag-out download is staging remote content for the Windows drop loop.
-    drag_out: Option<DragOutJob>,
-    /// Generation of the pending out-of-window handoff; `None` when the
-    /// pointer is inside or no drag is active. A quick exit that comes back
-    /// invalidates the generation before any staging starts.
-    drag_out_arm: Option<u64>,
-    drag_out_seq: u64,
     fs: Option<LocalFs>,
     files_watcher: Option<RecommendedWatcher>,
     files_focus: gpui::FocusHandle,
@@ -1887,12 +1863,6 @@ impl CobDeckApp {
             pending_workspace_close: None,
             pending_discard: None,
             pending_move_conflict: None,
-            pending_upload_conflict: None,
-            transfers: transfer::TransferQueue::default(),
-            external_drop_row: None,
-            drag_out: None,
-            drag_out_arm: None,
-            drag_out_seq: 0,
             fs: None,
             files_watcher: None,
             files_focus,
@@ -2184,11 +2154,6 @@ fn editor_byte_to_utf16(text: &str, offset: usize) -> usize {
 
 impl Drop for CobDeckApp {
     fn drop(&mut self) {
-        // A drag-out that never reached the OS has no other owner; stop its
-        // staging task and remove the partial local copies.
-        if let Some(job) = self.drag_out.take() {
-            job.abort();
-        }
         // A startup loading window never initialized local sessions; writing
         // its empty editor list would erase the real local workspace state.
         if self.startup_remote.is_some() {
@@ -2472,10 +2437,6 @@ impl Render for CobDeckApp {
             .pending_move_conflict
             .is_some()
             .then(|| self.move_conflict_modal(cx));
-        let upload_conflict_modal = self
-            .pending_upload_conflict
-            .is_some()
-            .then(|| self.upload_conflict_modal(cx));
         let palette_modal = self.palette_open.then(|| self.palette_modal(cx));
         let file_dialog_modal = self
             .file_dialog
@@ -2543,48 +2504,6 @@ impl Render for CobDeckApp {
                 MouseButton::Navigate(NavigationDirection::Forward),
                 cx.listener(|this, _event, _window, cx| this.navigate_forward(cx)),
             )
-            .on_drop::<ExternalPaths>({
-                let view = cx.entity().downgrade();
-                move |paths, _window, cx| {
-                    let paths = paths.paths().to_vec();
-                    let _ = view.update(cx, |this, cx| {
-                        this.handle_external_drop(paths, None, cx);
-                    });
-                }
-            })
-            // Dragging a file row past the window edge becomes a native drag:
-            // a remote selection is staged locally first, a local one is
-            // handed to OLE as absolute paths. The handoff is armed after a
-            // short delay, so dragging out and straight back in is treated as
-            // an abandoned gesture — no download starts and no progress row
-            // appears. The listener runs for every move (capture phase),
-            // including the out-of-window coordinates Windows still delivers
-            // while the button is captured.
-            .on_drag_move::<FileDrag>(cx.listener(
-                |this, event: &gpui::DragMoveEvent<FileDrag>, window, cx| {
-                    let size = window.bounds().size;
-                    let position = event.event.position;
-                    let outside = position.x < px(0.0)
-                        || position.y < px(0.0)
-                        || position.x > size.width
-                        || position.y > size.height;
-                    if !outside {
-                        // Back inside the window: the drop is an in-app one.
-                        // Drop the pending handoff and stop (and forget) any
-                        // staging download started on the way out.
-                        this.drag_out_arm = None;
-                        if this.drag_out.is_some() {
-                            this.cancel_drag_out_staging(cx);
-                        }
-                        return;
-                    }
-                    if this.drag_out.is_some() || this.drag_out_arm.is_some() {
-                        return;
-                    }
-                    let drag = event.drag(cx).clone();
-                    this.arm_drag_out(drag, window, cx);
-                },
-            ))
             .child(self.titlebar(window, cx))
             .child(
                 div()
@@ -2635,7 +2554,6 @@ impl Render for CobDeckApp {
             .children(close_workspace_modal)
             .children(discard_modal)
             .children(move_conflict_modal)
-            .children(upload_conflict_modal)
             .children(file_dialog_modal)
             .children(hunk_modal)
             .children(settings_modal)

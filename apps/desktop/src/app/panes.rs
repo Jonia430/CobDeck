@@ -63,7 +63,6 @@ impl CobDeckApp {
             agent_explain: self.agent_explain_open,
             discard: self.pending_discard.is_some(),
             move_conflict: self.pending_move_conflict.is_some(),
-            upload_conflict: self.pending_upload_conflict.is_some(),
             workspace_close: self.pending_workspace_close.is_some(),
             new_tab_input: self.new_tab_input.is_some(),
             ssh_delete: self.pending_ssh_delete.is_some(),
@@ -728,7 +727,6 @@ mod tests {
             (|s| s.agent_explain = true, AgentExplain),
             (|s| s.discard = true, DiscardConfirm),
             (|s| s.move_conflict = true, MoveConflictConfirm),
-            (|s| s.upload_conflict = true, UploadConflictConfirm),
             (|s| s.workspace_close = true, WorkspaceCloseConfirm),
             (|s| s.new_tab_input = true, NewTabInput),
             (|s| s.ssh_delete = true, SshDeleteConfirm),
@@ -764,7 +762,7 @@ mod tests {
         unique.dedup();
         assert_eq!(
             unique.len(),
-            25,
+            24,
             "every modal variant needs exactly one flag and one case"
         );
     }

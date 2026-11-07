@@ -40,7 +40,6 @@ cargo test -p cob-ssh --test ssh_e2e                                        # in
 cargo test -p cob-remote --test sftp_e2e                                    # SFTP against that server
 cargo test -p cob-ssh --test remote_probe_e2e                               # opt-in; needs COBDECK_TEST_SSH_* env vars
 cargo test -p cobdeck fs_service::remote_e2e -- --ignored                   # opt-in; same env vars, real SFTP + find/grep
-cargo test -p cobdeck transfers::remote_e2e -- --ignored                    # opt-in; same env vars, recursive upload/staging
 cargo test --workspace
 ```
 
@@ -108,7 +107,7 @@ When adding a feature, put testable logic in the relevant crate and keep `apps/d
 
 `cob-ssh::connect` verifies `~/.ssh/known_hosts` (unknown hosts require explicit `accept_unknown_host_key`; changed keys are always rejected), authenticates by password, private key or the platform SSH agent (OpenSSH agent / Pageant), with a keyboard-interactive fallback that reuses the password, then requests a PTY + shell on one channel. `SshControl` opens independent exec/SFTP channels on the same connection for remote files, Git, search and agent discovery. All channels must be drained: russh's per-channel queue is bounded.
 
-SFTP transfers go through `RemoteFs::upload_stream`/`download_stream` (64 KiB chunks, cancellation flag, uploads write a sibling temp file and rename, partial files are removed). The desktop queue is `transfer::TransferQueue`, rendered above the FILES tree; drag-in targeting and the drag-out staging/native-drop flow live in `app/transfers.rs` and `drag_out.rs`. Never call `DoDragDrop` while holding an `App` borrow: its modal message loop re-enters GPUI's foreground executor.
+SFTP transfers go through `RemoteFs::upload_stream`/`download_stream` (64 KiB chunks, cancellation flag, uploads write a sibling temp file and rename, partial files are removed); the only user-facing transfer entry point is the FILES context menu's **Download file…**, which streams to the local Downloads folder with no size cap. Drag-and-drop upload/download (S7), the `TRANSFERS` strip, `drag_out.rs` and `transfer.rs` were removed on 2026-11-07 by product decision; do not reintroduce them without an explicit request.
 
 A successful connection does **not** add an SSH pane to the current local workspace. `app/remote.rs` calls `App::open_window` and creates a `RemoteWindow`:
 

@@ -14,6 +14,8 @@
 >
 > **2026-11-06 S7 完成**：SFTP 拖拽上传/下载已实现（Windows 优先）：拖入落到悬停目录、同名覆盖/跳过确认、流式进度与取消、拖出经本地暂存后交给 Windows 拖放；实现与测试见“已完成：SFTP 拖拽上传/下载”。
 >
+> **2026-11-07 S7 撤销（产品决定）**：拖拽上传/下载、`TRANSFERS` 传输条、`drag_out.rs`、`transfer.rs`、`app/transfers.rs` 与 `ExternalPaths` 拖入路径全部移除；Windows 资源管理器不接受第三方虚拟文件组，而预暂存方案无法用于大文件，继续投入只会增加复杂度。保留 FILES 右键 **Download file…**（流式、无大小上限）以及应用内拖拽（终端路径插入、树内移动/复制）。下方 S7 与 2026-11-07 两节仅作历史记录。
+>
 > **2026-11-07 代码评审收口**：`CODE-REVIEW-2026-11-01.md` §9.7 的剩余 P1 已全部处理并提交（逐条落地、测试与接受理由见该文档 §9.22）。当前代码侧不再有评审遗留；剩余工作只有需外部环境/独立排期的四类：真实 Agent UI（其余 5 个 CLI 未安装）、真实 BusyBox/容器主机、干净 VM 兼容性与安装包、THEMING 外观系统（独立计划，见 `docs/THEMING.md`）。
 
 ## 2026-10-29 已修复
@@ -142,7 +144,7 @@
 5. **S5 ConPTY vs SSH 语义（P8，决策项）**：默认按“接受与 Ghostty 的已知偏差”收口并写清文档；只有出现明确用户影响时才 patch/vendor `alacritty_terminal` 暴露 `resize_pull_scrollback`。
    - 2026-10-31 决定：接受已知偏差，不 fork/patch 依赖；原因、现状与 resize 测试契约见 [RESIZE.md](RESIZE.md)。出现明确用户影响时再评估。
 6. **S6 支撑：FilesService 统一 Local/Remote（P0）**：统一 list/stat/read/write 与 create/rename/delete/copy，迁移 FILES、搜索、编辑器保存，删除分散的 `LocalFs`/`RemoteFs` 分支。它是 S7 的前置。2026-11-04 已完成后端门面、FILES 树/渲染与编辑器打开/保存；2026-11-05 完成搜索/替换引擎、Quick Open 名称搜索、工作区恢复读取、复制/移动冲突流程与上传。剩余直连后端调用（下载、本地 reveal、本地文件 undo、diff 读取）已于同日全部走服务，见下方“2026-11-05 已完成”。
-7. **S7 SFTP 拖拽上传/下载（PRODUCT 3.2，2026-11-06 完成）**：上传落到悬停的远程目录，同名弹出覆盖/跳过；下载把远程文件拖出到资源管理器/桌面，后台流式下载 + 传输条进度/取消，单文件失败不阻断，临时目录延迟清理。Windows 优先，复用现有 SSH/SFTP 与 OLE / `CF_HDROP`。实现与测试见本文“已完成：SFTP 拖拽上传/下载”。
+7. **S7 SFTP 拖拽上传/下载（2026-11-06 完成，2026-11-07 撤销）**：Windows 资源管理器不接受第三方虚拟文件组，预暂存又无法用于大文件，产品决定移除整个拖拽传输功能；保留右键 Download。历史实现与测试见本文“已完成：SFTP 拖拽上传/下载”。
 
 穿插验证项（不阻塞阶段二功能）：真实窗口帧预算已由 `scripts\smoke.ps1` 自动化（2026-11-04），100k 文件大仓库的批量选择响应仍需人工实测。
 
@@ -266,7 +268,7 @@
 - [x] **回归**：在现有「编号 token 恰好一次」之外，新增 `synchronized_status_repaint_and_flood_survive_resizes`（同步块/CUP 状态栏 + 8 组宽度 + 每轮 60 行输出，token 恰好一次、同步块不提前上屏）与 `tui_scroll_region_output_never_duplicates`（DECSTBM 滚动区 + 状态栏 + 连续列宽，断言不重复）；不断言与 Ghostty 像素级一致。
 - [x] **Grid live / PTY settled（2026-11-05）**：无序拖动分割线时不再把每个中间宽度同步给程序。actor 把 Resize 合并成每 tick 只应用最新值（网格实时跟随 pane、软折行可回弹），PTY 在尺寸稳定 150ms 后或 `HoldPty(false)`（拖动结束）时才同步一次，且宽度钳制 ≥20 列；拖动期间由 `begin_split_drag`/`end_split_drag` 挂起同步。新增 `rapid_resizes_coalesce_and_sync_the_pty_only_once`、`hold_pty_pauses_sync_until_release`、`settled_pty_size_is_clamped_to_a_usable_minimum_width`；`TerminalView` 的尺寸探针改经 `Arc<Mutex>` 交接给 `render`，不再在 paint 中重入实体。取舍与 Ghostty 对比见 [RESIZE.md](RESIZE.md)。2026-11-06 修正：`Window::refresh` 在 paint 中是空操作（`not_drawing()` 为假），探针结果改为用 `window.defer` 在绘制结束后立即应用，否则 resize 要等下一次无关重绘，见 [CODE-REVIEW-2026-11-01.md](CODE-REVIEW-2026-11-01.md) §9.21。
 
-## 已完成：SFTP 拖拽上传/下载（2026-10-30 记录，2026-11-06 实现）
+## 已移除：SFTP 拖拽上传/下载（2026-10-30 记录，2026-11-06 实现，2026-11-07 撤销；以下为历史记录）
 
 目标与边界见 [PRODUCT.md](PRODUCT.md) 3.2。
 
@@ -280,6 +282,8 @@
 > 测试：`cob-remote` 的 `sftp_e2e` 覆盖流式上传/下载、进度、取消清理、覆盖替换与 `list_all`；`transfer` 模块覆盖队列、取消、驱逐、落点与冲突判定；`drag_out` 覆盖暂存目录清理与真实 shell 数据对象的 `CF_HDROP` 查询；新增 opt-in 的 `cobdeck transfers::remote_e2e` 在真实主机上跑递归上传（Skip/Overwrite）、staging 下载文件+目录和取消清理。
 >
 > 真实主机验证（2026-11-07，Alibaba Cloud Linux 8 / OpenSSH / procps-ng 3.3.15）：`remote_probe_e2e`、`fs_service::remote_e2e` 与 `transfers::remote_e2e` 全部通过；真实窗口连上该主机并打开远程 FILES，拖出链路触发到 `DoDragDrop`（staging 下载完成、shell 数据对象可以渲染 `CF_HDROP`）。但自动化会话运行在受限令牌下（不能写 `%TEMP%`；OLE 投放被 UIPI 拒绝，目标返回 effect=0），"松手后落到资源管理器/桌面"和"从资源管理器拖入 FILES"仍需在普通桌面会话人工验收——这是测试沙箱的限制，不是传输代码路径失败。
+>
+> 注：以上拖拽传输模块与 `transfers::remote_e2e` 测试已随 2026-11-07 的 S7 撤销一并删除，本节仅保留历史记录。
 
 ## 待排期：兼容性测试（2026-11-03 记录，未实现）
 
@@ -321,6 +325,18 @@
 - [x] 收尾：提示是否显示由 `cx.has_active_drag()` 把关，在分隔条（`occlude()`）上松手这类收不到 drop 的情况不会留下常驻提示；
 - [x] 测试：新增 `a_pane_drag_targets_only_another_pane_of_the_same_tab`、`a_pane_drop_swaps_two_distinct_panes_of_one_tab`；真实两窗格窗口拖动验收正常；
 - [x] 跨 tab 移动 pane：2026-11-07 产品决定**不做**（同 tab 交换已覆盖整理布局的需求；跨 tab 需要迁移会话归属与重写布局模型，收益不足）。
+
+## 2026-11-07 历史：远程拖出尝试（已随 S7 一起撤销）
+
+旧实现把整个远程文件先下载到 `%TEMP%\<slug>-drag\`，下载完成前不启动拖放，而且要求一直按住鼠标；5.3G 的 ISO 无法在按住期间下载完，松手即取消并清理，表现为“拖出去没有开始下载”。随后尝试的虚拟文件组（`FileGroupDescriptorW` + `FileContents`）在真实 Explorer/桌面拖放中仍不落地：Explorer 只探测 `CF_HDROP`，虚拟格式被拒绝，而 `DoDragDrop` 返回后“落点在窗口外”的判断依赖过期的鼠标位置，兜底下载没有触发。现在远程拖出不再经过 OLE：
+
+- [x] 按住鼠标期间只跟踪指针：`on_drag_move` 离开窗口时记录待处理选区（`drag_out_pending`），不读取元数据、不创建 TRANSFERS 行；拖回窗口即清空，所以不会留下“准备中”的进度条；
+- [x] 窗口外松开左键由 `on_mouse_up_out` 触发（GPUI 在按下时已捕获鼠标）：先用 `GetCursorPos` + `WindowFromPoint` 判断落点是否属于本进程（其它 CobDeck 窗口不下载），再用 `IShellWindows` 取光标下的 Explorer 文件夹（桌面走 Desktop），识别不到则弹原生目录选择框；
+- [x] 确认目标目录后才创建下载行并枚举元数据（`stat` + 递归 `list_all`，上限 20,000 项），随后按 `folder\sub\file` 结构流式下载；目录先建、文件用 `create_new` 写入，已存在按单项失败报告，不覆盖；
+- [x] 本地文件拖出仍走 shell `CF_HDROP` 绝对路径；FILES/GIT 拖动影子保持不变；
+- [x] 删除虚拟文件数据对象、`RemoteReadStream`/`open_read_stream` 及其 OLE 依赖；保留启动时清理旧 staging 目录的 `prune`；
+- [x] 测试：`windows_names_replace_characters_the_shell_cannot_create`、`a_file_url_becomes_a_local_folder_path`、`the_shell_data_object_exposes_cf_hdrop`；`transfers::remote_e2e` 改为校验下载清单与本地落盘内容；`an_explorer_window_maps_to_its_folder`（ignored，需要打开 `D:\iso`；自动化会话里 ShellWindows 返回 E_ACCESSDENIED，普通会话可跑）；
+- [ ] **待人工验收**：真实 Explorer/桌面拖放单文件、多文件、目录树与大文件（5.3G），确认落点、进度、取消与断线表现。
 
 ## 2026-11-06 已完成：S4 远端边缘环境（BusyBox `ps` / 容器内 sshd）
 

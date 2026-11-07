@@ -194,7 +194,6 @@ impl CobDeckApp {
             .on_drag((*drag).clone(), |drag, _, _, cx| {
                 cx.new(|_| FileDragGhost {
                     label: drag.label.clone(),
-                    remote: drag.remote,
                 })
             })
             .when(self.scm.is_selected(kind, &file.path), |this| {
