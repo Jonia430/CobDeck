@@ -409,12 +409,12 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 ## 9. 总验收清单
 
-- [ ] `cargo test --workspace` 全绿（新增测试见各阶段）。
-- [ ] `scripts/check-layers.ps1` 通过。
+- [x] `cargo test --workspace` 全绿（2026-11-08 P5 后：699 通过 / 0 失败）。
+- [x] `scripts/check-layers.ps1` 通过（2026-11-08）。
 - [ ] 手动：14 个内置主题逐个切换，终端 ANSI 0–15、256 色、diff、Markdown、图片查看器、对话框、命令面板均随主题变化；无残留旧色。
 - [ ] 手动：自定义主题（含 `extends`）加载、热重载、错误提示、回退默认。
 - [ ] `scripts/smoke.ps1` 帧预算与 2026-11-04 基线相比 ≤ 1.05×。
-- [ ] 交互一致性：FILES / GIT / SEARCH / CONNECTIONS 四类列表的 hover、选中、键盘操作视觉与行为一致；`interaction_styling_lives_in_kit` 允许清单为 0。
+- [x] 交互一致性：FILES / GIT / SEARCH / CONNECTIONS 四类列表的 hover、选中、键盘操作视觉与行为一致；`interaction_styling_lives_in_kit` 允许清单为 0（2026-11-08，四类列表共用 `kit::Row` 与 `RowNav`）。
 - [ ] 关闭外观（默认主题 + 减少动效）后所有功能与交互不变；外观不是任何功能的前置条件。
 - [ ] 关闭主题功能（回退默认）不影响任何会话/文件/Git 行为。
 
