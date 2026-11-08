@@ -347,7 +347,7 @@ impl CobDeckApp {
         let panel =
             crate::ui::motion::rise_in(panel, "command-palette-enter", self.enter_animation());
 
-        kit::top_center(kit::backdrop(div(), &self.theme, true))
+        kit::top_center(kit::backdrop(&self.theme, true, self.enter_animation()))
             // Clicking the backdrop dismisses the palette, like VS Code.
             // Clicks inside the panel are stopped there so the panel itself
             // stays open (a click on a row still runs that row's action).

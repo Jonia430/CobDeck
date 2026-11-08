@@ -1499,8 +1499,8 @@ impl CobDeckApp {
                 .into_any_element(),
         };
 
-        kit::centered(kit::backdrop(div(), &self.theme, true))
-            .child(
+        kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))
+            .child(kit::fade_body(
                 div()
                     .w(px(640.0))
                     .max_h(px(600.0))
@@ -1554,7 +1554,8 @@ impl CobDeckApp {
                             .pt_2()
                             .child(body),
                     ),
-            )
+                self.enter_animation(),
+            ))
             .into_any_element()
     }
 

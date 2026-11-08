@@ -727,7 +727,7 @@ impl CobDeckApp {
                             .flex()
                             .items_center()
                             .bg(rgba(self.theme.tab_active_bg))
-                            .border_b_1()
+                            .border_b_2()
                             .border_color(rgba(self.theme.border))
                             .child(
                                 div()
@@ -823,8 +823,12 @@ impl CobDeckApp {
             } else {
                 self.theme.tab_inactive_bg
             }))
-            .border_b_1()
+            // The active pane gets a 2 px accent underline; the height is the
+            // same in every state, so switching panes never nudges the header.
+            .border_b_2()
             .border_color(rgba(if is_drag_target {
+                self.theme.accent
+            } else if active {
                 self.theme.accent_border
             } else {
                 self.theme.border
@@ -1165,7 +1169,7 @@ impl CobDeckApp {
             .gap_3()
             .bg(rgba(self.theme.panel))
             .border_t_1()
-            .border_color(rgba(self.theme.border))
+            .border_color(rgba(self.theme.separator))
             .text_xs()
             .text_color(rgba(self.theme.muted))
             .child(
@@ -1203,7 +1207,7 @@ impl CobDeckApp {
                             .w(px(1.0))
                             .h(px(13.0))
                             .mx_1()
-                            .bg(rgba(self.theme.border)),
+                            .bg(rgba(self.theme.separator)),
                     )
                     .child(
                         kit::icon_button(

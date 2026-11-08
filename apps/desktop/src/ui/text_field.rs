@@ -954,9 +954,9 @@ impl TextField {
             .h(px(height))
             .w_full()
             .text_sm()
-            .rounded_md()
+            .rounded(px(theme.metrics().radius_md))
             .bg(gpui::rgb(theme.input_bg))
-            .border_1()
+            .border(px(theme.metrics().border_width))
             .border_color(gpui::rgb(if focused {
                 theme.accent
             } else {
@@ -1371,9 +1371,9 @@ impl Render for TextField {
             }))
             .flex()
             .items_center()
-            .rounded_md()
+            .rounded(px(theme.metrics().radius_md))
             .bg(gpui::rgb(theme.input_bg))
-            .border_1()
+            .border(px(theme.metrics().border_width))
             .border_color(gpui::rgb(if focused {
                 theme.accent
             } else {

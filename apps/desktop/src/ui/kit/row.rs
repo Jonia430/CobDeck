@@ -6,19 +6,27 @@
 //! computed here so a visual change is a single edit.
 
 use gpui::prelude::FluentBuilder;
-use gpui::{InteractiveElement, Styled, px, rgb};
+use gpui::{FontWeight, Hsla, InteractiveElement, Styled, px, rgb, transparent_black};
 
 use crate::theme::ThemeSnapshot;
 
 /// The standard list row height. Every list (FILES, SCM, SEARCH, connections)
 /// paints rows at this height so a panel switch does not change density.
-pub const ROW_HEIGHT: f32 = 24.0;
+pub const ROW_HEIGHT: f32 = 26.0;
 /// A denser row for short secondary lists (search hit groups).
-pub const COMPACT_ROW_HEIGHT: f32 = 22.0;
+pub const COMPACT_ROW_HEIGHT: f32 = 24.0;
 /// Indentation added per tree level.
 pub const INDENT_STEP: f32 = 12.0;
 /// Horizontal padding of a list row.
-pub const ROW_PADDING: f32 = 8.0;
+pub const ROW_PADDING: f32 = 10.0;
+/// Corner radius of a row's hover/selection background.
+pub const ROW_RADIUS: f32 = 4.0;
+/// Horizontal inset so a selected row reads as a rounded chip inside the list
+/// instead of a full-width band touching both edges.
+pub const ROW_INSET: f32 = 4.0;
+/// The accent bar reserved on the left of every row; it is transparent when
+/// the row is not selected, so content never shifts as the selection moves.
+const SELECTION_BAR: f32 = 2.0;
 
 /// The interaction state the chrome derives from `RowState`. Hover and press
 /// stay with GPUI's hover style (one hover per element); this type keeps the
@@ -130,13 +138,25 @@ where
 {
     let selected = theme.selected;
     let hover = theme.hover;
+    let accent = theme.accent;
     let interaction = Interaction::from_state(props.state);
     let clickable = props.clickable && !interaction.disabled;
+    // One colour per border in GPUI, so the bar is always 2 px wide and only
+    // its colour changes: a transparent border reserves the space.
+    let bar: Hsla = if interaction.selected {
+        rgb(accent).into()
+    } else {
+        transparent_black()
+    };
     el.h(px(props.height))
+        .mx(px(ROW_INSET))
         .pl(px(
             props.padding_left + props.depth as f32 * props.indent_step
         ))
         .pr(px(props.padding_right))
+        .rounded(px(ROW_RADIUS))
+        .border_l(px(SELECTION_BAR))
+        .border_color(bar)
         .flex()
         .items_center()
         .gap_1()
@@ -145,7 +165,9 @@ where
             this.text_xs()
         })
         .when(props.clickable, |this| this.cursor_pointer())
-        .when(interaction.selected, |this| this.bg(rgb(selected)))
+        .when(interaction.selected, |this| {
+            this.bg(rgb(selected)).font_weight(FontWeight::MEDIUM)
+        })
         .when(clickable, |this| {
             this.hover(move |style| style.bg(rgb(hover)))
         })

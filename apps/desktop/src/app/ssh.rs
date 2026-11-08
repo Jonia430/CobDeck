@@ -867,7 +867,8 @@ impl CobDeckApp {
                     ),
             );
 
-        kit::centered(kit::backdrop(div(), &self.theme, true)).child(panel)
+        kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))
+            .child(kit::fade_body(panel, self.enter_animation()))
     }
 
     /// VS Code's remote host picker: saved hosts first, then "Connect to
@@ -1185,8 +1186,8 @@ impl CobDeckApp {
                     )),
             );
 
-        kit::centered(kit::backdrop(div(), &self.theme, true))
-            .child(panel)
+        kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))
+            .child(kit::fade_body(panel, self.enter_animation()))
             .into_any_element()
     }
 

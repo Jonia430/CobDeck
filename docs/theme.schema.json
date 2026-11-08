@@ -159,14 +159,14 @@
           "type": "number",
           "minimum": 0,
           "maximum": 24,
-          "default": 4,
+          "default": 5,
           "description": "Small controls (buttons, tabs)."
         },
         "radius_md": {
           "type": "number",
           "minimum": 0,
           "maximum": 32,
-          "default": 6,
+          "default": 8,
           "description": "Cards, menus, dialogs."
         },
         "border_width": {

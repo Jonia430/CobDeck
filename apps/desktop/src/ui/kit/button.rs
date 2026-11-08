@@ -5,9 +5,9 @@
 //! pressed feedback cannot drift between panels.
 
 use gpui::prelude::FluentBuilder;
-use gpui::{InteractiveElement, ParentElement, Styled, px, rgb};
+use gpui::{FontWeight, InteractiveElement, ParentElement, Styled, px, rgb};
 
-use crate::theme::ThemeSnapshot;
+use crate::theme::{ThemeSnapshot, blend};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ButtonSize {
@@ -48,26 +48,36 @@ where
     };
     let el = el.cursor_pointer();
     match kind {
+        // Border-only: a dialog must not have three equally loud filled
+        // buttons. The fill belongs to Primary alone.
         ButtonKind::Secondary => el
-            .bg(rgb(theme.input_bg))
             .border(px(border_width))
             .border_color(rgb(theme.border_soft))
             .hover(move |style| style.bg(rgb(theme.hover_strong))),
+        // The affirmative action is the only filled, high-contrast button on
+        // the surface: accent background, window background as its label.
         ButtonKind::Primary => el
-            .bg(rgb(theme.accent_bg))
+            .bg(rgb(theme.accent))
             .border(px(border_width))
-            .border_color(rgb(theme.accent_border))
-            .text_color(rgb(theme.accent))
+            .border_color(rgb(theme.accent))
+            .text_color(rgb(theme.bg))
+            .font_weight(FontWeight::MEDIUM)
             .hover(move |style| style.bg(rgb(theme.accent_hover))),
-        ButtonKind::Accent => el
-            .bg(rgb(theme.accent_bg))
-            .text_color(rgb(theme.accent))
-            .hover(move |style| style.bg(rgb(theme.accent_hover))),
+        // A quiet accent pill for toolbars; hover deepens the tint rather
+        // than flipping to a filled accent (which the label could not read).
+        ButtonKind::Accent => {
+            let hover = blend(theme.accent_bg, theme.accent, 0.20);
+            el.bg(rgb(theme.accent_bg))
+                .text_color(rgb(theme.accent))
+                .font_weight(FontWeight::MEDIUM)
+                .hover(move |style| style.bg(rgb(hover)))
+        }
         ButtonKind::Danger => el
             .bg(rgb(theme.danger_bg))
             .border(px(border_width))
             .border_color(rgb(theme.danger_border))
             .text_color(rgb(theme.danger_text))
+            .font_weight(FontWeight::MEDIUM)
             .hover(move |style| style.bg(rgb(theme.danger)).text_color(rgb(theme.bg))),
         ButtonKind::Ghost => el.hover(move |style| style.bg(rgb(theme.hover_strong))),
     }
@@ -202,8 +212,8 @@ where
 {
     let accent = theme.accent;
     let track = if on { accent } else { theme.border_strong };
-    el.w(px(22.0))
-        .h(px(12.0))
+    el.w(px(26.0))
+        .h(px(14.0))
         .flex()
         .items_center()
         .rounded_full()
@@ -211,9 +221,10 @@ where
         .cursor_pointer()
         .child(
             gpui::div()
-                .size(px(8.0))
+                .size(px(10.0))
                 .rounded_full()
                 .bg(rgb(theme.bg))
-                .when(on, |this| this.ml(px(12.0))),
+                .ml(px(2.0))
+                .when(on, |this| this.ml(px(14.0))),
         )
 }

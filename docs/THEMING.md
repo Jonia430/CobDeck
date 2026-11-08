@@ -139,8 +139,8 @@ background = "#0b0e14"         # 省略则等于 foundation.bg
 foreground = "#d7dde7"         # 省略则等于 foundation.text
 
 [metrics]
-radius_sm = 4.0                # 控件（按钮、输入框）
-radius_md = 6.0                # 卡片、对话框、弹出菜单
+radius_sm = 5.0                # 控件（按钮、输入框）
+radius_md = 8.0                # 卡片、对话框、弹出菜单
 border_width = 1.0             # 描边宽度
 terminal_padding = 6.0         # 终端首个单元格到面板边的内缩
 scrollbar_width = 8.0          # 滚动条悬停/拖动宽度与命中带
@@ -376,7 +376,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] **P6-1** `ui/motion.rs`（2026-11-08）：`MotionSpec { enabled, duration_ms, easing }` 作为显示数据加进 `cob-theme`（新 `[motion]` 段，默认 `enabled=true / 140ms / ease-out`），经 `ThemeSnapshot::motion()` 读取；`ui/motion.rs` 把 easing 映射到 GPUI 动画，提供 `fade_in`/`rise_in` 两个入场辅助与 `reduced_motion()`（`COBDECK_REDUCE_MOTION` 或 Windows `SPI_GETCLIENTAREAANIMATION`）。GPUI 0.2.2 的动画是“挂载时播放一次”的 `with_animation`，没有可驱动的 presence/出场状态机，因此本期只做**入场**；出场即卸载，无动画（文档已说明）。`spring` 映射为 quintic settle：GPUI 断言 easing 输出必须在 `0..=1`，无法表达过冲。
 - [x] **P6-2** 材质（2026-11-08）：`ui/material.rs` 两级 elevation（`Elevation::{Raised, Floating}`，颜色由 `ThemeSnapshot::shadow` 从主题背景推导，浅色主题不会出现硬黑），`kit::card`/`kit::menu_surface`/`kit::palette` 统一使用；浮动面板是 95% 不透明的 `panel` + 1% 竖向渐变 + 顶部 1px 高光（`frosted_background`/`frosted_highlight`，作为子元素绘制，因为 GPUI 的四边共用一个边框色）；输入框聚焦时加 `focus_ring`（spread-only `BoxShadow`，accent 半透明），两条渲染路径都覆盖。**决定不做**：渐变描边需要“外层渐变 + 1px padding + 内层内容”的包装，所有浮动表面都得改结构，收益不值；毛玻璃噪点需要自绘 shader，超出 GPUI 0.2.2 的公开能力。
 - [x] **P6-3** **决定不做**（2026-11-08，产品决定）：滚动条淡出 + 惯性在 GPUI 0.2.2 上没有可动画的滚动偏移接口，列表也没有内建滚动条可淡出；唯一自绘滚动条属于终端，而终端按 P6-4 必须零动效。实现它要从零写一个自定义虚拟滚动容器并接管所有列表的命中测试，成本高、收益低，且可能引入滚动/点击回归，因此不进入本项目。滚动仍保持原生、即时响应；不再作为待办跟踪。
-- [x] **P6-4** 小面积动效（2026-11-08）：命令面板用 `rise_in`（淡入 + 6px 上浮），右键菜单与设置页主题/提示符下拉用 `fade_in`（绝对定位元素只做透明度，避免 `relative` 覆盖锚点定位）。终端、编辑器、diff、所有列表与对话框**零动效**；Toast/Tab 指示条/独立徽标在当前 UI 中不存在，无需处理。
+- [x] **P6-4** 小面积动效（2026-11-08）：命令面板用 `rise_in`（淡入 + 6px 上浮），右键菜单与设置页主题/提示符下拉用 `fade_in`（绝对定位元素只做透明度，避免 `relative` 覆盖锚点定位）。终端、编辑器、diff 与所有列表保持**零动效**。对话框在 2026-11-08 的外观重设计中扩展为“遮罩淡入 + 卡片淡入”（同一 `MotionSpec`，见 P8-5）；仍不做出场动画——GPUI 0.2.2 的 `with_animation` 只在挂载时播放一次。Toast/Tab 指示条/独立徽标在当前 UI 中不存在，无需处理。
 - [x] **P6-5** 帧预算闸门（2026-11-08）：`FrameBudget` 增加 300 帧样本窗，`frame_p95` 取最近秩 P95；每 300 帧比较 `ui::motion::FRAME_BUDGET_MS = 8 ms`，超限且主题/系统允许动效时置 `motion_degraded`（进程内粘滞）、`log::warn!` 并 `cx.notify()` 重绘一帧。减少动效跟随 Windows `SPI_GETCLIENTAREAANIMATION`（`windows-sys` 新增 `Win32_UI_WindowsAndMessaging`），并可用 `COBDECK_REDUCE_MOTION` 强制关闭。单测 `the_frame_gate_uses_the_nearest_rank_p95`。
 - [x] **P6-6** 动效 spike（2026-11-08，改为可复现的自动采样，不用录屏）：新增 `scripts/motion-spike.ps1` —— 用 release 构建 + `COBDECK_FRAME_BUDGET=1` + `RUST_LOG=debug` 启动真实窗口，`scripts/ui.ps1` 连续开合命令面板 60 次（每次 220/160 ms），从日志汇总 `FrameBudget` 的 avg/P95/max，并在稳定态截一张 PNG 作为“用户读到的帧”。实跑：**1200 帧采样，avg 0.09 ms，P95 0.11 ms，max 1.19 ms，未触发 8 ms 闸门，无 panic** → 命令面板入场保留，默认 `140ms/ease-out` 不改。Tab 指示条与毛玻璃近似的结论是**不投入**：前者需要测量并动画绝对定位的指示条，tab 增删/滚动时风险高且当前整块底色已足够；后者在 GPUI 0.2.2 没有 backdrop blur，自绘噪点的成本与观感收益不成比例。结论即“三个 spike 各有一个决定”，不再需要 GIF。
 
@@ -390,6 +390,20 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] **P7-4** 自动重载与环境变量（2026-11-08）：`theme::reload_if_changed` 在打开设置页时比较目录指纹（每个 `.toml` 的名字 + mtime + 长度，外加目录 mtime），有变化才重扫并重新应用当前主题；未变化时保持 revision，不触发缓存失效。`COBDECK_THEME_DIR`（`cob-brand::THEME_DIR_ENV`）覆盖用户主题目录，供自动化/截图使用；设置页的 “Open themes folder” 也打开被覆盖的目录。单测 `the_directory_stamp_changes_when_a_theme_file_is_edited`。
 
 **验收**：按文档从零写一个主题到生效 ≤ 5 分钟；坏主题的错误能被定位到文件与行；按文档新增一个 kit 组件无需改 feature 的样式代码。
+
+### P8 外观重设计（2026-11-08，按产品决定）
+
+目标：不改布局与逻辑，只重做颜色、层级、组件状态与浮层动效。改动范围限定在 `cob-theme`、`ui/kit/`、`ui/material.rs`、`ui/motion.rs`、`ui/text_field.rs` 与少量 `app/**` 的静态颜色。
+
+- [x] **P8-1** 默认主题改为“石墨 + 玉青”：`bg #0a0e14 / panel #111823 / panel_alt #172031 / surface #1f2b3d / border #263246 / text #e4e9f0 / muted #8d99aa / accent #5eead4`；`themes/cobdeck.toml` 与 `CATALOG` 同步，ANSI 16 色重排。
+- [x] **P8-2** `derive_palette` 的层级修复：hover 保持中性（5.5%），**选中改为 accent 18% 混合**（原来两者只差 4%，选中读起来只是“更 hover”）；`editor_bg` 提到接近 panel；`tab_active_bg = panel_alt`；`border_soft`/`separator` 变安静，`border_strong` 更清楚；accent 的 `*_bg`/`*_border` 加深。新增单测 `selection_is_distinct_from_hover`。
+- [x] **P8-3** `UiMetrics` 默认值 `radius_sm 5 / radius_md 8`（`docs/theme.schema.json` 与 §4.2 示例同步）。
+- [x] **P8-4** kit：行高 24→26、内边距 8→10、行圆角 4、左右 4px 内缩、左侧 2px 透明/accent 指示条（宽度恒定，选中不位移）、选中字重 MEDIUM；Primary 按钮改为实心 accent + `bg` 文字，Secondary 改为描边；tab 激活态加 2px accent 底边；toggle 22×12→26×14。
+- [x] **P8-5** 浮层动效：`kit::backdrop` 的遮罩改为子元素并淡入；`kit::fade_body` 包裹对话框卡片淡入（同一 `MotionSpec`，仍受 reduced-motion 与帧预算闸门控制）。13 处对话框接入；命令面板/菜单保持原有 `rise_in`/`fade_in`。
+- [x] **P8-6** 视觉验证：真实窗口截图 `target/smoke/jade-clean2.png`（主界面）、`settings.png`（设置）、`palette.png`（命令面板），仅本地验证、不提交；`cargo test -p cobdeck` 212 通过。
+- [x] **P8-7** 修复“打开主题目录”不弹窗（2026-11-08）：Windows 上 `platform::open_directory` 从 `Command::new("explorer.exe")` 改为 `ShellExecuteExW`。前者 spawn 成功但窗口不出现；`ShellExecuteW` 在非 STA 线程返回 `SE_ERR_ACCESSDENIED`（5）。Cargo 增加 `Win32_Foundation` 与 `Win32_System_Registry` feature。
+
+**未做（明确记录）**：hover/pressed 过渡仍不可做（GPUI 0.2.2 的 `hover` 样式即时生效，没有可驱动的状态机）；对话框出场仍无动画；`docs/overview.png` 仍是旧主题截图，待产品确认后替换。
 
 ## 8. 风险与对策
 
@@ -416,6 +430,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] 交互一致性：FILES / GIT / SEARCH / CONNECTIONS 四类列表的 hover、选中、键盘操作视觉与行为一致；`interaction_styling_lives_in_kit` 允许清单为 0（2026-11-08，四类列表共用 `kit::Row` 与 `RowNav`）。
 - [x] 动效 spike 数据（2026-11-08）：`scripts/motion-spike.ps1` 60 次开合、1200 帧样本，命令面板入场 avg 0.09 ms / P95 0.11 ms / max 1.19 ms；`scripts/smoke.ps1` 已同步解析带 P95 的新日志格式并在报告里增加 P95 列。
 - [x] 动效闸门：`FrameBudget` P95 ≤ 8 ms 时正常播放；超限自动降级且只记录一次 `warn`；`COBDECK_REDUCE_MOTION=1` 与 Windows 关闭“显示动画”都得到无动效界面，功能不变（2026-11-08，单测 `the_frame_gate_uses_the_nearest_rank_p95`、`a_disabled_or_instant_spec_produces_no_animation`）。
+- [x] 外观重设计（2026-11-08）：主界面/设置/命令面板截图见 §7 P8-6；`selection_is_distinct_from_hover`、`palettes_have_readable_contrast` 通过。
 - [ ] 关闭外观（默认主题 + 减少动效）后所有功能与交互不变；外观不是任何功能的前置条件。
 - [ ] 关闭主题功能（回退默认）不影响任何会话/文件/Git 行为。
 

@@ -24,8 +24,8 @@ pub enum Elevation {
 /// tight contact one) read as depth without a visible hard edge.
 pub fn elevation(theme: &ThemeSnapshot, level: Elevation) -> Vec<BoxShadow> {
     let (offset, ambient, contact, alpha) = match level {
-        Elevation::Raised => (4.0, 14.0, 2.0, 0x2c),
-        Elevation::Floating => (8.0, 24.0, 3.0, 0x3c),
+        Elevation::Raised => (6.0, 20.0, 3.0, 0x38),
+        Elevation::Floating => (10.0, 32.0, 4.0, 0x4a),
     };
     vec![
         BoxShadow {
@@ -52,7 +52,7 @@ pub const FLOATING_ALPHA: u8 = 0xf2;
 /// vertical gradient (1% lighter at the top). This is the "frosted" cue that
 /// does not need a backdrop blur — only the gradient and a highlight edge.
 pub fn frosted_background(theme: &ThemeSnapshot) -> Background {
-    let top = theme.translucent(mix(theme.panel, theme.text, 0.035), FLOATING_ALPHA);
+    let top = theme.translucent(mix(theme.panel, theme.text, 0.05), FLOATING_ALPHA);
     let bottom = theme.translucent(theme.panel, FLOATING_ALPHA);
     linear_gradient(
         180.0,
@@ -64,7 +64,7 @@ pub fn frosted_background(theme: &ThemeSnapshot) -> Background {
 /// The 1 px light line along the top edge of a floating surface. Drawn as a
 /// child because GPUI borders have one colour for all four sides.
 pub fn frosted_highlight(theme: &ThemeSnapshot) -> Rgba {
-    theme.translucent(mix(theme.panel, theme.text, 0.12), 0x66)
+    theme.translucent(mix(theme.panel, theme.text, 0.18), 0x80)
 }
 
 /// The halo around a focused text field. A spread-only shadow is the closest
@@ -72,9 +72,9 @@ pub fn frosted_highlight(theme: &ThemeSnapshot) -> Rgba {
 /// the field's own accent border.
 pub fn focus_ring(theme: &ThemeSnapshot) -> Vec<BoxShadow> {
     vec![BoxShadow {
-        color: theme.translucent(theme.accent, 0x50).into(),
+        color: theme.translucent(theme.accent, 0x66).into(),
         offset: point(px(0.0), px(0.0)),
-        blur_radius: px(3.0),
+        blur_radius: px(4.0),
         spread_radius: px(1.0),
     }]
 }
@@ -109,6 +109,6 @@ mod tests {
         let ring = focus_ring(&theme::snapshot());
         assert_eq!(ring.len(), 1);
         assert_eq!(ring[0].spread_radius, px(1.0));
-        assert_eq!((ring[0].color.a * 255.0).round() as u8, 0x50);
+        assert_eq!((ring[0].color.a * 255.0).round() as u8, 0x66);
     }
 }

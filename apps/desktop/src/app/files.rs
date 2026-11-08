@@ -2589,13 +2589,13 @@ impl CobDeckApp {
         };
         let count = pending.clipboard.paths.len();
         let target = pending.target_dir.clone();
-        kit::centered(kit::backdrop(div(), &self.theme, true))
+        kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _event, _window, cx| {
                 // Clicking the backdrop cancels, like the other modal dialogs.
                 this.pending_move_conflict = None;
                 cx.notify();
             }))
-            .child(
+            .child(kit::fade_body(
                 div()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .w(px(440.0))
@@ -2686,8 +2686,8 @@ impl CobDeckApp {
                                     }))
                                     .child(self.tr("Overwrite", "覆盖")),
                             ),
-                    ),
-            )
+                    )
+            , self.enter_animation()))
             .into_any_element()
     }
 }

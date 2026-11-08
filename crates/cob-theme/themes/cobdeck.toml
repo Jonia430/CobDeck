@@ -6,19 +6,19 @@ name = "CobDeck"
 scheme = "dark"
 
 [foundation]
-bg = "#080a0d"
-panel = "#0d1117"
-panel_alt = "#111821"
-surface = "#141b24"
-border = "#1c2430"
-text = "#d6dbe2"
-muted = "#8b95a5"
+bg = "#0a0e14"
+panel = "#111823"
+panel_alt = "#172031"
+surface = "#1f2b3d"
+border = "#263246"
+text = "#e4e9f0"
+muted = "#8d99aa"
 
 [semantic]
-accent = "#c8f56a"
-danger = "#ff6b6b"
-warn = "#f0b866"
+accent = "#5eead4"
+danger = "#ff7a85"
+warn = "#f2c077"
 info = "#7cc4ff"
 
 [terminal]
-ansi = ["#292b2f", "#ff6b6b", "#8bd49c", "#e6c07b", "#7aa2f7", "#bb9af7", "#7dcfff", "#a9adb3", "#5d6470", "#f38d8f", "#a2d6b1", "#e1c89a", "#96b3f1", "#c3aef1", "#98d3f6", "#d6dbe2"]
+ansi = ["#2d3137", "#ff7a85", "#8be9a8", "#f2c077", "#7cb8ff", "#c9a7ff", "#5eead4", "#b4b9c0", "#5f6876", "#f79ba5", "#a6e9be", "#eecc9b", "#9bc7fb", "#d1bbfb", "#86eadc", "#e4e9f0"]

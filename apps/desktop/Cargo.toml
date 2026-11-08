@@ -52,9 +52,12 @@ gpui = { version = "0.2.2", default-features = false, features = ["windows-manif
 [target.'cfg(windows)'.dependencies]
 # CF_HDROP for copying files to Explorer and other applications.
 windows-sys = { workspace = true, features = [
+    # HWND/HINSTANCE for ShellExecuteW and the DataExchange types.
+    "Win32_Foundation",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Registry",
     "Win32_UI_Shell",
     # SPI_GETCLIENTAREAANIMATION: the OS reduced-motion switch.
     "Win32_UI_WindowsAndMessaging",

@@ -4,25 +4,39 @@
 //! selected / close implementation.
 
 use gpui::prelude::FluentBuilder;
-use gpui::{FontWeight, InteractiveElement, Styled, px, rgb};
+use gpui::{FontWeight, Hsla, InteractiveElement, Styled, px, rgb, transparent_black};
 
 use crate::theme::ThemeSnapshot;
 
 /// A pane/editor tab in the window tab bar.
+///
+/// The active tab is the raised plane plus a 2 px accent underline. The
+/// underline is painted as a bottom border that is always 2 px wide and only
+/// changes colour, so switching tabs cannot shift the label by a pixel. The
+/// separator border on the right is gone: with a filled active tab and a
+/// transparent idle one, a vertical line on every tab was noise.
 pub fn editor_tab<E>(el: E, theme: &ThemeSnapshot, active: bool) -> E
 where
     E: Styled + InteractiveElement + FluentBuilder,
 {
     let hover = theme.hover;
+    let active_bg = theme.panel_alt;
+    let indicator: Hsla = if active {
+        rgb(theme.accent).into()
+    } else {
+        transparent_black()
+    };
     el.h_full()
         .px_3()
         .flex()
         .items_center()
         .gap_2()
-        .border_r_1()
-        .border_color(rgb(theme.border))
+        .border_b_2()
+        .border_color(indicator)
         .cursor_pointer()
-        .when(active, |this| this.bg(rgb(theme.panel_alt)))
+        .when(active, |this| {
+            this.bg(rgb(active_bg)).font_weight(FontWeight::MEDIUM)
+        })
         .hover(move |style| style.bg(rgb(hover)))
 }
 
@@ -49,8 +63,10 @@ where
         .py_1()
         .rounded(px(theme.metrics().radius_sm))
         .text_xs()
-        .text_color(rgb(if active { theme.text } else { theme.muted }))
-        .when(active, |this| this.bg(rgb(theme.selected)))
+        .text_color(rgb(if active { theme.accent } else { theme.muted }))
+        .when(active, |this| {
+            this.bg(rgb(theme.selected)).font_weight(FontWeight::MEDIUM)
+        })
         .cursor_pointer()
         .hover(move |style| style.text_color(rgb(hover_text)))
 }

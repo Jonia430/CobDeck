@@ -180,9 +180,12 @@ pub(crate) fn derive_palette(input: &PaletteInputs) -> UiPalette {
     let muted = input.muted;
     let accent = input.accent;
 
-    let hover = mix(panel, text, if dark { 0.06 } else { 0.05 });
-    let hover_strong = mix(panel, text, if dark { 0.12 } else { 0.10 });
-    let selected = mix(panel, text, if dark { 0.10 } else { 0.08 });
+    // Hover is a neutral lift; selection is an accent wash. They used to be a
+    // neutral 6% and 10% — 4% apart, so a chosen row read as "a bit more
+    // hovered" instead of "chosen". One is now hue, the other luminance.
+    let hover = mix(panel, text, if dark { 0.055 } else { 0.045 });
+    let hover_strong = mix(panel, text, if dark { 0.105 } else { 0.090 });
+    let selected = mix(panel, accent, 0.18);
 
     let bright_foreground = if dark {
         mix(text, 0xffffff, 0.30)
@@ -216,18 +219,24 @@ pub(crate) fn derive_palette(input: &PaletteInputs) -> UiPalette {
         bg,
         panel,
         panel_alt: input.panel_alt,
-        editor_bg: mix(bg, panel, 0.45),
+        // The content plane sits close to the dock panel instead of sinking
+        // below it, so the editor reads as the main surface rather than a hole.
+        editor_bg: mix(bg, panel, 0.75),
         input_bg: input.surface,
         hover,
         hover_strong,
         selected,
-        selection_bg: mix(panel, accent, if dark { 0.28 } else { 0.22 }),
-        tab_active_bg: mix(panel, text, 0.05),
-        tab_inactive_bg: mix(panel, bg, 0.45),
+        selection_bg: mix(panel, accent, if dark { 0.30 } else { 0.24 }),
+        // The active tab is the raised plane; an inactive one recedes into the
+        // window background. The kit adds the accent indicator on top.
+        tab_active_bg: input.panel_alt,
+        tab_inactive_bg: mix(panel, bg, 0.55),
         border: input.border,
-        border_soft: mix(input.border, text, 0.06),
-        border_strong: mix(input.border, text, 0.18),
-        separator: mix(input.border, text, 0.10),
+        // Quiet by default, clear only where a boundary matters: 1px lines on
+        // every edge are what made the shell read as a wireframe.
+        border_soft: mix(input.border, panel, 0.42),
+        border_strong: mix(input.border, text, 0.22),
+        separator: mix(input.border, panel, 0.62),
         text,
         text_secondary: mix(text, muted, 0.35),
         muted,
@@ -235,15 +244,15 @@ pub(crate) fn derive_palette(input: &PaletteInputs) -> UiPalette {
         dim: mix(muted, bg, 0.42),
         disabled: mix(muted, bg, 0.55),
         accent,
-        accent_hover: mix(panel, accent, if dark { 0.18 } else { 0.20 }),
-        accent_bg: mix(panel, accent, if dark { 0.10 } else { 0.12 }),
-        accent_bg_dim: mix(panel, accent, 0.06),
-        accent_border: mix(panel, accent, 0.30),
-        accent_border_strong: mix(panel, accent, 0.45),
+        accent_hover: mix(accent, text, if dark { 0.16 } else { 0.10 }),
+        accent_bg: mix(panel, accent, if dark { 0.16 } else { 0.14 }),
+        accent_bg_dim: mix(panel, accent, 0.08),
+        accent_border: mix(panel, accent, 0.40),
+        accent_border_strong: mix(panel, accent, 0.62),
         danger: input.danger,
         danger_text: mix(input.danger, text, 0.50),
-        danger_bg: mix(panel, input.danger, 0.15),
-        danger_border: mix(panel, input.danger, 0.40),
+        danger_bg: mix(panel, input.danger, 0.16),
+        danger_border: mix(panel, input.danger, 0.42),
         warn: input.warn,
         warn_bg: mix(panel, input.warn, 0.15),
         success_text: mix(success, text, 0.35),
@@ -289,18 +298,18 @@ pub const CATALOG: [ThemeSpec; 9] = [
         theme: Theme::CobDeck,
         name: cob_brand::NAME,
         scheme: Scheme::Dark,
-        bg: 0x080a0d,
-        panel: 0x0d1117,
-        panel_alt: 0x111821,
-        surface: 0x141b24,
-        border: 0x1c2430,
-        text: 0xd6dbe2,
-        muted: 0x8b95a5,
-        accent: 0xc8f56a,
-        danger: 0xff6b6b,
-        warn: 0xf0b866,
+        bg: 0x0a0e14,
+        panel: 0x111823,
+        panel_alt: 0x172031,
+        surface: 0x1f2b3d,
+        border: 0x263246,
+        text: 0xe4e9f0,
+        muted: 0x8d99aa,
+        accent: 0x5eead4,
+        danger: 0xff7a85,
+        warn: 0xf2c077,
         info: 0x7cc4ff,
-        ansi: [0xff6b6b, 0x8bd49c, 0xe6c07b, 0x7aa2f7, 0xbb9af7, 0x7dcfff],
+        ansi: [0xff7a85, 0x8be9a8, 0xf2c077, 0x7cb8ff, 0xc9a7ff, 0x5eead4],
     },
     ThemeSpec {
         theme: Theme::CatppuccinMocha,
@@ -613,6 +622,25 @@ mod tests {
             assert_ne!(
                 palette.bg, palette.panel,
                 "{} has no panel separation",
+                spec.name
+            );
+        }
+    }
+
+    /// Selection must read as "chosen", not as "a little more hovered". The
+    /// two states used to be neutral tints 4 % apart; selection is now an
+    /// accent wash, so a row cannot lose its state when the pointer moves.
+    #[test]
+    fn selection_is_distinct_from_hover() {
+        fn distance(a: u32, b: u32) -> f32 {
+            let channel = |shift: u32| ((a >> shift) & 0xff) as f32 - ((b >> shift) & 0xff) as f32;
+            (channel(16).powi(2) + channel(8).powi(2) + channel(0).powi(2)).sqrt()
+        }
+        for spec in CATALOG {
+            let palette = spec.palette();
+            assert!(
+                distance(palette.selected, palette.hover) > 24.0,
+                "{} selection is too close to hover",
                 spec.name
             );
         }

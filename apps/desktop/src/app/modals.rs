@@ -99,8 +99,8 @@ impl CobDeckApp {
                             .child(self.tr("Delete", "删除")),
                     ),
             );
-        kit::centered(kit::backdrop(div(), &self.theme, true))
-            .child(panel)
+        kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))
+            .child(kit::fade_body(panel, self.enter_animation()))
             .into_any_element()
     }
 
@@ -189,8 +189,8 @@ impl CobDeckApp {
                     .into_any_element(),
             );
         }
-        kit::centered(kit::backdrop(div(), &self.theme, true))
-            .child(
+        kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))
+            .child(kit::fade_body(
                 div()
                     .w(px(760.0))
                     .max_h(px(720.0))
@@ -257,8 +257,8 @@ impl CobDeckApp {
                                 "Stage only some of the file's changes: each block below can be staged or unstaged on its own. Esc closes this.",
                                 "这里把文件的改动拆成一块块，可以只暂存/取消暂存其中某一块（部分暂存）。按 Esc 关闭。",
                             )),
-                    ),
-            )
+                    )
+            , self.enter_animation()))
             .into_any_element()
     }
 
@@ -279,8 +279,8 @@ impl CobDeckApp {
                 )
                 .child(input)
         };
-        kit::centered(kit::backdrop(div(), &self.theme, true))
-            .child(
+        kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))
+            .child(kit::fade_body(
                 div()
                     .w(px(460.0))
                     .rounded_lg()
@@ -349,7 +349,8 @@ impl CobDeckApp {
                                 .child(self.tr("Register", "注册")),
                             ),
                     ),
-            )
+                self.enter_animation(),
+            ))
             .into_any_element()
     }
 
@@ -429,8 +430,8 @@ impl CobDeckApp {
         );
         let close = self.tr("Close", "关闭");
 
-        kit::centered(kit::backdrop(div(), &self.theme, true))
-            .child(
+        kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))
+            .child(kit::fade_body(
                 div()
                     .w(px(480.0))
                     .rounded_lg()
@@ -482,7 +483,8 @@ impl CobDeckApp {
                             .child(close),
                         ),
                     ),
-            )
+                self.enter_animation(),
+            ))
             .into_any_element()
     }
 
@@ -491,8 +493,8 @@ impl CobDeckApp {
             return div().into_any_element();
         };
         let input = state.input.clone();
-        kit::centered(kit::backdrop(div(), &self.theme, true))
-            .child(
+        kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))
+            .child(kit::fade_body(
                 div()
                     .w(px(360.0))
                     .rounded_lg()
@@ -542,7 +544,8 @@ impl CobDeckApp {
                                 .child(self.tr("Save", "保存")),
                             ),
                     ),
-            )
+                self.enter_animation(),
+            ))
             .into_any_element()
     }
 
@@ -550,8 +553,8 @@ impl CobDeckApp {
         let Some(input) = self.new_tab_input.clone() else {
             return div().into_any_element();
         };
-        kit::centered(kit::backdrop(div(), &self.theme, true))
-            .child(
+        kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))
+            .child(kit::fade_body(
                 div()
                     .w(px(440.0))
                     .rounded_lg()
@@ -613,7 +616,8 @@ impl CobDeckApp {
                                 .child(self.tr("Create", "创建")),
                             ),
                     ),
-            )
+                self.enter_animation(),
+            ))
             .into_any_element()
     }
 
@@ -631,8 +635,8 @@ impl CobDeckApp {
         let picker_section = remote
             .then(|| self.remote_picker_section(cx))
             .unwrap_or_else(|| div().into_any_element());
-        kit::centered(kit::backdrop(div(), &self.theme, true))
-            .child(
+        kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))
+            .child(kit::fade_body(
                 div()
                     .w(px(560.0))
                     .rounded_lg()
@@ -718,8 +722,8 @@ impl CobDeckApp {
                                         self.tr("Add", "添加")
                                     }),
                             ),
-                    ),
-            )
+                    )
+            , self.enter_animation()))
             .into_any_element()
     }
 
@@ -777,8 +781,8 @@ impl CobDeckApp {
             .child(confirm_label)
         };
 
-        kit::centered(kit::backdrop(div(), &self.theme, true))
-            .child(
+        kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))
+            .child(kit::fade_body(
                 kit::card(&self.theme, Some(width)).children(content).child(
                     div()
                         .flex()
@@ -787,7 +791,8 @@ impl CobDeckApp {
                         .child(cancel)
                         .child(confirm),
                 ),
-            )
+                self.enter_animation(),
+            ))
             .into_any_element()
     }
 

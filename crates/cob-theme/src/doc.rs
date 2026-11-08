@@ -115,8 +115,8 @@ pub struct UiMetrics {
 impl Default for UiMetrics {
     fn default() -> Self {
         Self {
-            radius_sm: 4.0,
-            radius_md: 6.0,
+            radius_sm: 5.0,
+            radius_md: 8.0,
             border_width: 1.0,
             terminal_padding: 6.0,
             scrollbar_width: 8.0,
