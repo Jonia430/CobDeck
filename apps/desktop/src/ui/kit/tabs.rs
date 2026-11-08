@@ -1,0 +1,71 @@
+//! Tab chrome shared by the editor tab bar and the settings page.
+//!
+//! The two tabs differ only in size and wording, so they share one hover /
+//! selected / close implementation.
+
+use gpui::prelude::FluentBuilder;
+use gpui::{FontWeight, InteractiveElement, Styled, px, rgb};
+
+use crate::theme::ThemeSnapshot;
+
+/// A pane/editor tab in the window tab bar.
+pub fn editor_tab<E>(el: E, theme: &ThemeSnapshot, active: bool) -> E
+where
+    E: Styled + InteractiveElement + FluentBuilder,
+{
+    let hover = theme.hover;
+    el.h_full()
+        .px_3()
+        .flex()
+        .items_center()
+        .gap_2()
+        .border_r_1()
+        .border_color(rgb(theme.border))
+        .cursor_pointer()
+        .when(active, |this| this.bg(rgb(theme.panel_alt)))
+        .hover(move |style| style.bg(rgb(hover)))
+}
+
+/// The label inside an editor tab, dimmed while inactive.
+pub fn editor_tab_label<E: Styled>(el: E, theme: &ThemeSnapshot, active: bool) -> E {
+    el.text_sm()
+        .text_color(rgb(if active { theme.text } else { theme.muted }))
+}
+
+/// The zoom marker painted next to a zoomed tab's name.
+pub fn zoom_marker<E: Styled>(el: E, theme: &ThemeSnapshot) -> E {
+    el.text_sm()
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(theme.accent))
+}
+
+/// A settings-page section tab.
+pub fn section_tab<E>(el: E, theme: &ThemeSnapshot, active: bool) -> E
+where
+    E: Styled + InteractiveElement + FluentBuilder,
+{
+    let hover_text = theme.text;
+    el.px_2()
+        .py_1()
+        .rounded(px(theme.metrics().radius_sm))
+        .text_xs()
+        .text_color(rgb(if active { theme.text } else { theme.muted }))
+        .when(active, |this| this.bg(rgb(theme.selected)))
+        .cursor_pointer()
+        .hover(move |style| style.text_color(rgb(hover_text)))
+}
+
+/// The `×` that closes a tab.
+pub fn tab_close<E>(el: E, theme: &ThemeSnapshot) -> E
+where
+    E: Styled + InteractiveElement + FluentBuilder,
+{
+    let text = theme.text;
+    let strong = theme.hover_strong;
+    el.px_1()
+        .rounded(px(theme.metrics().radius_sm))
+        .text_xs()
+        .text_color(rgb(theme.muted))
+        .cursor_pointer()
+        .hover(move |style| style.text_color(rgb(text)).bg(rgb(strong)))
+}
