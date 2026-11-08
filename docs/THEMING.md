@@ -1,6 +1,6 @@
 # 主题系统设计与待办
 
-更新于 2026-11-08（P7 完成；P6 动效基座完成，材质/滚动为部分项）。目标：把**显示层**从**内核**里彻底剥离，让主题成为可外部编辑、可热加载的显示数据；让同类组件只有一份交互实现；改主题/改外观只改显示效果，不改终端/会话/行模型/文件/Git 的任何行为。
+更新于 2026-11-08（P6、P7 完成；P6-3 滚动按产品决定不做，剩余仅人工验收）。目标：把**显示层**从**内核**里彻底剥离，让主题成为可外部编辑、可热加载的显示数据；让同类组件只有一份交互实现；改主题/改外观只改显示效果，不改终端/会话/行模型/文件/Git 的任何行为。
 
 相关：[ARCHITECTURE.md](ARCHITECTURE.md)（会话数据流与 `SetPalette` 契约）、[CODE-REVIEW-2026-11-01.md](CODE-REVIEW-2026-11-01.md)（P0-17 主题调色板到不了终端单元格的修复记录）。
 
@@ -375,7 +375,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 - [x] **P6-1** `ui/motion.rs`（2026-11-08）：`MotionSpec { enabled, duration_ms, easing }` 作为显示数据加进 `cob-theme`（新 `[motion]` 段，默认 `enabled=true / 140ms / ease-out`），经 `ThemeSnapshot::motion()` 读取；`ui/motion.rs` 把 easing 映射到 GPUI 动画，提供 `fade_in`/`rise_in` 两个入场辅助与 `reduced_motion()`（`COBDECK_REDUCE_MOTION` 或 Windows `SPI_GETCLIENTAREAANIMATION`）。GPUI 0.2.2 的动画是“挂载时播放一次”的 `with_animation`，没有可驱动的 presence/出场状态机，因此本期只做**入场**；出场即卸载，无动画（文档已说明）。`spring` 映射为 quintic settle：GPUI 断言 easing 输出必须在 `0..=1`，无法表达过冲。
 - [x] **P6-2** 材质（2026-11-08）：`ui/material.rs` 两级 elevation（`Elevation::{Raised, Floating}`，颜色由 `ThemeSnapshot::shadow` 从主题背景推导，浅色主题不会出现硬黑），`kit::card`/`kit::menu_surface`/`kit::palette` 统一使用；浮动面板是 95% 不透明的 `panel` + 1% 竖向渐变 + 顶部 1px 高光（`frosted_background`/`frosted_highlight`，作为子元素绘制，因为 GPUI 的四边共用一个边框色）；输入框聚焦时加 `focus_ring`（spread-only `BoxShadow`，accent 半透明），两条渲染路径都覆盖。**决定不做**：渐变描边需要“外层渐变 + 1px padding + 内层内容”的包装，所有浮动表面都得改结构，收益不值；毛玻璃噪点需要自绘 shader，超出 GPUI 0.2.2 的公开能力。
-- [ ] **P6-3**（未实现，2026-11-08 评估）`ui/scroll.rs`（滚动条淡出 + 惯性）：GPUI 0.2.2 对 `uniform_list`/`overflow_y_scroll` 不暴露滚动偏移的可动画接口，也没有内建滚动条；终端滚动条是自绘的，但 P6-4 明确要求终端零动效。要做得从零写一个自定义虚拟滚动容器并接管所有列表的命中测试，收益/风险不匹配，留待后续单独立项。
+- [x] **P6-3** **决定不做**（2026-11-08，产品决定）：滚动条淡出 + 惯性在 GPUI 0.2.2 上没有可动画的滚动偏移接口，列表也没有内建滚动条可淡出；唯一自绘滚动条属于终端，而终端按 P6-4 必须零动效。实现它要从零写一个自定义虚拟滚动容器并接管所有列表的命中测试，成本高、收益低，且可能引入滚动/点击回归，因此不进入本项目。滚动仍保持原生、即时响应；不再作为待办跟踪。
 - [x] **P6-4** 小面积动效（2026-11-08）：命令面板用 `rise_in`（淡入 + 6px 上浮），右键菜单与设置页主题/提示符下拉用 `fade_in`（绝对定位元素只做透明度，避免 `relative` 覆盖锚点定位）。终端、编辑器、diff、所有列表与对话框**零动效**；Toast/Tab 指示条/独立徽标在当前 UI 中不存在，无需处理。
 - [x] **P6-5** 帧预算闸门（2026-11-08）：`FrameBudget` 增加 300 帧样本窗，`frame_p95` 取最近秩 P95；每 300 帧比较 `ui::motion::FRAME_BUDGET_MS = 8 ms`，超限且主题/系统允许动效时置 `motion_degraded`（进程内粘滞）、`log::warn!` 并 `cx.notify()` 重绘一帧。减少动效跟随 Windows `SPI_GETCLIENTAREAANIMATION`（`windows-sys` 新增 `Win32_UI_WindowsAndMessaging`），并可用 `COBDECK_REDUCE_MOTION` 强制关闭。单测 `the_frame_gate_uses_the_nearest_rank_p95`。
 - [x] **P6-6** 动效 spike（2026-11-08，改为可复现的自动采样，不用录屏）：新增 `scripts/motion-spike.ps1` —— 用 release 构建 + `COBDECK_FRAME_BUDGET=1` + `RUST_LOG=debug` 启动真实窗口，`scripts/ui.ps1` 连续开合命令面板 60 次（每次 220/160 ms），从日志汇总 `FrameBudget` 的 avg/P95/max，并在稳定态截一张 PNG 作为“用户读到的帧”。实跑：**1200 帧采样，avg 0.09 ms，P95 0.11 ms，max 1.19 ms，未触发 8 ms 闸门，无 panic** → 命令面板入场保留，默认 `140ms/ease-out` 不改。Tab 指示条与毛玻璃近似的结论是**不投入**：前者需要测量并动画绝对定位的指示条，tab 增删/滚动时风险高且当前整块底色已足够；后者在 GPUI 0.2.2 没有 backdrop blur，自绘噪点的成本与观感收益不成比例。结论即“三个 spike 各有一个决定”，不再需要 GIF。
