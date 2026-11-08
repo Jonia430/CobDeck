@@ -361,7 +361,19 @@ impl CobDeckApp {
         self.settings_tab = SettingsTab::General;
         self.theme_menu_open = false;
         self.prompt_menu_open = false;
-        self.apply_theme(cx);
+        self.refresh_themes(cx);
+    }
+
+    /// Opening the settings page is the reload point for theme files: one
+    /// directory fingerprint comparison, no watcher thread. An unchanged
+    /// directory keeps the current revision (no cache invalidation); a changed
+    /// one reloads the catalogue and re-applies the selected theme, falling
+    /// back to the default when that file was removed or broken.
+    fn refresh_themes(&mut self, cx: &mut Context<Self>) {
+        match theme::reload_if_changed(&self.settings.theme) {
+            Some(snapshot) => self.install_theme(snapshot, cx),
+            None => self.apply_theme(cx),
+        }
     }
 
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
@@ -742,20 +754,23 @@ impl CobDeckApp {
                                             ),
                                     )
                                     .when(menu_open, |this| {
-                                        this.child(deferred(
-                                            kit::menu_surface(&self.theme)
-                                                .id("theme-menu")
-                                                .absolute()
-                                                .top(px(36.0))
-                                                .left_0()
-                                                .w_full()
-                                                .max_h(px(240.0))
-                                                .overflow_y_scroll()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_1()
-                                                .children(options),
-                                        ))
+                                        let menu = kit::menu_surface(&self.theme)
+                                            .id("theme-menu")
+                                            .absolute()
+                                            .top(px(36.0))
+                                            .left_0()
+                                            .w_full()
+                                            .max_h(px(240.0))
+                                            .overflow_y_scroll()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .children(options);
+                                        this.child(deferred(crate::ui::motion::fade_in(
+                                            menu,
+                                            "theme-menu-enter",
+                                            self.enter_animation(),
+                                        )))
                                     }),
                             )
                             .child(
@@ -960,20 +975,23 @@ impl CobDeckApp {
                                             ),
                                     )
                                     .when(prompt_open, |this| {
-                                        this.child(deferred(
-                                            kit::menu_surface(&self.theme)
-                                                .id("prompt-menu")
-                                                .absolute()
-                                                .top(px(36.0))
-                                                .left_0()
-                                                .w_full()
-                                                .max_h(px(300.0))
-                                                .overflow_y_scroll()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_0p5()
-                                                .children(prompt_options),
-                                        ))
+                                        let menu = kit::menu_surface(&self.theme)
+                                            .id("prompt-menu")
+                                            .absolute()
+                                            .top(px(36.0))
+                                            .left_0()
+                                            .w_full()
+                                            .max_h(px(300.0))
+                                            .overflow_y_scroll()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .children(prompt_options);
+                                        this.child(deferred(crate::ui::motion::fade_in(
+                                            menu,
+                                            "prompt-menu-enter",
+                                            self.enter_animation(),
+                                        )))
                                     }),
                             )
                             .child(

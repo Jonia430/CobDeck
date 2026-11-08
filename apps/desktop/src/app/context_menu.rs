@@ -834,6 +834,9 @@ impl CobDeckApp {
             )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(items);
+        // Fade only: the panel is absolutely positioned at the click point, so
+        // a relative offset animation would move it away from its anchor.
+        let panel = crate::ui::motion::fade_in(panel, "context-menu-enter", self.enter_animation());
 
         kit::hit_layer()
             .on_mouse_down(

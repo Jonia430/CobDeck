@@ -37,6 +37,14 @@ pub const LOG_FILE: &str = "cobdeck.log";
 /// release build. Set by the developer, never by the application.
 pub const FRAME_BUDGET_ENV: &str = "COBDECK_FRAME_BUDGET";
 
+/// Environment variable that overrides the user theme directory. Used by
+/// automation and screenshot runs; the application never sets it.
+pub const THEME_DIR_ENV: &str = "COBDECK_THEME_DIR";
+
+/// Environment variable that forces reduced motion regardless of the theme or
+/// the operating-system setting. Set by the developer or the user.
+pub const REDUCE_MOTION_ENV: &str = "COBDECK_REDUCE_MOTION";
+
 /// Marker line that separates the file-name list from content matches in
 /// remote search output.
 pub const FILE_SEARCH_MARKER: &str = "__COBDECK_FILE_SEARCH__";
@@ -84,6 +92,8 @@ mod tests {
         assert!(STATE_DIR_ENV.starts_with(ENV_PREFIX));
         assert!(AGENT_PATH_ENV.starts_with(ENV_PREFIX));
         assert!(FRAME_BUDGET_ENV.starts_with(ENV_PREFIX));
+        assert!(THEME_DIR_ENV.starts_with(ENV_PREFIX));
+        assert!(REDUCE_MOTION_ENV.starts_with(ENV_PREFIX));
     }
 
     #[test]

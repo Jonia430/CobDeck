@@ -298,17 +298,10 @@ impl CobDeckApp {
             );
         }
 
-        let mut panel = div()
+        let mut panel = kit::palette(&self.theme)
             .w(px(680.0))
             .max_h(px(520.0))
             .mt(px(80.0))
-            .rounded_lg()
-            .bg(rgba(self.theme.panel))
-            .border_1()
-            .border_color(rgba(self.theme.border_strong))
-            .flex()
-            .flex_col()
-            .overflow_hidden()
             .child(div().p_3().child(self.palette_input.clone()))
             .child(
                 div()
@@ -342,6 +335,18 @@ impl CobDeckApp {
                 )),
         );
 
+        let panel = panel.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_this, _event, _window, cx| {
+                cx.stop_propagation();
+            }),
+        );
+        // A short rise-and-fade as the palette mounts. Motion is off when the
+        // theme, the OS or the frame gate says so, and the settled look is
+        // identical either way.
+        let panel =
+            crate::ui::motion::rise_in(panel, "command-palette-enter", self.enter_animation());
+
         kit::top_center(kit::backdrop(div(), &self.theme, true))
             // Clicking the backdrop dismisses the palette, like VS Code.
             // Clicks inside the panel are stopped there so the panel itself
@@ -353,12 +358,7 @@ impl CobDeckApp {
                     this.close_palette(window, cx);
                 }),
             )
-            .child(panel.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _event, _window, cx| {
-                    cx.stop_propagation();
-                }),
-            ))
+            .child(panel)
             .into_any_element()
     }
 }

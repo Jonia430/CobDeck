@@ -31,5 +31,5 @@ pub use row::{
     ActionTone, ROW_HEIGHT, RowKey, RowModifiers, RowNav, RowProps, RowText, RowTransition,
     classify_key, disclosure, row, row_action, text_action,
 };
-pub use surface::{card, menu_surface};
+pub use surface::{card, menu_surface, palette};
 pub use tabs::{editor_tab, editor_tab_label, section_tab, tab_close, zoom_marker};

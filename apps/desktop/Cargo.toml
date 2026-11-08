@@ -56,6 +56,8 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_UI_Shell",
+    # SPI_GETCLIENTAREAANIMATION: the OS reduced-motion switch.
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 # GPUI gates its windowing/render backends behind per-platform features. The

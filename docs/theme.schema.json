@@ -1,0 +1,237 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cobdeck:theme-schema:1",
+  "title": "CobDeck theme",
+  "description": "A CobDeck theme file (themes/<name>.toml). Colours are #rrggbb; alpha is not allowed because the renderer applies transparency itself. Unknown keys are a warning (shown in Settings), not an error.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["schema", "meta", "foundation"],
+  "properties": {
+    "schema": {
+      "description": "Document schema version. Only 1 exists.",
+      "const": 1
+    },
+    "meta": { "$ref": "#/$defs/meta" },
+    "foundation": { "$ref": "#/$defs/foundation" },
+    "semantic": { "$ref": "#/$defs/semantic" },
+    "components": { "$ref": "#/$defs/components" },
+    "terminal": { "$ref": "#/$defs/terminal" },
+    "metrics": { "$ref": "#/$defs/metrics" },
+    "motion": { "$ref": "#/$defs/motion" },
+    "syntax": { "$ref": "#/$defs/syntax" }
+  },
+  "$defs": {
+    "colour": {
+      "type": "string",
+      "pattern": "^#[0-9a-fA-F]{6}$",
+      "examples": ["#1b1f27"]
+    },
+    "meta": {
+      "type": "object",
+      "description": "Identity and inheritance.",
+      "required": ["name", "scheme"],
+      "properties": {
+        "key": {
+          "type": "string",
+          "description": "Stable settings key. Only built-in themes ship one; a file theme is identified by its file stem."
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name in the theme picker.",
+          "minLength": 1
+        },
+        "scheme": {
+          "type": "string",
+          "enum": ["dark", "light"],
+          "description": "Tells the renderer which family this is. It does not derive colours by itself."
+        },
+        "author": { "type": "string" },
+        "extends": {
+          "type": "string",
+          "description": "Built-in key (e.g. cobdeck, tokyo-night) or another file stem in the same directory. The child document is deep-merged over the parent; cycles are rejected."
+        },
+        "font_family": {
+          "type": "string",
+          "description": "Terminal font family. If the font is not installed the app falls back to the bundled Nerd Font and shows a warning in Settings."
+        }
+      },
+      "additionalProperties": true
+    },
+    "foundation": {
+      "type": "object",
+      "description": "The seven required core colours. Every other palette slot is derived from these plus [semantic].",
+      "required": ["bg", "panel", "panel_alt", "surface", "border", "text", "muted"],
+      "properties": {
+        "bg": { "$ref": "#/$defs/colour" },
+        "panel": { "$ref": "#/$defs/colour" },
+        "panel_alt": { "$ref": "#/$defs/colour" },
+        "surface": { "$ref": "#/$defs/colour" },
+        "border": { "$ref": "#/$defs/colour" },
+        "text": { "$ref": "#/$defs/colour" },
+        "muted": { "$ref": "#/$defs/colour" }
+      },
+      "additionalProperties": true
+    },
+    "semantic": {
+      "type": "object",
+      "description": "Status colours. Omitted values are derived from the foundation palette.",
+      "properties": {
+        "accent": { "$ref": "#/$defs/colour" },
+        "danger": { "$ref": "#/$defs/colour" },
+        "warn": { "$ref": "#/$defs/colour" },
+        "info": { "$ref": "#/$defs/colour" },
+        "success": { "$ref": "#/$defs/colour" }
+      },
+      "additionalProperties": true
+    },
+    "components": {
+      "type": "object",
+      "description": "Slot-level overrides for surfaces, text, borders, accents, diffs and the modal scrim. Use these when the derived value is close but not right.",
+      "properties": {
+        "bg": { "$ref": "#/$defs/colour" },
+        "panel": { "$ref": "#/$defs/colour" },
+        "panel_alt": { "$ref": "#/$defs/colour" },
+        "editor_bg": { "$ref": "#/$defs/colour" },
+        "input_bg": { "$ref": "#/$defs/colour" },
+        "hover": { "$ref": "#/$defs/colour" },
+        "hover_strong": { "$ref": "#/$defs/colour" },
+        "selected": { "$ref": "#/$defs/colour" },
+        "selection_bg": { "$ref": "#/$defs/colour" },
+        "tab_active_bg": { "$ref": "#/$defs/colour" },
+        "tab_inactive_bg": { "$ref": "#/$defs/colour" },
+        "border": { "$ref": "#/$defs/colour" },
+        "border_soft": { "$ref": "#/$defs/colour" },
+        "border_strong": { "$ref": "#/$defs/colour" },
+        "separator": { "$ref": "#/$defs/colour" },
+        "text": { "$ref": "#/$defs/colour" },
+        "text_secondary": { "$ref": "#/$defs/colour" },
+        "muted": { "$ref": "#/$defs/colour" },
+        "faint": { "$ref": "#/$defs/colour" },
+        "dim": { "$ref": "#/$defs/colour" },
+        "disabled": { "$ref": "#/$defs/colour" },
+        "accent": { "$ref": "#/$defs/colour" },
+        "accent_hover": { "$ref": "#/$defs/colour" },
+        "accent_bg": { "$ref": "#/$defs/colour" },
+        "accent_bg_dim": { "$ref": "#/$defs/colour" },
+        "accent_border": { "$ref": "#/$defs/colour" },
+        "accent_border_strong": { "$ref": "#/$defs/colour" },
+        "danger": { "$ref": "#/$defs/colour" },
+        "danger_text": { "$ref": "#/$defs/colour" },
+        "danger_bg": { "$ref": "#/$defs/colour" },
+        "danger_border": { "$ref": "#/$defs/colour" },
+        "warn": { "$ref": "#/$defs/colour" },
+        "warn_bg": { "$ref": "#/$defs/colour" },
+        "success_text": { "$ref": "#/$defs/colour" },
+        "diff_added_bg": { "$ref": "#/$defs/colour" },
+        "diff_removed_bg": { "$ref": "#/$defs/colour" },
+        "diff_added_highlight_bg": { "$ref": "#/$defs/colour" },
+        "diff_removed_highlight_bg": { "$ref": "#/$defs/colour" },
+        "info": { "$ref": "#/$defs/colour" },
+        "overlay": {
+          "$ref": "#/$defs/colour",
+          "description": "Modal scrim colour; the renderer paints it at 80% opacity."
+        }
+      },
+      "additionalProperties": true
+    },
+    "terminal": {
+      "type": "object",
+      "description": "The ANSI palette the session actor resolves terminal cells with. Omitting [terminal] inherits colours derived from the foundation palette.",
+      "properties": {
+        "ansi": {
+          "type": "array",
+          "description": "The 16 ANSI colours, index 0 (black) to 15 (bright white).",
+          "items": { "$ref": "#/$defs/colour" },
+          "minItems": 16,
+          "maxItems": 16
+        },
+        "cursor": { "$ref": "#/$defs/colour" },
+        "background": { "$ref": "#/$defs/colour" },
+        "foreground": { "$ref": "#/$defs/colour" }
+      },
+      "additionalProperties": true
+    },
+    "metrics": {
+      "type": "object",
+      "description": "Layout metrics. They are display data, but hit testing reads the same values, so the app keeps one source for each.",
+      "properties": {
+        "radius_sm": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 24,
+          "default": 4,
+          "description": "Small controls (buttons, tabs)."
+        },
+        "radius_md": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 32,
+          "default": 6,
+          "description": "Cards, menus, dialogs."
+        },
+        "border_width": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 4,
+          "default": 1,
+          "description": "Border width for cards and menus."
+        },
+        "terminal_padding": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 32,
+          "default": 6,
+          "description": "Inset between the pane edge and the terminal grid. Changes the column/row count."
+        },
+        "scrollbar_width": {
+          "type": "number",
+          "minimum": 2,
+          "maximum": 24,
+          "default": 8,
+          "description": "Terminal scrollbar width and its hit band."
+        }
+      },
+      "additionalProperties": true
+    },
+    "motion": {
+      "type": "object",
+      "description": "Enter transitions for small floating surfaces (command palette, dropdown menus). Motion never applies to the terminal, editor or lists.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Set false for a motion-free theme. The operating-system reduced-motion setting and the frame-budget gate can also turn motion off."
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2000,
+          "default": 140,
+          "description": "Transition length. 0 means no animation."
+        },
+        "easing": {
+          "type": "string",
+          "enum": ["linear", "ease-in", "ease-out", "ease-in-out", "spring"],
+          "default": "ease-out",
+          "description": "spring is a fast settle rather than an overshoot: GPUI 0.2.2 asserts that an easing output stays within 0..1."
+        }
+      },
+      "additionalProperties": true
+    },
+    "syntax": {
+      "type": "object",
+      "description": "Token colours for Markdown code blocks and diff text. Omitted tokens are derived from the accent and ANSI palette.",
+      "properties": {
+        "keyword": { "$ref": "#/$defs/colour" },
+        "string": { "$ref": "#/$defs/colour" },
+        "comment": { "$ref": "#/$defs/colour" },
+        "number": { "$ref": "#/$defs/colour" },
+        "function": { "$ref": "#/$defs/colour" },
+        "type": { "$ref": "#/$defs/colour" },
+        "constant": { "$ref": "#/$defs/colour" },
+        "invalid": { "$ref": "#/$defs/colour" }
+      },
+      "additionalProperties": true
+    }
+  }
+}

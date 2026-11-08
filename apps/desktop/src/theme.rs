@@ -17,8 +17,8 @@ use cob_term::Palette as TerminalPalette;
 use gpui::Rgba;
 
 pub use cob_theme::{
-    Scheme, SyntaxColors, SyntaxToken, ThemeError, ThemeId, ThemeWarning, Tone, UiMetrics,
-    UiPalette, mix, tone_color,
+    MotionEasing, MotionSpec, Scheme, SyntaxColors, SyntaxToken, ThemeError, ThemeId, ThemeWarning,
+    Tone, UiMetrics, UiPalette, mix, tone_color,
 };
 
 /// One immutable application of a theme: everything a paint needs, taken
@@ -61,6 +61,25 @@ impl ThemeSnapshot {
     /// a frame never mixes metrics from two themes.
     pub fn metrics(&self) -> &UiMetrics {
         &self.data.metrics
+    }
+
+    /// The theme's motion policy. The render layer may still turn transitions
+    /// off (operating-system reduced motion, frame-budget gate); this is only
+    /// what the theme asks for.
+    pub fn motion(&self) -> MotionSpec {
+        self.data.motion
+    }
+
+    /// A shadow colour derived from the theme background, so an elevation can
+    /// never be a hard-coded black that vanishes on a light theme.
+    pub fn shadow(&self, alpha: u8) -> Rgba {
+        with_alpha(mix(self.data.palette.bg, 0x000000, 0.72), alpha)
+    }
+
+    /// A palette colour with an explicit opacity. Used for translucent
+    /// floating surfaces (`panel` at 95%).
+    pub fn translucent(&self, hex: u32, alpha: u8) -> Rgba {
+        with_alpha(hex, alpha)
     }
 
     /// The font family the theme asks for, if any. The app resolves it against
@@ -109,6 +128,10 @@ static ACTIVE: LazyLock<RwLock<ActiveTheme>> = LazyLock::new(|| {
 /// The loaded catalogue plus the last load's diagnostics.
 struct Catalog {
     dir: PathBuf,
+    /// Name, modification time and length of every `.toml` in `dir` at load
+    /// time. Opening the settings page re-scans and reloads when this differs,
+    /// without a file watcher or a new dependency.
+    stamp: Vec<String>,
     themes: Arc<Vec<cob_theme::ThemeData>>,
     errors: Vec<cob_theme::ThemeError>,
     warnings: Vec<cob_theme::ThemeWarning>,
@@ -118,6 +141,7 @@ static CATALOG: LazyLock<RwLock<Catalog>> = LazyLock::new(|| {
     let builtins = cob_theme::builtins();
     RwLock::new(Catalog {
         dir: PathBuf::new(),
+        stamp: Vec::new(),
         themes: Arc::new(builtins.themes),
         errors: builtins.errors,
         warnings: builtins.warnings,
@@ -148,6 +172,7 @@ pub fn configure(dir: &Path, id: &ThemeId) -> Arc<ThemeSnapshot> {
     {
         let mut catalog = catalog_write();
         catalog.dir = dir.to_path_buf();
+        catalog.stamp = scan_stamp(dir);
         catalog.themes = Arc::new(loaded.themes);
         catalog.errors = loaded.errors;
         catalog.warnings = loaded.warnings;
@@ -162,6 +187,65 @@ pub fn reload(id: &ThemeId) -> Arc<ThemeSnapshot> {
         return set_theme_id(id);
     }
     configure(&dir, id)
+}
+
+/// Reload only when a file in the theme directory was added, removed,
+/// rewritten or resized since the last load.
+///
+/// This is the "open Settings" check from the theme design: no watcher thread
+/// and no polling, just one directory scan per opening. Returns the new
+/// snapshot when a reload happened, `None` when nothing changed (so callers
+/// keep the current revision and no cache is invalidated).
+pub fn reload_if_changed(id: &ThemeId) -> Option<Arc<ThemeSnapshot>> {
+    let (dir, stamp) = {
+        let catalog = catalog_read();
+        (catalog.dir.clone(), catalog.stamp.clone())
+    };
+    if dir.as_os_str().is_empty() || scan_stamp(&dir) == stamp {
+        return None;
+    }
+    Some(configure(&dir, id))
+}
+
+/// A cheap fingerprint of a theme directory. File contents are not read: the
+/// combination of name, modification time and length catches the edit a
+/// theme author makes, and the cost is one `read_dir` over a handful of files.
+fn scan_stamp(dir: &Path) -> Vec<String> {
+    let mut stamp = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".toml") || name.starts_with('.') {
+                continue;
+            }
+            let metadata = entry.metadata().ok();
+            let modified = metadata
+                .as_ref()
+                .and_then(|metadata| metadata.modified().ok())
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0);
+            let length = metadata
+                .as_ref()
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+            stamp.push(format!("{name}:{modified}:{length}"));
+        }
+    }
+    stamp.sort();
+    // Directory metadata catches a file added or removed on filesystems with
+    // coarse file timestamps (FAT, some network shares).
+    let dir_modified = std::fs::metadata(dir)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    stamp.push(format!("dir:{dir_modified}"));
+    stamp
 }
 
 /// Apply a theme by id. An unknown id keeps the default palette and leaves the
@@ -244,6 +328,34 @@ mod tests {
         assert!(errors.is_empty());
         assert!(warnings.is_empty());
         assert_eq!(super::directory(), None);
+    }
+
+    /// The directory fingerprint is what "open Settings → reload changed
+    /// themes" compares. Editing a file must change it; reading it twice must
+    /// not.
+    #[test]
+    fn the_directory_stamp_changes_when_a_theme_file_is_edited() {
+        let dir = std::env::temp_dir().join(format!(
+            "cobdeck-theme-stamp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("aurora.toml");
+        std::fs::write(&file, "schema = 1\n").unwrap();
+        let first = super::scan_stamp(&dir);
+        assert_eq!(first, super::scan_stamp(&dir), "a read must not move it");
+
+        // Changing the length is enough even on a filesystem with coarse
+        // timestamps.
+        std::fs::write(&file, "schema = 1\n# edited\n").unwrap();
+        let second = super::scan_stamp(&dir);
+        assert_ne!(first, second);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Every colour must come from the theme, so changing a theme repaints the

@@ -2,7 +2,7 @@
 //! the SSH connection form.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -1709,6 +1709,11 @@ pub struct CobDeckApp {
     /// Rolling window of root-render construction times (debug builds, or a
     /// release build with `COBDECK_FRAME_BUDGET=1`).
     frame_budget: FrameBudget,
+    /// Motion was turned off automatically because construction exceeded the
+    /// frame gate for a whole window (see `record_frame_time`). Sticky for the
+    /// process: a threshold that was missed once should not be re-tested by
+    /// re-enabling animation every 300 frames.
+    motion_degraded: bool,
     /// Cached line index for the active plain-text file, keyed by path and
     /// buffer version, so resizing the window does not re-scan the buffer.
     editor_lines_cache: RefCell<Option<(String, u64, Rc<EditorLineIndex>)>>,
@@ -1720,11 +1725,30 @@ pub struct CobDeckApp {
 
 /// Rolling window of root-render construction times. Layout and paint happen
 /// inside GPUI after `Render::render` returns and are not visible here.
+///
+/// `samples` is also the input to the motion gate: a P95 above
+/// `ui::motion::FRAME_BUDGET_MS` turns transitions off for the rest of the
+/// process.
 #[derive(Default)]
 struct FrameBudget {
     frames: u32,
     total: Duration,
     max: Duration,
+    samples: VecDeque<Duration>,
+}
+
+/// How many frames one summary covers, and how many samples the gate keeps.
+const FRAME_BUDGET_WINDOW: usize = 300;
+
+/// Nearest-rank P95 of a sample window.
+fn frame_p95(samples: &VecDeque<Duration>) -> Duration {
+    if samples.is_empty() {
+        return Duration::ZERO;
+    }
+    let mut sorted: Vec<Duration> = samples.iter().copied().collect();
+    sorted.sort_unstable();
+    let rank = (sorted.len() * 95).div_ceil(100).saturating_sub(1);
+    sorted[rank.min(sorted.len() - 1)]
 }
 
 impl CobDeckApp {
@@ -1814,7 +1838,12 @@ impl CobDeckApp {
             crate::command_history::seed_local_history(&command_history, &global_state_path);
         }
         let settings = AppSettings::load_or_default(&settings_path);
-        theme::configure(&storage::themes_dir(&global_state_path), &settings.theme);
+        // Automation and screenshot runs can point the app at a scratch theme
+        // directory; otherwise user themes live beside `settings.json`.
+        let theme_dir = std::env::var_os(cob_brand::THEME_DIR_ENV)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| storage::themes_dir(&global_state_path));
+        theme::configure(&theme_dir, &settings.theme);
         // The restored theme may name a font; resolve it before the first pane
         // is created, so the startup window already uses it.
         let theme_snapshot = theme::snapshot();
@@ -2000,6 +2029,7 @@ impl CobDeckApp {
             editor_lines_cache: RefCell::new(None),
             editor_open_seq: 0,
             frame_budget: FrameBudget::default(),
+            motion_degraded: false,
             hunk_scroll,
             find: FindState {
                 open: false,
@@ -2179,27 +2209,66 @@ impl CobDeckApp {
     /// construction; enable `RUST_LOG=debug` to see the rolling summary. The
     /// counters also work in release builds behind `COBDECK_FRAME_BUDGET=1`,
     /// where a manual 60fps baseline can be measured.
-    fn record_frame_time(&mut self, elapsed: Duration) {
+    ///
+    /// Once per window the P95 is compared with the motion budget. If it is
+    /// too high and transitions are in use, motion is turned off for the rest
+    /// of the process; this returns `true` so the caller can repaint.
+    fn record_frame_time(&mut self, elapsed: Duration) -> bool {
         static ENABLED: LazyLock<bool> = LazyLock::new(|| {
             cfg!(debug_assertions) || std::env::var_os(cob_brand::FRAME_BUDGET_ENV).is_some()
         });
-        if !*ENABLED {
-            return;
+        let budget = &mut self.frame_budget;
+        budget.frames += 1;
+        budget.total += elapsed;
+        budget.max = budget.max.max(elapsed);
+        if budget.samples.len() == FRAME_BUDGET_WINDOW {
+            budget.samples.pop_front();
         }
-        self.frame_budget.frames += 1;
-        self.frame_budget.total += elapsed;
-        self.frame_budget.max = self.frame_budget.max.max(elapsed);
-        if self.frame_budget.frames >= 300 {
+        budget.samples.push_back(elapsed);
+        if budget.frames < FRAME_BUDGET_WINDOW as u32 {
+            return false;
+        }
+
+        let average = budget.total.as_secs_f64() * 1000.0 / budget.frames as f64;
+        let max = budget.max.as_secs_f64() * 1000.0;
+        let p95 = frame_p95(&budget.samples);
+        if *ENABLED {
             log::debug!(
-                "frame budget: render avg {:.2} ms, max {:.2} ms over {} frames",
-                self.frame_budget.total.as_secs_f64() * 1000.0 / self.frame_budget.frames as f64,
-                self.frame_budget.max.as_secs_f64() * 1000.0,
-                self.frame_budget.frames,
+                "frame budget: render avg {average:.2} ms, P95 {:.2} ms, max {max:.2} ms over {} frames",
+                p95.as_secs_f64() * 1000.0,
+                budget.frames,
             );
-            self.frame_budget.frames = 0;
-            self.frame_budget.total = Duration::ZERO;
-            self.frame_budget.max = Duration::ZERO;
         }
+        budget.frames = 0;
+        budget.total = Duration::ZERO;
+        budget.max = Duration::ZERO;
+
+        // The gate only matters when there is motion to remove: a theme that
+        // already disables it, or a user who asked for reduced motion, has
+        // nothing to degrade.
+        if self.motion_degraded
+            || !self.theme.motion().enabled
+            || crate::ui::motion::reduced_motion()
+            || p95.as_secs_f64() * 1000.0 <= crate::ui::motion::FRAME_BUDGET_MS
+        {
+            return false;
+        }
+        self.motion_degraded = true;
+        log::warn!(
+            "frame budget: render P95 {:.2} ms exceeds {:.0} ms, motion disabled",
+            p95.as_secs_f64() * 1000.0,
+            crate::ui::motion::FRAME_BUDGET_MS,
+        );
+        true
+    }
+
+    /// The theme's enter animation, or `None` when the theme, the operating
+    /// system or the frame gate turned motion off.
+    pub(super) fn enter_animation(&self) -> Option<gpui::Animation> {
+        if self.motion_degraded {
+            return None;
+        }
+        crate::ui::motion::animation(self.theme.motion())
     }
 }
 
@@ -2639,7 +2708,11 @@ impl Render for CobDeckApp {
             .children(context_menu)
             .children(startup_overlay)
             .children(app_close_modal);
-        self.record_frame_time(frame_started.elapsed());
+        if self.record_frame_time(frame_started.elapsed()) {
+            // Motion was degraded; repaint once so the frame without
+            // transitions is what the user sees next.
+            cx.notify();
+        }
         root
     }
 }
@@ -3361,6 +3434,33 @@ fn dropped_path_line(paths: &[String], root: &str, remote: bool, shell: ShellKin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The motion gate uses the nearest-rank P95, not the average: one slow
+    /// frame in twenty must not decide, and the maximum must not either.
+    #[test]
+    fn the_frame_gate_uses_the_nearest_rank_p95() {
+        let mut samples = VecDeque::new();
+        for _ in 0..95 {
+            samples.push_back(Duration::from_millis(2));
+        }
+        for _ in 0..5 {
+            samples.push_back(Duration::from_millis(30));
+        }
+        assert_eq!(frame_p95(&samples), Duration::from_millis(2));
+
+        // A twentieth of slow frames is exactly the boundary the gate should
+        // see; fill the top 5% with the slow value.
+        let mut boundary = VecDeque::new();
+        for _ in 0..95 {
+            boundary.push_back(Duration::from_millis(2));
+        }
+        for _ in 0..5 {
+            boundary.push_back(Duration::from_millis(30));
+        }
+        boundary.pop_front();
+        boundary.push_back(Duration::from_millis(30));
+        assert!(frame_p95(&boundary) >= Duration::from_millis(30));
+    }
 
     /// Interaction styling (hover, pointer cursor, selected backgrounds) must
     /// live in `ui/kit/` (and the pre-existing `ui/text_field.rs` /

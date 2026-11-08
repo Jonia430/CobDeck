@@ -15,8 +15,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 mod doc;
 pub use doc::{
-    LoadedThemes, SCHEMA, SyntaxColors, SyntaxToken, ThemeData, ThemeError, ThemeId, ThemeWarning,
-    USER_PREFIX, UiMetrics, builtin_data, builtins, load_all, load_dir,
+    LoadedThemes, MOTION_MAX_MS, MotionEasing, MotionSpec, SCHEMA, SyntaxColors, SyntaxToken,
+    ThemeData, ThemeError, ThemeId, ThemeWarning, USER_PREFIX, UiMetrics, builtin_data, builtins,
+    load_all, load_dir,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -115,6 +115,70 @@ impl Default for UiMetrics {
     }
 }
 
+/// The easing curve a theme asks for. The render layer maps these to its own
+/// animation library; `cob-theme` only carries the name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionEasing {
+    Linear,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+    /// A fast-out curve with a spring-like settle. GPUI 0.2.2 requires an
+    /// easing output in `0..=1`, so this cannot overshoot.
+    Spring,
+}
+
+impl MotionEasing {
+    /// The value used in `[motion] easing = "..."`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::EaseIn => "ease-in",
+            Self::EaseOut => "ease-out",
+            Self::EaseInOut => "ease-in-out",
+            Self::Spring => "spring",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        [
+            Self::Linear,
+            Self::EaseIn,
+            Self::EaseOut,
+            Self::EaseInOut,
+            Self::Spring,
+        ]
+        .into_iter()
+        .find(|easing| easing.key() == key)
+    }
+}
+
+/// Motion policy: whether small UI transitions run and how long they last.
+///
+/// This is display data like colour and metrics: the operating system's
+/// reduced-motion setting and the frame-budget gate can still turn it off, but
+/// they never change anything a theme cannot express.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MotionSpec {
+    pub enabled: bool,
+    pub duration_ms: u32,
+    pub easing: MotionEasing,
+}
+
+impl Default for MotionSpec {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            duration_ms: 140,
+            easing: MotionEasing::EaseOut,
+        }
+    }
+}
+
+/// Longest motion a theme may request. Anything above is a mistake, not a
+/// preference, and is rejected with a readable error.
+pub const MOTION_MAX_MS: u32 = 2000;
+
 /// The token classes a theme can colour. The render layer's scanner labels a
 /// piece of code with one of these and looks the colour up in
 /// [`SyntaxColors`].
@@ -178,6 +242,7 @@ pub struct ThemeData {
     pub font_family: Option<String>,
     pub palette: UiPalette,
     pub metrics: UiMetrics,
+    pub motion: MotionSpec,
     pub syntax: SyntaxColors,
 }
 
@@ -238,6 +303,7 @@ struct ThemeDoc {
     components: Components,
     terminal: TerminalDoc,
     metrics: MetricsDoc,
+    motion: MotionDoc,
     syntax: SyntaxDoc,
 }
 
@@ -340,6 +406,14 @@ struct MetricsDoc {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
+struct MotionDoc {
+    enabled: Option<bool>,
+    duration_ms: Option<u32>,
+    easing: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
 struct SyntaxDoc {
     keyword: Option<String>,
     string: Option<String>,
@@ -362,6 +436,7 @@ const TOP_KEYS: &[&str] = &[
     "components",
     "terminal",
     "metrics",
+    "motion",
     "syntax",
 ];
 
@@ -426,6 +501,7 @@ const METRICS_KEYS: &[&str] = &[
     "terminal_padding",
     "scrollbar_width",
 ];
+const MOTION_KEYS: &[&str] = &["enabled", "duration_ms", "easing"];
 const SYNTAX_KEYS: &[&str] = &[
     "keyword", "string", "comment", "number", "function", "type", "constant", "invalid",
 ];
@@ -726,6 +802,7 @@ fn warn_unknown_keys(value: &toml::Value, path: &str, warnings: &mut Vec<ThemeWa
     warn_section(table, "components", COMPONENT_KEYS, path, warnings);
     warn_section(table, "terminal", TERMINAL_KEYS, path, warnings);
     warn_section(table, "metrics", METRICS_KEYS, path, warnings);
+    warn_section(table, "motion", MOTION_KEYS, path, warnings);
     warn_section(table, "syntax", SYNTAX_KEYS, path, warnings);
 }
 
@@ -901,6 +978,26 @@ fn resolve_doc(id: &ThemeId, doc: &ThemeDoc) -> Result<ThemeData, String> {
         metrics.scrollbar_width = value;
     }
 
+    let mut motion = MotionSpec::default();
+    if let Some(value) = doc.motion.enabled {
+        motion.enabled = value;
+    }
+    if let Some(value) = doc.motion.duration_ms {
+        if value > MOTION_MAX_MS {
+            return Err(format!(
+                "motion.duration_ms must be at most {MOTION_MAX_MS}, got {value}"
+            ));
+        }
+        motion.duration_ms = value;
+    }
+    if let Some(key) = doc.motion.easing.as_deref() {
+        motion.easing = MotionEasing::from_key(key).ok_or_else(|| {
+            format!(
+                "motion.easing must be one of linear/ease-in/ease-out/ease-in-out/spring, got '{key}'"
+            )
+        })?;
+    }
+
     // Syntax colours are optional per theme; an omitted token is derived from
     // the palette (accent for keywords, ANSI for the rest) so the Markdown
     // preview and the diff view always have something to paint with.
@@ -927,6 +1024,7 @@ fn resolve_doc(id: &ThemeId, doc: &ThemeDoc) -> Result<ThemeData, String> {
         font_family: doc.meta.font_family.clone(),
         palette,
         metrics,
+        motion,
         syntax,
     })
 }
@@ -1041,6 +1139,49 @@ mod tests {
         ))
     }
 
+    /// `docs/theme.schema.json` is what an editor completes against. It must
+    /// list exactly the keys the parser accepts, or a valid theme shows a red
+    /// squiggle (and a typo shows none).
+    #[test]
+    fn the_published_json_schema_matches_the_parser_keys() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/theme.schema.json");
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+        let schema: serde_json::Value = serde_json::from_str(&source).expect("valid JSON schema");
+
+        let properties = |value: &serde_json::Value| -> Vec<String> {
+            value
+                .as_object()
+                .expect("object schema")
+                .keys()
+                .cloned()
+                .collect()
+        };
+        let top = properties(&schema["properties"]);
+        let mut top_keys: Vec<String> = TOP_KEYS.iter().map(|key| key.to_string()).collect();
+        let mut top_schema = top;
+        top_keys.sort();
+        top_schema.sort();
+        assert_eq!(top_keys, top_schema, "top-level keys drifted");
+
+        for (section, keys) in [
+            ("meta", META_KEYS),
+            ("foundation", FOUNDATION_KEYS),
+            ("semantic", SEMANTIC_KEYS),
+            ("components", COMPONENT_KEYS),
+            ("terminal", TERMINAL_KEYS),
+            ("metrics", METRICS_KEYS),
+            ("motion", MOTION_KEYS),
+            ("syntax", SYNTAX_KEYS),
+        ] {
+            let mut expected: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
+            let mut actual = properties(&schema["$defs"][section]["properties"]);
+            expected.sort();
+            actual.sort();
+            assert_eq!(expected, actual, "{section} keys drifted");
+        }
+    }
+
     #[test]
     fn every_builtin_toml_resolves() {
         let loaded = builtins();
@@ -1147,6 +1288,103 @@ scrollbar_width = 12.0
                 scrollbar_width: 12.0,
             }
         );
+    }
+
+    /// Motion is display data with a usable default: a theme that says nothing
+    /// about it still gets the shipped transition policy, so omitting
+    /// `[motion]` is not an error.
+    #[test]
+    fn motion_defaults_when_the_section_is_omitted() {
+        let theme = builtin_data(Theme::CobDeck).expect("built-in theme");
+        assert_eq!(theme.motion, MotionSpec::default());
+        assert!(theme.motion.enabled);
+        assert_eq!(theme.motion.easing, MotionEasing::EaseOut);
+    }
+
+    #[test]
+    fn a_theme_can_tune_motion() {
+        let source = r##"
+schema = 1
+
+[meta]
+name = "Calm"
+scheme = "dark"
+
+[foundation]
+bg = "#0b0e14"
+panel = "#11151c"
+panel_alt = "#0e1218"
+surface = "#161c25"
+border = "#1f2733"
+text = "#d7dde7"
+muted = "#8a94a6"
+
+[motion]
+enabled = false
+duration_ms = 0
+easing = "spring"
+"##;
+        let (theme, warnings) =
+            parse_and_resolve(&ThemeId::user("calm"), source, "calm.toml").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            theme.motion,
+            MotionSpec {
+                enabled: false,
+                duration_ms: 0,
+                easing: MotionEasing::Spring,
+            }
+        );
+    }
+
+    #[test]
+    fn an_unknown_easing_is_reported() {
+        let source = r##"
+schema = 1
+
+[meta]
+name = "Bouncy"
+scheme = "dark"
+
+[foundation]
+bg = "#000000"
+panel = "#111111"
+panel_alt = "#121212"
+surface = "#131313"
+border = "#141414"
+text = "#ffffff"
+muted = "#888888"
+
+[motion]
+easing = "bounce"
+"##;
+        let error = parse_and_resolve(&ThemeId::user("bouncy"), source, "bouncy.toml").unwrap_err();
+        assert!(error.message.contains("motion.easing"), "{error}");
+    }
+
+    #[test]
+    fn an_absurd_motion_duration_is_rejected() {
+        let source = r##"
+schema = 1
+
+[meta]
+name = "Slow"
+scheme = "dark"
+
+[foundation]
+bg = "#000000"
+panel = "#111111"
+panel_alt = "#121212"
+surface = "#131313"
+border = "#141414"
+text = "#ffffff"
+muted = "#888888"
+
+[motion]
+duration_ms = 9000
+"##;
+        let error = parse_and_resolve(&ThemeId::user("slow"), source, "slow.toml").unwrap_err();
+        assert!(error.message.contains("duration_ms"), "{error}");
     }
 
     #[test]
