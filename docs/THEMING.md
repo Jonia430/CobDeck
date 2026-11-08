@@ -1,6 +1,6 @@
 # 主题系统设计与待办
 
-更新于 2026-11-07（P2 完成）。目标：把**显示层**从**内核**里彻底剥离，让主题成为可外部编辑、可热加载的显示数据；让同类组件只有一份交互实现；改主题/改外观只改显示效果，不改终端/会话/行模型/文件/Git 的任何行为。
+更新于 2026-11-08（P7 完成；P6 动效基座完成，材质/滚动为部分项）。目标：把**显示层**从**内核**里彻底剥离，让主题成为可外部编辑、可热加载的显示数据；让同类组件只有一份交互实现；改主题/改外观只改显示效果，不改终端/会话/行模型/文件/Git 的任何行为。
 
 相关：[ARCHITECTURE.md](ARCHITECTURE.md)（会话数据流与 `SetPalette` 契约）、[CODE-REVIEW-2026-11-01.md](CODE-REVIEW-2026-11-01.md)（P0-17 主题调色板到不了终端单元格的修复记录）。
 
@@ -373,21 +373,21 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 目标：把“前端级丝滑”做到 GPUI 0.2.2 能力范围内，并用数据控制预算（能力矩阵见本轮讨论，不重复展开）。
 
-- [ ] **P6-1** `ui/motion.rs`：`MotionSpec { duration, easing, spring }` 进 `ThemeSnapshot.motion`；`Animated<T>`、presence 状态机（进出场）、`reduced_motion`。
-- [ ] **P6-2** `ui/material.rs`：elevation 阶梯（`BoxShadow`）、渐变描边、半透明面板（毛玻璃用“半透明 + 渐变 + 噪点 + 高光边”近似）、focus ring。
-- [ ] **P6-3** `ui/scroll.rs`：滚动条淡出 + 惯性滚动（wheel delta + `on_next_frame`）。
-- [ ] **P6-4** 只在小面积使用动效：命令面板/菜单/Toast/Tab 指示条/徽标/终端光标；禁止动画终端、编辑器与大列表。
-- [ ] **P6-5** 帧预算闸门：动画期间 `FrameBudget` P95 构造 > 8 ms 自动降级；跟随 Windows `SPI_GETCLIENTAREAANIMATION` 提供“减少动效”。
-- [ ] **P6-6** 3 个高风险 spike（命令面板、Tab 指示条、毛玻璃近似）在真实窗口录 GIF + 帧预算数据，结论回写本文档。
+- [x] **P6-1** `ui/motion.rs`（2026-11-08）：`MotionSpec { enabled, duration_ms, easing }` 作为显示数据加进 `cob-theme`（新 `[motion]` 段，默认 `enabled=true / 140ms / ease-out`），经 `ThemeSnapshot::motion()` 读取；`ui/motion.rs` 把 easing 映射到 GPUI 动画，提供 `fade_in`/`rise_in` 两个入场辅助与 `reduced_motion()`（`COBDECK_REDUCE_MOTION` 或 Windows `SPI_GETCLIENTAREAANIMATION`）。GPUI 0.2.2 的动画是“挂载时播放一次”的 `with_animation`，没有可驱动的 presence/出场状态机，因此本期只做**入场**；出场即卸载，无动画（文档已说明）。`spring` 映射为 quintic settle：GPUI 断言 easing 输出必须在 `0..=1`，无法表达过冲。
+- [ ] **P6-2**（部分完成，2026-11-08）`ui/material.rs`：`Elevation::{Raised, Floating}` 两层 `BoxShadow`（颜色由 `ThemeSnapshot::shadow` 从主题背景推导，浅色主题不会出现硬黑），`kit::card`/`kit::menu_surface`/`kit::palette` 统一使用；浮动面板改为 95% 不透明的半透明 `panel`。**未做**：渐变描边与 focus ring（GPUI 0.2.2 没有 outline/渐变边框原语，输入框已有聚焦描边；用 spread shadow 模拟会在圆角处露边，故不采用），毛玻璃噪点近似（需要自绘 shader，超出本期）。
+- [ ] **P6-3**（未实现，2026-11-08 评估）`ui/scroll.rs`（滚动条淡出 + 惯性）：GPUI 0.2.2 对 `uniform_list`/`overflow_y_scroll` 不暴露滚动偏移的可动画接口，也没有内建滚动条；终端滚动条是自绘的，但 P6-4 明确要求终端零动效。要做得从零写一个自定义虚拟滚动容器并接管所有列表的命中测试，收益/风险不匹配，留待后续单独立项。
+- [x] **P6-4** 小面积动效（2026-11-08）：命令面板用 `rise_in`（淡入 + 6px 上浮），右键菜单与设置页主题/提示符下拉用 `fade_in`（绝对定位元素只做透明度，避免 `relative` 覆盖锚点定位）。终端、编辑器、diff、所有列表与对话框**零动效**；Toast/Tab 指示条/独立徽标在当前 UI 中不存在，无需处理。
+- [x] **P6-5** 帧预算闸门（2026-11-08）：`FrameBudget` 增加 300 帧样本窗，`frame_p95` 取最近秩 P95；每 300 帧比较 `ui::motion::FRAME_BUDGET_MS = 8 ms`，超限且主题/系统允许动效时置 `motion_degraded`（进程内粘滞）、`log::warn!` 并 `cx.notify()` 重绘一帧。减少动效跟随 Windows `SPI_GETCLIENTAREAANIMATION`（`windows-sys` 新增 `Win32_UI_WindowsAndMessaging`），并可用 `COBDECK_REDUCE_MOTION` 强制关闭。单测 `the_frame_gate_uses_the_nearest_rank_p95`。
+- [ ] **P6-6** 3 个高风险 spike（命令面板、Tab 指示条、毛玻璃近似）需要在真实窗口录 GIF + 帧预算数据：本期实现了命令面板入场，但录制/对比属于人工验收。步骤：`RUST_LOG=debug` + `COBDECK_FRAME_BUDGET=1` 启动 release，`scripts/ui.ps1` 打开面板并录屏 3 秒，记录 `FrameBudget` 的 avg/P95/max；Tab 指示条与毛玻璃未实现，spike 结论为空。
 
 **验收**：动画期间帧预算 P95 < 8 ms；无输入延迟回归；reduce-motion 下功能与可读性不变；终端/编辑器区域零动效。
 
 ### P7 作者体验（1–2 天，可与 P4/P5 并行）
 
-- [ ] **P7-1** `docs/theme.schema.json`（JSON Schema）供编辑器补全；文档给出 VS Code `"$schema"` 写法。
-- [ ] **P7-2** 本文档补“写一个主题”教程：目录、最小示例、字段表、常见错误、明暗主题注意事项；补“加一个 kit 组件”的步骤（props → 状态机 → 视觉 → 单测）。
+- [x] **P7-1** `docs/theme.schema.json`（2026-11-08）：JSON Schema 2020-12，覆盖全部已知 key（含新增 `[motion]`）、颜色 `^#[0-9a-fA-F]{6}$`、`[terminal].ansi` 固定 16 项、度量与动效取值域。`cob-theme` 单测 `the_published_json_schema_matches_the_parser_keys` 逐个 section 对照解析器的 key 清单，防止 schema 漂移。编辑器接入方式见 §11.5（Taplo `#:schema` / VS Code Even Better TOML / JetBrains TOML）。
+- [x] **P7-2** 本文档新增 §11“写一个主题”与 §12“加一个 kit 组件”（2026-11-08）：目录、最小示例、字段表、热重载、常见错误、明暗主题注意事项；kit 组件按 props → 状态机 → 视觉 → 单测四步给出。验收口径“从零写一个主题生效 ≤ 5 分钟”在 §11 的步骤里可复核。
 - [x] **P7-3** 设置页错误明细可展开（文件、行号、原因），支持“复制错误”（2026-11-08 随 P1-7 完成）：`Details` 列出每条 `ThemeError`/`ThemeWarning` 的路径与消息（TOML 解析错误自带行列），`Copy` 写入剪贴板。
-- [ ] **P7-4** 打开设置页时按目录 mtime 自动重载；可选 `COBDECK_THEME_DIR` 环境变量（自动化/截图用）。
+- [x] **P7-4** 自动重载与环境变量（2026-11-08）：`theme::reload_if_changed` 在打开设置页时比较目录指纹（每个 `.toml` 的名字 + mtime + 长度，外加目录 mtime），有变化才重扫并重新应用当前主题；未变化时保持 revision，不触发缓存失效。`COBDECK_THEME_DIR`（`cob-brand::THEME_DIR_ENV`）覆盖用户主题目录，供自动化/截图使用；设置页的 “Open themes folder” 也打开被覆盖的目录。单测 `the_directory_stamp_changes_when_a_theme_file_is_edited`。
 
 **验收**：按文档从零写一个主题到生效 ≤ 5 分钟；坏主题的错误能被定位到文件与行；按文档新增一个 kit 组件无需改 feature 的样式代码。
 
@@ -408,12 +408,13 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 ## 9. 总验收清单
 
-- [x] `cargo test --workspace` 全绿（2026-11-08 P5 后：699 通过 / 0 失败）。
+- [x] `cargo test --workspace` 全绿（2026-11-08 P6/P7 后：711 通过 / 0 失败，`--test-threads=1`）。
 - [x] `scripts/check-layers.ps1` 通过（2026-11-08）。
 - [ ] 手动：14 个内置主题逐个切换，终端 ANSI 0–15、256 色、diff、Markdown、图片查看器、对话框、命令面板均随主题变化；无残留旧色。
 - [ ] 手动：自定义主题（含 `extends`）加载、热重载、错误提示、回退默认。
 - [ ] `scripts/smoke.ps1` 帧预算与 2026-11-04 基线相比 ≤ 1.05×。
 - [x] 交互一致性：FILES / GIT / SEARCH / CONNECTIONS 四类列表的 hover、选中、键盘操作视觉与行为一致；`interaction_styling_lives_in_kit` 允许清单为 0（2026-11-08，四类列表共用 `kit::Row` 与 `RowNav`）。
+- [x] 动效闸门：`FrameBudget` P95 ≤ 8 ms 时正常播放；超限自动降级且只记录一次 `warn`；`COBDECK_REDUCE_MOTION=1` 与 Windows 关闭“显示动画”都得到无动效界面，功能不变（2026-11-08，单测 `the_frame_gate_uses_the_nearest_rank_p95`、`a_disabled_or_instant_spec_produces_no_animation`）。
 - [ ] 关闭外观（默认主题 + 减少动效）后所有功能与交互不变；外观不是任何功能的前置条件。
 - [ ] 关闭主题功能（回退默认）不影响任何会话/文件/Git 行为。
 
@@ -429,3 +430,125 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 | D6 | 未知主题 key 的处理 | 保留字符串不静默改写，解析失败回退默认并提示 |
 | D7 | 是否强制所有交互组件走 kit | 强制；允许清单逐步归零，feature 不再自带 hover/选中样式 |
 | D8 | feature 是否允许传自定义颜色 | 不允许传 hex；只允许 `Tone`（含用户数据 `Tone::Custom`），主题外无颜色 |
+
+## 11. 写一个主题
+
+### 11.1 目录与生效
+
+1. 用户主题放在 `<config>/cobdeck/themes/`（Windows 通常是 `%APPDATA%\cobdeck\themes\`）。设置页 **Settings → THEME → Open themes folder** 会创建并打开它。
+2. 放一个 `my-theme.toml`，文件名（不含扩展名）就是主题 id：`file:my-theme`。用户主题不能覆盖内置 key，重名也不会遮蔽内置主题。
+3. 打开设置页即可看到 **USER** 分组里的新主题；选择后立即生效。
+4. 改了文件后重新打开设置页会自动重扫（名称/mtime/长度或目录 mtime 变化时）；也可以点 **Reload themes** 强制重扫。文件监测（watch）不在本期范围。
+5. 自动化/截图可以设 `COBDECK_THEME_DIR` 指向任意目录，替代默认目录。
+
+一个坏文件只影响它自己：其余主题照常加载，错误与警告列在主题区下方的 banner 里（可展开、可复制）。若当前选中的主题文件被删除或解析失败，会回退到默认主题。
+
+### 11.2 最小示例
+
+```toml
+schema = 1
+
+[meta]
+name = "Aurora"
+scheme = "dark"
+
+[foundation]
+bg = "#0b0e14"
+panel = "#11151c"
+panel_alt = "#0e1218"
+surface = "#161c25"
+border = "#1f2733"
+text = "#d7dde7"
+muted = "#8a94a6"
+
+[semantic]
+accent = "#7ad7ff"
+```
+
+`[foundation]` 的 7 个颜色是必填；其余全部可省略（`[semantic]` 省略时从 `panel`/`text` 推导，`[components]` 省略时按同一套规则推导，`[terminal]` 省略时从 foundation 推导 ANSI）。想要“别人的主题但改一点”，用继承：
+
+```toml
+schema = 1
+
+[meta]
+name = "Tokyo Night Warmer"
+scheme = "dark"
+extends = "tokyo-night"   # 内置 key，或同目录另一个文件的主名
+
+[foundation]
+bg = "#1a1b26"
+```
+
+### 11.3 字段表
+
+| 段 | 字段 | 说明 |
+|---|---|---|
+| 顶层 | `schema` | 固定 `1` |
+| `[meta]` | `name`、`scheme` | 必填；`scheme` 为 `dark` / `light` |
+| | `key`、`author`、`font_family`、`extends` | 可选；`key` 仅内置主题使用 |
+| `[foundation]` | `bg`、`panel`、`panel_alt`、`surface`、`border`、`text`、`muted` | 必填核心色 |
+| `[semantic]` | `accent`、`danger`、`warn`、`info`、`success` | 可选，影响派生色 |
+| `[components]` | 39 个槽位（hover/selected/border/accent/diff/overlay…） | 可选，逐槽覆盖；字段名见 schema |
+| `[terminal]` | `ansi`（16 项）、`cursor`、`background`、`foreground` | 可选；ANSI 必须恰好 16 项 |
+| `[metrics]` | `radius_sm`、`radius_md`、`border_width`、`terminal_padding`、`scrollbar_width` | 可选，有取值域；`terminal_padding` 会改变列/行数 |
+| `[motion]` | `enabled`、`duration_ms`（0–2000）、`easing` | 可选；easing 为 `linear`/`ease-in`/`ease-out`/`ease-in-out`/`spring` |
+| `[syntax]` | `keyword`、`string`、`comment`、`number`、`function`、`type`、`constant`、`invalid` | 可选，用于 Markdown 代码块与 diff 文本 |
+
+颜色只接受 `#rrggbb`，**不接受 alpha**：透明度由渲染层决定（遮罩 80%、浮动面板 95%）。未知 key 不会中断加载，但会在设置页显示警告。
+
+### 11.4 常见错误
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 主题不出现 | 文件不在 themes 目录 / 扩展名不是 `.toml` / 以 `.` 开头 | 用 “Open themes folder” 确认位置；重新打开设置页 |
+| banner 报 `missing 'schema'` | 没有 `schema = 1` | 补上 |
+| banner 报 `missing 'foundation.xxx'` | 没写 `extends` 时 7 个核心色必须齐全 | 补齐，或 `extends` 一个已有主题 |
+| `expected #rrggbb` | 用了 `#fff`、`rgb(...)` 或带 alpha 的 8 位色 | 改成 6 位十六进制 |
+| `terminal.ansi must have 16 entries` | 数组长度不是 16 | 补齐 0–15 |
+| `extends target ... was not found` / `extends cycle` | 主名拼错或互相继承 | 检查 key/文件名；不要成环 |
+| 主题能选但颜色没变 | 选中的是另一个主题 / 文件解析失败回退默认 | 看 banner 与当前主题名；点 Reload themes |
+| 警告 `unknown key 'components.foo'` | 字段名拼错 | 对照 §11.3 或 schema 补全 |
+
+### 11.5 编辑器补全
+
+`docs/theme.schema.json` 是 JSON Schema 2020-12。TOML 没有 `"$schema"` 字段，按编辑器接入：
+
+- **VS Code + Even Better TOML**：在 `settings.json` 里加
+  ```json
+  {
+    "evenBetterToml.schema.associations": {
+      "themes/.*\.toml": "file:///D:/workspace/cob-deck/docs/theme.schema.json"
+    }
+  }
+  ```
+- **VS Code + Taplo**（或任何支持 Taplo 指令的编辑器）：在主题文件首行写
+  ```toml
+  #:schema ../docs/theme.schema.json
+  ```
+  相对路径按文件位置解析。
+- **JetBrains TOML 插件**：Settings → Languages & Frameworks → Schemas and DTDs → 添加 `theme.schema.json`，映射到 `*.toml` 或 themes 目录。
+
+### 11.6 明暗主题注意事项
+
+- `scheme` 只是声明，不会自动反色；明暗都由你显式给出的颜色决定。
+- 终端 `ansi` 与编辑器 diff 底色最容易在浅色主题下失衡：先用默认派生色看一遍，再逐槽调整 `[components].diff_*` 与 `[terminal].ansi`。
+- `muted`/`faint`/`dim` 是三级弱化文字，浅色主题下别让它们接近 `bg`（设置页提示、空状态都靠它们）。
+- `overlay` 是遮罩色，渲染时按 80% 透明度使用；浅色主题建议用深色遮罩（默认派生即可）。
+- 内置主题有对比度单测（`palettes_have_readable_contrast`），用户主题只告警不阻止；提交内置主题前请保持该测试绿。
+
+## 12. 加一个 kit 组件
+
+`ui/kit/` 是同类交互的唯一实现（§5.5）。新组件按四步走，不要在 feature 里先写一版再迁移。
+
+1. **定语义 props**：feature 能传什么？只允许“状态 + 内容 + 回调”：`RowProps` 式的高度/缩进/选中/可点/字号，`Tone` 式语义色，标签与点击/右键回调。**不允许**传 hex、hover 色或边框宽度。
+2. **定状态机**：把交互收敛成 `Interaction`/`RowNav` 这样的纯数据。键盘语义先查 `row::classify_key`；列表导航用 `RowNav`，没有第二种按键映射。需要新语义时扩展这个状态机，而不是在 feature 里 `match key`。
+3. **写视觉**：只读 `ThemeSnapshot`（Palette + Metrics + `motion()`）。选中底、hover、禁用、光标、focus 只在这里出现；一个元素最多设置一次 `.hover(..)`（GPUI 会 debug_assert）。高度/圆角/边框取 `theme.metrics()` 或 kit 常量，不写字面量。阴影用 `ui/material::elevation`，入场用 `ui/motion::{fade_in,rise_in}`。
+4. **写单测并接入**：纯函数状态机与尺寸计算直接单测；再补一条“使用同一入口”的审计或行为测试（参考 `every_list_shares_the_same_key_behaviour`）。接入后跑：
+   ```powershell
+   cargo test -p cobdeck
+   cargo test --workspace
+   cargo clippy -p cobdeck --all-targets
+   ```
+   `interaction_styling_lives_in_kit` 会在 `app/**` 出现 `.hover(`/`cursor_pointer()`/`theme::selected` 时失败——这正是 feature 不该自己写样式的保险。
+
+评审时先问“能不能用现有 kit”，不能才扩展 props 或新增组件；新增组件必须在 `kit/mod.rs` 导出，并在此节补一行说明。

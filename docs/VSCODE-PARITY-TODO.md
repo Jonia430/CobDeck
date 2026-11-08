@@ -1,6 +1,6 @@
 # VS Code 对齐待办事项
 
-更新于 2026-11-07。产品需求见 [PRD.md](PRD.md)，已确认的产品意图与架构取舍见 [PRODUCT.md](PRODUCT.md)；本文只记录实现待办，不改变 PRD 的产品目标。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
+更新于 2026-11-08。产品需求见 [PRD.md](PRD.md)，已确认的产品意图与架构取舍见 [PRODUCT.md](PRODUCT.md)；本文只记录实现待办，不改变 PRD 的产品目标。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
 
 > **优先级（2026-10-30 调整）**：**阶段一 = VS Code 对齐（功能 + 渲染性能）**，按下方 A1–A5 顺序推进；**阶段二 = shell / 终端 / Agent 打磨**（P3 真实 UI 验证、P7 剩余、P8）。Agent 归属、SSH 远端探测和诊断入口已完成并冻结，不在阶段一继续扩展。
 >
@@ -398,7 +398,18 @@
 - [x] 错误 banner 可展开：`theme::diagnostics()` 取代只返回计数的 `problems()`，详情逐条显示 `路径: 原因`，支持一键 **Copy**（同时完成 P7-3）。
 - [x] 验证：`cargo test -p cobdeck` 通过（新增 `diagnostics_are_empty_until_a_theme_directory_is_configured`），`cargo test --workspace -- --test-threads=1` 700 通过 / 0 失败；`cargo fmt --all -- --check` 通过；`cargo clippy -p cobdeck --all-targets` 对改动文件无告警。
 
-## 当前剩余待办（2026-11-07）
+## 2026-11-08 已完成：主题 P6 动效/材质与 P7 作者体验
+
+- [x] P6-1：`[motion]`（`enabled`/`duration_ms`/`easing`）进入 `cob-theme` 与 `ThemeSnapshot`；`ui/motion.rs` 提供 `animation`/`fade_in`/`rise_in` 与 `reduced_motion()`。GPUI 0.2.2 只有挂载时播放的 `with_animation`，因此只做入场；`spring` 映射为 quintic settle（GPUI 要求 easing 输出在 `0..=1`）。
+- [x] P6-2（部分）：`ui/material.rs` 两级 elevation（`BoxShadow`，颜色由 `ThemeSnapshot::shadow` 从主题背景推导）用于 `kit::card`/`menu_surface`/`palette`；浮动面板改为 95% 不透明。渐变描边 / focus ring / 毛玻璃未做（GPUI 0.2.2 无对应原语）。
+- [x] P6-4：命令面板 `rise_in`，右键菜单与设置页两个下拉 `fade_in`；终端、编辑器、diff、列表、对话框零动效。
+- [x] P6-5：`FrameBudget` 增加 300 帧样本窗与最近秩 P95，超过 8 ms 自动 `motion_degraded`（粘滞 + 一次 `warn` + 重绘）；跟随 Windows `SPI_GETCLIENTAREAANIMATION`，可用 `COBDECK_REDUCE_MOTION` 强制关闭。
+- [x] P7-1：`docs/theme.schema.json`（JSON Schema 2020-12，覆盖全部 section 与 `[motion]`）；`cob-theme` 单测 `the_published_json_schema_matches_the_parser_keys` 对照解析器 key 清单。
+- [x] P7-2：`docs/THEMING.md` 新增 §11 写主题教程与 §12 加 kit 组件步骤。
+- [x] P7-4：打开设置页按目录指纹（文件名 + mtime + 长度 + 目录 mtime）自动重载；`COBDECK_THEME_DIR` 覆盖主题目录（自动化/截图）。
+- [x] 验证：`cargo test -p cob-theme` 23 通过；`cargo test -p cobdeck` 211 通过（3 ignored）；`cargo test --workspace -- --test-threads=1` 711 通过 / 0 失败；`cargo fmt --all -- --check` 通过；`scripts/check-layers.ps1` OK；`cargo clippy -p cobdeck -p cob-theme --all-targets` 对改动文件无告警。
+
+## 当前剩余待办（2026-11-08）
 
 代码评审遗留已收口，以下按“外部环境 / 独立计划 / 已接受限制”列出剩余项：
 
@@ -412,7 +423,7 @@
 - [ ] 远程窗口 GUI 冒烟：FILES 粘贴/上传、SEARCH 替换、编辑器保存（服务层与 e2e 已通过）。
 
 **独立计划**
-- [ ] `docs/THEMING.md` P0–P7：主题扩展、`cob-theme`、`ThemeSnapshot`、`ui/kit`、动效与文档（14 个未完成条目）。2026-11-07：P0 完成；P1 完成（`cob-theme` crate、TOML 内置主题、用户目录/extends、`ThemeId` 进入 settings、设置页分组/打开主题目录/可展开错误详情）；P2 完成（`ThemeSnapshot` 进入 `CobDeckApp`，801 处 `theme::*` 全部改为快照字段，全局访问器已删除；真实窗口帧预算复测通过）；P3 完成（行模型只存 `Tone`，缓存键去色，`[syntax]` token 接入 Markdown 代码块与 diff 文本）；P4 完成（`UiMetrics` 试点按钮/卡片/终端、`TerminalStyle::apply_style` 单一入口、行高常量化、主题字体解析与回退提示）；P5 完成（`ui/kit` 行/按钮/开关/遮罩/tab，四类列表共享 `RowNav` 键盘语义，`interaction_styling_lives_in_kit` 审计归零）；P1-7 完成（主题分组、打开主题目录、可展开且可复制的错误详情，并顺带完成 P7-3）；下一阶段是 P6 动效与材质（可选，依赖 P5）与 P7 剩余 3 项作者体验。
+- [ ] `docs/THEMING.md` P0–P7：主题扩展、`cob-theme`、`ThemeSnapshot`、`ui/kit`、动效与文档（8 个未完成条目：P6-2 剩余材质项、P6-3 滚动、P6-6 录制 spike，以及 5 项人工验收）。P0–P5 与 P1-7、P7 全部完成（2026-11-08：`cob-theme`/TOML/用户目录、`ThemeSnapshot`、`Tone` 行模型、`UiMetrics`/`TerminalStyle`、`ui/kit`、`[motion]`/`ui/motion`/`ui/material`、JSON Schema、作者教程、目录指纹自动重载与 `COBDECK_THEME_DIR`）。P6-3（滚动条淡出/惯性）在 GPUI 0.2.2 缺少可动画滚动接口的前提下暂不实现；剩余人工项见 `THEMING.md` §9。
 
 **已接受的限制（不再作为待办跟踪）**
 - 远程删除永久、无回收站；SSH 窗口暂不支持 stash 界面。
