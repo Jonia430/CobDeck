@@ -969,7 +969,7 @@ mod tests {
         let path = dir.join("settings.json");
         let mut settings = AppSettings {
             language: Language::Zh,
-            theme: ThemeId::builtin("nord"),
+            theme: ThemeId::builtin("dracula"),
             font_size: 16.0,
             ..AppSettings::default()
         };
@@ -980,7 +980,7 @@ mod tests {
         settings.save(&path).unwrap();
         let loaded = AppSettings::load_or_default(&path);
         assert_eq!(loaded.language, Language::Zh);
-        assert_eq!(loaded.theme, ThemeId::builtin("nord"));
+        assert_eq!(loaded.theme, ThemeId::builtin("dracula"));
         assert_eq!(loaded.font_size, 16.0);
         assert_eq!(loaded.agents.len(), 1);
         assert!(loaded.disabled("codex"));
@@ -1188,7 +1188,7 @@ mod tests {
     fn a_settings_save_keeps_another_windows_changes() {
         let baseline = AppSettings::default();
         let mut local = baseline.clone();
-        local.theme = ThemeId::builtin("nord");
+        local.theme = ThemeId::builtin("dracula");
         let mut disk = baseline.clone();
         disk.font_size = 18.0;
         disk.language = Language::Zh;
@@ -1197,7 +1197,7 @@ mod tests {
 
         // The local change wins; untouched fields take what the other window
         // wrote instead of being reset to this window's stale snapshot.
-        assert_eq!(local.theme, ThemeId::builtin("nord"));
+        assert_eq!(local.theme, ThemeId::builtin("dracula"));
         assert_eq!(local.font_size, 18.0);
         assert_eq!(local.language, Language::Zh);
     }

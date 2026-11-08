@@ -42,7 +42,7 @@
 - **内核侧**：`FrameCell` 直接携带解析后的 `Rgb`（[frame.rs](../crates/cob-term/src/frame.rs:31)），颜色在 `Terminal::frame()` 里按当前 `Palette` 解析进 cell（[terminal.rs](../crates/cob-term/src/terminal.rs:302)）。UI 只画快照，不重涂单元格。
 - **入口唯一**：主题切换走 `SessionHandle::set_palette` → `Command::SetPalette` → actor 重解析并重发帧（[actor.rs](../crates/cob-session/src/actor.rs:185)、[terminal.rs](../crates/cob-term/src/terminal.rs:124)）。只动颜色，不动字节/网格。
 - **UI 单入口**：`apps/desktop/src` 内 801 处 `theme::*` 调用，`theme.rs` 之外 **0 处** `rgb(0x…)` 颜色字面量，所有颜色经 `rgba(hex)` 进 GPUI。
-- **已有 14 个内置主题** + 对比度/终端可读性单测（[theme.rs](../apps/desktop/src/theme.rs:581)）。
+- **已有 9 个内置主题** + 对比度/终端可读性单测（[theme.rs](../apps/desktop/src/theme.rs:581)）。2026-11-08 按产品决定移除 Nord、Solarized Dark/Light、Gruvbox Dark/Light（观感不佳）。
 
 ### 2.2 缺口（本方案要解决）
 
@@ -94,7 +94,7 @@ apps/desktop   渲染层：只读 ThemeSnapshot，不写颜色字面量，不再
 
 - 组件只能引用**本身所在层的 token**；feature 专属颜色（如 diff）必须落成 component token，不得在组件里现算。
 - 派生顺序：显式值 > semantic 派生 > foundation 派生。任一 component 值都可单独覆盖，覆盖后不再参与派生。
-- 现有 `mix()` 的 light/dark 经验值原样保留（[theme.rs:57-127](../apps/desktop/src/theme.rs:57)），确保 14 个内置主题视觉不回退。
+- 现有 `mix()` 的 light/dark 经验值原样保留（[theme.rs:57-127](../apps/desktop/src/theme.rs:57)），确保内置主题视觉不回退。
 
 ### 4.2 主题文件格式（TOML，`schema = 1`）
 
@@ -173,7 +173,7 @@ invalid = "#ff6b81"            # 省略取 semantic.danger
 ### 4.4 标识与向后兼容
 
 - `ThemeId(String)`：内置为 `"cobdeck"` / `"tokyo-night"` …；用户主题为 `"file:aurora"`（文件名 stem）。
-- `AppSettings.theme` 从 `Theme` 改为 `ThemeId`（[cob-config/lib.rs:529](../crates/cob-config/src/lib.rs:529)），serde 直接接受旧的 14 个 key；未知 key **保留原字符串**而非回退默认，这样用户恢复主题文件后立即生效。
+- `AppSettings.theme` 从 `Theme` 改为 `ThemeId`（[cob-config/lib.rs:529](../crates/cob-config/src/lib.rs:529)），serde 直接接受内置 key；被移除的内置 key（2026-11-08 的 5 个）迁移到默认，真正的未知 key **保留原字符串**，这样用户恢复主题文件后立即生效。
 - 旧的 `theme::CATALOG` / `theme::spec()` / `Theme::ALL` 保留为兼容层（设置页仍在用，[settings.rs:443](../apps/desktop/src/app/settings.rs:443)），P2 结束后删除。
 
 ## 5. 显示层改造
@@ -312,12 +312,12 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] **P1-1** 新建 `crates/cob-theme`：依赖 `cob-term`、`serde`、`toml`、`thiserror` + workspace 的 `log`；暴露 `ThemeDoc`（内部）/ `Theme` / `ThemeData` / `ThemeId` / `load_dir` / `load_all` / `builtins`。2026-11-08 按实际实现改写：`ThemeSnapshot` 属于渲染层（`apps/desktop/src/theme.rs`），刻意留在 crate 外，因为它是“一次主题应用 + revision”的 GPUI 侧概念。
   - 2026-11-07 进度：crate 已建并加入 workspace，`Theme` / `Scheme` / `ThemeSpec` / `UiPalette` / `CATALOG` / 派生规则已迁入，单测随迁通过；`ThemeDoc` / `ThemeId` / `ThemeData` / `load_dir` / `load_all` / `builtins` 已实现，`toml` 已接入。`ThemeSnapshot` 留待 P2。`UiPalette.overlay` 改为 RGB `u32`，由渲染层加 alpha，避免 crate 依赖 `gpui`。
 - [x] **P1-2** 把 [theme.rs](../apps/desktop/src/theme.rs) 的 `ThemeSpec`、`palette()` 派生、`mix`、light/dark 规则搬进 `cob-theme`（`resolve.rs` / `derive.rs`），带原样单测。2026-11-07 完成（派生入口为 `derive_palette(PaletteInputs)`，TOML 与内置目录共用同一函数）；`theme.rs` 只保留进程级 `ActiveTheme`、GPUI `Rgba` 转换与访问器。
-- [x] **P1-3** 14 个内置主题写成 `crates/cob-theme/themes/*.toml`，`builtins()` 用 `include_str!` 注册。2026-11-07 完成；`builtin_toml_matches_the_rust_catalogue` 逐字段断言 TOML 解析结果与现有 Rust `CATALOG` 调色板完全相等，视觉不变。（`CATALOG` 本身尚未切换为 `builtins()`，随 P1-6/P2 迁移。）
+- [x] **P1-3** 内置主题写成 `crates/cob-theme/themes/*.toml`（2026-11-08 起为 9 个），`builtins()` 用 `include_str!` 注册。2026-11-07 完成；`builtin_toml_matches_the_rust_catalogue` 逐字段断言 TOML 解析结果与现有 Rust `CATALOG` 调色板完全相等，视觉不变。（`CATALOG` 本身尚未切换为 `builtins()`，随 P1-6/P2 迁移。）
 - [x] **P1-4** 用户目录加载：`<config>/cobdeck/themes/*.toml`，`load_all() -> LoadedThemes { themes, errors, warnings }`；跳过非 `.toml`、隐藏文件；单文件失败不影响其他；支持 `extends`（内置或同目录用户主题）与循环检测。2026-11-07 完成。
 - [x] **P1-5** `theme.rs` 变薄适配层（2026-11-08 按实际实现收口）：`set_theme_id(ThemeId)` 是应用入口，`CATALOG` 由 `builtins()` 初始化、`configure()` 加载用户目录；旧的 `spec()` 兼容 shim 随 P2 快照迁移删除，`spec(Theme)` 仅存在于 `cob-theme` 供派生使用。
 - [x] **P1-6** `cob-config`：`AppSettings.theme: ThemeId`，serde 兼容旧 key，未知 key 保留；`deserialize_theme` 删除或改为 `ThemeId` 解析。2026-11-07 完成：`ThemeId` 自带 serde（`hive-deck` / `hive` 映射到默认主题），未知 key 原样保留；`deserialize_theme` 已删除，`cob-config` 单测覆盖旧 key、未知 key 与主题往返。
 - [x] **P1-7** 设置页：主题列表分内置/用户、Reload themes、Open themes folder、错误 banner（2026-11-08 完成）。分组由 `ThemeId::is_user()` 切分，两组共用 `theme_option_row`（空用户组给出放文件的提示）；**Open themes folder** 通过 `platform::open_directory` 打开并自动创建目录；banner 显示错误/告警计数，**Details** 展开逐条“路径: 原因”列表，**Copy** 复制全部诊断。`theme::diagnostics()` 取代只返回计数的 `problems()`，`theme::directory()` 提供目录。
-- [x] **P1-8** 单测：内置 14 个 TOML 全部解析且 `resolve` 成功；`extends` 继承与循环检测；`ansi` 长度校验；未知字段只告警；坏文件隔离；旧 `settings.json`（`"theme":"tokyo-night"`）仍解析为同一主题；用户主题 key 冲突被拒绝。
+- [x] **P1-8** 单测：内置 TOML 全部解析且 `resolve` 成功（当前 9 个）；`extends` 继承与循环检测；`ansi` 长度校验；未知字段只告警；坏文件隔离；旧 `settings.json`（`"theme":"tokyo-night"`）仍解析为同一主题；用户主题 key 冲突被拒绝。
   - 2026-11-07 进度：全部完成。`cob-theme` 覆盖内置解析、extends/循环、ANSI 长度、未知字段告警、坏文件隔离、颜色校验与 `ThemeId` 往返；`cob-config` 覆盖旧 `settings.json` key、未知 key 保留与主题往返。用户主题 id 统一为 `file:<stem>`，与内置 key 不可能冲突，因此“用户 key 冲突”由 id 规则结构性排除。
 
 **验收**：`cargo test -p cob-theme` + workspace 绿；手动放一个自定义主题 → 设置页出现 → 切换后 UI 与终端同时变色 → 改文件点 Reload 生效 → 写坏一个字段只影响该主题且 banner 报错。
@@ -410,7 +410,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 - [x] `cargo test --workspace` 全绿（2026-11-08 P6/P7 后：711 通过 / 0 失败，`--test-threads=1`）。
 - [x] `scripts/check-layers.ps1` 通过（2026-11-08）。
-- [ ] 手动：14 个内置主题逐个切换，终端 ANSI 0–15、256 色、diff、Markdown、图片查看器、对话框、命令面板均随主题变化；无残留旧色。
+- [ ] 手动：9 个内置主题逐个切换，终端 ANSI 0–15、256 色、diff、Markdown、图片查看器、对话框、命令面板均随主题变化；无残留旧色。
 - [ ] 手动：自定义主题（含 `extends`）加载、热重载、错误提示、回退默认。
 - [ ] `scripts/smoke.ps1` 帧预算与 2026-11-04 基线相比 ≤ 1.05×。
 - [x] 交互一致性：FILES / GIT / SEARCH / CONNECTIONS 四类列表的 hover、选中、键盘操作视觉与行为一致；`interaction_styling_lives_in_kit` 允许清单为 0（2026-11-08，四类列表共用 `kit::Row` 与 `RowNav`）。

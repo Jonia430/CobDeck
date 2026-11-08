@@ -86,6 +86,15 @@ impl<'de> Deserialize<'de> for ThemeId {
         if raw == cob_brand::LEGACY_SLUG || raw == "hive" {
             return Ok(Self::default());
         }
+        // Nord, Gruvbox and Solarized were removed from the built-in
+        // catalogue on 2026-11-08. A settings file that still names one moves
+        // to the default instead of pinning a key that can never resolve.
+        if matches!(
+            raw.as_str(),
+            "nord" | "gruvbox-dark" | "gruvbox-light" | "solarized-dark" | "solarized-light"
+        ) {
+            return Ok(Self::default());
+        }
         // An unknown key is preserved: the user may restore the theme file
         // later, and the loader falls back to the default until then.
         Ok(Self::parse(&raw))
@@ -516,27 +525,13 @@ const BUILTIN_SOURCES: &[(&str, &str)] = &[
         include_str!("../themes/catppuccin-mocha.toml"),
     ),
     ("tokyo-night", include_str!("../themes/tokyo-night.toml")),
-    ("nord", include_str!("../themes/nord.toml")),
     ("dracula", include_str!("../themes/dracula.toml")),
-    ("gruvbox-dark", include_str!("../themes/gruvbox-dark.toml")),
     ("rose-pine", include_str!("../themes/rose-pine.toml")),
-    (
-        "solarized-dark",
-        include_str!("../themes/solarized-dark.toml"),
-    ),
     ("kanagawa", include_str!("../themes/kanagawa.toml")),
     ("vesper", include_str!("../themes/vesper.toml")),
     (
         "catppuccin-latte",
         include_str!("../themes/catppuccin-latte.toml"),
-    ),
-    (
-        "solarized-light",
-        include_str!("../themes/solarized-light.toml"),
-    ),
-    (
-        "gruvbox-light",
-        include_str!("../themes/gruvbox-light.toml"),
     ),
     ("one-light", include_str!("../themes/one-light.toml")),
 ];
@@ -1607,6 +1602,26 @@ bg = "#101010"
         // Inherited from the built-in theme.
         assert_eq!(theme.palette.panel, crate::spec(Theme::CobDeck).panel);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Themes deleted from the built-in catalogue must not survive as dead
+    /// settings keys; a user file with the same name is unaffected.
+    #[test]
+    fn removed_builtin_keys_fall_back_to_the_default() {
+        for key in [
+            "nord",
+            "gruvbox-dark",
+            "gruvbox-light",
+            "solarized-dark",
+            "solarized-light",
+        ] {
+            let id: ThemeId =
+                serde_json::from_str(&format!("\"{key}\"")).expect("theme id deserializes");
+            assert_eq!(id, ThemeId::default(), "{key}");
+        }
+        let user: ThemeId =
+            serde_json::from_str("\"file:nord\"").expect("user theme id deserializes");
+        assert_eq!(user, ThemeId::user("nord"));
     }
 
     #[test]
