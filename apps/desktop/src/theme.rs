@@ -17,7 +17,8 @@ use cob_term::Palette as TerminalPalette;
 use gpui::Rgba;
 
 pub use cob_theme::{
-    Scheme, SyntaxColors, SyntaxToken, ThemeId, Tone, UiMetrics, UiPalette, mix, tone_color,
+    Scheme, SyntaxColors, SyntaxToken, ThemeError, ThemeId, ThemeWarning, Tone, UiMetrics,
+    UiPalette, mix, tone_color,
 };
 
 /// One immutable application of a theme: everything a paint needs, taken
@@ -201,10 +202,20 @@ pub fn catalog() -> Arc<Vec<cob_theme::ThemeData>> {
     catalog_read().themes.clone()
 }
 
-/// `(errors, warnings)` from the last load, for the settings banner.
-pub fn problems() -> (usize, usize) {
+/// Diagnostics from the last load, for the settings page's expandable banner.
+/// Errors never stop the catalogue from loading; they are reported here with
+/// the file path and the parser message.
+pub fn diagnostics() -> (Vec<ThemeError>, Vec<ThemeWarning>) {
     let catalog = catalog_read();
-    (catalog.errors.len(), catalog.warnings.len())
+    (catalog.errors.clone(), catalog.warnings.clone())
+}
+
+/// The directory user themes are loaded from. `None` until `configure` ran
+/// (the built-in-only default), so "Open themes folder" can stay inert instead
+/// of opening the process working directory.
+pub fn directory() -> Option<PathBuf> {
+    let dir = catalog_read().dir.clone();
+    (!dir.as_os_str().is_empty()).then_some(dir)
 }
 
 /// Blend two colors, `t == 0` keeping `a` and `t == 1` returning `b`. Used to
@@ -224,6 +235,17 @@ fn with_alpha(hex: u32, alpha: u8) -> Rgba {
 
 #[cfg(test)]
 mod tests {
+    /// Before `configure` runs the catalogue is the built-in set: nothing to
+    /// report and no user directory to open, so the settings banner stays
+    /// hidden instead of pointing at an empty path.
+    #[test]
+    fn diagnostics_are_empty_until_a_theme_directory_is_configured() {
+        let (errors, warnings) = super::diagnostics();
+        assert!(errors.is_empty());
+        assert!(warnings.is_empty());
+        assert_eq!(super::directory(), None);
+    }
+
     /// Every colour must come from the theme, so changing a theme repaints the
     /// UI without touching feature code. `theme.rs` is no longer where the
     /// values live (`cob-theme` is), but it is the only app-side module allowed

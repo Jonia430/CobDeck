@@ -449,6 +449,65 @@ impl CobDeckApp {
             .unwrap_or_else(|| self.tr("Starship", "Starship"))
     }
 
+    /// One row of the theme dropdown. Shared by the built-in and user groups so
+    /// the two lists cannot drift (id, swatch, scheme, check mark).
+    fn theme_option_row(
+        &self,
+        theme_data: &cob_theme::ThemeData,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let value = theme_data.id.clone();
+        let selected = value == self.settings.theme;
+        let scheme = match theme_data.scheme {
+            theme::Scheme::Dark => self.tr("Dark", "深色"),
+            theme::Scheme::Light => self.tr("Light", "浅色"),
+        };
+        let accent = theme_data.palette.accent;
+        let name = theme_data.name.clone();
+        kit::row(
+            div().id(SharedString::from(format!(
+                "theme-option-{}",
+                theme_data.id
+            ))),
+            &self.theme,
+            kit::RowProps::list(),
+        )
+        .rounded(px(self.theme.metrics().radius_sm))
+        .gap_2()
+        .when(selected, |this| this.bg(rgba(self.theme.accent_bg)))
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            cx.stop_propagation();
+            this.select_theme(value.clone(), cx);
+        }))
+        .child(div().size(px(8.0)).rounded_full().bg(rgba(accent)))
+        .child(
+            div()
+                .flex_1()
+                .text_sm()
+                .text_color(rgba(if selected {
+                    self.theme.accent
+                } else {
+                    self.theme.text
+                }))
+                .child(name),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgba(self.theme.faint))
+                .child(scheme),
+        )
+        .when(selected, |this| {
+            this.child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(self.theme.accent))
+                    .child("✓"),
+            )
+        })
+        .into_any_element()
+    }
+
     pub(super) fn settings_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let active = self.settings_tab;
         let tab = |label: String, value: SettingsTab| {
@@ -480,23 +539,38 @@ impl CobDeckApp {
                 let starship_ready = self.starship.is_some();
                 let current_accent = self.theme.accent;
                 let current_name = self.theme.data.name.clone();
-                let (theme_errors, theme_warnings) = theme::problems();
-                let theme_problem = if theme_errors > 0 {
+                let (theme_errors, theme_warnings) = theme::diagnostics();
+                let theme_problem = if !theme_errors.is_empty() {
                     Some(format!(
-                        "{} ({theme_errors})",
+                        "{} ({})",
                         self.tr(
                             "some theme files could not be loaded",
                             "部分主题文件无法加载"
-                        )
+                        ),
+                        theme_errors.len()
                     ))
-                } else if theme_warnings > 0 {
+                } else if !theme_warnings.is_empty() {
                     Some(format!(
-                        "{} ({theme_warnings})",
-                        self.tr("some theme files have warnings", "部分主题文件有警告")
+                        "{} ({})",
+                        self.tr("some theme files have warnings", "部分主题文件有警告"),
+                        theme_warnings.len()
                     ))
                 } else {
                     None
                 };
+                // One line per diagnostic, with the file path the parser saw.
+                // The list is only built while the details are open.
+                let details_open = self.theme_details_open;
+                let diagnostics: Vec<String> =
+                    theme_errors
+                        .iter()
+                        .map(|error| format!("error · {}: {}", error.path, error.message))
+                        .chain(theme_warnings.iter().map(|warning| {
+                            format!("warning · {}: {}", warning.path, warning.message)
+                        }))
+                        .collect();
+                let diagnostics_copy = diagnostics.join("\n");
+                let themes_dir = theme::directory();
                 let menu_open = self.theme_menu_open;
 
                 let mut prompt_options = Vec::new();
@@ -539,59 +613,49 @@ impl CobDeckApp {
                 }
 
                 let mut options = Vec::new();
-                for theme_data in theme::catalog().iter() {
-                    let value = theme_data.id.clone();
-                    let selected = value == self.settings.theme;
-                    let scheme = match theme_data.scheme {
-                        theme::Scheme::Dark => self.tr("Dark", "深色"),
-                        theme::Scheme::Light => self.tr("Light", "浅色"),
-                    };
-                    let accent = theme_data.palette.accent;
-                    let name = theme_data.name.clone();
+                // Built-in themes and user `themes/*.toml` files are shown in
+                // separate groups: the same list, but the user group answers
+                // "is my file actually being picked up?" at a glance.
+                let catalog = theme::catalog();
+                let builtin: Vec<_> = catalog
+                    .iter()
+                    .filter(|theme_data| !theme_data.id.is_user())
+                    .collect();
+                let user: Vec<_> = catalog
+                    .iter()
+                    .filter(|theme_data| theme_data.id.is_user())
+                    .collect();
+                let group_header = |label: String| {
+                    div()
+                        .px_2()
+                        .pt_1()
+                        .text_xs()
+                        .text_color(rgba(self.theme.faint))
+                        .child(label)
+                        .into_any_element()
+                };
+                options.push(group_header(self.tr("BUILT-IN", "内置")));
+                for theme_data in builtin {
+                    options.push(self.theme_option_row(theme_data, cx));
+                }
+                options.push(group_header(self.tr("USER", "用户")));
+                if user.is_empty() {
                     options.push(
-                        kit::row(
-                            div().id(SharedString::from(format!(
-                                "theme-option-{}",
-                                theme_data.id
-                            ))),
-                            &self.theme,
-                            kit::RowProps::list(),
-                        )
-                        .rounded(px(self.theme.metrics().radius_sm))
-                        .gap_2()
-                        .when(selected, |this| this.bg(rgba(self.theme.accent_bg)))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            cx.stop_propagation();
-                            this.select_theme(value.clone(), cx);
-                        }))
-                        .child(div().size(px(8.0)).rounded_full().bg(rgba(accent)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_sm()
-                                .text_color(rgba(if selected {
-                                    self.theme.accent
-                                } else {
-                                    self.theme.text
-                                }))
-                                .child(name),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgba(self.theme.faint))
-                                .child(scheme),
-                        )
-                        .when(selected, |this| {
-                            this.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgba(self.theme.accent))
-                                    .child("✓"),
-                            )
-                        })
-                        .into_any_element(),
+                        div()
+                            .px_2()
+                            .py_1()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(rgba(self.theme.muted))
+                            .child(self.tr(
+                                "No user themes. Open the themes folder and add a .toml file.",
+                                "还没有用户主题。打开主题目录，放入一个 .toml 文件即可。",
+                            ))
+                            .into_any_element(),
                     );
+                }
+                for theme_data in user {
+                    options.push(self.theme_option_row(theme_data, cx));
                 }
 
                 div()
@@ -707,6 +771,7 @@ impl CobDeckApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
                                     .child(
@@ -725,15 +790,135 @@ impl CobDeckApp {
                                             ))
                                             .child(self.tr("Reload themes", "重新加载主题")),
                                     )
-                                    .when_some(theme_problem, |this, problem| {
+                                    .when_some(themes_dir, |this, dir| {
                                         this.child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgba(self.theme.warn))
-                                                .child(problem),
+                                            kit::button(
+                                                div().id("open-themes-folder"),
+                                                &self.theme,
+                                                kit::ButtonKind::Secondary,
+                                                kit::ButtonSize::Compact,
+                                            )
+                                            .on_click(cx.listener(move |_this, _event, _window, cx| {
+                                                // The folder may not exist yet on a
+                                                // fresh profile; create it so the
+                                                // file manager opens somewhere.
+                                                if let Err(error) =
+                                                    std::fs::create_dir_all(&dir)
+                                                {
+                                                    log::warn!(
+                                                        "create themes dir {}: {error}",
+                                                        dir.display()
+                                                    );
+                                                }
+                                                if let Err(error) =
+                                                    crate::platform::open_directory(&dir)
+                                                {
+                                                    log::warn!(
+                                                        "open themes dir {}: {error}",
+                                                        dir.display()
+                                                    );
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(self.tr("Open themes folder", "打开主题目录")),
                                         )
                                     }),
-                            ),
+                            )
+                            .when_some(theme_problem, |this, problem| {
+                                this.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .whitespace_normal()
+                                                        .text_xs()
+                                                        .text_color(rgba(self.theme.warn))
+                                                        .child(problem),
+                                                )
+                                                .when(!diagnostics.is_empty(), |this| {
+                                                    this.child(
+                                                        kit::button(
+                                                            div().id("theme-details-toggle"),
+                                                            &self.theme,
+                                                            kit::ButtonKind::Ghost,
+                                                            kit::ButtonSize::Compact,
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            |this, _event, _window, cx| {
+                                                                this.theme_details_open =
+                                                                    !this.theme_details_open;
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(if details_open {
+                                                            self.tr("Hide details", "收起详情")
+                                                        } else {
+                                                            self.tr("Details", "详情")
+                                                        }),
+                                                    )
+                                                }),
+                                        )
+                                        .when(details_open, |this| {
+                                            this.child(
+                                                div()
+                                                    .id("theme-details")
+                                                    .max_h(px(160.0))
+                                                    .overflow_y_scroll()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .justify_end()
+                                                            .child(
+                                                                kit::button(
+                                                                    div().id(
+                                                                        "theme-details-copy",
+                                                                    ),
+                                                                    &self.theme,
+                                                                    kit::ButtonKind::Ghost,
+                                                                    kit::ButtonSize::Compact,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |_this,
+                                                                          _event,
+                                                                          _window,
+                                                                          cx| {
+                                                                        cx.write_to_clipboard(
+                                                                            ClipboardItem::new_string(
+                                                                                diagnostics_copy
+                                                                                    .clone(),
+                                                                            ),
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(self.tr("Copy", "复制")),
+                                                            ),
+                                                    )
+                                                    .children(diagnostics.iter().map(
+                                                        |line| {
+                                                            div()
+                                                                .whitespace_normal()
+                                                                .text_xs()
+                                                                .text_color(rgba(
+                                                                    self.theme.muted,
+                                                                ))
+                                                                .child(line.clone())
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                )
+                            }),
                     )
                     .child(
                         div()

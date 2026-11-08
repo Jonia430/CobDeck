@@ -8,6 +8,7 @@ mod fonts;
 mod fs_service;
 mod image_cache;
 mod markdown;
+mod platform;
 mod runtime;
 mod starship;
 mod storage;

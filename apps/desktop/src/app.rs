@@ -1698,6 +1698,8 @@ pub struct CobDeckApp {
     pending_app_close: bool,
     theme_menu_open: bool,
     prompt_menu_open: bool,
+    /// The theme diagnostics banner is expanded to show per-file errors.
+    theme_details_open: bool,
     new_tab_input: Option<Entity<TextField>>,
     recording_shortcut: Option<String>,
     last_window_size: Option<(f32, f32)>,
@@ -2078,6 +2080,7 @@ impl CobDeckApp {
             pending_app_close: false,
             theme_menu_open: false,
             prompt_menu_open: false,
+            theme_details_open: false,
             new_tab_input: None,
             recording_shortcut: None,
             last_window_size: None,
