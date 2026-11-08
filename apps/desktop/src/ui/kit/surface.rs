@@ -5,10 +5,10 @@
 //! dialog, a dropdown and the palette cannot disagree about the card chrome.
 
 use gpui::prelude::FluentBuilder;
-use gpui::{Div, InteractiveElement, Styled, px, rgb};
+use gpui::{Div, InteractiveElement, ParentElement, Styled, px, rgb};
 
 use crate::theme::ThemeSnapshot;
-use crate::ui::material::{Elevation, FLOATING_ALPHA, elevation};
+use crate::ui::material::{Elevation, elevation, frosted_background, frosted_highlight};
 
 /// A dialog/command-palette card: panel background, strong border, large
 /// radius, padding and a column layout.
@@ -27,13 +27,22 @@ pub fn card(theme: &ThemeSnapshot, width: Option<f32>) -> Div {
 }
 
 /// The command palette: a wide card near the top of the window. Same chrome as
-/// a menu, with the larger elevation and radius the palette needs.
+/// a menu, with the larger elevation and radius the palette needs. The 1 px
+/// highlight is a child (not a border) because GPUI borders are one colour on
+/// all four sides.
 pub fn palette(theme: &ThemeSnapshot) -> Div {
     floating_surface(theme)
         .rounded(px(theme.metrics().radius_md + 2.0))
         .flex()
         .flex_col()
         .overflow_hidden()
+        .child(
+            gpui::div()
+                .flex_none()
+                .w_full()
+                .h(px(1.0))
+                .bg(frosted_highlight(theme)),
+        )
 }
 
 /// A floating dropdown/menu surface.
@@ -41,9 +50,9 @@ pub fn menu_surface(theme: &ThemeSnapshot) -> Div {
     floating_surface(theme).p_1()
 }
 
-/// Shared chrome for anything that floats above the shell: translucent panel,
-/// strong border, large radius and the floating elevation. No padding — the
-/// caller decides the interior.
+/// Shared chrome for anything that floats above the shell: translucent panel
+/// with a soft vertical gradient, strong border, large radius and the floating
+/// elevation. No padding — the caller decides the interior.
 fn floating_surface(theme: &ThemeSnapshot) -> Div {
     gpui::div()
         .occlude()
@@ -52,6 +61,6 @@ fn floating_surface(theme: &ThemeSnapshot) -> Div {
         .border_color(rgb(theme.border_strong))
         // Nearly opaque: content behind shows through just enough to read as
         // a separate layer, without lowering text contrast.
-        .bg(theme.translucent(theme.panel, FLOATING_ALPHA))
+        .bg(frosted_background(theme))
         .shadow(elevation(theme, Elevation::Floating))
 }

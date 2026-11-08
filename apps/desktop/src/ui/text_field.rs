@@ -18,6 +18,7 @@ use gpui::{
     point, px, size,
 };
 
+use super::material;
 use super::tooltip::TextTooltip;
 
 const MULTILINE_PADDING_X: f32 = 8.0;
@@ -961,6 +962,7 @@ impl TextField {
             } else {
                 theme.border_strong
             }))
+            .when(focused, |this| this.shadow(material::focus_ring(&theme)))
             .cursor(CursorStyle::IBeam)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
@@ -1377,6 +1379,7 @@ impl Render for TextField {
             } else {
                 theme.border_strong
             }))
+            .when(focused, |this| this.shadow(material::focus_ring(&theme)))
             .cursor(CursorStyle::IBeam)
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))

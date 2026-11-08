@@ -401,14 +401,14 @@
 ## 2026-11-08 已完成：主题 P6 动效/材质与 P7 作者体验
 
 - [x] P6-1：`[motion]`（`enabled`/`duration_ms`/`easing`）进入 `cob-theme` 与 `ThemeSnapshot`；`ui/motion.rs` 提供 `animation`/`fade_in`/`rise_in` 与 `reduced_motion()`。GPUI 0.2.2 只有挂载时播放的 `with_animation`，因此只做入场；`spring` 映射为 quintic settle（GPUI 要求 easing 输出在 `0..=1`）。
-- [x] P6-2（部分）：`ui/material.rs` 两级 elevation（`BoxShadow`，颜色由 `ThemeSnapshot::shadow` 从主题背景推导）用于 `kit::card`/`menu_surface`/`palette`；浮动面板改为 95% 不透明。渐变描边 / focus ring / 毛玻璃未做（GPUI 0.2.2 无对应原语）。
+- [x] P6-2：`ui/material.rs` 两级 elevation（`BoxShadow`，颜色由 `ThemeSnapshot::shadow` 从主题背景推导）用于 `kit::card`/`menu_surface`/`palette`；浮动面板 95% 不透明 + 竖向渐变 + 顶部 1px 高光；所有 `TextField` 聚焦时加 accent 半透明的 spread-only 光圈。渐变描边因需要额外包装层而决定不做，毛玻璃噪点需要自绘 shader。
 - [x] P6-4：命令面板 `rise_in`，右键菜单与设置页两个下拉 `fade_in`；终端、编辑器、diff、列表、对话框零动效。
 - [x] P6-5：`FrameBudget` 增加 300 帧样本窗与最近秩 P95，超过 8 ms 自动 `motion_degraded`（粘滞 + 一次 `warn` + 重绘）；跟随 Windows `SPI_GETCLIENTAREAANIMATION`，可用 `COBDECK_REDUCE_MOTION` 强制关闭。
 - [x] P7-1：`docs/theme.schema.json`（JSON Schema 2020-12，覆盖全部 section 与 `[motion]`）；`cob-theme` 单测 `the_published_json_schema_matches_the_parser_keys` 对照解析器 key 清单。
 - [x] P7-2：`docs/THEMING.md` 新增 §11 写主题教程与 §12 加 kit 组件步骤。
 - [x] P7-4：打开设置页按目录指纹（文件名 + mtime + 长度 + 目录 mtime）自动重载；`COBDECK_THEME_DIR` 覆盖主题目录（自动化/截图）。
 - [x] P6-6：新增 `scripts/motion-spike.ps1`，release 真窗口连续开合命令面板 60 次，采样 1200 帧：avg 0.09 ms / P95 0.11 ms / max 1.19 ms，未触发 8 ms 闸门；Tab 指示条与毛玻璃结论为不投入（理由见 THEMING §7）。`scripts/smoke.ps1` 同步解析新日志格式（含 P95）并在报告增加 P95 列。
-- [x] 验证：`cargo test -p cob-theme` 23 通过；`cargo test -p cobdeck` 211 通过（3 ignored）；`cargo test --workspace -- --test-threads=1` 711 通过 / 0 失败；`cargo fmt --all -- --check` 通过；`scripts/check-layers.ps1` OK；`cargo clippy -p cobdeck -p cob-theme --all-targets` 对改动文件无告警。
+- [x] 验证：`cargo test -p cob-theme` 23 通过；`cargo test -p cobdeck` 212 通过（3 ignored）；`cargo test --workspace -- --test-threads=1` 712 通过 / 0 失败；`cargo fmt --all -- --check` 通过；`scripts/check-layers.ps1` OK；`cargo clippy -p cobdeck -p cob-theme --all-targets` 对改动文件无告警。
 
 ## 当前剩余待办（2026-11-08）
 
@@ -424,7 +424,7 @@
 - [ ] 远程窗口 GUI 冒烟：FILES 粘贴/上传、SEARCH 替换、编辑器保存（服务层与 e2e 已通过）。
 
 **独立计划**
-- [ ] `docs/THEMING.md` P0–P7：主题扩展、`cob-theme`、`ThemeSnapshot`、`ui/kit`、动效与文档（7 个未完成条目：P6-2 剩余材质项、P6-3 滚动，以及 5 项人工验收）。P0–P5 与 P1-7、P7 全部完成（2026-11-08：`cob-theme`/TOML/用户目录、`ThemeSnapshot`、`Tone` 行模型、`UiMetrics`/`TerminalStyle`、`ui/kit`、`[motion]`/`ui/motion`/`ui/material`、JSON Schema、作者教程、目录指纹自动重载与 `COBDECK_THEME_DIR`）。P6-3（滚动条淡出/惯性）在 GPUI 0.2.2 缺少可动画滚动接口的前提下暂不实现；剩余人工项见 `THEMING.md` §9。
+- [ ] `docs/THEMING.md` P0–P7：主题扩展、`cob-theme`、`ThemeSnapshot`、`ui/kit`、动效与文档（6 个未完成条目：P6-3 滚动，以及 5 项人工验收）。P0–P5 与 P1-7、P7 全部完成（2026-11-08：`cob-theme`/TOML/用户目录、`ThemeSnapshot`、`Tone` 行模型、`UiMetrics`/`TerminalStyle`、`ui/kit`、`[motion]`/`ui/motion`/`ui/material`、JSON Schema、作者教程、目录指纹自动重载与 `COBDECK_THEME_DIR`）。P6-3（滚动条淡出/惯性）在 GPUI 0.2.2 缺少可动画滚动接口的前提下暂不实现；剩余人工项见 `THEMING.md` §9。
 
 **已接受的限制（不再作为待办跟踪）**
 - 远程删除永久、无回收站；SSH 窗口暂不支持 stash 界面。
