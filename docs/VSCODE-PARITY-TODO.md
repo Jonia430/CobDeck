@@ -382,6 +382,15 @@
 - [x] 新增单测：`grid_size_reserves_the_theme_padding`、`a_style_change_is_split_into_palette_and_metrics`、`the_style_reads_metrics_from_the_snapshot`、`a_theme_can_tune_every_layout_metric`。
 - [x] 验证：`cargo test -p cob-theme` 18 通过、`cargo test -p cobdeck` 198 通过、`cargo test --workspace -- --test-threads=1` 692 通过 / 0 失败、`cargo fmt --all -- --check` 通过。（并行跑工作区时 `cob-session` 的 PowerShell 用例偶尔报 `CreateProcessW` os error 1920——WindowsApps 的 `pwsh.exe` 执行别名在并发创建时解析失败，串行重跑均通过，与本阶段改动无关。）
 
+## 2026-11-08 已完成：主题 P5 组件基座（`ui/kit`）
+
+- [x] `docs/THEMING.md` P5-1…P5-8：新增 `apps/desktop/src/ui/kit/`（`row`/`button`/`overlay`/`tabs`/`surface`），只读 `ThemeSnapshot` 与 `Tone`；FILES/SCM/SEARCH/CONNECTIONS/SETTINGS/编辑器/对话框/工具栏/状态栏/dock rail/标题栏全部改走 kit 的 `row`、`button`、`icon_button`、`toolbar_button`、`tab_close`、`toggle`、`backdrop` 等入口。
+- [x] 键盘语义统一：`kit::RowKey`/`classify_key`/`RowNav`/`RowTransition` 一处实现；FILES、GIT、SEARCH、SSH 选择列表都调用同一个 `RowNav`（Enter/Space 激活、方向键、Home/End、Menu 键、Left/Right 折叠），Shift+方向键在 FILES/GIT 做范围选择。新增列表焦点句柄（`git_focus`/`search_focus`/`ssh_picker_focus`），`capture_key` 只在对应面板可见且获得焦点时分派。
+- [x] 视觉统一：列表行高来自 `kit::ROW_HEIGHT`（24）/`kit::COMPACT_ROW_HEIGHT`（22）；对话框/菜单卡片、按钮变体、遮罩与 tab 关闭按钮都只有一份实现；设置页与 SSH 表单的 `[x]/[ ]` 文本开关换成同一个 `kit::toggle` 胶囊开关。
+- [x] 审计测试 `interaction_styling_lives_in_kit`：扫描 `src/app.rs` 与 `src/app/**/*.rs`，`.hover(` / `cursor_pointer()` / `theme::selected` 匹配数为 0（无允许清单）。
+- [x] 键盘一致性单测：`every_list_shares_the_same_key_behaviour`（四类列表同一按键脚本产生相同 transition 序列）、`keys_map_to_one_shared_semantics`、`navigation_clamps_at_both_ends`、`row_nav_moves_then_activates_the_same_row`。
+- [x] 验证：`cargo test -p cobdeck` 204 通过（3 ignored）；`cargo test --workspace -- --test-threads=1` 699 通过 / 0 失败；`cargo fmt --all -- --check` 通过；`scripts/check-layers.ps1` OK；`cargo clippy -p cobdeck --all-targets` 对新增/改动文件无告警（其余为既有 crate 的更严格 lint）。
+
 ## 当前剩余待办（2026-11-07）
 
 代码评审遗留已收口，以下按“外部环境 / 独立计划 / 已接受限制”列出剩余项：
@@ -396,7 +405,7 @@
 - [ ] 远程窗口 GUI 冒烟：FILES 粘贴/上传、SEARCH 替换、编辑器保存（服务层与 e2e 已通过）。
 
 **独立计划**
-- [ ] `docs/THEMING.md` P0–P7：主题扩展、`cob-theme`、`ThemeSnapshot`、`ui/kit`、动效与文档（30 个未完成条目）。2026-11-07：P0 完成；P1 基本完成（`cob-theme` crate、TOML 内置主题、用户目录/extends、`ThemeId` 进入 settings、设置页选择与重载）；P2 完成（`ThemeSnapshot` 进入 `CobDeckApp`，801 处 `theme::*` 全部改为快照字段，全局访问器已删除；真实窗口帧预算复测通过）；P3 完成（行模型只存 `Tone`，缓存键去色，`[syntax]` token 接入 Markdown 代码块与 diff 文本）；P4 完成（`UiMetrics` 试点按钮/卡片/终端、`TerminalStyle::apply_style` 单一入口、行高常量化、主题字体解析与回退提示）；下一阶段是 P5 组件基座（`ui/kit`）。
+- [ ] `docs/THEMING.md` P0–P7：主题扩展、`cob-theme`、`ThemeSnapshot`、`ui/kit`、动效与文档（22 个未完成条目）。2026-11-07：P0 完成；P1 基本完成（`cob-theme` crate、TOML 内置主题、用户目录/extends、`ThemeId` 进入 settings、设置页选择与重载）；P2 完成（`ThemeSnapshot` 进入 `CobDeckApp`，801 处 `theme::*` 全部改为快照字段，全局访问器已删除；真实窗口帧预算复测通过）；P3 完成（行模型只存 `Tone`，缓存键去色，`[syntax]` token 接入 Markdown 代码块与 diff 文本）；P4 完成（`UiMetrics` 试点按钮/卡片/终端、`TerminalStyle::apply_style` 单一入口、行高常量化、主题字体解析与回退提示）；P5 完成（`ui/kit` 行/按钮/开关/遮罩/tab，四类列表共享 `RowNav` 键盘语义，`interaction_styling_lives_in_kit` 审计归零）；下一阶段是 P6 动效与材质（可选，依赖 P5）与 P7 作者体验。
 
 **已接受的限制（不再作为待办跟踪）**
 - 远程删除永久、无回收站；SSH 窗口暂不支持 stash 界面。

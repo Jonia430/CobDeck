@@ -58,6 +58,7 @@ SSH task   ─►│                              │                       │
 - 会话元数据（标题、任务、状态）只存一份：`SessionHandle.meta` 互斥量里的 `SessionMeta`。`SessionEvent::Meta` 只是“已变化”通知，不携带快照；UI 收到后重新读 `SessionHandle::meta()`，不会落后于事件队列。
 - 会话标题同样只有 `SessionMeta::title` 一个来源，由 `cob-agent::StatusTracker` 解析 OSC 0/2；`Frame` 与 `Terminal` 都不再保存标题副本。
 - 主题切换通过 `SessionHandle::set_palette`（即 `Command::SetPalette`）进入 actor：颜色在 `cob-term` 构建 Frame 时解析并写进 cell，UI 只画 Frame，不会自己改单元格颜色。显示层把一次主题变更打包成 `TerminalStyle`（palette + font_family + font_size + padding + scrollbar_width），由 `TerminalView::apply_style` 一次性应用：它负责推 palette 给 actor 并在度量变化时让下一帧重测网格；`apply_style` 是唯一调用 `set_palette` 的地方。主题是纯显示数据：内核只认 `Palette`，不得依赖 `cob-theme`；扩展方案与边界见 [THEMING.md](THEMING.md)。渲染层每个窗口持有 `CobDeckApp.theme: Arc<ThemeSnapshot>`（调色板 + 度量 + 语法色的不可变快照，带 `revision`），`apply_theme` 是唯一替换入口；组件函数接收 `&ThemeSnapshot`，因此一帧不会混用两套主题。需要跨帧保存的装饰（FILES 行徽标、Git 状态、会话状态点）只存语义 `Tone` 或 `(tone, inherited)`，绘制时才解析成颜色，所以换主题只重绘、不重建行模型；Markdown 代码块与 diff 文本的 `[syntax]` token 同样在绘制时从快照取色。
+- 交互组件只有一份实现，集中在 `apps/desktop/src/ui/kit/`：`row`（列表行的缩进/高度/选中/hover）、`button`（所有对话框、工具栏、dock rail、设置页按钮与开关）、`overlay`（遮罩、居中、Esc 键语义）、`tabs`（窗口/编辑器/设置页标签与关闭按钮）、`surface`（对话框卡片、浮动菜单）。feature 模块只传语义（状态、`Tone`、标签、回调），不写 hover/cursor/选中样式；`interaction_styling_lives_in_kit` 会扫描 `app/` 并拒绝回归。列表键盘语义由 `kit::RowKey`/`classify_key`/`RowNav` 定义一次，FILES、GIT、SEARCH 与 SSH 选择列表都调用同一个状态机（Enter/Space 激活、方向键/Home/End 移动、Menu 打开右键菜单），列表焦点由 `files_focus`/`git_focus`/`search_focus`/`ssh_picker_focus` 持有。
 
 ## resize 的顺序契约
 

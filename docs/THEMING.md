@@ -212,7 +212,7 @@ invalid = "#ff6b81"            # 省略取 semantic.danger
 
 1. **单一来源**：绘制与命中测试读同一个值（终端已有 `metrics()`，[terminal_view.rs:610](../apps/desktop/src/ui/terminal_view.rs:610) 与 [terminal.rs:53](../apps/desktop/src/ui/terminal.rs:53) 共用 `grid_size`）。
 2. **缓存键包含度量修订号**：目前唯一依赖度量的缓存是终端的 `last_size` / `painted_bounds`，由 `apply_style` 在度量变化时失效；`uniform_list` 的行高由 GPUI 量第一个 item 得出、行索引没有缓存，等 P5 引入主题化行高时再补修订号。
-3. P4 只开放安全子集（圆角、内边距、滚动条宽度、终端 padding、字体族）；**行高由 P5 的 kit 统一来源，把行高/密度做成主题可调项留到 P6**，且必须先完成第 1 条。
+3. P4 只开放安全子集（圆角、内边距、滚动条宽度、终端 padding、字体族）；行高由 P5 的 kit 统一来源（2026-11-08 落地：`kit::ROW_HEIGHT = 24`、`kit::COMPACT_ROW_HEIGHT = 22`，列表行与虚拟列表占位共用），把行高/密度做成主题可调项留到 P6。
 
 ### 5.5 组件基座（kit）与交互一致性（P5）
 
@@ -221,6 +221,7 @@ invalid = "#ff6b81"            # 省略取 semantic.danger
 - 105 处 `.hover(…)`、139 处 `.cursor_pointer()`、13 处 `bg(theme::selected())` 分散在 `app/` 的各个 feature 模块；
 - FILES / SCM / SEARCH / SETTINGS / CONNECTIONS 各自维护自己的行渲染函数（`FileListRow`、`GitPanelRow`、`SearchListRow`、设置项行、连接行），hover、选中、键盘激活、右键菜单各写一套；
 - 结果是：改一次交互或加一次动效要改 N 处，且很容易出现“FILES 行能键盘操作、GIT 行不能”这类不一致。
+- **2026-11-08 已收编**：上述重复实现全部迁入 `ui/kit/`，`app/**` 中的 `.hover(` / `cursor_pointer()` 为 0，由 `interaction_styling_lives_in_kit` 守住；四类列表共用 `kit::RowNav` 键盘语义（见 P5 清单）。
 
 正面先例已经存在：`ui/text_field.rs`（1628 行）是全应用所有输入框的**唯一**实现，`ui/tooltip.rs`、`ui/terminal.rs` 同理。kit 就是把这种“一个东西只有一份实现”的模式推广到所有交互组件。
 
@@ -348,7 +349,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 - [x] **P4-1** `UiMetrics` 进快照并在三处试点（2026-11-08）：`radius_sm` → `seg_button`/`stepper_button`，`radius_md` → 确认对话框卡片与终端补全菜单，`border_width` → 这两处描边，`terminal_padding`/`scrollbar_width` → 终端（`grid_size` 扣掉两侧内缩，滚动条命中带与悬停宽度取主题值）。`UiMetrics` 现有五项齐全，`cob-theme` 单测 `a_theme_can_tune_every_layout_metric` 覆盖 TOML 覆盖。
 - [x] **P4-2** `TerminalStyle { palette, font_family, font_size, padding, scrollbar_width }` + `TerminalView::apply_style`（2026-11-08）。`apply_style` 是唯一调用 `SessionHandle::set_palette` 的地方：调色板变化才推 actor；度量（字体/字号/内缩/滚动条）变化会清掉 `painted_bounds` 并把 `last_size` 归零，下一帧必然重新测网格并发 resize。内核仍然只收 `Palette`。
-- [x] **P4-3** 行高单一来源（2026-11-08）：`LIST_ROW_HEIGHT = 24`（FILES/GIT）、`SEARCH_ROW_HEIGHT = 22`、`EDITOR_LINE_HEIGHT = 18`（编辑器、diff 行与 gap 条），声明在 [app.rs](../apps/desktop/src/app.rs) 顶部并替换了各模块的字面量；编辑器的命中测试（`editor_line_column`）本来就与 `EDITOR_LINE_HEIGHT` 共用同一常量。`uniform_list` 的行高由 GPUI 量第一个 item 得出、行索引不缓存，所以没有可加 `metrics.revision` 的键；真正依赖度量的缓存是终端的 `last_size`/`painted_bounds`，由 `apply_style` 失效（见 P4-2）。行高本身仍不可主题化，留给 P5 的 kit。
+- [x] **P4-3** 行高单一来源（2026-11-08）：`LIST_ROW_HEIGHT = 24`（FILES/GIT）、`SEARCH_ROW_HEIGHT = 22`、`EDITOR_LINE_HEIGHT = 18`（编辑器、diff 行与 gap 条），声明在 [app.rs](../apps/desktop/src/app.rs) 顶部并替换了各模块的字面量；编辑器的命中测试（`editor_line_column`）本来就与 `EDITOR_LINE_HEIGHT` 共用同一常量。P5 后列表行高改为由 kit 提供（`kit::ROW_HEIGHT`/`kit::COMPACT_ROW_HEIGHT`，`LIST_ROW_HEIGHT` 成为它们的别名，`SEARCH_ROW_HEIGHT` 删除）。`uniform_list` 的行高由 GPUI 量第一个 item 得出、行索引不缓存，所以没有可加 `metrics.revision` 的键；真正依赖度量的缓存是终端的 `last_size`/`painted_bounds`，由 `apply_style` 失效（见 P4-2）。行高本身仍不可主题化，留给 P6。
 - [x] **P4-4** 主题字体（2026-11-08）：`resolve_theme_font` 用 `text_system().all_font_names()` 解析 `theme.font_family`；已安装就用作终端字体，未安装则 `log::warn!` 并回退内置 Nerd Font。解析发生在窗口构造时（启动主题）和 `install_theme`（换主题）两处；设置页字号下方显示当前字体，回退时显示“主题字体 "X" 未安装，已回退到 …”的 warn 色提示。
 - [x] **P4-5** 单测（2026-11-08）：`grid_size_reserves_the_theme_padding`（内缩改变列/行数，极端内缩仍保 2×1）、`a_style_change_is_split_into_palette_and_metrics`（换色只推 palette、换字体/字号/内缩/滚动条只重测网格、无变化返回 false）、`the_style_reads_metrics_from_the_snapshot`。reflow 断言（“每个 token 恰好出现一次”）在 `cob-term` 中仍然通过。
 
@@ -358,14 +359,14 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 目标：把 §5.5 的“同类组件只有一份实现”落地；这是防止外观工作变成屎山的关键一步。
 
-- [ ] **P5-1** 新建 `ui/kit/`（`mod.rs` + `surface.rs` + `row.rs` + `button.rs` + `overlay.rs` + `tabs.rs`），只依赖 `ThemeSnapshot`，不出现颜色字面量。
-- [ ] **P5-2** `Row` 基础实现：`RowProps` + `Interaction` 状态机 + 键盘语义（Enter/Space/方向键/Home/End/右键菜单键）；先接 FILES 树。
-- [ ] **P5-3** 迁移 SCM / SEARCH / CONNECTIONS / SETTINGS 行到 `kit::Row`，删除各自的 hover/selected/cursor 代码与重复行渲染函数。
-- [ ] **P5-4** `Button` / `IconButton` / `Toggle`：统一工具栏、对话框、状态栏、dock rail、设置页开关。
-- [ ] **P5-5** `Overlay`：统一对话框/右键菜单/命令面板的遮罩、Esc、点击外部、焦点归还；确保都进了 `keyboard_owner()`。
-- [ ] **P5-6** `Tabs`：编辑器标签栏与设置页标签共用一份 hover/选中/关闭按钮实现。
-- [ ] **P5-7** 审计测试 `interaction_styling_lives_in_kit`：`app/**` 出现 `.hover(` / `.cursor_pointer()` / `theme::selected` 即失败；允许清单随迁移递减至 0。
-- [ ] **P5-8** 键盘一致性单测：同一 `kit::Row` 在 FILES/GIT/SEARCH/连接列表中的 Enter/Space/方向键行为一致（用一个共享测试辅助）。
+- [x] **P5-1** 新建 `ui/kit/`（2026-11-08）：`mod.rs` + `surface.rs`（dialog card、menu surface）+ `row.rs` + `button.rs` + `overlay.rs` + `tabs.rs`。kit 只读 `ThemeSnapshot` 与 `cob_theme::Tone`，不含颜色字面量（`no_colour_literals_outside_theme` 继续覆盖），也不引用任何 feature 类型。
+- [x] **P5-2** `Row` 基础实现（2026-11-08）：`RowProps`（高度/缩进/内边距/状态/可点/字号）+ `Interaction::from_state` 状态机 + `kit::row` 统一 chrome（选中底、hover 底、cursor、缩进、字号）；键盘语义为 `RowKey` / `classify_key` / `step` / `RowNav`+`RowTransition`（Enter/Space 激活、Home/End、方向键、Menu 键、Expand/Collapse）。FILES 树第一个接入，`handle_files_row_key` 直接用 `RowNav`，Shift+方向键做范围选择。
+- [x] **P5-3** 迁移列表行（2026-11-08）：SCM（section/文件/文件夹/分支/提交/储藏行与行内动作）、SEARCH（分组/文件/内容/上下文行）、CONNECTIONS（最近打开行、敏感行内按钮）、SETTINGS（tab、主题/提示符选项、各种开关行、Agent 行、快捷键行）全部改走 `kit::row`/`kit::row_action`/`kit::disclosure`/`kit::toggle`；各模块不再有自己的 hover/selected/cursor 代码。
+- [x] **P5-4** `Button` / `IconButton` / `Toggle`（2026-11-08）：`kit::button`（Secondary/Primary/Accent/Danger/Ghost × Dialog/Compact）、`field_trigger`、`icon_button`、`toolbar_button`、`window_control_button`、`rail_button`、`option_button`、`icon_toggle`、`toggle`。对话框、设置页、工具栏、状态栏、dock rail、标题栏、编辑器/差异工具栏、SSH 表单统一走这些入口；`toggle` 把设置页与 SSH 表单的 `[x]/[ ]` 文本开关换成同一个胶囊开关。
+- [x] **P5-5** `Overlay`（2026-11-08）：`kit::backdrop`（全窗口遮挡 + 可选遮罩）+ `centered`/`top_center`/`hit_layer` + `is_dismiss_key`。全部 13 个对话框/表单/SSH/设置/远程恢复遮罩、命令面板（top_center）与右键菜单（hit_layer）改用同一实现；Esc 仍由 `capture_key` 统一分派，`keyboard_owner()` 的 `ModalSurfaces` 覆盖每个弹层（`show_ssh_picker` 分支改用 `kit::is_dismiss_key`）。
+- [x] **P5-6** `Tabs`（2026-11-08）：`kit::editor_tab`/`editor_tab_label`/`zoom_marker` 用于窗口标签栏与编辑器标签；`kit::section_tab` 用于设置页标签；`kit::tab_close` 是两处关闭按钮的唯一实现。
+- [x] **P5-7** 审计测试 `interaction_styling_lives_in_kit`（2026-11-08，`app.rs`）：扫描 `src/app.rs` 与 `src/app/**/*.rs`，出现 `.hover(`、`cursor_pointer()` 或 `theme::selected` 即失败；needle 运行时拼接，避免扫描到测试自身。迁移后匹配数为 0，无允许清单。
+- [x] **P5-8** 键盘一致性单测（2026-11-08）：`kit::row::tests::every_list_shares_the_same_key_behaviour` 用同一段按键脚本（↓ ↓ Enter ↓ ↑ Menu Space）跑四类列表的 `RowNav` 并断言 transition 序列完全一致；`keys_map_to_one_shared_semantics`、`navigation_clamps_at_both_ends`、`row_nav_moves_then_activates_the_same_row` 覆盖映射与边界。FILES/GIT/SEARCH/SSH 选择列表在真实代码里都调用同一个 `RowNav`。
 
 **验收**：`grep` 结果里 `.hover(` / `cursor_pointer` 只出现在 `ui/kit/`（允许清单为空）；四类列表的行高、hover、选中、focus 视觉一致；键盘操作由同一组测试覆盖；外观关闭（默认主题 + 无动效）时所有交互仍完整可用。
 
