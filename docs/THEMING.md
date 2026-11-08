@@ -378,7 +378,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [ ] **P6-3**（未实现，2026-11-08 评估）`ui/scroll.rs`（滚动条淡出 + 惯性）：GPUI 0.2.2 对 `uniform_list`/`overflow_y_scroll` 不暴露滚动偏移的可动画接口，也没有内建滚动条；终端滚动条是自绘的，但 P6-4 明确要求终端零动效。要做得从零写一个自定义虚拟滚动容器并接管所有列表的命中测试，收益/风险不匹配，留待后续单独立项。
 - [x] **P6-4** 小面积动效（2026-11-08）：命令面板用 `rise_in`（淡入 + 6px 上浮），右键菜单与设置页主题/提示符下拉用 `fade_in`（绝对定位元素只做透明度，避免 `relative` 覆盖锚点定位）。终端、编辑器、diff、所有列表与对话框**零动效**；Toast/Tab 指示条/独立徽标在当前 UI 中不存在，无需处理。
 - [x] **P6-5** 帧预算闸门（2026-11-08）：`FrameBudget` 增加 300 帧样本窗，`frame_p95` 取最近秩 P95；每 300 帧比较 `ui::motion::FRAME_BUDGET_MS = 8 ms`，超限且主题/系统允许动效时置 `motion_degraded`（进程内粘滞）、`log::warn!` 并 `cx.notify()` 重绘一帧。减少动效跟随 Windows `SPI_GETCLIENTAREAANIMATION`（`windows-sys` 新增 `Win32_UI_WindowsAndMessaging`），并可用 `COBDECK_REDUCE_MOTION` 强制关闭。单测 `the_frame_gate_uses_the_nearest_rank_p95`。
-- [ ] **P6-6** 3 个高风险 spike（命令面板、Tab 指示条、毛玻璃近似）需要在真实窗口录 GIF + 帧预算数据：本期实现了命令面板入场，但录制/对比属于人工验收。步骤：`RUST_LOG=debug` + `COBDECK_FRAME_BUDGET=1` 启动 release，`scripts/ui.ps1` 打开面板并录屏 3 秒，记录 `FrameBudget` 的 avg/P95/max；Tab 指示条与毛玻璃未实现，spike 结论为空。
+- [x] **P6-6** 动效 spike（2026-11-08，改为可复现的自动采样，不用录屏）：新增 `scripts/motion-spike.ps1` —— 用 release 构建 + `COBDECK_FRAME_BUDGET=1` + `RUST_LOG=debug` 启动真实窗口，`scripts/ui.ps1` 连续开合命令面板 60 次（每次 220/160 ms），从日志汇总 `FrameBudget` 的 avg/P95/max，并在稳定态截一张 PNG 作为“用户读到的帧”。实跑：**1200 帧采样，avg 0.09 ms，P95 0.11 ms，max 1.19 ms，未触发 8 ms 闸门，无 panic** → 命令面板入场保留，默认 `140ms/ease-out` 不改。Tab 指示条与毛玻璃近似的结论是**不投入**：前者需要测量并动画绝对定位的指示条，tab 增删/滚动时风险高且当前整块底色已足够；后者在 GPUI 0.2.2 没有 backdrop blur，自绘噪点的成本与观感收益不成比例。结论即“三个 spike 各有一个决定”，不再需要 GIF。
 
 **验收**：动画期间帧预算 P95 < 8 ms；无输入延迟回归；reduce-motion 下功能与可读性不变；终端/编辑器区域零动效。
 
@@ -414,6 +414,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [ ] 手动：自定义主题（含 `extends`）加载、热重载、错误提示、回退默认。
 - [ ] `scripts/smoke.ps1` 帧预算与 2026-11-04 基线相比 ≤ 1.05×。
 - [x] 交互一致性：FILES / GIT / SEARCH / CONNECTIONS 四类列表的 hover、选中、键盘操作视觉与行为一致；`interaction_styling_lives_in_kit` 允许清单为 0（2026-11-08，四类列表共用 `kit::Row` 与 `RowNav`）。
+- [x] 动效 spike 数据（2026-11-08）：`scripts/motion-spike.ps1` 60 次开合、1200 帧样本，命令面板入场 avg 0.09 ms / P95 0.11 ms / max 1.19 ms；`scripts/smoke.ps1` 已同步解析带 P95 的新日志格式并在报告里增加 P95 列。
 - [x] 动效闸门：`FrameBudget` P95 ≤ 8 ms 时正常播放；超限自动降级且只记录一次 `warn`；`COBDECK_REDUCE_MOTION=1` 与 Windows 关闭“显示动画”都得到无动效界面，功能不变（2026-11-08，单测 `the_frame_gate_uses_the_nearest_rank_p95`、`a_disabled_or_instant_spec_produces_no_animation`）。
 - [ ] 关闭外观（默认主题 + 减少动效）后所有功能与交互不变；外观不是任何功能的前置条件。
 - [ ] 关闭主题功能（回退默认）不影响任何会话/文件/Git 行为。

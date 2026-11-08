@@ -168,25 +168,30 @@ function Stop-App($process) {
 function Read-FrameBudget([string]$stateDir) {
     $log = Join-Path $stateDir 'cobdeck.log'
     if (-not (Test-Path $log)) {
-        return @{ Summaries = 0; Frames = 0; AverageMs = 0.0; MaxMs = 0.0 }
+        return @{ Summaries = 0; Frames = 0; AverageMs = 0.0; P95Ms = 0.0; MaxMs = 0.0 }
     }
     $frames = 0
     $weighted = 0.0
     $max = 0.0
+    $p95 = 0.0
     $summaries = 0
     foreach ($line in Get-Content $log) {
-        if ($line -match 'frame budget: render avg ([\d.]+) ms, max ([\d.]+) ms over (\d+) frames') {
+        # The construction-time summary also carries the P95 the motion gate
+        # uses; older logs without P95 are ignored.
+        if ($line -match 'frame budget: render avg ([\d.]+) ms, P95 ([\d.]+) ms, max ([\d.]+) ms over (\d+) frames') {
             $avg = [double]$Matches[1]
-            $peak = [double]$Matches[2]
-            $count = [int]$Matches[3]
+            $windowP95 = [double]$Matches[2]
+            $peak = [double]$Matches[3]
+            $count = [int]$Matches[4]
             $summaries++
             $frames += $count
             $weighted += $avg * $count
             if ($peak -gt $max) { $max = $peak }
+            if ($windowP95 -gt $p95) { $p95 = $windowP95 }
         }
     }
     $average = if ($frames -gt 0) { $weighted / $frames } else { 0.0 }
-    return @{ Summaries = $summaries; Frames = $frames; AverageMs = $average; MaxMs = $max }
+    return @{ Summaries = $summaries; Frames = $frames; AverageMs = $average; P95Ms = $p95; MaxMs = $max }
 }
 
 function Assert-NoCrash([string]$stateDir, [string]$phase) {
@@ -215,12 +220,13 @@ function Save-PhaseResult([string]$phase, $budget, [bool]$processAlive) {
         Phase     = $phase
         Frames    = $budget.Frames
         AverageMs = [Math]::Round($budget.AverageMs, 2)
+        P95Ms     = [Math]::Round($budget.P95Ms, 2)
         MaxMs     = [Math]::Round($budget.MaxMs, 2)
         Pass      = $pass
     }
     $results.Add($row)
-    Write-Host ("{0}: frames={1} avg={2} ms max={3} ms" -f
-        $phase, $budget.Frames, $row.AverageMs, $row.MaxMs)
+    Write-Host ("{0}: frames={1} avg={2} ms p95={3} ms max={4} ms" -f
+        $phase, $budget.Frames, $row.AverageMs, $row.P95Ms, $row.MaxMs)
 }
 
 # Layout coordinates are logical pixels from the window content origin and
@@ -431,11 +437,11 @@ if ($null -ne $script:lastGeometry) {
         $g.Dpi, $g.Scale)
 }
 $lines += ''
-$lines += '| phase | frames sampled | render avg (ms) | render max (ms) | < 16.7 ms |'
-$lines += '| --- | ---: | ---: | ---: | :---: |'
+$lines += '| phase | frames sampled | render avg (ms) | render P95 (ms) | render max (ms) | < 16.7 ms |'
+$lines += '| --- | ---: | ---: | ---: | ---: | :---: |'
 foreach ($row in $results) {
     $mark = if ($row.Pass) { 'yes' } else { 'NO' }
-    $lines += "| $($row.Phase) | $($row.Frames) | $($row.AverageMs) | $($row.MaxMs) | $mark |"
+    $lines += "| $($row.Phase) | $($row.Frames) | $($row.AverageMs) | $($row.P95Ms) | $($row.MaxMs) | $mark |"
 }
 $lines += ''
 if ($Scenario -eq 'bench') {
