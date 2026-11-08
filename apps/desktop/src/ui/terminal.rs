@@ -38,9 +38,20 @@ impl Selection {
 
 /// The cell grid a pane of `bounds` fits. The view uses the same helper to
 /// issue the resize, so the painted grid and the session size cannot drift.
-pub fn grid_size(bounds: Bounds<Pixels>, cell_width: Pixels, line_height: Pixels) -> (u16, u16) {
-    let cols = ((bounds.size.width / cell_width).floor() as i64).clamp(2, 500) as u16;
-    let rows = ((bounds.size.height / line_height).floor() as i64).clamp(1, 300) as u16;
+///
+/// `padding` is the theme's terminal inset; it is subtracted on both sides, so
+/// changing the metric reflows the grid through the ordinary resize path
+/// instead of leaving text under the border.
+pub fn grid_size(
+    bounds: Bounds<Pixels>,
+    cell_width: Pixels,
+    line_height: Pixels,
+    padding: Pixels,
+) -> (u16, u16) {
+    let width = (bounds.size.width - padding * 2.0).max(cell_width);
+    let height = (bounds.size.height - padding * 2.0).max(line_height);
+    let cols = ((width / cell_width).floor() as i64).clamp(2, 500) as u16;
+    let rows = ((height / line_height).floor() as i64).clamp(1, 300) as u16;
     (cols, rows)
 }
 
@@ -52,6 +63,8 @@ pub struct TerminalElement {
     pub font_size: Pixels,
     pub cell_width: Pixels,
     pub line_height: Pixels,
+    /// Inset between the pane edge and the first cell, from the theme metrics.
+    pub padding: Pixels,
     pub palette: Palette,
     pub selection: Option<Selection>,
 }
@@ -108,7 +121,7 @@ impl Element for TerminalElement {
         _window: &mut Window,
         _cx: &mut gpui::App,
     ) -> Self::PrepaintState {
-        let (cols, rows) = grid_size(bounds, self.cell_width, self.line_height);
+        let (cols, rows) = grid_size(bounds, self.cell_width, self.line_height, self.padding);
         Prepaint { cols, rows }
     }
 
@@ -128,8 +141,10 @@ impl Element for TerminalElement {
             return;
         }
         let paint_started = paint_stats::enabled().then(Instant::now);
-        let origin = bounds.origin;
+        // The background covers the whole pane (padding included); the grid
+        // starts after the theme's inset.
         window.paint_quad(gpui::fill(bounds, to_hsla(self.palette.background)));
+        let origin = bounds.origin + point(self.padding, self.padding);
 
         let frame = self.frame.clone();
         let cell_w = self.cell_width;
@@ -420,10 +435,21 @@ mod tests {
     #[test]
     fn grid_size_fits_the_bounds_and_stays_usable() {
         let empty = Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(0.0)));
-        assert_eq!(grid_size(empty, px(8.0), px(16.0)), (2, 1));
+        assert_eq!(grid_size(empty, px(8.0), px(16.0), px(0.0)), (2, 1));
 
         let pane = Bounds::new(point(px(4.0), px(8.0)), size(px(800.0), px(480.0)));
-        assert_eq!(grid_size(pane, px(8.0), px(16.0)), (100, 30));
+        assert_eq!(grid_size(pane, px(8.0), px(16.0), px(0.0)), (100, 30));
+    }
+
+    /// P4-5: a theme metric change must recompute the grid. Padding is
+    /// subtracted on both sides, and the result still fits the pane.
+    #[test]
+    fn grid_size_reserves_the_theme_padding() {
+        let pane = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(480.0)));
+        assert_eq!(grid_size(pane, px(8.0), px(16.0), px(6.0)), (98, 29));
+        assert_eq!(grid_size(pane, px(8.0), px(16.0), px(0.0)), (100, 30));
+        // A padding wider than the pane still leaves a usable 2×1 grid.
+        assert_eq!(grid_size(pane, px(8.0), px(16.0), px(2_000.0)), (2, 1));
     }
 
     #[test]

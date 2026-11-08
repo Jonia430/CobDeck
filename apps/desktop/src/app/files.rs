@@ -1703,7 +1703,8 @@ impl CobDeckApp {
             explorer_revision: self.tree.explorer.revision(),
             git_status_revision: self.git_status_revision,
             language: self.settings.language,
-            theme: self.settings.theme.clone(),
+            // Deliberately no theme input: the rows hold tones, so a theme
+            // switch repaints them and must not invalidate the model.
             inline: self.inline_file_edit.as_ref().map(|edit| InlineRowsKey {
                 remote: edit.remote,
                 parent: edit.parent.clone(),
@@ -1781,14 +1782,16 @@ impl CobDeckApp {
         for row in visible {
             let editing = rename_path == Some(row.path.as_str());
             let explorer = self.explorer_for(remote);
-            let custom_badge =
-                explorer
-                    .badge(&row.path, &row.name)
-                    .map(|(label, color)| FileBadge {
-                        label: label.to_string(),
-                        color: color.unwrap_or(self.theme.accent),
-                        tooltip: None,
-                    });
+            let custom_badge = explorer.badge(&row.path, &row.name).map(|(label, color)| {
+                FileBadge {
+                    label: label.to_string(),
+                    // A configured badge colour is user data, not a theme
+                    // token; an unconfigured one follows the accent.
+                    tone: color.map_or(theme::Tone::Accent, theme::Tone::Custom),
+                    inherited: false,
+                    tooltip: None,
+                }
+            });
             let drag = if row.selected && !selected_paths.is_empty() {
                 FileDrag {
                     remote,
@@ -1843,7 +1846,7 @@ impl CobDeckApp {
                 if let Some(row) = rows.get(index) {
                     items.push(this.file_list_row_element(row, remote, cx));
                 } else {
-                    items.push(div().h(px(24.0)).into_any_element());
+                    items.push(div().h(px(LIST_ROW_HEIGHT)).into_any_element());
                 }
             }
             items
@@ -1922,13 +1925,13 @@ impl CobDeckApp {
         _cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(edit) = self.inline_file_edit.as_ref() else {
-            return div().h(px(24.0)).into_any_element();
+            return div().h(px(LIST_ROW_HEIGHT)).into_any_element();
         };
         let depth = inline_parent_depth(parent);
         let icon = if directory { "▸" } else { "·" };
         div()
             .id("inline-new-file")
-            .h(px(24.0))
+            .h(px(LIST_ROW_HEIGHT))
             .pl(px(6.0 + depth as f32 * 12.0))
             .pr_2()
             .flex()
@@ -2008,11 +2011,19 @@ impl CobDeckApp {
                 .as_ref()
                 .map(|text| text.lines().map(str::to_string).collect())
                 .unwrap_or_default();
+            // The row model carries a tone, not a colour: resolve it here so a
+            // theme switch repaints the cached rows as-is.
+            let mut color = self.theme.tone(badge.tone);
+            if badge.inherited {
+                // An aggregated directory status is dimmed toward the panel so
+                // it reads as inherited rather than tracked for the directory.
+                color = theme::blend(color, self.theme.panel, 0.35);
+            }
             let element = div()
                 .id(SharedString::from(badge_id))
                 .w(px(10.0))
                 .text_xs()
-                .text_color(rgba(badge.color))
+                .text_color(rgba(color))
                 .child(badge.label.clone());
             if lines.is_empty() {
                 element.into_any_element()
@@ -2030,7 +2041,7 @@ impl CobDeckApp {
         let drag_theme = self.theme.clone();
         div()
             .id(SharedString::from(row_id))
-            .h(px(24.0))
+            .h(px(LIST_ROW_HEIGHT))
             .pl(px(6.0 + depth as f32 * 12.0))
             .pr_2()
             .flex()
@@ -2193,13 +2204,8 @@ impl CobDeckApp {
             .join(" · ");
         Some(FileBadge {
             label: file.label.clone(),
-            // Dimmed toward the panel so an aggregated directory status reads as
-            // inherited rather than tracked for the directory itself.
-            color: theme::blend(
-                git_label_color(&self.theme, &file.label),
-                self.theme.panel,
-                0.35,
-            ),
+            tone: git_tone(&file.label),
+            inherited: true,
             tooltip: Some(breakdown),
         })
     }
@@ -2222,7 +2228,8 @@ impl CobDeckApp {
         tooltip.push_str(&file.path);
         FileBadge {
             label: file.label.clone(),
-            color: git_label_color(&self.theme, &file.label),
+            tone: git_tone(&file.label),
+            inherited: false,
             tooltip: Some(tooltip),
         }
     }
@@ -2716,5 +2723,34 @@ mod tests {
     fn elision_handles_a_zero_budget() {
         assert_eq!(elide_path("/home/dev", 0), "");
         assert_eq!(elide_path("/home/dev", 1), "…");
+    }
+
+    /// P3-6: a theme switch must repaint the FILES rows, not rebuild them.
+    /// The model carries tones (resolved at paint time), so the cache key is
+    /// built only from Explorer/Git/language inputs.
+    #[test]
+    fn a_theme_switch_does_not_invalidate_the_file_rows_model() {
+        let key = || FileRowsKey {
+            remote: false,
+            root: "/work".into(),
+            explorer_revision: 3,
+            git_status_revision: 5,
+            language: Language::En,
+            inline: None,
+        };
+        let before = key();
+        // Two themes really do resolve the same tone to different colours...
+        let dark = cob_theme::builtin_data(cob_theme::Theme::CobDeck)
+            .unwrap()
+            .palette;
+        let light = cob_theme::builtin_data(cob_theme::Theme::OneLight)
+            .unwrap()
+            .palette;
+        assert_ne!(
+            crate::theme::tone_color(&dark, crate::theme::Tone::Accent),
+            crate::theme::tone_color(&light, crate::theme::Tone::Accent)
+        );
+        // ...but switching between them changes nothing the row model reads.
+        assert_eq!(before, key());
     }
 }

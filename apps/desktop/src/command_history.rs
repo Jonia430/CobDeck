@@ -1,0 +1,344 @@
+//! Durable shell command history shared by the panes of one scope.
+//!
+//! The model and the completion menu live in [`cob_history`]; this module owns
+//! the file. A scope is this machine (`history/local.json`) or one SSH host
+//! (`history/<user>@<host>-<port>.json`), so commands from one server are
+//! never offered on another. Windows of the same scope write the same file, so
+//! a write re-reads it first and merges entries another window recorded since
+//! this one loaded it. Without that merge, the last window to exit would
+//! silently erase the others' commands.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use cob_history::{CommandHistory, DEFAULT_LIMIT};
+
+/// The on-disk form. A version-less object leaves room for a future migration
+/// without changing the file name.
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+struct HistoryFile {
+    #[serde(default)]
+    commands: Vec<String>,
+}
+
+pub(crate) struct CommandHistoryStore {
+    path: PathBuf,
+    history: Mutex<CommandHistory>,
+}
+
+impl CommandHistoryStore {
+    /// Load the shared file. A missing or malformed file starts an empty
+    /// history: losing completion is harmless, refusing to start is not.
+    pub(crate) fn load(path: PathBuf) -> Arc<Self> {
+        let commands = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<HistoryFile>(&bytes) {
+                Ok(file) => file.commands,
+                Err(error) => {
+                    log::warn!("command history {}: {error}", path.display());
+                    Vec::new()
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => {
+                log::warn!("command history {}: {error}", path.display());
+                Vec::new()
+            }
+        };
+        Arc::new(Self {
+            path,
+            history: Mutex::new(CommandHistory::from_entries(commands, DEFAULT_LIMIT)),
+        })
+    }
+
+    /// Commands matching `prefix`, most recent first.
+    ///
+    /// The file is re-read first. Every window (a remote window is a separate
+    /// `CobDeckApp` in the same process) loads the file when it is created, so
+    /// a window opened before another one recorded a command would otherwise
+    /// never see it; Tab is a user action, so one small read is cheap.
+    pub(crate) fn matches(&self, prefix: &str, limit: usize) -> Vec<String> {
+        let mut history = self.lock();
+        Self::merge_file(&self.path, &mut history);
+        history.matches(prefix, limit)
+    }
+
+    /// Matching without re-reading the file. Used for the suggestion list
+    /// that follows every keystroke; a disk read per character would be
+    /// wasteful, and the next Tab still refreshes from the file.
+    pub(crate) fn cached_matches(&self, prefix: &str, limit: usize) -> Vec<String> {
+        self.lock().matches(prefix, limit)
+    }
+
+    /// Record a command about to run and persist the merged list.
+    pub(crate) fn record(&self, command: &str) {
+        let mut history = self.lock();
+        if !history.record(command) {
+            return;
+        }
+        // Merge what other windows wrote before replacing the file.
+        Self::merge_file(&self.path, &mut history);
+        Self::write(&self.path, &history);
+    }
+
+    /// Append commands the user ran before this feature existed (PSReadLine or
+    /// a remote `~/.bash_history`) as the oldest entries, then persist them.
+    /// `commands` must be most-recent first, like the store itself.
+    pub(crate) fn import_older(&self, commands: impl IntoIterator<Item = String>) {
+        let mut history = self.lock();
+        let before = history.entries().len();
+        // Entries another window recorded are newer than the imported ones.
+        Self::merge_file(&self.path, &mut history);
+        history.merge_older(commands);
+        if history.entries().len() == before {
+            return;
+        }
+        Self::write(&self.path, &history);
+    }
+
+    /// Append entries another window wrote that this one has not seen.
+    fn merge_file(path: &std::path::Path, history: &mut CommandHistory) {
+        if let Ok(bytes) = std::fs::read(path)
+            && let Ok(file) = serde_json::from_slice::<HistoryFile>(&bytes)
+        {
+            history.merge_older(file.commands);
+        }
+    }
+
+    fn write(path: &std::path::Path, history: &CommandHistory) {
+        let file = HistoryFile {
+            commands: history.entries().to_vec(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&file) else {
+            return;
+        };
+        if let Err(error) = cob_persist::write_atomic(path, &bytes) {
+            log::warn!("command history {}: {error}", path.display());
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, CommandHistory> {
+        self.history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Commands from a shell history file, oldest first.
+///
+/// One parser for the formats the app can meet: bash (`command`, optionally
+/// preceded by a `#<unix time>` line), zsh extended history
+/// (`: <start>:<elapsed>;<command>`), fish (`- cmd: <command>`, with `- when:`
+/// metadata lines) and PowerShell's PSReadLine file (one command per line).
+pub(crate) fn parse_history(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            // fish indents its metadata under the entry it belongs to.
+            let line = line.trim_start().trim_end_matches('\r');
+            let command = if let Some(rest) = line.strip_prefix("- cmd: ") {
+                rest
+            } else if line.starts_with("when:") || line.starts_with("paths:") {
+                // fish metadata under the preceding `- cmd:` entry.
+                return None;
+            } else if line.starts_with("- ") {
+                // fish metadata (`- when: ...`) or an unknown field.
+                return None;
+            } else if let Some(rest) = line.strip_prefix(": ") {
+                // zsh extended history: `: <start>:<elapsed>;<command>`.
+                let (meta, command) = rest.split_once(';')?;
+                let stamped = meta
+                    .split(':')
+                    .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()));
+                if !stamped {
+                    return None;
+                }
+                command
+            } else if let Some(rest) = line.strip_prefix('#')
+                && !rest.is_empty()
+                && rest.chars().all(|ch| ch.is_ascii_digit())
+            {
+                // bash's optional timestamp marker.
+                return None;
+            } else {
+                line
+            };
+            let command = command.trim();
+            (!command.is_empty()).then(|| command.to_string())
+        })
+        .collect()
+}
+
+/// Import the PowerShell history this user already has. PSReadLine is started
+/// for every local PowerShell pane, so its file is where the commands typed in
+/// any PowerShell window live; the app relocates it to its state directory
+/// when the default path is not writable.
+pub(crate) fn seed_local_history(store: &CommandHistoryStore, state_path: &std::path::Path) {
+    let mut commands = Vec::new();
+    for path in psreadline_paths(state_path) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        commands.extend(parse_history(&text));
+    }
+    if !commands.is_empty() {
+        // The files are oldest-first; the store is most-recent first.
+        commands.reverse();
+        log::debug!(
+            "command history: imported {} local commands",
+            commands.len()
+        );
+        store.import_older(commands);
+    }
+}
+
+fn psreadline_paths(state_path: &std::path::Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(config) = dirs::config_dir() {
+        // Windows PowerShell 5.1 and PowerShell 7 keep separate files.
+        paths.push(
+            config
+                .join("Microsoft")
+                .join("Windows")
+                .join("PowerShell")
+                .join("PSReadLine")
+                .join("ConsoleHost_history.txt"),
+        );
+        paths.push(
+            config
+                .join("Microsoft")
+                .join("PowerShell")
+                .join("PSReadLine")
+                .join("ConsoleHost_history.txt"),
+        );
+    }
+    if let Some(dir) = state_path.parent() {
+        paths.push(dir.join("psreadline").join("ConsoleHost_history.txt"));
+    }
+    paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cobdeck-command-history-{name}-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_recorded_command_survives_a_reload() {
+        let dir = temp_dir("reload");
+        let path = dir.join("command-history.json");
+        let first = CommandHistoryStore::load(path.clone());
+        first.record("cargo test");
+        first.record("git status");
+
+        let second = CommandHistoryStore::load(path);
+        assert_eq!(second.matches("git", 8), ["git status"]);
+        assert_eq!(second.matches("cargo", 8), ["cargo test"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_history_files_are_parsed() {
+        // bash, with the optional unix-time markers.
+        assert_eq!(
+            parse_history("#1700000000\nls -la\ngit status\n#1700000001\n"),
+            ["ls -la", "git status"]
+        );
+        // zsh extended history.
+        assert_eq!(
+            parse_history(": 1700000000:0;echo hi\n: 1700000001:0;git log\n"),
+            ["echo hi", "git log"]
+        );
+        // fish stores its own metadata lines.
+        assert_eq!(
+            parse_history("- cmd: cargo test\n  when: 1700000000\n- cmd: ls\n"),
+            ["cargo test", "ls"]
+        );
+        // PSReadLine is one command per line.
+        assert_eq!(
+            parse_history("Get-ChildItem\r\ncargo build\r\n"),
+            ["Get-ChildItem", "cargo build"]
+        );
+        assert!(parse_history("").is_empty());
+        assert!(parse_history("- when: 1\n: not-a-stamp;x\n").is_empty());
+    }
+
+    #[test]
+    fn imported_history_is_merged_as_older_entries() {
+        let dir = temp_dir("import");
+        let path = dir.join("command-history.json");
+        let store = CommandHistoryStore::load(path.clone());
+        store.record("new command");
+        store.import_older(vec!["old one".to_string(), "new command".to_string()]);
+
+        assert_eq!(store.matches("old", 8), ["old one"]);
+        let reloaded = CommandHistoryStore::load(path);
+        assert_eq!(reloaded.matches("old", 8), ["old one"]);
+        assert_eq!(reloaded.matches("new", 8), ["new command"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imported_commands_keep_the_most_recent_first() {
+        let dir = temp_dir("import-order");
+        let store = CommandHistoryStore::load(dir.join("command-history.json"));
+        // A history file is oldest-first; import reverses it.
+        let mut commands = parse_history("git switch main\ngit status\n");
+        commands.reverse();
+        store.import_older(commands);
+        assert_eq!(store.matches("git", 8), ["git status", "git switch main"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_window_sees_commands_recorded_after_it_loaded() {
+        let dir = temp_dir("stale");
+        let path = dir.join("command-history.json");
+        // A remote window is created before the user types in a local pane;
+        // its copy must pick the command up without a restart.
+        let stale = CommandHistoryStore::load(path.clone());
+        let writer = CommandHistoryStore::load(path.clone());
+        writer.record("git status");
+        assert_eq!(stale.matches("git", 8), ["git status"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_write_merges_what_another_window_recorded() {
+        let dir = temp_dir("merge");
+        let path = dir.join("command-history.json");
+        let left = CommandHistoryStore::load(path.clone());
+        let right = CommandHistoryStore::load(path.clone());
+
+        left.record("left one");
+        // `right` still has the history from load time; its write must keep
+        // the command `left` just persisted.
+        right.record("right one");
+
+        let reloaded = CommandHistoryStore::load(path);
+        assert_eq!(reloaded.matches("left", 8), ["left one"]);
+        assert_eq!(reloaded.matches("right", 8), ["right one"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_corrupt_file_starts_empty_instead_of_failing() {
+        let dir = temp_dir("corrupt");
+        let path = dir.join("command-history.json");
+        std::fs::write(&path, b"not json").unwrap();
+        let store = CommandHistoryStore::load(path);
+        assert!(store.matches("a", 8).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

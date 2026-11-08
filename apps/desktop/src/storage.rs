@@ -164,6 +164,7 @@ pub(crate) const WORKSPACE_STATE_FILE: &str = "workspace-state.json";
 pub(crate) const LAST_SESSION_FILE: &str = "last-session.json";
 pub(crate) const RECENTS_FILE: &str = "recents.json";
 pub(crate) const SSH_SESSIONS_FILE: &str = "ssh-sessions.json";
+pub(crate) const COMMAND_HISTORY_FILE: &str = "command-history.json";
 pub(crate) const KNOWN_HOSTS_FILE: &str = "known_hosts";
 pub(crate) const BACKUPS_DIR: &str = "backups";
 pub(crate) const REMOTE_DIR: &str = "remote";
@@ -210,6 +211,12 @@ pub(crate) fn known_hosts(state_path: &Path) -> PathBuf {
     sibling(state_path, KNOWN_HOSTS_FILE)
 }
 
+/// `<state_dir>/command-history.json`. The first version's single file; kept
+/// only so [`migrate_command_history`] can move it to `history/local.json`.
+pub(crate) fn command_history(state_path: &Path) -> PathBuf {
+    sibling(state_path, COMMAND_HISTORY_FILE)
+}
+
 pub(crate) fn backups_dir(state_path: &Path) -> PathBuf {
     sibling(state_path, BACKUPS_DIR)
 }
@@ -238,16 +245,70 @@ pub(crate) fn remote_state_path(
     port: u16,
 ) -> PathBuf {
     let base = global_state_path.parent().unwrap_or_else(|| Path::new("."));
+    base.join(REMOTE_DIR)
+        .join(remote_component(user, host, port))
+        .join(STATE_FILE)
+}
+
+/// One safe path component for a remote identity. The same rule as
+/// `remote_state_path`, so `remote/` and `history/` name a host identically.
+fn remote_component(user: &str, host: &str, port: u16) -> String {
     let identity = format!("{user}@{}", host.to_ascii_lowercase());
     let safe = safe_component(&identity, |ch| {
         ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '@')
     });
-    let component = if safe == identity {
+    if safe == identity {
         format!("{safe}-{port}")
     } else {
         format!("{safe}-{:016x}-{port}", stable_hash(&identity))
-    };
-    base.join(REMOTE_DIR).join(component).join(STATE_FILE)
+    }
+}
+
+/// `history/` beside the other state files: shell history lives inside the
+/// app's own directory, never in the system shell configuration.
+pub(crate) fn history_dir(state_path: &Path) -> PathBuf {
+    state_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("history")
+}
+
+/// `history/local.json`: commands typed on this machine.
+pub(crate) fn local_history_file(state_path: &Path) -> PathBuf {
+    history_dir(state_path).join("local.json")
+}
+
+/// `history/<user>@<host>-<port>.json`: commands typed on one SSH host.
+pub(crate) fn history_file(state_path: &Path, user: &str, host: &str, port: u16) -> PathBuf {
+    history_dir(state_path).join(format!("{}.json", remote_component(user, host, port)))
+}
+
+/// Move the first version's single `command-history.json` to
+/// `history/local.json`. It mixed local commands with ones imported from
+/// remote hosts; the remote half is imported again per host on the next
+/// connection, so keeping the copy as the local list loses nothing.
+pub(crate) fn migrate_command_history(state_path: &Path) {
+    let old = command_history(state_path);
+    let new = local_history_file(state_path);
+    if new.exists() || !old.exists() {
+        return;
+    }
+    if let Some(dir) = new.parent()
+        && std::fs::create_dir_all(dir).is_err()
+    {
+        return;
+    }
+    if std::fs::rename(&old, &new).is_ok() {
+        log::info!("command history: moved to {}", new.display());
+        return;
+    }
+    match std::fs::copy(&old, &new) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&old);
+            log::info!("command history: copied to {}", new.display());
+        }
+        Err(error) => log::warn!("command history: cannot migrate {}: {error}", old.display()),
+    }
 }
 
 /// FNV-1a, used only to disambiguate sanitized state-directory names.
@@ -289,11 +350,59 @@ mod tests {
             Path::new("/tmp/cobdeck/ssh-sessions.json")
         );
         assert_eq!(known_hosts(root), Path::new("/tmp/cobdeck/known_hosts"));
+        assert_eq!(
+            command_history(root),
+            Path::new("/tmp/cobdeck/command-history.json")
+        );
         assert_eq!(backups_dir(root), Path::new("/tmp/cobdeck/backups"));
+        assert_eq!(
+            local_history_file(root),
+            Path::new("/tmp/cobdeck/history/local.json")
+        );
+        assert_eq!(
+            history_file(root, "root", "Example.COM", 2222),
+            Path::new("/tmp/cobdeck/history/root@example.com-2222.json")
+        );
         assert_eq!(
             state(Path::new("/tmp/cobdeck")),
             Path::new("/tmp/cobdeck/state.json")
         );
+    }
+
+    #[test]
+    fn a_host_name_cannot_escape_the_history_directory() {
+        let root = Path::new("/tmp/cobdeck/state.json");
+        let hostile = history_file(root, "root", "a/b", 22);
+        let literal = history_file(root, "root", "a_b", 22);
+        assert_eq!(hostile.parent(), Some(Path::new("/tmp/cobdeck/history")));
+        assert_ne!(hostile, literal);
+    }
+
+    #[test]
+    fn the_first_history_file_moves_to_the_local_scope() {
+        let dir =
+            std::env::temp_dir().join(format!("cobdeck-history-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("state.json");
+        let old = command_history(&state_path);
+        std::fs::write(&old, br#"{"commands":["ll"]}"#).unwrap();
+
+        migrate_command_history(&state_path);
+
+        assert!(!old.exists());
+        assert_eq!(
+            std::fs::read(local_history_file(&state_path)).unwrap(),
+            br#"{"commands":["ll"]}"#
+        );
+        // A second call leaves the migrated file untouched.
+        std::fs::write(local_history_file(&state_path), b"kept").unwrap();
+        migrate_command_history(&state_path);
+        assert_eq!(
+            std::fs::read(local_history_file(&state_path)).unwrap(),
+            b"kept"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

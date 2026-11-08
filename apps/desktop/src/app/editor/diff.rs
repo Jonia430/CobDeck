@@ -3,33 +3,40 @@ use super::*;
 use cob_gitcmd::PathPlatform;
 
 use crate::fs_service::FilesService;
+use crate::syntax::Lang;
 
 /// Render a line split around its changed span, with the real characters
 /// intact. A whitespace-only span gets a minimum width so an added or removed
 /// space is still a visible block of stronger colour.
+///
+/// The text is coloured with the theme's `[syntax]` tokens when the diff's
+/// file extension names a language the scanner knows; the inline changed span
+/// keeps its background and takes the token colour of whatever it covers.
 fn diff_span_text(
+    theme: &theme::ThemeSnapshot,
+    lang: Option<Lang>,
     text: &str,
     highlight: Option<(Range<usize>, u32)>,
     text_color: u32,
 ) -> AnyElement {
+    let spans = lang.map_or_else(Vec::new, |lang| crate::syntax::scan_line(text, lang));
+    let styled =
+        |from: usize, to: usize| -> AnyElement { styled_piece(theme, text, from, to, &spans) };
     let Some((range, color)) = highlight else {
-        return text.to_string().into_any_element();
+        return styled(0, text.len());
     };
     let start = range.start.min(text.len());
     let end = range.end.min(text.len()).max(start);
     if start >= end {
-        return text.to_string().into_any_element();
+        return styled(0, text.len());
     }
-    let before = &text[..start];
-    let changed = &text[start..end];
-    let after = &text[end..];
-    let whitespace = changed.chars().all(char::is_whitespace);
+    let whitespace = text[start..end].chars().all(char::is_whitespace);
     div()
         .flex()
         .items_center()
         .whitespace_nowrap()
         .text_color(rgba(text_color))
-        .when(!before.is_empty(), |this| this.child(before.to_string()))
+        .when(start > 0, |this| this.child(styled(0, start)))
         .child(
             div()
                 .flex_shrink_0()
@@ -38,18 +45,52 @@ fn diff_span_text(
                 .items_center()
                 .bg(rgba(color))
                 .when(whitespace, |this| this.min_w(px(8.0)))
-                .child(changed.to_string()),
+                .child(styled(start, end)),
         )
-        .when(!after.is_empty(), |this| this.child(after.to_string()))
+        .when(end < text.len(), |this| this.child(styled(end, text.len())))
+        .into_any_element()
+}
+
+/// A slice of a line as `StyledText`, with the token spans that fall inside
+/// it rebased to the slice. `StyledText` requires sorted, non-overlapping
+/// highlights, which [`crate::syntax::scan_line`] already guarantees.
+fn styled_piece(
+    theme: &theme::ThemeSnapshot,
+    text: &str,
+    from: usize,
+    to: usize,
+    spans: &[(Range<usize>, crate::theme::SyntaxToken)],
+) -> AnyElement {
+    if spans.is_empty() {
+        return text[from..to].to_string().into_any_element();
+    }
+    let syntax = theme.syntax();
+    let highlights = spans.iter().filter_map(|(range, token)| {
+        let start = range.start.max(from);
+        let end = range.end.min(to);
+        (start < end).then(|| {
+            (
+                start - from..end - from,
+                HighlightStyle {
+                    color: Some(Hsla::from(rgb(syntax.get(*token)))),
+                    ..Default::default()
+                },
+            )
+        })
+    });
+    StyledText::new(text[from..to].to_string())
+        .with_highlights(highlights)
         .into_any_element()
 }
 
 fn diff_cursor_text(
     theme: &theme::ThemeSnapshot,
+    lang: Option<Lang>,
     text: &str,
     column: usize,
     color: u32,
 ) -> AnyElement {
+    let spans = lang.map_or_else(Vec::new, |lang| crate::syntax::scan_line(text, lang));
     let caret = text
         .char_indices()
         .nth(column)
@@ -60,7 +101,7 @@ fn diff_cursor_text(
         .items_center()
         .whitespace_nowrap()
         .text_color(rgba(color))
-        .child(text[..caret].to_string())
+        .child(styled_piece(theme, text, 0, caret, &spans))
         .child(
             div()
                 .w(px(2.0))
@@ -68,7 +109,7 @@ fn diff_cursor_text(
                 .flex_shrink_0()
                 .bg(rgba(theme.accent)),
         )
-        .child(text[caret..].to_string())
+        .child(styled_piece(theme, text, caret, text.len(), &spans))
         .into_any_element()
 }
 
@@ -88,20 +129,29 @@ fn diff_gutter(theme: &theme::ThemeSnapshot, line: Option<usize>, changed: bool)
         .into_any_element()
 }
 
-fn diff_cell_text(text: Option<&String>, color: u32) -> AnyElement {
-    div()
+fn diff_cell_text(
+    theme: &theme::ThemeSnapshot,
+    lang: Option<Lang>,
+    text: Option<&String>,
+    color: u32,
+) -> AnyElement {
+    let mut cell = div()
         .flex_1()
         .min_w(px(0.0))
         .overflow_hidden()
         .whitespace_nowrap()
         .text_xs()
-        .text_color(rgba(color))
-        .child(text.cloned().unwrap_or_default())
-        .into_any_element()
+        .text_color(rgba(color));
+    if let Some(text) = text {
+        let spans = lang.map_or_else(Vec::new, |lang| crate::syntax::scan_line(text, lang));
+        cell = cell.child(styled_piece(theme, text, 0, text.len(), &spans));
+    }
+    cell.into_any_element()
 }
 
 fn diff_context_row(
     theme: &theme::ThemeSnapshot,
+    lang: Option<Lang>,
     old_line: usize,
     new_line: usize,
     old_text: Option<&String>,
@@ -109,7 +159,7 @@ fn diff_context_row(
 ) -> AnyElement {
     div()
         .flex()
-        .h(px(18.0))
+        .h(px(EDITOR_LINE_HEIGHT))
         .flex_shrink_0()
         .w_full()
         .child(
@@ -120,7 +170,7 @@ fn diff_context_row(
                 .h_full()
                 .overflow_hidden()
                 .child(diff_gutter(theme, Some(old_line), false))
-                .child(diff_cell_text(old_text, theme.text_secondary)),
+                .child(diff_cell_text(theme, lang, old_text, theme.text_secondary)),
         )
         .child(
             div()
@@ -140,7 +190,7 @@ fn diff_context_row(
                 .h_full()
                 .overflow_hidden()
                 .child(diff_gutter(theme, Some(new_line), false))
-                .child(diff_cell_text(new_text, theme.text_secondary)),
+                .child(diff_cell_text(theme, lang, new_text, theme.text_secondary)),
         )
         .into_any_element()
 }
@@ -1743,6 +1793,7 @@ impl CobDeckApp {
                 let borrowed = view.borrow();
                 diff_context_row(
                     &self.theme,
+                    Lang::from_path(&borrowed.diff.path),
                     old_line + 1,
                     new_line + 1,
                     borrowed.diff.old_lines.get(old_line),
@@ -1778,7 +1829,7 @@ impl CobDeckApp {
         };
         div()
             .id(SharedString::from(format!("diff-gap-toggle-{gap_index}")))
-            .h(px(18.0))
+            .h(px(EDITOR_LINE_HEIGHT))
             .flex_shrink_0()
             .w_full()
             .flex()
@@ -1847,12 +1898,13 @@ impl CobDeckApp {
         } else {
             (None, None)
         };
-        let left_content = diff_span_text(left_text, left_highlight, left_color);
+        let lang = Lang::from_path(&view.borrow().diff.path);
+        let left_content = diff_span_text(&self.theme, lang, left_text, left_highlight, left_color);
         let active_cursor = cursor.filter(|(line, _)| row.new_line == Some(*line));
         let right_content = if let Some((_, column)) = active_cursor {
-            diff_cursor_text(&self.theme, right_text, column, right_color)
+            diff_cursor_text(&self.theme, lang, right_text, column, right_color)
         } else {
-            diff_span_text(right_text, right_highlight, right_color)
+            diff_span_text(&self.theme, lang, right_text, right_highlight, right_color)
         };
         let click_line = row.new_line;
         // Both halves share one horizontal offset so a long line stays aligned
@@ -1995,7 +2047,7 @@ impl CobDeckApp {
 
         div()
             .flex()
-            .h(px(18.0))
+            .h(px(EDITOR_LINE_HEIGHT))
             .flex_shrink_0()
             .w_full()
             .child(left)

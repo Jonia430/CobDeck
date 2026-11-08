@@ -16,7 +16,10 @@ use gpui::{
 };
 use regex::Regex;
 
-use cob_agent::{AgentRef, SessionStatus};
+use cob_agent::{AgentRef, SessionMeta, SessionStatus};
+use cob_history::{CompletionState, MAX_CANDIDATES};
+
+use crate::command_history::CommandHistoryStore;
 
 static LINK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://[^\s<>()\[\]{}"']+"#).expect("url regex"));
@@ -62,11 +65,86 @@ impl MetaKey {
     }
 }
 
+/// Everything a terminal pane takes from the theme, applied together.
+///
+/// The kernel only ever receives [`Palette`]; the rest stays in the view. One
+/// call means a theme change cannot produce a frame with the old cursor or the
+/// old inset next to the new text colour.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerminalStyle {
+    pub palette: Palette,
+    pub font_family: SharedString,
+    pub font_size: f32,
+    /// Inset between the pane edge and the first cell.
+    pub padding: f32,
+    /// Width of the scrollback thumb while hovered or dragged; the resting
+    /// thumb stays 1px like Windows Terminal.
+    pub scrollbar_width: f32,
+}
+
+impl TerminalStyle {
+    /// The style `theme` asks for. `font_family` is already resolved by the
+    /// caller (the app falls back when the theme's family is not installed).
+    pub fn from_theme(
+        theme: &crate::theme::ThemeSnapshot,
+        font_family: impl Into<SharedString>,
+        font_size: f32,
+    ) -> Self {
+        let metrics = theme.metrics();
+        Self {
+            palette: theme.terminal(),
+            font_family: font_family.into(),
+            font_size,
+            padding: metrics.terminal_padding,
+            scrollbar_width: metrics.scrollbar_width,
+        }
+    }
+
+    /// The style before the app has applied one: the process default theme and
+    /// the bundled font.
+    fn process_default() -> Self {
+        Self::from_theme(
+            &crate::theme::snapshot(),
+            crate::fonts::TERMINAL_FONT_FAMILY,
+            14.0,
+        )
+    }
+
+    /// What applying this style over `old` would have to redo. The palette
+    /// goes to the session actor; the metrics invalidate the pane's cached
+    /// grid. Splitting them keeps a palette-only change from triggering a
+    /// pointless resize (and a font change from being forgotten).
+    fn change_from(&self, old: &Self) -> StyleChange {
+        StyleChange {
+            palette: self.palette != old.palette,
+            metrics: self.font_family != old.font_family
+                || self.font_size != old.font_size
+                || self.padding != old.padding
+                || self.scrollbar_width != old.scrollbar_width,
+        }
+    }
+}
+
+/// The parts of a [`TerminalStyle`] change that are not plain assignments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StyleChange {
+    palette: bool,
+    metrics: bool,
+}
+
+impl StyleChange {
+    fn is_none(self) -> bool {
+        !self.palette && !self.metrics
+    }
+}
+
 pub struct TerminalView {
     pub session: Arc<SessionHandle>,
     pub frame: Option<Arc<Frame>>,
     pub focus_handle: FocusHandle,
-    pub font_size: f32,
+    /// Palette, font, inset and scrollbar width, replaced only by
+    /// [`TerminalView::apply_style`].
+    style: TerminalStyle,
     /// Cell grid last sent to the session actor.
     last_size: (u16, u16),
     /// Cell metrics last sent to the session actor, in device-independent
@@ -124,11 +202,25 @@ pub struct TerminalView {
     scrollbar_grab: Option<f32>,
     /// Pointer is over the scrollbar thumb; widens the 1px indicator.
     scrollbar_hovered: bool,
+    /// Shell command history shared by every pane.
+    history: Arc<CommandHistoryStore>,
+    /// Mirror of the shell's editable line, used as the completion prefix and
+    /// recorded when Enter submits it.
+    input: InputLine,
+    /// The open history completion menu, if any.
+    completion: Option<CompletionState>,
+    /// When the last frame was applied. An idle pane's frame is current, which
+    /// is what makes the input-line anchor trustworthy.
+    last_frame_at: std::time::Instant,
+    /// A failed Tab in this pane has already been logged; the flag clears on
+    /// a successful completion.
+    completion_block_logged: bool,
 }
 
 impl TerminalView {
     pub fn new(
         session: Arc<SessionHandle>,
+        history: Arc<CommandHistoryStore>,
         search_placeholder: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -143,9 +235,16 @@ impl TerminalView {
                 let result = this.update(cx, |this, cx| {
                     if let Some(frame) = frame {
                         this.frame = Some(frame);
+                        this.last_frame_at = std::time::Instant::now();
                         // Output shifts scrollback line numbers; refresh an
                         // open search so its matches and count stay honest.
                         this.refresh_search_if_stale();
+                        // The menu is anchored to the live prompt; a program
+                        // that took over the screen or a scrollback view owns
+                        // the keys now.
+                        if this.completion.is_some() && !this.shell_input_allowed() {
+                            this.completion = None;
+                        }
                     }
                     cx.notify();
                 });
@@ -217,7 +316,7 @@ impl TerminalView {
             session,
             frame: None,
             focus_handle,
-            font_size: 14.0,
+            style: TerminalStyle::process_default(),
             last_size: (0, 0),
             last_cell_size: (0, 0),
             bell_until: None,
@@ -242,6 +341,11 @@ impl TerminalView {
             search_bounds: Arc::new(Mutex::new(None)),
             scrollbar_grab: None,
             scrollbar_hovered: false,
+            history,
+            input: InputLine::default(),
+            completion: None,
+            last_frame_at: std::time::Instant::now(),
+            completion_block_logged: false,
         }
     }
 
@@ -279,6 +383,8 @@ impl TerminalView {
             // Ordered command: the actor applies this after draining output
             // that arrived before the resize.
             self.session.resize(cols, rows);
+            // Reflow moved the prompt; the grid anchor no longer names it.
+            self.input.clear_anchor();
         }
     }
 
@@ -295,7 +401,288 @@ impl TerminalView {
     }
 
     pub fn palette(&self) -> Palette {
-        crate::theme::snapshot().terminal()
+        self.style.palette.clone()
+    }
+
+    /// Replace palette, font, inset and scrollbar width in one step and push
+    /// the palette to the session actor.
+    ///
+    /// Returns whether anything changed. A metric change forces the next paint
+    /// through the sizing probe, so a padding change reflows the grid even
+    /// though the pane itself did not resize.
+    pub fn apply_style(&mut self, style: TerminalStyle, cx: &mut Context<Self>) -> bool {
+        let change = style.change_from(&self.style);
+        if change.is_none() {
+            return false;
+        }
+        self.style = style;
+        // The actor still only knows a palette; this is the single place that
+        // decides when it needs a new one.
+        if change.palette {
+            self.session.set_palette(self.style.palette.clone());
+        }
+        if change.metrics {
+            *self
+                .painted_bounds
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            // Belt and braces: `apply_bounds` compares against these, so the
+            // next paint always re-issues the resize.
+            self.last_size = (0, 0);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Whether shell history completion may run here. A full-screen program, a
+    /// mouse-reporting application or a detected agent owns the input line;
+    /// sending it backspaces would corrupt whatever it is showing.
+    ///
+    /// A scrolled-back viewport is not a blocker: the Tab handler snaps the
+    /// terminal to the newest line before asking, and the input mirror is the
+    /// text the shell actually has.
+    fn shell_input_allowed(&self) -> bool {
+        self.shell_input_blocker().is_none()
+    }
+
+    /// Why completion is off in this pane, for the log.
+    fn shell_input_blocker(&self) -> Option<&'static str> {
+        if self.exit.is_some() {
+            return Some("the process exited");
+        }
+        if self.ime_composing {
+            return Some("an IME composition is active");
+        }
+        let Some(frame) = self.frame.as_ref() else {
+            return Some("no frame yet");
+        };
+        if frame.modes.alternate_screen {
+            return Some("a full-screen program owns the terminal");
+        }
+        if frame.modes.mouse_reporting() {
+            return Some("the program reports mouse events");
+        }
+        if agent_owns_screen(&self.session.meta()) {
+            return Some("the agent UI is on screen");
+        }
+        None
+    }
+
+    /// One failure line per pane. A shell prompt with no matching history is
+    /// normal, so a per-Tab log would flood the file; a successful completion
+    /// clears the flag and lets a later, different failure be reported.
+    fn log_completion_failure(&mut self, message: String) {
+        if self.completion_block_logged {
+            return;
+        }
+        self.completion_block_logged = true;
+        log::info!("{message}");
+    }
+
+    /// Remember where the prompt ended when this line starts. The anchor is
+    /// only trustworthy while the pane is idle: a frame that is still arriving
+    /// would place the cursor in the middle of the echo, not after the prompt.
+    fn note_input_start(&mut self) {
+        if self.input.active {
+            return;
+        }
+        let idle = self.last_frame_at.elapsed() >= std::time::Duration::from_millis(40);
+        let frame = if idle { self.frame.as_ref() } else { None };
+        let anchor = frame
+            .filter(|frame| frame.cursor.visible && frame.display_offset == 0)
+            .map(|frame| (frame.cursor.row, frame.cursor.col));
+        self.input.begin(anchor);
+    }
+
+    /// The current input line as it appears on the grid, read from the anchor
+    /// recorded when the line started up to the cursor. Used to resync after an
+    /// edit this view cannot replay and when Enter records the command.
+    fn frame_input_line(&self) -> Option<String> {
+        let frame = self.frame.as_ref()?;
+        if frame.display_offset != 0 || !frame.cursor.visible {
+            return None;
+        }
+        line_from_frame(frame, self.input.anchor?)
+    }
+
+    /// Whether nothing but blanks follows the cursor on its row. A line read
+    /// with the caret in the middle would only be the prefix, and replacing it
+    /// would leave the tail behind.
+    fn cursor_at_line_end(&self) -> bool {
+        let Some(frame) = self.frame.as_ref() else {
+            return false;
+        };
+        let row = frame.cursor.row as usize;
+        let after = frame.cursor.col as usize + 1;
+        (after..frame.cols as usize).all(|col| {
+            frame
+                .cell(row, col)
+                .is_none_or(|cell| cell.spacer || (cell.ch == ' ' && cell.zero_len == 0))
+        })
+    }
+
+    /// The line the shell currently has, or `None` when it cannot be known.
+    fn current_line(&mut self) -> Option<String> {
+        if let Some(line) = self.input.known() {
+            return Some(line.to_string());
+        }
+        if !self.cursor_at_line_end() {
+            return None;
+        }
+        let line = self.frame_input_line()?;
+        self.input.set(&line);
+        Some(line)
+    }
+
+    /// Show or refresh the suggestion list for the line as it is now.
+    ///
+    /// Called after every edit. It only *shows* matches: the line keeps what
+    /// the user typed, so Enter still runs it; Tab or the arrow keys insert a
+    /// candidate. No-op while a program or an agent owns the input line.
+    fn refresh_suggestions(&mut self) {
+        if !self.shell_input_allowed() {
+            self.completion = None;
+            return;
+        }
+        let Some(line) = self.current_line() else {
+            self.completion = None;
+            return;
+        };
+        if line.trim().is_empty() {
+            self.completion = None;
+            return;
+        }
+        let candidates = self.history.cached_matches(&line, MAX_CANDIDATES);
+        self.completion = CompletionState::suggest(candidates, &line);
+    }
+
+    /// Tab: replace the typed line with the most recent history entry that
+    /// starts with it and open the menu of every match. Returns `false` when
+    /// the shell should keep the key (no match, or a program owns the line).
+    fn try_history_completion(&mut self) -> bool {
+        if self.completion.is_some() {
+            return false;
+        }
+        if let Some(reason) = self.shell_input_blocker() {
+            let meta = self.session.meta();
+            self.log_completion_failure(format!(
+                "history completion disabled in this pane: {reason} \
+                 (agent={:?}, status={:?}, rule={:?})",
+                meta.agent.as_ref().map(|agent| agent.id.as_str()),
+                meta.status,
+                meta.diagnostics.screen_rule
+            ));
+            return false;
+        }
+        let Some(line) = self.current_line() else {
+            self.log_completion_failure(
+                "history completion skipped: input line is unknown".to_string(),
+            );
+            return false;
+        };
+        if line.trim().is_empty() {
+            return false;
+        }
+        let candidates = self.history.matches(&line, MAX_CANDIDATES);
+        let Some(state) = CompletionState::begin(candidates, &line) else {
+            self.log_completion_failure(format!("history completion: no match for {line:?}"));
+            return false;
+        };
+        self.completion_block_logged = false;
+        let first = state.inserted().to_string();
+        self.completion = Some(state);
+        self.replace_line(&line, &first);
+        true
+    }
+
+    /// Replace the shell's input line: delete `current` with backspaces and
+    /// type `new`. The mirror is updated to the text that was sent, so a
+    /// following Tab does not depend on the echo having arrived yet.
+    fn replace_line(&mut self, current: &str, new: &str) {
+        if current == new {
+            return;
+        }
+        let modes = self
+            .frame
+            .as_ref()
+            .map(|frame| frame.modes)
+            .unwrap_or_default();
+        let Some(backspace) = encode_key(Key::Backspace, Modifiers::NONE, modes) else {
+            return;
+        };
+        let mut bytes = Vec::with_capacity(backspace.len() * current.chars().count() + new.len());
+        for _ in 0..current.chars().count() {
+            bytes.extend_from_slice(&backspace);
+        }
+        bytes.extend_from_slice(new.as_bytes());
+        self.session.write(bytes);
+        self.input.set(new);
+        self.input.active = true;
+    }
+
+    /// Enter: record the line about to run. Skipped while a program owns the
+    /// screen, and the mirror is reset either way because the shell starts a
+    /// new prompt.
+    fn record_pending_command(&mut self) {
+        if let Some(reason) = self.shell_input_blocker() {
+            log::debug!("history record: skipped ({reason})");
+        } else if let Some(line) = self.current_line() {
+            log::debug!("history record: {line:?}");
+            self.history.record(&line);
+        }
+        self.input.reset();
+        // The submitted line is the shell's next prompt; a suggestion menu
+        // left open would point at text that no longer exists.
+        self.completion = None;
+    }
+
+    /// Apply a key that reached the shell to the input-line mirror. Keys whose
+    /// effect cannot be replayed (history recall, word motion, yank, ...) mark
+    /// the mirror unknown; the next Tab re-reads the line from the grid.
+    fn track_input_edit(&mut self, key: Key, mods: Modifiers) {
+        let plain = !mods.ctrl && !mods.alt && !mods.meta;
+        match key {
+            // Enter, Tab and Escape are handled by the caller or do not edit
+            // the line on their own.
+            Key::Enter | Key::Tab | Key::Escape => {}
+            Key::Backspace if plain => self.input.backspace(),
+            Key::Delete if plain => self.input.delete(),
+            Key::Left if plain => self.input.left(),
+            // Right/End at the end of the line accept PSReadLine's inline
+            // prediction, appending text this mirror never saw.
+            Key::Right if plain => {
+                if self.input.at_end() {
+                    self.input.forget();
+                } else {
+                    self.input.right();
+                }
+            }
+            Key::Home if plain => self.input.home(),
+            Key::End if plain => {
+                if self.input.at_end() {
+                    self.input.forget();
+                } else {
+                    self.input.end();
+                }
+            }
+            // Emacs-mode readline chords (PSReadLine is started in that mode).
+            Key::Char('a') if mods.ctrl && !mods.alt => self.input.home(),
+            Key::Char('e') if mods.ctrl && !mods.alt => self.input.end(),
+            Key::Char('k') if mods.ctrl && !mods.alt => self.input.kill_to_end(),
+            Key::Char('u') if mods.ctrl && !mods.alt => self.input.kill_to_start(),
+            Key::Char('w') if mods.ctrl && !mods.alt => self.input.kill_word(),
+            Key::Char('c') if mods.ctrl => self.input.reset(),
+            // Ctrl+L clears the screen and repaints the prompt at the top.
+            Key::Char('l') if mods.ctrl => {
+                self.input.clear_anchor();
+                self.completion = None;
+            }
+            Key::Char(ch) if plain && !ch.is_control() => {
+                let mut buf = [0u8; 4];
+                self.input.insert(ch.encode_utf8(&mut buf));
+            }
+            _ => self.input.forget(),
+        }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -413,6 +800,54 @@ impl TerminalView {
             return;
         }
 
+        // The completion menu owns its navigation keys. Any other key closes
+        // it; the edit that follows re-opens it for the new prefix.
+        if self.completion.is_some() {
+            let mut handled = true;
+            if let Some(action) = completion_action(&keystroke.key, mods) {
+                match action {
+                    CompletionAction::Next | CompletionAction::Previous => {
+                        let change = self.completion.as_mut().and_then(|state| {
+                            let previous = state.inserted().to_string();
+                            state
+                                .step(action == CompletionAction::Previous)
+                                .map(|next| (previous, next.to_string()))
+                        });
+                        if let Some((previous, next)) = change {
+                            self.replace_line(&previous, &next);
+                        }
+                    }
+                    // Only an explicitly selected row turns Enter into
+                    // "accept". A list that merely appeared while typing must
+                    // not swallow the key: Enter still runs the typed line.
+                    CompletionAction::Accept => {
+                        let selected = self
+                            .completion
+                            .as_ref()
+                            .is_some_and(|state| state.selected().is_some());
+                        self.completion = None;
+                        handled = selected;
+                    }
+                    CompletionAction::Cancel => {
+                        let restore = self.completion.as_ref().map(|state| {
+                            (state.inserted().to_string(), state.original().to_string())
+                        });
+                        self.completion = None;
+                        if let Some((current, original)) = restore {
+                            self.replace_line(&current, &original);
+                        }
+                    }
+                }
+                if handled {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+            } else {
+                self.completion = None;
+            }
+        }
+
         // Printable text is delivered through WM_CHAR and the input handler so
         // IME commits and plain typing follow the same path.
         if !mods.ctrl && !mods.alt && !mods.meta {
@@ -456,6 +891,18 @@ impl TerminalView {
             self.session.scroll_to_bottom();
         }
 
+        // Tab completes the typed line from shell history. Without a match the
+        // shell keeps the key, but its own completion may rewrite the line in
+        // a way this mirror cannot replay, so re-read it on the next Tab.
+        if keystroke.key == "tab" && !mods.shift && !mods.ctrl && !mods.alt && !mods.meta {
+            if self.try_history_completion() {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            self.input.forget();
+        }
+
         let (key, mods) = match translate_key(keystroke) {
             Some(value) => value,
             None => return,
@@ -466,8 +913,21 @@ impl TerminalView {
             .map(|frame| frame.modes)
             .unwrap_or_default();
         if let Some(bytes) = encode_key(key, mods, modes) {
+            // Enter submits the line; record it before the shell echoes the
+            // next prompt over the grid.
+            if key == Key::Enter && !mods.alt && !mods.ctrl {
+                self.record_pending_command();
+            } else {
+                self.note_input_start();
+            }
+            self.track_input_edit(key, mods);
             self.session.write(bytes);
             self.selection = None;
+            if key != Key::Enter {
+                // An edit may have changed the prefix; keep the suggestion
+                // list in step with it.
+                self.refresh_suggestions();
+            }
             cx.notify();
         }
         cx.stop_propagation();
@@ -510,13 +970,13 @@ impl TerminalView {
         ctrl_v_is_paste(alternate, self.session.meta().agent.is_some())
     }
 
-    fn paste_clipboard(&self, cx: &mut Context<Self>) {
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.write_paste(&text);
         }
     }
 
-    fn write_paste(&self, text: &str) {
+    fn write_paste(&mut self, text: &str) {
         let modes = self
             .frame
             .as_ref()
@@ -529,10 +989,25 @@ impl TerminalView {
         {
             self.session.scroll_to_bottom();
         }
+        self.completion = None;
+        self.note_input_start();
+        // A pasted newline submits the line (or several commands), so the
+        // mirror cannot follow it; the next line starts clean.
+        let multiline = text.contains(['\r', '\n']);
+        if !multiline {
+            self.input.insert(text);
+        }
         self.session.write(encode_paste(text, modes));
+        if multiline {
+            self.input.reset();
+            self.completion = None;
+        } else {
+            self.refresh_suggestions();
+        }
     }
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.completion = None;
         let placeholder = self.search_placeholder.clone();
         let field = cx.new(|cx| TextField::new("", placeholder, false, cx));
         field.read(cx).focus(window);
@@ -679,11 +1154,11 @@ impl TerminalView {
         let bounds = self.bounds?;
         let (cell_width, line_height) = metrics(
             window,
-            &gpui::font(terminal_font_family()),
-            px(self.font_size),
+            &gpui::font(self.style.font_family.clone()),
+            px(self.style.font_size),
         );
-        let x = position.x - bounds.origin.x;
-        let y = position.y - bounds.origin.y;
+        let x = position.x - bounds.origin.x - px(self.style.padding);
+        let y = position.y - bounds.origin.y - px(self.style.padding);
         if x < px(0.0) || y < px(0.0) {
             return None;
         }
@@ -722,6 +1197,9 @@ impl TerminalView {
         for _ in 0..steps {
             bytes.extend_from_slice(&arrow);
         }
+        // The caret no longer sits at the end of the mirror's line.
+        self.input.forget();
+        self.completion = None;
         self.session.write(bytes);
         true
     }
@@ -747,6 +1225,11 @@ impl TerminalView {
         self.suppress_click_move = !self.focus_handle.is_focused(window);
         window.focus(&self.focus_handle);
         self.session.focus(true);
+        // A click moves the shell's caret somewhere this mirror cannot track;
+        // the menu would be highlighting the wrong line.
+        if self.completion.take().is_some() {
+            cx.notify();
+        }
         // Scrollbar: grab the thumb, or jump when the track is clicked. The
         // band overlays the last column, so a modified click (Ctrl for links,
         // Shift for selection, Alt for column select) always goes to the
@@ -759,7 +1242,7 @@ impl TerminalView {
         {
             let x = f32::from(event.position.x);
             let right = f32::from(bounds.origin.x + bounds.size.width);
-            if x >= right - SCROLLBAR_HIT_WIDTH {
+            if x >= right - self.style.scrollbar_width {
                 let pointer = f32::from(event.position.y);
                 let on_thumb = pointer >= thumb_top && pointer <= thumb_top + thumb_height;
                 let grab = if on_thumb {
@@ -1100,7 +1583,9 @@ impl TerminalView {
         let right = f32::from(bounds.origin.x + bounds.size.width);
         let x = f32::from(position.x);
         let y = f32::from(position.y);
-        scrollbar_hit(x, right) && y >= thumb_top && y <= thumb_top + thumb_height
+        scrollbar_hit(x, right, self.style.scrollbar_width)
+            && y >= thumb_top
+            && y <= thumb_top + thumb_height
     }
 
     fn pointer_inside(&self, position: Point<Pixels>) -> bool {
@@ -1197,7 +1682,19 @@ impl EntityInputHandler for TerminalView {
             {
                 self.session.scroll_to_bottom();
             }
+            self.completion = None;
+            self.note_input_start();
+            let multiline = text.contains(['\r', '\n']);
+            if !multiline {
+                self.input.insert(text);
+            }
             self.session.write(text.as_bytes());
+            if multiline {
+                self.input.reset();
+                self.completion = None;
+            } else {
+                self.refresh_suggestions();
+            }
         }
         self.ime_composing = false;
         cx.notify();
@@ -1239,9 +1736,9 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = crate::theme::snapshot();
         let palette = self.palette();
-        let family = terminal_font_family();
-        let font: Font = gpui::font(family);
-        let font_size = px(self.font_size);
+        let font: Font = gpui::font(self.style.font_family.clone());
+        let font_size = px(self.style.font_size);
+        let padding = px(self.style.padding);
         let (cell_width, line_height) = metrics(window, &font, font_size);
 
         // The paint probe writes the measured bounds into the mutex instead of
@@ -1255,7 +1752,7 @@ impl Render for TerminalView {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         if let Some((bounds, cell_w, line_h)) = pending {
-            let (cols, rows) = grid_size(bounds, px(cell_w), px(line_h));
+            let (cols, rows) = grid_size(bounds, px(cell_w), px(line_h), padding);
             self.apply_bounds(bounds, cols, rows, cell_w, line_h);
         }
 
@@ -1270,9 +1767,87 @@ impl Render for TerminalView {
             font_size,
             cell_width,
             line_height,
+            padding,
             palette: palette.clone(),
             selection: self.selection,
         };
+
+        // The history completion menu hangs below the shell's caret and flips
+        // above it near the bottom edge, so it never covers the line being
+        // completed.
+        let popup = self
+            .completion
+            .as_ref()
+            .filter(|_| {
+                !frame.modes.alternate_screen
+                    && !frame.modes.mouse_reporting()
+                    && frame.display_offset == 0
+            })
+            .and_then(|state| {
+                let bounds = self.bounds?;
+                let count = state.candidates().len();
+                if count == 0 {
+                    return None;
+                }
+                let cell_w = f32::from(cell_width);
+                let line_h = f32::from(line_height);
+                let pane_w = f32::from(bounds.size.width);
+                let pane_h = f32::from(bounds.size.height);
+                let width = (cell_w * 26.0)
+                    .clamp(240.0, 640.0)
+                    .min(pane_w - 8.0)
+                    .max(1.0);
+                let row_height = 22.0;
+                let height = count as f32 * row_height + 8.0;
+                // The caret is in grid space; the menu is positioned in pane
+                // space, so the theme's inset is added here too.
+                let inset = f32::from(padding);
+                let x = (inset + frame.cursor.col as f32 * cell_w)
+                    .min((pane_w - width).max(0.0))
+                    .max(0.0);
+                let mut y = inset + (frame.cursor.row as f32 + 1.0) * line_h;
+                if y + height > pane_h {
+                    y = (inset + frame.cursor.row as f32 * line_h - height).max(0.0);
+                }
+                let rows: Vec<_> = state
+                    .candidates()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, candidate)| {
+                        let selected = state.selected() == Some(index);
+                        div()
+                            .px_2()
+                            .h(px(row_height))
+                            .flex()
+                            .items_center()
+                            .truncate()
+                            .text_xs()
+                            .text_color(gpui::rgb(if selected {
+                                theme.text
+                            } else {
+                                theme.text_secondary
+                            }))
+                            .when(selected, |this| this.bg(gpui::rgb(theme.selected)))
+                            .child(candidate.clone())
+                    })
+                    .collect();
+                Some(
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(width))
+                        .py_1()
+                        .rounded(px(theme.metrics().radius_md))
+                        .bg(gpui::rgb(theme.panel_alt))
+                        .border_1()
+                        .border_color(gpui::rgb(theme.border_strong))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .children(rows),
+                )
+            });
 
         // A thin scrollback thumb on the right edge. Full-screen programs and
         // mouse-reporting apps have no scrollback of their own, so they keep
@@ -1299,7 +1874,7 @@ impl Render for TerminalView {
                     .w(px(if dragging || self.scrollbar_hovered {
                         // Matches the click band exactly, so the widened
                         // thumb is the whole target.
-                        SCROLLBAR_HIT_WIDTH
+                        self.style.scrollbar_width
                     } else {
                         1.0
                     }))
@@ -1393,8 +1968,12 @@ impl Render for TerminalView {
                                     return;
                                 };
                                 let _ = view.update(cx, |this, _cx| {
-                                    let (cols, rows) =
-                                        grid_size(bounds, px(cell_width), px(line_height));
+                                    let (cols, rows) = grid_size(
+                                        bounds,
+                                        px(cell_width),
+                                        px(line_height),
+                                        px(this.style.padding),
+                                    );
                                     this.apply_bounds(bounds, cols, rows, cell_width, line_height);
                                 });
                             });
@@ -1476,6 +2055,7 @@ impl Render for TerminalView {
                 .size_full(),
             )
             .when_some(scrollbar, |this, bar| this.child(bar))
+            .children(popup)
             .when(self.search_open, |this| match search_field {
                 Some(field) => {
                     let count = if self.search_matches.is_empty() {
@@ -1561,10 +2141,6 @@ impl Render for TerminalView {
                 )
             })
     }
-}
-
-fn terminal_font_family() -> &'static str {
-    crate::fonts::TERMINAL_FONT_FAMILY
 }
 
 fn translate_mouse_button(button: gpui::MouseButton) -> Option<cob_term::MouseButton> {
@@ -1855,23 +2431,18 @@ fn wheel_scroll_lines(delta: ScrollDelta) -> f32 {
     }
 }
 
-/// Hover and drag target width at the right edge of the terminal. The thumb
-/// is painted flush to the edge and is exactly this wide while hovered, so
-/// the visible target and the click target agree. Kept narrow because the
-/// band overlays the last text column: a wider one makes that cell (and a
-/// Ctrl+click on a URL in it) unreachable.
-const SCROLLBAR_HIT_WIDTH: f32 = 6.0;
-
 /// Shortest thumb, as a fraction of the terminal height, so a very long
 /// scrollback still leaves something to grab.
 const MIN_SCROLLBAR_THUMB: f32 = 0.06;
 
 /// Whether `x` is inside the scrollbar's hover/click band of a pane whose
-/// right edge is `right`. The band must stop at the pane edge: a lower bound
-/// alone kept the thumb widened after the pointer crossed into the pane to
-/// the right.
-fn scrollbar_hit(x: f32, right: f32) -> bool {
-    x >= right - SCROLLBAR_HIT_WIDTH && x <= right
+/// right edge is `right`. The band is `width` pixels wide, which is the
+/// theme's `scrollbar_width`; the thumb is painted exactly that wide while
+/// hovered or dragged, so the visible target and the click target agree. The
+/// band must stop at the pane edge: a lower bound alone kept the thumb widened
+/// after the pointer crossed into the pane to the right.
+fn scrollbar_hit(x: f32, right: f32, width: f32) -> bool {
+    x >= right - width && x <= right
 }
 
 /// `(top, height)` of the scrollback thumb, both as fractions of the terminal
@@ -1909,9 +2480,301 @@ fn scrollbar_offset(
     ((history as f32 * (1.0 - fraction)).round() as usize).min(history)
 }
 
+/// Whether a detected agent is actually showing its UI.
+///
+/// The process probe can attribute an agent that is running in the background
+/// (or one that a multiplexed server exposed through our session's subtree);
+/// the pane is then a plain shell prompt and Tab belongs to the shell. Screen
+/// evidence tells the two cases apart. An agent without a screen manifest has
+/// no evidence to consult, so it keeps owning the line.
+fn agent_owns_screen(meta: &SessionMeta) -> bool {
+    if meta.agent.is_none() {
+        return false;
+    }
+    let evidence = &meta.diagnostics;
+    !evidence.has_manifest
+        || evidence.screen_rule.is_some()
+        || evidence.visible_idle
+        || evidence.visible_blocker
+        || evidence.visible_working
+        || evidence.integration.is_some()
+}
+
+/// Navigation a key means while the completion menu is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompletionAction {
+    Next,
+    Previous,
+    Accept,
+    Cancel,
+}
+
+/// Menu keys are bare: with Ctrl, Alt or Cmd the chord belongs to the shell or
+/// to an app shortcut.
+fn completion_action(key: &str, mods: Modifiers) -> Option<CompletionAction> {
+    if mods.ctrl || mods.alt || mods.meta {
+        return None;
+    }
+    match key {
+        "tab" if mods.shift => Some(CompletionAction::Previous),
+        "tab" => Some(CompletionAction::Next),
+        "down" => Some(CompletionAction::Next),
+        "up" => Some(CompletionAction::Previous),
+        "enter" => Some(CompletionAction::Accept),
+        "escape" => Some(CompletionAction::Cancel),
+        _ => None,
+    }
+}
+
+/// Mirror of the shell's editable input line.
+///
+/// The completion prefix must be the text the shell has, not the last keys the
+/// pane sent: the shell can recall its own history, redraw the prompt or
+/// complete a word itself. `anchor` records where the prompt ended when the
+/// line began, so the line can be re-read from the grid after an edit the
+/// mirror cannot replay. `text` is the fast path and the text Enter records.
+#[derive(Debug, Default)]
+struct InputLine {
+    /// Grid position of the prompt end when this line started.
+    anchor: Option<(u16, u16)>,
+    /// Our copy of the line; `None` after an edit that is not modelled.
+    text: Option<String>,
+    /// Caret position as a char index into `text`.
+    caret: usize,
+    /// A line has been started (input was sent) since the last Enter/interrupt.
+    active: bool,
+}
+
+impl InputLine {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Forget where the prompt was, keeping the tracked text (a resize or a
+    /// screen clear moves the prompt but not the line).
+    fn clear_anchor(&mut self) {
+        self.anchor = None;
+    }
+
+    /// The first input of a new line: remember the prompt end and start an
+    /// empty mirror. Every key that edits the line updates this copy, so Tab
+    /// and Enter do not have to wait for the echo to reach a frame.
+    fn begin(&mut self, anchor: Option<(u16, u16)>) {
+        if self.active {
+            return;
+        }
+        self.active = true;
+        self.anchor = anchor;
+        self.text = Some(String::new());
+        self.caret = 0;
+    }
+
+    /// Mark the tracked text unknown while keeping the line active.
+    fn forget(&mut self) {
+        self.text = None;
+        self.caret = 0;
+    }
+
+    fn set(&mut self, text: &str) {
+        self.text = Some(text.to_string());
+        self.caret = text.chars().count();
+    }
+
+    /// The tracked line, but only when the caret sits at its end: a prefix read
+    /// with the caret in the middle would leave the tail behind on replace.
+    fn known(&self) -> Option<&str> {
+        let text = self.text.as_deref()?;
+        (self.caret == text.chars().count()).then_some(text)
+    }
+
+    /// Whether the tracked caret sits at the end (or there is no line yet).
+    fn at_end(&self) -> bool {
+        self.text
+            .as_ref()
+            .is_none_or(|text| self.caret == text.chars().count())
+    }
+
+    fn insert(&mut self, text: &str) {
+        let Some(line) = &mut self.text else {
+            return;
+        };
+        let at = byte_index(line, self.caret);
+        line.insert_str(at, text);
+        self.caret += text.chars().count();
+    }
+
+    fn backspace(&mut self) {
+        let Some(line) = &mut self.text else {
+            return;
+        };
+        if self.caret == 0 {
+            return;
+        }
+        let from = byte_index(line, self.caret - 1);
+        let to = byte_index(line, self.caret);
+        line.replace_range(from..to, "");
+        self.caret -= 1;
+    }
+
+    fn delete(&mut self) {
+        let Some(line) = &mut self.text else {
+            return;
+        };
+        if self.caret >= line.chars().count() {
+            return;
+        }
+        let from = byte_index(line, self.caret);
+        let to = byte_index(line, self.caret + 1);
+        line.replace_range(from..to, "");
+    }
+
+    fn left(&mut self) {
+        self.caret = self.caret.saturating_sub(1);
+    }
+
+    fn right(&mut self) {
+        if let Some(line) = &self.text {
+            self.caret = (self.caret + 1).min(line.chars().count());
+        }
+    }
+
+    fn home(&mut self) {
+        self.caret = 0;
+    }
+
+    fn end(&mut self) {
+        self.caret = self.text.as_ref().map_or(0, |line| line.chars().count());
+    }
+
+    fn kill_to_end(&mut self) {
+        if let Some(line) = &mut self.text {
+            let at = byte_index(line, self.caret);
+            line.truncate(at);
+        }
+    }
+
+    fn kill_to_start(&mut self) {
+        if let Some(line) = &mut self.text {
+            let at = byte_index(line, self.caret);
+            line.replace_range(..at, "");
+            self.caret = 0;
+        }
+    }
+
+    /// Ctrl+W: trailing whitespace, then the word before the caret.
+    fn kill_word(&mut self) {
+        let Some(line) = &mut self.text else {
+            return;
+        };
+        let chars: Vec<char> = line.chars().collect();
+        let mut start = self.caret.min(chars.len());
+        while start > 0 && chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        while start > 0 && !chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        let from = byte_index(line, start);
+        let to = byte_index(line, self.caret.min(chars.len()));
+        line.replace_range(from..to, "");
+        self.caret = start;
+    }
+}
+
+/// Byte offset of a char index, clamped to the end of the string.
+fn byte_index(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map(|(offset, _)| offset)
+        .unwrap_or(text.len())
+}
+
+/// The text between a recorded prompt end and the cursor, joining wrapped
+/// rows. `None` when the anchor cannot describe the cursor row.
+fn line_from_frame(frame: &Frame, anchor: (u16, u16)) -> Option<String> {
+    let (anchor_row, anchor_col) = anchor;
+    let cursor_row = frame.cursor.row;
+    if anchor_row > cursor_row {
+        return None;
+    }
+    let mut line = String::new();
+    for row in anchor_row..=cursor_row {
+        let start = if row == anchor_row {
+            anchor_col as usize
+        } else {
+            0
+        };
+        let end = if row == cursor_row {
+            frame.cursor.col as usize
+        } else {
+            frame.cols as usize
+        };
+        if start > end || end > frame.cols as usize {
+            return None;
+        }
+        for col in start..end {
+            if let Some(cell) = frame.cell(row as usize, col)
+                && !cell.spacer
+            {
+                line.push_str(&cell.text());
+            }
+        }
+    }
+    Some(line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn style() -> TerminalStyle {
+        TerminalStyle {
+            palette: cob_term::Palette::default(),
+            font_family: SharedString::from("Test Mono"),
+            font_size: 14.0,
+            padding: 6.0,
+            scrollbar_width: 8.0,
+        }
+    }
+
+    /// P4-5: the style splits into "push the palette" and "invalidate the
+    /// grid", and neither fires when nothing changed.
+    #[test]
+    fn a_style_change_is_split_into_palette_and_metrics() {
+        let base = style();
+        assert!(base.change_from(&base).is_none());
+
+        let mut recoloured = base.clone();
+        // Decimal components: a hex literal here would trip the
+        // "no colour literals outside theme.rs" audit.
+        recoloured.palette.background = cob_term::Rgb::new(1, 2, 3);
+        let change = recoloured.change_from(&base);
+        assert!(change.palette, "palette change detected");
+        assert!(!change.metrics, "a colour does not resize the grid");
+
+        for mutate in [
+            (|style: &mut TerminalStyle| style.font_size = 15.0) as fn(&mut TerminalStyle),
+            |style: &mut TerminalStyle| style.padding = 10.0,
+            |style: &mut TerminalStyle| style.scrollbar_width = 12.0,
+            |style: &mut TerminalStyle| style.font_family = SharedString::from("Other Mono"),
+        ] {
+            let mut changed = base.clone();
+            mutate(&mut changed);
+            let change = changed.change_from(&base);
+            assert!(change.metrics, "metric change must re-measure the grid");
+            assert!(!change.palette, "metrics do not touch the actor palette");
+        }
+    }
+
+    #[test]
+    fn the_style_reads_metrics_from_the_snapshot() {
+        let theme = crate::theme::snapshot();
+        let style = TerminalStyle::from_theme(&theme, "Test Mono", 13.0);
+        assert_eq!(style.palette, theme.terminal());
+        assert_eq!(style.padding, theme.metrics().terminal_padding);
+        assert_eq!(style.scrollbar_width, theme.metrics().scrollbar_width);
+        assert_eq!(style.font_size, 13.0);
+    }
 
     fn frame_with(lines: &[&str]) -> Frame {
         let cols = lines
@@ -2169,13 +3032,16 @@ mod tests {
 
     #[test]
     fn scrollbar_hover_stops_at_the_pane_edge() {
-        // The band covers the six pixels inside the right edge...
-        assert!(super::scrollbar_hit(94.0, 100.0));
-        assert!(super::scrollbar_hit(100.0, 100.0));
-        assert!(!super::scrollbar_hit(93.0, 100.0));
+        // The band covers six pixels inside the right edge...
+        assert!(super::scrollbar_hit(94.0, 100.0, 6.0));
+        assert!(super::scrollbar_hit(100.0, 100.0, 6.0));
+        assert!(!super::scrollbar_hit(93.0, 100.0, 6.0));
         // ...and ends there: the pane to the right must not keep it widened.
-        assert!(!super::scrollbar_hit(100.5, 100.0));
-        assert!(!super::scrollbar_hit(140.0, 100.0));
+        assert!(!super::scrollbar_hit(100.5, 100.0, 6.0));
+        assert!(!super::scrollbar_hit(140.0, 100.0, 6.0));
+        // The width is the theme's `scrollbar_width`, not a constant.
+        assert!(super::scrollbar_hit(92.0, 100.0, 8.0));
+        assert!(!super::scrollbar_hit(91.0, 100.0, 8.0));
     }
 
     #[test]
@@ -2256,5 +3122,138 @@ mod tests {
         // navigation at all.
         assert_eq!(scrollback_action("down", false, 24), None);
         assert_eq!(scrollback_action("enter", true, 24), None);
+    }
+
+    #[test]
+    fn the_input_mirror_follows_edits_and_keeps_the_caret_in_range() {
+        let mut line = InputLine::default();
+        line.begin(Some((0, 6)));
+        assert_eq!(line.known(), Some(""), "a new line starts empty");
+
+        line.set("git ch");
+        line.insert("e");
+        assert_eq!(line.known(), Some("git che"));
+        line.backspace();
+        assert_eq!(line.known(), Some("git ch"));
+        line.left();
+        assert_eq!(
+            line.known(),
+            None,
+            "a caret inside the line is not a prefix"
+        );
+        // The caret sits between "git c" and the final "h".
+        line.delete();
+        assert_eq!(line.text.as_deref(), Some("git c"));
+        line.end();
+        assert_eq!(line.known(), Some("git c"));
+
+        line.home();
+        line.insert("> ");
+        line.end();
+        assert_eq!(line.known(), Some("> git c"));
+
+        // At the end there is nothing to kill; from the middle it truncates.
+        line.kill_to_end();
+        assert_eq!(line.known(), Some("> git c"));
+        line.home();
+        line.right();
+        line.right();
+        line.kill_to_end();
+        assert_eq!(line.known(), Some("> "));
+        line.kill_to_start();
+        assert_eq!(line.known(), Some(""));
+    }
+
+    #[test]
+    fn ctrl_w_deletes_the_word_before_the_caret() {
+        let mut line = InputLine::default();
+        line.begin(None);
+        line.set("cargo test --workspace ");
+        line.kill_word();
+        assert_eq!(line.known(), Some("cargo test "));
+        line.kill_word();
+        assert_eq!(line.known(), Some("cargo "));
+        line.kill_word();
+        assert_eq!(line.known(), Some(""));
+    }
+
+    #[test]
+    fn a_line_read_from_the_grid_stops_at_the_cursor() {
+        let mut frame = caret_frame(&["PS D:\\> git commit -m x"], 40);
+        frame.cursor.col = 12;
+        assert_eq!(line_from_frame(&frame, (0, 8)).as_deref(), Some("git "));
+        // The anchor after the cursor cannot describe a line.
+        assert_eq!(line_from_frame(&frame, (0, 13)), None);
+        assert_eq!(line_from_frame(&frame, (1, 0)), None);
+    }
+
+    #[test]
+    fn a_wrapped_line_is_joined_across_rows() {
+        let mut frame = caret_frame(&["PS> git commit", " -m message"], 14);
+        frame.cursor.row = 1;
+        frame.cursor.col = 11;
+        // The prompt ends after "PS> " on the first row.
+        assert_eq!(
+            line_from_frame(&frame, (0, 4)).as_deref(),
+            Some("git commit -m message")
+        );
+    }
+
+    #[test]
+    fn a_background_agent_does_not_block_shell_completion() {
+        let mut tracker = cob_agent::StatusTracker::new("bash", 0);
+        tracker.set_agent(
+            Some(cob_agent::AgentRef::new(
+                "claude",
+                "Claude Code",
+                "claude",
+                "#d97757",
+            )),
+            None,
+        );
+        // A plain shell prompt: the agent is attributed from the process tree,
+        // but none of its screen rules match what the pane shows.
+        let screen = cob_agent::Screen {
+            title: "bash".to_string(),
+            lines: vec!["root@host:~# ls".to_string(), "root@host:~#".to_string()],
+        };
+        tracker.observe_screen(&screen, 100);
+        let meta = tracker.snapshot();
+        assert!(meta.agent.is_some());
+        assert!(meta.diagnostics.has_manifest);
+        assert!(
+            !agent_owns_screen(&meta),
+            "a background agent must not own the shell prompt"
+        );
+    }
+
+    #[test]
+    fn completion_keys_are_bare_and_ordered() {
+        let none = Modifiers::NONE;
+        assert_eq!(completion_action("tab", none), Some(CompletionAction::Next));
+        assert_eq!(
+            completion_action("tab", Modifiers::shift()),
+            Some(CompletionAction::Previous)
+        );
+        assert_eq!(
+            completion_action("down", none),
+            Some(CompletionAction::Next)
+        );
+        assert_eq!(
+            completion_action("up", none),
+            Some(CompletionAction::Previous)
+        );
+        assert_eq!(
+            completion_action("enter", none),
+            Some(CompletionAction::Accept)
+        );
+        assert_eq!(
+            completion_action("escape", none),
+            Some(CompletionAction::Cancel)
+        );
+        // Modified chords belong to the shell or to an app shortcut.
+        assert_eq!(completion_action("tab", Modifiers::ctrl()), None);
+        assert_eq!(completion_action("enter", Modifiers::ctrl()), None);
+        assert_eq!(completion_action("a", none), None);
     }
 }

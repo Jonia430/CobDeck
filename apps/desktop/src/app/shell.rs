@@ -241,7 +241,7 @@ impl CobDeckApp {
                                     div()
                                         .size(px(6.0))
                                         .rounded_full()
-                                        .bg(rgba(status_color(&self.theme, status))),
+                                        .bg(rgba(self.theme.tone(status_tone(status)))),
                                 )
                                 .child(
                                     div()

@@ -1148,6 +1148,10 @@ name = "cob-gitcmd"
 version = "0.1.0"
 
 [[package]]
+name = "cob-history"
+version = "0.1.0"
+
+[[package]]
 name = "cob-layout"
 version = "0.1.0"
 dependencies = [
@@ -1279,6 +1283,7 @@ dependencies = [
  "cob-fs",
  "cob-git",
  "cob-gitcmd",
+ "cob-history",
  "cob-layout",
  "cob-persist",
  "cob-remote",

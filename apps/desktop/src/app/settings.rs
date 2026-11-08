@@ -5,23 +5,68 @@
 
 use super::*;
 
+/// Resolve a theme's `font_family` against the text system.
+///
+/// A theme may name any installed family; when it is missing the bundled Nerd
+/// Font is used and the second element carries the requested name so the
+/// settings page can say so instead of failing silently. It is a free function
+/// because the window that resolves the startup theme does not exist yet.
+pub(super) fn resolve_theme_font(
+    theme: &theme::ThemeSnapshot,
+    cx: &gpui::App,
+) -> (SharedString, Option<SharedString>) {
+    let fallback = SharedString::from(TERMINAL_FONT_FAMILY);
+    let Some(name) = theme.font_family() else {
+        return (fallback, None);
+    };
+    let installed = cx
+        .text_system()
+        .all_font_names()
+        .iter()
+        .any(|font| font == name);
+    if installed {
+        return (SharedString::from(name.to_string()), None);
+    }
+    log::warn!(
+        "theme: font family {name:?} is not installed; falling back to {TERMINAL_FONT_FAMILY}"
+    );
+    (fallback, Some(SharedString::from(name.to_string())))
+}
+
 impl CobDeckApp {
+    /// The terminal style the current theme and settings ask for.
+    pub(super) fn terminal_style(&self) -> TerminalStyle {
+        TerminalStyle::from_theme(
+            &self.theme,
+            self.terminal_font.clone(),
+            self.settings.font_size,
+        )
+    }
+
     pub(super) fn apply_font_size(&mut self, cx: &mut Context<Self>) {
-        let size = self.settings.font_size;
+        self.apply_terminal_style(cx);
+    }
+
+    /// Push the current style to every pane, including stashed workspaces.
+    fn apply_terminal_style(&mut self, cx: &mut Context<Self>) {
+        let style = self.terminal_style();
         for pane in self.panes.values() {
-            pane.view.update(cx, |view, cx| {
-                view.font_size = size;
-                cx.notify();
-            });
+            pane.view
+                .update(cx, |view, cx| view.apply_style(style.clone(), cx));
         }
         for space in self.spaces.values() {
             for pane in space.panes.values() {
-                pane.view.update(cx, |view, cx| {
-                    view.font_size = size;
-                    cx.notify();
-                });
+                pane.view
+                    .update(cx, |view, cx| view.apply_style(style.clone(), cx));
             }
         }
+    }
+
+    /// Resolve the theme's `font_family` against the text system and apply it.
+    fn resolve_terminal_font(&mut self, cx: &Context<Self>) {
+        let (font, missing) = resolve_theme_font(&self.theme, cx);
+        self.terminal_font = font;
+        self.theme_font_missing = missing;
     }
 
     /// `editor.autoSave = onWindowChange`: save dirty buffers when the window
@@ -365,17 +410,11 @@ impl CobDeckApp {
         let changed = self.theme.revision != snapshot.revision;
         self.theme = snapshot;
         if changed {
-            let palette = self.theme.terminal();
-            for pane in self.panes.values() {
-                pane.session.set_palette(palette.clone());
-                pane.view.update(cx, |_, cx| cx.notify());
-            }
-            for space in self.spaces.values() {
-                for pane in space.panes.values() {
-                    pane.session.set_palette(palette.clone());
-                    pane.view.update(cx, |_, cx| cx.notify());
-                }
-            }
+            // Palette, font, inset and scrollbar width reach the panes
+            // together; `TerminalView::apply_style` pushes the palette to the
+            // session actor, so there is one path for a theme change.
+            self.resolve_terminal_font(cx);
+            self.apply_terminal_style(cx);
         }
         cx.notify();
     }
@@ -898,11 +937,38 @@ impl CobDeckApp {
                                     )
                                     .child(
                                         div()
-                                            .font_family(TERMINAL_FONT_FAMILY)
+                                            .font_family(self.terminal_font.clone())
                                             .text_size(px(font_size))
                                             .text_color(rgba(self.theme.text_secondary))
                                             .child(format!("Aa {}", cob_brand::NAME)),
-                                    ),
+                                    )
+                                    // The theme decides the terminal font; when
+                                    // the requested family is not installed the
+                                    // bundled one is used, and this line is the
+                                    // only place that says so.
+                                    .child({
+                                        let font_note = match &self.theme_font_missing {
+                                            Some(name) => format!(
+                                                "{} \"{name}\" — {} {}",
+                                                self.tr("theme font", "主题字体"),
+                                                self.tr("not installed, using", "未安装，已回退到"),
+                                                self.terminal_font
+                                            ),
+                                            None => format!(
+                                                "{} {}",
+                                                self.tr("font:", "字体："),
+                                                self.terminal_font
+                                            ),
+                                        };
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgba(if self.theme_font_missing.is_some() {
+                                                self.theme.warn
+                                            } else {
+                                                self.theme.muted
+                                            }))
+                                            .child(font_note)
+                                    }),
                             ),
                     )
                     .child(

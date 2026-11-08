@@ -337,8 +337,14 @@ impl CobDeckApp {
                 Ok(handle) => {
                     let handle = Arc::new(handle);
                     let search_placeholder = self.tr("search…", "搜索…");
+                    let history = self.command_history.clone();
                     let view = cx.new(|cx| {
-                        TerminalView::new(handle.clone(), search_placeholder.clone(), cx)
+                        TerminalView::new(
+                            handle.clone(),
+                            history.clone(),
+                            search_placeholder.clone(),
+                            cx,
+                        )
                     });
                     self.subscribe_terminal_meta(&view, cx);
                     panes.insert(

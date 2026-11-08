@@ -32,6 +32,7 @@ crates/cob-term  (pure)
 - `cob-persist` 只放 JSON 状态的原子写（同目录临时文件 + fsync + rename），避免各存储各写一套。
 - `cob-gitcmd` 只放 Git 命令构建与校验：同一个 `GitCommand` 渲染本地 argv 和远程 POSIX shell，路径 / 分支 / 修订在进入 shell 前校验；IO 与解析仍留在 `cob-git` / `scm.rs`。
 - `cob-search::plan` 把同一组 `SearchOptions` 编译成本地 walker 参数与远程 grep 命令，远程输出也只在 `parse_remote` / `parse_grep_lines` 中解析。
+- `cob-history` 只放 shell 命令历史模型（MRU 列表、大小写不敏感的前缀匹配、补全菜单的选中行），不依赖 GPUI/PTY；文件读写、按作用域（`history/local.json` 与 `history/<user>@<host>-<port>.json`）分文件和窗口合并由 `apps/desktop/src/command_history.rs` 负责，`TerminalView` 只维护输入行镜像和菜单状态，键仍是单一终端输入通道（不复制 grid、不重放 ANSI）。补全是否可用由终端模式（备用屏幕/鼠标上报）和“Agent 界面是否在屏幕上”（屏幕清单证据，而不是进程树里是否有 Agent 进程）决定；被禁用时首次 Tab 会在日志里给出一行原因。
 
 ## 一个会话的数据流
 
@@ -56,7 +57,7 @@ SSH task   ─►│                              │                       │
 - 会话结束发布最后一帧并发送 `SessionEvent::Exited`；`finish` 是幂等的，正常退出后再走到循环尾部也不会重复发布或被记成 killed。
 - 会话元数据（标题、任务、状态）只存一份：`SessionHandle.meta` 互斥量里的 `SessionMeta`。`SessionEvent::Meta` 只是“已变化”通知，不携带快照；UI 收到后重新读 `SessionHandle::meta()`，不会落后于事件队列。
 - 会话标题同样只有 `SessionMeta::title` 一个来源，由 `cob-agent::StatusTracker` 解析 OSC 0/2；`Frame` 与 `Terminal` 都不再保存标题副本。
-- 主题切换通过 `SessionHandle::set_palette`（即 `Command::SetPalette`）进入 actor：颜色在 `cob-term` 构建 Frame 时解析并写进 cell，UI 只画 Frame，不会自己改单元格颜色。主题是纯显示数据：内核只认 `Palette`，不得依赖 `cob-theme`；扩展方案与边界见 [THEMING.md](THEMING.md)。渲染层每个窗口持有 `CobDeckApp.theme: Arc<ThemeSnapshot>`（调色板 + 度量 + 语法色的不可变快照，带 `revision`），`apply_theme` 是唯一替换入口；组件函数接收 `&ThemeSnapshot`，因此一帧不会混用两套主题。
+- 主题切换通过 `SessionHandle::set_palette`（即 `Command::SetPalette`）进入 actor：颜色在 `cob-term` 构建 Frame 时解析并写进 cell，UI 只画 Frame，不会自己改单元格颜色。显示层把一次主题变更打包成 `TerminalStyle`（palette + font_family + font_size + padding + scrollbar_width），由 `TerminalView::apply_style` 一次性应用：它负责推 palette 给 actor 并在度量变化时让下一帧重测网格；`apply_style` 是唯一调用 `set_palette` 的地方。主题是纯显示数据：内核只认 `Palette`，不得依赖 `cob-theme`；扩展方案与边界见 [THEMING.md](THEMING.md)。渲染层每个窗口持有 `CobDeckApp.theme: Arc<ThemeSnapshot>`（调色板 + 度量 + 语法色的不可变快照，带 `revision`），`apply_theme` 是唯一替换入口；组件函数接收 `&ThemeSnapshot`，因此一帧不会混用两套主题。需要跨帧保存的装饰（FILES 行徽标、Git 状态、会话状态点）只存语义 `Tone` 或 `(tone, inherited)`，绘制时才解析成颜色，所以换主题只重绘、不重建行模型；Markdown 代码块与 diff 文本的 `[syntax]` token 同样在绘制时从快照取色。
 
 ## resize 的顺序契约
 

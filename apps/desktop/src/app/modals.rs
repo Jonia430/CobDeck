@@ -931,9 +931,10 @@ impl CobDeckApp {
             .child(
                 div()
                     .w(px(width))
-                    .rounded_lg()
+                    // Theme metric: dialogs use the large (card) radius.
+                    .rounded(px(self.theme.metrics().radius_md))
                     .bg(rgba(self.theme.panel))
-                    .border_1()
+                    .border(px(self.theme.metrics().border_width))
                     .border_color(rgba(self.theme.border_strong))
                     .p_5()
                     .flex()

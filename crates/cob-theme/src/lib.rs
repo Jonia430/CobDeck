@@ -15,8 +15,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 mod doc;
 pub use doc::{
-    LoadedThemes, SCHEMA, SyntaxColors, ThemeData, ThemeError, ThemeId, ThemeWarning, USER_PREFIX,
-    UiMetrics, builtin_data, builtins, load_all, load_dir,
+    LoadedThemes, SCHEMA, SyntaxColors, SyntaxToken, ThemeData, ThemeError, ThemeId, ThemeWarning,
+    USER_PREFIX, UiMetrics, builtin_data, builtins, load_all, load_dir,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -600,6 +600,48 @@ pub struct UiPalette {
     pub terminal: TerminalPalette,
 }
 
+/// A semantic colour role.
+///
+/// Models that outlive a frame (file rows, badges, session rows) store a tone
+/// instead of a resolved RGB value, so switching themes repaints them without
+/// rebuilding the model. `Custom` is the one escape hatch, for a colour that
+/// is data rather than theme: a user-configured file badge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tone {
+    Accent,
+    Danger,
+    Warn,
+    Info,
+    Success,
+    Muted,
+    Faint,
+    /// A colour that does not come from the theme (user data or a brand
+    /// colour). Stored as RGB because there is nothing to resolve.
+    Custom(u32),
+}
+
+impl Tone {
+    /// The RGB this tone paints with under `palette`.
+    pub fn color(self, palette: &UiPalette) -> u32 {
+        tone_color(palette, self)
+    }
+}
+
+/// Resolve a [`Tone`] against a palette. Free-function form for call sites
+/// that already hold `&UiPalette`.
+pub fn tone_color(palette: &UiPalette, tone: Tone) -> u32 {
+    match tone {
+        Tone::Accent => palette.accent,
+        Tone::Danger => palette.danger,
+        Tone::Warn => palette.warn,
+        Tone::Info => palette.info,
+        Tone::Success => palette.success_text,
+        Tone::Muted => palette.muted,
+        Tone::Faint => palette.faint,
+        Tone::Custom(rgb) => rgb,
+    }
+}
+
 /// Blend two colors, `t == 0` keeping `a` and `t == 1` returning `b`.
 pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     let t = t.clamp(0.0, 1.0);
@@ -614,6 +656,37 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tones_resolve_from_the_palette_and_pass_custom_through() {
+        let palette = spec(Theme::CobDeck).palette();
+        assert_eq!(Tone::Accent.color(&palette), palette.accent);
+        assert_eq!(Tone::Danger.color(&palette), palette.danger);
+        assert_eq!(Tone::Warn.color(&palette), palette.warn);
+        assert_eq!(Tone::Info.color(&palette), palette.info);
+        assert_eq!(Tone::Success.color(&palette), palette.success_text);
+        assert_eq!(Tone::Muted.color(&palette), palette.muted);
+        assert_eq!(Tone::Faint.color(&palette), palette.faint);
+        assert_eq!(tone_color(&palette, Tone::Custom(0x123456)), 0x123456);
+    }
+
+    #[test]
+    fn omitted_syntax_colours_are_derived_from_the_palette() {
+        // No built-in theme writes a `[syntax]` section, so every built-in gets
+        // the derived defaults: a token always has a colour to paint with.
+        for data in builtins().themes {
+            let palette = &data.palette;
+            assert_eq!(data.syntax.keyword, palette.accent, "{}", data.name);
+            assert_eq!(data.syntax.comment, palette.muted, "{}", data.name);
+            assert_eq!(data.syntax.invalid, palette.danger, "{}", data.name);
+            assert_eq!(
+                data.syntax.string,
+                rgb_u32(palette.terminal.ansi[2]),
+                "{}",
+                data.name
+            );
+        }
+    }
 
     #[test]
     fn every_builtin_theme_resolves_to_itself() {

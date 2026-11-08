@@ -139,16 +139,24 @@ background = "#0b0e14"         # 省略则等于 foundation.bg
 foreground = "#d7dde7"         # 省略则等于 foundation.text
 
 [metrics]
-radius_sm = 4.0
-radius_md = 6.0
-terminal_padding = 6.0
-scrollbar_width = 8.0
+radius_sm = 4.0                # 控件（按钮、输入框）
+radius_md = 6.0                # 卡片、对话框、弹出菜单
+border_width = 1.0             # 描边宽度
+terminal_padding = 6.0         # 终端首个单元格到面板边的内缩
+scrollbar_width = 8.0          # 滚动条悬停/拖动宽度与命中带
 
-[syntax]                       # 预留：本期只用于 Markdown 代码块与 diff 文本
-keyword = "#bb9af7"
-string = "#8bd49c"
-comment = "#5c6773"
+[syntax]                       # 只用于 Markdown 代码块与 diff 文本
+keyword = "#bb9af7"            # 省略取 semantic.accent
+string = "#8bd49c"             # 省略取 ANSI 2（green）
+comment = "#5c6773"            # 省略取 foundation.muted
+number = "#f2c14e"             # 省略取 ANSI 3（yellow）
+function = "#7aa2f7"           # 省略取 ANSI 4（blue）
+type = "#7dcfff"               # 省略取 ANSI 6（cyan）
+constant = "#bb9af7"           # 省略取 ANSI 5（magenta）
+invalid = "#ff6b81"            # 省略取 semantic.danger
 ```
+
+`syntax` 的每个 token 都**必有一个解析后的颜色**：省略的 token 由调色板派生（见上表），解析层不保留 `None`。这样 Markdown 预览与 diff 文本永远有颜色可画，用户只想改一个 token 时也只写那一行。
 
 ### 4.3 校验规则
 
@@ -181,28 +189,29 @@ comment = "#5c6773"
 
 | 现在 | 改为 |
 |---|---|
-| `FileBadge { color: u32 }` [app.rs:978](../apps/desktop/src/app.rs:978) | `FileBadge { tone: Tone }`，`Tone::Custom(u32)` 仅承载 `settings.explorer.badges[].color` 这类用户数据 |
-| `git_label_color(label) -> u32` [app.rs:2558](../apps/desktop/src/app.rs:2558) | 纯函数 `git_tone(label) -> Tone`；颜色在 paint 时用 `tone_color(&palette, tone)` 解析 |
+| `FileBadge { color: u32 }` [app.rs:978](../apps/desktop/src/app.rs:978) | `FileBadge { tone: Tone, inherited: bool }`，`Tone::Custom(u32)` 仅承载 `settings.explorer.badges[].color` 这类用户数据 |
+| `git_label_color(label) -> u32` [app.rs:2558](../apps/desktop/src/app.rs:2558) | 纯函数 `git_tone(label) -> Tone`；颜色在 paint 时用 `theme.tone(tone)` 解析 |
 | `git_badge` 里的 `blend(…, theme::panel(), 0.35)` [files.rs:2435](../apps/desktop/src/app/files.rs:2435) | 模型只存 `(tone, inherited: bool)`，混合在 paint 时做 |
-| `FileRowsKey.theme: Theme` [app.rs:1007](../apps/desktop/src/app.rs:1007) | `theme_revision: u64`，主题切换**不**使行模型失效 |
-| `status_color(status)` [app.rs:2504](../apps/desktop/src/app.rs:2504) | 保留为 `Tone` 映射，paint 时解析 |
+| `FileRowsKey.theme: Theme` [app.rs:1007](../apps/desktop/src/app.rs:1007) | 键里**不再有**主题：行模型只存 tone，主题切换只重绘不重建 |
+| `status_color(status)` [app.rs:2504](../apps/desktop/src/app.rs:2504) | `status_tone(status) -> Tone`，paint 时解析 |
 
-`agent_tag: Option<(String, u32)>`（Agent 品牌色）与 `explorer.badges[].color`（用户配置色）是**允许的例外**：前者来自 `cob-agent` 目录而非主题，后者是用户数据；在本文档与代码注释里标注。
+`agent_tag: Option<(String, u32)>`（Agent 品牌色）与 `explorer.badges[].color`（用户配置色）是**允许的例外**：前者来自 `cob-agent` 目录而非主题，后者是用户数据；在本文档与代码注释里标注。用户配置色进入 `FileBadge` 时包成 `Tone::Custom(rgb)`，模型里同样不出现裸 u32 字段。
 
-审计范围：所有 `RefCell<Option<…>>` / revision 缓存（`FileRowsKey`、`SearchRowsCache`、`DiffListRow`、`PreviewCache`、`shaped_lines`）都要确认缓存键不含颜色；含颜色的键统一改为 `theme_revision`。
+审计范围：所有 `RefCell<Option<…>>` / revision 缓存（`FileRowsKey`、`SearchRowsCache`、`DiffListRow`、`PreviewCache`、`shaped_lines`）都要确认缓存键不含颜色；含颜色的键统一改为 `theme_revision`。2026-11-08 实测结论：除 `ui/text_field.rs` 的 `LineCacheKey.color`（该次 shaping 的真实绘制色，随聚焦状态而非仅主题变化）外，其余键都不含颜色，见 P3-4。
 
 ### 5.3 终端样式（P4）
 
 - 保持内核接口不变：**actor 只接收 `Palette`**（`Command::SetPalette`）。
-- 显示层新增 `TerminalStyle { palette, font_family, font_size, padding, cursor }`，由 `TerminalView::apply_style` 一次性应用：更新自身度量 + 向 `SessionHandle` 推 palette。一个快照驱动两边，避免“文字变色、光标还是旧色”的中间帧。
+- 显示层新增 `TerminalStyle { palette, font_family, font_size, padding, scrollbar_width }`，由 `TerminalView::apply_style` 一次性应用：`palette` 变了才推给 `SessionHandle`，字体/字号/内缩/滚动条变了才让缓存失效并重测网格。光标色本来就在 `Palette` 里，所以“文字变色、光标还是旧色”的中间帧不存在。
 - 优先级：`settings.font_size`（显式用户选择）> 主题 `font_size`（若将来加入）> 内置默认。现有设置页字号仍是唯一字号入口。
+- 主题的 `font_family` 由应用解析（要查 text system），`TerminalStyle` 只接收解析后的 family；未安装时的回退与提示只在设置页出现一次。
 
 ### 5.4 度量与命中测试的硬约束
 
 编辑行高 18px、搜索/SCM 行高 22px、终端 cell 尺寸都参与**点击/滚动命中计算**，目前分散在各处。任何进主题的度量必须满足：
 
 1. **单一来源**：绘制与命中测试读同一个值（终端已有 `metrics()`，[terminal_view.rs:610](../apps/desktop/src/ui/terminal_view.rs:610) 与 [terminal.rs:53](../apps/desktop/src/ui/terminal.rs:53) 共用 `grid_size`）。
-2. **缓存键包含度量修订号**：`uniform_list` 的 item height 与行索引缓存必须随 `metrics.revision` 失效。
+2. **缓存键包含度量修订号**：目前唯一依赖度量的缓存是终端的 `last_size` / `painted_bounds`，由 `apply_style` 在度量变化时失效；`uniform_list` 的行高由 GPUI 量第一个 item 得出、行索引没有缓存，等 P5 引入主题化行高时再补修订号。
 3. P4 只开放安全子集（圆角、内边距、滚动条宽度、终端 padding、字体族）；**行高由 P5 的 kit 统一来源，把行高/密度做成主题可调项留到 P6**，且必须先完成第 1 条。
 
 ### 5.5 组件基座（kit）与交互一致性（P5）
@@ -326,22 +335,22 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 ### P3 模型去色与语法 token（2 天）
 
-- [ ] **P3-1** `Tone` 枚举 + `tone_color(&Palette, Tone) -> u32`；`Tone::Custom(u32)` 只给用户数据用。
-- [ ] **P3-2** `FileBadge.color` → `FileBadge.tone`；`FileRowsKey.theme` → `theme_revision`；`build_file_rows` 不再调用 `theme::`。
-- [ ] **P3-3** `git_label_color` → `git_tone`；目录聚合的 `blend` 移到 paint。
-- [ ] **P3-4** 审计所有带 revision 的缓存，确认键里没有颜色；含颜色的改为 `theme_revision`。
-- [ ] **P3-5** `[syntax]` token 接入 Markdown 代码块与 diff 文本；`markdown.rs` 的颜色全部走快照。
-- [ ] **P3-6** 单测 `changing_theme_does_not_rebuild_file_rows`：同一 FILES 状态，改 `theme_revision` 后行模型内容相等（仅绘制不同）。
+- [x] **P3-1** `Tone` 枚举 + `tone_color(&UiPalette, Tone) -> u32` 落在 `cob-theme`（显示数据，无 gpui），`ThemeSnapshot::tone(tone)` 是渲染层入口；`Tone::Custom(u32)` 只给用户数据与 Agent 品牌色。2026-11-08 完成，`cob-theme` 单测覆盖每个 tone 与 Custom 直通。
+- [x] **P3-2** `FileBadge { label, tone, inherited, tooltip }`：行模型只存 tone 与“是否目录聚合”，颜色在 paint 时解析。`FileRowsKey` 的 `theme` 字段**整条删除**而不是换成 `theme_revision`——`build_file_rows` 已经一个 `self.theme` 都不读，键里再放主题只会让切换主题白白重建行模型（`grep self.theme files.rs` 在 `build_file_rows`/`git_badge` 区间为空）。2026-11-08 完成。
+- [x] **P3-3** `git_label_color(theme, label)` → 纯函数 `git_tone(label) -> Tone`；`status_color` → `status_tone`；目录聚合的 `blend(color, panel, 0.35)` 移到 FILES 行 paint 处，`inherited: true` 记录“继承来的状态”。2026-11-08 完成。
+- [x] **P3-4** 缓存键审计（2026-11-08）：`FileRowsKey`（无颜色）、`SearchRowsCache`（`view_revision`）、`DiffView.rows_revision`、`PreviewCache`（tab/version/length）、`editor_lines_cache` 都不含颜色。唯一带颜色的是 `ui/text_field.rs` 的 `LineCacheKey.color`：它是该次 shaping 实际使用的绘制色（空输入且失焦时取 `faint`，否则 `text`），既随主题变化也会因聚焦状态变化，所以保留原始值比换成 `theme_revision` 更准确；主题切换会让它自然失配。
+- [x] **P3-5** `[syntax]` 接入（2026-11-08）：`cob-theme` 解析时把省略的 token 从 accent/ANSI 派生（不再保留 `None`）；新增 `apps/desktop/src/syntax.rs`（不是 parser：注释/字符串/数字/关键字/常量/调用/类型，按 `Lang` 家族区分注释符与关键字），Markdown fenced code 按 info string、diff 按文件扩展名决定是否着色。Markdown 与 diff 的颜色全部来自快照；行内 diff 的 changed-span 背景与 token 颜色互不覆盖（`styled_piece` 先按 span 切片再套背景）。
+- [x] **P3-6** 单测 `a_theme_switch_does_not_invalidate_the_file_rows_model`（`app/files.rs`）：同一 FILES 输入构造的 `FileRowsKey` 在换主题后相等，并断言两个主题确实把同一 tone 解成不同颜色。2026-11-08 通过。
 
 **验收**：切换主题后 FILES/GIT 徽标颜色正确且不触发模型重建；diff 新增/删除底色随主题变化。
 
 ### P4 皮肤：字体与安全度量（2–3 天）
 
-- [ ] **P4-1** `UiMetrics` 进快照（`radius_sm/md`、`border_width`、`terminal_padding`、`scrollbar_width`），先在按钮/卡片/终端三处试点。
-- [ ] **P4-2** `TerminalStyle` + `TerminalView::apply_style`；内核仍只收 `Palette`。
-- [ ] **P4-3** 度量单一来源：编辑/搜索/SCM 行高抽常量并让命中测试引用；`uniform_list` item height 与行索引缓存加 `metrics.revision`。
-- [ ] **P4-4** 字体：主题可指定 `font_family`，未注册则告警并回退内置 Nerd Font（提示见设置页）。
-- [ ] **P4-5** 单测：`apply_style` 后 grid 重算正确（沿用 reflow 断言“每个 token 恰好出现一次”）；度量变化使缓存失效。
+- [x] **P4-1** `UiMetrics` 进快照并在三处试点（2026-11-08）：`radius_sm` → `seg_button`/`stepper_button`，`radius_md` → 确认对话框卡片与终端补全菜单，`border_width` → 这两处描边，`terminal_padding`/`scrollbar_width` → 终端（`grid_size` 扣掉两侧内缩，滚动条命中带与悬停宽度取主题值）。`UiMetrics` 现有五项齐全，`cob-theme` 单测 `a_theme_can_tune_every_layout_metric` 覆盖 TOML 覆盖。
+- [x] **P4-2** `TerminalStyle { palette, font_family, font_size, padding, scrollbar_width }` + `TerminalView::apply_style`（2026-11-08）。`apply_style` 是唯一调用 `SessionHandle::set_palette` 的地方：调色板变化才推 actor；度量（字体/字号/内缩/滚动条）变化会清掉 `painted_bounds` 并把 `last_size` 归零，下一帧必然重新测网格并发 resize。内核仍然只收 `Palette`。
+- [x] **P4-3** 行高单一来源（2026-11-08）：`LIST_ROW_HEIGHT = 24`（FILES/GIT）、`SEARCH_ROW_HEIGHT = 22`、`EDITOR_LINE_HEIGHT = 18`（编辑器、diff 行与 gap 条），声明在 [app.rs](../apps/desktop/src/app.rs) 顶部并替换了各模块的字面量；编辑器的命中测试（`editor_line_column`）本来就与 `EDITOR_LINE_HEIGHT` 共用同一常量。`uniform_list` 的行高由 GPUI 量第一个 item 得出、行索引不缓存，所以没有可加 `metrics.revision` 的键；真正依赖度量的缓存是终端的 `last_size`/`painted_bounds`，由 `apply_style` 失效（见 P4-2）。行高本身仍不可主题化，留给 P5 的 kit。
+- [x] **P4-4** 主题字体（2026-11-08）：`resolve_theme_font` 用 `text_system().all_font_names()` 解析 `theme.font_family`；已安装就用作终端字体，未安装则 `log::warn!` 并回退内置 Nerd Font。解析发生在窗口构造时（启动主题）和 `install_theme`（换主题）两处；设置页字号下方显示当前字体，回退时显示“主题字体 "X" 未安装，已回退到 …”的 warn 色提示。
+- [x] **P4-5** 单测（2026-11-08）：`grid_size_reserves_the_theme_padding`（内缩改变列/行数，极端内缩仍保 2×1）、`a_style_change_is_split_into_palette_and_metrics`（换色只推 palette、换字体/字号/内缩/滚动条只重测网格、无变化返回 false）、`the_style_reads_metrics_from_the_snapshot`。reflow 断言（“每个 token 恰好出现一次”）在 `cob-term` 中仍然通过。
 
 **验收**：改圆角/内边距只影响外观；改字号后终端不串行、点击命中不偏移；帧预算不回归。
 

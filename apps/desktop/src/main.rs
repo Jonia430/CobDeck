@@ -2,6 +2,7 @@
 
 mod app;
 mod clipboard;
+mod command_history;
 mod find;
 mod fonts;
 mod fs_service;
@@ -10,6 +11,7 @@ mod markdown;
 mod runtime;
 mod starship;
 mod storage;
+mod syntax;
 mod theme;
 mod ui;
 

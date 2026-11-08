@@ -98,6 +98,7 @@ impl<'de> Deserialize<'de> for ThemeId {
 pub struct UiMetrics {
     pub radius_sm: f32,
     pub radius_md: f32,
+    pub border_width: f32,
     pub terminal_padding: f32,
     pub scrollbar_width: f32,
 }
@@ -107,24 +108,59 @@ impl Default for UiMetrics {
         Self {
             radius_sm: 4.0,
             radius_md: 6.0,
+            border_width: 1.0,
             terminal_padding: 6.0,
             scrollbar_width: 8.0,
         }
     }
 }
 
+/// The token classes a theme can colour. The render layer's scanner labels a
+/// piece of code with one of these and looks the colour up in
+/// [`SyntaxColors`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SyntaxToken {
+    Keyword,
+    String,
+    Comment,
+    Number,
+    Function,
+    Type,
+    Constant,
+    Invalid,
+}
+
 /// Syntax colours are reserved for Markdown code blocks and diff text; the
 /// editor itself has no syntax highlighting yet.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+///
+/// Every field is resolved: a theme that omits `[syntax]` still gets a usable
+/// set derived from its accent and ANSI palette, so a token is never "no
+/// colour".
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SyntaxColors {
-    pub keyword: Option<u32>,
-    pub string: Option<u32>,
-    pub comment: Option<u32>,
-    pub number: Option<u32>,
-    pub function: Option<u32>,
-    pub ty: Option<u32>,
-    pub constant: Option<u32>,
-    pub invalid: Option<u32>,
+    pub keyword: u32,
+    pub string: u32,
+    pub comment: u32,
+    pub number: u32,
+    pub function: u32,
+    pub ty: u32,
+    pub constant: u32,
+    pub invalid: u32,
+}
+
+impl SyntaxColors {
+    pub fn get(&self, token: SyntaxToken) -> u32 {
+        match token {
+            SyntaxToken::Keyword => self.keyword,
+            SyntaxToken::String => self.string,
+            SyntaxToken::Comment => self.comment,
+            SyntaxToken::Number => self.number,
+            SyntaxToken::Function => self.function,
+            SyntaxToken::Type => self.ty,
+            SyntaxToken::Constant => self.constant,
+            SyntaxToken::Invalid => self.invalid,
+        }
+    }
 }
 
 /// A fully resolved theme: every colour and metric a renderer needs.
@@ -297,6 +333,7 @@ struct TerminalDoc {
 struct MetricsDoc {
     radius_sm: Option<f32>,
     radius_md: Option<f32>,
+    border_width: Option<f32>,
     terminal_padding: Option<f32>,
     scrollbar_width: Option<f32>,
 }
@@ -385,6 +422,7 @@ const TERMINAL_KEYS: &[&str] = &["ansi", "cursor", "background", "foreground"];
 const METRICS_KEYS: &[&str] = &[
     "radius_sm",
     "radius_md",
+    "border_width",
     "terminal_padding",
     "scrollbar_width",
 ];
@@ -853,6 +891,9 @@ fn resolve_doc(id: &ThemeId, doc: &ThemeDoc) -> Result<ThemeData, String> {
     if let Some(value) = doc.metrics.radius_md {
         metrics.radius_md = value;
     }
+    if let Some(value) = doc.metrics.border_width {
+        metrics.border_width = value;
+    }
     if let Some(value) = doc.metrics.terminal_padding {
         metrics.terminal_padding = value;
     }
@@ -860,15 +901,22 @@ fn resolve_doc(id: &ThemeId, doc: &ThemeDoc) -> Result<ThemeData, String> {
         metrics.scrollbar_width = value;
     }
 
+    // Syntax colours are optional per theme; an omitted token is derived from
+    // the palette (accent for keywords, ANSI for the rest) so the Markdown
+    // preview and the diff view always have something to paint with.
+    let hex = |color: Rgb| ((color.r as u32) << 16) | ((color.g as u32) << 8) | color.b as u32;
+    let ansi = |index: usize| hex(palette.terminal.ansi[index]);
     let syntax = SyntaxColors {
-        keyword: optional_colour(&doc.syntax.keyword, "syntax.keyword")?,
-        string: optional_colour(&doc.syntax.string, "syntax.string")?,
-        comment: optional_colour(&doc.syntax.comment, "syntax.comment")?,
-        number: optional_colour(&doc.syntax.number, "syntax.number")?,
-        function: optional_colour(&doc.syntax.function, "syntax.function")?,
-        ty: optional_colour(&doc.syntax.ty, "syntax.type")?,
-        constant: optional_colour(&doc.syntax.constant, "syntax.constant")?,
-        invalid: optional_colour(&doc.syntax.invalid, "syntax.invalid")?,
+        keyword: optional_colour(&doc.syntax.keyword, "syntax.keyword")?.unwrap_or(palette.accent),
+        string: optional_colour(&doc.syntax.string, "syntax.string")?.unwrap_or_else(|| ansi(2)),
+        comment: optional_colour(&doc.syntax.comment, "syntax.comment")?.unwrap_or(palette.muted),
+        number: optional_colour(&doc.syntax.number, "syntax.number")?.unwrap_or_else(|| ansi(3)),
+        function: optional_colour(&doc.syntax.function, "syntax.function")?
+            .unwrap_or_else(|| ansi(4)),
+        ty: optional_colour(&doc.syntax.ty, "syntax.type")?.unwrap_or_else(|| ansi(6)),
+        constant: optional_colour(&doc.syntax.constant, "syntax.constant")?
+            .unwrap_or_else(|| ansi(5)),
+        invalid: optional_colour(&doc.syntax.invalid, "syntax.invalid")?.unwrap_or(palette.danger),
     };
 
     Ok(ThemeData {
@@ -1053,6 +1101,52 @@ info = "#7aa2f7"
         assert_eq!(theme.palette.accent, 0x7ad7ff);
         assert_eq!(theme.palette.terminal.ansi.len(), 16);
         assert_eq!(theme.metrics, UiMetrics::default());
+    }
+
+    #[test]
+    fn a_theme_can_tune_every_layout_metric() {
+        let source = r##"
+schema = 1
+
+[meta]
+name = "Dense"
+scheme = "dark"
+
+[foundation]
+bg = "#0b0e14"
+panel = "#11151c"
+panel_alt = "#0e1218"
+surface = "#161c25"
+border = "#1f2733"
+text = "#d7dde7"
+muted = "#8a94a6"
+
+[semantic]
+accent = "#7ad7ff"
+danger = "#ff6b81"
+warn = "#f2c14e"
+info = "#7aa2f7"
+
+[metrics]
+radius_sm = 2.0
+radius_md = 3.0
+border_width = 2.0
+terminal_padding = 0.0
+scrollbar_width = 12.0
+"##;
+        let (theme, warnings) =
+            parse_and_resolve(&ThemeId::user("dense"), source, "dense.toml").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            theme.metrics,
+            UiMetrics {
+                radius_sm: 2.0,
+                radius_md: 3.0,
+                border_width: 2.0,
+                terminal_padding: 0.0,
+                scrollbar_width: 12.0,
+            }
+        );
     }
 
     #[test]

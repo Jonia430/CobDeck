@@ -15,6 +15,7 @@ use gpui::{
 };
 
 use crate::fonts::TERMINAL_FONT_FAMILY;
+use crate::syntax::Lang;
 
 /// Previewing a huge file would stall the frame; the text editor truncates at
 /// 5 MB, this keeps the renderer well below that.
@@ -36,7 +37,12 @@ pub enum Block {
         start: usize,
         items: Vec<ListItem>,
     },
-    Code(Vec<String>),
+    Code {
+        /// The fence's info string (`rust` in ```` ```rust ````), when the
+        /// scanner recognises it.
+        lang: Option<Lang>,
+        lines: Vec<String>,
+    },
     Rule,
     Table {
         header: Vec<String>,
@@ -163,7 +169,7 @@ fn render_block(
             start,
             items,
         } => list(theme, *ordered, *start, items, link_id),
-        Block::Code(lines) => code(theme, lines),
+        Block::Code { lang, lines } => code(theme, *lang, lines),
         Block::Rule => div()
             .h(px(1.0))
             .w_full()
@@ -293,20 +299,10 @@ fn list(
         .into_any_element()
 }
 
-fn code(theme: &crate::theme::ThemeSnapshot, lines: &[String]) -> AnyElement {
+fn code(theme: &crate::theme::ThemeSnapshot, lang: Option<Lang>, lines: &[String]) -> AnyElement {
     let mut children = Vec::with_capacity(lines.len());
     for line in lines {
-        children.push(
-            div()
-                .text_xs()
-                .text_color(rgba(theme.text_secondary))
-                .child(if line.is_empty() {
-                    " ".to_string()
-                } else {
-                    line.clone()
-                })
-                .into_any_element(),
-        );
+        children.push(code_line(theme, lang, line));
     }
     div()
         .p_2()
@@ -318,6 +314,37 @@ fn code(theme: &crate::theme::ThemeSnapshot, lines: &[String]) -> AnyElement {
         .flex()
         .flex_col()
         .children(children)
+        .into_any_element()
+}
+
+/// One line of a fenced block, coloured with the theme's `[syntax]` tokens
+/// when the fence named a language the scanner knows. An unknown or missing
+/// language renders in the plain code colour, which is also what a line full
+/// of prose will look like.
+fn code_line(theme: &crate::theme::ThemeSnapshot, lang: Option<Lang>, line: &str) -> AnyElement {
+    let mut text = StyledText::new(if line.is_empty() {
+        " ".to_string()
+    } else {
+        line.to_string()
+    });
+    if let Some(lang) = lang {
+        let syntax = theme.syntax();
+        text = text.with_highlights(crate::syntax::scan_line(line, lang).into_iter().map(
+            |(range, token)| {
+                (
+                    range,
+                    HighlightStyle {
+                        color: Some(rgba(syntax.get(token))),
+                        ..Default::default()
+                    },
+                )
+            },
+        ));
+    }
+    div()
+        .text_xs()
+        .text_color(rgba(theme.text_secondary))
+        .child(text)
         .into_any_element()
 }
 
@@ -478,6 +505,7 @@ pub fn parse(markdown: &str) -> Vec<Block> {
         }
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             let fence = &trimmed[..3];
+            let lang = Lang::from_hint(&trimmed[3..]);
             let mut code = Vec::new();
             index += 1;
             while index < lines.len() && !lines[index].trim_start().starts_with(fence) {
@@ -485,7 +513,7 @@ pub fn parse(markdown: &str) -> Vec<Block> {
                 index += 1;
             }
             index += 1; // closing fence (or end of file)
-            blocks.push(Block::Code(code));
+            blocks.push(Block::Code { lang, lines: code });
             continue;
         }
         if let Some((level, text)) = atx_heading(trimmed) {
@@ -909,11 +937,14 @@ mod tests {
         let blocks = parse("```rust\nlet x = 1;\n\n// done\n```\nafter\n");
         assert_eq!(
             blocks[0],
-            Block::Code(vec![
-                "let x = 1;".to_string(),
-                String::new(),
-                "// done".to_string()
-            ])
+            Block::Code {
+                lang: Some(Lang::Rust),
+                lines: vec![
+                    "let x = 1;".to_string(),
+                    String::new(),
+                    "// done".to_string()
+                ]
+            }
         );
         assert_eq!(paragraph_text(&blocks[1]), "after");
     }

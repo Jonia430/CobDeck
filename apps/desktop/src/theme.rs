@@ -1,11 +1,12 @@
 //! Built-in color themes and the process-wide active palette.
 //!
 //! The theme data itself lives in `cob-theme` (display data, no `gpui`); this
-//! module is the render-side adapter: it keeps the active palette for the
+//! module is the render-side adapter: it keeps the active snapshot for the
 //! process and turns RGB values into GPUI colours. Every painted colour in the
-//! application goes through the accessors below, so a theme switch repaints
-//! the whole shell — panels, editor, dialogs and the terminal ANSI palette —
-//! without restarting anything.
+//! application comes from a [`ThemeSnapshot`], so a theme switch repaints the
+//! whole shell — panels, editor, dialogs and the terminal ANSI palette —
+//! without restarting anything. Models that outlive a frame hold a
+//! [`cob_theme::Tone`] and resolve it here at paint time.
 
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,9 @@ use std::sync::{Arc, LazyLock, RwLock};
 use cob_term::Palette as TerminalPalette;
 use gpui::Rgba;
 
-pub use cob_theme::{Scheme, ThemeId, UiPalette, mix};
+pub use cob_theme::{
+    Scheme, SyntaxColors, SyntaxToken, ThemeId, Tone, UiMetrics, UiPalette, mix, tone_color,
+};
 
 /// One immutable application of a theme: everything a paint needs, taken
 /// together. Render code reads it instead of the process-wide accessors, so a
@@ -41,6 +44,28 @@ impl ThemeSnapshot {
     /// The ANSI palette the terminal actor resolves cells with.
     pub fn terminal(&self) -> TerminalPalette {
         self.data.palette.terminal.clone()
+    }
+
+    /// The RGB a semantic [`Tone`] paints with in this snapshot.
+    pub fn tone(&self, tone: Tone) -> u32 {
+        tone_color(&self.data.palette, tone)
+    }
+
+    /// The resolved syntax colours (Markdown code blocks, diff text).
+    pub fn syntax(&self) -> &SyntaxColors {
+        &self.data.syntax
+    }
+
+    /// Radii, paddings and scrollbar width. Read together with the palette so
+    /// a frame never mixes metrics from two themes.
+    pub fn metrics(&self) -> &UiMetrics {
+        &self.data.metrics
+    }
+
+    /// The font family the theme asks for, if any. The app resolves it against
+    /// the text system and falls back to the bundled Nerd Font.
+    pub fn font_family(&self) -> Option<&str> {
+        self.data.font_family.as_deref()
     }
 
     /// The modal scrim: the window background at 80% opacity.

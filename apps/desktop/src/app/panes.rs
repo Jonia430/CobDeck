@@ -309,12 +309,13 @@ impl CobDeckApp {
         let title = self.unique_title(handle.label());
         let kind = handle.kind();
         let search_placeholder = self.tr("search…", "搜索…");
-        let view = cx.new(|cx| TerminalView::new(handle.clone(), search_placeholder, cx));
+        let history = self.command_history.clone();
+        let view =
+            cx.new(|cx| TerminalView::new(handle.clone(), history.clone(), search_placeholder, cx));
         self.subscribe_terminal_meta(&view, cx);
-        let font_size = self.settings.font_size;
+        let style = self.terminal_style();
         view.update(cx, |view, cx| {
-            view.font_size = font_size;
-            cx.notify();
+            view.apply_style(style, cx);
         });
         let pane_id = self.next_id("p");
         self.panes.insert(

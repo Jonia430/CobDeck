@@ -479,6 +479,41 @@ impl CobDeckApp {
         pane.session.write(format!("cd -- {}\r", shq(dir)));
     }
 
+    /// Import the host's own shell history once per window, so Tab completes
+    /// from the commands the user ran on that server before this feature
+    /// existed (or before CobDeck was open). Text typed in this pane is
+    /// recorded separately when Enter submits it.
+    fn import_remote_history(&mut self, control: &SshControl) {
+        if std::mem::replace(&mut self.remote_history_imported, true) {
+            return;
+        }
+        let control = control.clone();
+        let store = self.command_history.clone();
+        runtime::runtime().spawn(async move {
+            let script = "sh -c 'for f in \"$HOME/.bash_history\" \"$HOME/.zsh_history\" \
+                 \"$HOME/.local/share/fish/fish_history\"; do \
+                 if [ -r \"$f\" ]; then tail -n 2000 \"$f\" 2>/dev/null || cat \"$f\"; fi; \
+                 done'";
+            let Ok(output) = control
+                .exec(script, Duration::from_secs(6), 512 * 1024)
+                .await
+            else {
+                return;
+            };
+            if output.timed_out || output.rejected || output.stdout.is_empty() {
+                return;
+            }
+            let mut commands = crate::command_history::parse_history(&output.stdout_text());
+            // The history file is oldest-first; the store is most-recent first.
+            commands.reverse();
+            log::debug!(
+                "command history: imported {} remote commands",
+                commands.len()
+            );
+            store.import_older(commands);
+        });
+    }
+
     fn build_remote_pane(
         &mut self,
         pane_id: String,
@@ -504,13 +539,22 @@ impl CobDeckApp {
         handle.set_palette(self.theme.terminal());
         let title = self.unique_title(handle.label());
         let kind = handle.kind();
+        // Seed completion from the commands the user already ran on this host.
+        self.import_remote_history(&control);
         let search_placeholder = self.tr("search…", "搜索…");
-        let view = cx.new(|cx| TerminalView::new(handle.clone(), search_placeholder.clone(), cx));
+        let history = self.command_history.clone();
+        let view = cx.new(|cx| {
+            TerminalView::new(
+                handle.clone(),
+                history.clone(),
+                search_placeholder.clone(),
+                cx,
+            )
+        });
         self.subscribe_terminal_meta(&view, cx);
-        let font_size = self.settings.font_size;
+        let style = self.terminal_style();
         view.update(cx, |view, cx| {
-            view.font_size = font_size;
-            cx.notify();
+            view.apply_style(style, cx);
         });
         let registry = resolve_registry(&self.settings.agents, &self.settings.disabled_agents);
         Self::spawn_remote_agent_watch(handle.clone(), control.clone(), registry);

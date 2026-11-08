@@ -1783,14 +1783,10 @@ impl CobDeckApp {
             .gap_2()
             .border_b_1()
             .border_color(rgba(self.theme.border))
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .text_sm()
-                    .text_color(rgba(self.theme.text))
-                    .child(file.path.clone()),
-            )
+            // The tab already names the file, so the header only keeps the
+            // metadata and actions. The flexible slot still pushes them to
+            // the right edge.
+            .child(div().flex_1())
             .child(
                 div()
                     .text_xs()

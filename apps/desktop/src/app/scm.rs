@@ -62,7 +62,7 @@ impl CobDeckApp {
                 open,
             } => self.git_section_header(*kind, *count, *empty, *open, cx),
             GitPanelRow::Empty => div()
-                .h(px(24.0))
+                .h(px(LIST_ROW_HEIGHT))
                 .px_3()
                 .flex()
                 .items_center()
@@ -118,7 +118,7 @@ impl CobDeckApp {
         let id = kind.id();
         div()
             .id(SharedString::from(format!("git-section-{id}")))
-            .h(px(24.0))
+            .h(px(LIST_ROW_HEIGHT))
             .px_2()
             .flex()
             .items_center()
@@ -187,7 +187,7 @@ impl CobDeckApp {
             .id(SharedString::from(format!("git-{section}-{}", file.path)))
             .pl(px(8.0 + depth as f32 * 14.0))
             .pr_2()
-            .h(px(24.0))
+            .h(px(LIST_ROW_HEIGHT))
             .flex()
             .items_center()
             .gap_1()
@@ -251,7 +251,7 @@ impl CobDeckApp {
                 div()
                     .w(px(12.0))
                     .text_xs()
-                    .text_color(rgba(git_label_color(&self.theme, &label)))
+                    .text_color(rgba(self.theme.tone(git_tone(&label))))
                     .child(label),
             )
             .child(
@@ -432,7 +432,7 @@ impl CobDeckApp {
             .id(SharedString::from(format!("git-tree-{key}")))
             .pl(px(6.0 + depth as f32 * 14.0))
             .pr_2()
-            .h(px(24.0))
+            .h(px(LIST_ROW_HEIGHT))
             .flex()
             .items_center()
             .gap_1()
@@ -910,7 +910,7 @@ impl CobDeckApp {
                 if let Some(row) = rows.get(index) {
                     items.push(this.render_git_panel_row(row, cx));
                 } else {
-                    items.push(div().h(px(24.0)).into_any_element());
+                    items.push(div().h(px(LIST_ROW_HEIGHT)).into_any_element());
                 }
             }
             items

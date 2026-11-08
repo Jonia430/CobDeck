@@ -80,13 +80,14 @@ use self::editor_model::*;
 use self::image_model::*;
 use self::nav::*;
 
+use crate::command_history::CommandHistoryStore;
 use crate::fonts::TERMINAL_FONT_FAMILY;
 use crate::markdown;
 use crate::runtime;
 use crate::starship;
 use crate::storage;
 use crate::theme;
-use crate::ui::terminal_view::{TerminalView, TerminalViewEvent};
+use crate::ui::terminal_view::{TerminalStyle, TerminalView, TerminalViewEvent};
 use crate::ui::text_field::TextField;
 use crate::ui::tooltip::TextTooltip;
 
@@ -130,6 +131,14 @@ const EDITOR_LINE_HEIGHT: f32 = 18.0;
 const EDITOR_PADDING: f32 = 8.0;
 const EDITOR_GUTTER: f32 = 44.0;
 const EDITOR_CHAR_WIDTH: f32 = 7.2;
+
+// Row heights of the virtualised dock lists. A painted row and the empty
+// placeholder a `uniform_list` uses for an out-of-range index must share one
+// value, or the list measures item 0 at one height and paints the rest at
+// another. They are structural, not themeable, until the kit owns density
+// (docs/THEMING.md §5.4): the editor/diff rows use `EDITOR_LINE_HEIGHT`.
+const LIST_ROW_HEIGHT: f32 = 24.0;
+const SEARCH_ROW_HEIGHT: f32 = 22.0;
 
 struct PaneRuntime {
     session: Arc<SessionHandle>,
@@ -985,24 +994,31 @@ struct SidebarSession {
     title: String,
     status: SessionStatus,
     active: bool,
-    /// Agent name and color, shown as a badge when `title` is the session
-    /// topic rather than the agent name itself.
+    /// Agent name and brand colour, shown as a badge when `title` is the
+    /// session topic rather than the agent name itself. The colour comes from
+    /// the `cob-agent` catalogue, not the theme, so it is deliberately carried
+    /// as RGB instead of a `Tone`.
     agent_tag: Option<(String, u32)>,
 }
 
 /// A decoration painted before the file name: a one-letter badge with its
-/// color and an optional hover tooltip (full Git status, path, rename source).
+/// semantic tone and an optional hover tooltip (full Git status, path, rename
+/// source). The tone is resolved to a colour at paint time, so a badge in a
+/// cached row model survives a theme switch.
 #[derive(Clone)]
 struct FileBadge {
     label: String,
-    color: u32,
+    tone: theme::Tone,
+    /// A directory badge that aggregates its descendants; painted dimmed so it
+    /// reads as inherited rather than tracked for the directory itself.
+    inherited: bool,
     tooltip: Option<String>,
 }
 
 /// Inputs of [`CobDeckApp::build_file_rows`] that are not part of
 /// `ExplorerState`. Two edits with the same placement produce the same rows,
 /// so the text field entity itself is deliberately not part of the key.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct InlineRowsKey {
     remote: bool,
     parent: String,
@@ -1015,14 +1031,13 @@ struct InlineRowsKey {
 /// Everything the flattened FILES row model is built from. Any new input read
 /// by `build_file_rows` must be added here, or the dock keeps painting a stale
 /// model.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct FileRowsKey {
     remote: bool,
     root: String,
     explorer_revision: u64,
     git_status_revision: u64,
     language: Language,
-    theme: ThemeId,
     inline: Option<InlineRowsKey>,
 }
 
@@ -1522,6 +1537,11 @@ pub struct CobDeckApp {
     collapsed_workspaces: HashSet<String>,
     spaces: HashMap<String, SpaceRuntime>,
     state_path: PathBuf,
+    /// Shell command history shared by every pane in every window.
+    command_history: Arc<CommandHistoryStore>,
+    /// The remote window imported its host's shell history once; later tabs
+    /// and splits reuse the shared store.
+    remote_history_imported: bool,
     /// App-owned known_hosts used when `~/.ssh/known_hosts` is not writable
     /// (antivirus, a managed profile, a locked file). Keeping it beside the
     /// other state files means trust survives even though the standard file
@@ -1653,6 +1673,12 @@ pub struct CobDeckApp {
     /// The applied theme. Every colour this window paints is read from here;
     /// `apply_theme` is the only place that replaces it.
     theme: Arc<theme::ThemeSnapshot>,
+    /// The terminal font family in effect: the theme's `font_family` when the
+    /// text system has it, otherwise the bundled Nerd Font.
+    terminal_font: SharedString,
+    /// Set when the theme asked for a family that is not installed; the
+    /// settings page shows it so the fallback is not silent.
+    theme_font_missing: Option<SharedString>,
     settings_path: PathBuf,
     starship: Option<starship::Tools>,
     show_settings: bool,
@@ -1758,8 +1784,32 @@ impl CobDeckApp {
         let workspace_states = load_workspace_states(&workspace_state_path);
         let settings_path = cob_config::settings_path(&global_state_path);
         let known_hosts_fallback = storage::known_hosts(&global_state_path);
+        // Shell history is scoped to what it belongs to: one list for this
+        // machine and one per SSH host. Both live in the app's own state
+        // directory (`history/`), never in the shell's own configuration.
+        storage::migrate_command_history(&global_state_path);
+        let history_path = match &remote {
+            Some(remote) => storage::history_file(
+                &global_state_path,
+                &remote.config.user,
+                &remote.config.host,
+                remote.config.port,
+            ),
+            None => storage::local_history_file(&global_state_path),
+        };
+        let command_history = CommandHistoryStore::load(history_path);
+        if remote.is_none() {
+            // Tab is useful from the first prompt: seed it with the commands
+            // the user already typed in PowerShell, not just this session's.
+            crate::command_history::seed_local_history(&command_history, &global_state_path);
+        }
         let settings = AppSettings::load_or_default(&settings_path);
         theme::configure(&storage::themes_dir(&global_state_path), &settings.theme);
+        // The restored theme may name a font; resolve it before the first pane
+        // is created, so the startup window already uses it.
+        let theme_snapshot = theme::snapshot();
+        let (terminal_font, theme_font_missing) =
+            self::settings::resolve_theme_font(&theme_snapshot, cx);
         // Starship is injected into local PTYs only.
         let starship = if remote.is_none() {
             starship::install(&state_path)
@@ -1865,6 +1915,8 @@ impl CobDeckApp {
             collapsed_workspaces: HashSet::new(),
             spaces: HashMap::new(),
             state_path,
+            command_history,
+            remote_history_imported: false,
             known_hosts_fallback,
             workspace_input: None,
             workspace_error: None,
@@ -2000,7 +2052,9 @@ impl CobDeckApp {
             workspace_state_path,
             settings_baseline: settings.clone(),
             settings,
-            theme: theme::snapshot(),
+            theme: theme_snapshot,
+            terminal_font,
+            theme_font_missing,
             settings_path,
             starship,
             show_settings: false,
@@ -2645,16 +2699,18 @@ fn rgba(hex: u32) -> Rgba {
     rgb(hex)
 }
 
-fn status_color(theme: &theme::ThemeSnapshot, status: SessionStatus) -> u32 {
+/// The semantic colour of a session status. Resolved against the snapshot by
+/// the caller, so the sidebar row model holds no colour.
+fn status_tone(status: SessionStatus) -> theme::Tone {
     match status {
-        SessionStatus::Starting => theme.muted,
-        SessionStatus::Working => theme.accent,
-        SessionStatus::Thinking => theme.info,
-        SessionStatus::Waiting => theme.warn,
-        SessionStatus::Blocked => theme.danger,
-        SessionStatus::Idle => theme.muted,
-        SessionStatus::Exited => theme.faint,
-        SessionStatus::Error => theme.danger,
+        SessionStatus::Starting => theme::Tone::Muted,
+        SessionStatus::Working => theme::Tone::Accent,
+        SessionStatus::Thinking => theme::Tone::Info,
+        SessionStatus::Waiting => theme::Tone::Warn,
+        SessionStatus::Blocked => theme::Tone::Danger,
+        SessionStatus::Idle => theme::Tone::Muted,
+        SessionStatus::Exited => theme::Tone::Faint,
+        SessionStatus::Error => theme::Tone::Danger,
     }
 }
 
@@ -2699,14 +2755,16 @@ fn git_label_rank(label: &str) -> u8 {
     }
 }
 
-fn git_label_color(theme: &theme::ThemeSnapshot, label: &str) -> u32 {
+/// The semantic colour of a one-letter Git status. Pure, so it can live in a
+/// cached row model; the paint resolves it with `theme.tone(..)`.
+fn git_tone(label: &str) -> theme::Tone {
     match label {
-        "!" | "D" => theme.danger,
-        "M" | "T" => theme.warn,
-        "R" | "C" => theme.info,
-        "A" => theme.accent,
-        "U" => theme.success_text,
-        _ => theme.muted,
+        "!" | "D" => theme::Tone::Danger,
+        "M" | "T" => theme::Tone::Warn,
+        "R" | "C" => theme::Tone::Info,
+        "A" => theme::Tone::Accent,
+        "U" => theme::Tone::Success,
+        _ => theme::Tone::Muted,
     }
 }
 
@@ -3188,13 +3246,14 @@ fn seg_button(
         .id(SharedString::from(label.clone()))
         .px_3()
         .py_1()
-        .rounded_md()
+        // Theme metric: the small radius is for controls.
+        .rounded(px(theme.metrics().radius_sm))
         .bg(rgba(if active {
             theme.accent_bg
         } else {
             theme.input_bg
         }))
-        .border_1()
+        .border(px(theme.metrics().border_width))
         .border_color(rgba(if active {
             theme.accent_border
         } else {
@@ -3218,6 +3277,7 @@ fn stepper_button(
         .id(id)
         .px_3()
         .py_1()
+        .rounded(px(theme.metrics().radius_sm))
         .text_sm()
         .text_color(rgba(theme.muted))
         .cursor_pointer()

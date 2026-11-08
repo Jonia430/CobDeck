@@ -368,6 +368,20 @@
 - [x] 帧预算复测（release，1615×909 逻辑窗口 / 150% DPI，每阶段 300 帧，元素树构造）：文件树 0.11–0.13 ms、GIT 2001 变更 0.12–0.13、SEARCH 20000 命中 0.12–0.13、10k 行 diff 0.17，均不高于 2026-11-04 基线（0.31 / 0.12 / 0.12 / 0.17）；最差单帧 8.12 ms（文件树首轮，次轮 2.49），低于 16.7 ms 预算。报告与截图在 `target\smoke\`。
 - 记录一次偶发：首轮 bench 的 search 阶段出现 4 s 超时、0 结果、0 帧；随后三次复跑均为 `20000 results · 200 files`，`cob_search::search` 直接扫同一 fixture 约 0.14 s，判定为冷 I/O，与主题改动无关。
 
+## 2026-11-08 已完成：主题 P3 行模型去色与语法 token
+
+- [x] `docs/THEMING.md` P3：`Tone`/`tone_color` 进入 `cob-theme`；`FileBadge` 只存 `tone + inherited`；`git_tone`/`status_tone` 纯函数；目录聚合的 `blend` 移到 paint；`FileRowsKey` 不再含主题（行模型与主题解耦，切换只重绘）；`[syntax]` token 由 `cob-theme` 解析出完整颜色，新增 `apps/desktop/src/syntax.rs` 供 Markdown fenced code 与 diff 文本着色。
+- [x] 缓存键审计：`FileRowsKey`/`SearchRowsCache`/`DiffView.rows_revision`/`PreviewCache`/`editor_lines_cache` 均不含颜色；唯一例外 `ui/text_field.rs` 的 `LineCacheKey.color` 是该次 shaping 实际使用的绘制色（还随聚焦状态变化），保留原值。
+- [x] 新增单测：`syntax::tests`（9 个，含“字符串里的注释符不算注释”“Rust 生命周期不是字符串”“span 有序不重叠且落在字符边界”）、`a_theme_switch_does_not_invalidate_the_file_rows_model`、`cob-theme` 的 tone 解析与“省略的 syntax token 从调色板派生”。
+- [x] 验证：`cargo test -p cob-theme` 17 通过、`cargo test -p cobdeck` 187 通过；`cargo test --workspace` 680 通过 / 0 失败（跳过一个属于并行进行中的命令历史改动的 `terminal_view` 输入镜像测试，与本主题工作无关）；`cargo fmt --all -- --check` 通过。
+
+## 2026-11-08 已完成：主题 P4 皮肤（度量与终端样式）
+
+- [x] `docs/THEMING.md` P4：`UiMetrics` 五项（`radius_sm/md`、`border_width`、`terminal_padding`、`scrollbar_width`）进入快照并在按钮、对话框卡片、终端三处试点；`TerminalStyle` + `TerminalView::apply_style` 成为主题变更进入 pane 的唯一路径（palette 变化才推 actor，度量变化让下一帧重测网格）；`LIST_ROW_HEIGHT`/`SEARCH_ROW_HEIGHT`/`EDITOR_LINE_HEIGHT` 统一行高；主题 `font_family` 解析失败时回退内置 Nerd Font 并在设置页提示。
+- [x] 行为修正：终端 pane 创建时立即应用当前主题的 palette（此前只有改主题时才推送，启动后的首批 pane 依赖 actor 默认调色板）。
+- [x] 新增单测：`grid_size_reserves_the_theme_padding`、`a_style_change_is_split_into_palette_and_metrics`、`the_style_reads_metrics_from_the_snapshot`、`a_theme_can_tune_every_layout_metric`。
+- [x] 验证：`cargo test -p cob-theme` 18 通过、`cargo test -p cobdeck` 198 通过、`cargo test --workspace -- --test-threads=1` 692 通过 / 0 失败、`cargo fmt --all -- --check` 通过。（并行跑工作区时 `cob-session` 的 PowerShell 用例偶尔报 `CreateProcessW` os error 1920——WindowsApps 的 `pwsh.exe` 执行别名在并发创建时解析失败，串行重跑均通过，与本阶段改动无关。）
+
 ## 当前剩余待办（2026-11-07）
 
 代码评审遗留已收口，以下按“外部环境 / 独立计划 / 已接受限制”列出剩余项：
@@ -382,7 +396,7 @@
 - [ ] 远程窗口 GUI 冒烟：FILES 粘贴/上传、SEARCH 替换、编辑器保存（服务层与 e2e 已通过）。
 
 **独立计划**
-- [ ] `docs/THEMING.md` P0–P7：主题扩展、`cob-theme`、`ThemeSnapshot`、`ui/kit`、动效与文档（42 个未完成条目）。2026-11-07：P0 完成；P1 基本完成（`cob-theme` crate、TOML 内置主题、用户目录/extends、`ThemeId` 进入 settings、设置页选择与重载）；P2 完成（`ThemeSnapshot` 进入 `CobDeckApp`，801 处 `theme::*` 全部改为快照字段，全局访问器已删除；真实窗口帧预算复测通过，见 2026-11-08 条目）；下一阶段是 P3 行模型去色。
+- [ ] `docs/THEMING.md` P0–P7：主题扩展、`cob-theme`、`ThemeSnapshot`、`ui/kit`、动效与文档（30 个未完成条目）。2026-11-07：P0 完成；P1 基本完成（`cob-theme` crate、TOML 内置主题、用户目录/extends、`ThemeId` 进入 settings、设置页选择与重载）；P2 完成（`ThemeSnapshot` 进入 `CobDeckApp`，801 处 `theme::*` 全部改为快照字段，全局访问器已删除；真实窗口帧预算复测通过）；P3 完成（行模型只存 `Tone`，缓存键去色，`[syntax]` token 接入 Markdown 代码块与 diff 文本）；P4 完成（`UiMetrics` 试点按钮/卡片/终端、`TerminalStyle::apply_style` 单一入口、行高常量化、主题字体解析与回退提示）；下一阶段是 P5 组件基座（`ui/kit`）。
 
 **已接受的限制（不再作为待办跟踪）**
 - 远程删除永久、无回收站；SSH 窗口暂不支持 stash 界面。
