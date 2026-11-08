@@ -156,42 +156,43 @@ impl CobDeckApp {
                            active: bool,
                            tab: DockTab,
                            cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .w(px(38.0))
-                .h(px(42.0))
-                .rounded_md()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_0p5()
-                .cursor_pointer()
-                .when(active, |this| this.bg(rgba(self.theme.selected)))
-                .hover(|style| style.bg(rgba(self.theme.hover)))
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.toggle_dock_tab(tab, cx);
-                }))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgba(if active {
-                            self.theme.accent
-                        } else {
-                            self.theme.muted
-                        }))
-                        .child(glyph),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgba(if active {
-                            self.theme.text
-                        } else {
-                            self.theme.muted
-                        }))
-                        .child(label),
-                )
+            kit::rail_button(
+                div()
+                    .id(id)
+                    .w(px(38.0))
+                    .h(px(42.0))
+                    .rounded(px(self.theme.metrics().radius_md))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_0p5(),
+                &self.theme,
+                active,
+            )
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.toggle_dock_tab(tab, cx);
+            }))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgba(if active {
+                        self.theme.accent
+                    } else {
+                        self.theme.muted
+                    }))
+                    .child(glyph),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(if active {
+                        self.theme.text
+                    } else {
+                        self.theme.muted
+                    }))
+                    .child(label),
+            )
         };
 
         let files_button = rail_button(

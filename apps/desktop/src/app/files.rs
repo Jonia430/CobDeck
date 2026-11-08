@@ -370,6 +370,100 @@ impl CobDeckApp {
         self.tree.explorer.toggle_nested(path);
     }
 
+    /// Keyboard semantics for the FILES tree, shared through `kit::row` with
+    /// the other lists: arrows move the selection, Home/End jump, Enter/Space
+    /// opens or expands, Left/Right collapse/expand, the menu key opens the
+    /// row's context menu. The mapping is the kit's, not a second copy.
+    pub(super) fn handle_files_row_key(
+        &mut self,
+        key: kit::RowKey,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let remote = self.is_remote();
+        let rows = self.explorer_for(remote).visible_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let paths: Vec<String> = rows.iter().map(|row| row.path.clone()).collect();
+        let current = self
+            .tree
+            .selected_path()
+            .and_then(|path| paths.iter().position(|candidate| candidate == path));
+        let mut nav = kit::RowNav::new();
+        nav.set_cursor(current);
+        let Some(transition) = nav.handle(key, paths.len()) else {
+            return;
+        };
+        match transition {
+            kit::RowTransition::Move(next) => {
+                if shift && let Some(index) = current {
+                    // Shift+arrow extends the range, like clicking with Shift.
+                    // The anchor is the previous selection.
+                    let anchor = paths[index].clone();
+                    self.explorer_mut(remote)
+                        .select_range(&paths, &anchor, &paths[next]);
+                } else {
+                    self.explorer_mut(remote).select_only(&paths[next]);
+                }
+                self.tree_scroll
+                    .scroll_to_item(next, ScrollStrategy::Center);
+                cx.notify();
+            }
+            kit::RowTransition::Activate(index) => {
+                let path = paths[index].clone();
+                let row = rows[index].clone();
+                self.explorer_mut(remote).select_only(&path);
+                if row.kind.is_dir() {
+                    self.toggle_dir(&path, cx);
+                } else {
+                    self.open_at(&path, None, window, cx);
+                }
+            }
+            kit::RowTransition::Toggle(index, expand) => {
+                let row = rows[index].clone();
+                if expand {
+                    if row.kind.is_dir() {
+                        if !row.expanded {
+                            self.toggle_dir(&row.path, cx);
+                        }
+                    } else if row.has_nested && !row.expanded {
+                        self.toggle_nested_row(&row.path, remote);
+                    }
+                } else if row.expanded {
+                    if row.kind.is_dir() {
+                        self.toggle_dir(&row.path, cx);
+                    } else if row.has_nested {
+                        self.toggle_nested_row(&row.path, remote);
+                    }
+                } else if let Some(parent) = rows[..index]
+                    .iter()
+                    .rposition(|candidate| candidate.depth < row.depth)
+                {
+                    // Move to the enclosing folder, like VS Code's Left.
+                    self.explorer_mut(remote).select_only(&paths[parent]);
+                    self.tree_scroll
+                        .scroll_to_item(parent, ScrollStrategy::Center);
+                }
+                cx.notify();
+            }
+            kit::RowTransition::ContextMenu(index) => {
+                let position = window.mouse_position();
+                self.open_context_menu(
+                    ContextMenuTarget::Files {
+                        remote,
+                        target: Some(paths[index].clone()),
+                    },
+                    f32::from(position.x),
+                    f32::from(position.y),
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
     pub(super) fn start_files_watcher(&mut self, cx: &mut Context<Self>) {
         self.files_watcher = None;
         let Some(root) = self.workspaces.active_local_root() else {
@@ -2039,17 +2133,13 @@ impl CobDeckApp {
             }
         });
         let drag_theme = self.theme.clone();
-        div()
-            .id(SharedString::from(row_id))
-            .h(px(LIST_ROW_HEIGHT))
-            .pl(px(6.0 + depth as f32 * 12.0))
-            .pr_2()
-            .flex()
-            .items_center()
-            .gap_1()
-            .cursor_pointer()
-            .when(selected, |this| this.bg(rgba(self.theme.selected)))
-            .hover(|style| style.bg(rgba(self.theme.hover)))
+        let props = kit::RowProps {
+            padding_left: 6.0,
+            ..kit::RowProps::tree(depth)
+                .selected(selected)
+                .text(kit::RowText::Small)
+        };
+        kit::row(div().id(SharedString::from(row_id)), &self.theme, props)
             .when(!editing, |this| {
                 this.on_drag((*drag).clone(), move |drag, _, _, cx| {
                     cx.new(|_| FileDragGhost {
@@ -2135,19 +2225,16 @@ impl CobDeckApp {
                 cx.notify();
             }))
             .child({
-                let icon_element = div()
-                    .w(px(12.0))
-                    .text_xs()
-                    .text_color(rgba(if is_dir || has_nested {
-                        self.theme.muted
-                    } else {
-                        self.theme.dim
-                    }))
-                    .child(icon);
+                let icon_color = if is_dir || has_nested {
+                    self.theme.muted
+                } else {
+                    self.theme.dim
+                };
                 if has_nested && !is_dir {
-                    icon_element
+                    kit::disclosure(div(), &self.theme)
                         .id(SharedString::from(nested_row_id))
-                        .cursor_pointer()
+                        .text_color(rgba(icon_color))
+                        .child(icon)
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             cx.stop_propagation();
                             this.toggle_nested_row(&nested_path, remote);
@@ -2155,7 +2242,12 @@ impl CobDeckApp {
                         }))
                         .into_any_element()
                 } else {
-                    icon_element.into_any_element()
+                    div()
+                        .w(px(12.0))
+                        .text_xs()
+                        .text_color(rgba(icon_color))
+                        .child(icon)
+                        .into_any_element()
                 }
             })
             .when_some(badge_element, |this, badge| this.child(badge))
@@ -2337,46 +2429,43 @@ impl CobDeckApp {
                     .child(label),
             )
             .child(
-                div()
-                    .id(if remote {
-                        "remote-files-refresh"
-                    } else {
-                        "files-refresh"
-                    })
-                    .flex_shrink_0()
-                    .w(px(20.0))
-                    .h(px(18.0))
-                    .rounded_sm()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_sm()
-                    .text_color(rgba(self.theme.faint))
-                    .hover(|style| {
-                        style
-                            .bg(rgba(self.theme.hover))
-                            .text_color(rgba(self.theme.text))
-                    })
-                    .tooltip({
-                        let theme = self.theme.clone();
-                        move |_window, cx| {
-                            let lines = vec![refresh_label.clone()];
-                            cx.new(|_| TextTooltip::new(theme.clone(), lines)).into()
-                        }
-                    })
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        if !this.finish_inline_file_edit(window, cx) {
-                            return;
-                        }
-                        if remote {
-                            this.reload_tree(cx);
+                kit::icon_button(
+                    div()
+                        .id(if remote {
+                            "remote-files-refresh"
                         } else {
-                            this.reload_tree(cx);
-                            cx.notify();
-                        }
-                    }))
-                    .child("↻"),
+                            "files-refresh"
+                        })
+                        .flex_shrink_0()
+                        .w(px(20.0))
+                        .h(px(18.0))
+                        .rounded(px(self.theme.metrics().radius_sm))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(rgba(self.theme.faint)),
+                    &self.theme,
+                )
+                .tooltip({
+                    let theme = self.theme.clone();
+                    move |_window, cx| {
+                        let lines = vec![refresh_label.clone()];
+                        cx.new(|_| TextTooltip::new(theme.clone(), lines)).into()
+                    }
+                })
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    if !this.finish_inline_file_edit(window, cx) {
+                        return;
+                    }
+                    if remote {
+                        this.reload_tree(cx);
+                    } else {
+                        this.reload_tree(cx);
+                        cx.notify();
+                    }
+                }))
+                .child("↻"),
             )
             .into_any_element()
     }
@@ -2500,16 +2589,7 @@ impl CobDeckApp {
         };
         let count = pending.clipboard.paths.len();
         let target = pending.target_dir.clone();
-        div()
-            .absolute()
-            .occlude()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(self.theme.overlay())
+        kit::centered(kit::backdrop(div(), &self.theme, true))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _event, _window, cx| {
                 // Clicking the backdrop cancels, like the other modal dialogs.
                 this.pending_move_conflict = None;
@@ -2570,16 +2650,12 @@ impl CobDeckApp {
                             .justify_end()
                             .gap_2()
                             .child(
-                                div()
-                                    .id("move-conflict-cancel")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgba(self.theme.input_bg))
-                                    .border_1()
-                                    .border_color(rgba(self.theme.border_soft))
-                                    .text_sm()
-                                    .cursor_pointer()
+                                kit::button(
+                                    div().id("move-conflict-cancel"),
+                                    &self.theme,
+                                    kit::ButtonKind::Secondary,
+                                    kit::ButtonSize::Dialog,
+                                )
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.pending_move_conflict = None;
                                         cx.notify();
@@ -2587,34 +2663,24 @@ impl CobDeckApp {
                                     .child(self.tr("Cancel", "取消")),
                             )
                             .child(
-                                div()
-                                    .id("move-conflict-keep")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgba(self.theme.accent_bg))
-                                    .border_1()
-                                    .border_color(rgba(self.theme.accent_border))
-                                    .text_sm()
-                                    .text_color(rgba(self.theme.accent))
-                                    .cursor_pointer()
+                                kit::button(
+                                    div().id("move-conflict-keep"),
+                                    &self.theme,
+                                    kit::ButtonKind::Primary,
+                                    kit::ButtonSize::Dialog,
+                                )
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.resolve_move_conflict(false, cx);
                                     }))
                                     .child(self.tr("Keep both", "保留两者")),
                             )
                             .child(
-                                div()
-                                    .id("move-conflict-overwrite")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgba(self.theme.danger_bg))
-                                    .border_1()
-                                    .border_color(rgba(self.theme.danger_border))
-                                    .text_sm()
-                                    .text_color(rgba(self.theme.danger_text))
-                                    .cursor_pointer()
+                                kit::button(
+                                    div().id("move-conflict-overwrite"),
+                                    &self.theme,
+                                    kit::ButtonKind::Danger,
+                                    kit::ButtonSize::Dialog,
+                                )
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.resolve_move_conflict(true, cx);
                                     }))

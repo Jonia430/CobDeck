@@ -503,75 +503,68 @@ impl CobDeckApp {
                 ),
             };
             rows.push(
-                div()
-                    .id(SharedString::from(format!("workspace-recent-{index}")))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(self.theme.hover)))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.open_recent_entry(entry_for_click.clone(), window, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(rgba(self.theme.text_secondary))
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(rgba(self.theme.dim))
-                                    .child(detail),
-                            ),
-                    )
-                    .when(is_ssh, |this| {
-                        this.child(
+                kit::row(
+                    div().id(SharedString::from(format!("workspace-recent-{index}"))),
+                    &self.theme,
+                    kit::RowProps::list(),
+                )
+                .rounded(px(self.theme.metrics().radius_md))
+                .gap_2()
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.open_recent_entry(entry_for_click.clone(), window, cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .child(
                             div()
-                                .flex_shrink_0()
-                                .px_1()
-                                .rounded_sm()
-                                .bg(rgba(self.theme.accent_bg))
-                                .text_xs()
-                                .text_color(rgba(self.theme.accent))
-                                .child("SSH"),
+                                .truncate()
+                                .text_sm()
+                                .text_color(rgba(self.theme.text_secondary))
+                                .child(title),
                         )
-                    })
-                    .child(
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgba(self.theme.dim))
+                                .child(detail),
+                        ),
+                )
+                .when(is_ssh, |this| {
+                    this.child(
                         div()
-                            .id(SharedString::from(format!("workspace-recent-x-{index}")))
                             .flex_shrink_0()
                             .px_1()
                             .rounded_sm()
+                            .bg(rgba(self.theme.accent_bg))
                             .text_xs()
-                            .text_color(rgba(self.theme.dim))
-                            .cursor_pointer()
-                            .hover(|style| {
-                                style
-                                    .bg(rgba(self.theme.hover))
-                                    .text_color(rgba(self.theme.text))
-                            })
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                // The row itself opens the entry; forgetting
-                                // must not also activate it.
-                                cx.stop_propagation();
-                                this.forget_recent_entry(entry_for_forget.clone(), cx);
-                            }))
-                            .child("×"),
+                            .text_color(rgba(self.theme.accent))
+                            .child("SSH"),
                     )
-                    .into_any_element(),
+                })
+                .child(
+                    kit::row_action(
+                        div()
+                            .id(SharedString::from(format!("workspace-recent-x-{index}")))
+                            .flex_shrink_0()
+                            .rounded(px(self.theme.metrics().radius_sm)),
+                        &self.theme,
+                        kit::ActionTone::Inherit,
+                    )
+                    .text_color(rgba(self.theme.dim))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        // The row itself opens the entry; forgetting
+                        // must not also activate it.
+                        cx.stop_propagation();
+                        this.forget_recent_entry(entry_for_forget.clone(), cx);
+                    }))
+                    .child("×"),
+                )
+                .into_any_element(),
             );
         }
 
@@ -613,34 +606,38 @@ impl CobDeckApp {
                 "保存此会话（此平台无法加密密码）",
             )
         };
-        div()
-            .id("remember-ssh")
-            .flex()
-            .items_center()
-            .gap_2()
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                this.settings.remember_ssh_sessions = !this.settings.remember_ssh_sessions;
-                this.save_settings();
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgba(if remember {
-                        self.theme.accent
-                    } else {
-                        self.theme.muted
-                    }))
-                    .child(if remember { "[x]" } else { "[ ]" }),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgba(self.theme.muted))
-                    .child(remember_label),
-            )
-            .into_any_element()
+        kit::row(
+            div().id("remember-ssh"),
+            &self.theme,
+            kit::RowProps {
+                padding_left: 0.0,
+                padding_right: 0.0,
+                ..kit::RowProps::list()
+            },
+        )
+        .gap_2()
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            this.settings.remember_ssh_sessions = !this.settings.remember_ssh_sessions;
+            this.save_settings();
+            cx.notify();
+        }))
+        .child(
+            div()
+                .text_sm()
+                .text_color(rgba(if remember {
+                    self.theme.accent
+                } else {
+                    self.theme.muted
+                }))
+                .child(if remember { "[x]" } else { "[ ]" }),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgba(self.theme.muted))
+                .child(remember_label),
+        )
+        .into_any_element()
     }
 
     pub(crate) fn ssh_password_hint(&self, cx: &Context<Self>) -> AnyElement {

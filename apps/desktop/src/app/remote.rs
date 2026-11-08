@@ -1396,17 +1396,12 @@ impl CobDeckApp {
                     .justify_end()
                     .pt_1()
                     .child(
-                        div()
-                            .id("cancel-remote-restore")
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgba(self.theme.input_bg))
-                            .border_1()
-                            .border_color(rgba(self.theme.border_soft))
-                            .text_sm()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgba(self.theme.hover_strong)))
+                        kit::button(
+                            div().id("cancel-remote-restore"),
+                            &self.theme,
+                            kit::ButtonKind::Secondary,
+                            kit::ButtonSize::Dialog,
+                        )
                             .on_click(cx.listener(|this, _event, window, cx| {
                                 this.cancel_remote_restore(window, cx);
                             }))
@@ -1414,16 +1409,7 @@ impl CobDeckApp {
                     ),
             );
 
-        div()
-            .absolute()
-            .occlude()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(self.theme.overlay())
+        kit::centered(kit::backdrop(div(), &self.theme, true))
             .child(panel)
             .into_any_element()
     }
@@ -1438,44 +1424,41 @@ impl CobDeckApp {
             let name = dir.name.clone();
             let full = format!("{path}/");
             suggestions.push(
-                div()
-                    .id(SharedString::from(format!("remote-dir-{path}")))
-                    .mx_1()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(self.theme.hover)))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.pick_remote_dir(&path, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(self.theme.accent))
-                            .child("▸"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_sm()
-                            .text_color(rgba(self.theme.text))
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(300.0))
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgba(self.theme.dim))
-                            .child(full),
-                    )
-                    .into_any_element(),
+                kit::row(
+                    div().id(SharedString::from(format!("remote-dir-{path}"))),
+                    &self.theme,
+                    kit::RowProps::list(),
+                )
+                .mx_1()
+                .rounded(px(self.theme.metrics().radius_md))
+                .gap_2()
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.pick_remote_dir(&path, window, cx);
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(self.theme.accent))
+                        .child("▸"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_sm()
+                        .text_color(rgba(self.theme.text))
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .max_w(px(300.0))
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgba(self.theme.dim))
+                        .child(full),
+                )
+                .into_any_element(),
             );
         }
 
@@ -1551,36 +1534,33 @@ impl CobDeckApp {
             let path = path.clone();
             let drill = format!("{path}/");
             rows.push(
-                div()
-                    .id(SharedString::from(format!("remote-recent-{path}")))
-                    .mx_1()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(self.theme.hover)))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.pick_remote_dir(&drill, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .child("↺"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_sm()
-                            .text_color(rgba(self.theme.text_secondary))
-                            .child(path),
-                    )
-                    .into_any_element(),
+                kit::row(
+                    div().id(SharedString::from(format!("remote-recent-{path}"))),
+                    &self.theme,
+                    kit::RowProps::list(),
+                )
+                .mx_1()
+                .rounded(px(self.theme.metrics().radius_md))
+                .gap_2()
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.pick_remote_dir(&drill, window, cx);
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(self.theme.muted))
+                        .child("↺"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_sm()
+                        .text_color(rgba(self.theme.text_secondary))
+                        .child(path),
+                )
+                .into_any_element(),
             );
             if rows.len() >= 6 {
                 break;

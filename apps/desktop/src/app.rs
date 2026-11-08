@@ -87,6 +87,7 @@ use crate::runtime;
 use crate::starship;
 use crate::storage;
 use crate::theme;
+use crate::ui::kit;
 use crate::ui::terminal_view::{TerminalStyle, TerminalView, TerminalViewEvent};
 use crate::ui::text_field::TextField;
 use crate::ui::tooltip::TextTooltip;
@@ -135,10 +136,10 @@ const EDITOR_CHAR_WIDTH: f32 = 7.2;
 // Row heights of the virtualised dock lists. A painted row and the empty
 // placeholder a `uniform_list` uses for an out-of-range index must share one
 // value, or the list measures item 0 at one height and paints the rest at
-// another. They are structural, not themeable, until the kit owns density
-// (docs/THEMING.md §5.4): the editor/diff rows use `EDITOR_LINE_HEIGHT`.
-const LIST_ROW_HEIGHT: f32 = 24.0;
-const SEARCH_ROW_HEIGHT: f32 = 22.0;
+// another. Both lists now take their height from the kit, which owns row
+// density (docs/THEMING.md §5.4); the editor/diff rows use
+// `EDITOR_LINE_HEIGHT`.
+const LIST_ROW_HEIGHT: f32 = kit::ROW_HEIGHT;
 
 struct PaneRuntime {
     session: Arc<SessionHandle>,
@@ -1556,6 +1557,13 @@ pub struct CobDeckApp {
     fs: Option<LocalFs>,
     files_watcher: Option<RecommendedWatcher>,
     files_focus: gpui::FocusHandle,
+    /// Focus target of the GIT / SEARCH / SSH-picker lists, so the shared
+    /// `kit::Row` key semantics can drive selection without per-row focus.
+    git_focus: gpui::FocusHandle,
+    search_focus: gpui::FocusHandle,
+    ssh_picker_focus: gpui::FocusHandle,
+    /// Keyboard cursor of the SSH picker; `None` until the first arrow key.
+    ssh_picker_index: Option<usize>,
     tree_scroll: UniformListScrollHandle,
     tree: TreeState,
     file_clipboard: Option<FileClipboard>,
@@ -1838,6 +1846,9 @@ impl CobDeckApp {
             generation: 0,
         };
         let files_focus = cx.focus_handle();
+        let git_focus = cx.focus_handle();
+        let search_focus = cx.focus_handle();
+        let ssh_picker_focus = cx.focus_handle();
         let editor_focus = cx.focus_handle();
         let diff_scroll = UniformListScrollHandle::new();
         let editor_lines_scroll = UniformListScrollHandle::new();
@@ -1926,6 +1937,10 @@ impl CobDeckApp {
             fs: None,
             files_watcher: None,
             files_focus,
+            git_focus,
+            search_focus,
+            ssh_picker_focus,
+            ssh_picker_index: None,
             tree_scroll: UniformListScrollHandle::new(),
             tree: TreeState::default(),
             file_clipboard: None,
@@ -2430,22 +2445,16 @@ impl Render for CobDeckApp {
                 })
                 .when(no_workspace, |this| {
                     this.child(
-                        div()
-                            .id("open-remote-folder")
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgba(self.theme.accent_bg))
-                            .border_1()
-                            .border_color(rgba(self.theme.accent_border))
-                            .text_sm()
-                            .text_color(rgba(self.theme.accent))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgba(self.theme.accent_hover)))
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                this.open_workspace_modal(window, cx);
-                            }))
-                            .child(self.tr("Open Remote Folder…", "打开远程目录…")),
+                        kit::button(
+                            div().id("open-remote-folder"),
+                            &self.theme,
+                            kit::ButtonKind::Primary,
+                            kit::ButtonSize::Dialog,
+                        )
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.open_workspace_modal(window, cx);
+                        }))
+                        .child(self.tr("Open Remote Folder…", "打开远程目录…")),
                     )
                 })
                 .into_any_element()
@@ -3242,29 +3251,20 @@ fn seg_button(
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(SharedString::from(label.clone()))
-        .px_3()
-        .py_1()
-        // Theme metric: the small radius is for controls.
-        .rounded(px(theme.metrics().radius_sm))
-        .bg(rgba(if active {
-            theme.accent_bg
+    kit::button(
+        div()
+            .id(SharedString::from(label.clone()))
+            .text_color(rgba(if active { theme.accent } else { theme.muted })),
+        theme,
+        if active {
+            kit::ButtonKind::Primary
         } else {
-            theme.input_bg
-        }))
-        .border(px(theme.metrics().border_width))
-        .border_color(rgba(if active {
-            theme.accent_border
-        } else {
-            theme.border_soft
-        }))
-        .text_xs()
-        .text_color(rgba(if active { theme.accent } else { theme.muted }))
-        .cursor_pointer()
-        .hover(|style| style.text_color(rgba(theme.text)))
-        .on_click(on_click)
-        .child(label)
+            kit::ButtonKind::Secondary
+        },
+        kit::ButtonSize::Compact,
+    )
+    .on_click(on_click)
+    .child(label)
 }
 
 fn stepper_button(
@@ -3273,17 +3273,18 @@ fn stepper_button(
     label: &'static str,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .px_3()
-        .py_1()
-        .rounded(px(theme.metrics().radius_sm))
-        .text_sm()
-        .text_color(rgba(theme.muted))
-        .cursor_pointer()
-        .hover(|style| style.bg(rgba(theme.hover)).text_color(rgba(theme.text)))
-        .on_click(on_click)
-        .child(label)
+    kit::icon_button(
+        div()
+            .id(id)
+            .px_3()
+            .py_1()
+            .rounded(px(theme.metrics().radius_sm))
+            .text_sm()
+            .text_color(rgba(theme.muted)),
+        theme,
+    )
+    .on_click(on_click)
+    .child(label)
 }
 
 /// Remote servers are entered as `root` unless the user picks a saved profile
@@ -3357,6 +3358,53 @@ fn dropped_path_line(paths: &[String], root: &str, remote: bool, shell: ShellKin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Interaction styling (hover, pointer cursor, selected backgrounds) must
+    /// live in `ui/kit/` (and the pre-existing `ui/text_field.rs` /
+    /// `ui/terminal*.rs`), never in a feature module. A feature that needs a
+    /// new hover or selection look extends the kit instead of hand-rolling it,
+    /// which is what keeps FILES/GIT/SEARCH/connections rows consistent.
+    ///
+    /// The needles are built at runtime so this scan does not flag its own
+    /// source text.
+    #[test]
+    fn interaction_styling_lives_in_kit() {
+        let needles = [
+            format!(".{}(", "hover"),
+            format!("cursor_{}", "pointer()"),
+            format!("{}::selected", "theme"),
+        ];
+
+        fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read app source directory") {
+                let path = entry.expect("read directory entry").path();
+                if path.is_dir() {
+                    collect(&path, out);
+                } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![root.join("app.rs")];
+        collect(&root.join("app"), &mut files);
+
+        let mut offenders = Vec::new();
+        for path in &files {
+            let source = std::fs::read_to_string(path).expect("read app source file");
+            for (number, line) in source.lines().enumerate() {
+                if needles.iter().any(|needle| line.contains(needle)) {
+                    offenders.push(format!("{}:{}", path.display(), number + 1));
+                }
+            }
+        }
+
+        assert!(
+            offenders.is_empty(),
+            "interaction styling outside ui/kit: {offenders:?}"
+        );
+    }
 
     #[test]
     fn extended_length_paths_display_without_the_prefix() {

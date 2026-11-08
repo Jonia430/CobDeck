@@ -21,19 +21,20 @@ impl CobDeckApp {
             .items_center()
             .gap_1()
             .child(
-                div()
-                    .id("image-zoom-out")
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .text_xs()
-                    .text_color(rgba(self.theme.muted))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(self.theme.hover)))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.image_zoom_by(1.0 / IMAGE_ZOOM_BUTTON_STEP, &metrics_out, cx);
-                    }))
-                    .child("−"),
+                kit::icon_button(
+                    div()
+                        .id("image-zoom-out")
+                        .px_2()
+                        .py_1()
+                        .rounded(px(self.theme.metrics().radius_sm))
+                        .text_xs()
+                        .text_color(rgba(self.theme.muted)),
+                    &self.theme,
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.image_zoom_by(1.0 / IMAGE_ZOOM_BUTTON_STEP, &metrics_out, cx);
+                }))
+                .child("−"),
             )
             .child(
                 div()
@@ -44,49 +45,52 @@ impl CobDeckApp {
                     .child(label),
             )
             .child(
-                div()
-                    .id("image-zoom-in")
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .text_xs()
-                    .text_color(rgba(self.theme.muted))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(self.theme.hover)))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.image_zoom_by(IMAGE_ZOOM_BUTTON_STEP, &metrics_in, cx);
-                    }))
-                    .child("+"),
+                kit::icon_button(
+                    div()
+                        .id("image-zoom-in")
+                        .px_2()
+                        .py_1()
+                        .rounded(px(self.theme.metrics().radius_sm))
+                        .text_xs()
+                        .text_color(rgba(self.theme.muted)),
+                    &self.theme,
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.image_zoom_by(IMAGE_ZOOM_BUTTON_STEP, &metrics_in, cx);
+                }))
+                .child("+"),
             )
             .child(
-                div()
-                    .id("image-zoom-actual")
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .text_xs()
-                    .text_color(rgba(self.theme.muted))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(self.theme.hover)))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.image_set_zoom(Some(1.0), cx);
-                    }))
-                    .child("1:1"),
+                kit::icon_button(
+                    div()
+                        .id("image-zoom-actual")
+                        .px_2()
+                        .py_1()
+                        .rounded(px(self.theme.metrics().radius_sm))
+                        .text_xs()
+                        .text_color(rgba(self.theme.muted)),
+                    &self.theme,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.image_set_zoom(Some(1.0), cx);
+                }))
+                .child("1:1"),
             )
             .child(
-                div()
-                    .id("image-zoom-fit")
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .text_xs()
-                    .text_color(rgba(self.theme.muted))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(self.theme.hover)))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.image_set_zoom(None, cx);
-                    }))
-                    .child(self.tr("Fit", "适应")),
+                kit::icon_button(
+                    div()
+                        .id("image-zoom-fit")
+                        .px_2()
+                        .py_1()
+                        .rounded(px(self.theme.metrics().radius_sm))
+                        .text_xs()
+                        .text_color(rgba(self.theme.muted)),
+                    &self.theme,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.image_set_zoom(None, cx);
+                }))
+                .child(self.tr("Fit", "适应")),
             )
             .into_any_element()
     }

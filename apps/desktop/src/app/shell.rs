@@ -54,103 +54,94 @@ impl CobDeckApp {
             let remove_id = workspace.id.clone();
             let workspace_name = workspace.name.clone();
 
-            let header = div()
-                .id(SharedString::from(format!("workspace-{}", workspace.id)))
-                .mx_2()
-                .px_1()
-                .py_1()
-                .rounded_md()
-                .flex()
-                .items_center()
-                .gap_1()
-                .cursor_pointer()
-                .when(is_active, |this| this.bg(rgba(self.theme.selected)))
-                .hover(|style| style.bg(rgba(self.theme.hover)))
-                .on_click(cx.listener(move |this, _event, window, cx| {
-                    this.switch_workspace(&workspace_id, window, cx);
-                }))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        this.open_context_menu(
-                            ContextMenuTarget::Workspace(menu_id.clone()),
-                            f32::from(event.position.x),
-                            f32::from(event.position.y),
-                            window,
-                            cx,
-                        );
-                    }),
-                )
-                .child(
+            let header = kit::row(
+                div().id(SharedString::from(format!("workspace-{}", workspace.id))),
+                &self.theme,
+                kit::RowProps {
+                    padding_left: 4.0,
+                    padding_right: 4.0,
+                    ..kit::RowProps::list().selected(is_active)
+                },
+            )
+            .mx_2()
+            .rounded(px(self.theme.metrics().radius_md))
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                this.switch_workspace(&workspace_id, window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_context_menu(
+                        ContextMenuTarget::Workspace(menu_id.clone()),
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .child(
+                kit::disclosure(
                     div()
                         .id(SharedString::from(format!(
                             "toggle-workspace-{}",
                             toggle_id
                         )))
                         .w(px(16.0))
-                        .py_1()
-                        .rounded_sm()
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .text_color(rgba(self.theme.muted))
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(self.theme.text)))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            cx.stop_propagation();
-                            toggle_workspace_fold(&mut this.collapsed_workspaces, &toggle_id);
-                            cx.notify();
-                        }))
-                        .child(if expanded { "▾" } else { "▸" }),
+                        .justify_center(),
+                    &self.theme,
                 )
-                .child(div().size(px(5.0)).rounded_full().bg(if is_active {
-                    rgba(self.theme.accent)
-                } else {
-                    rgba(self.theme.disabled)
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    toggle_workspace_fold(&mut this.collapsed_workspaces, &toggle_id);
+                    cx.notify();
                 }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .overflow_hidden()
-                        .truncate()
-                        .text_sm()
-                        .text_color(if is_active {
-                            rgba(self.theme.text)
-                        } else {
-                            rgba(self.theme.text_secondary)
-                        })
-                        .child(workspace_name),
-                )
-                .child(
-                    div()
-                        .px_1()
-                        .rounded_sm()
-                        .text_xs()
-                        .text_color(rgba(self.theme.dim))
-                        .child(session_count.to_string()),
-                )
-                .child(
+                .child(if expanded { "▾" } else { "▸" }),
+            )
+            .child(div().size(px(5.0)).rounded_full().bg(if is_active {
+                rgba(self.theme.accent)
+            } else {
+                rgba(self.theme.disabled)
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .truncate()
+                    .text_sm()
+                    .text_color(if is_active {
+                        rgba(self.theme.text)
+                    } else {
+                        rgba(self.theme.text_secondary)
+                    })
+                    .child(workspace_name),
+            )
+            .child(
+                div()
+                    .px_1()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(rgba(self.theme.dim))
+                    .child(session_count.to_string()),
+            )
+            .child(
+                kit::row_action(
                     div()
                         .id(SharedString::from(format!("remove-workspace-{remove_id}")))
-                        .px_1()
-                        .rounded_sm()
-                        .text_xs()
-                        .text_color(rgba(self.theme.muted))
-                        .cursor_pointer()
-                        .hover(|style| {
-                            style
-                                .bg(rgba(self.theme.danger_bg))
-                                .text_color(rgba(self.theme.danger))
-                        })
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            cx.stop_propagation();
-                            this.request_remove_workspace(&remove_id, cx);
-                        }))
-                        .child("×"),
-                );
+                        .rounded(px(self.theme.metrics().radius_sm)),
+                    &self.theme,
+                    kit::ActionTone::Danger,
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.request_remove_workspace(&remove_id, cx);
+                }))
+                .child("×"),
+            );
 
             let mut group = div()
                 .id(SharedString::from(format!(
@@ -204,59 +195,55 @@ impl CobDeckApp {
                                 .child(name)
                         });
                         session_column = session_column.child(
-                            div()
-                                .id(SharedString::from(format!("session-{session_id}")))
-                                .mx_1()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .cursor_pointer()
-                                .when(active, |this| this.bg(rgba(self.theme.selected)))
-                                .hover(|style| style.bg(rgba(self.theme.hover)))
-                                .tooltip({
-                                    let status_label = self.tr_status(status);
-                                    let tooltip_theme = self.theme.clone();
-                                    move |_window, cx| {
-                                        cx.new(|_| {
-                                            TextTooltip::new(
-                                                tooltip_theme.clone(),
-                                                vec![status_label.clone()],
-                                            )
-                                        })
-                                        .into()
-                                    }
-                                })
-                                .on_click(cx.listener(move |this, _event, window, cx| {
-                                    if this.workspaces.active_id() != Some(workspace_id.as_str()) {
-                                        this.switch_workspace(&workspace_id, window, cx);
-                                    }
-                                    if this.layout.activate_tab(&tab_id) {
-                                        this.activate_pane(&tab_id, &pane_id, window, cx);
-                                    }
-                                }))
-                                .child(
-                                    div()
-                                        .size(px(6.0))
-                                        .rounded_full()
-                                        .bg(rgba(self.theme.tone(status_tone(status)))),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .truncate()
-                                        .text_sm()
-                                        .text_color(if active {
-                                            rgba(self.theme.text)
-                                        } else {
-                                            rgba(self.theme.text_secondary)
-                                        })
-                                        .child(session.title),
-                                )
-                                .children(agent_badge),
+                            kit::row(
+                                div().id(SharedString::from(format!("session-{session_id}"))),
+                                &self.theme,
+                                kit::RowProps::list().selected(active),
+                            )
+                            .mx_1()
+                            .rounded(px(self.theme.metrics().radius_md))
+                            .gap_2()
+                            .tooltip({
+                                let status_label = self.tr_status(status);
+                                let tooltip_theme = self.theme.clone();
+                                move |_window, cx| {
+                                    cx.new(|_| {
+                                        TextTooltip::new(
+                                            tooltip_theme.clone(),
+                                            vec![status_label.clone()],
+                                        )
+                                    })
+                                    .into()
+                                }
+                            })
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                if this.workspaces.active_id() != Some(workspace_id.as_str()) {
+                                    this.switch_workspace(&workspace_id, window, cx);
+                                }
+                                if this.layout.activate_tab(&tab_id) {
+                                    this.activate_pane(&tab_id, &pane_id, window, cx);
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(rgba(self.theme.tone(status_tone(status)))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(if active {
+                                        rgba(self.theme.text)
+                                    } else {
+                                        rgba(self.theme.text_secondary)
+                                    })
+                                    .child(session.title),
+                            )
+                            .children(agent_badge),
                         );
                     }
                 }
@@ -297,22 +284,19 @@ impl CobDeckApp {
                             .child(self.tr("WORKSPACE", "工作区")),
                     )
                     .child(
-                        div()
-                            .id("add-workspace")
-                            .px_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .cursor_pointer()
-                            .hover(|style| {
-                                style
-                                    .bg(rgba(self.theme.hover))
-                                    .text_color(rgba(self.theme.text))
-                            })
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                this.open_workspace_modal(window, cx);
-                            }))
-                            .child("+"),
+                        kit::icon_button(
+                            div()
+                                .id("add-workspace")
+                                .px_1()
+                                .rounded(px(self.theme.metrics().radius_sm))
+                                .text_xs()
+                                .text_color(rgba(self.theme.muted)),
+                            &self.theme,
+                        )
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.open_workspace_modal(window, cx);
+                        }))
+                        .child("+"),
                     ),
             )
             .child(
@@ -427,90 +411,60 @@ impl CobDeckApp {
                     .filter_map(|pane_id| self.panes.get(*pane_id))
                     .all(|pane| pane.view.read(cx).exit.is_some());
             tabs.push(
-                div()
-                    .id(SharedString::from(format!("tab-{tab_id}")))
-                    .h_full()
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .border_r_1()
-                    .border_color(rgba(self.theme.border))
-                    .cursor_pointer()
-                    .when(is_active, |this| this.bg(rgba(self.theme.panel_alt)))
-                    .hover(|style| style.bg(rgba(self.theme.hover)))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.open_context_menu(
-                                ContextMenuTarget::Tab(tab_id_for_menu.clone()),
-                                f32::from(event.position.x),
-                                f32::from(event.position.y),
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, event, window, cx| {
-                        let is_double = matches!(
-                            event,
-                            ClickEvent::Mouse(MouseClickEvent { down, .. })
-                                if down.click_count >= 2
+                kit::editor_tab(
+                    div().id(SharedString::from(format!("tab-{tab_id}"))),
+                    &self.theme,
+                    is_active,
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_context_menu(
+                            ContextMenuTarget::Tab(tab_id_for_menu.clone()),
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            window,
+                            cx,
                         );
-                        if is_double {
-                            this.begin_rename(
-                                RenameTarget::Tab(tab_id_for_rename.clone()),
-                                &title_for_rename,
-                                window,
-                                cx,
-                            );
-                        } else {
-                            this.activate_tab(&tab_id, window, cx);
-                        }
-                    }))
-                    .child(div().size(px(6.0)).rounded_full().bg(if exited {
-                        rgba(self.theme.danger)
+                    }),
+                )
+                .on_click(cx.listener(move |this, event, window, cx| {
+                    let is_double = matches!(
+                        event,
+                        ClickEvent::Mouse(MouseClickEvent { down, .. })
+                            if down.click_count >= 2
+                    );
+                    if is_double {
+                        this.begin_rename(
+                            RenameTarget::Tab(tab_id_for_rename.clone()),
+                            &title_for_rename,
+                            window,
+                            cx,
+                        );
                     } else {
-                        rgba(self.theme.accent)
-                    }))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(if is_active {
-                                rgba(self.theme.text)
-                            } else {
-                                rgba(self.theme.muted)
-                            })
-                            .child(title_for_label),
+                        this.activate_tab(&tab_id, window, cx);
+                    }
+                }))
+                .child(div().size(px(6.0)).rounded_full().bg(if exited {
+                    rgba(self.theme.danger)
+                } else {
+                    rgba(self.theme.accent)
+                }))
+                .child(kit::editor_tab_label(div(), &self.theme, is_active).child(title_for_label))
+                .when(tab_zoomed, |this| {
+                    this.child(kit::zoom_marker(div(), &self.theme).child("Z"))
+                })
+                .child(
+                    kit::tab_close(
+                        div().id(SharedString::from(format!("close-tab-{tab_id_for_close}"))),
+                        &self.theme,
                     )
-                    .when(tab_zoomed, |this| {
-                        this.child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(rgba(self.theme.accent))
-                                .child("Z"),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("close-tab-{tab_id_for_close}")))
-                            .px_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .hover(|style| {
-                                style
-                                    .text_color(rgba(self.theme.text))
-                                    .bg(rgba(self.theme.hover_strong))
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                this.close_tab(&tab_id_for_close, cx);
-                            }))
-                            .child("×"),
-                    ),
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.close_tab(&tab_id_for_close, cx);
+                    }))
+                    .child("×"),
+                ),
             );
         }
 
@@ -523,23 +477,20 @@ impl CobDeckApp {
             .border_color(rgba(self.theme.border))
             .children(tabs)
             .child(
-                div()
-                    .id("new-tab")
-                    .px_3()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .text_color(rgba(self.theme.muted))
-                    .cursor_pointer()
-                    .hover(|style| {
-                        style
-                            .bg(rgba(self.theme.hover))
-                            .text_color(rgba(self.theme.text))
-                    })
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.open_new_tab_dialog(window, cx);
-                    }))
-                    .child("+"),
+                kit::icon_button(
+                    div()
+                        .id("new-tab")
+                        .px_3()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .text_color(rgba(self.theme.muted)),
+                    &self.theme,
+                )
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.open_new_tab_dialog(window, cx);
+                }))
+                .child("+"),
             )
             .child(div().flex_1())
     }
@@ -919,9 +870,7 @@ impl CobDeckApp {
                 }
             }))
             .child(
-                div()
-                    .text_xs()
-                    .cursor_pointer()
+                kit::text_action(div().text_xs(), &self.theme, kit::ActionTone::Muted)
                     .text_color(rgba(if active {
                         self.theme.text
                     } else {
@@ -978,10 +927,7 @@ impl CobDeckApp {
                             cx.stop_propagation();
                         }
                     })
-                    .when(can_zoom, |this| this.cursor_pointer())
-                    .when(can_zoom, |this| {
-                        this.hover(|style| style.bg(rgba(self.theme.hover_strong)))
-                    })
+                    .when(can_zoom, |this| kit::toolbar_button(this, &self.theme))
                     .on_click(cx.listener({
                         let tab_id = tab_id.to_string();
                         let pane_id = pane_id.to_string();
@@ -995,78 +941,69 @@ impl CobDeckApp {
                     .child(zoom_icon(zoom_color)),
             )
             .child(
-                div()
-                    .id(SharedString::from(format!("split-row-{pane_id}")))
-                    .px_1()
-                    .rounded_sm()
-                    .text_xs()
-                    .text_color(rgba(self.theme.muted))
-                    .hover(|style| {
-                        style
-                            .bg(rgba(self.theme.hover_strong))
-                            .text_color(rgba(self.theme.text))
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener({
-                        let tab_id = tab_id.to_string();
-                        let pane_id = pane_id.to_string();
-                        move |this, _event, window, cx| {
-                            this.split_pane(
-                                tab_id.clone(),
-                                pane_id.clone(),
-                                SplitDirection::Row,
-                                window,
-                                cx,
-                            );
-                        }
-                    }))
-                    .child("◫"),
+                kit::toolbar_button(
+                    div()
+                        .id(SharedString::from(format!("split-row-{pane_id}")))
+                        .px_1()
+                        .rounded(px(self.theme.metrics().radius_sm))
+                        .text_xs()
+                        .text_color(rgba(self.theme.muted)),
+                    &self.theme,
+                )
+                .on_click(cx.listener({
+                    let tab_id = tab_id.to_string();
+                    let pane_id = pane_id.to_string();
+                    move |this, _event, window, cx| {
+                        this.split_pane(
+                            tab_id.clone(),
+                            pane_id.clone(),
+                            SplitDirection::Row,
+                            window,
+                            cx,
+                        );
+                    }
+                }))
+                .child("◫"),
             )
             .child(
-                div()
-                    .id(SharedString::from(format!("split-col-{pane_id}")))
-                    .px_1()
-                    .rounded_sm()
-                    .text_xs()
-                    .text_color(rgba(self.theme.muted))
-                    .hover(|style| {
-                        style
-                            .bg(rgba(self.theme.hover_strong))
-                            .text_color(rgba(self.theme.text))
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener({
-                        let tab_id = tab_id.to_string();
-                        let pane_id = pane_id.to_string();
-                        move |this, _event, window, cx| {
-                            this.split_pane(
-                                tab_id.clone(),
-                                pane_id.clone(),
-                                SplitDirection::Column,
-                                window,
-                                cx,
-                            );
-                        }
-                    }))
-                    .child("⬓"),
+                kit::toolbar_button(
+                    div()
+                        .id(SharedString::from(format!("split-col-{pane_id}")))
+                        .px_1()
+                        .rounded(px(self.theme.metrics().radius_sm))
+                        .text_xs()
+                        .text_color(rgba(self.theme.muted)),
+                    &self.theme,
+                )
+                .on_click(cx.listener({
+                    let tab_id = tab_id.to_string();
+                    let pane_id = pane_id.to_string();
+                    move |this, _event, window, cx| {
+                        this.split_pane(
+                            tab_id.clone(),
+                            pane_id.clone(),
+                            SplitDirection::Column,
+                            window,
+                            cx,
+                        );
+                    }
+                }))
+                .child("⬓"),
             )
             .child(
-                div()
-                    .id(SharedString::from(format!("close-pane-{pane_id}")))
-                    .px_1()
-                    .rounded_sm()
-                    .text_xs()
-                    .text_color(rgba(self.theme.muted))
-                    .hover(|style| {
-                        style
-                            .bg(rgba(self.theme.hover_strong))
-                            .text_color(rgba(self.theme.text))
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.close_pane(&pane_id_close, cx);
-                    }))
-                    .child("×"),
+                kit::toolbar_button(
+                    div()
+                        .id(SharedString::from(format!("close-pane-{pane_id}")))
+                        .px_1()
+                        .rounded(px(self.theme.metrics().radius_sm))
+                        .text_xs()
+                        .text_color(rgba(self.theme.muted)),
+                    &self.theme,
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.close_pane(&pane_id_close, cx);
+                }))
+                .child("×"),
             );
 
         // Dropping a file from FILES/GIT hands its path to this shell/agent.
@@ -1237,32 +1174,29 @@ impl CobDeckApp {
                     .items_center()
                     .gap_1()
                     .child(
-                        div()
-                            .id("status-settings")
-                            .w(px(22.0))
-                            .h(px(18.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_sm()
-                            .text_color(rgba(self.theme.muted))
-                            .cursor_pointer()
-                            .hover(|style| {
-                                style
-                                    .bg(rgba(self.theme.hover))
-                                    .text_color(rgba(self.theme.text))
-                            })
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.open_settings(cx);
-                            }))
-                            .tooltip({
-                                let theme = self.theme.clone();
-                                move |_window, cx| {
-                                    let lines = settings_tooltip.clone();
-                                    cx.new(|_| TextTooltip::new(theme.clone(), lines)).into()
-                                }
-                            })
-                            .child("⚙"),
+                        kit::icon_button(
+                            div()
+                                .id("status-settings")
+                                .w(px(22.0))
+                                .h(px(18.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(self.theme.metrics().radius_sm))
+                                .text_color(rgba(self.theme.muted)),
+                            &self.theme,
+                        )
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.open_settings(cx);
+                        }))
+                        .tooltip({
+                            let theme = self.theme.clone();
+                            move |_window, cx| {
+                                let lines = settings_tooltip.clone();
+                                cx.new(|_| TextTooltip::new(theme.clone(), lines)).into()
+                            }
+                        })
+                        .child("⚙"),
                     )
                     .child(
                         div()
@@ -1272,39 +1206,40 @@ impl CobDeckApp {
                             .bg(rgba(self.theme.border)),
                     )
                     .child(
-                        div()
-                            .id("status-ssh")
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgba(self.theme.hover)))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.open_ssh_picker(cx);
-                            }))
-                            .child(
-                                div()
-                                    .text_color(rgba(if ssh_label.is_some() {
-                                        self.theme.accent
-                                    } else {
-                                        self.theme.muted
-                                    }))
-                                    .child("⇄"),
-                            )
-                            .child(
-                                div()
-                                    .max_w(px(190.0))
-                                    .overflow_hidden()
-                                    .text_color(rgba(if ssh_label.is_some() {
-                                        self.theme.text
-                                    } else {
-                                        self.theme.muted
-                                    }))
-                                    .child(ssh_label.unwrap_or_else(|| "SSH".to_string())),
-                            ),
+                        kit::icon_button(
+                            div()
+                                .id("status-ssh")
+                                .px_2()
+                                .py_1()
+                                .rounded(px(self.theme.metrics().radius_sm))
+                                .flex()
+                                .items_center()
+                                .gap_1(),
+                            &self.theme,
+                        )
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.open_ssh_picker(cx);
+                        }))
+                        .child(
+                            div()
+                                .text_color(rgba(if ssh_label.is_some() {
+                                    self.theme.accent
+                                } else {
+                                    self.theme.muted
+                                }))
+                                .child("⇄"),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(190.0))
+                                .overflow_hidden()
+                                .text_color(rgba(if ssh_label.is_some() {
+                                    self.theme.text
+                                } else {
+                                    self.theme.muted
+                                }))
+                                .child(ssh_label.unwrap_or_else(|| "SSH".to_string())),
+                        ),
                     ),
             )
             .child(div().child(size))
@@ -1350,19 +1285,15 @@ impl CobDeckApp {
                 self.theme.disabled
             }))
             .when(enabled, |this| {
-                this.cursor_pointer()
-                    .hover(|style| {
-                        style
-                            .bg(rgba(self.theme.hover_strong))
-                            .text_color(rgba(self.theme.text))
-                    })
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                kit::toolbar_button(this, &self.theme).on_click(cx.listener(
+                    move |this, _event, _window, cx| {
                         if forward {
                             this.navigate_forward(cx);
                         } else {
                             this.navigate_back(cx);
                         }
-                    }))
+                    },
+                ))
             })
             .child(glyph)
             .into_any_element()
@@ -1375,32 +1306,26 @@ impl CobDeckApp {
                       area: WindowControlArea,
                       danger: bool|
          -> AnyElement {
-            div()
-                .id(id)
-                .w(px(44.0))
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(rgba(if danger {
-                    self.theme.muted
-                } else {
-                    self.theme.text_secondary
-                }))
-                .cursor_pointer()
-                .hover(move |style| {
-                    if danger {
-                        style
-                            .bg(rgba(self.theme.danger_bg))
-                            .text_color(rgba(self.theme.danger))
+            kit::window_control_button(
+                div()
+                    .id(id)
+                    .w(px(44.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(rgba(if danger {
+                        self.theme.muted
                     } else {
-                        style.bg(rgba(self.theme.hover_strong))
-                    }
-                })
-                .window_control_area(area)
-                .child(glyph)
-                .into_any_element()
+                        self.theme.text_secondary
+                    })),
+                &self.theme,
+                danger,
+            )
+            .window_control_area(area)
+            .child(glyph)
+            .into_any_element()
         };
         let can_back = !self.nav.back.is_empty();
         let can_forward = !self.nav.forward.is_empty();

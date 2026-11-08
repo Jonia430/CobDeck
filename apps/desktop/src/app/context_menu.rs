@@ -126,35 +126,30 @@ impl CobDeckApp {
                 enabled,
                 run: action.clone(),
             });
-        div()
-            .id(id)
-            .px_3()
-            .h(px(28.0))
-            .flex()
-            .items_center()
-            .text_xs()
-            .text_color(rgba(color))
-            .when(selected && enabled, |this| {
-                this.bg(rgba(self.theme.selected))
-            })
-            .when(enabled, |this| {
-                this.cursor_pointer()
-                    .hover(|style| style.bg(rgba(self.theme.selected)))
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _event, window, cx| {
-                    cx.stop_propagation();
-                    if !enabled {
-                        return;
-                    }
-                    this.context_menu = None;
-                    action(this, window, cx);
-                    cx.notify();
-                }),
-            )
-            .child(label)
-            .into_any_element()
+        kit::row(
+            div().id(id).text_color(rgba(color)),
+            &self.theme,
+            kit::RowProps {
+                height: 28.0,
+                padding_left: 12.0,
+                clickable: enabled,
+                ..kit::RowProps::list().selected(selected && enabled)
+            },
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _event, window, cx| {
+                cx.stop_propagation();
+                if !enabled {
+                    return;
+                }
+                this.context_menu = None;
+                action(this, window, cx);
+                cx.notify();
+            }),
+        )
+        .child(label)
+        .into_any_element()
     }
 
     pub(super) fn render_context_menu(
@@ -840,12 +835,7 @@ impl CobDeckApp {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(items);
 
-        div()
-            .absolute()
-            .occlude()
-            .top_0()
-            .left_0()
-            .size_full()
+        kit::hit_layer()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {

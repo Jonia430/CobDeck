@@ -273,32 +273,33 @@ impl CobDeckApp {
         option: FindOption,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        div()
-            .id(id)
-            .px_1()
-            .py_1()
-            .rounded_sm()
-            .flex_shrink_0()
-            .text_xs()
-            .text_color(rgba(if active {
-                self.theme.accent
-            } else {
-                self.theme.muted
-            }))
-            .when(active, |this| this.bg(rgba(self.theme.accent_bg_dim)))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgba(self.theme.hover_strong)))
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                match option {
-                    FindOption::Case => this.find.case_sensitive = !this.find.case_sensitive,
-                    FindOption::Word => this.find.whole_word = !this.find.whole_word,
-                    FindOption::Regex => this.find.regex = !this.find.regex,
-                    FindOption::PreserveCase => this.find.preserve_case = !this.find.preserve_case,
-                }
-                this.refresh_find(cx);
-            }))
-            .child(label)
-            .into_any_element()
+        kit::option_button(
+            div()
+                .id(id)
+                .px_1()
+                .py_1()
+                .rounded(px(self.theme.metrics().radius_sm))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(rgba(if active {
+                    self.theme.accent
+                } else {
+                    self.theme.muted
+                })),
+            &self.theme,
+            active,
+        )
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            match option {
+                FindOption::Case => this.find.case_sensitive = !this.find.case_sensitive,
+                FindOption::Word => this.find.whole_word = !this.find.whole_word,
+                FindOption::Regex => this.find.regex = !this.find.regex,
+                FindOption::PreserveCase => this.find.preserve_case = !this.find.preserve_case,
+            }
+            this.refresh_find(cx);
+        }))
+        .child(label)
+        .into_any_element()
     }
 
     pub(in crate::app) fn find_nav_button(
@@ -322,11 +323,11 @@ impl CobDeckApp {
                 self.theme.disabled
             }))
             .when(enabled, |this| {
-                this.cursor_pointer()
-                    .hover(|style| style.bg(rgba(self.theme.hover_strong)))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                kit::toolbar_button(this, &self.theme).on_click(cx.listener(
+                    move |this, _event, _window, cx| {
                         this.find_step(forward, cx);
-                    }))
+                    },
+                ))
             })
             .child(glyph)
             .into_any_element()
@@ -358,101 +359,106 @@ impl CobDeckApp {
         let replace_label = self.tr("Replace", "替换");
         let replace_all_label = self.tr("Replace All", "全部替换");
 
-        let mut bar = div()
-            .id("find-bar")
-            .absolute()
-            .top_2()
-            .right_2()
-            .w(px(360.0))
-            .p_2()
-            .rounded_md()
-            .bg(rgba(self.theme.panel_alt))
-            .border_1()
-            .border_color(rgba(self.theme.border_strong))
-            .flex()
-            .flex_col()
-            .gap_1()
-            // The bar sits above the editor pane, which focuses the editor on
-            // any click; keep clicks inside it here.
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_this, _event, _window, cx| {
-                    cx.stop_propagation();
-                }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .id("find-expand")
-                            .w(px(18.0))
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(self.theme.text)))
+        let mut bar =
+            div()
+                .id("find-bar")
+                .absolute()
+                .top_2()
+                .right_2()
+                .w(px(360.0))
+                .p_2()
+                .rounded_md()
+                .bg(rgba(self.theme.panel_alt))
+                .border_1()
+                .border_color(rgba(self.theme.border_strong))
+                .flex()
+                .flex_col()
+                .gap_1()
+                // The bar sits above the editor pane, which focuses the editor on
+                // any click; keep clicks inside it here.
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_this, _event, _window, cx| {
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            kit::text_action(
+                                div()
+                                    .id("find-expand")
+                                    .w(px(18.0))
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(rgba(self.theme.muted)),
+                                &self.theme,
+                                kit::ActionTone::Inherit,
+                            )
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.find.replace_open = !this.find.replace_open;
                                 cx.notify();
                             }))
                             .child(if self.find.replace_open { "▾" } else { "▸" }),
-                    )
-                    .child(div().flex_1().min_w(px(0.0)).child(self.find.query.clone()))
-                    .child(self.find_option_button(
-                        "find-case",
-                        "Aa",
-                        self.find.case_sensitive,
-                        FindOption::Case,
-                        cx,
-                    ))
-                    .child(self.find_option_button(
-                        "find-word",
-                        "ab",
-                        self.find.whole_word,
-                        FindOption::Word,
-                        cx,
-                    ))
-                    .child(self.find_option_button(
-                        "find-regex",
-                        ".*",
-                        self.find.regex,
-                        FindOption::Regex,
-                        cx,
-                    ))
-                    .child(self.find_option_button(
-                        "find-preserve",
-                        "AB",
-                        self.find.preserve_case,
-                        FindOption::PreserveCase,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .child(count),
-                    )
-                    .child(self.find_nav_button("find-prev", "↑", false, total > 0, cx))
-                    .child(self.find_nav_button("find-next", "↓", true, total > 0, cx))
-                    .child(
-                        div()
-                            .id("find-close")
-                            .px_1()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(self.theme.text)))
+                        )
+                        .child(div().flex_1().min_w(px(0.0)).child(self.find.query.clone()))
+                        .child(self.find_option_button(
+                            "find-case",
+                            "Aa",
+                            self.find.case_sensitive,
+                            FindOption::Case,
+                            cx,
+                        ))
+                        .child(self.find_option_button(
+                            "find-word",
+                            "ab",
+                            self.find.whole_word,
+                            FindOption::Word,
+                            cx,
+                        ))
+                        .child(self.find_option_button(
+                            "find-regex",
+                            ".*",
+                            self.find.regex,
+                            FindOption::Regex,
+                            cx,
+                        ))
+                        .child(self.find_option_button(
+                            "find-preserve",
+                            "AB",
+                            self.find.preserve_case,
+                            FindOption::PreserveCase,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(rgba(self.theme.muted))
+                                .child(count),
+                        )
+                        .child(self.find_nav_button("find-prev", "↑", false, total > 0, cx))
+                        .child(self.find_nav_button("find-next", "↓", true, total > 0, cx))
+                        .child(
+                            kit::text_action(
+                                div()
+                                    .id("find-close")
+                                    .px_1()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(rgba(self.theme.muted)),
+                                &self.theme,
+                                kit::ActionTone::Inherit,
+                            )
                             .on_click(cx.listener(|this, _event, window, cx| {
                                 this.close_find(window, cx);
                             }))
                             .child("×"),
-                    ),
-            );
+                        ),
+                );
         if self.find.replace_open {
             bar = bar.child(
                 div()
@@ -506,15 +512,15 @@ impl CobDeckApp {
                 self.theme.disabled
             }))
             .when(enabled, |this| {
-                this.cursor_pointer()
-                    .hover(|style| style.bg(rgba(self.theme.hover_strong)))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                kit::toolbar_button(this, &self.theme).on_click(cx.listener(
+                    move |this, _event, _window, cx| {
                         if all {
                             this.replace_all(cx);
                         } else {
                             this.replace_current(cx);
                         }
-                    }))
+                    },
+                ))
             })
             .child(label)
             .into_any_element()

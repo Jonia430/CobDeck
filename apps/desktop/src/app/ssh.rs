@@ -13,12 +13,48 @@ impl CobDeckApp {
         self.show_ssh_picker = true;
         self.show_ssh = false;
         self.ssh.error = None;
+        // The first saved host is the keyboard cursor, so Enter reconnects the
+        // last-used host without touching the mouse.
+        self.ssh_picker_index = (!self.connections.sorted_sessions().is_empty()).then_some(0);
         cx.notify();
     }
 
     pub(super) fn close_ssh_picker(&mut self, cx: &mut Context<Self>) {
         self.show_ssh_picker = false;
+        self.ssh_picker_index = None;
         cx.notify();
+    }
+
+    /// Keyboard semantics for the saved-host list, shared with the other lists
+    /// through `kit::row`: arrows move the cursor, Enter connects.
+    pub(super) fn handle_ssh_picker_key(
+        &mut self,
+        key: kit::RowKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sessions = self.connections.sorted_sessions();
+        if sessions.is_empty() {
+            return;
+        }
+        let current = self
+            .ssh_picker_index
+            .filter(|index| *index < sessions.len());
+        let mut nav = kit::RowNav::new();
+        nav.set_cursor(current);
+        let Some(transition) = nav.handle(key, sessions.len()) else {
+            return;
+        };
+        match transition {
+            kit::RowTransition::Move(next) => {
+                self.ssh_picker_index = Some(next);
+                cx.notify();
+            }
+            kit::RowTransition::Activate(index) => {
+                self.connect_saved_session(sessions[index].session.clone(), window, cx);
+            }
+            kit::RowTransition::ContextMenu(_) | kit::RowTransition::Toggle(_, _) => {}
+        }
     }
 
     /// Ask before removing a saved profile: deleting it also drops its
@@ -761,26 +797,21 @@ impl CobDeckApp {
                 )
             })
             .child(
-                div()
-                    .id("trust-new-host")
-                    .flex()
-                    .items_center()
+                kit::row(
+                    div().id("trust-new-host"),
+                    &self.theme,
+                    kit::RowProps {
+                        padding_left: 0.0,
+                        padding_right: 0.0,
+                        ..kit::RowProps::list()
+                    },
+                )
                     .gap_2()
-                    .cursor_pointer()
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.ssh.trust_new = !this.ssh.trust_new;
                         cx.notify();
                     }))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgba(if trust_new {
-                                self.theme.accent
-                            } else {
-                                self.theme.muted
-                            }))
-                            .child(if trust_new { "[x]" } else { "[ ]" }),
-                    )
+                    .child(kit::toggle(div(), &self.theme, trust_new))
                     .child(
                         div()
                             .text_xs()
@@ -806,17 +837,12 @@ impl CobDeckApp {
                     .gap_2()
                     .pt_1()
                     .child(
-                        div()
-                            .id("ssh-cancel")
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgba(self.theme.input_bg))
-                            .border_1()
-                            .border_color(rgba(self.theme.border_soft))
-                            .text_sm()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgba(self.theme.hover_strong)))
+                        kit::button(
+                            div().id("ssh-cancel"),
+                            &self.theme,
+                            kit::ButtonKind::Secondary,
+                            kit::ButtonSize::Dialog,
+                        )
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.close_ssh(cx);
                                 cx.notify();
@@ -824,18 +850,12 @@ impl CobDeckApp {
                             .child(self.tr("Cancel", "取消")),
                     )
                     .child(
-                        div()
-                            .id("ssh-connect")
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgba(self.theme.accent_bg))
-                            .border_1()
-                            .border_color(rgba(self.theme.accent_border))
-                            .text_sm()
-                            .text_color(rgba(self.theme.accent))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgba(self.theme.accent_hover)))
+                        kit::button(
+                            div().id("ssh-connect"),
+                            &self.theme,
+                            kit::ButtonKind::Primary,
+                            kit::ButtonSize::Dialog,
+                        )
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.connect_ssh(cx);
                             }))
@@ -847,17 +867,7 @@ impl CobDeckApp {
                     ),
             );
 
-        div()
-            .absolute()
-            .occlude()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(self.theme.overlay())
-            .child(panel)
+        kit::centered(kit::backdrop(div(), &self.theme, true)).child(panel)
     }
 
     /// VS Code's remote host picker: saved hosts first, then "Connect to
@@ -869,70 +879,28 @@ impl CobDeckApp {
         let mut rows = Vec::new();
         if self.is_remote() {
             rows.push(
-                div()
-                    .id("ssh-picker-local-window")
-                    .px_2()
-                    .py_2()
-                    .rounded_md()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(self.theme.hover)))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.close_ssh_picker(cx);
-                        if let Err(error) = this.open_local_window(cx) {
-                            this.error = Some(error);
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .w(px(18.0))
-                            .text_color(rgba(self.theme.accent))
-                            .child("▣"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgba(self.theme.text))
-                                    .child(self.tr("Open Local Window…", "打开本地窗口…")),
-                            )
-                            .child(div().text_xs().text_color(rgba(self.theme.dim)).child(
-                                self.tr(
-                                    "A separate local window, independent of this SSH host",
-                                    "一个独立的本地窗口，与该 SSH 主机互不影响",
-                                ),
-                            )),
-                    )
-                    .into_any_element(),
-            );
-        }
-        rows.push(
-            div()
-                .id("ssh-picker-new")
-                .px_2()
-                .py_2()
-                .rounded_md()
-                .flex()
-                .items_center()
+                kit::row(
+                    div().id("ssh-picker-local-window"),
+                    &self.theme,
+                    kit::RowProps {
+                        height: 32.0,
+                        ..kit::RowProps::list()
+                    },
+                )
+                .rounded(px(self.theme.metrics().radius_md))
                 .gap_3()
-                .cursor_pointer()
-                .hover(|style| style.bg(rgba(self.theme.hover)))
-                .on_click(cx.listener(|this, _event, window, cx| {
-                    this.open_ssh(window, cx);
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.close_ssh_picker(cx);
+                    if let Err(error) = this.open_local_window(cx) {
+                        this.error = Some(error);
+                    }
+                    cx.notify();
                 }))
                 .child(
                     div()
                         .w(px(18.0))
                         .text_color(rgba(self.theme.accent))
-                        .child("+"),
+                        .child("▣"),
                 )
                 .child(
                     div()
@@ -944,19 +912,64 @@ impl CobDeckApp {
                             div()
                                 .text_sm()
                                 .text_color(rgba(self.theme.text))
-                                .child(self.tr("Connect to Host…", "连接到主机…")),
+                                .child(self.tr("Open Local Window…", "打开本地窗口…")),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(rgba(self.theme.dim))
                                 .child(self.tr(
-                                    "Enter host, user, port and authentication",
-                                    "输入主机、用户、端口和认证方式",
+                                    "A separate local window, independent of this SSH host",
+                                    "一个独立的本地窗口，与该 SSH 主机互不影响",
                                 )),
                         ),
                 )
                 .into_any_element(),
+            );
+        }
+        rows.push(
+            kit::row(
+                div().id("ssh-picker-new"),
+                &self.theme,
+                kit::RowProps {
+                    height: 32.0,
+                    ..kit::RowProps::list()
+                },
+            )
+            .rounded(px(self.theme.metrics().radius_md))
+            .gap_3()
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.open_ssh(window, cx);
+            }))
+            .child(
+                div()
+                    .w(px(18.0))
+                    .text_color(rgba(self.theme.accent))
+                    .child("+"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgba(self.theme.text))
+                            .child(self.tr("Connect to Host…", "连接到主机…")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(self.theme.dim))
+                            .child(self.tr(
+                                "Enter host, user, port and authentication",
+                                "输入主机、用户、端口和认证方式",
+                            )),
+                    ),
+            )
+            .into_any_element(),
         );
 
         for (index, row) in sessions.iter().enumerate() {
@@ -981,56 +994,60 @@ impl CobDeckApp {
             };
             let can_connect = session.is_key() || session.has_secret();
             let row_id = format!("ssh-picker-{}", session.id);
+            let selected = self.ssh_picker_index == Some(index);
             rows.push(
-                div()
-                    .id(SharedString::from(row_id))
-                    .px_2()
-                    .py_2()
-                    .rounded_md()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(self.theme.hover)))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.connect_saved_session(
-                            sessions_for_connect[index].session.clone(),
-                            window,
-                            cx,
-                        );
-                    }))
-                    .child(
-                        div()
-                            .w(px(18.0))
-                            .text_color(rgba(if can_connect {
-                                self.theme.accent
-                            } else {
-                                self.theme.muted
-                            }))
-                            .child("⇄"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(rgba(self.theme.text))
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(rgba(self.theme.dim))
-                                    .child(auth_label),
-                            ),
-                    )
-                    .child(
+                kit::row(
+                    div().id(SharedString::from(row_id)),
+                    &self.theme,
+                    kit::RowProps {
+                        height: 32.0,
+                        ..kit::RowProps::list().selected(selected)
+                    },
+                )
+                .rounded(px(self.theme.metrics().radius_md))
+                .gap_3()
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    window.focus(&this.ssh_picker_focus);
+                    this.ssh_picker_index = Some(index);
+                    this.connect_saved_session(
+                        sessions_for_connect[index].session.clone(),
+                        window,
+                        cx,
+                    );
+                }))
+                .child(
+                    div()
+                        .w(px(18.0))
+                        .text_color(rgba(if can_connect {
+                            self.theme.accent
+                        } else {
+                            self.theme.muted
+                        }))
+                        .child("⇄"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_sm()
+                                .text_color(rgba(self.theme.text))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgba(self.theme.dim))
+                                .child(auth_label),
+                        ),
+                )
+                .child(
+                    kit::icon_button(
                         div()
                             .id(SharedString::from(format!(
                                 "ssh-picker-edit-{}",
@@ -1041,27 +1058,20 @@ impl CobDeckApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded_sm()
+                            .rounded(px(self.theme.metrics().radius_sm))
                             .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .cursor_pointer()
-                            .hover(|style| {
-                                style
-                                    .bg(rgba(self.theme.hover))
-                                    .text_color(rgba(self.theme.text))
-                            })
-                            .on_click(cx.listener(move |this, _event, window, cx| {
-                                cx.stop_propagation();
-                                this.edit_saved_ssh(
-                                    sessions_for_edit[index].session.clone(),
-                                    window,
-                                    cx,
-                                );
-                            }))
-                            // Same mirrored pencil as the form's saved list.
-                            .child("🖉"),
+                            .text_color(rgba(self.theme.muted)),
+                        &self.theme,
                     )
-                    .child(
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        cx.stop_propagation();
+                        this.edit_saved_ssh(sessions_for_edit[index].session.clone(), window, cx);
+                    }))
+                    // Same mirrored pencil as the form's saved list.
+                    .child("🖉"),
+                )
+                .child(
+                    kit::window_control_button(
                         div()
                             .id(SharedString::from(format!(
                                 "ssh-picker-delete-{}",
@@ -1072,25 +1082,22 @@ impl CobDeckApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded_sm()
+                            .rounded(px(self.theme.metrics().radius_sm))
                             .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .cursor_pointer()
-                            .hover(|style| {
-                                style
-                                    .bg(rgba(self.theme.danger_bg))
-                                    .text_color(rgba(self.theme.danger))
-                            })
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.request_delete_saved_ssh(
-                                    sessions_for_delete[index].session.clone(),
-                                    cx,
-                                );
-                            }))
-                            .child("×"),
+                            .text_color(rgba(self.theme.muted)),
+                        &self.theme,
+                        true,
                     )
-                    .into_any_element(),
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.request_delete_saved_ssh(
+                            sessions_for_delete[index].session.clone(),
+                            cx,
+                        );
+                    }))
+                    .child("×"),
+                )
+                .into_any_element(),
             );
         }
 
@@ -1132,15 +1139,16 @@ impl CobDeckApp {
                             .child(self.tr("Remote", "远程")),
                     )
                     .child(
-                        div()
-                            .id("ssh-picker-close")
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgba(self.theme.hover)))
+                        kit::icon_button(
+                            div()
+                                .id("ssh-picker-close")
+                                .px_2()
+                                .py_1()
+                                .rounded(px(self.theme.metrics().radius_sm))
+                                .text_xs()
+                                .text_color(rgba(self.theme.muted)),
+                            &self.theme,
+                        )
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.close_ssh_picker(cx);
                             }))
@@ -1164,6 +1172,7 @@ impl CobDeckApp {
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .track_focus(&self.ssh_picker_focus)
                     .children(rows),
             )
             .child(
@@ -1176,16 +1185,7 @@ impl CobDeckApp {
                     )),
             );
 
-        div()
-            .absolute()
-            .occlude()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(self.theme.overlay())
+        kit::centered(kit::backdrop(div(), &self.theme, true))
             .child(panel)
             .into_any_element()
     }

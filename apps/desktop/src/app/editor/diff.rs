@@ -1390,22 +1390,19 @@ impl CobDeckApp {
                                 .items_center()
                                 .gap_1()
                                 .child(
-                                    div()
-                                        .id("diff-prev")
-                                        .px_1()
-                                        .rounded_sm()
-                                        .text_xs()
-                                        .text_color(rgba(self.theme.muted))
-                                        .cursor_pointer()
-                                        .hover(|style| {
-                                            style
-                                                .bg(rgba(self.theme.hover))
-                                                .text_color(rgba(self.theme.text))
-                                        })
-                                        .on_click(cx.listener(|this, _event, _window, cx| {
-                                            this.diff_nav(-1, cx);
-                                        }))
-                                        .child("↑"),
+                                    kit::icon_button(
+                                        div()
+                                            .id("diff-prev")
+                                            .px_1()
+                                            .rounded(px(self.theme.metrics().radius_sm))
+                                            .text_xs()
+                                            .text_color(rgba(self.theme.muted)),
+                                        &self.theme,
+                                    )
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.diff_nav(-1, cx);
+                                    }))
+                                    .child("↑"),
                                 )
                                 .child(
                                     div()
@@ -1416,22 +1413,19 @@ impl CobDeckApp {
                                         .child(format!("{current} / {total}")),
                                 )
                                 .child(
-                                    div()
-                                        .id("diff-next")
-                                        .px_1()
-                                        .rounded_sm()
-                                        .text_xs()
-                                        .text_color(rgba(self.theme.muted))
-                                        .cursor_pointer()
-                                        .hover(|style| {
-                                            style
-                                                .bg(rgba(self.theme.hover))
-                                                .text_color(rgba(self.theme.text))
-                                        })
-                                        .on_click(cx.listener(|this, _event, _window, cx| {
-                                            this.diff_nav(1, cx);
-                                        }))
-                                        .child("↓"),
+                                    kit::icon_button(
+                                        div()
+                                            .id("diff-next")
+                                            .px_1()
+                                            .rounded(px(self.theme.metrics().radius_sm))
+                                            .text_xs()
+                                            .text_color(rgba(self.theme.muted)),
+                                        &self.theme,
+                                    )
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.diff_nav(1, cx);
+                                    }))
+                                    .child("↓"),
                                 ),
                         )
                     })
@@ -1441,54 +1435,51 @@ impl CobDeckApp {
                             .is_some_and(|undo| undo.matches(&diff.path, staged)),
                         |this| {
                             this.child(
-                                div()
-                                    .id("diff-undo-revert")
-                                    .px_1()
-                                    .rounded_sm()
-                                    .text_xs()
-                                    .text_color(rgba(self.theme.accent))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(self.theme.accent_bg)))
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.diff_undo_revert(cx);
-                                    }))
-                                    .child(self.tr("Undo revert", "撤销还原")),
+                                kit::button(
+                                    div().id("diff-undo-revert"),
+                                    &self.theme,
+                                    kit::ButtonKind::Accent,
+                                    kit::ButtonSize::Compact,
+                                )
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.diff_undo_revert(cx);
+                                }))
+                                .child(self.tr("Undo revert", "撤销还原")),
                             )
                         },
                     )
                     .child(
-                        div()
-                            .id("diff-fullscreen")
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .text_xs()
-                            .text_color(rgba(self.theme.accent))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgba(self.theme.accent_bg)))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.editor_fullscreen = !this.editor_fullscreen;
-                                this.focus_editor_pending = true;
-                                cx.notify();
-                            }))
-                            .child(if self.editor_fullscreen {
-                                self.tr("Restore", "还原")
-                            } else {
-                                self.tr("Fullscreen", "全屏")
-                            }),
+                        kit::button(
+                            div().id("diff-fullscreen"),
+                            &self.theme,
+                            kit::ButtonKind::Accent,
+                            kit::ButtonSize::Compact,
+                        )
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.editor_fullscreen = !this.editor_fullscreen;
+                            this.focus_editor_pending = true;
+                            cx.notify();
+                        }))
+                        .child(if self.editor_fullscreen {
+                            self.tr("Restore", "还原")
+                        } else {
+                            self.tr("Fullscreen", "全屏")
+                        }),
                     )
                     .child(
-                        div()
-                            .id("diff-close")
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(self.theme.text)))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.close_open_file(cx);
-                            }))
-                            .child("×"),
+                        kit::text_action(
+                            div()
+                                .id("diff-close")
+                                .px_1()
+                                .text_xs()
+                                .text_color(rgba(self.theme.muted)),
+                            &self.theme,
+                            kit::ActionTone::Inherit,
+                        )
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.close_open_file(cx);
+                        }))
+                        .child("×"),
                     ),
             )
             .when(error.is_some(), |this| {
@@ -1509,15 +1500,15 @@ impl CobDeckApp {
                                 .child(error.clone().unwrap_or_default()),
                         )
                         .child(
-                            div()
-                                .id("diff-reload")
-                                .text_xs()
-                                .text_color(rgba(self.theme.accent))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.diff_reload_active(cx);
-                                }))
-                                .child(self.tr("Reload", "重新加载")),
+                            kit::text_action(
+                                div().id("diff-reload").text_xs(),
+                                &self.theme,
+                                kit::ActionTone::Accent,
+                            )
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.diff_reload_active(cx);
+                            }))
+                            .child(self.tr("Reload", "重新加载")),
                         ),
                 )
             })
@@ -1827,7 +1818,7 @@ impl CobDeckApp {
         } else {
             format!("⋯ {count} {}", self.tr("unchanged lines", "行未更改"))
         };
-        div()
+        kit::toolbar_button(div(), &self.theme)
             .id(SharedString::from(format!("diff-gap-toggle-{gap_index}")))
             .h(px(EDITOR_LINE_HEIGHT))
             .flex_shrink_0()
@@ -1839,8 +1830,6 @@ impl CobDeckApp {
             .bg(rgba(self.theme.panel_alt))
             .text_xs()
             .text_color(rgba(self.theme.muted))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgba(self.theme.hover)))
             .on_click(cx.listener(move |_this, _event, _window, cx| {
                 let mut borrowed = gap_view.borrow_mut();
                 if !borrowed.expanded_gaps.remove(&gap_index) {
@@ -2010,7 +1999,7 @@ impl CobDeckApp {
         let middle = match revert_hunk {
             Some(hunk_index) => {
                 let revert_view = view.clone();
-                div()
+                kit::text_action(div(), &self.theme, kit::ActionTone::InheritDanger)
                     // The element belongs to this specific diff view, not to
                     // a tab position that can change between frames.
                     .id(SharedString::from(format!(
@@ -2025,8 +2014,6 @@ impl CobDeckApp {
                     .justify_center()
                     .text_sm()
                     .text_color(rgba(self.theme.accent))
-                    .cursor_pointer()
-                    .hover(|style| style.text_color(rgba(self.theme.danger)))
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         cx.stop_propagation();
                         this.diff_revert_hunk(&revert_view, hunk_index, cx);

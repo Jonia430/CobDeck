@@ -694,6 +694,50 @@ impl CobDeckApp {
         cx.notify();
     }
 
+    /// Keyboard semantics for the SEARCH result list, shared with FILES and
+    /// GIT through `kit::row`. Arrows move the active hit, Enter opens it.
+    pub(super) fn handle_search_row_key(
+        &mut self,
+        key: kit::RowKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self.file_search.results.len();
+        if count == 0 {
+            return;
+        }
+        let current = (self.file_search.index < count).then_some(self.file_search.index);
+        let mut nav = kit::RowNav::new();
+        nav.set_cursor(current);
+        let Some(transition) = nav.handle(key, count) else {
+            return;
+        };
+        match transition {
+            kit::RowTransition::Move(next) => {
+                self.file_search.index = next;
+                let row = {
+                    let cache = self.search_rows_cache.borrow();
+                    cache.rows.iter().position(|row| match row {
+                        SearchListRow::File { index }
+                        | SearchListRow::Content { index }
+                        | SearchListRow::ContextBefore { index, .. }
+                        | SearchListRow::ContextAfter { index, .. } => *index == next,
+                        SearchListRow::Group { .. } => false,
+                    })
+                };
+                if let Some(row) = row {
+                    self.search_scroll
+                        .scroll_to_item(row, ScrollStrategy::Center);
+                }
+                cx.notify();
+            }
+            kit::RowTransition::Activate(index) => {
+                self.open_file_search_hit(index, window, cx);
+            }
+            kit::RowTransition::ContextMenu(_) | kit::RowTransition::Toggle(_, _) => {}
+        }
+    }
+
     /// The dedicated SEARCH view: options, include/exclude, grouped results
     /// and Replace with a one-step undo.
     pub(super) fn render_search(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -701,27 +745,7 @@ impl CobDeckApp {
                       label: &'static str,
                       active: bool,
                       action: fn(&mut Self, &mut Window, &mut Context<Self>)| {
-            div()
-                .id(id)
-                .w(px(20.0))
-                .h(px(20.0))
-                .rounded_sm()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .flex_shrink_0()
-                .cursor_pointer()
-                .when(active, |this| {
-                    this.bg(rgba(self.theme.accent_bg))
-                        .text_color(rgba(self.theme.accent))
-                        .border_1()
-                        .border_color(rgba(self.theme.accent_border))
-                })
-                .when(!active, |this| {
-                    this.text_color(rgba(self.theme.muted))
-                        .hover(|style| style.bg(rgba(self.theme.hover)))
-                })
+            kit::icon_toggle(div().id(id), &self.theme, active)
                 .on_click(cx.listener(move |this, _event, window, cx| action(this, window, cx)))
                 .child(label)
         };
@@ -797,25 +821,26 @@ impl CobDeckApp {
                     .items_center()
                     .gap_1()
                     .child(
-                        div()
-                            .id("search-replace-toggle")
-                            .w(px(16.0))
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                this.file_search.replace_open = !this.file_search.replace_open;
-                                if this.file_search.replace_open {
-                                    this.file_search.replace.read(cx).focus(window);
-                                }
-                                cx.notify();
-                            }))
-                            .child(if self.file_search.replace_open {
-                                "▾"
-                            } else {
-                                "▸"
-                            }),
+                        kit::text_action(
+                            div()
+                                .id("search-replace-toggle")
+                                .w(px(16.0))
+                                .flex_shrink_0(),
+                            &self.theme,
+                            kit::ActionTone::Muted,
+                        )
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.file_search.replace_open = !this.file_search.replace_open;
+                            if this.file_search.replace_open {
+                                this.file_search.replace.read(cx).focus(window);
+                            }
+                            cx.notify();
+                        }))
+                        .child(if self.file_search.replace_open {
+                            "▾"
+                        } else {
+                            "▸"
+                        }),
                     )
                     .child(
                         div()
@@ -896,46 +921,38 @@ impl CobDeckApp {
                                 .items_center()
                                 .gap_0p5()
                                 .child(
-                                    div()
-                                        .id("search-view-replace-one")
-                                        .flex_1()
-                                        .h(px(20.0))
-                                        .rounded_sm()
-                                        .bg(rgba(self.theme.input_bg))
-                                        .border_1()
-                                        .border_color(rgba(self.theme.border_strong))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_xs()
-                                        .text_color(rgba(self.theme.text_secondary))
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(rgba(self.theme.hover)))
-                                        .on_click(cx.listener(|this, _event, _window, cx| {
-                                            this.replace_selected_file_search_hit(cx);
-                                        }))
-                                        .child(self.tr("Replace", "替换")),
+                                    kit::button(
+                                        div().id("search-view-replace-one"),
+                                        &self.theme,
+                                        kit::ButtonKind::Secondary,
+                                        kit::ButtonSize::Compact,
+                                    )
+                                    .flex_1()
+                                    .h(px(20.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.replace_selected_file_search_hit(cx);
+                                    }))
+                                    .child(self.tr("Replace", "替换")),
                                 )
                                 .child(
-                                    div()
-                                        .id("search-view-replace-all")
-                                        .flex_1()
-                                        .h(px(20.0))
-                                        .rounded_sm()
-                                        .bg(rgba(self.theme.accent_bg))
-                                        .border_1()
-                                        .border_color(rgba(self.theme.accent_border))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_xs()
-                                        .text_color(rgba(self.theme.accent))
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(rgba(self.theme.accent_hover)))
-                                        .on_click(cx.listener(|this, _event, _window, cx| {
-                                            this.replace_all_file_search(cx);
-                                        }))
-                                        .child(self.tr("All", "全部")),
+                                    kit::button(
+                                        div().id("search-view-replace-all"),
+                                        &self.theme,
+                                        kit::ButtonKind::Primary,
+                                        kit::ButtonSize::Compact,
+                                    )
+                                    .flex_1()
+                                    .h(px(20.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.replace_all_file_search(cx);
+                                    }))
+                                    .child(self.tr("All", "全部")),
                                 ),
                         ),
                 )
@@ -957,53 +974,55 @@ impl CobDeckApp {
                                 .items_center()
                                 .gap_2()
                                 .child(
-                                    div()
-                                        .id("search-preserve-case")
-                                        .text_xs()
-                                        .text_color(rgba(if self.file_search.preserve_case {
-                                            self.theme.accent
-                                        } else {
-                                            self.theme.muted
-                                        }))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _event, _window, cx| {
-                                            this.file_search.preserve_case =
-                                                !this.file_search.preserve_case;
-                                            cx.notify();
-                                        }))
-                                        .child(format!(
-                                            "AB {}",
-                                            self.tr("preserve case", "保留大小写")
+                                    kit::text_action(
+                                        div().id("search-preserve-case").text_xs().text_color(
+                                            rgba(if self.file_search.preserve_case {
+                                                self.theme.accent
+                                            } else {
+                                                self.theme.muted
+                                            }),
+                                        ),
+                                        &self.theme,
+                                        kit::ActionTone::Inherit,
+                                    )
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.file_search.preserve_case =
+                                            !this.file_search.preserve_case;
+                                        cx.notify();
+                                    }))
+                                    .child(format!(
+                                        "AB {}",
+                                        self.tr("preserve case", "保留大小写")
+                                    )),
+                                )
+                                .child(
+                                    kit::text_action(
+                                        div().id("search-multiline").text_xs().text_color(rgba(
+                                            if self.file_search.multiline {
+                                                self.theme.accent
+                                            } else {
+                                                self.theme.muted
+                                            },
                                         )),
+                                        &self.theme,
+                                        kit::ActionTone::Inherit,
+                                    )
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.file_search.multiline = !this.file_search.multiline;
+                                        this.rerun_file_search(cx);
+                                    }))
+                                    .child(self.tr("multiline", "多行")),
                                 )
                                 .child(
-                                    div()
-                                        .id("search-multiline")
-                                        .text_xs()
-                                        .text_color(rgba(if self.file_search.multiline {
-                                            self.theme.accent
-                                        } else {
-                                            self.theme.muted
-                                        }))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _event, _window, cx| {
-                                            this.file_search.multiline =
-                                                !this.file_search.multiline;
-                                            this.rerun_file_search(cx);
-                                        }))
-                                        .child(self.tr("multiline", "多行")),
-                                )
-                                .child(
-                                    div()
-                                        .id("search-context-less")
-                                        .px_1()
-                                        .text_xs()
-                                        .text_color(rgba(self.theme.muted))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _event, _window, cx| {
-                                            this.adjust_search_context(-1, cx);
-                                        }))
-                                        .child("−"),
+                                    kit::row_action(
+                                        div().id("search-context-less"),
+                                        &self.theme,
+                                        kit::ActionTone::Muted,
+                                    )
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.adjust_search_context(-1, cx);
+                                    }))
+                                    .child("−"),
                                 )
                                 .child(div().text_xs().text_color(rgba(self.theme.faint)).child(
                                     format!(
@@ -1013,32 +1032,32 @@ impl CobDeckApp {
                                     ),
                                 ))
                                 .child(
-                                    div()
-                                        .id("search-context-more")
-                                        .px_1()
-                                        .text_xs()
-                                        .text_color(rgba(self.theme.muted))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _event, _window, cx| {
-                                            this.adjust_search_context(1, cx);
-                                        }))
-                                        .child("+"),
+                                    kit::row_action(
+                                        div().id("search-context-more"),
+                                        &self.theme,
+                                        kit::ActionTone::Muted,
+                                    )
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.adjust_search_context(1, cx);
+                                    }))
+                                    .child("+"),
                                 )
                                 .child(
-                                    div()
-                                        .id("search-max")
-                                        .px_1()
-                                        .text_xs()
-                                        .text_color(rgba(self.theme.muted))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _event, _window, cx| {
-                                            this.cycle_search_max(cx);
-                                        }))
-                                        .child(if self.file_search.max_results == 0 {
+                                    kit::row_action(
+                                        div().id("search-max"),
+                                        &self.theme,
+                                        kit::ActionTone::Muted,
+                                    )
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.cycle_search_max(cx);
+                                    }))
+                                    .child(
+                                        if self.file_search.max_results == 0 {
                                             "max ∞".to_string()
                                         } else {
                                             format!("max {}", self.file_search.max_results)
-                                        }),
+                                        },
+                                    ),
                                 ),
                         ),
                 )
@@ -1060,15 +1079,15 @@ impl CobDeckApp {
                         )
                         .when(self.file_search.replace_undo.is_some(), |this| {
                             this.child(
-                                div()
-                                    .id("search-undo-replace")
-                                    .text_xs()
-                                    .text_color(rgba(self.theme.accent))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.undo_search_replace(cx);
-                                    }))
-                                    .child(self.tr("Undo", "撤销")),
+                                kit::text_action(
+                                    div().id("search-undo-replace").text_xs(),
+                                    &self.theme,
+                                    kit::ActionTone::Accent,
+                                )
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.undo_search_replace(cx);
+                                }))
+                                .child(self.tr("Undo", "撤销")),
                             )
                         }),
                 )
@@ -1100,6 +1119,7 @@ impl CobDeckApp {
                     .min_h(px(0.0))
                     .flex()
                     .flex_col()
+                    .track_focus(&self.search_focus)
                     .when(
                         !self.file_search.busy
                             && !self.file_search.query.is_empty()
@@ -1191,75 +1211,70 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let path_for_click = path.to_string();
-        div()
-            .id(SharedString::from(format!("search-group-{path}")))
-            .px_2()
-            .h(px(SEARCH_ROW_HEIGHT))
-            .flex()
-            .items_center()
-            .gap_1()
-            .cursor_pointer()
-            .hover(|style| style.bg(rgba(self.theme.hover)))
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                if !this.file_search.collapsed_files.remove(&path_for_click) {
-                    this.file_search
-                        .collapsed_files
-                        .insert(path_for_click.clone());
-                }
-                this.file_search.view_revision += 1;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .w(px(12.0))
-                    .text_xs()
-                    .text_color(rgba(self.theme.muted))
-                    .child(if collapsed { "▸" } else { "▾" }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgba(self.theme.text))
-                    .child(path.to_string()),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgba(self.theme.faint))
-                    .child(count.to_string()),
-            )
-            .into_any_element()
+        kit::row(
+            div().id(SharedString::from(format!("search-group-{path}"))),
+            &self.theme,
+            kit::RowProps::compact(),
+        )
+        .on_click(cx.listener(move |this, _event, window, cx| {
+            window.focus(&this.search_focus);
+            if !this.file_search.collapsed_files.remove(&path_for_click) {
+                this.file_search
+                    .collapsed_files
+                    .insert(path_for_click.clone());
+            }
+            this.file_search.view_revision += 1;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .w(px(12.0))
+                .text_xs()
+                .text_color(rgba(self.theme.muted))
+                .child(if collapsed { "▸" } else { "▾" }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_xs()
+                .text_color(rgba(self.theme.text))
+                .child(path.to_string()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgba(self.theme.faint))
+                .child(count.to_string()),
+        )
+        .into_any_element()
     }
 
     fn search_file_row(&self, index: usize, name: &str, cx: &mut Context<Self>) -> AnyElement {
         let selected = index == self.file_search.index;
-        div()
-            .id(SharedString::from(format!("search-hit-{index}")))
-            .pl(px(24.0))
-            .pr_2()
-            .h(px(SEARCH_ROW_HEIGHT))
-            .flex()
-            .items_center()
-            .gap_1()
-            .cursor_pointer()
-            .when(selected, |this| this.bg(rgba(self.theme.selected)))
-            .hover(|style| style.bg(rgba(self.theme.hover)))
-            .on_click(cx.listener(move |this, _event, window, cx| {
-                this.file_search.index = index;
-                this.open_file_search_hit(index, window, cx);
-            }))
-            .child(
-                div()
-                    .flex_1()
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgba(self.theme.text_secondary))
-                    .child(format!("▤ {name}")),
-            )
-            .into_any_element()
+        kit::row(
+            div().id(SharedString::from(format!("search-hit-{index}"))),
+            &self.theme,
+            kit::RowProps {
+                padding_left: 24.0,
+                ..kit::RowProps::compact().selected(selected)
+            },
+        )
+        .on_click(cx.listener(move |this, _event, window, cx| {
+            window.focus(&this.search_focus);
+            this.file_search.index = index;
+            this.open_file_search_hit(index, window, cx);
+        }))
+        .child(
+            div()
+                .flex_1()
+                .truncate()
+                .text_xs()
+                .text_color(rgba(self.theme.text_secondary))
+                .child(format!("▤ {name}")),
+        )
+        .into_any_element()
     }
 
     fn search_content_row(
@@ -1270,44 +1285,42 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = index == self.file_search.index;
-        div()
-            .id(SharedString::from(format!("search-hit-{index}")))
-            .pl(px(24.0))
-            .pr_2()
-            .h(px(SEARCH_ROW_HEIGHT))
-            .flex()
-            .items_center()
-            .gap_1()
-            .cursor_pointer()
-            .when(selected, |this| this.bg(rgba(self.theme.selected)))
-            .hover(|style| style.bg(rgba(self.theme.hover)))
-            .on_click(cx.listener(move |this, _event, window, cx| {
-                this.file_search.index = index;
-                this.open_file_search_hit(index, window, cx);
-            }))
-            .child(
-                div()
-                    .w(px(36.0))
-                    .flex_shrink_0()
-                    .text_right()
-                    .text_xs()
-                    .text_color(rgba(self.theme.faint))
-                    .child(line.to_string()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgba(if selected {
-                        self.theme.text
-                    } else {
-                        self.theme.text_secondary
-                    }))
-                    .child(preview.to_string()),
-            )
-            .into_any_element()
+        kit::row(
+            div().id(SharedString::from(format!("search-hit-{index}"))),
+            &self.theme,
+            kit::RowProps {
+                padding_left: 24.0,
+                ..kit::RowProps::compact().selected(selected)
+            },
+        )
+        .on_click(cx.listener(move |this, _event, window, cx| {
+            window.focus(&this.search_focus);
+            this.file_search.index = index;
+            this.open_file_search_hit(index, window, cx);
+        }))
+        .child(
+            div()
+                .w(px(36.0))
+                .flex_shrink_0()
+                .text_right()
+                .text_xs()
+                .text_color(rgba(self.theme.faint))
+                .child(line.to_string()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_xs()
+                .text_color(rgba(if selected {
+                    self.theme.text
+                } else {
+                    self.theme.text_secondary
+                }))
+                .child(preview.to_string()),
+        )
+        .into_any_element()
     }
 
     fn search_context_row(
@@ -1320,27 +1333,26 @@ impl CobDeckApp {
     ) -> AnyElement {
         let selected = index == self.file_search.index;
         let side = if after { "after" } else { "before" };
-        div()
-            .id(SharedString::from(format!(
-                "search-context-{side}-{index}-{offset}"
-            )))
-            .pl(px(24.0))
-            .pr_2()
-            .h(px(SEARCH_ROW_HEIGHT))
-            .flex()
-            .items_center()
-            .truncate()
-            .text_xs()
-            .text_color(rgba(self.theme.faint))
-            .cursor_pointer()
-            .when(selected, |this| this.bg(rgba(self.theme.selected)))
-            .hover(|style| style.bg(rgba(self.theme.hover)))
-            .on_click(cx.listener(move |this, _event, window, cx| {
-                this.file_search.index = index;
-                this.open_file_search_hit(index, window, cx);
-            }))
-            .child(text.to_string())
-            .into_any_element()
+        kit::row(
+            div()
+                .id(SharedString::from(format!(
+                    "search-context-{side}-{index}-{offset}"
+                )))
+                .truncate()
+                .text_color(rgba(self.theme.faint)),
+            &self.theme,
+            kit::RowProps {
+                padding_left: 24.0,
+                ..kit::RowProps::compact().selected(selected)
+            },
+        )
+        .on_click(cx.listener(move |this, _event, window, cx| {
+            window.focus(&this.search_focus);
+            this.file_search.index = index;
+            this.open_file_search_hit(index, window, cx);
+        }))
+        .child(text.to_string())
+        .into_any_element()
     }
 }
 

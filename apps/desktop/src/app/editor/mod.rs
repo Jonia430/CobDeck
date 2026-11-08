@@ -1585,79 +1585,72 @@ impl CobDeckApp {
             let close_index = index;
             let menu_path = tab.path.clone();
             editor_tabs.push(
-                div()
-                    .id(SharedString::from(format!("editor-tab-{index}")))
-                    .h_full()
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .border_r_1()
-                    .border_color(rgba(self.theme.border))
-                    .cursor_pointer()
-                    .when(active, |this| this.bg(rgba(self.theme.selected)))
-                    .hover(|style| style.bg(rgba(self.theme.hover)))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.open_context_menu(
-                                ContextMenuTarget::EditorTab(menu_path.clone()),
-                                f32::from(event.position.x),
-                                f32::from(event.position.y),
-                                window,
-                                cx,
-                            );
-                        }),
+                kit::editor_tab(
+                    div().id(SharedString::from(format!("editor-tab-{index}"))),
+                    &self.theme,
+                    active,
+                )
+                .px_2()
+                .gap_1()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_context_menu(
+                            ContextMenuTarget::EditorTab(menu_path.clone()),
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+                .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
+                    if let Some(target) = this.position_of(index) {
+                        this.remember_position(&target);
+                    }
+                    this.active_editor = index;
+                    if let ClickEvent::Mouse(event) = event
+                        && event.down.click_count >= 2
+                        && let Some(file) = this.editors.get_mut(index)
+                    {
+                        file.tab_preview = false;
+                    }
+                    this.focus_editor_pending = true;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(if active {
+                            self.theme.text
+                        } else if tab.tab_preview {
+                            self.theme.dim
+                        } else {
+                            self.theme.muted
+                        }))
+                        .child(label),
+                )
+                .when(modified, |this| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(self.theme.accent))
+                            .child("●"),
                     )
-                    .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
-                        if let Some(target) = this.position_of(index) {
-                            this.remember_position(&target);
-                        }
-                        this.active_editor = index;
-                        if let ClickEvent::Mouse(event) = event
-                            && event.down.click_count >= 2
-                            && let Some(file) = this.editors.get_mut(index)
-                        {
-                            file.tab_preview = false;
-                        }
-                        this.focus_editor_pending = true;
-                        cx.notify();
+                })
+                .child(
+                    kit::tab_close(
+                        div().id(SharedString::from(format!("editor-tab-close-{index}"))),
+                        &self.theme,
+                    )
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.close_editor_at(close_index, cx);
                     }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(if active {
-                                self.theme.text
-                            } else if tab.tab_preview {
-                                self.theme.dim
-                            } else {
-                                self.theme.muted
-                            }))
-                            .child(label),
-                    )
-                    .when(modified, |this| {
-                        this.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgba(self.theme.accent))
-                                .child("●"),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("editor-tab-close-{index}")))
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .hover(|style| style.text_color(rgba(self.theme.text)))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.close_editor_at(close_index, cx);
-                            }))
-                            .child("×"),
-                    )
-                    .into_any_element(),
+                    .child("×"),
+                )
+                .into_any_element(),
             );
         }
         let tabs = div()
@@ -1701,7 +1694,7 @@ impl CobDeckApp {
                     .children(editor_tabs),
             )
             .child(
-                div()
+                kit::icon_button(div(), &self.theme)
                     .id("editor-tabs-menu")
                     .h_full()
                     .px_2()
@@ -1712,12 +1705,6 @@ impl CobDeckApp {
                     .border_color(rgba(self.theme.border))
                     .text_xs()
                     .text_color(rgba(self.theme.muted))
-                    .cursor_pointer()
-                    .hover(|style| {
-                        style
-                            .bg(rgba(self.theme.hover))
-                            .text_color(rgba(self.theme.text))
-                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -1811,96 +1798,87 @@ impl CobDeckApp {
             .children(image_controls)
             .when(!file.binary && !file.read_only, |this| {
                 this.child(
-                    div()
-                        .id("editor-revert")
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .text_xs()
-                        .text_color(rgba(self.theme.muted))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgba(self.theme.accent_bg)))
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.reload_active_from_disk(cx);
-                        }))
-                        .child(self.tr("Revert", "还原")),
+                    kit::button(
+                        div().id("editor-revert"),
+                        &self.theme,
+                        kit::ButtonKind::Accent,
+                        kit::ButtonSize::Compact,
+                    )
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.reload_active_from_disk(cx);
+                    }))
+                    .child(self.tr("Revert", "还原")),
                 )
             })
             .when(self.editors.iter().any(|file| file.dirty()), |this| {
                 this.child(
-                    div()
-                        .id("editor-save-all")
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .text_xs()
-                        .text_color(rgba(self.theme.accent))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgba(self.theme.accent_bg)))
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.save_all_open_files(cx);
-                        }))
-                        .child(self.tr("Save All", "全部保存")),
+                    kit::button(
+                        div().id("editor-save-all"),
+                        &self.theme,
+                        kit::ButtonKind::Accent,
+                        kit::ButtonSize::Compact,
+                    )
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.save_all_open_files(cx);
+                    }))
+                    .child(self.tr("Save All", "全部保存")),
                 )
             })
             .when(file.language == "markdown" && !file.binary, |this| {
                 this.child(
-                    div()
-                        .id("editor-preview-toggle")
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .text_xs()
-                        .text_color(rgba(if file.preview {
-                            self.theme.accent
-                        } else {
-                            self.theme.muted
-                        }))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgba(self.theme.accent_bg)))
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.toggle_markdown_preview(cx);
-                        }))
-                        .child(if file.preview {
-                            self.tr("Edit", "编辑")
-                        } else {
-                            self.tr("Preview", "预览")
-                        }),
+                    kit::button(
+                        div().id("editor-preview-toggle"),
+                        &self.theme,
+                        kit::ButtonKind::Accent,
+                        kit::ButtonSize::Compact,
+                    )
+                    .text_color(rgba(if file.preview {
+                        self.theme.accent
+                    } else {
+                        self.theme.muted
+                    }))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.toggle_markdown_preview(cx);
+                    }))
+                    .child(if file.preview {
+                        self.tr("Edit", "编辑")
+                    } else {
+                        self.tr("Preview", "预览")
+                    }),
                 )
             })
             .child(
-                div()
-                    .id("editor-fullscreen")
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .text_xs()
-                    .text_color(rgba(self.theme.accent))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(self.theme.accent_bg)))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.editor_fullscreen = !this.editor_fullscreen;
-                        this.focus_editor_pending = true;
-                        cx.notify();
-                    }))
-                    .child(if self.editor_fullscreen {
-                        self.tr("Restore", "还原")
-                    } else {
-                        self.tr("Fullscreen", "全屏")
-                    }),
+                kit::button(
+                    div().id("editor-fullscreen"),
+                    &self.theme,
+                    kit::ButtonKind::Accent,
+                    kit::ButtonSize::Compact,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.editor_fullscreen = !this.editor_fullscreen;
+                    this.focus_editor_pending = true;
+                    cx.notify();
+                }))
+                .child(if self.editor_fullscreen {
+                    self.tr("Restore", "还原")
+                } else {
+                    self.tr("Fullscreen", "全屏")
+                }),
             )
             .child(
-                div()
-                    .id("close-file")
-                    .px_1()
-                    .text_xs()
-                    .text_color(rgba(self.theme.muted))
-                    .cursor_pointer()
-                    .hover(|style| style.text_color(rgba(self.theme.text)))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.close_open_file(cx);
-                    }))
-                    .child("×"),
+                kit::text_action(
+                    div()
+                        .id("close-file")
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgba(self.theme.muted)),
+                    &self.theme,
+                    kit::ActionTone::Inherit,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.close_open_file(cx);
+                }))
+                .child("×"),
             );
 
         let body = if file.binary {
@@ -2068,30 +2046,29 @@ impl CobDeckApp {
                                 )),
                         )
                         .child(
-                            div()
-                                .id("conflict-reload")
-                                .px_2()
-                                .py_1()
-                                .text_xs()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.reload_active_file(cx);
-                                    cx.notify();
-                                }))
-                                .child(self.tr("Reload", "重新加载")),
+                            kit::button(
+                                div().id("conflict-reload"),
+                                &self.theme,
+                                kit::ButtonKind::Accent,
+                                kit::ButtonSize::Compact,
+                            )
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.reload_active_file(cx);
+                                cx.notify();
+                            }))
+                            .child(self.tr("Reload", "重新加载")),
                         )
                         .child(
-                            div()
-                                .id("conflict-force")
-                                .px_2()
-                                .py_1()
-                                .text_xs()
-                                .text_color(rgba(self.theme.danger))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.save_open_file(true, cx);
-                                }))
-                                .child(self.tr("Force", "强制")),
+                            kit::button(
+                                div().id("conflict-force"),
+                                &self.theme,
+                                kit::ButtonKind::Danger,
+                                kit::ButtonSize::Compact,
+                            )
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.save_open_file(true, cx);
+                            }))
+                            .child(self.tr("Force", "强制")),
                         ),
                 )
             })
@@ -2126,46 +2103,44 @@ impl CobDeckApp {
                         )
                         .when(!deleted, |this| {
                             this.child(
-                                div()
-                                    .id("external-reload")
-                                    .px_2()
-                                    .py_1()
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.reload_active_from_disk(cx);
-                                    }))
-                                    .child(self.tr("Reload", "重新加载")),
+                                kit::button(
+                                    div().id("external-reload"),
+                                    &self.theme,
+                                    kit::ButtonKind::Accent,
+                                    kit::ButtonSize::Compact,
+                                )
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.reload_active_from_disk(cx);
+                                }))
+                                .child(self.tr("Reload", "重新加载")),
                             )
                         })
                         .child(
-                            div()
-                                .id("external-keep")
-                                .px_2()
-                                .py_1()
-                                .text_xs()
-                                .text_color(rgba(self.theme.accent))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    if let Some(file) = this.active_file_mut() {
-                                        file.external_change = None;
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(self.tr("Keep", "保留")),
+                            kit::button(
+                                div().id("external-keep"),
+                                &self.theme,
+                                kit::ButtonKind::Accent,
+                                kit::ButtonSize::Compact,
+                            )
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                if let Some(file) = this.active_file_mut() {
+                                    file.external_change = None;
+                                }
+                                cx.notify();
+                            }))
+                            .child(self.tr("Keep", "保留")),
                         )
                         .child(
-                            div()
-                                .id("external-save")
-                                .px_2()
-                                .py_1()
-                                .text_xs()
-                                .text_color(rgba(self.theme.danger))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.save_open_file(true, cx);
-                                }))
-                                .child(self.tr("Overwrite", "覆盖保存")),
+                            kit::button(
+                                div().id("external-save"),
+                                &self.theme,
+                                kit::ButtonKind::Danger,
+                                kit::ButtonSize::Compact,
+                            )
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.save_open_file(true, cx);
+                            }))
+                            .child(self.tr("Overwrite", "覆盖保存")),
                         ),
                 )
             })

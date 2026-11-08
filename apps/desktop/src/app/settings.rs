@@ -259,28 +259,12 @@ impl CobDeckApp {
         option: SettingsToggle,
         cx: &Context<Self>,
     ) -> AnyElement {
-        div()
-            .id(id)
-            .py_0p5()
-            .flex()
-            .items_center()
+        kit::row(div().id(id), &self.theme, kit::RowProps::list())
             .gap_2()
-            .cursor_pointer()
-            .hover(|style| style.bg(rgba(self.theme.hover)))
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 this.toggle_settings_option(option, cx);
             }))
-            .child(
-                div()
-                    .w(px(24.0))
-                    .text_xs()
-                    .text_color(rgba(if active {
-                        self.theme.accent
-                    } else {
-                        self.theme.muted
-                    }))
-                    .child(if active { "[x]" } else { "[ ]" }),
-            )
+            .child(kit::toggle(div(), &self.theme, active))
             .child(
                 div()
                     .text_xs()
@@ -468,32 +452,23 @@ impl CobDeckApp {
     pub(super) fn settings_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let active = self.settings_tab;
         let tab = |label: String, value: SettingsTab| {
-            div()
-                .id(SharedString::from(format!("settings-tab-{label}")))
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .text_xs()
-                .text_color(rgba(if active == value {
-                    self.theme.text
-                } else {
-                    self.theme.muted
-                }))
-                .when(active == value, |this| this.bg(rgba(self.theme.selected)))
-                .cursor_pointer()
-                .hover(|style| style.text_color(rgba(self.theme.text)))
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.settings_tab = value;
-                    this.theme_menu_open = false;
-                    this.prompt_menu_open = false;
-                    if value == SettingsTab::Agents {
-                        // Pick up agents installed since launch when the tab is
-                        // opened; the Refresh button forces it again.
-                        this.scan_agents(cx);
-                    }
-                    cx.notify();
-                }))
-                .child(label)
+            kit::section_tab(
+                div().id(SharedString::from(format!("settings-tab-{label}"))),
+                &self.theme,
+                active == value,
+            )
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.settings_tab = value;
+                this.theme_menu_open = false;
+                this.prompt_menu_open = false;
+                if value == SettingsTab::Agents {
+                    // Pick up agents installed since launch when the tab is
+                    // opened; the Refresh button forces it again.
+                    this.scan_agents(cx);
+                }
+                cx.notify();
+            }))
+            .child(label)
         };
 
         let body = match self.settings_tab {
@@ -528,41 +503,38 @@ impl CobDeckApp {
                 for value in ShellPrompt::ALL {
                     let selected = value == shell_prompt;
                     prompt_options.push(
-                        div()
-                            .id(SharedString::from(format!("prompt-option-{}", value.key())))
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .when(selected, |this| this.bg(rgba(self.theme.accent_bg)))
-                            .hover(|style| style.bg(rgba(self.theme.hover)))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.select_shell_prompt(value, cx);
-                            }))
-                            .child(
+                        kit::row(
+                            div().id(SharedString::from(format!("prompt-option-{}", value.key()))),
+                            &self.theme,
+                            kit::RowProps::list(),
+                        )
+                        .rounded(px(self.theme.metrics().radius_sm))
+                        .gap_2()
+                        .when(selected, |this| this.bg(rgba(self.theme.accent_bg)))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.select_shell_prompt(value, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .text_color(rgba(if selected {
+                                    self.theme.accent
+                                } else {
+                                    self.theme.text
+                                }))
+                                .child(self.prompt_label(value)),
+                        )
+                        .when(selected, |this| {
+                            this.child(
                                 div()
-                                    .flex_1()
-                                    .text_sm()
-                                    .text_color(rgba(if selected {
-                                        self.theme.accent
-                                    } else {
-                                        self.theme.text
-                                    }))
-                                    .child(self.prompt_label(value)),
+                                    .text_xs()
+                                    .text_color(rgba(self.theme.accent))
+                                    .child("✓"),
                             )
-                            .when(selected, |this| {
-                                this.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgba(self.theme.accent))
-                                        .child("✓"),
-                                )
-                            })
-                            .into_any_element(),
+                        })
+                        .into_any_element(),
                     );
                 }
 
@@ -577,51 +549,48 @@ impl CobDeckApp {
                     let accent = theme_data.palette.accent;
                     let name = theme_data.name.clone();
                     options.push(
-                        div()
-                            .id(SharedString::from(format!(
+                        kit::row(
+                            div().id(SharedString::from(format!(
                                 "theme-option-{}",
                                 theme_data.id
-                            )))
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .when(selected, |this| this.bg(rgba(self.theme.accent_bg)))
-                            .hover(|style| style.bg(rgba(self.theme.hover)))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.select_theme(value.clone(), cx);
-                            }))
-                            .child(div().size(px(8.0)).rounded_full().bg(rgba(accent)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_sm()
-                                    .text_color(rgba(if selected {
-                                        self.theme.accent
-                                    } else {
-                                        self.theme.text
-                                    }))
-                                    .child(name),
-                            )
-                            .child(
+                            ))),
+                            &self.theme,
+                            kit::RowProps::list(),
+                        )
+                        .rounded(px(self.theme.metrics().radius_sm))
+                        .gap_2()
+                        .when(selected, |this| this.bg(rgba(self.theme.accent_bg)))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.select_theme(value.clone(), cx);
+                        }))
+                        .child(div().size(px(8.0)).rounded_full().bg(rgba(accent)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .text_color(rgba(if selected {
+                                    self.theme.accent
+                                } else {
+                                    self.theme.text
+                                }))
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(self.theme.faint))
+                                .child(scheme),
+                        )
+                        .when(selected, |this| {
+                            this.child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgba(self.theme.faint))
-                                    .child(scheme),
+                                    .text_color(rgba(self.theme.accent))
+                                    .child("✓"),
                             )
-                            .when(selected, |this| {
-                                this.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgba(self.theme.accent))
-                                        .child("✓"),
-                                )
-                            })
-                            .into_any_element(),
+                        })
+                        .into_any_element(),
                     );
                 }
 
@@ -675,24 +644,11 @@ impl CobDeckApp {
                                     .relative()
                                     .w_full()
                                     .child(
-                                        div()
-                                            .id("theme-select")
-                                            .w_full()
-                                            .h(px(32.0))
-                                            .px_3()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .rounded_md()
-                                            .bg(rgba(self.theme.input_bg))
-                                            .border_1()
-                                            .border_color(rgba(if menu_open {
-                                                self.theme.accent_border
-                                            } else {
-                                                self.theme.border_strong
-                                            }))
-                                            .cursor_pointer()
-                                            .hover(|style| style.bg(rgba(self.theme.hover)))
+                                        kit::field_trigger(
+                                            div().id("theme-select").w_full(),
+                                            &self.theme,
+                                            menu_open,
+                                        )
                                             .on_click(cx.listener(
                                                 |this, _event, _window, cx| {
                                                     this.theme_menu_open =
@@ -723,20 +679,14 @@ impl CobDeckApp {
                                     )
                                     .when(menu_open, |this| {
                                         this.child(deferred(
-                                            div()
+                                            kit::menu_surface(&self.theme)
                                                 .id("theme-menu")
-                                                .occlude()
                                                 .absolute()
                                                 .top(px(36.0))
                                                 .left_0()
                                                 .w_full()
                                                 .max_h(px(240.0))
                                                 .overflow_y_scroll()
-                                                .rounded_md()
-                                                .border_1()
-                                                .border_color(rgba(self.theme.border_strong))
-                                                .bg(rgba(self.theme.panel))
-                                                .p_1()
                                                 .flex()
                                                 .flex_col()
                                                 .gap_1()
@@ -760,16 +710,12 @@ impl CobDeckApp {
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        div()
-                                            .id("reload-themes")
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_sm()
-                                            .text_xs()
-                                            .text_color(rgba(self.theme.accent))
-                                            .bg(rgba(self.theme.accent_bg))
-                                            .cursor_pointer()
-                                            .hover(|style| style.bg(rgba(self.theme.accent_hover)))
+                                        kit::button(
+                                            div().id("reload-themes"),
+                                            &self.theme,
+                                            kit::ButtonKind::Accent,
+                                            kit::ButtonSize::Compact,
+                                        )
                                             .on_click(cx.listener(
                                                 |this, _event, _window, cx| {
                                                     let snapshot =
@@ -801,24 +747,11 @@ impl CobDeckApp {
                                     .relative()
                                     .w_full()
                                     .child(
-                                        div()
-                                            .id("prompt-select")
-                                            .w_full()
-                                            .h(px(32.0))
-                                            .px_3()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .rounded_md()
-                                            .bg(rgba(self.theme.input_bg))
-                                            .border_1()
-                                            .border_color(rgba(if prompt_open {
-                                                self.theme.accent_border
-                                            } else {
-                                                self.theme.border_strong
-                                            }))
-                                            .cursor_pointer()
-                                            .hover(|style| style.bg(rgba(self.theme.hover)))
+                                        kit::field_trigger(
+                                            div().id("prompt-select").w_full(),
+                                            &self.theme,
+                                            prompt_open,
+                                        )
                                             .on_click(cx.listener(
                                                 |this, _event, _window, cx| {
                                                     this.prompt_menu_open =
@@ -843,20 +776,14 @@ impl CobDeckApp {
                                     )
                                     .when(prompt_open, |this| {
                                         this.child(deferred(
-                                            div()
+                                            kit::menu_surface(&self.theme)
                                                 .id("prompt-menu")
-                                                .occlude()
                                                 .absolute()
                                                 .top(px(36.0))
                                                 .left_0()
                                                 .w_full()
                                                 .max_h(px(300.0))
                                                 .overflow_y_scroll()
-                                                .rounded_md()
-                                                .border_1()
-                                                .border_color(rgba(self.theme.border_strong))
-                                                .bg(rgba(self.theme.panel))
-                                                .p_1()
                                                 .flex()
                                                 .flex_col()
                                                 .gap_0p5()
@@ -982,14 +909,12 @@ impl CobDeckApp {
                                 "编辑器与源代码管理",
                             )))
                             .child(
-                                div()
-                                    .id("setting-auto-save")
-                                    .py_0p5()
-                                    .flex()
-                                    .items_center()
+                                kit::row(
+                                    div().id("setting-auto-save"),
+                                    &self.theme,
+                                    kit::RowProps::list(),
+                                )
                                     .gap_2()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(self.theme.hover)))
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.cycle_auto_save(cx);
                                     }))
@@ -1064,18 +989,12 @@ impl CobDeckApp {
                                             )),
                                     )
                                     .child(
-                                        div()
-                                            .id("restore-editor-scm")
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_md()
-                                            .bg(rgba(self.theme.accent_bg))
-                                            .border_1()
-                                            .border_color(rgba(self.theme.accent_border))
-                                            .text_xs()
-                                            .text_color(rgba(self.theme.accent))
-                                            .cursor_pointer()
-                                            .hover(|style| style.bg(rgba(self.theme.hover)))
+                                        kit::button(
+                                            div().id("restore-editor-scm"),
+                                            &self.theme,
+                                            kit::ButtonKind::Primary,
+                                            kit::ButtonSize::Compact,
+                                        )
                                             .on_click(cx.listener(|this, _event, _window, cx| {
                                                 this.request_settings_reset(
                                                     SettingsReset::EditorScm,
@@ -1122,78 +1041,69 @@ impl CobDeckApp {
                     let installed = view.installed;
                     let enabled = installed && !disabled;
                     rows.push(
-                        div()
-                            .id(SharedString::from(format!("setting-agent-{id}")))
-                            .px_2()
-                            .py_2()
-                            .rounded_md()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgba(self.theme.hover)))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                let defined_disabled = this
-                                    .settings
-                                    .agents
-                                    .iter()
-                                    .any(|agent| agent.id == id && !agent.enabled);
-                                let next = !(this.settings.disabled(&id) || defined_disabled);
-                                this.settings.set_disabled(&id, next);
-                                if let Some(agent) =
-                                    this.settings.agents.iter_mut().find(|agent| agent.id == id)
-                                {
-                                    agent.enabled = !next;
-                                }
-                                this.save_settings();
-                                this.scan_agents(cx);
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgba(if enabled {
-                                        self.theme.accent
-                                    } else {
-                                        self.theme.muted
-                                    }))
-                                    .child(if enabled { "[x]" } else { "[ ]" }),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_sm()
-                                    .text_color(rgba(if installed {
-                                        self.theme.text
-                                    } else {
-                                        self.theme.dim
-                                    }))
-                                    .child(
-                                        definition
-                                            .localized_name(matches!(
-                                                self.settings.language,
-                                                Language::Zh
-                                            ))
-                                            .to_string(),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgba(if installed {
-                                        self.theme.muted
-                                    } else {
-                                        self.theme.danger
-                                    }))
-                                    .child(if installed {
-                                        view.version.clone().unwrap_or_else(|| {
-                                            self.tr("installed", "已安装").to_string()
-                                        })
-                                    } else {
-                                        self.tr("not installed", "未安装").to_string()
-                                    }),
-                            )
-                            .into_any_element(),
+                        kit::row(
+                            div().id(SharedString::from(format!("setting-agent-{id}"))),
+                            &self.theme,
+                            kit::RowProps {
+                                height: 32.0,
+                                ..kit::RowProps::list()
+                            },
+                        )
+                        .rounded(px(self.theme.metrics().radius_md))
+                        .gap_2()
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            let defined_disabled = this
+                                .settings
+                                .agents
+                                .iter()
+                                .any(|agent| agent.id == id && !agent.enabled);
+                            let next = !(this.settings.disabled(&id) || defined_disabled);
+                            this.settings.set_disabled(&id, next);
+                            if let Some(agent) =
+                                this.settings.agents.iter_mut().find(|agent| agent.id == id)
+                            {
+                                agent.enabled = !next;
+                            }
+                            this.save_settings();
+                            this.scan_agents(cx);
+                            cx.notify();
+                        }))
+                        .child(kit::toggle(div(), &self.theme, enabled))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .text_color(rgba(if installed {
+                                    self.theme.text
+                                } else {
+                                    self.theme.dim
+                                }))
+                                .child(
+                                    definition
+                                        .localized_name(matches!(
+                                            self.settings.language,
+                                            Language::Zh
+                                        ))
+                                        .to_string(),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(if installed {
+                                    self.theme.muted
+                                } else {
+                                    self.theme.danger
+                                }))
+                                .child(if installed {
+                                    view.version.clone().unwrap_or_else(|| {
+                                        self.tr("installed", "已安装").to_string()
+                                    })
+                                } else {
+                                    self.tr("not installed", "未安装").to_string()
+                                }),
+                        )
+                        .into_any_element(),
                     );
                 }
                 div()
@@ -1228,38 +1138,30 @@ impl CobDeckApp {
                                     }),
                             )
                             .child(
-                                div()
-                                    .id("refresh-agents")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(rgba(self.theme.accent_bg))
-                                    .border_1()
-                                    .border_color(rgba(self.theme.accent_border))
-                                    .text_xs()
-                                    .text_color(rgba(self.theme.accent))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(self.theme.hover)))
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.rescan_agents(cx);
-                                    }))
-                                    .child(self.tr("Refresh", "刷新")),
+                                kit::button(
+                                    div().id("refresh-agents"),
+                                    &self.theme,
+                                    kit::ButtonKind::Primary,
+                                    kit::ButtonSize::Compact,
+                                )
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.rescan_agents(cx);
+                                }))
+                                .child(self.tr("Refresh", "刷新")),
                             ),
                     )
                     .children(rows)
                     .child(
-                        div()
-                            .id("add-custom-agent")
-                            .pt_2()
-                            .text_xs()
-                            .text_color(rgba(self.theme.accent))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(self.theme.text)))
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                this.theme_menu_open = false;
-                                this.open_custom_agent(window, cx);
-                            }))
-                            .child(self.tr("+ Register custom agent", "+ 注册自定义 Agent")),
+                        kit::text_action(
+                            div().id("add-custom-agent").pt_2(),
+                            &self.theme,
+                            kit::ActionTone::Accent,
+                        )
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.theme_menu_open = false;
+                            this.open_custom_agent(window, cx);
+                        }))
+                        .child(self.tr("+ Register custom agent", "+ 注册自定义 Agent")),
                     )
                     .when(views.is_empty(), |this| {
                         this.child(div().text_xs().text_color(rgba(self.theme.muted)).child(
@@ -1288,45 +1190,46 @@ impl CobDeckApp {
                             .count()
                             > 1;
                     rows.push(
-                        div()
-                            .id(SharedString::from(format!("shortcut-{key}")))
-                            .flex()
-                            .items_center()
-                            .py_1()
-                            .px_1()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgba(self.theme.hover)))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                this.recording_shortcut = Some(action.clone());
-                                cx.notify();
-                            }))
-                            .border_b_1()
-                            .border_color(rgba(self.theme.border))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(rgba(self.theme.muted))
-                                    .child(key.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgba(if recording || conflict {
-                                        self.theme.warn
-                                    } else {
-                                        self.theme.accent
-                                    }))
-                                    .child(if recording {
-                                        self.tr("press keys…", "按下快捷键…")
-                                    } else if conflict {
-                                        format!("{} (!)", value)
-                                    } else {
-                                        value.clone()
-                                    }),
-                            )
-                            .into_any_element(),
+                        kit::row(
+                            div().id(SharedString::from(format!("shortcut-{key}"))),
+                            &self.theme,
+                            kit::RowProps {
+                                padding_left: 4.0,
+                                padding_right: 4.0,
+                                ..kit::RowProps::list()
+                            },
+                        )
+                        .rounded(px(self.theme.metrics().radius_sm))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.recording_shortcut = Some(action.clone());
+                            cx.notify();
+                        }))
+                        .border_b_1()
+                        .border_color(rgba(self.theme.border))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(rgba(self.theme.muted))
+                                .child(key.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(if recording || conflict {
+                                    self.theme.warn
+                                } else {
+                                    self.theme.accent
+                                }))
+                                .child(if recording {
+                                    self.tr("press keys…", "按下快捷键…")
+                                } else if conflict {
+                                    format!("{} (!)", value)
+                                } else {
+                                    value.clone()
+                                }),
+                        )
+                        .into_any_element(),
                     );
                 }
                 div()
@@ -1350,18 +1253,12 @@ impl CobDeckApp {
                                     )),
                             )
                             .child(
-                                div()
-                                    .id("restore-shortcuts")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(rgba(self.theme.accent_bg))
-                                    .border_1()
-                                    .border_color(rgba(self.theme.accent_border))
-                                    .text_xs()
-                                    .text_color(rgba(self.theme.accent))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(self.theme.hover)))
+                                kit::button(
+                                    div().id("restore-shortcuts"),
+                                    &self.theme,
+                                    kit::ButtonKind::Primary,
+                                    kit::ButtonSize::Compact,
+                                )
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.request_settings_reset(
                                             SettingsReset::Shortcuts,
@@ -1399,16 +1296,7 @@ impl CobDeckApp {
                 .into_any_element(),
         };
 
-        div()
-            .absolute()
-            .occlude()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(self.theme.overlay())
+        kit::centered(kit::backdrop(div(), &self.theme, true))
             .child(
                 div()
                     .w(px(640.0))
@@ -1434,17 +1322,15 @@ impl CobDeckApp {
                                     .child(self.tr("Settings", "设置")),
                             )
                             .child(
-                                div()
-                                    .id("settings-close")
-                                    .px_1()
-                                    .text_xs()
-                                    .text_color(rgba(self.theme.muted))
-                                    .cursor_pointer()
-                                    .hover(|style| style.text_color(rgba(self.theme.text)))
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.close_settings(cx);
-                                    }))
-                                    .child("×"),
+                                kit::row_action(
+                                    div().id("settings-close"),
+                                    &self.theme,
+                                    kit::ActionTone::Muted,
+                                )
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.close_settings(cx);
+                                }))
+                                .child("×"),
                             ),
                     )
                     .child(

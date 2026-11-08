@@ -240,47 +240,47 @@ impl CobDeckApp {
                 PaletteItem::Content { .. } => "↦",
             };
             rows.push(
-                div()
-                    .id(SharedString::from(format!("palette-{index}")))
-                    .px_3()
-                    .py_2()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .when(active, |this| this.bg(rgba(self.theme.selected)))
-                    .hover(|style| style.bg(rgba(self.theme.hover)))
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.palette_execute(index, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .w(px(14.0))
-                            .text_xs()
-                            .text_color(rgba(if active {
-                                self.theme.accent
-                            } else {
-                                self.theme.muted
-                            }))
-                            .child(icon),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(280.0))
-                            .overflow_hidden()
-                            .text_sm()
-                            .text_color(rgba(self.theme.text))
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .text_xs()
-                            .text_color(rgba(self.theme.faint))
-                            .child(detail),
-                    )
-                    .into_any_element(),
+                kit::row(
+                    div().id(SharedString::from(format!("palette-{index}"))),
+                    &self.theme,
+                    kit::RowProps {
+                        height: 32.0,
+                        padding_left: 12.0,
+                        ..kit::RowProps::list().selected(active)
+                    },
+                )
+                .gap_2()
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.palette_execute(index, window, cx);
+                }))
+                .child(
+                    div()
+                        .w(px(14.0))
+                        .text_xs()
+                        .text_color(rgba(if active {
+                            self.theme.accent
+                        } else {
+                            self.theme.muted
+                        }))
+                        .child(icon),
+                )
+                .child(
+                    div()
+                        .max_w(px(280.0))
+                        .overflow_hidden()
+                        .text_sm()
+                        .text_color(rgba(self.theme.text))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .overflow_hidden()
+                        .text_xs()
+                        .text_color(rgba(self.theme.faint))
+                        .child(detail),
+                )
+                .into_any_element(),
             );
         }
         if rows.is_empty() {
@@ -342,16 +342,7 @@ impl CobDeckApp {
                 )),
         );
 
-        div()
-            .absolute()
-            .occlude()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_start()
-            .justify_center()
-            .bg(self.theme.overlay())
+        kit::top_center(kit::backdrop(div(), &self.theme, true))
             // Clicking the backdrop dismisses the palette, like VS Code.
             // Clicks inside the panel are stopped there so the panel itself
             // stays open (a click on a row still runs that row's action).

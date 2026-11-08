@@ -116,46 +116,42 @@ impl CobDeckApp {
             ("stage all", "全部暂存")
         };
         let id = kind.id();
-        div()
-            .id(SharedString::from(format!("git-section-{id}")))
-            .h(px(LIST_ROW_HEIGHT))
-            .px_2()
-            .flex()
-            .items_center()
-            .gap_1()
-            .text_xs()
-            .text_color(rgba(self.theme.muted))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgba(self.theme.hover)))
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                this.scm.toggle_section(kind);
-                this.git_rows_revision = this.git_rows_revision.wrapping_add(1);
-                cx.notify();
-            }))
-            .child(div().w(px(12.0)).child(if open { "▾" } else { "▸" }))
-            .child(
-                div()
-                    .flex_1()
-                    .child(format!("{} · {}", self.tr(label_en, label_zh), count)),
-            )
-            .when(!empty, |this| {
-                this.child(
-                    div()
-                        .id(SharedString::from(format!("git-section-action-{id}")))
-                        .px_1()
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(self.theme.text)))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            cx.stop_propagation();
-                            match kind {
-                                ScmSectionKind::Staged => this.git_unstage_section(kind, cx),
-                                _ => this.git_stage_section(kind, cx),
-                            }
-                        }))
-                        .child(self.tr(action_en, action_zh)),
+        kit::row(
+            div()
+                .id(SharedString::from(format!("git-section-{id}")))
+                .text_color(rgba(self.theme.muted)),
+            &self.theme,
+            kit::RowProps::list(),
+        )
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            this.scm.toggle_section(kind);
+            this.git_rows_revision = this.git_rows_revision.wrapping_add(1);
+            cx.notify();
+        }))
+        .child(div().w(px(12.0)).child(if open { "▾" } else { "▸" }))
+        .child(
+            div()
+                .flex_1()
+                .child(format!("{} · {}", self.tr(label_en, label_zh), count)),
+        )
+        .when(!empty, |this| {
+            this.child(
+                kit::row_action(
+                    div().id(SharedString::from(format!("git-section-action-{id}"))),
+                    &self.theme,
+                    kit::ActionTone::Muted,
                 )
-            })
-            .into_any_element()
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    match kind {
+                        ScmSectionKind::Staged => this.git_unstage_section(kind, cx),
+                        _ => this.git_stage_section(kind, cx),
+                    }
+                }))
+                .child(self.tr(action_en, action_zh)),
+            )
+        })
+        .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -183,135 +179,129 @@ impl CobDeckApp {
         let staged = kind == ScmSectionKind::Staged;
         let section = kind.id();
         let drag_theme = self.theme.clone();
-        let mut row = div()
-            .id(SharedString::from(format!("git-{section}-{}", file.path)))
-            .pl(px(8.0 + depth as f32 * 14.0))
-            .pr_2()
-            .h(px(LIST_ROW_HEIGHT))
-            .flex()
-            .items_center()
-            .gap_1()
-            .cursor_pointer()
-            .on_drag((*drag).clone(), move |drag, _, _, cx| {
-                cx.new(|_| FileDragGhost {
-                    label: drag.label.clone(),
-                    theme: drag_theme.clone(),
-                })
+        let selected = self.scm.is_selected(kind, &file.path);
+        let mut row = kit::row(
+            div().id(SharedString::from(format!("git-{section}-{}", file.path))),
+            &self.theme,
+            kit::RowProps {
+                depth,
+                indent_step: 14.0,
+                ..kit::RowProps::list().selected(selected)
+            },
+        )
+        .on_drag((*drag).clone(), move |drag, _, _, cx| {
+            cx.new(|_| FileDragGhost {
+                label: drag.label.clone(),
+                theme: drag_theme.clone(),
             })
-            .when(self.scm.is_selected(kind, &file.path), |this| {
-                this.bg(rgba(self.theme.selected))
-            })
-            .hover(|style| style.bg(rgba(self.theme.hover)))
-            .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
-                let (ctrl, shift) = match event {
-                    ClickEvent::Mouse(event) => (
-                        event.down.modifiers.control || event.down.modifiers.platform,
-                        event.down.modifiers.shift,
-                    ),
-                    ClickEvent::Keyboard(_) => (false, false),
-                };
-                if shift {
-                    let anchor = this
-                        .scm
-                        .anchor_path(kind)
-                        .unwrap_or_else(|| select_path.clone());
-                    this.scm
-                        .select_range(kind, &ordered_for_click, &anchor, &select_path);
-                } else if ctrl {
-                    this.scm.toggle_selection(kind, &select_path);
-                } else {
-                    this.scm.select_only(kind, &select_path);
-                    this.open_diff(&open_path, open_orig.as_deref(), staged, cx);
+        })
+        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+            // The list owns the keyboard while a row has focus, so the
+            // shared arrow/Enter semantics apply right after a click.
+            window.focus(&this.git_focus);
+            let (ctrl, shift) = match event {
+                ClickEvent::Mouse(event) => (
+                    event.down.modifiers.control || event.down.modifiers.platform,
+                    event.down.modifiers.shift,
+                ),
+                ClickEvent::Keyboard(_) => (false, false),
+            };
+            if shift {
+                let anchor = this
+                    .scm
+                    .anchor_path(kind)
+                    .unwrap_or_else(|| select_path.clone());
+                this.scm
+                    .select_range(kind, &ordered_for_click, &anchor, &select_path);
+            } else if ctrl {
+                this.scm.toggle_selection(kind, &select_path);
+            } else {
+                this.scm.select_only(kind, &select_path);
+                this.open_diff(&open_path, open_orig.as_deref(), staged, cx);
+            }
+            // The drag payload is part of the row model, so a selection
+            // change has to rebuild it.
+            this.git_rows_revision = this.git_rows_revision.wrapping_add(1);
+            cx.notify();
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                if !this.scm.is_selected(kind, &context_path) {
+                    this.scm.select_only(kind, &context_path);
+                    this.git_rows_revision = this.git_rows_revision.wrapping_add(1);
                 }
-                // The drag payload is part of the row model, so a selection
-                // change has to rebuild it.
-                this.git_rows_revision = this.git_rows_revision.wrapping_add(1);
-                cx.notify();
-            }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    if !this.scm.is_selected(kind, &context_path) {
-                        this.scm.select_only(kind, &context_path);
-                        this.git_rows_revision = this.git_rows_revision.wrapping_add(1);
-                    }
-                    this.open_context_menu(
-                        ContextMenuTarget::GitResource {
-                            section: kind,
-                            path: context_path.clone(),
-                        },
-                        f32::from(event.position.x),
-                        f32::from(event.position.y),
-                        window,
-                        cx,
-                    );
-                }),
-            )
-            .child(
-                div()
-                    .w(px(12.0))
-                    .text_xs()
-                    .text_color(rgba(self.theme.tone(git_tone(&label))))
-                    .child(label),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .text_xs()
-                    .text_color(rgba(self.theme.text))
-                    .child(display),
-            );
+                this.open_context_menu(
+                    ContextMenuTarget::GitResource {
+                        section: kind,
+                        path: context_path.clone(),
+                    },
+                    f32::from(event.position.x),
+                    f32::from(event.position.y),
+                    window,
+                    cx,
+                );
+            }),
+        )
+        .child(
+            div()
+                .w(px(12.0))
+                .text_xs()
+                .text_color(rgba(self.theme.tone(git_tone(&label))))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .overflow_hidden()
+                .text_xs()
+                .text_color(rgba(self.theme.text))
+                .child(display),
+        );
         if staged {
             row = row
                 .child(
-                    div()
-                        .id(SharedString::from(format!("git-unstage-{}", file.path)))
-                        .px_1()
-                        .text_xs()
-                        .text_color(rgba(self.theme.muted))
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(self.theme.text)))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            cx.stop_propagation();
-                            this.git_unstage(path.clone(), cx);
-                        }))
-                        .child("−"),
+                    kit::row_action(
+                        div().id(SharedString::from(format!("git-unstage-{}", file.path))),
+                        &self.theme,
+                        kit::ActionTone::Muted,
+                    )
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.git_unstage(path.clone(), cx);
+                    }))
+                    .child("−"),
                 )
                 .child(
-                    div()
-                        .id(SharedString::from(format!("git-hunks-{}", file.path)))
-                        .px_1()
-                        .text_xs()
-                        .text_color(rgba(self.theme.muted))
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(self.theme.text)))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            cx.stop_propagation();
-                            this.open_hunks(hunk_path.clone(), true, cx);
-                        }))
-                        .child("▤"),
+                    kit::row_action(
+                        div().id(SharedString::from(format!("git-hunks-{}", file.path))),
+                        &self.theme,
+                        kit::ActionTone::Muted,
+                    )
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.open_hunks(hunk_path.clone(), true, cx);
+                    }))
+                    .child("▤"),
                 )
                 .child(
-                    div()
-                        .id(SharedString::from(format!(
+                    kit::row_action(
+                        div().id(SharedString::from(format!(
                             "git-discard-staged-{}",
                             file.path
-                        )))
-                        .px_1()
-                        .text_xs()
-                        .text_color(rgba(self.theme.muted))
-                        .cursor_pointer()
-                        .hover(|style| style.text_color(rgba(self.theme.danger)))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            cx.stop_propagation();
-                            this.pending_discard = Some(PendingDiscard {
-                                path: discard_path.clone(),
-                                staged: true,
-                            });
-                            cx.notify();
-                        }))
-                        .child("↺"),
+                        ))),
+                        &self.theme,
+                        kit::ActionTone::Danger,
+                    )
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.pending_discard = Some(PendingDiscard {
+                            path: discard_path.clone(),
+                            staged: true,
+                        });
+                        cx.notify();
+                    }))
+                    .child("↺"),
                 );
         } else {
             let resolving = kind == ScmSectionKind::Merge;
@@ -320,97 +310,90 @@ impl CobDeckApp {
                 let theirs_path = file.path.clone();
                 row = row
                     .child(
-                        div()
-                            .id(SharedString::from(format!("git-ours-{}", file.path)))
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(self.theme.accent))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.resolve_git_conflict(
-                                    ours_path.clone(),
-                                    Some(ConflictSide::Ours),
-                                    cx,
-                                );
-                            }))
-                            .child("O"),
+                        kit::row_action(
+                            div().id(SharedString::from(format!("git-ours-{}", file.path))),
+                            &self.theme,
+                            kit::ActionTone::Accent,
+                        )
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.resolve_git_conflict(
+                                ours_path.clone(),
+                                Some(ConflictSide::Ours),
+                                cx,
+                            );
+                        }))
+                        .child("O"),
                     )
                     .child(
-                        div()
-                            .id(SharedString::from(format!("git-theirs-{}", file.path)))
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(self.theme.info))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.resolve_git_conflict(
-                                    theirs_path.clone(),
-                                    Some(ConflictSide::Theirs),
-                                    cx,
-                                );
-                            }))
-                            .child("T"),
+                        kit::row_action(
+                            div().id(SharedString::from(format!("git-theirs-{}", file.path))),
+                            &self.theme,
+                            kit::ActionTone::Info,
+                        )
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.resolve_git_conflict(
+                                theirs_path.clone(),
+                                Some(ConflictSide::Theirs),
+                                cx,
+                            );
+                        }))
+                        .child("T"),
                     );
             }
             row = row.child(
-                div()
-                    .id(SharedString::from(format!(
+                kit::row_action(
+                    div().id(SharedString::from(format!(
                         "git-stage-{section}-{}",
                         file.path
-                    )))
-                    .px_1()
-                    .text_xs()
-                    .text_color(rgba(self.theme.accent))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        cx.stop_propagation();
-                        this.git_stage(path.clone(), cx);
-                    }))
-                    .child(if resolving { "✓" } else { "+" }),
+                    ))),
+                    &self.theme,
+                    kit::ActionTone::Accent,
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.git_stage(path.clone(), cx);
+                }))
+                .child(if resolving { "✓" } else { "+" }),
             );
             // Conflicts have no meaningful hunk preview and must not be
             // discarded from this row; staging the file is the resolve action.
             if !resolving {
                 row = row
                     .child(
-                        div()
-                            .id(SharedString::from(format!(
+                        kit::row_action(
+                            div().id(SharedString::from(format!(
                                 "git-hunks-{section}-{}",
                                 file.path
-                            )))
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(self.theme.text)))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.open_hunks(hunk_path.clone(), false, cx);
-                            }))
-                            .child("▤"),
+                            ))),
+                            &self.theme,
+                            kit::ActionTone::Muted,
+                        )
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.open_hunks(hunk_path.clone(), false, cx);
+                        }))
+                        .child("▤"),
                     )
                     .child(
-                        div()
-                            .id(SharedString::from(format!(
+                        kit::row_action(
+                            div().id(SharedString::from(format!(
                                 "git-discard-{section}-{}",
                                 file.path
-                            )))
-                            .px_1()
-                            .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(rgba(self.theme.danger)))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.pending_discard = Some(PendingDiscard {
-                                    path: discard_path.clone(),
-                                    staged: false,
-                                });
-                                cx.notify();
-                            }))
-                            .child("↺"),
+                            ))),
+                            &self.theme,
+                            kit::ActionTone::Danger,
+                        )
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.pending_discard = Some(PendingDiscard {
+                                path: discard_path.clone(),
+                                staged: false,
+                            });
+                            cx.notify();
+                        }))
+                        .child("↺"),
                     );
             }
         }
@@ -428,45 +411,156 @@ impl CobDeckApp {
     ) -> AnyElement {
         let key_for_click = key.to_string();
         let display = name.to_string();
-        div()
-            .id(SharedString::from(format!("git-tree-{key}")))
-            .pl(px(6.0 + depth as f32 * 14.0))
-            .pr_2()
-            .h(px(LIST_ROW_HEIGHT))
-            .flex()
-            .items_center()
-            .gap_1()
-            .cursor_pointer()
-            .hover(|style| style.bg(rgba(self.theme.hover)))
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                if !this.git_tree_collapsed.remove(&key_for_click) {
-                    this.git_tree_collapsed.insert(key_for_click.clone());
+        kit::row(
+            div().id(SharedString::from(format!("git-tree-{key}"))),
+            &self.theme,
+            kit::RowProps {
+                depth,
+                indent_step: 14.0,
+                padding_left: 6.0,
+                ..kit::RowProps::list()
+            },
+        )
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            if !this.git_tree_collapsed.remove(&key_for_click) {
+                this.git_tree_collapsed.insert(key_for_click.clone());
+            }
+            this.git_rows_revision = this.git_rows_revision.wrapping_add(1);
+            cx.notify();
+        }))
+        .child(
+            div()
+                .w(px(12.0))
+                .text_xs()
+                .text_color(rgba(self.theme.muted))
+                .child(if collapsed { "▸" } else { "▾" }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .overflow_hidden()
+                .text_xs()
+                .text_color(rgba(self.theme.text_secondary))
+                .child(display),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgba(self.theme.faint))
+                .child(count.to_string()),
+        )
+        .into_any_element()
+    }
+
+    /// The selectable files of the GIT panel in paint order: the cached row
+    /// model when it is current (tree folders and collapsed sections already
+    /// applied), otherwise the visible sections. Keyboard navigation reads this
+    /// instead of `git_status.files`, so Up/Down visits exactly what is shown.
+    pub(super) fn git_navigation_rows(&self) -> Vec<(ScmSectionKind, Rc<GitFile>)> {
+        let cached = {
+            let cache = self.git_rows_cache.borrow();
+            (cache.0 == self.git_rows_revision).then(|| cache.1.clone())
+        };
+        let mut out = Vec::new();
+        if let Some(rows) = cached {
+            for row in rows.iter() {
+                if let GitPanelRow::File { section, file, .. } = row {
+                    out.push((*section, file.clone()));
                 }
-                this.git_rows_revision = this.git_rows_revision.wrapping_add(1);
+            }
+            return out;
+        }
+        let Some(status) = self.git_status.as_ref() else {
+            return out;
+        };
+        let options = self.scm_options();
+        let file_by_path: HashMap<&str, &GitFile> = status
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file))
+            .collect();
+        if let Some(snapshot) = self.scm.snapshot.as_ref() {
+            for section in snapshot.visible_sections(&options) {
+                if self.scm.is_collapsed(section.kind) {
+                    continue;
+                }
+                for resource in &section.resources {
+                    if let Some(file) = file_by_path.get(resource.path.as_str()) {
+                        out.push((section.kind, Rc::new((*file).clone())));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Keyboard semantics for the GIT list, the same `kit::row` mapping FILES
+    /// uses. Arrows move the SCM selection, Enter opens the diff, the menu key
+    /// opens the row's context menu.
+    pub(super) fn handle_git_row_key(
+        &mut self,
+        key: kit::RowKey,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self.git_navigation_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let current = rows
+            .iter()
+            .position(|(kind, file)| self.scm.is_selected(*kind, &file.path));
+        let mut nav = kit::RowNav::new();
+        nav.set_cursor(current);
+        let Some(transition) = nav.handle(key, rows.len()) else {
+            return;
+        };
+        match transition {
+            kit::RowTransition::Move(next) => {
+                let (kind, file) = rows[next].clone();
+                if shift && let Some(index) = current {
+                    // Shift+arrow extends the range inside one section,
+                    // matching Shift+click.
+                    if rows[index].0 == kind {
+                        let ordered: Vec<String> = rows
+                            .iter()
+                            .filter(|(row_kind, _)| *row_kind == kind)
+                            .map(|(_, row_file)| row_file.path.clone())
+                            .collect();
+                        let anchor = rows[index].1.path.clone();
+                        self.scm.select_range(kind, &ordered, &anchor, &file.path);
+                    } else {
+                        self.scm.select_only(kind, &file.path);
+                    }
+                } else {
+                    self.scm.select_only(kind, &file.path);
+                }
+                self.git_rows_revision = self.git_rows_revision.wrapping_add(1);
+                self.git_scroll.scroll_to_item(next, ScrollStrategy::Center);
                 cx.notify();
-            }))
-            .child(
-                div()
-                    .w(px(12.0))
-                    .text_xs()
-                    .text_color(rgba(self.theme.muted))
-                    .child(if collapsed { "▸" } else { "▾" }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .text_xs()
-                    .text_color(rgba(self.theme.text_secondary))
-                    .child(display),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgba(self.theme.faint))
-                    .child(count.to_string()),
-            )
-            .into_any_element()
+            }
+            kit::RowTransition::Activate(index) => {
+                let (kind, file) = rows[index].clone();
+                let staged = kind == ScmSectionKind::Staged;
+                self.open_diff(&file.path, file.orig_path.as_deref(), staged, cx);
+            }
+            kit::RowTransition::ContextMenu(index) => {
+                let (kind, file) = rows[index].clone();
+                let position = window.mouse_position();
+                self.open_context_menu(
+                    ContextMenuTarget::GitResource {
+                        section: kind,
+                        path: file.path.clone(),
+                    },
+                    f32::from(position.x),
+                    f32::from(position.y),
+                    window,
+                    cx,
+                );
+            }
+            kit::RowTransition::Toggle(_, _) => {}
+        }
     }
 
     /// Render the body of the GIT dock tab.
@@ -525,7 +619,6 @@ impl CobDeckApp {
                     .flex_1()
                     .text_sm()
                     .text_color(rgba(self.theme.text))
-                    .cursor_pointer()
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.show_branches = !this.show_branches;
                         cx.notify();
@@ -549,7 +642,7 @@ impl CobDeckApp {
                 )
             })
             .child(
-                div()
+                kit::text_action(div(), &self.theme, kit::ActionTone::Inherit)
                     .id("git-view-toggle")
                     .px_1()
                     .text_xs()
@@ -558,8 +651,6 @@ impl CobDeckApp {
                     } else {
                         self.theme.muted
                     }))
-                    .cursor_pointer()
-                    .hover(|style| style.text_color(rgba(self.theme.text)))
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.git_tree_view = !this.git_tree_view;
                         this.git_rows_revision = this.git_rows_revision.wrapping_add(1);
@@ -574,13 +665,7 @@ impl CobDeckApp {
             // Fetch / pull / push / stash live in a labelled dropdown: four
             // single-letter buttons in the header were cryptic and noisy.
             .child(
-                div()
-                    .id("git-actions")
-                    .px_1()
-                    .text_xs()
-                    .text_color(rgba(self.theme.muted))
-                    .cursor_pointer()
-                    .hover(|style| style.text_color(rgba(self.theme.text)))
+                kit::row_action(div().id("git-actions"), &self.theme, kit::ActionTone::Muted)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -597,12 +682,7 @@ impl CobDeckApp {
                     .child("⋯"),
             )
             .child(
-                div()
-                    .id("git-refresh")
-                    .px_1()
-                    .text_xs()
-                    .text_color(rgba(self.theme.muted))
-                    .cursor_pointer()
+                kit::row_action(div().id("git-refresh"), &self.theme, kit::ActionTone::Muted)
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.refresh_git(cx);
                     }))
@@ -633,97 +713,91 @@ impl CobDeckApp {
                 let ahead = candidate.ahead;
                 let behind = candidate.behind;
                 branches.push(
-                    div()
-                        .id(SharedString::from(format!("git-branch-{}", candidate.name)))
-                        .px_3()
-                        .py_1()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_xs()
-                        .cursor_pointer()
-                        .when(is_current, |this| this.bg(rgba(self.theme.selected)))
-                        .hover(|style| style.bg(rgba(self.theme.hover)))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.switch_git_branch(candidate_name.clone(), cx);
-                        }))
-                        .child(
+                    kit::row(
+                        div().id(SharedString::from(format!("git-branch-{}", candidate.name))),
+                        &self.theme,
+                        kit::RowProps {
+                            padding_left: 12.0,
+                            ..kit::RowProps::list().selected(is_current)
+                        },
+                    )
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.switch_git_branch(candidate_name.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .text_color(rgba(if is_current {
+                                self.theme.accent
+                            } else {
+                                self.theme.muted
+                            }))
+                            .child(if is_current { "●" } else { "○" }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(rgba(self.theme.text))
+                            .child(candidate.name.clone()),
+                    )
+                    .when_some(upstream, |this, upstream| {
+                        this.child(
                             div()
-                                .text_color(rgba(if is_current {
-                                    self.theme.accent
-                                } else {
-                                    self.theme.muted
-                                }))
-                                .child(if is_current { "●" } else { "○" }),
+                                .text_color(rgba(self.theme.faint))
+                                .child(format!("→ {upstream}")),
                         )
-                        .child(
+                    })
+                    .when(ahead > 0, |this| {
+                        this.child(
                             div()
-                                .flex_1()
-                                .text_color(rgba(self.theme.text))
-                                .child(candidate.name.clone()),
+                                .text_color(rgba(self.theme.accent))
+                                .child(format!("↑{ahead}")),
                         )
-                        .when_some(upstream, |this, upstream| {
-                            this.child(
-                                div()
-                                    .text_color(rgba(self.theme.faint))
-                                    .child(format!("→ {upstream}")),
+                    })
+                    .when(behind > 0, |this| {
+                        this.child(
+                            div()
+                                .text_color(rgba(self.theme.danger))
+                                .child(format!("↓{behind}")),
+                        )
+                    })
+                    .when(!is_current, |this| {
+                        this.child(
+                            kit::row_action(
+                                div().id(SharedString::from(format!(
+                                    "git-branch-delete-{}",
+                                    candidate.name
+                                ))),
+                                &self.theme,
+                                kit::ActionTone::Danger,
                             )
-                        })
-                        .when(ahead > 0, |this| {
-                            this.child(
-                                div()
-                                    .text_color(rgba(self.theme.accent))
-                                    .child(format!("↑{ahead}")),
-                            )
-                        })
-                        .when(behind > 0, |this| {
-                            this.child(
-                                div()
-                                    .text_color(rgba(self.theme.danger))
-                                    .child(format!("↓{behind}")),
-                            )
-                        })
-                        .when(!is_current, |this| {
-                            this.child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "git-branch-delete-{}",
-                                        candidate.name
-                                    )))
-                                    .px_1()
-                                    .text_color(rgba(self.theme.muted))
-                                    .hover(|style| style.text_color(rgba(self.theme.danger)))
-                                    .on_click(cx.listener(
-                                        move |this, event: &ClickEvent, _window, cx| {
-                                            cx.stop_propagation();
-                                            let _ = event;
-                                            this.delete_git_branch(delete_name.clone(), cx);
-                                        },
-                                    ))
-                                    .child("×"),
-                            )
-                        })
-                        .into_any_element(),
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _window, cx| {
+                                cx.stop_propagation();
+                                let _ = event;
+                                this.delete_git_branch(delete_name.clone(), cx);
+                            }))
+                            .child("×"),
+                        )
+                    })
+                    .into_any_element(),
                 );
             }
             branches.push(
-                div()
-                    .id("git-new-branch")
-                    .px_3()
-                    .py_1()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(rgba(self.theme.accent))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(self.theme.hover)))
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.start_new_branch(window, cx);
-                    }))
-                    .child("+")
-                    .child(self.tr("New branch", "新建分支"))
-                    .into_any_element(),
+                kit::row(
+                    div()
+                        .id("git-new-branch")
+                        .text_color(rgba(self.theme.accent)),
+                    &self.theme,
+                    kit::RowProps {
+                        padding_left: 12.0,
+                        ..kit::RowProps::list()
+                    },
+                )
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.start_new_branch(window, cx);
+                }))
+                .child("+")
+                .child(self.tr("New branch", "新建分支"))
+                .into_any_element(),
             );
             if let Some(input) = self.branch_input.clone() {
                 branches.push(
@@ -739,32 +813,32 @@ impl CobDeckApp {
                                 .flex()
                                 .gap_1()
                                 .child(
-                                    div()
-                                        .id("git-branch-create")
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(rgba(self.theme.accent_bg))
-                                        .text_color(rgba(self.theme.accent))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _event, _window, cx| {
-                                            this.commit_new_branch(cx);
-                                        }))
-                                        .child(self.tr("Create", "创建")),
+                                    kit::button(
+                                        div().id("git-branch-create"),
+                                        &self.theme,
+                                        kit::ButtonKind::Accent,
+                                        kit::ButtonSize::Compact,
+                                    )
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.commit_new_branch(cx);
+                                    }))
+                                    .child(self.tr("Create", "创建")),
                                 )
                                 .child(
-                                    div()
-                                        .id("git-branch-cancel")
-                                        .px_2()
-                                        .py_0p5()
-                                        .text_color(rgba(self.theme.muted))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _event, _window, cx| {
-                                            this.branch_input = None;
-                                            this.branch_error = None;
-                                            cx.notify();
-                                        }))
-                                        .child(self.tr("Cancel", "取消")),
+                                    kit::button(
+                                        div()
+                                            .id("git-branch-cancel")
+                                            .text_color(rgba(self.theme.muted)),
+                                        &self.theme,
+                                        kit::ButtonKind::Ghost,
+                                        kit::ButtonSize::Compact,
+                                    )
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.branch_input = None;
+                                        this.branch_error = None;
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("Cancel", "取消")),
                                 ),
                         )
                         .when_some(self.branch_error.clone(), |this, error| {
@@ -934,47 +1008,46 @@ impl CobDeckApp {
                 let subject = commit.subject.clone();
                 let date = commit.date.clone();
                 graph_rows.push(
-                    div()
-                        .id(SharedString::from(format!("git-commit-{hash}")))
-                        .px_3()
-                        .py_1()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgba(self.theme.hover)))
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.open_commit(hash_for_click.clone(), window, cx);
-                        }))
-                        .child(
-                            div()
-                                .w(px(8.0))
-                                .text_xs()
-                                .text_color(rgba(self.theme.accent))
-                                .child("●"),
-                        )
-                        .child(
-                            div()
-                                .w(px(54.0))
-                                .text_xs()
-                                .text_color(rgba(self.theme.accent))
-                                .child(hash),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .text_xs()
-                                .text_color(rgba(self.theme.text))
-                                .child(subject),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgba(self.theme.muted))
-                                .child(date),
-                        )
-                        .into_any_element(),
+                    kit::row(
+                        div().id(SharedString::from(format!("git-commit-{hash}"))),
+                        &self.theme,
+                        kit::RowProps {
+                            padding_left: 12.0,
+                            ..kit::RowProps::list()
+                        },
+                    )
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.open_commit(hash_for_click.clone(), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(8.0))
+                            .text_xs()
+                            .text_color(rgba(self.theme.accent))
+                            .child("●"),
+                    )
+                    .child(
+                        div()
+                            .w(px(54.0))
+                            .text_xs()
+                            .text_color(rgba(self.theme.accent))
+                            .child(hash),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .text_xs()
+                            .text_color(rgba(self.theme.text))
+                            .child(subject),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(self.theme.muted))
+                            .child(date),
+                    )
+                    .into_any_element(),
                 );
             }
         }
@@ -988,10 +1061,7 @@ impl CobDeckApp {
             .flex()
             .items_center()
             .gap_1()
-            .text_xs()
             .text_color(rgba(self.theme.muted))
-            .cursor_pointer()
-            .hover(|style| style.bg(rgba(self.theme.hover)))
             .on_click(cx.listener(|this, _event, _window, cx| {
                 this.git_graph_open = !this.git_graph_open;
                 cx.notify();
@@ -1023,64 +1093,62 @@ impl CobDeckApp {
             let pop_commit = stash.commit.clone();
             let drop_commit = stash.commit.clone();
             stash_rows.push(
-                div()
-                    .id(SharedString::from(format!("git-stash-{index}")))
-                    .px_3()
-                    .py_1()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(self.theme.hover)))
+                kit::row(
+                    div().id(SharedString::from(format!("git-stash-{index}"))),
+                    &self.theme,
+                    kit::RowProps {
+                        padding_left: 12.0,
+                        ..kit::RowProps::list()
+                    },
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.open_stash(open_commit.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_color(rgba(self.theme.text))
+                        .child(name),
+                )
+                .child(div().text_color(rgba(self.theme.faint)).child(date))
+                .child(
+                    kit::row_action(
+                        div().id(SharedString::from(format!("git-stash-apply-{index}"))),
+                        &self.theme,
+                        kit::ActionTone::Accent,
+                    )
                     .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.open_stash(open_commit.clone(), cx);
+                        cx.stop_propagation();
+                        this.apply_stash(apply_commit.clone(), false, cx);
                     }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .text_color(rgba(self.theme.text))
-                            .child(name),
+                    .child("apply"),
+                )
+                .child(
+                    kit::row_action(
+                        div().id(SharedString::from(format!("git-stash-pop-{index}"))),
+                        &self.theme,
+                        kit::ActionTone::Accent,
                     )
-                    .child(div().text_color(rgba(self.theme.faint)).child(date))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("git-stash-apply-{index}")))
-                            .px_1()
-                            .text_color(rgba(self.theme.accent))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.apply_stash(apply_commit.clone(), false, cx);
-                            }))
-                            .child("apply"),
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.apply_stash(pop_commit.clone(), true, cx);
+                    }))
+                    .child("pop"),
+                )
+                .child(
+                    kit::row_action(
+                        div().id(SharedString::from(format!("git-stash-drop-{index}"))),
+                        &self.theme,
+                        kit::ActionTone::Danger,
                     )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("git-stash-pop-{index}")))
-                            .px_1()
-                            .text_color(rgba(self.theme.accent))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.apply_stash(pop_commit.clone(), true, cx);
-                            }))
-                            .child("pop"),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("git-stash-drop-{index}")))
-                            .px_1()
-                            .text_color(rgba(self.theme.danger))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.drop_stash(drop_commit.clone(), cx);
-                            }))
-                            .child("drop"),
-                    )
-                    .into_any_element(),
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.drop_stash(drop_commit.clone(), cx);
+                    }))
+                    .child("drop"),
+                )
+                .into_any_element(),
             );
         }
         let stash_count = self.git_stashes.len();
@@ -1121,25 +1189,21 @@ impl CobDeckApp {
                                     )),
                             )
                             .child(
-                                div()
-                                    .id("git-amend")
-                                    .px_1()
-                                    .rounded_sm()
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .text_color(rgba(if self.git_amend {
-                                        self.theme.accent
+                                kit::row_action(
+                                    div().id("git-amend"),
+                                    &self.theme,
+                                    if self.git_amend {
+                                        kit::ActionTone::Accent
                                     } else {
-                                        self.theme.muted
-                                    }))
-                                    .when(self.git_amend, |this| {
-                                        this.bg(rgba(self.theme.accent_bg))
-                                    })
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.git_amend = !this.git_amend;
-                                        cx.notify();
-                                    }))
-                                    .child("amend"),
+                                        kit::ActionTone::Muted
+                                    },
+                                )
+                                .when(self.git_amend, |this| this.bg(rgba(self.theme.accent_bg)))
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.git_amend = !this.git_amend;
+                                    cx.notify();
+                                }))
+                                .child("amend"),
                             )
                             .when(self.settings.scm.always_sign_off, |this| {
                                 this.child(
@@ -1184,23 +1248,23 @@ impl CobDeckApp {
                             .border_color(rgba(self.theme.accent_border_strong))
                             .bg(rgba(self.theme.accent_bg))
                             .child(
-                                div()
-                                    .id("git-commit")
-                                    .flex_1()
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap_1()
-                                    .text_xs()
-                                    .text_color(rgba(self.theme.accent))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(self.theme.accent_hover)))
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.git_commit(cx);
-                                    }))
-                                    .child("✓")
-                                    .child(self.tr("Commit", "提交")),
+                                kit::row_action(
+                                    div()
+                                        .id("git-commit")
+                                        .flex_1()
+                                        .h_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap_1(),
+                                    &self.theme,
+                                    kit::ActionTone::Accent,
+                                )
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.git_commit(cx);
+                                }))
+                                .child("✓")
+                                .child(self.tr("Commit", "提交")),
                             )
                             .child(
                                 div()
@@ -1209,31 +1273,31 @@ impl CobDeckApp {
                                     .bg(rgba(self.theme.accent_border_strong)),
                             )
                             .child(
-                                div()
-                                    .id("git-commit-menu")
-                                    .w(px(30.0))
-                                    .h_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .text_color(rgba(self.theme.accent))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(self.theme.accent_hover)))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                            cx.stop_propagation();
-                                            this.open_context_menu(
-                                                ContextMenuTarget::GitCommit,
-                                                f32::from(event.position.x),
-                                                f32::from(event.position.y),
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                    )
-                                    .child("▾"),
+                                kit::row_action(
+                                    div()
+                                        .id("git-commit-menu")
+                                        .w(px(30.0))
+                                        .h_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center(),
+                                    &self.theme,
+                                    kit::ActionTone::Accent,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_context_menu(
+                                            ContextMenuTarget::GitCommit,
+                                            f32::from(event.position.x),
+                                            f32::from(event.position.y),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child("▾"),
                             ),
                     ),
             )
@@ -1250,11 +1314,16 @@ impl CobDeckApp {
                 )
             })
             .child(
-                div().id("git-scroll").flex_1().min_h(px(0.0)).child(
-                    uniform_list("git-rows", row_count, processor)
-                        .size_full()
-                        .track_scroll(self.git_scroll.clone()),
-                ),
+                div()
+                    .id("git-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .track_focus(&self.git_focus)
+                    .child(
+                        uniform_list("git-rows", row_count, processor)
+                            .size_full()
+                            .track_scroll(self.git_scroll.clone()),
+                    ),
             )
             .child(graph_header)
             .when(graph_open, |this| {
@@ -1280,10 +1349,7 @@ impl CobDeckApp {
                         .flex()
                         .items_center()
                         .gap_1()
-                        .text_xs()
                         .text_color(rgba(self.theme.muted))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgba(self.theme.hover)))
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.git_stashes_open = !this.git_stashes_open;
                             cx.notify();

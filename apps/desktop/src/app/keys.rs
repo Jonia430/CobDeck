@@ -173,10 +173,20 @@ impl CobDeckApp {
         }
 
         if self.show_ssh_picker {
-            if key == "escape" {
+            if kit::is_dismiss_key(&key) {
                 self.close_ssh_picker(cx);
                 cx.stop_propagation();
                 cx.notify();
+            } else if let Some(row_key) = kit::classify_key(
+                &key,
+                kit::RowModifiers {
+                    ctrl,
+                    alt: keystroke.modifiers.alt,
+                    shift,
+                },
+            ) {
+                self.handle_ssh_picker_key(row_key, window, cx);
+                cx.stop_propagation();
             }
             return;
         }
@@ -341,6 +351,48 @@ impl CobDeckApp {
                     return;
                 }
                 _ => {}
+            }
+            // Movement and activation for the FILES tree come from the same
+            // kit semantics as the other lists; only the effects are local.
+            if let Some(row_key) = kit::classify_key(
+                &key,
+                kit::RowModifiers {
+                    ctrl,
+                    alt: keystroke.modifiers.alt,
+                    shift,
+                },
+            ) {
+                self.handle_files_row_key(row_key, shift, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        // GIT and SEARCH lists use the same kit semantics; each list is only
+        // keyboard-owned while its panel is visible and it has focus.
+        if self.show_dock && !self.modal_is_open() {
+            let rows = kit::classify_key(
+                &key,
+                kit::RowModifiers {
+                    ctrl,
+                    alt: keystroke.modifiers.alt,
+                    shift,
+                },
+            );
+            if let Some(row_key) = rows {
+                match self.dock_tab {
+                    DockTab::Git if self.git_focus.is_focused(window) => {
+                        self.handle_git_row_key(row_key, shift, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    DockTab::Search if self.search_focus.is_focused(window) => {
+                        self.handle_search_row_key(row_key, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    _ => {}
+                }
             }
         }
 

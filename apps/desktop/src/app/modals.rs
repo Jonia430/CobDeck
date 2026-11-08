@@ -73,16 +73,12 @@ impl CobDeckApp {
                     .justify_end()
                     .gap_2()
                     .child(
-                        div()
-                            .id("file-dialog-cancel")
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgba(self.theme.input_bg))
-                            .border_1()
-                            .border_color(rgba(self.theme.border_soft))
-                            .text_sm()
-                            .cursor_pointer()
+                        kit::button(
+                            div().id("file-dialog-cancel"),
+                            &self.theme,
+                            kit::ButtonKind::Secondary,
+                            kit::ButtonSize::Dialog,
+                        )
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.file_dialog = None;
                                 this.file_error = None;
@@ -91,33 +87,19 @@ impl CobDeckApp {
                             .child(self.tr("Cancel", "取消")),
                     )
                     .child(
-                        div()
-                            .id("file-dialog-confirm")
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgba(self.theme.danger_bg))
-                            .border_1()
-                            .border_color(rgba(self.theme.danger_border))
-                            .text_sm()
-                            .text_color(rgba(self.theme.danger))
-                            .cursor_pointer()
+                        kit::button(
+                            div().id("file-dialog-confirm"),
+                            &self.theme,
+                            kit::ButtonKind::Danger,
+                            kit::ButtonSize::Dialog,
+                        )
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.commit_file_dialog(cx);
                             }))
                             .child(self.tr("Delete", "删除")),
                     ),
             );
-        div()
-            .absolute()
-            .occlude()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(self.theme.overlay())
+        kit::centered(kit::backdrop(div(), &self.theme, true))
             .child(panel)
             .into_any_element()
     }
@@ -191,35 +173,23 @@ impl CobDeckApp {
                                     .child(hunk.header().to_string()),
                             )
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("apply-hunk-{index}")))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .bg(rgba(self.theme.accent_bg))
-                                    .text_xs()
-                                    .text_color(rgba(self.theme.accent))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                                        this.apply_hunk(index, cx);
-                                    }))
-                                    .child(action),
+                                kit::button(
+                                    div().id(SharedString::from(format!("apply-hunk-{index}"))),
+                                    &self.theme,
+                                    kit::ButtonKind::Accent,
+                                    kit::ButtonSize::Compact,
+                                )
+                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                                    this.apply_hunk(index, cx);
+                                }))
+                                .child(action),
                             ),
                     )
                     .child(div().flex().flex_col().children(body))
                     .into_any_element(),
             );
         }
-        div()
-            .absolute()
-            .occlude()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(self.theme.overlay())
+        kit::centered(kit::backdrop(div(), &self.theme, true))
             .child(
                 div()
                     .w(px(760.0))
@@ -246,12 +216,11 @@ impl CobDeckApp {
                                     .child(format!("{} · {}", view.path, self.tr("hunks", "hunk"))),
                             )
                             .child(
-                                div()
-                                    .id("close-hunks")
-                                    .px_2()
-                                    .text_sm()
+                                kit::icon_button(
+                                    div().id("close-hunks").px_2().text_sm(),
+                                    &self.theme,
+                                )
                                     .text_color(rgba(self.theme.muted))
-                                    .cursor_pointer()
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.hunks = None;
                                         cx.notify();
@@ -310,16 +279,7 @@ impl CobDeckApp {
                 )
                 .child(input)
         };
-        div()
-            .absolute()
-            .occlude()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(self.theme.overlay())
+        kit::centered(kit::backdrop(div(), &self.theme, true))
             .child(
                 div()
                     .w(px(460.0))
@@ -364,36 +324,29 @@ impl CobDeckApp {
                             .justify_end()
                             .gap_2()
                             .child(
-                                div()
-                                    .id("cancel-custom-agent")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(rgba(self.theme.border_strong))
-                                    .text_sm()
-                                    .text_color(rgba(self.theme.muted))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.custom_agent_form = None;
-                                        cx.notify();
-                                    }))
-                                    .child(self.tr("Cancel", "取消")),
+                                kit::button(
+                                    div().id("cancel-custom-agent"),
+                                    &self.theme,
+                                    kit::ButtonKind::Secondary,
+                                    kit::ButtonSize::Compact,
+                                )
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.custom_agent_form = None;
+                                    cx.notify();
+                                }))
+                                .child(self.tr("Cancel", "取消")),
                             )
                             .child(
-                                div()
-                                    .id("save-custom-agent")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .bg(rgba(self.theme.accent_bg))
-                                    .text_sm()
-                                    .text_color(rgba(self.theme.accent))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.save_custom_agent(cx);
-                                    }))
-                                    .child(self.tr("Register", "注册")),
+                                kit::button(
+                                    div().id("save-custom-agent"),
+                                    &self.theme,
+                                    kit::ButtonKind::Accent,
+                                    kit::ButtonSize::Compact,
+                                )
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.save_custom_agent(cx);
+                                }))
+                                .child(self.tr("Register", "注册")),
                             ),
                     ),
             )
@@ -476,16 +429,7 @@ impl CobDeckApp {
         );
         let close = self.tr("Close", "关闭");
 
-        div()
-            .absolute()
-            .occlude()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(self.theme.overlay())
+        kit::centered(kit::backdrop(div(), &self.theme, true))
             .child(
                 div()
                     .w(px(480.0))
@@ -525,21 +469,17 @@ impl CobDeckApp {
                     }))
                     .child(
                         div().flex().justify_end().child(
-                            div()
-                                .id("close-explain-agent")
-                                .px_3()
-                                .py_1()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(rgba(self.theme.border_strong))
-                                .text_sm()
-                                .text_color(rgba(self.theme.muted))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.agent_explain_open = false;
-                                    cx.notify();
-                                }))
-                                .child(close),
+                            kit::button(
+                                div().id("close-explain-agent"),
+                                &self.theme,
+                                kit::ButtonKind::Secondary,
+                                kit::ButtonSize::Compact,
+                            )
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.agent_explain_open = false;
+                                cx.notify();
+                            }))
+                            .child(close),
                         ),
                     ),
             )
@@ -551,16 +491,7 @@ impl CobDeckApp {
             return div().into_any_element();
         };
         let input = state.input.clone();
-        div()
-            .absolute()
-            .occlude()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(self.theme.overlay())
+        kit::centered(kit::backdrop(div(), &self.theme, true))
             .child(
                 div()
                     .w(px(360.0))
@@ -586,38 +517,29 @@ impl CobDeckApp {
                             .justify_end()
                             .gap_2()
                             .child(
-                                div()
-                                    .id("rename-cancel")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgba(self.theme.input_bg))
-                                    .border_1()
-                                    .border_color(rgba(self.theme.border_soft))
-                                    .text_sm()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.rename = None;
-                                        cx.notify();
-                                    }))
-                                    .child(self.tr("Cancel", "取消")),
+                                kit::button(
+                                    div().id("rename-cancel"),
+                                    &self.theme,
+                                    kit::ButtonKind::Secondary,
+                                    kit::ButtonSize::Dialog,
+                                )
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.rename = None;
+                                    cx.notify();
+                                }))
+                                .child(self.tr("Cancel", "取消")),
                             )
                             .child(
-                                div()
-                                    .id("rename-save")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgba(self.theme.accent_bg))
-                                    .border_1()
-                                    .border_color(rgba(self.theme.accent_border))
-                                    .text_sm()
-                                    .text_color(rgba(self.theme.accent))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.commit_rename(cx);
-                                    }))
-                                    .child(self.tr("Save", "保存")),
+                                kit::button(
+                                    div().id("rename-save"),
+                                    &self.theme,
+                                    kit::ButtonKind::Primary,
+                                    kit::ButtonSize::Dialog,
+                                )
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.commit_rename(cx);
+                                }))
+                                .child(self.tr("Save", "保存")),
                             ),
                     ),
             )
@@ -628,16 +550,7 @@ impl CobDeckApp {
         let Some(input) = self.new_tab_input.clone() else {
             return div().into_any_element();
         };
-        div()
-            .absolute()
-            .occlude()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(self.theme.overlay())
+        kit::centered(kit::backdrop(div(), &self.theme, true))
             .child(
                 div()
                     .w(px(440.0))
@@ -675,40 +588,29 @@ impl CobDeckApp {
                             .justify_end()
                             .gap_2()
                             .child(
-                                div()
-                                    .id("new-tab-cancel")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgba(self.theme.input_bg))
-                                    .border_1()
-                                    .border_color(rgba(self.theme.border_soft))
-                                    .text_sm()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(self.theme.hover_strong)))
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.new_tab_input = None;
-                                        cx.notify();
-                                    }))
-                                    .child(self.tr("Cancel", "取消")),
+                                kit::button(
+                                    div().id("new-tab-cancel"),
+                                    &self.theme,
+                                    kit::ButtonKind::Secondary,
+                                    kit::ButtonSize::Dialog,
+                                )
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.new_tab_input = None;
+                                    cx.notify();
+                                }))
+                                .child(self.tr("Cancel", "取消")),
                             )
                             .child(
-                                div()
-                                    .id("new-tab-create")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgba(self.theme.accent_bg))
-                                    .border_1()
-                                    .border_color(rgba(self.theme.accent_border))
-                                    .text_sm()
-                                    .text_color(rgba(self.theme.accent))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(self.theme.accent_hover)))
-                                    .on_click(cx.listener(|this, _event, window, cx| {
-                                        this.commit_new_tab(window, cx);
-                                    }))
-                                    .child(self.tr("Create", "创建")),
+                                kit::button(
+                                    div().id("new-tab-create"),
+                                    &self.theme,
+                                    kit::ButtonKind::Primary,
+                                    kit::ButtonSize::Dialog,
+                                )
+                                .on_click(cx.listener(|this, _event, window, cx| {
+                                    this.commit_new_tab(window, cx);
+                                }))
+                                .child(self.tr("Create", "创建")),
                             ),
                     ),
             )
@@ -729,16 +631,7 @@ impl CobDeckApp {
         let picker_section = remote
             .then(|| self.remote_picker_section(cx))
             .unwrap_or_else(|| div().into_any_element());
-        div()
-            .absolute()
-            .occlude()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(self.theme.overlay())
+        kit::centered(kit::backdrop(div(), &self.theme, true))
             .child(
                 div()
                     .w(px(560.0))
@@ -796,17 +689,12 @@ impl CobDeckApp {
                             .justify_end()
                             .gap_2()
                             .child(
-                                div()
-                                    .id("workspace-cancel")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgba(self.theme.input_bg))
-                                    .border_1()
-                                    .border_color(rgba(self.theme.border_soft))
-                                    .text_sm()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(self.theme.hover_strong)))
+                                kit::button(
+                                    div().id("workspace-cancel"),
+                                    &self.theme,
+                                    kit::ButtonKind::Secondary,
+                                    kit::ButtonSize::Dialog,
+                                )
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.workspace_input = None;
                                         this.workspace_error = None;
@@ -815,18 +703,12 @@ impl CobDeckApp {
                                     .child(self.tr("Cancel", "取消")),
                             )
                             .child(
-                                div()
-                                    .id("workspace-add")
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgba(self.theme.accent_bg))
-                                    .border_1()
-                                    .border_color(rgba(self.theme.accent_border))
-                                    .text_sm()
-                                    .text_color(rgba(self.theme.accent))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgba(self.theme.accent_hover)))
+                                kit::button(
+                                    div().id("workspace-add"),
+                                    &self.theme,
+                                    kit::ButtonKind::Primary,
+                                    kit::ButtonSize::Dialog,
+                                )
                                     .on_click(cx.listener(|this, _event, window, cx| {
                                         this.commit_workspace(window, cx);
                                     }))
@@ -862,93 +744,49 @@ impl CobDeckApp {
         OnCancel: Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
         OnConfirm: Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
     {
-        let cancel = div()
-            .id(cancel_id)
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(rgba(self.theme.input_bg))
-            .border_1()
-            .border_color(rgba(self.theme.border_soft))
-            .text_sm()
-            .cursor_pointer()
-            .hover(|style| style.bg(rgba(self.theme.hover_strong)))
-            .on_click(
-                cx.listener(move |this, event, window, cx| on_cancel(this, event, window, cx)),
-            )
-            .child(cancel_label);
+        let cancel = kit::button(
+            div().id(cancel_id),
+            &self.theme,
+            kit::ButtonKind::Secondary,
+            kit::ButtonSize::Dialog,
+        )
+        .on_click(cx.listener(move |this, event, window, cx| on_cancel(this, event, window, cx)))
+        .child(cancel_label);
 
         let confirm = if danger {
-            div()
-                .id(confirm_id)
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .bg(rgba(self.theme.danger_bg))
-                .border_1()
-                .border_color(rgba(self.theme.danger_border))
-                .text_sm()
-                .text_color(rgba(self.theme.danger_text))
-                .cursor_pointer()
-                .hover(|style| {
-                    style
-                        .bg(rgba(self.theme.danger))
-                        .text_color(rgba(self.theme.bg))
-                })
-                .on_click(
-                    cx.listener(move |this, event, window, cx| on_confirm(this, event, window, cx)),
-                )
-                .child(confirm_label)
+            kit::button(
+                div().id(confirm_id),
+                &self.theme,
+                kit::ButtonKind::Danger,
+                kit::ButtonSize::Dialog,
+            )
+            .on_click(
+                cx.listener(move |this, event, window, cx| on_confirm(this, event, window, cx)),
+            )
+            .child(confirm_label)
         } else {
-            div()
-                .id(confirm_id)
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .bg(rgba(self.theme.accent_bg))
-                .border_1()
-                .border_color(rgba(self.theme.accent_border))
-                .text_sm()
-                .text_color(rgba(self.theme.accent))
-                .cursor_pointer()
-                .hover(|style| style.bg(rgba(self.theme.hover_strong)))
-                .on_click(
-                    cx.listener(move |this, event, window, cx| on_confirm(this, event, window, cx)),
-                )
-                .child(confirm_label)
+            kit::button(
+                div().id(confirm_id),
+                &self.theme,
+                kit::ButtonKind::Primary,
+                kit::ButtonSize::Dialog,
+            )
+            .on_click(
+                cx.listener(move |this, event, window, cx| on_confirm(this, event, window, cx)),
+            )
+            .child(confirm_label)
         };
 
-        div()
-            .absolute()
-            .occlude()
-            .top_0()
-            .left_0()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(self.theme.overlay())
+        kit::centered(kit::backdrop(div(), &self.theme, true))
             .child(
-                div()
-                    .w(px(width))
-                    // Theme metric: dialogs use the large (card) radius.
-                    .rounded(px(self.theme.metrics().radius_md))
-                    .bg(rgba(self.theme.panel))
-                    .border(px(self.theme.metrics().border_width))
-                    .border_color(rgba(self.theme.border_strong))
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .children(content)
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(cancel)
-                            .child(confirm),
-                    ),
+                kit::card(&self.theme, Some(width)).children(content).child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(cancel)
+                        .child(confirm),
+                ),
             )
             .into_any_element()
     }
