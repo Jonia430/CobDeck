@@ -10,7 +10,9 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
+use async_channel::{Receiver, Sender};
 use cob_history::{CommandHistory, DEFAULT_LIMIT};
 
 /// The on-disk form. A version-less object leaves room for a future migration
@@ -21,9 +23,28 @@ struct HistoryFile {
     commands: Vec<String>,
 }
 
+/// The store keeps the in-memory list and a background writer. Persisting a
+/// command re-reads and rewrites a small JSON file with an `fsync`; doing that
+/// on the UI thread delayed the Enter key itself (very visible on a slow disk
+/// or VM), so the write happens on its own thread and the UI only updates
+/// memory.
 pub(crate) struct CommandHistoryStore {
     path: PathBuf,
-    history: Mutex<CommandHistory>,
+    history: Arc<Mutex<CommandHistory>>,
+    writer: Mutex<Option<HistoryWriter>>,
+}
+
+struct HistoryWriter {
+    jobs: Sender<HistoryWrite>,
+    handle: JoinHandle<()>,
+}
+
+enum HistoryWrite {
+    /// Persist the newest in-memory list. A reply is signalled after the
+    /// write, which is how an explicit flush waits for the file.
+    Persist { reply: Option<Sender<()>> },
+    /// Write anything already queued, then stop the writer.
+    Shutdown,
 }
 
 impl CommandHistoryStore {
@@ -44,9 +65,23 @@ impl CommandHistoryStore {
                 Vec::new()
             }
         };
+        let history = Arc::new(Mutex::new(CommandHistory::from_entries(
+            commands,
+            DEFAULT_LIMIT,
+        )));
+        let (jobs, work) = async_channel::unbounded();
+        let worker_path = path.clone();
+        let worker_history = Arc::clone(&history);
+        let writer = std::thread::Builder::new()
+            .name(format!("{}-history-writer", cob_brand::SLUG))
+            .spawn(move || write_commands(worker_path, worker_history, work))
+            .map(|handle| HistoryWriter { jobs, handle })
+            .map_err(|error| log::warn!("command history: cannot start writer: {error}"))
+            .ok();
         Arc::new(Self {
             path,
-            history: Mutex::new(CommandHistory::from_entries(commands, DEFAULT_LIMIT)),
+            history,
+            writer: Mutex::new(writer),
         })
     }
 
@@ -69,30 +104,59 @@ impl CommandHistoryStore {
         self.lock().matches(prefix, limit)
     }
 
-    /// Record a command about to run and persist the merged list.
+    /// Record a command about to run. The in-memory list changes immediately;
+    /// the file is merged and rewritten on the writer thread, so the Enter key
+    /// reaches the shell without waiting for an `fsync`.
     pub(crate) fn record(&self, command: &str) {
         let mut history = self.lock();
         if !history.record(command) {
             return;
         }
-        // Merge what other windows wrote before replacing the file.
-        Self::merge_file(&self.path, &mut history);
-        Self::write(&self.path, &history);
+        drop(history);
+        self.schedule_persist(None);
     }
 
     /// Append commands the user ran before this feature existed (PSReadLine or
     /// a remote `~/.bash_history`) as the oldest entries, then persist them.
     /// `commands` must be most-recent first, like the store itself.
     pub(crate) fn import_older(&self, commands: impl IntoIterator<Item = String>) {
-        let mut history = self.lock();
-        let before = history.entries().len();
-        // Entries another window recorded are newer than the imported ones.
-        Self::merge_file(&self.path, &mut history);
-        history.merge_older(commands);
-        if history.entries().len() == before {
-            return;
+        let changed = {
+            let mut history = self.lock();
+            let before = history.entries().len();
+            // Entries another window recorded are newer than the imported ones.
+            Self::merge_file(&self.path, &mut history);
+            history.merge_older(commands);
+            history.entries().len() != before
+        };
+        if changed {
+            self.flush();
         }
-        Self::write(&self.path, &history);
+    }
+
+    /// Wait until every recorded command has reached the file. Startup import
+    /// and tests need the file to be current; the Enter path never calls this.
+    pub(crate) fn flush(&self) {
+        let (reply, done) = async_channel::bounded(1);
+        if self.schedule_persist(Some(reply)) {
+            let _ = done.recv_blocking();
+        }
+    }
+
+    fn schedule_persist(&self, reply: Option<Sender<()>>) -> bool {
+        let writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(writer) = writer.as_ref() else {
+            return false;
+        };
+        match writer.jobs.try_send(HistoryWrite::Persist { reply }) {
+            Ok(()) => true,
+            Err(error) => {
+                log::warn!("command history: writer is gone: {error}");
+                false
+            }
+        }
     }
 
     /// Append entries another window wrote that this one has not seen.
@@ -104,10 +168,8 @@ impl CommandHistoryStore {
         }
     }
 
-    fn write(path: &std::path::Path, history: &CommandHistory) {
-        let file = HistoryFile {
-            commands: history.entries().to_vec(),
-        };
+    fn write_entries(path: &std::path::Path, commands: Vec<String>) {
+        let file = HistoryFile { commands };
         let Ok(bytes) = serde_json::to_vec(&file) else {
             return;
         };
@@ -120,6 +182,72 @@ impl CommandHistoryStore {
         self.history
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Drop for CommandHistoryStore {
+    fn drop(&mut self) {
+        let Some(writer) = self
+            .writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        else {
+            return;
+        };
+        // The channel is FIFO, so a Shutdown queued after a Persist still
+        // writes that Persist before the thread exits.
+        let _ = writer.jobs.try_send(HistoryWrite::Shutdown);
+        let _ = writer.handle.join();
+    }
+}
+
+/// The writer thread: coalesce queued persists, merge what other windows
+/// wrote, and rewrite the file outside the history lock so a slow `fsync`
+/// never blocks Tab completion or the next Enter.
+fn write_commands(
+    path: PathBuf,
+    history: Arc<Mutex<CommandHistory>>,
+    jobs: Receiver<HistoryWrite>,
+) {
+    loop {
+        let Ok(first) = jobs.recv_blocking() else {
+            break;
+        };
+        let mut batch = vec![first];
+        while let Ok(job) = jobs.try_recv() {
+            batch.push(job);
+        }
+        let mut dirty = false;
+        let mut stop = false;
+        let mut reply = None;
+        for job in batch {
+            match job {
+                HistoryWrite::Persist { reply: job_reply } => {
+                    dirty = true;
+                    if job_reply.is_some() {
+                        reply = job_reply;
+                    }
+                }
+                HistoryWrite::Shutdown => stop = true,
+            }
+        }
+        if dirty {
+            let commands = {
+                let mut history = history
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                CommandHistoryStore::merge_file(&path, &mut history);
+                history.entries().to_vec()
+            };
+            CommandHistoryStore::write_entries(&path, commands);
+        }
+        if let Some(reply) = reply {
+            let _ = reply.try_send(());
+        }
+        if stop {
+            break;
+        }
     }
 }
 
@@ -241,6 +369,7 @@ mod tests {
         let first = CommandHistoryStore::load(path.clone());
         first.record("cargo test");
         first.record("git status");
+        first.flush();
 
         let second = CommandHistoryStore::load(path);
         assert_eq!(second.matches("git", 8), ["git status"]);
@@ -310,6 +439,7 @@ mod tests {
         let stale = CommandHistoryStore::load(path.clone());
         let writer = CommandHistoryStore::load(path.clone());
         writer.record("git status");
+        writer.flush();
         assert_eq!(stale.matches("git", 8), ["git status"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -322,9 +452,11 @@ mod tests {
         let right = CommandHistoryStore::load(path.clone());
 
         left.record("left one");
+        left.flush();
         // `right` still has the history from load time; its write must keep
         // the command `left` just persisted.
         right.record("right one");
+        right.flush();
 
         let reloaded = CommandHistoryStore::load(path);
         assert_eq!(reloaded.matches("left", 8), ["left one"]);
