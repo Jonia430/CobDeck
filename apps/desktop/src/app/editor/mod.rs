@@ -1796,20 +1796,6 @@ impl CobDeckApp {
                     )),
             )
             .children(image_controls)
-            .when(!file.binary && !file.read_only, |this| {
-                this.child(
-                    kit::button(
-                        div().id("editor-revert"),
-                        &self.theme,
-                        kit::ButtonKind::Accent,
-                        kit::ButtonSize::Compact,
-                    )
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.reload_active_from_disk(cx);
-                    }))
-                    .child(self.tr("Revert", "还原")),
-                )
-            })
             .when(self.editors.iter().any(|file| file.dirty()), |this| {
                 this.child(
                     kit::button(
