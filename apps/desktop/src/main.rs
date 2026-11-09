@@ -6,8 +6,10 @@ mod command_history;
 mod find;
 mod fonts;
 mod fs_service;
+mod gpu;
 mod image_cache;
 mod markdown;
+mod perf;
 mod platform;
 mod runtime;
 mod storage;
@@ -107,7 +109,14 @@ fn init_logging() {
     {
         builder.target(env_logger::Target::Pipe(Box::new(file)));
     }
-    let _ = builder.try_init();
+    // Wrap the real logger so `gpu` can capture GPUI's adapter line; every
+    // other record is forwarded unchanged.
+    let logger = gpu::GpuLogger::new(Box::new(builder.build()));
+    if log::set_boxed_logger(Box::new(logger)).is_ok() {
+        // `env_logger` still applies its own filter; the global level must not
+        // discard records before they reach it.
+        log::set_max_level(log::LevelFilter::Trace);
+    }
 }
 
 fn main() {
@@ -134,11 +143,22 @@ fn main() {
             settings.window_height = None;
             let _ = settings.save(&settings_path);
         }
-        let (width, height) = match (settings.window_width, settings.window_height) {
-            (Some(width), Some(height)) => (width, height),
-            _ => default_window_size(display_width, display_height),
+        let compact = std::env::var_os(cob_brand::COMPACT_WINDOW_ENV).is_some();
+        let (width, height) = if compact {
+            (960.0, 600.0)
+        } else {
+            match (settings.window_width, settings.window_height) {
+                (Some(width), Some(height)) => (width, height),
+                _ => default_window_size(display_width, display_height),
+            }
         };
         let fitted = initial_window_size(width, height, display_width, display_height);
+        if compact {
+            log::info!(
+                "window: compact test size via {}",
+                cob_brand::COMPACT_WINDOW_ENV
+            );
+        }
         let bounds = Bounds::centered(None, size(px(fitted.width), px(fitted.height)), cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {

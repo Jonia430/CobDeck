@@ -330,11 +330,13 @@ impl CobDeckApp {
                     &self.settings.agents,
                     &self.settings.disabled_agents,
                 )),
+                process_poll: self.process_poll(),
                 ..SessionConfig::default()
             };
             match spawn_local(config) {
                 Ok(handle) => {
                     let handle = Arc::new(handle);
+                    handle.set_frame_interval(crate::gpu::frame_interval());
                     let search_placeholder = self.tr("search…", "搜索…");
                     let history = self.command_history.clone();
                     let view = cx.new(|cx| {

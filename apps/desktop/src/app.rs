@@ -1733,10 +1733,39 @@ struct FrameBudget {
     total: Duration,
     max: Duration,
     samples: VecDeque<Duration>,
+    /// Timestamp of the previous root render. The gap between consecutive
+    /// renders is the only in-app view of the full frame: element construction
+    /// is ~0.1 ms, while layout, paint and a software present happen inside
+    /// GPUI after `render` returns.
+    last_render: Option<Instant>,
+    /// Recent active-frame gaps. A gap above `MAX_ACTIVE_FRAME_GAP` means the
+    /// window was idle, not that a frame took that long.
+    intervals: VecDeque<Duration>,
+    /// UI-thread CPU clock at the previous render start. The difference to the
+    /// next sample is the CPU cost of the whole previous frame (construction,
+    /// layout, paint). A large wall interval with a small CPU delta means the
+    /// thread was waiting or preempted, not rasterizing.
+    last_cpu: Option<Duration>,
+    cpu_total: Duration,
+    cpu_max: Duration,
+    cpu_samples: VecDeque<Duration>,
 }
 
 /// How many frames one summary covers, and how many samples the gate keeps.
 const FRAME_BUDGET_WINDOW: usize = 300;
+
+/// Gaps above this are idle time, not a frame cost.
+const MAX_ACTIVE_FRAME_GAP: Duration = Duration::from_secs(1);
+
+/// Debug builds always collect frame counters; a release build needs
+/// `COBDECK_FRAME_BUDGET=1`. The status bar shows the live frame interval only
+/// when this is on, so a normal release run pays nothing.
+fn frame_stats_enabled() -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        cfg!(debug_assertions) || std::env::var_os(cob_brand::FRAME_BUDGET_ENV).is_some()
+    });
+    *ENABLED
+}
 
 /// Nearest-rank P95 of a sample window.
 fn frame_p95(samples: &VecDeque<Duration>) -> Duration {
@@ -1904,6 +1933,19 @@ impl CobDeckApp {
         });
         let find_query = cx.new(|cx| TextField::new("", "find", false, cx).select_all_on_type());
         let find_replacement = cx.new(|cx| TextField::new("", "replace with", false, cx));
+        let (window_width, window_height) = logical_window_size(window);
+        let scale = window.scale_factor();
+        log::info!(
+            "window: {window_width:.0}x{window_height:.0} logical @ {scale:.2}x ({}x{} device)",
+            (window_width * scale).round() as i32,
+            (window_height * scale).round() as i32,
+        );
+        if crate::gpu::is_software() {
+            log::warn!(
+                "renderer: software rendering ({}); terminal frames are capped at 30 fps and animations are off",
+                crate::gpu::name().unwrap_or("WARP")
+            );
+        }
         let mut app = Self {
             layout: Layout::new(),
             panes: HashMap::new(),
@@ -2018,7 +2060,9 @@ impl CobDeckApp {
             editor_lines_cache: RefCell::new(None),
             editor_open_seq: 0,
             frame_budget: FrameBudget::default(),
-            motion_degraded: false,
+            // WARP redraws the whole window on the CPU; transitions only add
+            // frames the machine cannot afford.
+            motion_degraded: crate::gpu::is_software(),
             hunk_scroll,
             find: FindState {
                 open: false,
@@ -2192,19 +2236,24 @@ impl CobDeckApp {
         self.tr(en, zh)
     }
 
-    /// Record how long building the root element tree took. GPUI runs layout
-    /// and paint after `Render::render` returns, so this only covers element
-    /// construction; enable `RUST_LOG=debug` to see the rolling summary. The
-    /// counters also work in release builds behind `COBDECK_FRAME_BUDGET=1`,
-    /// where a manual 60fps baseline can be measured.
+    /// Record how long building the root element tree took, the wall gap since
+    /// the previous render, and how much CPU the UI thread burned in between.
+    /// Construction is only one part: GPUI runs layout, paint and the swap-chain
+    /// present after `Render::render` returns. Comparing the wall interval with
+    /// the UI CPU time separates a CPU-bound redraw (software rasterization,
+    /// shaping) from waiting/preemption (vsync, the compositor, too few cores).
+    /// Enable `RUST_LOG=debug` or a release build with `COBDECK_FRAME_BUDGET=1`.
     ///
     /// Once per window the P95 is compared with the motion budget. If it is
     /// too high and transitions are in use, motion is turned off for the rest
     /// of the process; this returns `true` so the caller can repaint.
-    fn record_frame_time(&mut self, elapsed: Duration) -> bool {
-        static ENABLED: LazyLock<bool> = LazyLock::new(|| {
-            cfg!(debug_assertions) || std::env::var_os(cob_brand::FRAME_BUDGET_ENV).is_some()
-        });
+    fn record_frame_time(
+        &mut self,
+        started: Instant,
+        cpu_started: Option<Duration>,
+        elapsed: Duration,
+    ) -> bool {
+        let enabled = frame_stats_enabled();
         let budget = &mut self.frame_budget;
         budget.frames += 1;
         budget.total += elapsed;
@@ -2213,6 +2262,30 @@ impl CobDeckApp {
             budget.samples.pop_front();
         }
         budget.samples.push_back(elapsed);
+        // The wall-clock gap since the previous render is the closest in-app
+        // measure of the full frame (construction + layout + paint + present).
+        if enabled && let Some(previous) = budget.last_render {
+            let gap = started.saturating_duration_since(previous);
+            if gap <= MAX_ACTIVE_FRAME_GAP {
+                if budget.intervals.len() == FRAME_BUDGET_WINDOW {
+                    budget.intervals.pop_front();
+                }
+                budget.intervals.push_back(gap);
+            }
+        }
+        budget.last_render = Some(started);
+        // How much CPU the UI thread actually burned during that frame. A big
+        // wall gap with a small CPU delta is waiting/preemption, not paint.
+        if enabled && let (Some(previous), Some(current)) = (budget.last_cpu, cpu_started) {
+            let used = current.saturating_sub(previous);
+            budget.cpu_total += used;
+            budget.cpu_max = budget.cpu_max.max(used);
+            if budget.cpu_samples.len() == FRAME_BUDGET_WINDOW {
+                budget.cpu_samples.pop_front();
+            }
+            budget.cpu_samples.push_back(used);
+        }
+        budget.last_cpu = cpu_started;
         if budget.frames < FRAME_BUDGET_WINDOW as u32 {
             return false;
         }
@@ -2220,16 +2293,38 @@ impl CobDeckApp {
         let average = budget.total.as_secs_f64() * 1000.0 / budget.frames as f64;
         let max = budget.max.as_secs_f64() * 1000.0;
         let p95 = frame_p95(&budget.samples);
-        if *ENABLED {
+        let interval_avg = if budget.intervals.is_empty() {
+            Duration::ZERO
+        } else {
+            budget.intervals.iter().sum::<Duration>() / budget.intervals.len() as u32
+        };
+        let interval_p95 = frame_p95(&budget.intervals);
+        let cpu_avg = if budget.cpu_samples.is_empty() {
+            Duration::ZERO
+        } else {
+            budget.cpu_total / budget.cpu_samples.len() as u32
+        };
+        let cpu_p95 = frame_p95(&budget.cpu_samples);
+        if enabled {
             log::debug!(
-                "frame budget: render avg {average:.2} ms, P95 {:.2} ms, max {max:.2} ms over {} frames",
+                "frame budget: render avg {average:.2} ms, P95 {:.2} ms, max {max:.2} ms over {frames} frames; frame interval avg {:.2} ms, P95 {:.2} ms ({intervals} samples); ui cpu avg {:.2} ms, P95 {:.2} ms ({cpu} samples)",
                 p95.as_secs_f64() * 1000.0,
-                budget.frames,
+                interval_avg.as_secs_f64() * 1000.0,
+                interval_p95.as_secs_f64() * 1000.0,
+                cpu_avg.as_secs_f64() * 1000.0,
+                cpu_p95.as_secs_f64() * 1000.0,
+                frames = budget.frames,
+                intervals = budget.intervals.len(),
+                cpu = budget.cpu_samples.len(),
             );
         }
         budget.frames = 0;
         budget.total = Duration::ZERO;
         budget.max = Duration::ZERO;
+        budget.intervals.clear();
+        budget.cpu_total = Duration::ZERO;
+        budget.cpu_max = Duration::ZERO;
+        budget.cpu_samples.clear();
 
         // The gate only matters when there is motion to remove: a theme that
         // already disables it, or a user who asked for reduced motion, has
@@ -2250,10 +2345,16 @@ impl CobDeckApp {
         true
     }
 
+    /// P95 of recent active-frame gaps, for the status bar. `None` until a
+    /// second frame has been rendered.
+    fn frame_interval_p95(&self) -> Option<Duration> {
+        (!self.frame_budget.intervals.is_empty()).then(|| frame_p95(&self.frame_budget.intervals))
+    }
+
     /// The theme's enter animation, or `None` when the theme, the operating
     /// system or the frame gate turned motion off.
     pub(super) fn enter_animation(&self) -> Option<gpui::Animation> {
-        if self.motion_degraded {
+        if self.motion_degraded || crate::gpu::is_software() {
             return None;
         }
         crate::ui::motion::animation(self.theme.motion())
@@ -2487,6 +2588,7 @@ impl EntityInputHandler for CobDeckApp {
 impl Render for CobDeckApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame_started = Instant::now();
+        let cpu_started = crate::perf::thread_cpu_time();
         self.remember_window_size(window);
         self.sync_window_material(window);
         self.handle_window_autosave(window, cx);
@@ -2746,7 +2848,7 @@ impl Render for CobDeckApp {
             .children(context_menu)
             .children(startup_overlay)
             .children(app_close_modal);
-        if self.record_frame_time(frame_started.elapsed()) {
+        if self.record_frame_time(frame_started, cpu_started, frame_started.elapsed()) {
             // Motion was degraded; repaint once so the frame without
             // transitions is what the user sees next.
             cx.notify();

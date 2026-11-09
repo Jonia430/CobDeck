@@ -271,7 +271,19 @@ impl CobDeckApp {
                 &self.settings.agents,
                 &self.settings.disabled_agents,
             )),
+            process_poll: self.process_poll(),
             ..SessionConfig::default()
+        }
+    }
+
+    /// Local process probes open every process and read command lines; on a
+    /// machine that already rasterizes the window on the CPU that competes with
+    /// the UI for the few available cores. Agent badges tolerate a slower poll.
+    pub(super) fn process_poll(&self) -> std::time::Duration {
+        if crate::gpu::is_software() {
+            std::time::Duration::from_secs(2)
+        } else {
+            cob_session::PROCESS_POLL
         }
     }
 
@@ -308,6 +320,9 @@ impl CobDeckApp {
         let kind = handle.kind();
         let search_placeholder = self.tr("search…", "搜索…");
         let history = self.command_history.clone();
+        // A software rasterizer cannot show 125 frames per second; slow the
+        // publish cadence before the pane produces its first flood.
+        handle.set_frame_interval(crate::gpu::frame_interval());
         let view =
             cx.new(|cx| TerminalView::new(handle.clone(), history.clone(), search_placeholder, cx));
         self.subscribe_terminal_meta(&view, cx);

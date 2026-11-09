@@ -537,6 +537,7 @@ impl CobDeckApp {
         // SSH sessions are created by `cob-ssh`, which knows nothing about the
         // UI theme; give the actor the active palette before its first frame.
         handle.set_palette(self.theme.terminal());
+        handle.set_frame_interval(crate::gpu::frame_interval());
         let title = self.unique_title(handle.label());
         let kind = handle.kind();
         // Seed completion from the commands the user already ran on this host.

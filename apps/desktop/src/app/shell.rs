@@ -1249,6 +1249,23 @@ impl CobDeckApp {
             .child(div().child(size))
             .child(div().flex_1())
             .when_some(encoding_label, |this, label| this.child(div().child(label)))
+            .when(crate::gpu::is_software(), |this| {
+                this.child(
+                    div()
+                        .text_color(rgba(self.theme.tone(theme::Tone::Warn)))
+                        .child(self.tr("software rendering", "软件渲染")),
+                )
+            })
+            .when(frame_stats_enabled(), |this| {
+                this.when_some(self.frame_interval_p95(), |this, interval| {
+                    let fps = (1000.0 / interval.as_secs_f64().max(0.001)).min(999.0);
+                    this.child(
+                        div()
+                            .text_color(rgba(self.theme.dim))
+                            .child(format!("{fps:.0} fps")),
+                    )
+                })
+            })
             .when(self.prefix_active, |this| {
                 this.child(
                     div()

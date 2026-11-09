@@ -251,6 +251,13 @@ impl SessionHandle {
         let _ = self.cmd.send(Command::SetPalette(palette));
     }
 
+    /// Raise or lower the minimum gap between published frames. The UI uses a
+    /// longer interval when GPUI selected a software rasterizer; frames stay
+    /// latest-wins, so only intermediate pictures are dropped, never bytes.
+    pub fn set_frame_interval(&self, interval: Duration) {
+        let _ = self.cmd.send(Command::SetFrameInterval(interval));
+    }
+
     pub fn meta(&self) -> SessionMeta {
         self.meta.lock().clone()
     }
@@ -328,6 +335,11 @@ enum Command {
     },
     /// Replace the terminal palette (theme switch).
     SetPalette(Palette),
+    /// Minimum gap between published frames. The UI raises this on a software
+    /// renderer: a full-window redraw cannot keep up with 125 frames per
+    /// second, and building a viewport snapshot for every dropped frame is
+    /// wasted CPU. Bytes are never dropped by this, only intermediate frames.
+    SetFrameInterval(Duration),
     Kill,
 }
 
@@ -534,7 +546,7 @@ pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
         .clone()
         .unwrap_or_else(|| resolve_registry(&[], &[]));
     if let Some(shell_pid) = shell_pid {
-        crate::process::spawn_watcher(id, shell_pid, registry, feed_tx);
+        crate::process::spawn_watcher(id, shell_pid, registry, feed_tx, config.process_poll);
     }
 
     let backend: Box<dyn Backend> = Box::new(LocalBackend {
@@ -632,6 +644,7 @@ fn spawn_actor(
         dirty: true,
         exited: false,
         last_publish: Instant::now() - Duration::from_secs(1),
+        frame_interval: DEFAULT_FRAME_INTERVAL,
         tracker,
         meta: meta.clone(),
         search: search.clone(),
@@ -790,6 +803,14 @@ const PTY_MIN_COLS: u16 = 20;
 /// PTY size stale forever.
 const PTY_HOLD_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Default minimum gap between published frames. The actor tick is 8 ms; a
+/// software-rendered UI raises this with `Command::SetFrameInterval`.
+const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_millis(8);
+
+fn clamp_frame_interval(interval: Duration) -> Duration {
+    interval.clamp(Duration::from_millis(4), Duration::from_millis(250))
+}
+
 struct Actor {
     id: SessionId,
     terminal: Terminal,
@@ -799,6 +820,9 @@ struct Actor {
     dirty: bool,
     exited: bool,
     last_publish: Instant,
+    /// Minimum gap between published frames. The default matches the actor
+    /// tick; a software-rendered UI raises it via `Command::SetFrameInterval`.
+    frame_interval: Duration,
     tracker: StatusTracker,
     meta: Arc<Mutex<SessionMeta>>,
     search: Arc<Mutex<SearchSnapshot>>,
@@ -1066,6 +1090,11 @@ impl Actor {
                 self.publish_now();
                 true
             }
+            Command::SetFrameInterval(interval) => {
+                // Clamp so a caller cannot starve the UI or make it thrash.
+                self.frame_interval = clamp_frame_interval(interval);
+                true
+            }
             Command::Kill => {
                 self.backend.close();
                 self.finish(None, true)
@@ -1263,9 +1292,7 @@ impl Actor {
         self.sync_meta(change, false);
         self.apply_output(output);
         self.dirty = true;
-        if self.last_publish.elapsed() >= Duration::from_millis(12) {
-            self.publish(false);
-        }
+        self.publish(false);
     }
 
     /// Hand the live viewport to the agent detector. Runs on the actor thread
@@ -1338,7 +1365,7 @@ impl Actor {
     }
 
     fn publish(&mut self, force: bool) {
-        if !force && self.last_publish.elapsed() < Duration::from_millis(8) {
+        if !force && self.last_publish.elapsed() < self.frame_interval {
             return;
         }
         self.publish_now();
@@ -2302,5 +2329,21 @@ mod tests {
             }
         }
         assert!(arrived, "session output did not arrive");
+    }
+
+    #[test]
+    fn frame_interval_is_clamped_to_a_usable_range() {
+        assert_eq!(
+            clamp_frame_interval(Duration::ZERO),
+            Duration::from_millis(4)
+        );
+        assert_eq!(
+            clamp_frame_interval(Duration::from_secs(10)),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            clamp_frame_interval(Duration::from_millis(33)),
+            Duration::from_millis(33)
+        );
     }
 }

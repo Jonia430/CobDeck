@@ -10,11 +10,14 @@ mod process;
 mod shell;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 pub use actor::{
     Feed, FeedSender, FrameSink, SearchSnapshot, SessionEvent, SessionEvents, SessionHandle,
     SessionId, SessionKind, StreamCommand, StreamPeer, spawn_local, spawn_stream,
 };
+/// Default interval between local process-tree probes.
+pub use process::PROCESS_POLL;
 /// The single POSIX quoting rule shared by shell integration scripts and the
 /// remote command lines the UI builds.
 pub use shell::posix_quote;
@@ -43,6 +46,11 @@ pub struct SessionConfig {
     /// watcher must see the same list as the UI or a custom agent is never
     /// attributed and a disabled one still is.
     pub agents: Option<Vec<cob_agent::RegistryAgent>>,
+    /// Interval between local process-tree probes. A software-rendered UI
+    /// raises this: the probe opens every process and reads command lines, and
+    /// on a small VM or a locked-down office desktop that competes with the
+    /// window for the few available cores. Agent badges tolerate a slower poll.
+    pub process_poll: Duration,
 }
 
 impl Default for SessionConfig {
@@ -58,6 +66,7 @@ impl Default for SessionConfig {
             label: String::new(),
             palette: cob_term::Palette::default(),
             agents: None,
+            process_poll: PROCESS_POLL,
         }
     }
 }

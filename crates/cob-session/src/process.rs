@@ -139,6 +139,7 @@ pub(crate) fn spawn_watcher(
     shell_pid: u32,
     registry: Vec<RegistryAgent>,
     feed: CbSender<Feed>,
+    poll: Duration,
 ) {
     if !platform::SUPPORTED {
         // Local process attribution has no backend on this platform (macOS
@@ -159,13 +160,13 @@ pub(crate) fn spawn_watcher(
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     if let Err(error) = thread::Builder::new()
         .name(format!("{}-proc-{id}", cob_brand::SLUG))
-        .spawn(move || watch(shell_pid, registry, feed))
+        .spawn(move || watch(shell_pid, registry, feed, poll))
     {
         log::warn!("process watcher for session {id} failed to start: {error}");
     }
 }
 
-fn watch(shell_pid: u32, registry: Vec<RegistryAgent>, feed: CbSender<Feed>) {
+fn watch(shell_pid: u32, registry: Vec<RegistryAgent>, feed: CbSender<Feed>, poll: Duration) {
     let mut missing = 0u32;
     let mut errors = 0u32;
     loop {
@@ -210,7 +211,7 @@ fn watch(shell_pid: u32, registry: Vec<RegistryAgent>, feed: CbSender<Feed>) {
                 }
             }
         }
-        thread::sleep(PROCESS_POLL);
+        thread::sleep(poll);
     }
 }
 
@@ -733,7 +734,7 @@ mod tests {
         let root = child.id();
 
         let (feed, updates) = crossbeam_channel::unbounded();
-        spawn_watcher(0, root, resolve_registry(&[], &[]), feed);
+        spawn_watcher(0, root, resolve_registry(&[], &[]), feed, PROCESS_POLL);
 
         // The shell's own command line names the agent too, so the first
         // snapshot may classify the wrapper; the child binary must win once it
@@ -814,7 +815,7 @@ mod tests {
         let root = child.id();
 
         let (feed, updates) = crossbeam_channel::unbounded();
-        spawn_watcher(0, root, resolve_registry(&[], &[]), feed);
+        spawn_watcher(0, root, resolve_registry(&[], &[]), feed, PROCESS_POLL);
 
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         let mut empty = 0usize;
