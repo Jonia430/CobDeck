@@ -1,0 +1,50 @@
+schema = 1
+
+# The same proof sheet after dark: warm black instead of blue-black, bone
+# instead of white, the blue pencil lifted just enough to stay a pencil.
+[meta]
+key = "ink"
+name = "Ink"
+scheme = "dark"
+
+[foundation]
+bg = "#15140f"
+panel = "#1b1a14"
+panel_alt = "#232018"
+surface = "#2b261c"
+border = "#373128"
+text = "#e8e1cf"
+muted = "#948b77"
+
+[semantic]
+accent = "#8fb2d8"
+danger = "#dd7660"
+warn = "#d1a05a"
+info = "#86aab8"
+success = "#9ab588"
+
+[components]
+# At the default 15% the diff bands sit too heavy on a warm black; pull them
+# back to a tint that still separates added from removed at a glance.
+diff_added_bg = "#252b20"
+diff_removed_bg = "#2d211c"
+diff_added_highlight_bg = "#3a442d"
+diff_removed_highlight_bg = "#452c23"
+
+[terminal]
+ansi = ["#3a352b", "#d96a55", "#93b07f", "#cf9a4e", "#86a9cf", "#b08aa8", "#7fa9a4", "#d8d1bf", "#6f6858", "#e58a76", "#a9c496", "#e0b46a", "#a3c0de", "#c6a3bd", "#96c1bb", "#f4efe2"]
+cursor = "#8fb2d8"
+background = "#15140f"
+foreground = "#e8e1cf"
+
+[metrics]
+radius_sm = 2.0
+radius_md = 3.0
+border_width = 1.0
+terminal_padding = 10.0
+scrollbar_width = 8.0
+
+[motion]
+enabled = true
+duration_ms = 120
+easing = "ease-out"

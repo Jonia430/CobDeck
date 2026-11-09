@@ -1,6 +1,6 @@
 # 主题系统设计与待办
 
-更新于 2026-11-08（P6、P7 完成；P6-3 滚动按产品决定不做，剩余仅人工验收）。目标：把**显示层**从**内核**里彻底剥离，让主题成为可外部编辑、可热加载的显示数据；让同类组件只有一份交互实现；改主题/改外观只改显示效果，不改终端/会话/行模型/文件/Git 的任何行为。
+更新于 2026-11-09（P9 窗口材质完成：`[material]` + 毛玻璃开关 + Dusk；Proof / Ink / Dusk 为纯数据内置主题；P6-3 滚动按产品决定不做，剩余仅人工验收）。目标：把**显示层**从**内核**里彻底剥离，让主题成为可外部编辑、可热加载的显示数据；让同类组件只有一份交互实现；改主题/改外观只改显示效果，不改终端/会话/行模型/文件/Git 的任何行为。
 
 相关：[ARCHITECTURE.md](ARCHITECTURE.md)（会话数据流与 `SetPalette` 契约）、[CODE-REVIEW-2026-11-01.md](CODE-REVIEW-2026-11-01.md)（P0-17 主题调色板到不了终端单元格的修复记录）。
 
@@ -42,7 +42,7 @@
 - **内核侧**：`FrameCell` 直接携带解析后的 `Rgb`（[frame.rs](../crates/cob-term/src/frame.rs:31)），颜色在 `Terminal::frame()` 里按当前 `Palette` 解析进 cell（[terminal.rs](../crates/cob-term/src/terminal.rs:302)）。UI 只画快照，不重涂单元格。
 - **入口唯一**：主题切换走 `SessionHandle::set_palette` → `Command::SetPalette` → actor 重解析并重发帧（[actor.rs](../crates/cob-session/src/actor.rs:185)、[terminal.rs](../crates/cob-term/src/terminal.rs:124)）。只动颜色，不动字节/网格。
 - **UI 单入口**：`apps/desktop/src` 内 801 处 `theme::*` 调用，`theme.rs` 之外 **0 处** `rgb(0x…)` 颜色字面量，所有颜色经 `rgba(hex)` 进 GPUI。
-- **已有 9 个内置主题** + 对比度/终端可读性单测（[theme.rs](../apps/desktop/src/theme.rs:581)）。2026-11-08 按产品决定移除 Nord、Solarized Dark/Light、Gruvbox Dark/Light（观感不佳）。
+- **已有 12 个内置主题** + 对比度/终端可读性单测（[cob-theme/src/lib.rs:609](../crates/cob-theme/src/lib.rs)）。2026-11-08 按产品决定移除 Nord、Solarized Dark/Light、Gruvbox Dark/Light（观感不佳）；2026-11-09 增加纯数据的 Proof / Ink，以及带 `[material]` 的 Dusk。
 
 ### 2.2 缺口（本方案要解决）
 
@@ -154,7 +154,12 @@ function = "#7aa2f7"           # 省略取 ANSI 4（blue）
 type = "#7dcfff"               # 省略取 ANSI 6（cyan）
 constant = "#bb9af7"           # 省略取 ANSI 5（magenta）
 invalid = "#ff6b81"            # 省略取 semantic.danger
+
+[material]                     # 可选：请求半透明窗口（Windows Acrylic / macOS vibrancy）
+window_alpha = 0.78            # 0.2–1.0；只影响 chrome，编辑器/终端保持不透明
 ```
+
+`material` 是**主题声明**，不是主题能单独实现的效果：颜色仍然只有 `#rrggbb`，alpha 只在这一段里；应用还要有支持的平台（Windows/macOS）并且设置里的 **毛玻璃窗口** 开关为开。
 
 `syntax` 的每个 token 都**必有一个解析后的颜色**：省略的 token 由调色板派生（见上表），解析层不保留 `None`。这样 Markdown 预览与 diff 文本永远有颜色可画，用户只想改一个 token 时也只写那一行。
 
@@ -166,6 +171,7 @@ invalid = "#ff6b81"            # 省略取 semantic.danger
 | 错误 | 用户文件 key 与内置主题 key 相同 | 拒绝（内置 key 保留），避免“覆盖了一半” |
 | 告警 | 未知字段 / 未知 section | 加载成功，设置页显示告警 |
 | 告警 | `text/bg` 对比度 < 4.0，`muted/bg` < 2.2，light 主题 ANSI black 太浅 | 加载成功并标注，不阻止（设计自由优先） |
+| 一致性 | `material.window_alpha` 超出 0.2–1.0 | 钳制到边界，加载成功 |
 | 一致性 | `terminal.background` 未显式指定时必须等于 `foundation.bg`，`foreground` 同理 | 现有单测 [theme.rs:615](../apps/desktop/src/theme.rs:615) 改为“未覆盖时相等” |
 
 解析失败只影响该文件：其余主题正常加载，当前主题若失效则回退内置 `cobdeck` 并保留用户原 key（不静默改写 `settings.json`）。
@@ -173,8 +179,9 @@ invalid = "#ff6b81"            # 省略取 semantic.danger
 ### 4.4 标识与向后兼容
 
 - `ThemeId(String)`：内置为 `"cobdeck"` / `"tokyo-night"` …；用户主题为 `"file:aurora"`（文件名 stem）。
+- 内置主题不要求有 `Theme` 变体：在 `BUILTIN_SOURCES`（[doc.rs:521](../crates/cob-theme/src/doc.rs)）里加一行 `("key", include_str!("..."))` 即可。2026-11-09 的 Proof / Ink 就是纯数据内置主题，`Theme` 枚举只为 2026-11-08 之前的 9 个 key 保留。
 - `AppSettings.theme` 从 `Theme` 改为 `ThemeId`（[cob-config/lib.rs:529](../crates/cob-config/src/lib.rs:529)），serde 直接接受内置 key；被移除的内置 key（2026-11-08 的 5 个）迁移到默认，真正的未知 key **保留原字符串**，这样用户恢复主题文件后立即生效。
-- 旧的 `theme::CATALOG` / `theme::spec()` / `Theme::ALL` 保留为兼容层（设置页仍在用，[settings.rs:443](../apps/desktop/src/app/settings.rs:443)），P2 结束后删除。
+- 旧的 `theme::CATALOG` / `theme::spec()` / `Theme::ALL` 保留为兼容层（现在只服务兼容单测与 `builtin_data`）。
 
 ## 5. 显示层改造
 
@@ -287,6 +294,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 ## 6. 设置与交互
 
 - **Settings → General → 主题**：列表分“内置 / 用户”，卡片显示名称、明暗、主要 swatch；当前主题打勾；悬停可预览（P2 后快照可临时替换）。
+- **毛玻璃窗口**开关：默认开，只对声明了 `[material]` 的主题生效；关闭后所有主题强制实心（性能/可读性逃生口，尤其 Win10）。窗口外观由 `render` 里的 `sync_window_material` 按状态推送，切换不需要重启。
 - 设置页只保留一个入口：
   - **Open themes folder**：用系统文件管理器打开 `<state dir>/themes/`（无目录则先创建）。Windows 上在独立 OLE 线程里调用 `ShellExecuteExW`，绝不在 GPUI UI 线程同步调用——该调用会抽取调用线程的消息队列，在 UI 线程上会重入事件循环并撞上 “RefCell already borrowed” 崩溃（2026-11-09 修复）。
 - 错误展示：设置页主题区顶部 banner，列出“文件名: 行: 原因”，最多 5 条 + “还有 N 条”。
@@ -311,12 +319,12 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] **P1-1** 新建 `crates/cob-theme`：依赖 `cob-term`、`serde`、`toml`、`thiserror` + workspace 的 `log`；暴露 `ThemeDoc`（内部）/ `Theme` / `ThemeData` / `ThemeId` / `load_dir` / `load_all` / `builtins`。2026-11-08 按实际实现改写：`ThemeSnapshot` 属于渲染层（`apps/desktop/src/theme.rs`），刻意留在 crate 外，因为它是“一次主题应用 + revision”的 GPUI 侧概念。
   - 2026-11-07 进度：crate 已建并加入 workspace，`Theme` / `Scheme` / `ThemeSpec` / `UiPalette` / `CATALOG` / 派生规则已迁入，单测随迁通过；`ThemeDoc` / `ThemeId` / `ThemeData` / `load_dir` / `load_all` / `builtins` 已实现，`toml` 已接入。`ThemeSnapshot` 留待 P2。`UiPalette.overlay` 改为 RGB `u32`，由渲染层加 alpha，避免 crate 依赖 `gpui`。
 - [x] **P1-2** 把 [theme.rs](../apps/desktop/src/theme.rs) 的 `ThemeSpec`、`palette()` 派生、`mix`、light/dark 规则搬进 `cob-theme`（`resolve.rs` / `derive.rs`），带原样单测。2026-11-07 完成（派生入口为 `derive_palette(PaletteInputs)`，TOML 与内置目录共用同一函数）；`theme.rs` 只保留进程级 `ActiveTheme`、GPUI `Rgba` 转换与访问器。
-- [x] **P1-3** 内置主题写成 `crates/cob-theme/themes/*.toml`（2026-11-08 起为 9 个），`builtins()` 用 `include_str!` 注册。2026-11-07 完成；`builtin_toml_matches_the_rust_catalogue` 逐字段断言 TOML 解析结果与现有 Rust `CATALOG` 调色板完全相等，视觉不变。（`CATALOG` 本身尚未切换为 `builtins()`，随 P1-6/P2 迁移。）
+- [x] **P1-3** 内置主题写成 `crates/cob-theme/themes/*.toml`（2026-11-08 起为 9 个；2026-11-09 增加 Proof / Ink，以及带 `[material]` 的 Dusk——三者都没有 `Theme` 变体——共 12 个），`builtins()` 用 `include_str!` 注册。2026-11-07 完成；`builtin_toml_matches_the_rust_catalogue` 逐字段断言 TOML 解析结果与现有 Rust `CATALOG` 调色板完全相等，视觉不变；该断言只覆盖 `CATALOG` 里的 9 个，其余由 `every_builtin_toml_resolves` 与可读性单测覆盖。
 - [x] **P1-4** 用户目录加载：`<config>/cobdeck/themes/*.toml`，`load_all() -> LoadedThemes { themes, errors, warnings }`；跳过非 `.toml`、隐藏文件；单文件失败不影响其他；支持 `extends`（内置或同目录用户主题）与循环检测。2026-11-07 完成。
 - [x] **P1-5** `theme.rs` 变薄适配层（2026-11-08 按实际实现收口）：`set_theme_id(ThemeId)` 是应用入口，`CATALOG` 由 `builtins()` 初始化、`configure()` 加载用户目录；旧的 `spec()` 兼容 shim 随 P2 快照迁移删除，`spec(Theme)` 仅存在于 `cob-theme` 供派生使用。
 - [x] **P1-6** `cob-config`：`AppSettings.theme: ThemeId`，serde 兼容旧 key，未知 key 保留；`deserialize_theme` 删除或改为 `ThemeId` 解析。2026-11-07 完成：`ThemeId` 自带 serde（`hive-deck` / `hive` 映射到默认主题），未知 key 原样保留；`deserialize_theme` 已删除，`cob-config` 单测覆盖旧 key、未知 key 与主题往返。
 - [x] **P1-7** 设置页：主题列表分内置/用户、Reload themes、Open themes folder、错误 banner（2026-11-08 完成）。分组由 `ThemeId::is_user()` 切分，两组共用 `theme_option_row`（空用户组给出放文件的提示）；**Open themes folder** 通过 `platform::open_directory` 打开并自动创建目录；banner 显示错误/告警计数，**Details** 展开逐条“路径: 原因”列表，**Copy** 复制全部诊断。`theme::diagnostics()` 取代只返回计数的 `problems()`，`theme::directory()` 提供目录。2026-11-09：**Reload themes** 按产品决定移除（打开设置页或展开主题列表已自动重扫），只保留 **Open themes folder**。
-- [x] **P1-8** 单测：内置 TOML 全部解析且 `resolve` 成功（当前 9 个）；`extends` 继承与循环检测；`ansi` 长度校验；未知字段只告警；坏文件隔离；旧 `settings.json`（`"theme":"tokyo-night"`）仍解析为同一主题；用户主题 key 冲突被拒绝。
+- [x] **P1-8** 单测：内置 TOML 全部解析且 `resolve` 成功（当前 12 个）；`extends` 继承与循环检测；`ansi` 长度校验；未知字段只告警；坏文件隔离；旧 `settings.json`（`"theme":"tokyo-night"`）仍解析为同一主题；用户主题 key 冲突被拒绝。
   - 2026-11-07 进度：全部完成。`cob-theme` 覆盖内置解析、extends/循环、ANSI 长度、未知字段告警、坏文件隔离、颜色校验与 `ThemeId` 往返；`cob-config` 覆盖旧 `settings.json` key、未知 key 保留与主题往返。用户主题 id 统一为 `file:<stem>`，与内置 key 不可能冲突，因此“用户 key 冲突”由 id 规则结构性排除。
 
 **验收**：`cargo test -p cob-theme` + workspace 绿；手动放一个自定义主题 → 设置页出现 → 切换后 UI 与终端同时变色 → 改文件后重新打开设置页或展开主题列表生效 → 写坏一个字段只影响该主题且 banner 报错。
@@ -405,6 +413,17 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 **未做（明确记录）**：hover/pressed 过渡仍不可做（GPUI 0.2.2 的 `hover` 样式即时生效，没有可驱动的状态机）；对话框出场仍无动画；`docs/overview.png` 仍是旧主题截图，待产品确认后替换。
 
+### P9 窗口材质（2026-11-09）
+
+- [x] `[material]`（`window_alpha`，0.2–1.0）+ `docs/theme.schema.json`；解析时钳制，单测 `material_is_optional_and_clamped` 覆盖“缺段 / 空段 / 调值 / 越界”。
+- [x] 内置示例 **Dusk**（`crates/cob-theme/themes/dusk.toml`，`window_alpha = 0.68`）：不需要先装用户主题，Settings → Theme → Dusk 就能验证开关。
+- [x] `AppSettings.window_material`（默认开）+ Settings → General 主题区的 **毛玻璃窗口** 开关；关闭后所有主题强制实心。
+- [x] Windows 走 GPUI 的 `WindowBackgroundAppearance::Blurred`（内部 `ACCENT_ENABLE_ACRYLICBLURBEHIND`），macOS 走 `NSVisualEffectView`；窗口外观只在 `render` 的 `sync_window_material` 里按状态推送，切换不重启。
+- [x] 只有 chrome（titlebar / sidebar / dock / rail / statusbar / 工作区 tab 条）半透明；终端和编辑器保持不透明，正文对比度不依赖壁纸。根视图在材质启用时透明，材质关闭时仍是不透明 `bg`。
+- [x] 真实窗口验证（2026-11-09，120 DPI，Win11）：开 `window_alpha = 0.72` 时侧栏/dock 能透出桌面，关掉开关后恢复实心；截图 `target/glass-window.png` / `target/glass-off.png`（仅本地）。
+- [ ] Win10 自动关闭：`ACCENT_ENABLE_ACRYLICBLURBEHIND` 在 1803–21H2 掉帧明显，目前靠用户关开关，尚未按 build 号自动关。
+- [ ] 应用内浮层的 backdrop blur：GPUI 只能模糊窗口后面的桌面，命令面板仍是 95% 面板 + 顶部高光（`ui/material.rs`）。`design/glide/glass.html` 里“面板后面内容虚化”是 Chromium 能力，不是应用行为。
+
 ## 8. 风险与对策
 
 | 风险 | 对策 |
@@ -424,7 +443,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 - [x] `cargo test --workspace` 全绿（2026-11-08 P6/P7 后：711 通过 / 0 失败，`--test-threads=1`）。
 - [x] `scripts/check-layers.ps1` 通过（2026-11-08）。
-- [ ] 手动：9 个内置主题逐个切换，终端 ANSI 0–15、256 色、diff、Markdown、图片查看器、对话框、命令面板均随主题变化；无残留旧色。
+- [ ] 手动：12 个内置主题逐个切换，终端 ANSI 0–15、256 色、diff、Markdown、图片查看器、对话框、命令面板均随主题变化；无残留旧色。
 - [ ] 手动：自定义主题（含 `extends`）加载、热重载、错误提示、回退默认。
 - [ ] `scripts/smoke.ps1` 帧预算与 2026-11-04 基线相比 ≤ 1.05×。
 - [x] 交互一致性：FILES / GIT / SEARCH / CONNECTIONS 四类列表的 hover、选中、键盘操作视觉与行为一致；`interaction_styling_lives_in_kit` 允许清单为 0（2026-11-08，四类列表共用 `kit::Row` 与 `RowNav`）。
@@ -509,8 +528,9 @@ bg = "#1a1b26"
 | `[metrics]` | `radius_sm`、`radius_md`、`border_width`、`terminal_padding`、`scrollbar_width` | 可选，有取值域；`terminal_padding` 会改变列/行数 |
 | `[motion]` | `enabled`、`duration_ms`（0–2000）、`easing` | 可选；easing 为 `linear`/`ease-in`/`ease-out`/`ease-in-out`/`spring` |
 | `[syntax]` | `keyword`、`string`、`comment`、`number`、`function`、`type`、`constant`、`invalid` | 可选，用于 Markdown 代码块与 diff 文本 |
+| `[material]` | `window_alpha`（0.2–1.0） | 可选；请求半透明窗口。省略 = 实心。只影响 chrome，编辑器/终端保持不透明 |
 
-颜色只接受 `#rrggbb`，**不接受 alpha**：透明度由渲染层决定（遮罩 80%、浮动面板 95%）。未知 key 不会中断加载，但会在设置页显示警告。
+颜色只接受 `#rrggbb`，**不接受 alpha**：透明度由渲染层决定（遮罩 80%、浮动面板 95%）。唯一的例外是 `[material].window_alpha`：那是窗口材质的声明，不是颜色。未知 key 不会中断加载，但会在设置页显示警告。
 
 ### 11.4 常见错误
 

@@ -18,7 +18,8 @@
     "terminal": { "$ref": "#/$defs/terminal" },
     "metrics": { "$ref": "#/$defs/metrics" },
     "motion": { "$ref": "#/$defs/motion" },
-    "syntax": { "$ref": "#/$defs/syntax" }
+    "syntax": { "$ref": "#/$defs/syntax" },
+    "material": { "$ref": "#/$defs/material" }
   },
   "$defs": {
     "colour": {
@@ -230,6 +231,20 @@
         "type": { "$ref": "#/$defs/colour" },
         "constant": { "$ref": "#/$defs/colour" },
         "invalid": { "$ref": "#/$defs/colour" }
+      },
+      "additionalProperties": true
+    },
+    "material": {
+      "type": "object",
+      "description": "Opt into a translucent window over the system backdrop (Windows Acrylic, macOS vibrancy). Omitting the section keeps the window solid. The app's Window material setting can still force every theme solid.",
+      "properties": {
+        "window_alpha": {
+          "type": "number",
+          "minimum": 0.2,
+          "maximum": 1,
+          "default": 0.78,
+          "description": "Opacity of the chrome planes (titlebar, sidebar, dock, rail, status bar). The terminal and editor keep their own opaque backgrounds, so text contrast does not depend on the wallpaper."
+        }
       },
       "additionalProperties": true
     }

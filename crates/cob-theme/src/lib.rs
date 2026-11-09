@@ -15,9 +15,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 mod doc;
 pub use doc::{
-    LoadedThemes, MOTION_MAX_MS, MotionEasing, MotionSpec, SCHEMA, SyntaxColors, SyntaxToken,
-    ThemeData, ThemeError, ThemeId, ThemeWarning, USER_PREFIX, UiMetrics, builtin_data, builtins,
-    load_all, load_dir,
+    LoadedThemes, MOTION_MAX_MS, Material, MotionEasing, MotionSpec, SCHEMA, SyntaxColors,
+    SyntaxToken, ThemeData, ThemeError, ThemeId, ThemeWarning, USER_PREFIX, UiMetrics,
+    builtin_data, builtins, load_all, load_dir,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -607,22 +607,22 @@ mod tests {
 
     #[test]
     fn palettes_have_readable_contrast() {
-        for spec in CATALOG {
-            let palette = spec.palette();
+        for theme in builtins().themes {
+            let palette = &theme.palette;
             assert!(
                 contrast(palette.text, palette.bg) >= 4.0,
                 "{} text/background contrast is too low",
-                spec.name
+                theme.name
             );
             assert!(
                 contrast(palette.muted, palette.bg) >= 2.2,
                 "{} muted/background contrast is too low",
-                spec.name
+                theme.name
             );
             assert_ne!(
                 palette.bg, palette.panel,
                 "{} has no panel separation",
-                spec.name
+                theme.name
             );
         }
     }
@@ -636,40 +636,44 @@ mod tests {
             let channel = |shift: u32| ((a >> shift) & 0xff) as f32 - ((b >> shift) & 0xff) as f32;
             (channel(16).powi(2) + channel(8).powi(2) + channel(0).powi(2)).sqrt()
         }
-        for spec in CATALOG {
-            let palette = spec.palette();
+        for theme in builtins().themes {
+            let palette = &theme.palette;
             assert!(
                 distance(palette.selected, palette.hover) > 24.0,
                 "{} selection is too close to hover",
-                spec.name
+                theme.name
             );
         }
     }
 
     #[test]
     fn terminal_background_matches_window_background() {
-        for spec in CATALOG {
-            let palette = spec.palette();
-            assert_eq!(palette.terminal.background, Rgb::from_hex(spec.bg));
-            assert_eq!(palette.terminal.foreground, Rgb::from_hex(spec.text));
+        for theme in builtins().themes {
+            let palette = &theme.palette;
+            assert_eq!(palette.terminal.background, Rgb::from_hex(palette.bg));
+            assert_eq!(palette.terminal.foreground, Rgb::from_hex(palette.text));
         }
     }
 
     #[test]
     fn light_terminal_palette_stays_readable() {
-        for spec in CATALOG.iter().filter(|spec| spec.scheme == Scheme::Light) {
-            let palette = spec.palette();
-            let black = contrast(rgb_u32(palette.terminal.ansi[0]), spec.bg);
-            let white = contrast(rgb_u32(palette.terminal.ansi[7]), spec.bg);
+        for theme in builtins()
+            .themes
+            .into_iter()
+            .filter(|theme| theme.scheme == Scheme::Light)
+        {
+            let palette = &theme.palette;
+            let black = contrast(rgb_u32(palette.terminal.ansi[0]), palette.bg);
+            let white = contrast(rgb_u32(palette.terminal.ansi[7]), palette.bg);
             assert!(
                 black >= 4.0,
                 "{} ANSI black is too light on its background",
-                spec.name
+                theme.name
             );
             assert!(
                 white >= 1.8,
                 "{} ANSI white is too close to its background",
-                spec.name
+                theme.name
             );
         }
     }

@@ -1,0 +1,45 @@
+schema = 1
+
+# Glide — motion-first and deliberately modern: neutral graphite, one
+# periwinkle signal, 7/12 px radii and hairlines that stay quiet.
+[meta]
+name = "Glide"
+scheme = "dark"
+
+[foundation]
+bg = "#0a0a0d"
+panel = "#101014"
+panel_alt = "#15151b"
+surface = "#1b1b22"
+border = "#26262e"
+text = "#f4f4f7"
+muted = "#9b9ba7"
+
+[semantic]
+accent = "#8f8fff"
+danger = "#ff6b81"
+warn = "#f5c451"
+info = "#6cc7ff"
+success = "#63d6a3"
+
+[terminal]
+ansi = ["#2e2e38", "#ff6b81", "#63d6a3", "#f5c451", "#8f8fff", "#e08bff", "#6cd9ea", "#d8d8e0", "#5c5c68", "#ff93a0", "#7fe3b0", "#f7d27f", "#b3b3ff", "#e8a0f5", "#8fe6f0", "#ffffff"]
+cursor = "#8f8fff"
+background = "#0a0a0d"
+foreground = "#f4f4f7"
+
+[metrics]
+radius_sm = 7.0
+radius_md = 12.0
+border_width = 1.0
+terminal_padding = 8.0
+scrollbar_width = 6.0
+
+[motion]
+enabled = true
+duration_ms = 180
+easing = "spring"
+
+[material]
+# Chrome opacity over the system backdrop; the terminal and editor stay opaque.
+window_alpha = 0.72

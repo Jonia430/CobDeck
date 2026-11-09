@@ -253,6 +253,28 @@ pub struct ThemeData {
     pub metrics: UiMetrics,
     pub motion: MotionSpec,
     pub syntax: SyntaxColors,
+    /// A theme that wants a translucent window declares it here; `None` keeps
+    /// the solid window. The app can still force it off in Settings.
+    pub material: Option<Material>,
+}
+
+/// Window material: how much of the chrome is tinted over the system backdrop
+/// (Windows Acrylic, macOS vibrancy) instead of a solid plane.
+///
+/// Only the chrome uses this; the terminal and editor keep their own opaque
+/// backgrounds, so text contrast never depends on the wallpaper.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Material {
+    /// Opacity of the chrome planes (titlebar, sidebar, dock, rail, status bar).
+    pub window_alpha: f32,
+}
+
+impl Material {
+    /// Used when `[material]` exists but omits the field.
+    pub const DEFAULT_WINDOW_ALPHA: f32 = 0.78;
+    /// The schema floor; below this the chrome stops being readable over a
+    /// bright wallpaper.
+    pub const MIN_WINDOW_ALPHA: f32 = 0.2;
 }
 
 impl ThemeData {
@@ -314,6 +336,15 @@ struct ThemeDoc {
     metrics: MetricsDoc,
     motion: MotionDoc,
     syntax: SyntaxDoc,
+    material: Option<MaterialDoc>,
+}
+
+/// `[material]`: opt into a translucent window. A section without fields uses
+/// the default opacity.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct MaterialDoc {
+    window_alpha: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -447,6 +478,7 @@ const TOP_KEYS: &[&str] = &[
     "metrics",
     "motion",
     "syntax",
+    "material",
 ];
 
 const META_KEYS: &[&str] = &["key", "name", "scheme", "author", "extends", "font_family"];
@@ -514,6 +546,7 @@ const MOTION_KEYS: &[&str] = &["enabled", "duration_ms", "easing"];
 const SYNTAX_KEYS: &[&str] = &[
     "keyword", "string", "comment", "number", "function", "type", "constant", "invalid",
 ];
+const MATERIAL_KEYS: &[&str] = &["window_alpha"];
 
 // -- built-ins -------------------------------------------------------------
 
@@ -534,6 +567,11 @@ const BUILTIN_SOURCES: &[(&str, &str)] = &[
         include_str!("../themes/catppuccin-latte.toml"),
     ),
     ("one-light", include_str!("../themes/one-light.toml")),
+    // Data-only built-ins: no `Theme` variant and no Rust palette to keep in
+    // sync — the TOML is the whole theme.
+    ("proof", include_str!("../themes/proof.toml")),
+    ("ink", include_str!("../themes/ink.toml")),
+    ("dusk", include_str!("../themes/dusk.toml")),
 ];
 
 /// Load the compiled-in catalogue. A broken built-in is a build/test failure,
@@ -799,6 +837,7 @@ fn warn_unknown_keys(value: &toml::Value, path: &str, warnings: &mut Vec<ThemeWa
     warn_section(table, "metrics", METRICS_KEYS, path, warnings);
     warn_section(table, "motion", MOTION_KEYS, path, warnings);
     warn_section(table, "syntax", SYNTAX_KEYS, path, warnings);
+    warn_section(table, "material", MATERIAL_KEYS, path, warnings);
 }
 
 fn warn_section(
@@ -1011,6 +1050,13 @@ fn resolve_doc(id: &ThemeId, doc: &ThemeDoc) -> Result<ThemeData, String> {
         invalid: optional_colour(&doc.syntax.invalid, "syntax.invalid")?.unwrap_or(palette.danger),
     };
 
+    let material = doc.material.as_ref().map(|material| Material {
+        window_alpha: material
+            .window_alpha
+            .unwrap_or(Material::DEFAULT_WINDOW_ALPHA)
+            .clamp(Material::MIN_WINDOW_ALPHA, 1.0),
+    });
+
     Ok(ThemeData {
         id: id.clone(),
         name,
@@ -1021,6 +1067,7 @@ fn resolve_doc(id: &ThemeId, doc: &ThemeDoc) -> Result<ThemeData, String> {
         metrics,
         motion,
         syntax,
+        material,
     })
 }
 
@@ -1168,6 +1215,7 @@ mod tests {
             ("metrics", METRICS_KEYS),
             ("motion", MOTION_KEYS),
             ("syntax", SYNTAX_KEYS),
+            ("material", MATERIAL_KEYS),
         ] {
             let mut expected: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
             let mut actual = properties(&schema["$defs"][section]["properties"]);
@@ -1185,11 +1233,22 @@ mod tests {
             "built-in theme errors: {:?}",
             loaded.errors
         );
-        assert_eq!(loaded.themes.len(), Theme::ALL.len());
+        // A built-in may be data-only (Proof, Ink) and have no `Theme` variant,
+        // so the legacy catalogue is a subset of the compiled-in themes, not
+        // an exhaustive list of them.
+        assert!(loaded.themes.len() >= Theme::ALL.len());
         for theme in Theme::ALL {
             let id = ThemeId::from(theme);
             assert!(loaded.get(&id).is_some(), "missing built-in theme {id}");
         }
+        let mut ids: Vec<String> = loaded
+            .themes
+            .iter()
+            .map(|theme| theme.id.to_string())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), loaded.themes.len(), "duplicate built-in ids");
     }
 
     /// The data-driven catalogue must resolve to exactly the same palette as
@@ -1237,6 +1296,56 @@ info = "#7aa2f7"
         assert_eq!(theme.palette.accent, 0x7ad7ff);
         assert_eq!(theme.palette.terminal.ansi.len(), 16);
         assert_eq!(theme.metrics, UiMetrics::default());
+    }
+
+    /// `[material]` opts a theme into a translucent window. A missing section
+    /// keeps the solid window; an empty section uses the default opacity; an
+    /// out-of-range value is clamped rather than rejected.
+    #[test]
+    fn material_is_optional_and_clamped() {
+        let base = r##"
+schema = 1
+
+[meta]
+name = "Glass"
+scheme = "dark"
+
+[foundation]
+bg = "#0b0e14"
+panel = "#11151c"
+panel_alt = "#0e1218"
+surface = "#161c25"
+border = "#1f2733"
+text = "#d7dde7"
+muted = "#8a94a6"
+"##;
+        let solid =
+            parse_and_resolve(&ThemeId::user("glass"), base, "glass.toml").unwrap().0;
+        assert_eq!(solid.material, None);
+
+        let section = format!("{base}\n[material]\n");
+        let empty = parse_and_resolve(&ThemeId::user("glass"), &section, "glass.toml")
+            .unwrap()
+            .0;
+        assert_eq!(
+            empty.material.map(|material| material.window_alpha),
+            Some(Material::DEFAULT_WINDOW_ALPHA)
+        );
+
+        let tuned = format!("{base}\n[material]\nwindow_alpha = 0.62\n");
+        let value = parse_and_resolve(&ThemeId::user("glass"), &tuned, "glass.toml")
+            .unwrap()
+            .0;
+        assert_eq!(value.material.map(|material| material.window_alpha), Some(0.62));
+
+        let clamped = format!("{base}\n[material]\nwindow_alpha = 0.0\n");
+        let floor = parse_and_resolve(&ThemeId::user("glass"), &clamped, "glass.toml")
+            .unwrap()
+            .0;
+        assert_eq!(
+            floor.material.map(|material| material.window_alpha),
+            Some(Material::MIN_WINDOW_ALPHA)
+        );
     }
 
     #[test]

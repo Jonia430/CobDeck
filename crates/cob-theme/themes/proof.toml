@@ -1,0 +1,55 @@
+schema = 1
+
+# Proof — paper, ink, one blue pencil for "you are here", one vermilion mark
+# for "this deletes something". Nothing else is allowed a colour.
+[meta]
+key = "proof"
+name = "Proof"
+scheme = "light"
+
+[foundation]
+bg = "#f4f1e7"
+panel = "#e9e4d6"
+panel_alt = "#e1dbca"
+surface = "#fbf9f2"
+border = "#d1c9b5"
+text = "#1c1a15"
+muted = "#6f6756"
+
+[semantic]
+accent = "#2d5580"
+danger = "#a83a2b"
+warn = "#8f641b"
+info = "#3d6b7a"
+success = "#4a6b3f"
+
+[components]
+# The derivation mixes these toward `bg`, which is correct on a dark theme and
+# backwards on paper: the editor would sink below the panels and the inactive
+# tabs would come out lighter than the bar. Pin the three that matter.
+editor_bg = "#f7f4ea"
+tab_active_bg = "#f7f4ea"
+tab_inactive_bg = "#e4ded0"
+# Diff bands are tinted paper, not highlighter.
+diff_added_bg = "#dde6d2"
+diff_removed_bg = "#efd9d0"
+diff_added_highlight_bg = "#cddbba"
+diff_removed_highlight_bg = "#e5c3b7"
+
+[terminal]
+ansi = ["#4a4436", "#a83a2b", "#4a6b3f", "#8f641b", "#2d5580", "#7a4a6a", "#2f6a6e", "#b3ada0", "#7d7666", "#c0503d", "#5c8050", "#a87a2a", "#3b6b9c", "#96607f", "#3d8084", "#ffffff"]
+cursor = "#2d5580"
+background = "#f4f1e7"
+foreground = "#1c1a15"
+
+[metrics]
+radius_sm = 2.0
+radius_md = 3.0
+border_width = 1.0
+terminal_padding = 10.0
+scrollbar_width = 8.0
+
+[motion]
+enabled = true
+duration_ms = 120
+easing = "ease-out"

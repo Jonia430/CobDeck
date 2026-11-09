@@ -261,7 +261,7 @@ impl CobDeckApp {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .bg(rgba(self.theme.panel))
+            .bg(self.chrome_bg(self.theme.panel))
             .on_drag_move::<SidebarResizeDrag>(cx.listener(
                 |this, event: &gpui::DragMoveEvent<SidebarResizeDrag>, _window, cx| {
                     let width = f32::from(event.event.position.x - event.bounds.origin.x);
@@ -472,7 +472,7 @@ impl CobDeckApp {
             .h(px(38.0))
             .flex()
             .items_center()
-            .bg(rgba(self.theme.panel))
+            .bg(self.chrome_bg(self.theme.panel))
             .border_b_1()
             .border_color(rgba(self.theme.border))
             .children(tabs)
@@ -1167,7 +1167,7 @@ impl CobDeckApp {
             .flex()
             .items_center()
             .gap_3()
-            .bg(rgba(self.theme.panel))
+            .bg(self.chrome_bg(self.theme.panel))
             .border_t_1()
             .border_color(rgba(self.theme.separator))
             .text_xs()
@@ -1349,7 +1349,7 @@ impl CobDeckApp {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .bg(rgba(self.theme.panel))
+            .bg(self.chrome_bg(self.theme.panel))
             .border_b_1()
             .border_color(rgba(self.theme.border))
             .child(

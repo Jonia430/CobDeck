@@ -1,0 +1,890 @@
+<!doctype html>
+<html lang="zh-CN" data-scheme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Glide Glass — CobDeck 材质样张</title>
+<style>
+  /* ---------------------------------------------------------------
+     Glide: a modern, motion-first specimen. The window is fixed at
+     its real 1400x860; every colour inside comes from the theme data
+     below, which mirrors crates/cob-theme/themes/glide.toml.
+     --------------------------------------------------------------- */
+  :root{
+    --font: "Cascadia Mono", "Cascadia Code", Consolas, "DejaVu Sans Mono", monospace;
+    --page: #050507;
+    --page-rule: rgba(244, 244, 247, .10);
+    --win-shadow: 0 1px 0 rgba(255,255,255,.05), 0 40px 120px rgba(0,0,0,.65);
+    --pal-shadow: 0 32px 80px rgba(0,0,0,.66), 0 0 0 1px rgba(255,255,255,.02);
+  }
+  *{ box-sizing: border-box; }
+  html, body{ margin: 0; }
+  body{
+    background: var(--page);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 12px;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: geometricPrecision;
+  }
+  ::selection{ background: var(--selection); color: var(--text); }
+
+  /* --- page masthead ------------------------------------------------ */
+  .masthead{
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 22px 30px 14px;
+  }
+  .mast-left{ display: flex; align-items: baseline; gap: 12px; }
+  .mast-title{
+    font-size: 14px; font-weight: 600; letter-spacing: .01em;
+    color: var(--text);
+  }
+  .mast-sub{ font-size: 11px; color: var(--muted); }
+  .mast-right{ display: flex; align-items: center; gap: 8px; }
+  .seg{
+    text-decoration: none;
+    font: inherit; font-size: 10.5px; letter-spacing: .02em;
+    padding: 6px 12px; border: 1px solid var(--border); background: transparent;
+    color: var(--text-2); cursor: pointer; border-radius: 7px;
+    transition: background-color .14s ease, color .14s ease, border-color .14s ease;
+  }
+  .seg:hover{ background: var(--hover); color: var(--text); border-color: var(--border-strong); }
+  .seg.on{ background: var(--selected); border-color: var(--accent-border); color: var(--text); }
+
+  .lede{
+    margin: 0; padding: 0 30px 18px;
+    font-size: 11px; line-height: 1.7; color: var(--muted);
+    border-bottom: 1px solid var(--page-rule);
+  }
+  .lede b{ font-weight: 400; color: var(--text); }
+  .lede .accent{ color: var(--accent); }
+
+  /* --- the stage: fixed 1400x860, scaled to fit --------------------- */
+  .stage-wrap{ position: relative; margin: 24px auto 0; overflow: hidden; }
+  .stage{ position: absolute; top: 0; left: 0; width: 1400px; height: 860px; transform-origin: top left; }
+
+  .win{
+    width: 1400px; height: 860px; display: flex; flex-direction: column;
+    background: var(--bg); color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    box-shadow: var(--win-shadow);
+    overflow: hidden;
+  }
+
+  /* --- titlebar ----------------------------------------------------- */
+  .titlebar{
+    height: 30px; flex: none; display: flex; align-items: center; position: relative;
+    background: var(--panel); border-bottom: 1px solid var(--border);
+    padding-left: 14px;
+  }
+  .brand{ display: flex; align-items: center; gap: 8px; }
+  .mark{ width: 9px; height: 9px; background: var(--accent); border-radius: 2.5px; flex: none; }
+  .brand-name{ font-size: 13.5px; font-weight: 500; letter-spacing: .01em; }
+  .nav{
+    position: absolute; left: 50%; transform: translateX(-50%);
+    display: flex; gap: 2px;
+  }
+  .nav-btn{
+    width: 30px; height: 22px; display: flex; align-items: center; justify-content: center;
+    color: var(--muted); font-size: 12px;
+  }
+  .nav-btn.off{ color: var(--disabled); }
+  .wc{ margin-left: auto; display: flex; height: 100%; }
+  .wc span{
+    width: 44px; display: flex; align-items: center; justify-content: center;
+    color: var(--muted); font-size: 12px;
+  }
+  .wc .close{ font-size: 14px; }
+
+  .main{ flex: 1; display: flex; min-height: 0; }
+
+  /* --- sidebar ------------------------------------------------------ */
+  .sidebar{
+    width: 240px; flex: none; background: var(--panel);
+    border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; min-height: 0;
+  }
+  .panel-head{
+    height: 30px; flex: none; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 12px 0 14px;
+  }
+  .k{
+    font-size: 10px; letter-spacing: .14em; text-transform: uppercase;
+    color: var(--dim); font-weight: 400;
+  }
+  .plus{ color: var(--muted); font-size: 13px; line-height: 1; }
+
+  .ws{ padding: 0 8px 4px; }
+  .ws-card{
+    padding: 6px 9px 7px 10px; border-radius: 12px;
+    transition: background-color .14s ease;
+  }
+  .ws.active .ws-card{ background: var(--selected); }
+  .ws-line{ display: flex; align-items: center; gap: 7px; height: 22px; }
+  .tri{
+    width: 7px; height: 7px; flex: none; position: relative;
+  }
+  .tri::before{
+    content: ""; position: absolute; left: 0; top: 1px;
+    border-left: 5px solid currentColor; border-top: 3.5px solid transparent; border-bottom: 3.5px solid transparent;
+    color: var(--dim);
+  }
+  .tri.open::before{
+    left: 0; top: 2px;
+    border-left: 3.5px solid transparent; border-right: 3.5px solid transparent;
+    border-top: 5px solid currentColor; border-bottom: 0;
+  }
+  .ws-name{
+    font-size: 13px; color: var(--text-2); flex: 1; min-width: 0;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .ws.active .ws-name{ color: var(--text); }
+  .ws-count{ font-size: 10px; color: var(--dim); }
+  .ws-x{ font-size: 12px; color: var(--dim); width: 12px; text-align: center; }
+  .ws-path{
+    font-size: 10.5px; color: var(--muted); padding-left: 14px; margin-top: 1px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .sessions{
+    margin: 3px 8px 0 22px; padding-left: 9px; border-left: 1px solid var(--border);
+    display: flex; flex-direction: column;
+  }
+  .sess{
+    height: 24px; display: flex; align-items: center; gap: 8px;
+    font-size: 12px; color: var(--muted); border-radius: 5px;
+    transition: background-color .14s ease, color .14s ease;
+  }
+  .sess.on{ color: var(--text); }
+  .dot{ width: 5px; height: 5px; background: var(--disabled); flex: none; }
+  .sess.on .dot{ background: var(--accent); }
+
+  /* --- work area ---------------------------------------------------- */
+  .work{ flex: 1; display: flex; min-width: 0; background: var(--bg); }
+
+  .tabstrip{
+    height: 28px; flex: none; display: flex; align-items: stretch;
+    background: var(--panel);
+  }
+  .tab{
+    display: flex; align-items: center; gap: 8px; padding: 0 12px;
+    font-size: 12px; color: var(--muted); border-bottom: 2px solid transparent;
+    transition: background-color .14s ease, color .14s ease, border-color .14s ease;
+  }
+  .tab.on{
+    background: var(--bg); color: var(--text);
+    border-bottom-color: var(--accent);
+  }
+  .tabx{ font-size: 11px; color: var(--dim); }
+  .tab-plus{
+    width: 28px; display: flex; align-items: center; justify-content: center;
+    color: var(--muted); font-size: 13px;
+  }
+
+  .terminal-pane{
+    width: 470px; flex: none; display: flex; flex-direction: column; min-height: 0;
+    border-right: 1px solid var(--border);
+  }
+  .pane-head{
+    height: 27px; flex: none; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 10px 0 12px; background: var(--panel);
+    box-shadow: inset 0 1px 0 var(--separator);
+  }
+  .pane-title{
+    font-size: 11.5px; color: var(--text-2);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .pane-a{ display: flex; gap: 9px; color: var(--dim); }
+  .pane-a svg{ width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 1; }
+
+  .term{
+    flex: 1; min-height: 0; overflow: hidden;
+    padding: 8px 10px 10px; font-size: 13px; line-height: 18px;
+  }
+  .tl{ height: 18px; white-space: pre; color: var(--text); }
+  .tl.dim{ color: var(--dim); }
+  .a{ color: var(--accent); }
+  .i{ color: var(--info); }
+  .d{ color: var(--dim); }
+  .s{ color: var(--success); }
+  .w{ color: var(--warn); }
+  .r{ color: var(--danger); }
+  .m{ color: var(--muted); }
+  .cursor{
+    display: inline-block; width: 8px; height: 14px; background: var(--accent);
+    vertical-align: -2px; animation: blink 1.2s steps(1) infinite;
+  }
+  @keyframes blink{ 50%{ opacity: 0; } }
+
+  /* --- editor ------------------------------------------------------- */
+  .editor-pane{ flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
+  .editor-tabs{ background: var(--panel); }
+  .editor-tabs .tab.on{ background: var(--editor-bg); }
+  .tab-gap{ flex: 1; }
+  .tab-chev{ width: 26px; display: flex; align-items: center; justify-content: center; color: var(--dim); font-size: 10px; }
+
+  .editor-tools{
+    height: 28px; flex: none; display: flex; align-items: center; gap: 10px;
+    padding: 0 12px; background: var(--bg); border-bottom: 1px solid var(--separator);
+  }
+  .file{ font-size: 11.5px; color: var(--text-2); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .meta{ font-size: 10.5px; color: var(--dim); white-space: nowrap; flex: none; }
+  .btn{
+    font-size: 10.5px; color: var(--text-2); padding: 3px 9px; flex: none;
+    border: 1px solid var(--border-soft); border-radius: 7px; background: transparent;
+    white-space: nowrap; cursor: pointer;
+    transition: background-color .14s ease, color .14s ease, border-color .14s ease;
+  }
+  .btn:hover{ background: var(--hover); color: var(--text); border-color: var(--border-strong); }
+
+  .diff{ flex: 1; min-height: 0; overflow: hidden; background: var(--editor-bg); padding: 4px 0; }
+  .hunk{
+    height: 18px; line-height: 18px; padding: 0 12px; font-size: 10.5px;
+    color: var(--info); background: var(--panel); white-space: pre;
+  }
+  .dl{ display: flex; height: 18px; line-height: 18px; font-size: 12.5px; white-space: pre; }
+  .dl .no{
+    width: 40px; flex: none; text-align: right; padding-right: 8px;
+    color: var(--dim); font-size: 11px;
+  }
+  .dl .sg{ width: 16px; flex: none; text-align: center; color: var(--dim); }
+  .dl .tx{ overflow: hidden; text-overflow: ellipsis; }
+  .dl.add{ background: var(--diff-add); }
+  .dl.del{ background: var(--diff-del); }
+  .dl.add .sg{ color: var(--success); }
+  .dl.del .sg{ color: var(--danger); }
+
+  /* --- dock --------------------------------------------------------- */
+  .dock{
+    width: 276px; flex: none; display: flex; flex-direction: column; min-height: 0;
+    background: var(--panel); border-left: 1px solid var(--border);
+  }
+  .dock-head{
+    height: 32px; flex: none; display: flex; align-items: center; gap: 8px;
+    padding: 0 10px 0 12px; box-shadow: inset 0 -1px 0 var(--separator);
+  }
+  .dock-path{
+    font-size: 10.5px; color: var(--muted); flex: 1; min-width: 0;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .dock-refresh{ color: var(--dim); font-size: 11px; }
+
+  .tree{ padding: 4px 0; flex: 1; min-height: 0; overflow: hidden; }
+  .tr{
+    position: relative; height: 26px; display: flex; align-items: center; gap: 8px;
+    margin: 0 4px; border-radius: 4px; border-left: 2px solid transparent;
+    padding-left: calc(8px + var(--d) * 12px); padding-right: 8px;
+    font-size: 12px; color: var(--text-2); white-space: nowrap;
+    transition: background-color .12s ease, color .12s ease;
+  }
+  .tr:hover{ background: var(--hover); }
+  .tr.on{ background: var(--selected); color: var(--text); border-left-color: var(--accent); }
+  .tr.on:hover{ background: var(--selected); }
+  .tn{ overflow: hidden; text-overflow: ellipsis; }
+  .gb{
+    margin-left: auto; font-size: 9.5px; letter-spacing: .04em;
+    padding-left: 8px;
+  }
+  .gb.m{ color: var(--warn); }
+  .gb.a{ color: var(--accent); }
+  .gb.u{ color: var(--success); }
+
+  /* --- rail --------------------------------------------------------- */
+  .rail{
+    width: 46px; flex: none; background: var(--panel); border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; padding-top: 8px; gap: 2px;
+  }
+  .rail-btn{
+    position: relative; width: 36px; height: 50px; margin: 0 auto;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 5px; border-radius: 7px; color: var(--muted); font-size: 9.5px;
+    transition: background-color .14s ease, color .14s ease;
+  }
+  .rail-btn:hover{ background: var(--hover); color: var(--text-2); }
+  .rail-btn svg{ width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1; }
+  .rail-btn.on{ background: var(--selected); color: var(--accent); }
+  .rail-btn.on:hover{ background: var(--selected); }
+
+  /* --- status bar --------------------------------------------------- */
+  .statusbar{
+    height: 26px; flex: none; display: flex; align-items: center; gap: 12px;
+    padding: 0 12px; background: var(--panel); border-top: 1px solid var(--separator);
+    font-size: 11px; color: var(--muted);
+  }
+  .sb-left{ display: flex; align-items: center; gap: 10px; }
+  .sb-right{ margin-left: auto; display: flex; align-items: center; gap: 14px; }
+  .sb-ver{ color: var(--dim); }
+  .sb-div{ width: 1px; height: 12px; background: var(--separator); }
+  .sb-ico svg{ width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1; }
+  .sb-ssh{ display: flex; align-items: center; gap: 6px; }
+  .sb-ssh svg{ width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1; }
+
+  /* --- command palette ---------------------------------------------- */
+  .scrim{ position: absolute; inset: 0; background: var(--overlay); animation: scrim-in .16s ease both; }
+  .palette{
+    position: absolute; top: 88px; left: 50%;
+    width: 520px; border: 1px solid var(--border-strong); border-radius: 12px;
+    background:
+      linear-gradient(180deg, rgba(255,255,255,.05), rgba(255,255,255,0) 26%),
+      var(--panel);
+    box-shadow: var(--pal-shadow); overflow: hidden;
+    animation: pal-in .18s cubic-bezier(.22,1,.36,1) both;
+  }
+  .palette::before{
+    content: ""; position: absolute; left: 16px; right: 16px; top: 0; height: 1px;
+    background: rgba(255,255,255,.08);
+  }
+  @keyframes pal-in{
+    from{ opacity: 0; transform: translate(-50%, -7px) scale(.985); }
+    to{ opacity: 1; transform: translate(-50%, 0) scale(1); }
+  }
+  @keyframes scrim-in{ from{ opacity: 0; } to{ opacity: 1; } }
+  .palette[hidden], .scrim[hidden]{ display: none; }
+  .pal-input{
+    height: 44px; display: flex; align-items: center; gap: 10px;
+    padding: 0 14px; border-bottom: 1px solid var(--separator);
+    font-size: 13px; color: var(--text); background: transparent;
+  }
+  .pal-caret{ color: var(--accent); }
+  .pal-cursor{
+    width: 7px; height: 15px; border-radius: 1.5px; background: var(--accent);
+    animation: blink 1.2s steps(1) infinite;
+  }
+  .pal-list{ padding: 6px 0; }
+  .pal-row{
+    height: 32px; display: flex; align-items: center; gap: 10px;
+    margin: 2px 6px; padding: 0 10px; border-radius: 4px;
+    font-size: 12px; color: var(--text-2);
+    transition: background-color .12s ease, color .12s ease;
+  }
+  .pal-row:hover{ background: var(--hover); color: var(--text); }
+  .pal-row.on{ background: var(--selected); color: var(--text); box-shadow: inset 2px 0 0 var(--accent); }
+  .pal-row.on:hover{ background: var(--selected); }
+  .pal-hint{ margin-left: auto; font-size: 10px; color: var(--dim); }
+  .pal-foot{
+    height: 26px; display: flex; align-items: center; gap: 16px;
+    padding: 0 14px; border-top: 1px solid var(--separator);
+    font-size: 9.5px; letter-spacing: .06em; text-transform: uppercase; color: var(--dim);
+  }
+
+  /* --- specimen strip ----------------------------------------------- */
+  .specs{
+    display: flex; gap: 48px; margin: 22px 28px 0; padding-top: 14px;
+    border-top: 1px solid var(--page-rule);
+  }
+  .spec{ min-width: 0; }
+  .spec-k{
+    font-size: 9.5px; letter-spacing: .14em; text-transform: uppercase;
+    color: var(--muted); margin-bottom: 8px;
+  }
+  .chips{ display: flex; gap: 6px; }
+  .chip{ width: 22px; height: 22px; border: 1px solid rgba(255,255,255,.06); border-radius: 5px; }
+  .cap{ font-size: 10px; color: var(--muted); margin-top: 7px; letter-spacing: .02em; }
+  .spec-v{ font-size: 10.5px; line-height: 1.9; color: var(--muted); }
+  .spec-v b{ font-weight: 400; color: var(--text); }
+  .colophon{
+    display: flex; justify-content: space-between; gap: 24px;
+    margin: 18px 28px 26px; padding-top: 10px; border-top: 1px solid var(--page-rule);
+    font-size: 9.5px; color: var(--muted); letter-spacing: .02em;
+  }
+  /* --- acrylic / glass overrides (Chromium demo, not the app) -------- */
+  body{
+    background:
+      radial-gradient(820px 720px at 30% 30%, rgba(96, 132, 244, .92), transparent 64%),
+      radial-gradient(720px 620px at 73% 58%, rgba(206, 92, 184, .78), transparent 64%),
+      radial-gradient(620px 520px at 52% 16%, rgba(42, 174, 172, .48), transparent 66%),
+      linear-gradient(160deg, #1b2740 0%, #10131f 56%, #241827 100%);
+  }
+  body::before{
+    content: ""; position: fixed; inset: 0; pointer-events: none;
+    background-image:
+      linear-gradient(rgba(255,255,255,.035) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,.035) 1px, transparent 1px);
+    background-size: 28px 28px;
+  }
+  .win{
+    position: relative;
+    background: transparent;
+    border: 1px solid rgba(255,255,255,.14);
+    border-radius: 10px;
+    box-shadow: 0 60px 160px rgba(0,0,0,.78), 0 2px 8px rgba(0,0,0,.5);
+    backdrop-filter: blur(14px) saturate(1.25);
+    -webkit-backdrop-filter: blur(14px) saturate(1.25);
+  }
+  .win::after{
+    content: ""; position: absolute; inset: 0; z-index: 70; pointer-events: none;
+    opacity: .05; mix-blend-mode: overlay;
+    background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/><feColorMatrix type='saturate' values='0'/></filter><rect width='160' height='160' filter='url(%23n)'/></svg>");
+  }
+  .titlebar{
+    background: color-mix(in srgb, var(--panel) 40%, transparent);
+    backdrop-filter: blur(30px) saturate(1.5);
+    -webkit-backdrop-filter: blur(30px) saturate(1.5);
+    border-bottom-color: rgba(255,255,255,.08);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.09);
+  }
+  .sidebar{
+    background: color-mix(in srgb, var(--panel) 38%, transparent);
+    backdrop-filter: blur(34px) saturate(1.5);
+    -webkit-backdrop-filter: blur(34px) saturate(1.5);
+    border-right-color: rgba(255,255,255,.07);
+    box-shadow: inset 1px 0 0 rgba(255,255,255,.04);
+  }
+  .work{
+    background: color-mix(in srgb, var(--bg) 44%, transparent);
+    backdrop-filter: blur(30px) saturate(1.35);
+    -webkit-backdrop-filter: blur(30px) saturate(1.35);
+  }
+  .tabstrip{
+    background: color-mix(in srgb, var(--panel) 40%, transparent);
+    backdrop-filter: blur(30px) saturate(1.45);
+    -webkit-backdrop-filter: blur(30px) saturate(1.45);
+  }
+  .tab.on{ background: color-mix(in srgb, var(--bg) 34%, transparent); }
+  .editor-tabs .tab.on{ background: color-mix(in srgb, var(--editor-bg) 40%, transparent); }
+  .pane-head{
+    background: color-mix(in srgb, var(--panel) 38%, transparent);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.05);
+  }
+  .term, .diff{ background: transparent; }
+  .diff{ padding: 4px 0; }
+  .editor-tools{
+    background: color-mix(in srgb, var(--bg) 32%, transparent);
+    border-bottom-color: rgba(255,255,255,.06);
+  }
+  .dl.add{ background: color-mix(in srgb, var(--diff-add) 76%, transparent); }
+  .dl.del{ background: color-mix(in srgb, var(--diff-del) 76%, transparent); }
+  .hunk{ background: color-mix(in srgb, var(--panel) 40%, transparent); }
+  .dock, .rail, .statusbar{
+    background: color-mix(in srgb, var(--panel) 38%, transparent);
+    backdrop-filter: blur(34px) saturate(1.5);
+    -webkit-backdrop-filter: blur(34px) saturate(1.5);
+  }
+  .dock{ border-left-color: rgba(255,255,255,.07); box-shadow: inset 1px 0 0 rgba(255,255,255,.04); }
+  .rail{ border-left-color: rgba(255,255,255,.07); }
+  .statusbar{ border-top-color: rgba(255,255,255,.08); box-shadow: inset 0 -1px 0 rgba(0,0,0,.25); }
+  .scrim{ background: color-mix(in srgb, var(--bg) 34%, transparent); }
+  .palette{
+    background:
+      linear-gradient(180deg, rgba(255,255,255,.07), rgba(255,255,255,0) 30%),
+      color-mix(in srgb, var(--panel) 50%, transparent);
+    backdrop-filter: blur(48px) saturate(1.7);
+    -webkit-backdrop-filter: blur(48px) saturate(1.7);
+    border-color: rgba(255,255,255,.16);
+    box-shadow: 0 40px 110px rgba(0,0,0,.72), inset 0 1px 0 rgba(255,255,255,.12);
+  }
+</style>
+</head>
+<body>
+
+<header class="masthead">
+  <div class="mast-left">
+    <span class="mast-title">Glide Glass</span>
+    <span class="mast-sub">同一套 token，打开 Acrylic 的样子 · Chromium 演示</span>
+  </div>
+  <div class="mast-right">
+    <a class="seg" href="index.html">实心版</a>
+    <button class="seg" id="palette-btn">命令面板</button>
+  </div>
+</header>
+
+<p class="lede">
+  Acrylic、背景模糊、颗粒、内高光：Electron / Chromium 免费给的那层质感。
+  GPUI 0.2.2 在 Windows 也有 <b>ACCENT_ENABLE_ACRYLICBLURBEHIND</b>，但 CobDeck 现在把每个面板都画成实心，主题改不了这一层。
+</p>
+
+<div class="stage-wrap" id="wrap">
+  <div class="stage" id="stage">
+    <div class="win">
+
+      <!-- titlebar -->
+      <div class="titlebar">
+        <div class="brand">
+          <span class="mark"></span>
+          <span class="brand-name">CobDeck</span>
+        </div>
+        <div class="nav">
+          <span class="nav-btn">←</span>
+          <span class="nav-btn off">→</span>
+        </div>
+        <div class="wc"><span>—</span><span>□</span><span class="close">×</span></div>
+      </div>
+
+      <div class="main">
+
+        <!-- workspace column -->
+        <aside class="sidebar">
+          <div class="panel-head"><span class="k">Workspace</span><span class="plus">+</span></div>
+
+          <div class="ws active">
+            <div class="ws-card">
+              <div class="ws-line">
+                <span class="tri open"></span>
+                <span class="ws-name">cob-deck</span>
+                <span class="ws-count">2</span>
+                <span class="ws-x">×</span>
+              </div>
+              <div class="ws-path">D:\workspace\cob-deck</div>
+            </div>
+            <div class="sessions">
+              <div class="sess on"><span class="dot"></span>PowerShell</div>
+              <div class="sess"><span class="dot"></span>bash</div>
+            </div>
+          </div>
+
+          <div class="ws">
+            <div class="ws-card">
+              <div class="ws-line">
+                <span class="tri"></span>
+                <span class="ws-name">cobdeck-docs</span>
+                <span class="ws-x">×</span>
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        <!-- terminal + editor -->
+        <section class="work">
+
+          <div class="terminal-pane">
+            <div class="tabstrip">
+              <div class="tab on">1 <span class="tabx">×</span></div>
+              <div class="tab-plus">+</div>
+            </div>
+            <div class="pane-head">
+              <span class="pane-title">PowerShell</span>
+              <span class="pane-a">
+                <svg viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9"/><path d="M6 1.5v9"/></svg>
+                <svg viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9"/><path d="M1.5 6h9"/></svg>
+                <svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg>
+              </span>
+            </div>
+            <div class="term">
+              <div class="tl"><span class="a">cob-deck</span><span class="d"> on </span><span class="i">feat/glide</span><span class="d"> via </span><span class="m">v0.1.0</span></div>
+              <div class="tl"><span class="a">❯</span> git status --short</div>
+              <div class="tl"><span class="w"> M</span> crates/cob-theme/src/lib.rs</div>
+              <div class="tl"><span class="a"> A</span> crates/cob-theme/themes/glide.toml</div>
+              <div class="tl"><span class="r">??</span> design/glide/</div>
+              <div class="tl"><span class="a">❯</span> cargo test -p cob-theme</div>
+              <div class="tl"><span class="s">   Compiling</span> cob-theme v0.1.0</div>
+              <div class="tl"><span class="s">    Finished</span> `test` profile in 1.84s</div>
+              <div class="tl"><span class="d">     Running</span> unittests src\lib.rs</div>
+              <div class="tl"><span class="m">test result:</span> <span class="s">ok.</span> 48 passed; 0 failed</div>
+              <div class="tl"><span class="d">   Doc-tests</span> cob-theme</div>
+              <div class="tl"><span class="m">test result:</span> <span class="s">ok.</span> 0 passed; 0 failed</div>
+              <div class="tl"><span class="a">❯</span> cargo fmt --all -- --check</div>
+              <div class="tl"><span class="a">❯</span> cargo clippy -p cob-theme -- -D warnings</div>
+              <div class="tl"><span class="d">    Checking</span> cob-theme v0.1.0</div>
+              <div class="tl"><span class="s">    Finished</span> `dev` profile in 2.31s</div>
+              <div class="tl"><span class="a">❯</span> cargo build --release</div>
+              <div class="tl"><span class="s">   Compiling</span> cob-term v0.1.0</div>
+              <div class="tl"><span class="s">   Compiling</span> cob-theme v0.1.0</div>
+              <div class="tl"><span class="s">   Compiling</span> cob-config v0.1.0</div>
+              <div class="tl"><span class="s">   Compiling</span> cob-session v0.1.0</div>
+              <div class="tl"><span class="s">   Compiling</span> cob-layout v0.1.0</div>
+              <div class="tl"><span class="s">   Compiling</span> cobdeck v0.1.0</div>
+              <div class="tl"><span class="s">    Finished</span> `release` profile in 38.6s</div>
+              <div class="tl"><span class="a">❯</span> git log --oneline -4</div>
+              <div class="tl"><span class="w">9f2c1ab</span> <span class="m">feat(theme): paper and ink</span></div>
+              <div class="tl"><span class="w">4d81e77</span> <span class="m">fix(theme): tab strip on light</span></div>
+              <div class="tl"><span class="w">c30a5e2</span> <span class="m">docs(theme): write a theme</span></div>
+              <div class="tl"><span class="w">7a1d4f0</span> <span class="m">refactor: derive selection</span></div>
+              <div class="tl"><span class="a">❯</span> <span class="cursor"></span></div>
+            </div>
+          </div>
+
+          <div class="editor-pane">
+            <div class="tabstrip editor-tabs">
+              <div class="tab on">glide.toml <span class="tabx">×</span></div>
+              <div class="tab">README.md</div>
+              <div class="tab-gap"></div>
+              <div class="tab-chev">▾</div>
+            </div>
+            <div class="editor-tools">
+              <span class="file">themes/glide.toml</span>
+              <span class="meta">diff · working tree</span>
+              <span class="btn">Fullscreen</span>
+            </div>
+            <div class="diff">
+              <div class="hunk">@@ -1,10 +1,10 @@</div>
+              <div class="dl"><span class="no">1</span><span class="sg"></span><span class="tx">schema = 1</span></div>
+              <div class="dl"><span class="no">2</span><span class="sg"></span><span class="tx"></span></div>
+              <div class="dl"><span class="no">3</span><span class="sg"></span><span class="tx">[meta]</span></div>
+              <div class="dl del"><span class="no">4</span><span class="sg">-</span><span class="tx">name = "Jade"</span></div>
+              <div class="dl add"><span class="no">4</span><span class="sg">+</span><span class="tx">name = "Glide"</span></div>
+              <div class="dl"><span class="no">5</span><span class="sg"></span><span class="tx">scheme = "dark"</span></div>
+              <div class="dl"><span class="no">6</span><span class="sg"></span><span class="tx"></span></div>
+              <div class="dl"><span class="no">7</span><span class="sg"></span><span class="tx">[foundation]</span></div>
+              <div class="dl del"><span class="no">8</span><span class="sg">-</span><span class="tx">bg = "#0a0e14"</span></div>
+              <div class="dl add"><span class="no">8</span><span class="sg">+</span><span class="tx">bg = "#0a0a0d"</span></div>
+              <div class="hunk">@@ -9,11 +9,11 @@</div>
+              <div class="dl del"><span class="no">9</span><span class="sg">-</span><span class="tx">panel = "#111823"</span></div>
+              <div class="dl add"><span class="no">9</span><span class="sg">+</span><span class="tx">panel = "#101014"</span></div>
+              <div class="dl del"><span class="no">10</span><span class="sg">-</span><span class="tx">border = "#263246"</span></div>
+              <div class="dl add"><span class="no">10</span><span class="sg">+</span><span class="tx">border = "#26262e"</span></div>
+              <div class="dl del"><span class="no">11</span><span class="sg">-</span><span class="tx">text = "#e4e9f0"</span></div>
+              <div class="dl add"><span class="no">11</span><span class="sg">+</span><span class="tx">text = "#f4f4f7"</span></div>
+              <div class="dl"><span class="no">12</span><span class="sg"></span><span class="tx"></span></div>
+              <div class="dl"><span class="no">13</span><span class="sg"></span><span class="tx">[semantic]</span></div>
+              <div class="dl del"><span class="no">14</span><span class="sg">-</span><span class="tx">accent = "#5eead4"</span></div>
+              <div class="dl add"><span class="no">14</span><span class="sg">+</span><span class="tx">accent = "#8f8fff"</span></div>
+              <div class="dl add"><span class="no">15</span><span class="sg">+</span><span class="tx">danger = "#ff6b81"</span></div>
+              <div class="dl"><span class="no">16</span><span class="sg"></span><span class="tx"></span></div>
+              <div class="dl"><span class="no">17</span><span class="sg"></span><span class="tx">[metrics]</span></div>
+              <div class="dl del"><span class="no">18</span><span class="sg">-</span><span class="tx">radius_sm = 5.0</span></div>
+              <div class="dl add"><span class="no">18</span><span class="sg">+</span><span class="tx">radius_sm = 7.0</span></div>
+              <div class="dl del"><span class="no">19</span><span class="sg">-</span><span class="tx">radius_md = 8.0</span></div>
+              <div class="dl add"><span class="no">19</span><span class="sg">+</span><span class="tx">radius_md = 12.0</span></div>
+              <div class="dl add"><span class="no">20</span><span class="sg">+</span><span class="tx">terminal_padding = 8.0</span></div>
+              <div class="hunk">@@ -26,6 +27,6 @@</div>
+              <div class="dl"><span class="no">27</span><span class="sg"></span><span class="tx">[motion]</span></div>
+              <div class="dl del"><span class="no">28</span><span class="sg">-</span><span class="tx">duration_ms = 140</span></div>
+              <div class="dl add"><span class="no">28</span><span class="sg">+</span><span class="tx">duration_ms = 180</span></div>
+              <div class="dl del"><span class="no">29</span><span class="sg">-</span><span class="tx">easing = "ease-out"</span></div>
+              <div class="dl add"><span class="no">29</span><span class="sg">+</span><span class="tx">easing = "spring"</span></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- files dock -->
+        <aside class="dock">
+          <div class="dock-head">
+            <span class="dock-path">D:\workspace\cob-deck</span>
+            <span class="dock-refresh">↻</span>
+          </div>
+          <div class="tree">
+            <div class="tr" style="--d:0"><span class="tri open"></span><span class="tn">crates</span></div>
+            <div class="tr" style="--d:1"><span class="tri open"></span><span class="tn">cob-theme</span></div>
+            <div class="tr" style="--d:2"><span class="tri"></span><span class="tn">src</span></div>
+            <div class="tr" style="--d:2"><span class="tri open"></span><span class="tn">themes</span></div>
+            <div class="tr" style="--d:3"><span class="tn">ink.toml</span></div>
+            <div class="tr" style="--d:3"><span class="tn">proof.toml</span></div>
+            <div class="tr on" style="--d:3"><span class="tn">glide.toml</span><span class="gb a">A</span></div>
+            <div class="tr" style="--d:2"><span class="tn">Cargo.toml</span><span class="gb m">M</span></div>
+            <div class="tr" style="--d:1"><span class="tri"></span><span class="tn">cob-term</span></div>
+            <div class="tr" style="--d:0"><span class="tri"></span><span class="tn">apps</span></div>
+            <div class="tr" style="--d:0"><span class="tn">Cargo.toml</span></div>
+            <div class="tr" style="--d:0"><span class="tn">Cargo.lock</span></div>
+            <div class="tr" style="--d:0"><span class="tn">README.md</span></div>
+            <div class="tr" style="--d:0"><span class="tn">CLAUDE.md</span></div>
+          </div>
+        </aside>
+
+        <!-- rail -->
+        <nav class="rail">
+          <div class="rail-btn">
+            <svg viewBox="0 0 14 14"><path d="M2.5 1.5h6l3 3v8h-9z"/><path d="M8.5 1.5v3h3"/></svg>
+            <span>Files</span>
+          </div>
+          <div class="rail-btn">
+            <svg viewBox="0 0 14 14"><circle cx="6" cy="6" r="3.4"/><path d="M8.6 8.6 12 12"/></svg>
+            <span>Search</span>
+          </div>
+          <div class="rail-btn on">
+            <svg viewBox="0 0 14 14"><circle cx="3.6" cy="3" r="1.4"/><circle cx="3.6" cy="11" r="1.4"/><circle cx="10.4" cy="5" r="1.4"/><path d="M3.6 4.4v5.2M10.4 6.4c0 1.8-2.6 1.6-4.2 2.6"/></svg>
+            <span>Git</span>
+          </div>
+        </nav>
+      </div>
+
+      <!-- status bar -->
+      <div class="statusbar">
+        <div class="sb-left">
+          <span class="sb-ico"><svg viewBox="0 0 14 14"><path d="M2 4h10M2 10h10"/><circle cx="5" cy="4" r="1.4"/><circle cx="9" cy="10" r="1.4"/></svg></span>
+          <span class="sb-div"></span>
+          <span class="sb-ssh"><svg viewBox="0 0 14 14"><path d="M2 5h8l-2-2M12 9H4l2 2"/></svg>SSH</span>
+          <span>96×27</span>
+        </div>
+        <div class="sb-right">
+          <span>UTF-8 · LF</span>
+          <span class="sb-ver">v0.1.0 · gpui</span>
+        </div>
+      </div>
+
+      <!-- command palette -->
+      <div class="scrim" id="scrim" hidden></div>
+      <div class="palette" id="palette" hidden>
+        <div class="pal-input">
+          <span class="pal-caret">›</span>
+          <span>theme</span>
+          <span class="pal-cursor"></span>
+        </div>
+        <div class="pal-list">
+          <div class="pal-row on"><span>Theme: Glide</span><span class="pal-hint">current</span></div>
+          <div class="pal-row"><span>Theme: Proof</span></div>
+          <div class="pal-row"><span>Theme: Ink</span></div>
+          <div class="pal-row"><span>Open themes folder</span></div>
+          <div class="pal-row"><span>Toggle dock</span></div>
+        </div>
+        <div class="pal-foot"><span>↑↓ move</span><span>↵ open</span><span>esc close</span></div>
+      </div>
+
+    </div>
+  </div>
+</div>
+
+<section class="specs">
+  <div class="spec">
+    <div class="spec-k">Foundation</div>
+    <div class="chips" id="chips"></div>
+    <div class="cap">bg · panel · panel_alt · surface · border · text · muted · accent · danger</div>
+  </div>
+  <div class="spec">
+    <div class="spec-k">Metrics</div>
+    <div class="spec-v">
+      radius <b>7 / 12</b> · border <b>1px</b><br>
+      terminal inset <b>8</b> · scrollbar <b>6</b>
+    </div>
+  </div>
+  <div class="spec">
+    <div class="spec-k">Material</div>
+    <div class="spec-v">
+      blur <b>30–44px</b> · 面板 <b>52–62%</b> · 颗粒 <b>5%</b><br>
+      1px 内高光 · 全部由 Chromium 演示
+    </div>
+  </div>
+  <div class="spec">
+    <div class="spec-k">Scope</div>
+    <div class="spec-v">
+      主题给颜色和圆角；窗口材质要改渲染层<br>
+      （Blurred + 半透明面板），hover 过渡仍做不到。
+    </div>
+  </div>
+</section>
+
+<footer class="colophon">
+  <span>尺寸取自 apps/desktop：titlebar 30 · status 26 · rail 46 · row 26 · editor line 18</span>
+  <span id="colophon-theme">glide.toml</span>
+</footer>
+
+<script>
+/* The same derivation cob-theme runs: every slot below is computed from the
+   seven foundation colours plus the five semantic ones. */
+const THEME = {
+  name: "Glide", scheme: "dark",
+  foundation: { bg:"#0a0a0d", panel:"#101014", "panel-alt":"#15151b", surface:"#1b1b22",
+                border:"#26262e", text:"#f4f4f7", muted:"#9b9ba7" },
+  semantic: { accent:"#8f8fff", danger:"#ff6b81", warn:"#f5c451", info:"#6cc7ff", success:"#63d6a3" },
+  components: {},
+  ansi: ["#2e2e38","#ff6b81","#63d6a3","#f5c451","#8f8fff","#e08bff","#6cd9ea","#d8d8e0",
+         "#5c5c68","#ff93a0","#7fe3b0","#f7d27f","#b3b3ff","#e8a0f5","#8fe6f0","#ffffff"]
+};
+
+const rgb = h => [1,3,5].map(i => parseInt(h.slice(i, i + 2), 16));
+const hex = a => "#" + a.map(v => Math.round(Math.max(0, Math.min(255, v))).toString(16).padStart(2, "0")).join("");
+const mix = (a, b, t) => { const A = rgb(a), B = rgb(b); return hex(A.map((v, i) => v + (B[i] - v) * t)); };
+const alpha = (h, a) => "rgba(" + rgb(h).join(",") + "," + a + ")";
+
+function derive(t){
+  const f = t.foundation, s = t.semantic, dark = t.scheme === "dark";
+  const bg = f.bg, panel = f.panel, panelAlt = f["panel-alt"], text = f.text, muted = f.muted, border = f.border;
+  const accent = s.accent, danger = s.danger, warn = s.warn, info = s.info, success = s.success;
+
+  const p = {
+    "bg": bg,
+    "panel": panel,
+    "panel-alt": panelAlt,
+    "surface": f.surface,
+    "input-bg": f.surface,
+    "editor-bg": mix(bg, panel, .75),
+    "hover": mix(panel, text, dark ? .055 : .045),
+    "hover-strong": mix(panel, text, dark ? .105 : .09),
+    "selected": mix(panel, accent, .18),
+    "selection": mix(panel, accent, dark ? .30 : .24),
+    "tab-active-bg": panelAlt,
+    "tab-inactive-bg": mix(panel, bg, .55),
+    "border": border,
+    "border-soft": mix(border, panel, .42),
+    "border-strong": mix(border, text, .22),
+    "separator": mix(border, panel, .62),
+    "text": text,
+    "text-2": mix(text, muted, .35),
+    "muted": muted,
+    "faint": mix(muted, bg, .28),
+    "dim": mix(muted, bg, .42),
+    "disabled": mix(muted, bg, .55),
+    "accent": accent,
+    "accent-hover": mix(accent, text, dark ? .16 : .10),
+    "accent-bg": mix(panel, accent, dark ? .16 : .14),
+    "accent-bg-dim": mix(panel, accent, .08),
+    "accent-border": mix(panel, accent, .40),
+    "danger": danger,
+    "danger-text": mix(danger, text, .50),
+    "danger-bg": mix(panel, danger, .16),
+    "warn": warn,
+    "warn-bg": mix(panel, warn, .15),
+    "info": info,
+    "success": success,
+    "success-text": mix(success, text, .35),
+    "diff-add": mix(panel, success, dark ? .15 : .13),
+    "diff-del": mix(panel, danger, dark ? .16 : .13),
+    "diff-add-hl": mix(panel, success, dark ? .42 : .30),
+    "diff-del-hl": mix(panel, danger, dark ? .44 : .30)
+  };
+
+  Object.assign(p, t.components || {});
+
+  t.ansi.forEach((c, i) => { p["ansi-" + i] = c; });
+
+  const page = dark ? mix(bg, "#000000", .50) : mix(bg, "#000000", .09);
+  p["page"] = page;
+  p["overlay"] = alpha(bg, dark ? .78 : .82);
+  p["page-rule"] = alpha(text, dark ? .10 : .18);
+  p["win-shadow"] = dark
+    ? "0 1px 0 rgba(255,255,255,.05), 0 40px 120px rgba(0,0,0,.65)"
+    : "0 1px 0 rgba(28,26,21,.10), 0 22px 60px rgba(28,26,21,.20)";
+  p["pal-shadow"] = dark
+    ? "0 32px 80px rgba(0,0,0,.66), 0 0 0 1px rgba(255,255,255,.02)"
+    : "0 24px 64px rgba(28,26,21,.22)";
+  return p;
+}
+
+function apply(){
+  const p = derive(THEME);
+  const root = document.documentElement;
+  for (const [k, v] of Object.entries(p)) root.style.setProperty("--" + k, v);
+  root.dataset.scheme = THEME.scheme;
+  document.body.dataset.theme = "glide";
+
+  const order = ["bg","panel","panel-alt","surface","border","text","muted","accent","danger"];
+  const chips = document.getElementById("chips");
+  chips.innerHTML = "";
+  for (const key of order) {
+    const d = document.createElement("div");
+    d.className = "chip";
+    d.style.background = p[key];
+    d.title = key + " " + p[key];
+    chips.appendChild(d);
+  }
+}
+
+/* Fit the fixed-size window into the viewport. */
+function fit(){
+  const stage = document.getElementById("stage");
+  const wrap = document.getElementById("wrap");
+  const s = Math.min(1, (window.innerWidth - 56) / 1400);
+  stage.style.transform = "scale(" + s + ")";
+  wrap.style.width = (1400 * s) + "px";
+  wrap.style.height = (860 * s) + "px";
+}
+
+const palette = document.getElementById("palette");
+const scrim = document.getElementById("scrim");
+const paletteBtn = document.getElementById("palette-btn");
+function setPalette(open){
+  palette.hidden = !open;
+  scrim.hidden = !open;
+  paletteBtn.classList.toggle("on", open);
+}
+paletteBtn.addEventListener("click", () => setPalette(palette.hidden));
+scrim.addEventListener("click", () => setPalette(false));
+document.addEventListener("keydown", e => { if (e.key === "Escape") setPalette(false); });
+
+window.addEventListener("resize", fit);
+const params = new URLSearchParams(location.search);
+apply();
+if (params.get("palette") === "1") setPalette(true);
+fit();
+</script>
+</body>
+</html>

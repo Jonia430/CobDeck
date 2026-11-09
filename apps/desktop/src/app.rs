@@ -720,6 +720,7 @@ enum SettingsToggle {
     AutoReveal,
     PreviewTabs,
     UseGitignore,
+    WindowMaterial,
 }
 
 /// Restore-default actions that ask for confirmation first.
@@ -1676,6 +1677,10 @@ pub struct CobDeckApp {
     /// The applied theme. Every colour this window paints is read from here;
     /// `apply_theme` is the only place that replaces it.
     theme: Arc<theme::ThemeSnapshot>,
+    /// What the platform was last told about the window backdrop. `render`
+    /// compares it with `glass_active()` so the DWM/NSWindow call only runs
+    /// when the state actually changes.
+    window_material_applied: bool,
     /// The terminal font family in effect: the theme's `font_family` when the
     /// text system has it, otherwise the bundled Nerd Font.
     terminal_font: SharedString,
@@ -2084,6 +2089,7 @@ impl CobDeckApp {
             settings_baseline: settings.clone(),
             settings,
             theme: theme_snapshot,
+            window_material_applied: false,
             terminal_font,
             theme_font_missing,
             settings_path,
@@ -2251,6 +2257,41 @@ impl CobDeckApp {
             return None;
         }
         crate::ui::motion::animation(self.theme.motion())
+    }
+
+    /// Whether the theme's translucent window is in effect. The setting is the
+    /// user's per-machine override; a theme without `[material]` stays solid
+    /// regardless, and a platform without a backdrop effect (Linux today)
+    /// never reports active.
+    pub(super) fn glass_active(&self) -> bool {
+        self.settings.window_material
+            && self.theme.material().is_some()
+            && cfg!(any(target_os = "windows", target_os = "macos"))
+    }
+
+    /// Chrome background: the theme colour, made translucent while the window
+    /// material is active. Content panes keep their own opaque backgrounds,
+    /// so terminal and editor text never sits on the wallpaper.
+    pub(super) fn chrome_bg(&self, colour: u32) -> Rgba {
+        match self.theme.window_alpha() {
+            Some(alpha) if self.glass_active() => self.theme.translucent(colour, alpha),
+            _ => rgba(colour),
+        }
+    }
+
+    /// Push the window blur state to the platform only when it changed:
+    /// `render` runs every frame and the DWM/NSWindow call is not free.
+    fn sync_window_material(&mut self, window: &Window) {
+        let wanted = self.glass_active();
+        if self.window_material_applied == wanted {
+            return;
+        }
+        window.set_background_appearance(if wanted {
+            gpui::WindowBackgroundAppearance::Blurred
+        } else {
+            gpui::WindowBackgroundAppearance::Opaque
+        });
+        self.window_material_applied = wanted;
     }
 }
 
@@ -2447,6 +2488,7 @@ impl Render for CobDeckApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame_started = Instant::now();
         self.remember_window_size(window);
+        self.sync_window_material(window);
         self.handle_window_autosave(window, cx);
         if self.startup_remote.is_some() && !self.startup_started {
             self.startup_started = true;
@@ -2591,6 +2633,14 @@ impl Render for CobDeckApp {
             .map(|_| self.startup_remote_overlay(cx));
         let app_close_modal = self.pending_app_close.then(|| self.app_close_modal(cx));
 
+        // The root is transparent while the window material is active: the
+        // chrome paints its own translucent plane, and the terminal/editor
+        // keep opaque backgrounds on top.
+        let root_background = if self.glass_active() {
+            self.theme.translucent(self.theme.bg, 0)
+        } else {
+            rgba(self.theme.bg)
+        };
         let root = div()
             .id("cobdeck-root")
             .relative()
@@ -2598,7 +2648,7 @@ impl Render for CobDeckApp {
             .flex_col()
             .w(px(root_width))
             .h(px(root_height))
-            .bg(rgba(self.theme.bg))
+            .bg(root_background)
             .text_color(rgba(self.theme.text))
             .font_family("Segoe UI")
             .capture_key_down(cx.listener(Self::capture_key))
@@ -2656,6 +2706,11 @@ impl Render for CobDeckApp {
                             .overflow_hidden()
                             .child(tab_bar)
                             .child(
+                                // The pane well is a solid surface even when
+                                // the window material is active: its padding is
+                                // inside the content area, and a transparent
+                                // root would otherwise show the desktop through
+                                // the p_2 gutter as a bright seam.
                                 div()
                                     .flex_grow()
                                     .flex_shrink()
@@ -2663,6 +2718,7 @@ impl Render for CobDeckApp {
                                     .min_h(px(0.0))
                                     .overflow_hidden()
                                     .p_2()
+                                    .bg(rgba(self.theme.bg))
                                     .child(content),
                             ),
                     )

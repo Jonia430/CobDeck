@@ -293,6 +293,11 @@ impl CobDeckApp {
                 self.settings.search.use_gitignore = !self.settings.search.use_gitignore;
                 self.rerun_file_search(cx);
             }
+            SettingsToggle::WindowMaterial => {
+                // The appearance itself is pushed from `render`; this only
+                // records the user's choice.
+                self.settings.window_material = !self.settings.window_material;
+            }
         }
         self.save_settings();
         cx.notify();
@@ -698,6 +703,29 @@ impl CobDeckApp {
                                         self.tr("applied immediately", "选择后立即生效"),
                                         self.tr("also recolors the terminal", "同时重设终端配色")
                                     )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(self.settings_toggle_row(
+                                        "window-material",
+                                        self.tr("Frosted window", "毛玻璃窗口"),
+                                        self.settings.window_material,
+                                        SettingsToggle::WindowMaterial,
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .whitespace_normal()
+                                            .text_xs()
+                                            .text_color(rgba(self.theme.faint))
+                                            .child(self.tr(
+                                                "Themes that ask for [material] tint over the system backdrop. Off keeps every theme solid.",
+                                                "声明了 [material] 的主题会透出系统背景；关闭后所有主题都保持实心。",
+                                            )),
+                                    ),
                             )
                             .when_some(themes_dir, |this, dir| {
                                 this.child(

@@ -397,6 +397,12 @@ pub struct AppSettings {
     /// passphrases are encrypted by the platform before they reach disk.
     #[serde(default = "default_remember_ssh")]
     pub remember_ssh_sessions: bool,
+    /// Allow a theme that declares `[material]` to paint a translucent window
+    /// over the system backdrop (Windows Acrylic, macOS vibrancy). Off forces
+    /// every theme to a solid window; on is inert for themes without the
+    /// section.
+    #[serde(default = "default_window_material")]
+    pub window_material: bool,
     #[serde(default)]
     pub explorer: ExplorerSettings,
     #[serde(default)]
@@ -438,6 +444,8 @@ struct AppSettingsRaw {
     dock_width: f32,
     #[serde(default = "default_remember_ssh")]
     remember_ssh_sessions: bool,
+    #[serde(default = "default_window_material")]
+    window_material: bool,
     #[serde(default)]
     explorer: ExplorerSettings,
     #[serde(default)]
@@ -464,6 +472,7 @@ impl From<AppSettingsRaw> for AppSettings {
             editor_width: raw.editor_width,
             dock_width: raw.dock_width,
             remember_ssh_sessions: raw.remember_ssh_sessions,
+            window_material: raw.window_material,
             explorer: raw.explorer,
             editor: raw.editor,
             search: raw.search,
@@ -493,6 +502,13 @@ fn default_remember_ssh() -> bool {
     true
 }
 
+/// Themes opt in with `[material]`; this stays on so selecting such a theme
+/// shows the frosted window without a second step. Off is the per-machine
+/// escape hatch (performance, readability, remote desktop).
+fn default_window_material() -> bool {
+    true
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -509,6 +525,7 @@ impl Default for AppSettings {
             editor_width: default_editor_width(),
             dock_width: default_dock_width(),
             remember_ssh_sessions: default_remember_ssh(),
+            window_material: default_window_material(),
             explorer: ExplorerSettings::default(),
             editor: EditorSettings::default(),
             search: SearchSettings::default(),
@@ -738,6 +755,7 @@ mod tests {
         assert_eq!(settings.editor_width, 580.0);
         assert_eq!(settings.dock_width, 288.0);
         assert!(!settings.shortcuts.is_empty());
+        assert!(settings.window_material, "themes may request a material by default");
 
         let clamped = AppSettings {
             sidebar_width: 10.0,

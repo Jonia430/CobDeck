@@ -1,0 +1,46 @@
+schema = 1
+
+# Dusk — the blue-hour version of the frosted window: violet-tinted graphite,
+# one lavender signal, and a material that lets the desktop colour the chrome.
+[meta]
+key = "dusk"
+name = "Dusk"
+scheme = "dark"
+
+[foundation]
+bg = "#0b0a11"
+panel = "#12101b"
+panel_alt = "#171423"
+surface = "#1e1a2c"
+border = "#2b2539"
+text = "#f1ecf7"
+muted = "#9d94ae"
+
+[semantic]
+accent = "#b49cff"
+danger = "#ff7597"
+warn = "#e8c471"
+info = "#7fb8ff"
+success = "#6fd6a8"
+
+[terminal]
+ansi = ["#2f2b3a", "#ff7597", "#6fd6a8", "#e8c471", "#7fb8ff", "#cf8bff", "#7fd8e8", "#d9d3e4", "#5f5870", "#ff9db4", "#8fe4bb", "#f0d495", "#a0c9ff", "#e0a8ff", "#9ce6f2", "#ffffff"]
+cursor = "#b49cff"
+background = "#0b0a11"
+foreground = "#f1ecf7"
+
+[metrics]
+radius_sm = 7.0
+radius_md = 12.0
+border_width = 1.0
+terminal_padding = 8.0
+scrollbar_width = 6.0
+
+[motion]
+enabled = true
+duration_ms = 160
+easing = "spring"
+
+[material]
+# A little more see-through than Glide, so the desktop colour reads.
+window_alpha = 0.68

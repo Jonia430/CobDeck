@@ -84,7 +84,7 @@ impl CobDeckApp {
                 .h_full()
                 .flex()
                 .flex_col()
-                .bg(rgba(self.theme.panel))
+                .bg(self.chrome_bg(self.theme.panel))
                 .on_drag_move::<DockResizeDrag>(cx.listener(
                     |this, event: &gpui::DragMoveEvent<DockResizeDrag>, window, cx| {
                         let width = f32::from(event.bounds.right() - event.event.position.x);
@@ -244,7 +244,7 @@ impl CobDeckApp {
                     .items_center()
                     .gap_1()
                     .py_2()
-                    .bg(rgba(self.theme.panel))
+                    .bg(self.chrome_bg(self.theme.panel))
                     .border_l_1()
                     .border_color(rgba(self.theme.border))
                     .child(files_button)

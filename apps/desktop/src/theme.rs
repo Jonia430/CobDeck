@@ -17,8 +17,8 @@ use cob_term::Palette as TerminalPalette;
 use gpui::Rgba;
 
 pub use cob_theme::{
-    MotionEasing, MotionSpec, Scheme, SyntaxColors, SyntaxToken, ThemeError, ThemeId, ThemeWarning,
-    Tone, UiMetrics, UiPalette, mix, tone_color,
+    Material, MotionEasing, MotionSpec, Scheme, SyntaxColors, SyntaxToken, ThemeError, ThemeId,
+    ThemeWarning, Tone, UiMetrics, UiPalette, mix, tone_color,
 };
 
 /// One immutable application of a theme: everything a paint needs, taken
@@ -68,6 +68,20 @@ impl ThemeSnapshot {
     /// what the theme asks for.
     pub fn motion(&self) -> MotionSpec {
         self.data.motion
+    }
+
+    /// The window material the theme asks for, if any. `None` is a solid
+    /// window; the app setting can still force solid even when this is set.
+    pub fn material(&self) -> Option<Material> {
+        self.data.material
+    }
+
+    /// The chrome opacity as a byte, for `translucent`. `None` when the theme
+    /// does not request a material.
+    pub fn window_alpha(&self) -> Option<u8> {
+        self.data
+            .material
+            .map(|material| (material.window_alpha.clamp(0.0, 1.0) * 255.0).round() as u8)
     }
 
     /// A shadow colour derived from the theme background, so an elevation can
