@@ -636,6 +636,14 @@ impl CobDeckApp {
                                         )
                                             .on_click(cx.listener(
                                                 |this, _event, _window, cx| {
+                                                    // Opening the list is the
+                                                    // reload point: a theme file
+                                                    // added while Settings stayed
+                                                    // open shows up here without a
+                                                    // separate Reload button.
+                                                    if !this.theme_menu_open {
+                                                        this.refresh_themes(cx);
+                                                    }
                                                     this.theme_menu_open =
                                                         !this.theme_menu_open;
                                                     cx.notify();
@@ -691,62 +699,37 @@ impl CobDeckApp {
                                         self.tr("also recolors the terminal", "同时重设终端配色")
                                     )),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        kit::button(
-                                            div().id("reload-themes"),
-                                            &self.theme,
-                                            kit::ButtonKind::Accent,
-                                            kit::ButtonSize::Compact,
-                                        )
-                                            .on_click(cx.listener(
-                                                |this, _event, _window, cx| {
-                                                    let snapshot =
-                                                        theme::reload(&this.settings.theme);
-                                                    this.install_theme(snapshot, cx);
-                                                },
-                                            ))
-                                            .child(self.tr("Reload themes", "重新加载主题")),
+                            .when_some(themes_dir, |this, dir| {
+                                this.child(
+                                    kit::button(
+                                        div().id("open-themes-folder"),
+                                        &self.theme,
+                                        kit::ButtonKind::Secondary,
+                                        kit::ButtonSize::Compact,
                                     )
-                                    .when_some(themes_dir, |this, dir| {
-                                        this.child(
-                                            kit::button(
-                                                div().id("open-themes-folder"),
-                                                &self.theme,
-                                                kit::ButtonKind::Secondary,
-                                                kit::ButtonSize::Compact,
-                                            )
-                                            .on_click(cx.listener(move |_this, _event, _window, cx| {
-                                                // The folder may not exist yet on a
-                                                // fresh profile; create it so the
-                                                // file manager opens somewhere.
-                                                if let Err(error) =
-                                                    std::fs::create_dir_all(&dir)
-                                                {
-                                                    log::warn!(
-                                                        "create themes dir {}: {error}",
-                                                        dir.display()
-                                                    );
-                                                }
-                                                if let Err(error) =
-                                                    crate::platform::open_directory(&dir)
-                                                {
-                                                    log::warn!(
-                                                        "open themes dir {}: {error}",
-                                                        dir.display()
-                                                    );
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child(self.tr("Open themes folder", "打开主题目录")),
-                                        )
-                                    }),
-                            )
+                                    .on_click(cx.listener(move |_this, _event, _window, cx| {
+                                        // The folder may not exist yet on a fresh
+                                        // profile; create it so the file manager
+                                        // opens somewhere.
+                                        if let Err(error) = std::fs::create_dir_all(&dir) {
+                                            log::warn!(
+                                                "create themes dir {}: {error}",
+                                                dir.display()
+                                            );
+                                        }
+                                        if let Err(error) =
+                                            crate::platform::open_directory(&dir)
+                                        {
+                                            log::warn!(
+                                                "open themes dir {}: {error}",
+                                                dir.display()
+                                            );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(self.tr("Open themes folder", "打开主题目录")),
+                                )
+                            })
                             .when_some(theme_problem, |this, problem| {
                                 this.child(
                                     div()

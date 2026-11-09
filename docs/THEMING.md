@@ -287,11 +287,10 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 ## 6. 设置与交互
 
 - **Settings → General → 主题**：列表分“内置 / 用户”，卡片显示名称、明暗、主要 swatch；当前主题打勾；悬停可预览（P2 后快照可临时替换）。
-- 新增两个入口（设置页按钮 + 命令面板）：
-  - **Reload themes**：重新扫描目录、重建快照、保留当前主题（若失效则回退并提示）；
-  - **Open themes folder**：用系统文件管理器打开 `<config>/cobdeck/themes/`（无目录则先创建）。
+- 设置页只保留一个入口：
+  - **Open themes folder**：用系统文件管理器打开 `<state dir>/themes/`（无目录则先创建）。Windows 上在独立 OLE 线程里调用 `ShellExecuteExW`，绝不在 GPUI UI 线程同步调用——该调用会抽取调用线程的消息队列，在 UI 线程上会重入事件循环并撞上 “RefCell already borrowed” 崩溃（2026-11-09 修复）。
 - 错误展示：设置页主题区顶部 banner，列出“文件名: 行: 原因”，最多 5 条 + “还有 N 条”。
-- 自动重载：本期只在打开设置页时检查目录 mtime（无新依赖）；文件 watch 留待后续。
+- 自动重载：打开设置页、或打开主题下拉列表时比较目录指纹（名字 + mtime + 长度，外加目录 mtime），有变化才重扫；不设文件 watch，也不再有 **Reload themes** 按钮（2026-11-09 按产品决定移除）。
 - 主题切换序列固定为：`apply_theme` → 所有 pane `set_palette` → `cx.notify()`；禁止组件各自重涂单元格。
 
 ## 7. 阶段待办
@@ -316,11 +315,11 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] **P1-4** 用户目录加载：`<config>/cobdeck/themes/*.toml`，`load_all() -> LoadedThemes { themes, errors, warnings }`；跳过非 `.toml`、隐藏文件；单文件失败不影响其他；支持 `extends`（内置或同目录用户主题）与循环检测。2026-11-07 完成。
 - [x] **P1-5** `theme.rs` 变薄适配层（2026-11-08 按实际实现收口）：`set_theme_id(ThemeId)` 是应用入口，`CATALOG` 由 `builtins()` 初始化、`configure()` 加载用户目录；旧的 `spec()` 兼容 shim 随 P2 快照迁移删除，`spec(Theme)` 仅存在于 `cob-theme` 供派生使用。
 - [x] **P1-6** `cob-config`：`AppSettings.theme: ThemeId`，serde 兼容旧 key，未知 key 保留；`deserialize_theme` 删除或改为 `ThemeId` 解析。2026-11-07 完成：`ThemeId` 自带 serde（`hive-deck` / `hive` 映射到默认主题），未知 key 原样保留；`deserialize_theme` 已删除，`cob-config` 单测覆盖旧 key、未知 key 与主题往返。
-- [x] **P1-7** 设置页：主题列表分内置/用户、Reload themes、Open themes folder、错误 banner（2026-11-08 完成）。分组由 `ThemeId::is_user()` 切分，两组共用 `theme_option_row`（空用户组给出放文件的提示）；**Open themes folder** 通过 `platform::open_directory` 打开并自动创建目录；banner 显示错误/告警计数，**Details** 展开逐条“路径: 原因”列表，**Copy** 复制全部诊断。`theme::diagnostics()` 取代只返回计数的 `problems()`，`theme::directory()` 提供目录。
+- [x] **P1-7** 设置页：主题列表分内置/用户、Reload themes、Open themes folder、错误 banner（2026-11-08 完成）。分组由 `ThemeId::is_user()` 切分，两组共用 `theme_option_row`（空用户组给出放文件的提示）；**Open themes folder** 通过 `platform::open_directory` 打开并自动创建目录；banner 显示错误/告警计数，**Details** 展开逐条“路径: 原因”列表，**Copy** 复制全部诊断。`theme::diagnostics()` 取代只返回计数的 `problems()`，`theme::directory()` 提供目录。2026-11-09：**Reload themes** 按产品决定移除（打开设置页或展开主题列表已自动重扫），只保留 **Open themes folder**。
 - [x] **P1-8** 单测：内置 TOML 全部解析且 `resolve` 成功（当前 9 个）；`extends` 继承与循环检测；`ansi` 长度校验；未知字段只告警；坏文件隔离；旧 `settings.json`（`"theme":"tokyo-night"`）仍解析为同一主题；用户主题 key 冲突被拒绝。
   - 2026-11-07 进度：全部完成。`cob-theme` 覆盖内置解析、extends/循环、ANSI 长度、未知字段告警、坏文件隔离、颜色校验与 `ThemeId` 往返；`cob-config` 覆盖旧 `settings.json` key、未知 key 保留与主题往返。用户主题 id 统一为 `file:<stem>`，与内置 key 不可能冲突，因此“用户 key 冲突”由 id 规则结构性排除。
 
-**验收**：`cargo test -p cob-theme` + workspace 绿；手动放一个自定义主题 → 设置页出现 → 切换后 UI 与终端同时变色 → 改文件点 Reload 生效 → 写坏一个字段只影响该主题且 banner 报错。
+**验收**：`cargo test -p cob-theme` + workspace 绿；手动放一个自定义主题 → 设置页出现 → 切换后 UI 与终端同时变色 → 改文件后重新打开设置页或展开主题列表生效 → 写坏一个字段只影响该主题且 banner 报错。
 
 ### P2 去掉全局单例（3–5 天）
 
@@ -402,6 +401,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] **P8-5** 浮层动效：`kit::backdrop` 的遮罩改为子元素并淡入；`kit::fade_body` 包裹对话框卡片淡入（同一 `MotionSpec`，仍受 reduced-motion 与帧预算闸门控制）。13 处对话框接入；命令面板/菜单保持原有 `rise_in`/`fade_in`。
 - [x] **P8-6** 视觉验证：真实窗口截图 `target/smoke/jade-clean2.png`（主界面）、`settings.png`（设置）、`palette.png`（命令面板），仅本地验证、不提交；`cargo test -p cobdeck` 212 通过。
 - [x] **P8-7** 修复“打开主题目录”不弹窗（2026-11-08）：Windows 上 `platform::open_directory` 从 `Command::new("explorer.exe")` 改为 `ShellExecuteExW`。前者 spawn 成功但窗口不出现；`ShellExecuteW` 在非 STA 线程返回 `SE_ERR_ACCESSDENIED`（5）。Cargo 增加 `Win32_Foundation` 与 `Win32_System_Registry` feature。
+  - 2026-11-09 补充：`ShellExecuteExW` 直接放在 UI 线程上又会崩溃（panic.log 记录 `gpui::app::async_context.rs:57 RefCell already borrowed`）——该调用会抽 UI 线程的消息队列，导致 GPUI 在 `App` 已被借用时重入。现在 `open_directory` 在独立线程里 `OleInitialize` → `ShellExecuteExW` → `OleUninitialize`，UI 线程只付一次 spawn。同一次改动里移除了冗余的 **Reload themes** 按钮：主题列表展开时也会做目录指纹比较，加完文件直接展开列表即可看到。
 
 **未做（明确记录）**：hover/pressed 过渡仍不可做（GPUI 0.2.2 的 `hover` 样式即时生效，没有可驱动的状态机）；对话框出场仍无动画；`docs/overview.png` 仍是旧主题截图，待产品确认后替换。
 
@@ -451,10 +451,10 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 ### 11.1 目录与生效
 
-1. 用户主题放在 `<config>/cobdeck/themes/`（Windows 通常是 `%APPDATA%\cobdeck\themes\`）。设置页 **Settings → THEME → Open themes folder** 会创建并打开它。
+1. 用户主题放在 state 目录下的 `themes/`：默认 `%APPDATA%\cobdeck\themes\`；设置了 `COBDECK_STATE_DIR`（便携运行）或 AppData 不可写时，就是 exe 旁的 `.cobdeck\themes\`。设置页 **Settings → THEME → Open themes folder** 会创建并打开这个实际目录。
 2. 放一个 `my-theme.toml`，文件名（不含扩展名）就是主题 id：`file:my-theme`。用户主题不能覆盖内置 key，重名也不会遮蔽内置主题。
-3. 打开设置页即可看到 **USER** 分组里的新主题；选择后立即生效。
-4. 改了文件后重新打开设置页会自动重扫（名称/mtime/长度或目录 mtime 变化时）；也可以点 **Reload themes** 强制重扫。文件监测（watch）不在本期范围。
+3. 打开设置页即可看到 **USER** 分组里的新主题；选择后立即生效。设置页已经打开时，直接展开主题列表也会重扫，不需要额外按钮。
+4. 改了文件后重新打开设置页或主题列表会自动重扫（名称/mtime/长度或目录 mtime 变化时）。文件监测（watch）不在本期范围。
 5. 自动化/截图可以设 `COBDECK_THEME_DIR` 指向任意目录，替代默认目录。
 
 一个坏文件只影响它自己：其余主题照常加载，错误与警告列在主题区下方的 banner 里（可展开、可复制）。若当前选中的主题文件被删除或解析失败，会回退到默认主题。
@@ -522,7 +522,7 @@ bg = "#1a1b26"
 | `expected #rrggbb` | 用了 `#fff`、`rgb(...)` 或带 alpha 的 8 位色 | 改成 6 位十六进制 |
 | `terminal.ansi must have 16 entries` | 数组长度不是 16 | 补齐 0–15 |
 | `extends target ... was not found` / `extends cycle` | 主名拼错或互相继承 | 检查 key/文件名；不要成环 |
-| 主题能选但颜色没变 | 选中的是另一个主题 / 文件解析失败回退默认 | 看 banner 与当前主题名；点 Reload themes |
+| 主题能选但颜色没变 | 选中的是另一个主题 / 文件解析失败回退默认 | 看 banner 与当前主题名；重新打开设置页或主题列表 |
 | 警告 `unknown key 'components.foo'` | 字段名拼错 | 对照 §11.3 或 schema 补全 |
 
 ### 11.5 编辑器补全

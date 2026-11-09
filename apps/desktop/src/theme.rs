@@ -180,22 +180,14 @@ pub fn configure(dir: &Path, id: &ThemeId) -> Arc<ThemeSnapshot> {
     set_theme_id(id)
 }
 
-/// Re-scan the configured theme directory and re-apply `id`.
-pub fn reload(id: &ThemeId) -> Arc<ThemeSnapshot> {
-    let dir = catalog_read().dir.clone();
-    if dir.as_os_str().is_empty() {
-        return set_theme_id(id);
-    }
-    configure(&dir, id)
-}
-
 /// Reload only when a file in the theme directory was added, removed,
 /// rewritten or resized since the last load.
 ///
-/// This is the "open Settings" check from the theme design: no watcher thread
-/// and no polling, just one directory scan per opening. Returns the new
-/// snapshot when a reload happened, `None` when nothing changed (so callers
-/// keep the current revision and no cache is invalidated).
+/// This is the "open Settings" / "open the theme list" check from the theme
+/// design: no watcher thread and no polling, just one directory scan when the
+/// user can actually see the list. Returns the new snapshot when a reload
+/// happened, `None` when nothing changed (so callers keep the current revision
+/// and no cache is invalidated).
 pub fn reload_if_changed(id: &ThemeId) -> Option<Arc<ThemeSnapshot>> {
     let (dir, stamp) = {
         let catalog = catalog_read();
