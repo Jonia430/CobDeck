@@ -1605,6 +1605,7 @@ mod remote_e2e {
             accept_unknown_host_key: true,
             known_hosts_path: Some(known_hosts),
             known_hosts_fallback_path: None,
+            inactivity_timeout: None,
         })
     }
 

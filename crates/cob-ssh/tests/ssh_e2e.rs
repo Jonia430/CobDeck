@@ -170,6 +170,7 @@ async fn connects_authenticates_and_echoes() {
         accept_unknown_host_key: true,
         known_hosts_path: Some(dir.path().join("known_hosts")),
         known_hosts_fallback_path: None,
+        inactivity_timeout: None,
     })
     .await
     .expect("ssh connect");
@@ -226,6 +227,7 @@ async fn control_exec_shares_the_connection() {
         accept_unknown_host_key: true,
         known_hosts_path: Some(dir.path().join("known_hosts")),
         known_hosts_fallback_path: None,
+        inactivity_timeout: None,
     })
     .await
     .expect("ssh connect");
@@ -289,6 +291,7 @@ async fn probe_agent_attributes_a_process_from_the_remote_ps() {
         accept_unknown_host_key: true,
         known_hosts_path: Some(dir.path().join("known_hosts")),
         known_hosts_fallback_path: None,
+        inactivity_timeout: None,
     })
     .await
     .expect("ssh connect");

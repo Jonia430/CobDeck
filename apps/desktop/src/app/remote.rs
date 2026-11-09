@@ -121,6 +121,9 @@ impl CobDeckApp {
         let mut config = remote.config.clone();
         config.cols = 100;
         config.rows = 28;
+        // New panes follow the current setting instead of the value that was
+        // active when the window connected.
+        config.inactivity_timeout = self.ssh_inactivity_timeout();
         Some(config)
     }
 
@@ -298,6 +301,7 @@ impl CobDeckApp {
             accept_unknown_host_key: saved.accept_unknown_host_key,
             known_hosts_path: None,
             known_hosts_fallback_path: Some(self.known_hosts_fallback.clone()),
+            inactivity_timeout: self.ssh_inactivity_timeout(),
         };
 
         self.startup_generation = self.startup_generation.wrapping_add(1);

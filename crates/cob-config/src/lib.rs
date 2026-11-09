@@ -397,6 +397,12 @@ pub struct AppSettings {
     /// passphrases are encrypted by the platform before they reach disk.
     #[serde(default = "default_remember_ssh")]
     pub remember_ssh_sessions: bool,
+    /// Give up an SSH session after this much total silence from the server.
+    /// `0` never disconnects for inactivity: the keepalive probe (every 30 s,
+    /// three unanswered) still detects a dead link, so a healthy idle session
+    /// can stay open indefinitely.
+    #[serde(default)]
+    pub ssh_inactivity_timeout_secs: u64,
     /// Allow a theme that declares `[material]` to paint a translucent window
     /// over the system backdrop (Windows Acrylic, macOS vibrancy). Off forces
     /// every theme to a solid window; on is inert for themes without the
@@ -444,6 +450,8 @@ struct AppSettingsRaw {
     dock_width: f32,
     #[serde(default = "default_remember_ssh")]
     remember_ssh_sessions: bool,
+    #[serde(default)]
+    ssh_inactivity_timeout_secs: u64,
     #[serde(default = "default_window_material")]
     window_material: bool,
     #[serde(default)]
@@ -472,6 +480,7 @@ impl From<AppSettingsRaw> for AppSettings {
             editor_width: raw.editor_width,
             dock_width: raw.dock_width,
             remember_ssh_sessions: raw.remember_ssh_sessions,
+            ssh_inactivity_timeout_secs: raw.ssh_inactivity_timeout_secs,
             window_material: raw.window_material,
             explorer: raw.explorer,
             editor: raw.editor,
@@ -525,6 +534,9 @@ impl Default for AppSettings {
             editor_width: default_editor_width(),
             dock_width: default_dock_width(),
             remember_ssh_sessions: default_remember_ssh(),
+            // Never drop an idle SSH connection by default; the user picks a
+            // timeout in Settings if they want the old one-hour safety net.
+            ssh_inactivity_timeout_secs: 0,
             window_material: default_window_material(),
             explorer: ExplorerSettings::default(),
             editor: EditorSettings::default(),
@@ -755,7 +767,14 @@ mod tests {
         assert_eq!(settings.editor_width, 580.0);
         assert_eq!(settings.dock_width, 288.0);
         assert!(!settings.shortcuts.is_empty());
-        assert!(settings.window_material, "themes may request a material by default");
+        assert!(
+            settings.window_material,
+            "themes may request a material by default"
+        );
+        assert_eq!(
+            settings.ssh_inactivity_timeout_secs, 0,
+            "an idle SSH session is never dropped by default"
+        );
 
         let clamped = AppSettings {
             sidebar_width: 10.0,
@@ -805,8 +824,30 @@ mod tests {
         assert_eq!(settings.editor_width, 580.0);
         assert_eq!(settings.dock_width, 288.0);
         assert!(settings.remember_ssh_sessions);
+        assert_eq!(
+            settings.ssh_inactivity_timeout_secs, 0,
+            "a settings.json written before the key existed must never time an SSH session out"
+        );
         let normalized = settings.normalize();
         assert!(!normalized.shortcuts.is_empty());
+    }
+
+    #[test]
+    fn ssh_inactivity_timeout_round_trips() {
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"ssh_inactivity_timeout_secs":7200}"#).unwrap();
+        assert_eq!(settings.ssh_inactivity_timeout_secs, 7200);
+
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(
+            json.contains("\"ssh_inactivity_timeout_secs\":7200"),
+            "the timeout must survive a save/load round trip: {json}"
+        );
+
+        // 0 is a meaningful value (never), not "missing".
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"ssh_inactivity_timeout_secs":0}"#).unwrap();
+        assert_eq!(settings.ssh_inactivity_timeout_secs, 0);
     }
 
     #[test]

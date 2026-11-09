@@ -83,6 +83,11 @@ pub struct SshConfig {
     /// managed profile blocks writes; the app-owned file keeps the trust so
     /// the host does not need to be accepted again on every connection.
     pub known_hosts_fallback_path: Option<PathBuf>,
+    /// Drop the connection after this much total silence from the server.
+    /// `None` never disconnects for inactivity: the keepalive probe below
+    /// still detects a dead link (three unanswered probes) within ~90 s, so
+    /// an idle but healthy session can stay open indefinitely.
+    pub inactivity_timeout: Option<Duration>,
 }
 
 impl fmt::Debug for SshConfig {
@@ -98,6 +103,7 @@ impl fmt::Debug for SshConfig {
             .field("accept_unknown_host_key", &self.accept_unknown_host_key)
             .field("known_hosts_path", &self.known_hosts_path)
             .field("known_hosts_fallback_path", &self.known_hosts_fallback_path)
+            .field("inactivity_timeout", &self.inactivity_timeout)
             .finish()
     }
 }
@@ -674,7 +680,10 @@ pub async fn connect_session(config: SshConfig) -> anyhow::Result<SshSession> {
         warning: warning.clone(),
     };
     let ssh_config = Arc::new(client::Config {
-        inactivity_timeout: Some(Duration::from_secs(60 * 60)),
+        // The app decides this (settings: 0 = never). A silent link with a
+        // live server is harmless; a dead one is caught by the keepalive
+        // below, so the idle timeout only exists as a configurable safety net.
+        inactivity_timeout: config.inactivity_timeout,
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_max: 3,
         nodelay: true,
@@ -1053,6 +1062,7 @@ mod tests {
             accept_unknown_host_key: false,
             known_hosts_path: None,
             known_hosts_fallback_path: None,
+            inactivity_timeout: None,
         };
         assert_eq!(config.label(), "dev@example.com");
         let debug = format!("{config:?}");

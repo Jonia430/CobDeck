@@ -41,6 +41,7 @@ fn config(temp: &std::path::Path) -> Option<SshConfig> {
         accept_unknown_host_key: true,
         known_hosts_path: Some(known_hosts_path),
         known_hosts_fallback_path: None,
+        inactivity_timeout: None,
     })
 }
 

@@ -33,6 +33,11 @@ pub(super) fn resolve_theme_font(
     (fallback, Some(SharedString::from(name.to_string())))
 }
 
+/// Idle-timeout presets offered by the Settings row, in seconds. `0` is
+/// "never": the 30 s keepalive probe still detects a dead link, so a silent
+/// but healthy connection survives indefinitely.
+const SSH_IDLE_TIMEOUT_PRESETS: [u64; 5] = [0, 30 * 60, 60 * 60, 4 * 60 * 60, 24 * 60 * 60];
+
 impl CobDeckApp {
     /// The terminal style the current theme and settings ask for.
     pub(super) fn terminal_style(&self) -> TerminalStyle {
@@ -179,6 +184,35 @@ impl CobDeckApp {
             }
         }
         cx.notify();
+    }
+
+    /// SSH inactivity timeout from settings. `None` (the stored 0) never
+    /// disconnects an idle session: the keepalive probe still detects a dead
+    /// link within ~90 s, so only a positive value is a user-chosen safety net.
+    pub(super) fn ssh_inactivity_timeout(&self) -> Option<std::time::Duration> {
+        (self.settings.ssh_inactivity_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.settings.ssh_inactivity_timeout_secs))
+    }
+
+    /// The current SSH idle timeout, localized for the Settings row.
+    fn ssh_idle_timeout_label(&self) -> String {
+        match self.settings.ssh_inactivity_timeout_secs {
+            0 => self.tr("never", "永不").to_string(),
+            secs if secs % 3600 == 0 => format!("{} h", secs / 3600),
+            secs if secs % 60 == 0 => format!("{} min", secs / 60),
+            secs => format!("{secs} s"),
+        }
+    }
+
+    /// Walk the preset list; a hand-edited value outside it restarts at "never".
+    fn cycle_ssh_idle_timeout(&mut self) {
+        let current = self.settings.ssh_inactivity_timeout_secs;
+        let index = SSH_IDLE_TIMEOUT_PRESETS
+            .iter()
+            .position(|secs| *secs == current)
+            .unwrap_or(0);
+        self.settings.ssh_inactivity_timeout_secs =
+            SSH_IDLE_TIMEOUT_PRESETS[(index + 1) % SSH_IDLE_TIMEOUT_PRESETS.len()];
     }
 
     pub(super) fn save_settings(&mut self) {
@@ -1045,6 +1079,54 @@ impl CobDeckApp {
                                             }))
                                             .child(self.tr("Restore defaults", "恢复默认")),
                                     ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(320.0))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(field_label_string(&self.theme, self.tr("SSH", "SSH")))
+                            .child(
+                                kit::row(
+                                    div().id("setting-ssh-idle-timeout"),
+                                    &self.theme,
+                                    kit::RowProps::list(),
+                                )
+                                .gap_2()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.cycle_ssh_idle_timeout();
+                                    this.save_settings();
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(24.0))
+                                        .text_xs()
+                                        .text_color(rgba(self.theme.accent))
+                                        .child("↻"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgba(self.theme.text_secondary))
+                                        .child(format!(
+                                            "{}: {}",
+                                            self.tr("idle timeout", "空闲超时"),
+                                            self.ssh_idle_timeout_label()
+                                        )),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_normal()
+                                    .text_xs()
+                                    .text_color(rgba(self.theme.faint))
+                                    .child(self.tr(
+                                        "0 never disconnects a silent connection; the 30 s keepalive probe still detects a dead link.",
+                                        "0 表示连接沉默时也不断开；30 秒一次的保活探测仍会发现死链。",
+                                    )),
                             ),
                     )
                     .child(

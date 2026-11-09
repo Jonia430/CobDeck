@@ -705,6 +705,7 @@ mod tests {
             accept_unknown_host_key: true,
             known_hosts_path: None,
             known_hosts_fallback_path: None,
+            inactivity_timeout: None,
         }
     }
 

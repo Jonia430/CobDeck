@@ -237,6 +237,7 @@ impl CobDeckApp {
             accept_unknown_host_key: self.ssh.trust_new,
             known_hosts_path: None,
             known_hosts_fallback_path: Some(self.known_hosts_fallback.clone()),
+            inactivity_timeout: self.ssh_inactivity_timeout(),
         };
         // `~/.ssh/config` may map the typed alias to a real host, user and
         // port. Resolve on a copy so the saved profile keeps the alias the
