@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cob_agent::{AgentDefinition, normalize_list};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -23,88 +23,6 @@ pub enum Language {
 /// identifier (and its stable `settings.json` keys) available to the settings
 /// layer and to callers that already import `cob_config::Theme`.
 pub use cob_theme::{Theme, ThemeId};
-
-/// The shell prompt theme. `System` leaves the user's own prompt alone; every
-/// other variant selects a bundled Starship preset. The presets are copied
-/// verbatim from Starship's `docs/public/presets/toml` directory.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ShellPrompt {
-    /// Keep the shell's own prompt.
-    #[serde(rename = "system")]
-    System,
-    /// Starship's default layout with Nerd Font symbols.
-    #[serde(rename = "classic")]
-    #[default]
-    StarshipClassic,
-    /// The official `pure-preset` two-line layout.
-    #[serde(rename = "minimal")]
-    StarshipMinimal,
-    #[serde(rename = "pastel")]
-    StarshipPastel,
-    #[serde(rename = "tokyo-night")]
-    StarshipTokyoNight,
-    #[serde(rename = "gruvbox")]
-    StarshipGruvbox,
-    #[serde(rename = "catppuccin")]
-    StarshipCatppuccin,
-    #[serde(rename = "mono")]
-    StarshipMono,
-}
-
-impl ShellPrompt {
-    pub const ALL: [Self; 8] = [
-        Self::System,
-        Self::StarshipClassic,
-        Self::StarshipMinimal,
-        Self::StarshipPastel,
-        Self::StarshipTokyoNight,
-        Self::StarshipGruvbox,
-        Self::StarshipCatppuccin,
-        Self::StarshipMono,
-    ];
-
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::StarshipClassic => "classic",
-            Self::StarshipMinimal => "minimal",
-            Self::StarshipPastel => "pastel",
-            Self::StarshipTokyoNight => "tokyo-night",
-            Self::StarshipGruvbox => "gruvbox",
-            Self::StarshipCatppuccin => "catppuccin",
-            Self::StarshipMono => "mono",
-        }
-    }
-
-    pub fn from_key(key: &str) -> Option<Self> {
-        // Settings written by the first bundled build used the official preset
-        // names; map them onto the variant that now stores that exact preset.
-        match key {
-            "pastel-powerline" => Some(Self::StarshipPastel),
-            "gruvbox-rainbow" => Some(Self::StarshipGruvbox),
-            "catppuccin-powerline" => Some(Self::StarshipCatppuccin),
-            "pure" | "pure-preset" => Some(Self::StarshipMinimal),
-            "nerd-font" | "nerd-font-symbols" | "starship-default" => Some(Self::StarshipClassic),
-            "plain-text" | "plain-text-symbols" | "no-nerd-font" => Some(Self::StarshipMono),
-            // Not exposed in the compact dropdown; keep old settings usable.
-            "bracketed" | "bracketed-segments" | "jetpack" => Some(Self::StarshipClassic),
-            _ => Self::ALL.into_iter().find(|prompt| prompt.key() == key),
-        }
-    }
-}
-
-/// Unknown prompt names keep the default rather than invalidating the whole
-/// settings file.
-fn deserialize_shell_prompt<'de, D>(deserializer: D) -> Result<ShellPrompt, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<String>::deserialize(deserializer)?;
-    Ok(value
-        .as_deref()
-        .and_then(ShellPrompt::from_key)
-        .unwrap_or_default())
-}
 
 impl Language {
     pub fn label(self) -> &'static str {
@@ -452,8 +370,6 @@ pub struct AppSettings {
     pub language: Language,
     #[serde(default)]
     pub theme: ThemeId,
-    #[serde(default, deserialize_with = "deserialize_shell_prompt")]
-    pub shell_prompt: ShellPrompt,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
     #[serde(default)]
@@ -500,8 +416,6 @@ struct AppSettingsRaw {
     language: Language,
     #[serde(default)]
     theme: ThemeId,
-    #[serde(default, deserialize_with = "deserialize_shell_prompt")]
-    shell_prompt: ShellPrompt,
     #[serde(default = "default_font_size")]
     font_size: f32,
     #[serde(default)]
@@ -539,7 +453,6 @@ impl From<AppSettingsRaw> for AppSettings {
         AppSettings {
             language: raw.language,
             theme: raw.theme,
-            shell_prompt: raw.shell_prompt,
             font_size: raw.font_size,
             disabled_agents: raw.disabled_agents,
             agents: raw.agents,
@@ -585,7 +498,6 @@ impl Default for AppSettings {
         Self {
             language: Language::En,
             theme: ThemeId::default(),
-            shell_prompt: ShellPrompt::StarshipClassic,
             font_size: default_font_size(),
             disabled_agents: Vec::new(),
             agents: Vec::new(),
@@ -821,7 +733,6 @@ mod tests {
     fn defaults_are_normalized() {
         let settings = AppSettings::default().normalize();
         assert_eq!(settings.theme, ThemeId::default());
-        assert_eq!(settings.shell_prompt, ShellPrompt::StarshipClassic);
         assert_eq!(settings.font_size, 14.0);
         assert_eq!(settings.sidebar_width, 248.0);
         assert_eq!(settings.editor_width, 580.0);
@@ -872,7 +783,6 @@ mod tests {
         let settings: AppSettings =
             serde_json::from_str(r#"{"language":"zh","font_size":15.0}"#).unwrap();
         assert_eq!(settings.theme, ThemeId::default());
-        assert_eq!(settings.shell_prompt, ShellPrompt::StarshipClassic);
         assert_eq!(settings.sidebar_width, 248.0);
         assert_eq!(settings.editor_width, 580.0);
         assert_eq!(settings.dock_width, 288.0);
@@ -915,41 +825,6 @@ mod tests {
                 "serde and key() disagree for {json}"
             );
         }
-    }
-
-    #[test]
-    fn shell_prompt_roundtrip_and_unknown_fallback() {
-        let settings: AppSettings =
-            serde_json::from_str(r#"{"shell_prompt":"tokyo-night"}"#).unwrap();
-        assert_eq!(settings.shell_prompt, ShellPrompt::StarshipTokyoNight);
-        let json = serde_json::to_string(&settings).unwrap();
-        assert!(json.contains("tokyo-night"));
-
-        let future: AppSettings =
-            serde_json::from_str(r#"{"shell_prompt":"some-future-prompt"}"#).unwrap();
-        assert_eq!(future.shell_prompt, ShellPrompt::StarshipClassic);
-    }
-
-    #[test]
-    fn every_prompt_key_matches_its_serde_name() {
-        for prompt in ShellPrompt::ALL {
-            let json = serde_json::to_string(&prompt).unwrap();
-            assert_eq!(json, format!("\"{}\"", prompt.key()));
-            assert_eq!(ShellPrompt::from_key(prompt.key()), Some(prompt));
-            assert_eq!(serde_json::from_str::<ShellPrompt>(&json).unwrap(), prompt);
-        }
-        assert_eq!(
-            ShellPrompt::from_key("pastel-powerline"),
-            Some(ShellPrompt::StarshipPastel)
-        );
-        assert_eq!(
-            ShellPrompt::from_key("bracketed-segments"),
-            Some(ShellPrompt::StarshipClassic)
-        );
-        assert_eq!(
-            ShellPrompt::from_key("plain-text-symbols"),
-            Some(ShellPrompt::StarshipMono)
-        );
     }
 
     #[test]

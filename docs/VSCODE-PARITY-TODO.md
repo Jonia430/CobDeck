@@ -306,11 +306,11 @@
 - [ ] 新增 `installer/cobdeck.iss` 与 `scripts/installer.ps1`：从 `target\release` 取 `cobdeck.exe`，输出 `CobDeck-Setup-<version>-x64.exe`；
 - [ ] 安装位置与权限：默认按用户安装到 `%LOCALAPPDATA%\Programs\CobDeck`（无需管理员），或提供 per-machine `Program Files` 选项；安装目录保持可写，不能让配置回退失败；
 - [ ] 一键依赖检查：Windows 10 22H2+ / Windows 11 x64；检测系统 DirectX 11、DirectWrite、ICU、`d3dcompiler_47.dll`，缺失时给出明确提示并中止；**当前构建没有 VC++/.NET/WebView2/MinGW 运行库依赖，不需要额外 redistributable**；
-- [ ] 可选依赖：检测 `git.exe`（本地 Git 面板需要，未安装时安装包只提示、不静默捆绑）；SSH 使用内置 russh，不需要 OpenSSH 客户端；Starship/字体已嵌入 exe；
+- [ ] 可选依赖：检测 `git.exe`（本地 Git 面板需要，未安装时安装包只提示、不静默捆绑）；SSH 使用内置 russh，不需要 OpenSSH 客户端；Nerd Font 已嵌入 exe；
 - [ ] 快捷方式与系统集成：开始菜单、桌面快捷方式、卸载入口、`App Paths`、应用图标、版本号；安装/卸载时关闭正在运行的 CobDeck；
 - [ ] 升级与卸载：同一 `AppId` 支持覆盖升级；默认保留 `%APPDATA%\cobdeck` 配置，卸载时提供“删除配置/缓存”可选勾选；
 - [ ] 签名：先签 `cobdeck.exe`，再签安装包；自签名只用于开发，正式分发用 CA 证书；记录 SmartScreen 仍可能提示；
-- [ ] 文档与许可证：安装包内附 `LICENSE`、字体/Starship 第三方许可证，README 增加安装/卸载说明；
+- [ ] 文档与许可证：安装包内附 `LICENSE`、字体第三方许可证，README 增加安装/卸载说明；
 - [ ] 验收：在干净 Windows 10 22H2 和 Windows 11 x64 VM 上执行安装 → 首次启动到主窗口 → 打开本地 shell → 卸载；与「兼容性测试」待办共用测试记录。
 
 ## 2026-11-06 已完成：同 tab 内 pane 拖拽交换

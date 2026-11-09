@@ -80,7 +80,6 @@ if ($Package) {
     $licenses = Join-Path $dist 'LICENSES'
     New-Item -ItemType Directory -Force $licenses | Out-Null
     Copy-Item (Join-Path $root 'apps\desktop\resources\fonts\LICENSE') (Join-Path $licenses 'CaskaydiaMono.txt')
-    Copy-Item (Join-Path $root 'apps\desktop\resources\starship\LICENSE') (Join-Path $licenses 'Starship.txt')
 
     $notices = @'
 CobDeck portable build
@@ -90,8 +89,8 @@ Requirements: Windows 10/11 x64 with a Direct3D 11 capable GPU.
 
 This is a single executable. It does not need an installer, Visual C++
 redistributable, .NET, WebView2, MinGW runtime DLLs, or the Cargo/Windows SDK
-used to build it. Every import is a Windows system DLL; fonts, Starship, icons
-and the GPUI shader bytecode are embedded in the exe.
+used to build it. Every import is a Windows system DLL; fonts, icons and the
+GPUI shader bytecode are embedded in the exe.
 
 Optional integrations:
   - local shell: PowerShell or cmd.exe (already part of Windows)

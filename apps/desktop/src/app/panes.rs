@@ -76,7 +76,6 @@ impl CobDeckApp {
             hunks: self.hunks.is_some(),
             rename: self.rename.is_some(),
             theme_menu: self.theme_menu_open,
-            prompt_menu: self.prompt_menu_open,
             settings: self.show_settings,
             branch_input: self.branch_input.is_some(),
         }
@@ -268,7 +267,6 @@ impl CobDeckApp {
             cols: 100,
             rows: 28,
             label: String::new(),
-            starship: self.starship_launch(),
             agents: Some(resolve_registry(
                 &self.settings.agents,
                 &self.settings.disabled_agents,
@@ -741,7 +739,6 @@ mod tests {
             (|s| s.hunks = true, Hunks),
             (|s| s.rename = true, Rename),
             (|s| s.theme_menu = true, ThemeMenu),
-            (|s| s.prompt_menu = true, PromptMenu),
             (|s| s.settings = true, Settings),
             (|s| s.branch_input = true, BranchInput),
         ]
@@ -763,7 +760,7 @@ mod tests {
         unique.dedup();
         assert_eq!(
             unique.len(),
-            24,
+            23,
             "every modal variant needs exactly one flag and one case"
         );
     }
@@ -914,13 +911,6 @@ mod tests {
                     s.settings = true;
                 },
                 ThemeMenu,
-            ),
-            (
-                |s| {
-                    s.prompt_menu = true;
-                    s.settings = true;
-                },
-                PromptMenu,
             ),
         ];
         for (set, expected) in pairs {

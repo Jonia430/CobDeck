@@ -10,7 +10,6 @@ mod image_cache;
 mod markdown;
 mod platform;
 mod runtime;
-mod starship;
 mod storage;
 mod syntax;
 mod theme;

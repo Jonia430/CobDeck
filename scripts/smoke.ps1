@@ -88,7 +88,6 @@ function New-WorkspaceState([string]$dir, [string]$workspaceRoot) {
     $settings = @{
         language           = 'en'
         theme              = 'cobdeck'
-        shell_prompt       = 'classic'
         font_size          = 14
         window_width       = 1600
         window_height      = 900

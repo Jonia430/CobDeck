@@ -471,9 +471,6 @@ impl Backend for StreamBackend {
 
 pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
     let mut spec = shell::resolve(config.program.as_deref(), &config.args, &config.label);
-    if let Some(starship) = &config.starship {
-        spec = shell::with_starship(spec, starship);
-    }
     spec = shell::with_readline(spec);
     let rows = config.rows.max(1);
     let cols = config.cols.max(2);

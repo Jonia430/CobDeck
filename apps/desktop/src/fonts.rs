@@ -1,11 +1,12 @@
 //! The terminal font.
 //!
-//! Starship's official presets assume a Nerd Font for Powerline separators,
-//! branch icons and OS symbols. Windows does not ship one and Cascadia Mono has
-//! no private-use glyphs, so the regular/bold/italic faces are embedded here
-//! and registered with GPUI's DirectWrite text system at startup. This keeps a
-//! portable executable self-contained and avoids installing a font into
-//! the user's font library.
+//! The embedded faces are a Nerd Font build of Cascadia Mono: they cover the
+//! Powerline separators, branch icons and OS symbols that shells and prompts
+//! (including a system-installed Starship) commonly print. Windows does not
+//! ship a Nerd Font and Cascadia Mono has no private-use glyphs, so the
+//! regular/bold/italic faces are embedded here and registered with GPUI's
+//! DirectWrite text system at startup. This keeps a portable executable
+//! self-contained and avoids installing a font into the user's font library.
 
 use std::borrow::Cow;
 
@@ -13,9 +14,6 @@ use gpui::App;
 
 /// Family name exposed by the embedded Nerd Font faces.
 pub const TERMINAL_FONT_FAMILY: &str = "CaskaydiaMono Nerd Font Mono";
-
-/// The font's SIL Open Font License, unpacked beside the Starship license.
-pub const LICENSE: &str = include_str!("../resources/fonts/LICENSE");
 
 const REGULAR: &[u8] = include_bytes!("../resources/fonts/CaskaydiaMonoNerdFontMono-Regular.ttf");
 const BOLD: &[u8] = include_bytes!("../resources/fonts/CaskaydiaMonoNerdFontMono-Bold.ttf");

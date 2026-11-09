@@ -687,8 +687,6 @@ impl CobDeckApp {
             if key == "escape" {
                 if self.theme_menu_open {
                     self.theme_menu_open = false;
-                } else if self.prompt_menu_open {
-                    self.prompt_menu_open = false;
                 } else if self.custom_agent_form.is_some() {
                     self.custom_agent_form = None;
                 } else {

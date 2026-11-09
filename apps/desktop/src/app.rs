@@ -15,8 +15,8 @@ use cob_agent::{
     validate_definition,
 };
 use cob_config::{
-    AppSettings, AutoSaveMode, ExplorerSortOrder, Language, PostCommitCommand, ShellPrompt,
-    SmartCommitChanges, ThemeId, UntrackedChanges,
+    AppSettings, AutoSaveMode, ExplorerSortOrder, Language, PostCommitCommand, SmartCommitChanges,
+    ThemeId, UntrackedChanges,
 };
 use cob_connections::SavedSession;
 use cob_explorer::{
@@ -84,7 +84,6 @@ use crate::command_history::CommandHistoryStore;
 use crate::fonts::TERMINAL_FONT_FAMILY;
 use crate::markdown;
 use crate::runtime;
-use crate::starship;
 use crate::storage;
 use crate::theme;
 use crate::ui::kit;
@@ -222,7 +221,6 @@ pub(super) enum KeyboardOwner {
     CustomAgentForm,
     StartupRemote,
     ThemeMenu,
-    PromptMenu,
     BranchInput,
     ShortcutRecording,
 }
@@ -266,7 +264,6 @@ pub(super) struct ModalSurfaces {
     pub hunks: bool,
     pub rename: bool,
     pub theme_menu: bool,
-    pub prompt_menu: bool,
     pub settings: bool,
     pub branch_input: bool,
 }
@@ -322,8 +319,6 @@ impl ModalSurfaces {
             Rename
         } else if self.theme_menu {
             ThemeMenu
-        } else if self.prompt_menu {
-            PromptMenu
         } else if self.settings {
             Settings
         } else if self.branch_input {
@@ -1688,7 +1683,6 @@ pub struct CobDeckApp {
     /// settings page shows it so the fallback is not silent.
     theme_font_missing: Option<SharedString>,
     settings_path: PathBuf,
-    starship: Option<starship::Tools>,
     show_settings: bool,
     settings_tab: SettingsTab,
     /// A restore-defaults click waiting for confirmation.
@@ -1697,7 +1691,6 @@ pub struct CobDeckApp {
     /// quit confirmation.
     pending_app_close: bool,
     theme_menu_open: bool,
-    prompt_menu_open: bool,
     /// The theme diagnostics banner is expanded to show per-file errors.
     theme_details_open: bool,
     new_tab_input: Option<Entity<TextField>>,
@@ -1849,15 +1842,6 @@ impl CobDeckApp {
         let theme_snapshot = theme::snapshot();
         let (terminal_font, theme_font_missing) =
             self::settings::resolve_theme_font(&theme_snapshot, cx);
-        // Starship is injected into local PTYs only.
-        let starship = if remote.is_none() {
-            starship::install(&state_path)
-        } else {
-            None
-        };
-        if let Some(tools) = &starship {
-            tools.set_theme(settings.shell_prompt);
-        }
 
         // The reveal eye's tooltip is localised, but the field is created
         // before the app exists; `sync_ssh_secret_tooltip` fills it in below
@@ -2103,13 +2087,11 @@ impl CobDeckApp {
             terminal_font,
             theme_font_missing,
             settings_path,
-            starship,
             show_settings: false,
             settings_tab: SettingsTab::General,
             pending_settings_reset: None,
             pending_app_close: false,
             theme_menu_open: false,
-            prompt_menu_open: false,
             theme_details_open: false,
             new_tab_input: None,
             recording_shortcut: None,

@@ -1,4 +1,4 @@
-//! Settings: persistence, theme and prompt, toggles, and the settings modal.
+//! Settings: persistence, theme, toggles, and the settings modal.
 //!
 //! Child module of `app`. Methods were moved out of `app.rs` mechanically and
 //! still take `CobDeckApp`; they share the state defined in the parent module.
@@ -360,7 +360,6 @@ impl CobDeckApp {
         self.show_settings = true;
         self.settings_tab = SettingsTab::General;
         self.theme_menu_open = false;
-        self.prompt_menu_open = false;
         self.refresh_themes(cx);
     }
 
@@ -379,7 +378,6 @@ impl CobDeckApp {
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.show_settings = false;
         self.theme_menu_open = false;
-        self.prompt_menu_open = false;
         cx.notify();
     }
 
@@ -413,52 +411,6 @@ impl CobDeckApp {
             self.apply_terminal_style(cx);
         }
         cx.notify();
-    }
-
-    pub(super) fn select_shell_prompt(&mut self, value: ShellPrompt, cx: &mut Context<Self>) {
-        self.settings.shell_prompt = value;
-        self.prompt_menu_open = false;
-        if let Some(tools) = &self.starship {
-            tools.set_theme(value);
-        }
-        // This also applies to `System`: the running prompt function checks the
-        // disable marker and delegates to the original prompt on this redraw.
-        self.refresh_shell_prompt(cx);
-        self.save_settings();
-        cx.notify();
-    }
-
-    /// A shell prompt is redrawn only when the shell prints its next prompt.
-    /// Sending one empty line is the safe way to make the change visible in
-    /// the active local terminal without restarting it.
-    pub(super) fn refresh_shell_prompt(&mut self, cx: &mut Context<Self>) {
-        let Some((_, pane_id)) = self.active_ids() else {
-            return;
-        };
-        let Some(pane) = self.panes.get(&pane_id) else {
-            return;
-        };
-        if pane.kind != SessionKind::Local {
-            return;
-        }
-        pane.session.write(b"\r");
-        pane.view.update(cx, |_, cx| cx.notify());
-    }
-
-    pub(super) fn starship_launch(&self) -> Option<cob_session::StarshipLaunch> {
-        // Keep the integration attached even in System mode: the marker file
-        // makes the running prompt delegate to the original prompt, and lets a
-        // System shell switch back to Starship later without being restarted.
-        self.starship.as_ref().map(|tools| tools.launch())
-    }
-
-    pub(super) fn prompt_label(&self, value: ShellPrompt) -> String {
-        if value == ShellPrompt::System {
-            return self.tr("System default", "系统默认");
-        }
-        starship::preset(value)
-            .map(|preset| self.tr(preset.label_en, preset.label_zh))
-            .unwrap_or_else(|| self.tr("Starship", "Starship"))
     }
 
     /// One row of the theme dropdown. Shared by the built-in and user groups so
@@ -531,7 +483,6 @@ impl CobDeckApp {
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 this.settings_tab = value;
                 this.theme_menu_open = false;
-                this.prompt_menu_open = false;
                 if value == SettingsTab::Agents {
                     // Pick up agents installed since launch when the tab is
                     // opened; the Refresh button forces it again.
@@ -546,9 +497,6 @@ impl CobDeckApp {
             SettingsTab::General => {
                 let language = self.settings.language;
                 let font_size = self.settings.font_size;
-                let shell_prompt = self.settings.shell_prompt;
-                let prompt_open = self.prompt_menu_open;
-                let starship_ready = self.starship.is_some();
                 let current_accent = self.theme.accent;
                 let current_name = self.theme.data.name.clone();
                 let (theme_errors, theme_warnings) = theme::diagnostics();
@@ -584,45 +532,6 @@ impl CobDeckApp {
                 let diagnostics_copy = diagnostics.join("\n");
                 let themes_dir = theme::directory();
                 let menu_open = self.theme_menu_open;
-
-                let mut prompt_options = Vec::new();
-                for value in ShellPrompt::ALL {
-                    let selected = value == shell_prompt;
-                    prompt_options.push(
-                        kit::row(
-                            div().id(SharedString::from(format!("prompt-option-{}", value.key()))),
-                            &self.theme,
-                            kit::RowProps::list(),
-                        )
-                        .rounded(px(self.theme.metrics().radius_sm))
-                        .gap_2()
-                        .when(selected, |this| this.bg(rgba(self.theme.accent_bg)))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            cx.stop_propagation();
-                            this.select_shell_prompt(value, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_sm()
-                                .text_color(rgba(if selected {
-                                    self.theme.accent
-                                } else {
-                                    self.theme.text
-                                }))
-                                .child(self.prompt_label(value)),
-                        )
-                        .when(selected, |this| {
-                            this.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgba(self.theme.accent))
-                                    .child("✓"),
-                            )
-                        })
-                        .into_any_element(),
-                    );
-                }
 
                 let mut options = Vec::new();
                 // Built-in themes and user `themes/*.toml` files are shown in
@@ -729,7 +638,6 @@ impl CobDeckApp {
                                                 |this, _event, _window, cx| {
                                                     this.theme_menu_open =
                                                         !this.theme_menu_open;
-                                                    this.prompt_menu_open = false;
                                                     cx.notify();
                                                 },
                                             ))
@@ -934,86 +842,6 @@ impl CobDeckApp {
                                         }),
                                 )
                             }),
-                    )
-                    .child(
-                        div()
-                            .w(px(320.0))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(field_label_string(&self.theme, self.tr("SHELL THEME", "Shell 主题")))
-                            .child(
-                                div()
-                                    .relative()
-                                    .w_full()
-                                    .child(
-                                        kit::field_trigger(
-                                            div().id("prompt-select").w_full(),
-                                            &self.theme,
-                                            prompt_open,
-                                        )
-                                            .on_click(cx.listener(
-                                                |this, _event, _window, cx| {
-                                                    this.prompt_menu_open =
-                                                        !this.prompt_menu_open;
-                                                    this.theme_menu_open = false;
-                                                    cx.notify();
-                                                },
-                                            ))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .text_sm()
-                                                    .text_color(rgba(self.theme.text))
-                                                    .child(self.prompt_label(shell_prompt)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgba(self.theme.muted))
-                                                    .child(if prompt_open { "▴" } else { "▾" }),
-                                            ),
-                                    )
-                                    .when(prompt_open, |this| {
-                                        let menu = kit::menu_surface(&self.theme)
-                                            .id("prompt-menu")
-                                            .absolute()
-                                            .top(px(36.0))
-                                            .left_0()
-                                            .w_full()
-                                            .max_h(px(300.0))
-                                            .overflow_y_scroll()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_0p5()
-                                            .children(prompt_options);
-                                        this.child(deferred(crate::ui::motion::fade_in(
-                                            menu,
-                                            "prompt-menu-enter",
-                                            self.enter_animation(),
-                                        )))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgba(if starship_ready {
-                                        self.theme.faint
-                                    } else {
-                                        self.theme.danger
-                                    }))
-                                    .child(if starship_ready {
-                                        self.tr(
-                                            "Starship 1.27.0 · official presets · bundled Nerd Font · refreshes the current local terminal",
-                                            "Starship 1.27.0 · 官方预设 · 内置 Nerd Font · 切换后立即刷新当前本地终端",
-                                        )
-                                    } else {
-                                        self.tr(
-                                            "Starship is unavailable; using the system prompt.",
-                                            "Starship 组件不可用，当前回退系统提示符。",
-                                        )
-                                    }),
-                            ),
                     )
                     .child(
                         div()
