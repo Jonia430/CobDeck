@@ -22,3 +22,7 @@ info = "#99ffe4"
 
 [terminal]
 ansi = ["#363636", "#ff8080", "#99ffe4", "#ffd7a8", "#a0b8ff", "#ffa0d0", "#99ffe4", "#cacaca", "#6e6e6e", "#ffa6a6", "#b8ffec", "#ffe3c2", "#bdcdff", "#ffbdde", "#b8ffec", "#ffffff"]
+
+[material]
+# The near-black palette keeps more body than the other dark themes.
+window_alpha = 0.80

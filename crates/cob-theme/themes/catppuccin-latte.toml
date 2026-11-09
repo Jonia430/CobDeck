@@ -22,3 +22,7 @@ info = "#1e66f5"
 
 [terminal]
 ansi = ["#393b4f", "#d20f39", "#40a02b", "#df8e1d", "#1e66f5", "#8839ef", "#179299", "#85889a", "#8d90a1", "#aa2247", "#44883e", "#b37b34", "#2c5fcb", "#7640c7", "#277e8b", "#4c4f69"]
+
+[material]
+# A light theme needs more body so the blurred wallpaper cannot wash it out.
+window_alpha = 0.86

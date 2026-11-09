@@ -1,6 +1,6 @@
 # 主题系统设计与待办
 
-更新于 2026-11-09（P9 窗口材质完成：`[material]` + 毛玻璃开关 + Dusk；Proof / Ink / Dusk 为纯数据内置主题；P6-3 滚动按产品决定不做，剩余仅人工验收）。目标：把**显示层**从**内核**里彻底剥离，让主题成为可外部编辑、可热加载的显示数据；让同类组件只有一份交互实现；改主题/改外观只改显示效果，不改终端/会话/行模型/文件/Git 的任何行为。
+更新于 2026-11-09（P9 窗口材质完成：`[material]` + 毛玻璃开关，全部内置主题均已声明；Proof / Ink / Dusk 为纯数据内置主题；P6-3 滚动按产品决定不做，剩余仅人工验收）。目标：把**显示层**从**内核**里彻底剥离，让主题成为可外部编辑、可热加载的显示数据；让同类组件只有一份交互实现；改主题/改外观只改显示效果，不改终端/会话/行模型/文件/Git 的任何行为。
 
 相关：[ARCHITECTURE.md](ARCHITECTURE.md)（会话数据流与 `SetPalette` 契约）、[CODE-REVIEW-2026-11-01.md](CODE-REVIEW-2026-11-01.md)（P0-17 主题调色板到不了终端单元格的修复记录）。
 
@@ -42,7 +42,7 @@
 - **内核侧**：`FrameCell` 直接携带解析后的 `Rgb`（[frame.rs](../crates/cob-term/src/frame.rs:31)），颜色在 `Terminal::frame()` 里按当前 `Palette` 解析进 cell（[terminal.rs](../crates/cob-term/src/terminal.rs:302)）。UI 只画快照，不重涂单元格。
 - **入口唯一**：主题切换走 `SessionHandle::set_palette` → `Command::SetPalette` → actor 重解析并重发帧（[actor.rs](../crates/cob-session/src/actor.rs:185)、[terminal.rs](../crates/cob-term/src/terminal.rs:124)）。只动颜色，不动字节/网格。
 - **UI 单入口**：`apps/desktop/src` 内 801 处 `theme::*` 调用，`theme.rs` 之外 **0 处** `rgb(0x…)` 颜色字面量，所有颜色经 `rgba(hex)` 进 GPUI。
-- **已有 12 个内置主题** + 对比度/终端可读性单测（[cob-theme/src/lib.rs:609](../crates/cob-theme/src/lib.rs)）。2026-11-08 按产品决定移除 Nord、Solarized Dark/Light、Gruvbox Dark/Light（观感不佳）；2026-11-09 增加纯数据的 Proof / Ink，以及带 `[material]` 的 Dusk。
+- **已有 12 个内置主题** + 对比度/终端可读性单测（[cob-theme/src/lib.rs:609](../crates/cob-theme/src/lib.rs)）。2026-11-08 按产品决定移除 Nord、Solarized Dark/Light、Gruvbox Dark/Light（观感不佳）；2026-11-09 增加纯数据的 Proof / Ink，以及带 `[material]` 的 Dusk；同日晚些时候其余 11 个内置主题也补上了 `[material]`，毛玻璃开关对所有内置主题生效。
 
 ### 2.2 缺口（本方案要解决）
 
@@ -159,7 +159,7 @@ invalid = "#ff6b81"            # 省略取 semantic.danger
 window_alpha = 0.78            # 0.2–1.0；只影响 chrome，编辑器/终端保持不透明
 ```
 
-`material` 是**主题声明**，不是主题能单独实现的效果：颜色仍然只有 `#rrggbb`，alpha 只在这一段里；应用还要有支持的平台（Windows/macOS）并且设置里的 **毛玻璃窗口** 开关为开。
+`material` 是**主题声明**，不是主题能单独实现的效果：颜色仍然只有 `#rrggbb`，alpha 只在这一段里；应用还要有支持的平台（Windows/macOS）并且设置里的 **毛玻璃窗口** 开关为开。所有内置主题都声明了该段；省略它的用户主题保持实心，`extends` 会继承父主题的 `[material]`。
 
 `syntax` 的每个 token 都**必有一个解析后的颜色**：省略的 token 由调色板派生（见上表），解析层不保留 `None`。这样 Markdown 预览与 diff 文本永远有颜色可画，用户只想改一个 token 时也只写那一行。
 
@@ -294,7 +294,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 ## 6. 设置与交互
 
 - **Settings → General → 主题**：列表分“内置 / 用户”，卡片显示名称、明暗、主要 swatch；当前主题打勾；悬停可预览（P2 后快照可临时替换）。
-- **毛玻璃窗口**开关：默认开，只对声明了 `[material]` 的主题生效；关闭后所有主题强制实心（性能/可读性逃生口，尤其 Win10）。窗口外观由 `render` 里的 `sync_window_material` 按状态推送，切换不需要重启。
+- **毛玻璃窗口**开关：默认开，对声明了 `[material]` 的主题生效（全部内置主题都声明；省略该段的用户主题保持实心）；关闭后所有主题强制实心（性能/可读性逃生口，尤其 Win10）。窗口外观由 `render` 里的 `sync_window_material` 按状态推送，切换不需要重启。
 - 设置页只保留一个入口：
   - **Open themes folder**：用系统文件管理器打开 `<state dir>/themes/`（无目录则先创建）。Windows 上在独立 OLE 线程里调用 `ShellExecuteExW`，绝不在 GPUI UI 线程同步调用——该调用会抽取调用线程的消息队列，在 UI 线程上会重入事件循环并撞上 “RefCell already borrowed” 崩溃（2026-11-09 修复）。
 - 错误展示：设置页主题区顶部 banner，列出“文件名: 行: 原因”，最多 5 条 + “还有 N 条”。
@@ -416,7 +416,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 ### P9 窗口材质（2026-11-09）
 
 - [x] `[material]`（`window_alpha`，0.2–1.0）+ `docs/theme.schema.json`；解析时钳制，单测 `material_is_optional_and_clamped` 覆盖“缺段 / 空段 / 调值 / 越界”。
-- [x] 内置示例 **Dusk**（`crates/cob-theme/themes/dusk.toml`，`window_alpha = 0.68`）：不需要先装用户主题，Settings → Theme → Dusk 就能验证开关。
+- [x] 内置示例 **Dusk**（`crates/cob-theme/themes/dusk.toml`，`window_alpha = 0.68`）：不需要先装用户主题，Settings → Theme → Dusk 就能验证开关。同日补：其余 11 个内置主题也都声明了 `[material]`（深色 0.74–0.80、浅色 0.86–0.88），单测 `every_builtin_theme_supports_the_frosted_window` 防止再次漏掉。
 - [x] `AppSettings.window_material`（默认开）+ Settings → General 主题区的 **毛玻璃窗口** 开关；关闭后所有主题强制实心。
 - [x] Windows 走 GPUI 的 `WindowBackgroundAppearance::Blurred`（内部 `ACCENT_ENABLE_ACRYLICBLURBEHIND`），macOS 走 `NSVisualEffectView`；窗口外观只在 `render` 的 `sync_window_material` 里按状态推送，切换不重启。
 - [x] 只有 chrome（titlebar / sidebar / dock / rail / statusbar / 工作区 tab 条）半透明；终端和编辑器保持不透明，正文对比度不依赖壁纸。根视图在材质启用时透明，材质关闭时仍是不透明 `bg`。
@@ -528,7 +528,7 @@ bg = "#1a1b26"
 | `[metrics]` | `radius_sm`、`radius_md`、`border_width`、`terminal_padding`、`scrollbar_width` | 可选，有取值域；`terminal_padding` 会改变列/行数 |
 | `[motion]` | `enabled`、`duration_ms`（0–2000）、`easing` | 可选；easing 为 `linear`/`ease-in`/`ease-out`/`ease-in-out`/`spring` |
 | `[syntax]` | `keyword`、`string`、`comment`、`number`、`function`、`type`、`constant`、`invalid` | 可选，用于 Markdown 代码块与 diff 文本 |
-| `[material]` | `window_alpha`（0.2–1.0） | 可选；请求半透明窗口。省略 = 实心。只影响 chrome，编辑器/终端保持不透明 |
+| `[material]` | `window_alpha`（0.2–1.0） | 可选；请求半透明窗口。省略 = 实心（所有内置主题都已声明）。只影响 chrome，编辑器/终端保持不透明 |
 
 颜色只接受 `#rrggbb`，**不接受 alpha**：透明度由渲染层决定（遮罩 80%、浮动面板 95%）。唯一的例外是 `[material].window_alpha`：那是窗口材质的声明，不是颜色。未知 key 不会中断加载，但会在设置页显示警告。
 

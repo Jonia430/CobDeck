@@ -48,3 +48,7 @@ scrollbar_width = 8.0
 enabled = true
 duration_ms = 120
 easing = "ease-out"
+
+[material]
+# Frosted chrome over the system backdrop; the terminal and editor stay opaque.
+window_alpha = 0.78

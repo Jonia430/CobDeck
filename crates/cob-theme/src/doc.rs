@@ -1319,8 +1319,9 @@ border = "#1f2733"
 text = "#d7dde7"
 muted = "#8a94a6"
 "##;
-        let solid =
-            parse_and_resolve(&ThemeId::user("glass"), base, "glass.toml").unwrap().0;
+        let solid = parse_and_resolve(&ThemeId::user("glass"), base, "glass.toml")
+            .unwrap()
+            .0;
         assert_eq!(solid.material, None);
 
         let section = format!("{base}\n[material]\n");
@@ -1336,7 +1337,10 @@ muted = "#8a94a6"
         let value = parse_and_resolve(&ThemeId::user("glass"), &tuned, "glass.toml")
             .unwrap()
             .0;
-        assert_eq!(value.material.map(|material| material.window_alpha), Some(0.62));
+        assert_eq!(
+            value.material.map(|material| material.window_alpha),
+            Some(0.62)
+        );
 
         let clamped = format!("{base}\n[material]\nwindow_alpha = 0.0\n");
         let floor = parse_and_resolve(&ThemeId::user("glass"), &clamped, "glass.toml")
@@ -1346,6 +1350,24 @@ muted = "#8a94a6"
             floor.material.map(|material| material.window_alpha),
             Some(Material::MIN_WINDOW_ALPHA)
         );
+    }
+
+    /// The Frosted window switch is a per-machine setting, so the theme only
+    /// has to opt in. Every built-in must do that: otherwise the toggle looks
+    /// broken for every theme except the one that declared the section.
+    #[test]
+    fn every_builtin_theme_supports_the_frosted_window() {
+        for theme in builtins().themes {
+            let Some(material) = theme.material else {
+                panic!("{} does not declare [material]", theme.id);
+            };
+            assert!(
+                (Material::MIN_WINDOW_ALPHA..=1.0).contains(&material.window_alpha),
+                "{} window_alpha {} is out of range",
+                theme.id,
+                material.window_alpha
+            );
+        }
     }
 
     #[test]

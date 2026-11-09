@@ -236,7 +236,7 @@
     },
     "material": {
       "type": "object",
-      "description": "Opt into a translucent window over the system backdrop (Windows Acrylic, macOS vibrancy). Omitting the section keeps the window solid. The app's Window material setting can still force every theme solid.",
+      "description": "Opt into a translucent window over the system backdrop (Windows Acrylic, macOS vibrancy). Every built-in theme declares this section; a user theme that omits it keeps the window solid. The app's Window material setting can still force every theme solid.",
       "properties": {
         "window_alpha": {
           "type": "number",

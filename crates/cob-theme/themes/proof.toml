@@ -53,3 +53,7 @@ scrollbar_width = 8.0
 enabled = true
 duration_ms = 120
 easing = "ease-out"
+
+[material]
+# Paper keeps its body: the blurred wallpaper only warms the edges.
+window_alpha = 0.88

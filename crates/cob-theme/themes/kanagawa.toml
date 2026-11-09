@@ -22,3 +22,7 @@ info = "#7fb4ca"
 
 [terminal]
 ansi = ["#363536", "#e46876", "#98bb6c", "#e6c384", "#7e9cd8", "#957fb8", "#7fb4ca", "#b0ad97", "#52514e", "#e2898a", "#acc383", "#e3c994", "#9aaecf", "#aa99b9", "#9bbfc5", "#dcd7ba"]
+
+[material]
+# Frosted chrome over the system backdrop; the terminal and editor stay opaque.
+window_alpha = 0.74

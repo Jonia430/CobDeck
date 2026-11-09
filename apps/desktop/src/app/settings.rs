@@ -756,8 +756,8 @@ impl CobDeckApp {
                                             .text_xs()
                                             .text_color(rgba(self.theme.faint))
                                             .child(self.tr(
-                                                "Themes that ask for [material] tint over the system backdrop. Off keeps every theme solid.",
-                                                "声明了 [material] 的主题会透出系统背景；关闭后所有主题都保持实心。",
+                                                "The chrome tints over the system backdrop when the theme declares [material] (all built-in themes do). Off keeps every theme solid.",
+                                                "主题声明 [material] 时，窗口外壳会透出系统背景（所有内置主题都已声明）；关闭后所有主题保持实心。",
                                             )),
                                     ),
                             )
