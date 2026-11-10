@@ -1809,9 +1809,10 @@ pub struct CobDeckApp {
     /// process: a threshold that was missed once should not be re-tested by
     /// re-enabling animation every 300 frames.
     motion_degraded: bool,
-    /// Cached line index for the active plain-text file, keyed by path and
-    /// buffer version, so resizing the window does not re-scan the buffer.
-    editor_lines_cache: RefCell<Option<(String, u64, Rc<EditorLineIndex>)>>,
+    /// Cached line index of the last buffer painted, keyed by path. The index
+    /// carries the `(tab, revision)` it was built for, so a repaint compares two
+    /// integers instead of re-scanning the buffer to decide whether to reuse it.
+    editor_lines_cache: RefCell<Option<(String, Rc<EditorLineIndex>)>>,
     /// Monotonic ticket for a user-requested editor open. An async load that
     /// completes after a newer request must not steal the active tab or
     /// revive a tab the user closed.
@@ -3383,7 +3384,7 @@ fn replace_editor_text(
     file.cursor = start + text.len();
     file.selection_anchor = None;
     file.error = None;
-    file.version = file.version.wrapping_add(1);
+    file.touch();
     file.tab_preview = false;
     // A composition that commits nothing (cancelled candidate, empty result)
     // must not leave its start snapshot behind: Ctrl+Z would appear to do
@@ -3419,7 +3420,7 @@ fn undo_edit(file: &mut OpenFile) {
     file.cursor = editor_floor_char_boundary(&file.text, cursor);
     file.selection_anchor = None;
     file.error = None;
-    file.version = file.version.wrapping_add(1);
+    file.touch();
 }
 
 fn redo_edit(file: &mut OpenFile) {
@@ -3431,7 +3432,7 @@ fn redo_edit(file: &mut OpenFile) {
     file.cursor = editor_floor_char_boundary(&file.text, cursor);
     file.selection_anchor = None;
     file.error = None;
-    file.version = file.version.wrapping_add(1);
+    file.touch();
 }
 
 /// Convert a zero-based line and character column into a byte offset, clamping
@@ -4246,6 +4247,7 @@ mod tests {
             encoding: TextEncoding::Utf8,
             text: text.to_string(),
             original: text.to_string(),
+            dirty: false,
             etag: String::new(),
             mtime: 0,
             size: text.len() as u64,

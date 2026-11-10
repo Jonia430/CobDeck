@@ -40,10 +40,14 @@ pub(super) struct EditorLineIndex {
     text_len: usize,
     /// Logical lines beyond the render cap; zero unless the buffer was cut.
     hidden_lines: usize,
+    /// `OpenFile::id` and `OpenFile::version` of the buffer the ranges belong
+    /// to; see [`Self::fits`].
+    tab: u64,
+    version: u64,
 }
 
 impl EditorLineIndex {
-    fn new(text: &str, max_lines: usize) -> Self {
+    fn new(text: &str, tab: u64, version: u64, max_lines: usize) -> Self {
         let mut ranges = Vec::new();
         let mut max_columns = 0;
         let mut columns = 0;
@@ -75,6 +79,8 @@ impl EditorLineIndex {
             ranges,
             max_columns: max_columns.min(EDITOR_MAX_LINE_COLUMNS),
             text_len: text.len(),
+            tab,
+            version,
         }
     }
 
@@ -82,25 +88,19 @@ impl EditorLineIndex {
         self.ranges.len()
     }
 
-    /// Ranges stay valid only for the text they were built from. Edits bump
-    /// `OpenFile::version`, but a reload replaces the whole file and resets the
-    /// version to 0, so a cached index can outlive its buffer. Requiring the
-    /// original byte length keeps slicing in bounds and refuses a shrunk or
-    /// grown buffer.
+    /// Ranges stay valid only for the exact buffer they were built from.
     ///
-    /// A same-length reload is still a different buffer: a byte offset that
-    /// fell before a multi-byte character can now point into the middle of one,
-    /// and `&text[range]` panics. Every boundary is therefore checked against
-    /// the candidate text, and each line must still end at `\n` (or the end of
-    /// the buffer), which is the invariant `new` establishes.
-    fn fits(&self, text: &str) -> bool {
-        self.text_len == text.len()
-            && self.ranges.iter().all(|range| {
-                range.start <= range.end
-                    && text.is_char_boundary(range.start)
-                    && text.is_char_boundary(range.end)
-                    && (range.end == text.len() || text.as_bytes()[range.end] == b'\n')
-            })
+    /// `tab` and `version` identify that buffer: the id is unique per
+    /// `OpenFile` (so reopening a path cannot reuse the old index, even at
+    /// version 0) and every mutation goes through `OpenFile::touch`, which bumps
+    /// the version. That makes this an O(1) test; it used to walk every line and
+    /// check the boundaries on each repaint.
+    ///
+    /// The byte length is kept as a cheap smoke check: a mutation path that ever
+    /// skipped `touch` would still have to change the size to slice out of
+    /// bounds, and any resize rebuilds instead.
+    fn fits(&self, tab: u64, version: u64, text: &str) -> bool {
+        self.tab == tab && self.version == version && self.text_len == text.len()
     }
 
     /// Byte range of line `index`, past the end when the buffer is shorter.
@@ -240,15 +240,62 @@ pub(super) fn replace_open_file_from_content(
     content: FileContent,
     preserve_cursor: bool,
 ) {
-    let version = editor.version.wrapping_add(1);
+    let version = editor.version;
     let cursor = editor.cursor;
     let preview = editor.tab_preview;
     *editor = OpenFile::from_content(content);
-    editor.version = version;
+    editor.adopt_revision_of(version);
     if preserve_cursor {
         editor.cursor = editor_floor_char_boundary(&editor.text, cursor);
         editor.tab_preview = preview;
     }
+}
+
+/// Insert `text` at the caret (Enter and Tab without a selection).
+///
+/// The four inline edits below and [`replace_editor_text`] are the only writers
+/// of `OpenFile::text` outside a reload; each takes an undo snapshot and then
+/// calls [`OpenFile::touch`], which owns the content revision and the dirty
+/// flag.
+pub(super) fn insert_at_caret(file: &mut OpenFile, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    push_undo(file);
+    file.text.insert_str(file.cursor, text);
+    file.cursor += text.len();
+    file.selection_anchor = None;
+    file.error = None;
+    file.touch();
+    file.tab_preview = false;
+}
+
+/// Backspace without a selection: remove the character before the caret.
+pub(super) fn remove_before_caret(file: &mut OpenFile) {
+    let Some((index, _)) = file.text[..file.cursor].char_indices().next_back() else {
+        return;
+    };
+    push_undo(file);
+    file.text.remove(index);
+    file.cursor = index;
+    file.selection_anchor = None;
+    file.error = None;
+    file.touch();
+    file.tab_preview = false;
+}
+
+/// Delete without a selection: remove the character after the caret.
+pub(super) fn remove_after_caret(file: &mut OpenFile) {
+    let Some(ch) = file.text[file.cursor..].chars().next() else {
+        return;
+    };
+    let end = file.cursor + ch.len_utf8();
+    push_undo(file);
+    file.text.replace_range(file.cursor..end, "");
+    file.selection_anchor = None;
+    file.error = None;
+    file.touch();
+    file.tab_preview = false;
 }
 
 impl CobDeckApp {
@@ -550,7 +597,7 @@ impl CobDeckApp {
                 }
                 file.size = written.size;
                 file.etag = written.etag;
-                file.original = saved_text.to_string();
+                file.set_original(saved_text.to_string());
                 file.error = None;
                 file.conflict = None;
                 file.external_change = None;
@@ -735,21 +782,27 @@ impl CobDeckApp {
     /// Line ranges for `file`, rebuilt only when the buffer changes.
     ///
     /// The editor and the diff's working-tree column both address lines by
-    /// index, so they share one index per (path, version).
+    /// index, so they share one index. The index carries the `(tab, version)`
+    /// it was built for, so a lookup costs two integer compares instead of a
+    /// scan over every line.
     fn editor_line_index(&self, file: &OpenFile) -> Rc<EditorLineIndex> {
         let cached = {
             let cache = self.editor_lines_cache.borrow();
-            cache.as_ref().and_then(|(path, version, lines)| {
-                (path == &file.path && *version == file.version && lines.fits(&file.text))
+            cache.as_ref().and_then(|(path, lines)| {
+                (path == &file.path && lines.fits(file.id, file.version, &file.text))
                     .then(|| lines.clone())
             })
         };
         match cached {
             Some(lines) => lines,
             None => {
-                let lines = Rc::new(EditorLineIndex::new(&file.text, EDITOR_MAX_LINES));
-                *self.editor_lines_cache.borrow_mut() =
-                    Some((file.path.clone(), file.version, lines.clone()));
+                let lines = Rc::new(EditorLineIndex::new(
+                    &file.text,
+                    file.id,
+                    file.version,
+                    EDITOR_MAX_LINES,
+                ));
+                *self.editor_lines_cache.borrow_mut() = Some((file.path.clone(), lines.clone()));
                 lines
             }
         }
@@ -1091,52 +1144,31 @@ impl CobDeckApp {
             "backspace" => {
                 if let Some(range) = file.selection_range() {
                     replace_editor_text(file, range, "", true);
-                } else if let Some((index, _)) = file.text[..file.cursor].char_indices().next_back()
-                {
-                    push_undo(file);
-                    file.text.remove(index);
-                    file.cursor = index;
-                    file.selection_anchor = None;
-                    file.version = file.version.wrapping_add(1);
-                    file.tab_preview = false;
+                } else {
+                    remove_before_caret(file);
                 }
             }
             "delete" => {
                 if let Some(range) = file.selection_range() {
                     replace_editor_text(file, range, "", true);
-                } else if let Some(ch) = file.text[file.cursor..].chars().next() {
-                    let end = file.cursor + ch.len_utf8();
-                    push_undo(file);
-                    file.text.replace_range(file.cursor..end, "");
-                    file.selection_anchor = None;
-                    file.version = file.version.wrapping_add(1);
-                    file.tab_preview = false;
+                } else {
+                    remove_after_caret(file);
                 }
             }
             "enter" => {
                 if let Some(range) = file.selection_range() {
                     replace_editor_text(file, range, "\n", true);
                 } else {
-                    push_undo(file);
                     // The buffer is always LF; `write_file_encoded` restores the
                     // file's CRLF/CR when saving.
-                    file.text.insert(file.cursor, '\n');
-                    file.cursor += 1;
-                    file.selection_anchor = None;
-                    file.version = file.version.wrapping_add(1);
-                    file.tab_preview = false;
+                    insert_at_caret(file, "\n");
                 }
             }
             "tab" => {
                 if let Some(range) = file.selection_range() {
                     replace_editor_text(file, range, "  ", true);
                 } else {
-                    push_undo(file);
-                    file.text.insert_str(file.cursor, "  ");
-                    file.cursor += 2;
-                    file.selection_anchor = None;
-                    file.version = file.version.wrapping_add(1);
-                    file.tab_preview = false;
+                    insert_at_caret(file, "  ");
                 }
             }
             _ => return,
@@ -2466,8 +2498,9 @@ impl CobDeckApp {
             Ok(content) => {
                 // A conflict reload replaces the buffer in place, so keep the
                 // monotonic version the line-index cache keys on.
+                let previous = self.editors[index].version;
                 let mut reloaded = Self::reloaded_open_file(content, remote, None, false);
-                reloaded.version = self.editors[index].version.wrapping_add(1);
+                reloaded.adopt_revision_of(previous);
                 self.editors[index] = reloaded;
                 self.refresh_diff_models(cx);
             }
@@ -2544,10 +2577,16 @@ mod tests {
     use super::diff::{diff_hunk_flat_index, diff_list_rows, diff_working_line};
     use super::*;
 
+    /// Build an index for `text` as tab 1, revision 1. The tests below are
+    /// about line splitting; cache identity has its own test.
+    fn index_of(text: &str, max_lines: usize) -> EditorLineIndex {
+        EditorLineIndex::new(text, 1, 1, max_lines)
+    }
+
     #[test]
     fn editor_line_index_matches_split_semantics() {
         let text = "one\ntwo\n\nfour";
-        let index = EditorLineIndex::new(text, 100);
+        let index = index_of(text, 100);
         let lines: Vec<&str> = index
             .ranges
             .iter()
@@ -2557,12 +2596,12 @@ mod tests {
         assert_eq!(index.max_columns, 4);
 
         let trailing = "one\n";
-        let index = EditorLineIndex::new(trailing, 100);
+        let index = index_of(trailing, 100);
         assert_eq!(index.len(), 2);
         assert_eq!(&trailing[index.ranges[1].clone()], "");
 
         let capped = "a\nb\nc\n";
-        let index = EditorLineIndex::new(capped, 2);
+        let index = index_of(capped, 2);
         assert_eq!(index.len(), 2);
         assert_eq!(&capped[index.ranges[1].clone()], "b");
     }
@@ -2573,7 +2612,7 @@ mod tests {
         // painted slice. It now slices a cached index, which must address the
         // same lines `str::split` produced: one trailing newline is not a line.
         for text in ["", "a", "a\n", "a\nb", "a\nb\n", "a\n\n", "\n", "a\nb\nc\n"] {
-            let index = EditorLineIndex::new(text, 100);
+            let index = index_of(text, 100);
             let expected: Vec<&str> = if text.is_empty() {
                 Vec::new()
             } else {
@@ -2634,17 +2673,15 @@ mod tests {
     }
 
     #[test]
-    fn editor_line_index_rejects_a_shorter_reloaded_buffer() {
+    fn a_reloaded_buffer_that_changed_size_is_refused() {
         // Replace All can rewrite an open file while its cached index still
         // describes the previous text; the last cached range must not be
-        // trusted once the buffer shrinks (it used to panic while slicing).
-        let index = EditorLineIndex::new("# Smoke\n\noriginal\nchanged line\n", 100);
-        assert!(index.fits("# Smoke\n\noriginal\nchanged line\n"));
-        assert!(!index.fits("# Smoke\n\nrevised\nchanged line\n"));
-        assert!(!index.fits(&format!(
-            "# Smoke\n\noriginal\nchanged line\n{}",
-            "x".repeat(10)
-        )));
+        // trusted once the buffer grows (it used to panic while slicing).
+        let text = "# Smoke\n\noriginal\nchanged line\n";
+        let index = index_of(text, 100);
+        assert!(index.fits(1, 1, text));
+        assert!(!index.fits(1, 1, &format!("{text}{}", "x".repeat(10))));
+        assert!(!index.fits(1, 1, "# Smoke\n\noriginal\n"));
     }
 
     fn open_file(text: &str) -> OpenFile {
@@ -2670,6 +2707,7 @@ mod tests {
     fn a_dirty_tab_survives_a_reload_of_the_same_path() {
         let mut existing = open_file("saved");
         existing.text.push_str("\nedited");
+        existing.touch();
         assert!(existing.dirty());
         assert!(
             !may_replace_editor(&existing, &open_file("saved")),
@@ -2682,27 +2720,133 @@ mod tests {
     }
 
     #[test]
-    fn editor_line_index_rejects_a_same_length_buffer_with_a_split_character() {
+    fn the_line_index_only_fits_the_buffer_it_was_built_for() {
         // "α\nb" is 4 bytes with a line ending at byte 2; "aé\n" is also 4
-        // bytes but byte 2 falls inside 'é'. Reusing the cached ranges would
-        // slice at a non-boundary and panic.
-        let index = EditorLineIndex::new("α\nb", 100);
-        assert!(index.fits("α\nb"));
-        assert!(!index.fits("aé\n"));
+        // bytes but byte 2 falls inside 'é'. The index must refuse the second
+        // buffer instead of slicing at a non-boundary and panicking.
+        let index = EditorLineIndex::new("α\nb", 7, 3, 100);
+        assert!(index.fits(7, 3, "α\nb"));
+        // Reopening the same path builds a new tab (a new id) at version 0, so
+        // the tab id alone refuses the previous buffer.
+        assert!(!index.fits(8, 3, "aé\n"));
+        // A same-length edit that bumped the revision is refused without
+        // looking at the text.
+        assert!(!index.fits(7, 4, "aé\n"));
+        // A resize is refused even when the revision did not move: a mutation
+        // path that forgot `touch` still cannot slice out of bounds.
+        assert!(!index.fits(7, 3, "α\nbb"));
+    }
+
+    /// Every way the buffer changes must leave the two things the caches and
+    /// the close guards rely on in agreement: `version` moved, and `dirty`
+    /// equals `text != original`. `dirty()` itself cross-checks the flag in
+    /// tests, so a missed `touch` fails here.
+    #[test]
+    fn every_buffer_mutation_entry_point_keeps_dirty_and_version_in_sync() {
+        let mut file = open_file("one\ntwo\n");
+        file.cursor = 0;
+        let version = file.version;
+        replace_editor_text(&mut file, 0..0, "x", true);
+        assert_eq!(file.text, "xone\ntwo\n");
+        assert!(file.version > version);
+        assert!(file.dirty());
+
+        // Undo lands back on the saved text: the tab is clean again, but the
+        // buffer did change, so the revision has to move too.
+        let version = file.version;
+        undo_edit(&mut file);
+        assert_eq!(file.text, "one\ntwo\n");
+        assert!(file.version > version);
+        assert!(!file.dirty(), "undone back to the saved text is clean");
+
+        let version = file.version;
+        redo_edit(&mut file);
+        assert!(file.version > version);
+        assert!(file.dirty());
+
+        // The three caret edits.
+        let mut file = open_file("one\ntwo\n");
+        file.cursor = 3;
+        insert_at_caret(&mut file, "  ");
+        assert_eq!(file.text, "one  \ntwo\n");
+        assert!(file.dirty());
+
+        let mut file = open_file("one\ntwo\n");
+        file.cursor = 3;
+        remove_before_caret(&mut file);
+        assert_eq!(file.text, "on\ntwo\n");
+        assert!(file.dirty());
+
+        let mut file = open_file("one\ntwo\n");
+        file.cursor = 0;
+        remove_after_caret(&mut file);
+        assert_eq!(file.text, "ne\ntwo\n");
+        assert!(file.dirty());
+
+        // A no-op edit must not dirty a clean tab or move its revision: the
+        // caret is at the start for one and at the end for the other.
+        let mut file = open_file("one\n");
+        file.cursor = 0;
+        let version = file.version;
+        remove_before_caret(&mut file);
+        file.cursor = file.text.len();
+        remove_after_caret(&mut file);
+        assert_eq!(file.version, version);
+        assert!(!file.dirty());
+
+        // Saving: `original` moves, the buffer does not, so the revision stays
+        // and the tab becomes clean.
+        let mut file = open_file("one\n");
+        replace_editor_text(&mut file, 0..1, "O", true);
+        let version = file.version;
+        file.set_original(file.text.clone());
+        assert_eq!(file.version, version);
+        assert!(!file.dirty());
+
+        // A save that raced with typing: the buffer moved on, so it is dirty.
+        file.text.push_str("two\n");
+        file.touch();
+        file.set_original("O\n".to_string());
+        assert!(file.dirty());
+
+        // A reload of the same path is clean but must advance the revision, or
+        // an index built for the old buffer could be reused.
+        let mut file = open_file("one\n");
+        let version = file.version;
+        file.reload_text("two\n".to_string());
+        assert!(file.version > version);
+        assert!(!file.dirty());
+        assert_eq!(file.text, "two\n");
+
+        // A hot-exit restore comes back with the edited text and the on-disk
+        // text, and must be dirty.
+        let mut file = open_file("one\n");
+        let version = file.version;
+        file.restore_buffer("edited\n".to_string(), "one\n".to_string());
+        assert!(file.version > version);
+        assert!(file.dirty());
+
+        // Replacing the whole tab keeps its revision monotonic.
+        let file = open_file("one\n");
+        let previous = file.version;
+        let mut replacement = open_file("two\n");
+        replacement.adopt_revision_of(previous);
+        assert_eq!(replacement.version, previous.wrapping_add(1));
+        assert!(!replacement.dirty());
     }
 
     #[test]
     fn editor_line_index_reports_lines_hidden_by_the_cap() {
         let text = "a\nb\nc\nd\n";
-        let index = EditorLineIndex::new(text, 3);
+        let index = index_of(text, 3);
         assert_eq!(index.len(), 3);
         assert_eq!(index.hidden_lines, 2);
-        let full = EditorLineIndex::new(text, 100);
+        let full = index_of(text, 100);
         assert_eq!(full.hidden_lines, 0);
         assert_eq!(full.len(), 5);
         // The scroll extent never follows a pathological line past the cut.
         let long = format!("{}\n", "x".repeat(EDITOR_MAX_LINE_COLUMNS + 10));
-        let index = EditorLineIndex::new(&long, 10);
+        let index = index_of(&long, 10);
         assert_eq!(index.max_columns, EDITOR_MAX_LINE_COLUMNS);
     }
 

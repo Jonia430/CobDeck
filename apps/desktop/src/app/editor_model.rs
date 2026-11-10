@@ -120,6 +120,16 @@ pub(super) struct OpenFile {
     pub(super) abs_path: PathBuf,
     pub(super) text: String,
     pub(super) original: String,
+    /// `text != original`, maintained by [`Self::touch`] and
+    /// [`Self::set_original`].
+    ///
+    /// The tab bar, the close guards and the hot-exit backup all ask for this
+    /// on every frame, so it is a flag instead of a full-buffer compare. Every
+    /// path that edits `text` must go through [`Self::touch`], which is the only
+    /// place that bumps `version` and refreshes this flag together — both the
+    /// find/Quick Diff/Markdown caches and the editor line index key on
+    /// `version`.
+    pub(super) dirty: bool,
     /// Dominant line ending of the file. The in-memory buffer always uses
     /// `\n`; this is applied when saving.
     pub(super) eol: LineEnding,
@@ -279,6 +289,8 @@ impl OpenFile {
             abs_path,
             original: content.text.clone(),
             text: content.text,
+            // A freshly read buffer is exactly what is on disk.
+            dirty: false,
             eol: content.eol,
             encoding: content.encoding,
             etag: content.etag,
@@ -324,6 +336,7 @@ impl OpenFile {
             abs_path: PathBuf::new(),
             original: diff.text.clone(),
             text: diff.text,
+            dirty: false,
             eol: LineEnding::Lf,
             encoding: TextEncoding::Utf8,
             etag: String::new(),
@@ -421,6 +434,9 @@ impl OpenFile {
             abs_path,
             original,
             text,
+            // The diff's editable side starts equal to the working-tree text it
+            // was reconstructed from.
+            dirty: false,
             eol,
             encoding,
             etag,
@@ -465,8 +481,75 @@ impl OpenFile {
         }
     }
 
+    /// Record a buffer mutation: next content revision, refreshed dirty flag.
+    ///
+    /// This is the single owner of `version` and `dirty`. `version` is what the
+    /// find cache (`find.rs`), the Quick Diff marks (`scm.rs`), the Markdown
+    /// parse cache and [`super::editor::EditorLineIndex`] key on, so a mutation
+    /// that bumps the flag but not the revision (or the other way round) makes
+    /// one of them paint stale data — or, for the line index, slice the wrong
+    /// buffer.
+    pub(super) fn touch(&mut self) {
+        self.version = self.version.wrapping_add(1);
+        self.dirty = self.text_differs_from_original();
+    }
+
+    /// Record that the saved text changed (a write landed) and refresh `dirty`.
+    ///
+    /// `text` is untouched, so `version` stays: the buffer it describes did not
+    /// change. A save that raced with typing leaves the tab dirty, which is
+    /// what the old per-frame compare also reported.
+    pub(super) fn set_original(&mut self, original: String) {
+        self.original = original;
+        self.dirty = self.text_differs_from_original();
+    }
+
+    /// Replace the whole buffer with what is now on disk, keeping it clean.
+    pub(super) fn reload_text(&mut self, text: String) {
+        self.original = text.clone();
+        self.text = text;
+        self.touch();
+    }
+
+    /// Restore a hot-exit buffer: the edited text and the on-disk text differ,
+    /// so the tab comes back dirty (and with a fresh revision, so a line index
+    /// cached for the previous buffer of this path cannot be reused).
+    pub(super) fn restore_buffer(&mut self, text: String, original: String) {
+        self.text = text;
+        self.original = original;
+        self.touch();
+    }
+
+    /// Take the next revision of the tab this buffer replaces.
+    ///
+    /// A freshly built `OpenFile` starts at version 0, which the line-index
+    /// cache would read as "the same buffer as before" when the path matches.
+    pub(super) fn adopt_revision_of(&mut self, previous: u64) {
+        self.version = previous.wrapping_add(1);
+        self.dirty = self.text_differs_from_original();
+    }
+
+    /// Compare the buffer with the saved text.
+    ///
+    /// A different length settles it; only a same-length replacement (or an undo
+    /// back to the saved text) pays for the compare. Called on mutations, never
+    /// per frame.
+    fn text_differs_from_original(&self) -> bool {
+        self.text.len() != self.original.len() || self.text != self.original
+    }
+
     pub(super) fn dirty(&self) -> bool {
-        self.text != self.original
+        // The flag is what the tab bar reads on every frame; the exact compare
+        // moved to the mutation entry points. Tests still cross-check it there,
+        // which is where a missed `touch` would show up.
+        #[cfg(test)]
+        debug_assert_eq!(
+            self.dirty,
+            self.text_differs_from_original(),
+            "dirty flag out of sync with the buffer: every mutation must go \
+             through OpenFile::touch"
+        );
+        self.dirty
     }
 
     pub(super) fn cursor_line_column(&self) -> (usize, usize) {

@@ -694,9 +694,7 @@ impl CobDeckApp {
                 editor.close_after_save = false;
                 continue;
             }
-            editor.version = editor.version.wrapping_add(1);
-            editor.text = text.clone();
-            editor.original = text.clone();
+            editor.reload_text(text.clone());
             editor.etag = etag.clone();
             editor.size = *size;
             editor.cursor = editor_floor_char_boundary(&editor.text, editor.cursor);

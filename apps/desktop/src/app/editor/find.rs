@@ -210,7 +210,7 @@ impl CobDeckApp {
         file.text = updated;
         file.cursor = range.start + replacement_len;
         file.selection_anchor = None;
-        file.version = file.version.wrapping_add(1);
+        file.touch();
         file.tab_preview = false;
         self.refresh_find(cx);
         self.reveal_find_match();
@@ -255,7 +255,7 @@ impl CobDeckApp {
         file.cursor = editor_floor_char_boundary(&text, file.cursor);
         file.text = text;
         file.selection_anchor = None;
-        file.version = file.version.wrapping_add(1);
+        file.touch();
         file.tab_preview = false;
         self.refresh_find(cx);
         self.find.index = None;

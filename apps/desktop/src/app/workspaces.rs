@@ -741,8 +741,7 @@ fn restore_backup_entry(
         };
         OpenFile::from_content(content)
     };
-    file.text = entry.text;
-    file.original = entry.original;
+    file.restore_buffer(entry.text, entry.original);
     file.cursor = editor_floor_char_boundary(&file.text, entry.cursor);
     file.etag = entry.etag;
     file.mtime = entry.mtime;
@@ -763,6 +762,9 @@ fn orphan_from_backup(entry: BackupEntry, root: Option<&Path>) -> OpenFile {
         abs_path: root.map(|root| root.join(&entry.path)).unwrap_or_default(),
         text: entry.text.clone(),
         original: entry.original.clone(),
+        // The backup only exists because the two differed; keep the flag in
+        // step with them instead of trusting a constant.
+        dirty: entry.text != entry.original,
         eol: entry.eol,
         encoding: entry.encoding,
         etag: entry.etag.clone(),
@@ -919,13 +921,16 @@ mod tests {
 
         let mut dirty = file("notes/a.txt", "original\n");
         dirty.text.push_str("edited\n");
+        dirty.touch();
         dirty.cursor = 3;
         let mut binary = file("image.bin", "x");
         binary.binary = true;
         binary.text.push('y');
+        binary.touch();
         let mut read_only = file("locked.txt", "x");
         read_only.read_only = true;
         read_only.text.push('y');
+        read_only.touch();
 
         write_backup_file(
             &path,

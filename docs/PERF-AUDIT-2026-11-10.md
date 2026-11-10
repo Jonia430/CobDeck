@@ -127,7 +127,19 @@ let column = before.rsplit('\n').next().map(str::chars).map(Iterator::count).unw
 - `cursor_line_column()` 用 `ranges.partition_point` 求行号（O(log n)），列只算 `[line_start, cursor)`。
 - `fits()` 的键改为 `OpenFile::content_revision`，降为 O(1)。**不要**削弱现有校验——它防的是同长度 reload 后在多字节字符中间切片的 panic。
 
-**已落地（部分，2026-11-10）**：每帧绘制的那处 `cursor_line_column()` 换成 `EditorLineIndex::line_of(cursor)`（`ranges.partition_point`，O(log n)），大文件把光标放到末尾时不再每帧扫描整段前缀。**未做**：`OpenFile::dirty` 字段（`dirty()` 仍是整段比较，但长度不等时 O(1)）、`fits()` 的 O(1) 键。人工验证见 `docs/PERF-VERIFY.md`。
+**已落地（2026-11-10）**：
+
+1. `cursor_line_column()` 在每帧绘制那处换成 `EditorLineIndex::line_of(cursor)`（`ranges.partition_point`，O(log n)），大文件把光标放到末尾时不再每帧扫描整段前缀。
+2. `OpenFile` 新增 `dirty: bool`，由 `touch()` / `set_original()` / `reload_text()` / `restore_buffer()` / `adopt_revision_of()` 维护，`dirty()` 只读标志；`text`/`original` 的写入点全部收进这几个方法（`replace_editor_text`、`undo_edit`、`redo_edit`、新增的 `insert_at_caret`/`remove_before_caret`/`remove_after_caret`、find 的 replace/replace-all、远端改写后的 reload、热退出恢复）。
+3. `EditorLineIndex::fits()` 改为 `(tab, version, text_len)` 三项整数/长度比较，O(1)：`tab` 是 `OpenFile::id`（每个标签唯一，重开同一路径不会命中旧索引），`version` 由 `touch()` 唯一维护。**没有削弱**防护——同长度换缓冲的 panic 由"id + version 必须同时相同"挡住，`text_len` 作为"漏调用 `touch()`"的最后一道便宜检查；另有一致性测试逐条覆盖。
+
+一致性测试（`editor/mod.rs`、`editor_model.rs`）：
+
+- `every_buffer_mutation_entry_point_keeps_dirty_and_version_in_sync`：对每个入口断言"revision 前进 + `dirty == (text != original)`"，包括 undo 回到保存文本必须变干净、保存不推进 revision、空操作不置脏、热退出恢复必须是脏的。`dirty()` 在 `#[cfg(test)]` 下还会交叉校验标志与真实比较结果，漏调用 `touch()` 会直接失败。
+- `the_line_index_only_fits_the_buffer_it_was_built_for`：换标签、换 revision、换长度三种不命中，其中"同长度不同缓冲"正是原实现防的 panic 场景。
+- `a_reloaded_buffer_that_changed_size_is_refused`：Replace All 改大/改小后旧索引必须失效。
+
+人工验证见 `docs/PERF-VERIFY.md`。
 
 ### P0-03 动画图片每帧无条件请求下一帧 → 整窗永续重绘
 
