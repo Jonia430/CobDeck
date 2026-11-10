@@ -382,11 +382,20 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         let remote = self.is_remote();
-        let rows = self.explorer_for(remote).visible_rows();
-        if rows.is_empty() {
+        // Reuse the row model painted this frame: its shared `ordered` list is
+        // already the visible order, so an arrow key no longer re-flattens the
+        // tree or clones every path.
+        let rows = self.file_rows(remote);
+        let Some(ordered) = rows.iter().find_map(|row| match row {
+            FileListRow::Tree { ordered, .. } => Some(ordered.clone()),
+            FileListRow::InlineNew { .. } => None,
+        }) else {
+            return;
+        };
+        if ordered.is_empty() {
             return;
         }
-        let paths: Vec<String> = rows.iter().map(|row| row.path.clone()).collect();
+        let paths = ordered.as_slice();
         let current = self
             .tree
             .selected_path()
@@ -403,7 +412,7 @@ impl CobDeckApp {
                     // The anchor is the previous selection.
                     let anchor = paths[index].clone();
                     self.explorer_mut(remote)
-                        .select_range(&paths, &anchor, &paths[next]);
+                        .select_range(paths, &anchor, &paths[next]);
                 } else {
                     self.explorer_mut(remote).select_only(&paths[next]);
                 }
@@ -413,16 +422,21 @@ impl CobDeckApp {
             }
             kit::RowTransition::Activate(index) => {
                 let path = paths[index].clone();
-                let row = rows[index].clone();
+                let is_dir = file_row_kind(&rows, &path).is_some_and(ExplorerKind::is_dir);
                 self.explorer_mut(remote).select_only(&path);
-                if row.kind.is_dir() {
+                if is_dir {
                     self.toggle_dir(&path, cx);
                 } else {
                     self.open_at(&path, None, window, cx);
                 }
             }
             kit::RowTransition::Toggle(index, expand) => {
-                let row = rows[index].clone();
+                // Expand/collapse needs the row's depth and flags; it is a
+                // single keypress, so reading the visible rows here is fine.
+                let visible = self.explorer_for(remote).visible_rows();
+                let Some(row) = visible.get(index).cloned() else {
+                    return;
+                };
                 if expand {
                     if row.kind.is_dir() {
                         if !row.expanded {
@@ -437,7 +451,7 @@ impl CobDeckApp {
                     } else if row.has_nested {
                         self.toggle_nested_row(&row.path, remote);
                     }
-                } else if let Some(parent) = rows[..index]
+                } else if let Some(parent) = visible[..index]
                     .iter()
                     .rposition(|candidate| candidate.depth < row.depth)
                 {
@@ -2802,6 +2816,22 @@ fn elide_path(path: &str, max_chars: usize) -> String {
     // the most specific part of the path remains readable.
     let skip = result.chars().count() + 1 - max_chars;
     format!("…{}", result.chars().skip(skip).collect::<String>())
+}
+
+/// Kind of the row that owns `path` in the cached row model.
+///
+/// Keyboard navigation keeps a shared list of visible paths, so the one place
+/// that needs the row behind an index (Enter/Left/Right) looks it up here
+/// instead of re-flattening the tree.
+fn file_row_kind(rows: &[FileListRow], path: &str) -> Option<ExplorerKind> {
+    rows.iter().find_map(|row| match row {
+        FileListRow::Tree {
+            path: candidate,
+            kind,
+            ..
+        } if candidate == path => Some(*kind),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
