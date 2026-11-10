@@ -171,6 +171,9 @@ impl CobDeckApp {
             .extension()
             .and_then(|extension| extension.to_str())
             .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"));
+        // One repaint per image frame: the paint pass advances the frame and
+        // records its delay, this render pass arms a single timer for it.
+        schedule_image_frame(&self.image_animation, &source_path, cx);
         let zoom = file.image_zoom;
         let pan = (f32::from(file.image_pan.x), f32::from(file.image_pan.y));
         let metrics_prepaint = metrics.clone();

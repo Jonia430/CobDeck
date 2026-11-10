@@ -108,10 +108,23 @@ pub(super) struct ImageAnimation {
     pub(super) path: String,
     pub(super) frame: usize,
     pub(super) last_frame: Option<Instant>,
+    /// How long the frame painted last should stay on screen, as declared by
+    /// the image. Used to arm exactly one repaint for the next frame.
+    next_delay: Option<Duration>,
+    /// Deadline a repaint task is already armed for. Arming is idempotent, so a
+    /// frame that repaints for another reason does not stack timers.
+    armed: Option<Instant>,
 }
 
-/// Advance the frame of an animated image (and schedule the next repaint).
-/// Static images simply return frame 0.
+/// Advance the frame of an animated image. Static images return frame 0.
+///
+/// The repaint that shows the next frame is armed by [`schedule_image_frame`]
+/// from the render pass, not requested here: asking for an animation frame on
+/// every paint keeps the whole window repainting at the display refresh rate
+/// (60-144 Hz) even for an image that changes every 500 ms, and each of those
+/// frames costs a full-window rasterization on a software renderer. The one
+/// request below only covers the first paint of a newly opened image, where no
+/// delay exists yet for the render pass to arm.
 pub(super) fn image_frame_index(
     animation: &Rc<RefCell<ImageAnimation>>,
     path: &str,
@@ -122,26 +135,105 @@ pub(super) fn image_frame_index(
     if frame_count <= 1 {
         return 0;
     }
-    let mut animation = animation.borrow_mut();
-    if animation.path != path {
-        animation.path = path.to_string();
-        animation.frame = 0;
-        animation.last_frame = None;
+    let (frame, first_paint) = {
+        let mut state = animation.borrow_mut();
+        advance_image_frame(&mut state, path, frame_count, Instant::now(), |index| {
+            Duration::from(data.delay(index))
+        })
+    };
+    if first_paint {
+        window.request_animation_frame();
     }
-    let now = Instant::now();
-    if let Some(last_frame) = animation.last_frame {
-        let delay = Duration::from(data.delay(animation.frame.min(frame_count - 1)));
-        if now.duration_since(last_frame) >= delay {
-            animation.frame = (animation.frame + 1) % frame_count;
-            animation.last_frame = Some(now);
-        }
-    } else {
-        animation.last_frame = Some(now);
-    }
-    let frame = animation.frame.min(frame_count - 1);
-    drop(animation);
-    window.request_animation_frame();
     frame
+}
+
+/// Advance the animation clock by one step.
+///
+/// Returns the frame to paint and whether this was the first paint of `path`,
+/// which the caller answers with a single repaint request so the render pass
+/// can arm the timer for the next frame.
+fn advance_image_frame(
+    state: &mut ImageAnimation,
+    path: &str,
+    frame_count: usize,
+    now: Instant,
+    delay: impl Fn(usize) -> Duration,
+) -> (usize, bool) {
+    if state.path != path {
+        state.path = path.to_string();
+        state.frame = 0;
+        state.last_frame = None;
+        state.next_delay = None;
+        state.armed = None;
+    }
+    let first_paint = state.last_frame.is_none();
+    match state.last_frame {
+        Some(last) => {
+            let current = state.frame.min(frame_count - 1);
+            if now.saturating_duration_since(last) >= delay(current) {
+                state.frame = (current + 1) % frame_count;
+                state.last_frame = Some(now);
+            }
+        }
+        None => state.last_frame = Some(now),
+    }
+    let frame = state.frame.min(frame_count - 1);
+    state.next_delay = Some(delay(frame));
+    (frame, first_paint)
+}
+
+/// Arm exactly one repaint for the moment the next image frame is due.
+///
+/// Called from the render pass of the active image tab. One timer per image
+/// frame replaces the request for the next animation frame on every paint, so
+/// an animated image costs one full-window repaint per frame it shows instead
+/// of one per display refresh.
+///
+/// `path` is the image currently on screen: a still image never arms a timer,
+/// and switching from an animated one to a still one must drop the animation
+/// state instead of re-arming a timer for a frame that will never advance.
+pub(super) fn schedule_image_frame(
+    animation: &Rc<RefCell<ImageAnimation>>,
+    path: &str,
+    cx: &mut Context<CobDeckApp>,
+) {
+    let (deadline, wait) = {
+        let mut state = animation.borrow_mut();
+        if state.path != path {
+            state.next_delay = None;
+            state.armed = None;
+            return;
+        }
+        let (Some(delay), Some(last)) = (state.next_delay, state.last_frame) else {
+            return;
+        };
+        let deadline = last + delay;
+        if state.armed == Some(deadline) {
+            return;
+        }
+        state.armed = Some(deadline);
+        (deadline, deadline.saturating_duration_since(Instant::now()))
+    };
+    // A zero-delay image must not become a busy loop of repaints. Browsers
+    // clamp the same way, and anything above this is indistinguishable by eye.
+    let wait = wait.max(Duration::from_millis(10));
+    let state = animation.clone();
+    cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(wait).await;
+        let still_current = {
+            let mut state = state.borrow_mut();
+            if state.armed == Some(deadline) {
+                state.armed = None;
+                true
+            } else {
+                false
+            }
+        };
+        if still_current {
+            let _ = this.update(cx, |_this, cx| cx.notify());
+        }
+    })
+    .detach();
 }
 
 #[derive(Clone, Debug)]
@@ -153,5 +245,100 @@ pub(super) struct ImagePanGhost;
 impl Render for ImagePanGhost {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn delay_100(_: usize) -> Duration {
+        Duration::from_millis(100)
+    }
+
+    /// The repaint cadence follows the image's own delay, not the display
+    /// refresh: a frame must not advance early, and must advance once due.
+    #[test]
+    fn a_frame_advances_only_after_its_delay_elapsed() {
+        let start = Instant::now();
+        let mut state = ImageAnimation::default();
+        assert_eq!(
+            advance_image_frame(&mut state, "a.gif", 4, start, delay_100),
+            (0, true)
+        );
+        assert_eq!(
+            advance_image_frame(
+                &mut state,
+                "a.gif",
+                4,
+                start + Duration::from_millis(50),
+                delay_100
+            ),
+            (0, false)
+        );
+        assert_eq!(
+            advance_image_frame(
+                &mut state,
+                "a.gif",
+                4,
+                start + Duration::from_millis(120),
+                delay_100
+            ),
+            (1, false)
+        );
+    }
+
+    /// Opening another image must not inherit the previous frame or deadline.
+    #[test]
+    fn a_new_image_restarts_the_clock_and_the_frame() {
+        let start = Instant::now();
+        let mut state = ImageAnimation::default();
+        advance_image_frame(&mut state, "a.gif", 4, start, delay_100);
+        advance_image_frame(
+            &mut state,
+            "a.gif",
+            4,
+            start + Duration::from_millis(120),
+            delay_100,
+        );
+        assert_eq!(state.frame, 1);
+        assert_eq!(
+            advance_image_frame(
+                &mut state,
+                "b.gif",
+                3,
+                start + Duration::from_millis(130),
+                delay_100
+            ),
+            (0, true)
+        );
+        assert_eq!(state.next_delay, Some(Duration::from_millis(100)));
+    }
+
+    /// The last frame wraps to the first one, so a looping image keeps going.
+    #[test]
+    fn the_last_frame_wraps_to_the_first() {
+        let start = Instant::now();
+        let mut state = ImageAnimation::default();
+        for step in 0..3 {
+            advance_image_frame(
+                &mut state,
+                "a.gif",
+                3,
+                start + Duration::from_millis(step * 100),
+                delay_100,
+            );
+        }
+        assert_eq!(state.frame, 2);
+        assert_eq!(
+            advance_image_frame(
+                &mut state,
+                "a.gif",
+                3,
+                start + Duration::from_millis(300),
+                delay_100
+            ),
+            (0, false)
+        );
     }
 }
