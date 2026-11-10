@@ -50,6 +50,13 @@ pub const THEME_DIR_ENV: &str = "COBDECK_THEME_DIR";
 /// the operating-system setting. Set by the developer or the user.
 pub const REDUCE_MOTION_ENV: &str = "COBDECK_REDUCE_MOTION";
 
+/// Environment variable that forces the software-renderer policy even when a
+/// hardware adapter is available. The policy is otherwise inferred from the
+/// Direct3D adapter name, which only exists on a machine without a GPU, so this
+/// is the only way to exercise the low-power cadence and the opaque-window
+/// switch on a normal workstation. Set by the developer, never by the app.
+pub const SOFTWARE_RENDER_ENV: &str = "COBDECK_FORCE_SOFTWARE";
+
 /// Marker line that separates the file-name list from content matches in
 /// remote search output.
 pub const FILE_SEARCH_MARKER: &str = "__COBDECK_FILE_SEARCH__";
@@ -99,6 +106,7 @@ mod tests {
         assert!(FRAME_BUDGET_ENV.starts_with(ENV_PREFIX));
         assert!(THEME_DIR_ENV.starts_with(ENV_PREFIX));
         assert!(REDUCE_MOTION_ENV.starts_with(ENV_PREFIX));
+        assert!(SOFTWARE_RENDER_ENV.starts_with(ENV_PREFIX));
     }
 
     #[test]
