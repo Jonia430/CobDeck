@@ -1,0 +1,70 @@
+# 性能改动人工验证清单
+
+自动化测试覆盖不到"真实窗口里看起来对不对"。这份文件是性能改动的人工验证**记录**：每做一笔与观感、交互时序相关的优化，就在这里追加一条，验证后在「已验证」表里补一行。
+
+- 关联报告：[`docs/PERF-AUDIT-2026-11-10.md`](PERF-AUDIT-2026-11-10.md)（每条都带审计 ID）
+- 原则：软渲染相关项一律用 `COBDECK_FORCE_SOFTWARE=1` 复现，不必找一台没有显卡的电脑
+- 判定：观感类改动以"与改动前逐屏对比一致"为准；时序类改动以"与浏览器/上一版本节奏一致 + CPU 回落"为准
+
+## 怎么跑
+
+```powershell
+# 常规启动（有 GPU）
+powershell -ExecutionPolicy Bypass -File ./scripts/run.ps1 -Release
+
+# 软渲染档位（任何机器都能跑）
+$env:COBDECK_FORCE_SOFTWARE = "1"
+$env:COBDECK_FRAME_BUDGET = "1"      # 每 300 帧打印一次 render / frame interval / ui cpu
+$env:RUST_LOG = "cobdeck=debug"
+powershell -ExecutionPolicy Bypass -File ./scripts/run.ps1 -Release
+
+# 帧预算基准（现有 fixture：10 万文件树 / 2001 变更 / 2 万搜索命中 / 10k 行 diff）
+powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1
+```
+
+日志位置：`%LOCALAPPDATA%\cobdeck\cobdeck.log`。关注两类行：
+
+- `frame budget: render avg … P95 … ; frame interval avg … ; ui cpu avg … P95 …`
+  空闲时不应每 300 帧刷一次（说明有东西在持续重绘）；`ui cpu` 才是含 layout/paint 的真实成本。
+- `terminal paint: avg … max …`（需要 `COBDECK_FRAME_BUDGET=1`）
+
+---
+
+## 待验证
+
+### 动图播放（P0-03）
+
+关联提交：`4faf26e`（`image_model.rs` 改为每帧一个定时器，不再每帧请求动画帧）
+
+- [ ] 打开一张 100 ms/帧 和一张 500 ms/帧的 GIF，肉眼对比浏览器：速度一致，不是"一帧一顿"，也不是"飞快"。
+- [ ] 切走再切回该标签，动画从中断处继续，不停在第一帧。
+- [ ] GIF 标签 → PNG 标签，静置 10 秒：CPU 接近 0，`frame budget` 日志不再每 300 帧刷。
+- [ ] 动图标签在前台时最小化 10 秒再恢复：画面正常继续，最小化期间 CPU 不持续高位。
+- [ ] 有 GPU 的机器上重复以上四项（这笔是全局改动，不是软渲染专属）。
+
+### 软渲染档位与窗口材质（P2-22 / P0-04）
+
+关联提交：`aff1631`（`COBDECK_FORCE_SOFTWARE` + 适配器行不被日志过滤）、`240589d`（软渲染下窗口不透明）
+
+- [ ] `COBDECK_FORCE_SOFTWARE=1` + `RUST_LOG=cobdeck=info`：日志出现 `renderer: adapter is <真实显卡名>`，但窗口不透明、终端帧间隔按 33 ms 走。
+- [ ] 去掉该变量后：`[material]` 主题恢复半透明，帧间隔回 8 ms。
+- [ ] `RUST_LOG=warn` 时仍能开软渲染档位（验证适配器行不再被过滤）：窗口仍为不透明。
+- [ ] 设置页的 "Translucent window" 开关在软渲染下显示为"开"但无效果——确认是否需要加一句"软渲染下不可用"的说明。
+
+### 终端渲染（P1-01）
+
+关联提交：`faff2e2`（背景只填一次、逐格 String 分配改为逐段）
+
+- [ ] 同一屏内容改动前后截图逐像素对比：除选区外完全一致（纯色背景、`ls --color`、`htop` 全屏 TUI 各一次）。
+- [ ] CJK、emoji、组合字符（如 `é` 的分解形式）、宽字符光标位置：改动前后逐屏一致；`fzf` / `vim` 里移动光标不出现列偏移。
+- [ ] 深色与浅色主题下拖选文本：选区底色 `0x364f6b`，不盖住字形。
+- [ ] 拖动 splitter 把终端压到几乎为零再放开：不闪出外壳底色。
+- [ ] `COBDECK_FRAME_BUDGET=1` 下对比 `terminal paint` 均值：应低于改动前（本机 0.52 ms 基线）。
+
+---
+
+## 已验证
+
+| 日期 | 审计 ID | 提交 | 结论 | 验证人 |
+| --- | --- | --- | --- | --- |
+| | | | | |
