@@ -1679,7 +1679,8 @@ pub struct CobDeckApp {
     search_scroll: UniformListScrollHandle,
     preview_scroll: ScrollHandle,
     /// Parsed Markdown of the previewed tab; re-parsed only when the buffer
-    /// changes, not on every painted frame.
+    /// changes, not on every painted frame. The cached blocks already carry
+    /// their inline emphasis, link targets and code tokens.
     markdown_cache: markdown::PreviewCache,
     /// Scroll position of the hunk staging dialog's list.
     hunk_scroll: ScrollHandle,

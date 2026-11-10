@@ -809,8 +809,10 @@ impl CobDeckApp {
     }
 
     pub(super) fn render_markdown_preview(&self, file: &OpenFile, width: f32) -> AnyElement {
-        // The parse is cached per (tab, version, length); the element tree is
-        // still rebuilt because every frame paints a fresh tree.
+        // The parse is cached per (tab, version, length) and already holds the
+        // inline emphasis, link targets and code tokens, so a frame only builds
+        // elements; it still rebuilds them because every frame paints a fresh
+        // tree.
         let body = match self
             .markdown_cache
             .blocks(file.id, file.version, &file.text)

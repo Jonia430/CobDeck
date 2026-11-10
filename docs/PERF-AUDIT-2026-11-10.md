@@ -106,6 +106,22 @@ for block in blocks {
 
 **验证**：400 KB 文档下 render P95 从数十 ms 降到亚毫秒；滚动条不逐帧跳动。
 
+**已落地（2026-11-10，第一步：解析进缓存）**：
+
+1. `Block` 里的每个文本 run 现在附带它的行内解析结果：`Block::Paragraph(Inline)`、`Heading { text: Inline }`、`Quote(Vec<Inline>)`、`ListItem { text: Inline }`、`Table { header: Vec<Inline>, rows: Vec<Vec<Inline>> }`；`Inline { plain, spans, links }` 的 `plain` 与链接 URL 都是 `SharedString`，所以绘制时是 `Arc` 引用计数而非逐帧拷贝文本。
+2. 代码块改成 `CodeLine { text, spans }`：`scan_line` 的 token 在 parse 期算完，绘制期只按主题把 token 映射成颜色（颜色仍然每帧从 `ThemeSnapshot` 取，主题切换照常生效）。
+3. `parse()` 成为唯一读源码的地方，`render_*` 只做元素构造。
+4. `inline()` 重写为线性：未闭合的定界符用"一次未命中即永久未命中"的标志记忆，`]` 用游标（`DelimiterCursor`）记住上次搜索位置，三种扫描互不重叠。原来形如 `"["×N + "]"`、`"[x]("×N` 的文本是 O(n²)，512 KB 首次预览会卡死数十秒。
+5. `link_id` 从"渲染时递增"改成按块的前缀和（`link_slots`），每块的 `InteractiveText` id 与"哪些块在屏幕上"无关——这是第二步虚拟化的前提，也保证表格里每个单元格的 id 不重叠。
+
+回归测试（`markdown.rs`）：
+- `a_document_full_of_stray_markers_is_scanned_once`：五种病态输入（20 万 `[`、5 万 `[x](`、10 万 `![`、20 万 `*`、20 万 `` ` ``）必须逐字节保留为字面文本。二次实现会在这里挂住几分钟。
+- `every_text_run_is_parsed_once_with_the_document`：标题/段落/引用/列表/代码/表格单元格的 spans 与 links 在 parse 之后就必须非空，否则说明绘制期还在解析。
+- `link_slots_count_every_hitbox_a_block_owns`：链接 id 前缀和的槽位数（含"最宽行 3 列"的表格）。
+- 既有块结构测试改为断言"块类型 + 可见文本"，行内解析本身由 `inline_*` 系列测试覆盖。
+
+**剩下的是第二步**：整篇元素树仍在每帧重建（512 KB ≈ 1.5×10⁴ 元素）、`overflow_scroll` 也不裁剪，滚动 1 px 仍重排整篇。按块虚拟化（`gpui::list` + `ListState`，或可见区间 + 上下各 3 屏）做之前，这一步已经把"每帧解析整篇"降为"每编辑一次解析一次"。
+
 ### P0-02 编辑器每帧对整缓冲区做三遍 O(n) 扫描
 
 **位置**：

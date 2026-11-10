@@ -169,6 +169,35 @@ powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1
 - [ ] SEARCH：折叠/展开某个文件的组标题，只影响该文件；点击命中行能跳到正确的行号；同一个文件有多处命中时行号分别正确。
 - [ ] SEARCH：打开"上下文行"（context lines）后，上下文行的点击也能跳到正确命中，且上下文文字与之前一致。
 
+### Markdown 预览解析（P0-01 第一步）
+
+关联提交：行内解析与代码 token 搬进 `Block`、`inline()` 改为线性（见"已验证"表补记）
+
+先准备两个样本（`ctrl+shift+v` 切换预览）：
+
+```powershell
+New-Item -ItemType Directory -Force target\bench | Out-Null
+# 约 370 KB（低于 512 KB 的预览上限）：四份最大的文档拼起来，不写 BOM
+$text = (Get-Content docs\CODE-REVIEW-2026-11-01.md -Raw) + "`n" +
+        (Get-Content docs\VSCODE-PARITY.md -Raw) + "`n" +
+        (Get-Content docs\VSCODE-PARITY-TODO.md -Raw) + "`n" +
+        (Get-Content docs\THEMING.md -Raw)
+[System.IO.File]::WriteAllText("$PWD\target\bench\preview-370k.md", $text)
+# 病态样本：一行 5 万个 `[`，只有一个 `]`
+[System.IO.File]::WriteAllText("$PWD\target\bench\stray-brackets.md", ("[" * 50000) + "]")
+```
+
+- [ ] 打开 `preview-370k.md`（源码里按 `Ctrl+Shift+V`）：首屏立刻出现，不是"先白一两秒"再出画面。
+- [ ] 继续滚动整篇：滚轮连续滚顺畅，滚动条不逐帧跳动。
+- [ ] 另一侧终端持续 `ls --color` 刷屏时，预览页滚动/输入的观感与本次改动前一致（改动前每帧都在重解析，改后不应当更慢）。
+- [ ] 逐屏对比改动前后：标题字号/粗体、**粗体**、*斜体*、`行内代码`、链接下划线、引用竖线、嵌套列表缩进、表格边框、围栏代码块的 token 配色完全一致。
+- [ ] 链接点击：段落里、列表项里、表格单元格里、引用行里各点一次 → 都打开各自对应的 URL（这一条专门验按块编号的 `link_id`：编号重叠会打开错误的 URL，而肉眼看不出）。
+- [ ] 打开设置切换主题（预览保持打开）：代码块 token 颜色、行内代码底色、链接颜色立即跟着变（缓存的是 token，不是颜色）。
+- [ ] 在 `preview-370k.md` 末尾连续输入几十个字符：预览跟着更新，输入不出现每帧卡顿；`Ctrl+Z` 撤销后内容与样式恢复。
+- [ ] 打开 `stray-brackets.md` 预览：立刻出画面（线性化之前这里会卡十秒以上），内容为一串字面 `[`。
+- [ ] 未闭合标记：写一段 `**没闭合` 和 `` `也没闭合 `` 的文本，预览里按字面显示，不会吞掉后面的内容。
+- [ ] 参差表格（某一行比表头多一列）：列数按最宽行，空单元格的显示与改动前一致。
+
 ---
 
 ## 已验证
