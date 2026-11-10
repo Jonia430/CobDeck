@@ -791,6 +791,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | `5f7c2c0` | 第十六轮：zoom 点击延迟（§9.21） | zoom 按钮按下不再触发 header 的同步 Git 激活；`activate_pane` / `activate_tab` 在目标已激活时只聚焦；尺寸探针改用 `defer` 在绘制后立即发 resize，不再依赖 paint 中无效的 `refresh` |
 | 待提交（工作区） | 第十七轮：交互延迟 `PERF-01 ~ 03`（§9.21） | 切 tab / 点 pane 改为异步刷新 Git（worker + generation），分支/日志/储藏只在 GIT 面板可见时取；布局持久化改为 250 ms 去抖，退出和删除工作区时同步 flush；终端 paint 计时实测 0.52 ms 均值，P3 不做 |
 | `438bb5d` + 2026-11-10 提交串 | 无 GPU（WARP）性能审计与第一批修复 | 见 [`PERF-AUDIT-2026-11-10.md`](PERF-AUDIT-2026-11-10.md)：Markdown 行内解析进缓存、编辑器每帧 O(n) 扫描、动图重绘、软渲染毛玻璃、终端底色/分配、Git 动作异步、本地保存异步、隐藏 pane、FILES 选中、搜索去抖、行展示串；本轮补 P0-05 / P1-09 / P2-16 / P2-17。同时更正 §9.7「元素树复用」的结论：GPUI 0.2.2 的 `refreshing` 门控使拆 `Entity` 无法启用 `AnyViewState` 复用，该条仍按「接受」处理 |
+| `a6417a4` / `c56c7ab`（2026-11-11 提交串） | 无 GPU 审计后续批次 | P0-01 第二步（Markdown 预览按块虚拟化 + `link_offsets` 前缀和）、P1-01 第三步（终端逐行 shape 缓存）、P1-04（watcher 批次上限 + 编辑器 stat/read 搬 worker）、P1-06（协作取消 + 面板 `?term` 去抖）、P1-07（`Arc<SessionMeta>` 读侧）、P1-10/12、P2-06/11/12/13/19；`scripts/smoke.ps1` 新增 preview/bigfile fixture 与 phase。审计进度 **24 完成 / 1 部分 / 16 未动**，剩余清单见审计 §11 |
 
 - P0：25 / 25 已修，全部有触发路径复核（P0-13 的报告描述已更正，见 §9.1）。
 - P1：已修 60 余条、部分修复 40 余条（§9.3–§9.15 相加）；2026-11-02 已按当前代码逐条复核，§9.7 第 3 项改为精确清单；2026-11-04 第十二轮再关闭 11 个 A 类 ID（§9.16）。 2026-11-05 第十五轮补齐 §5 的全部测试缺口（§9.20），`TEST-01 ~ 25` 已无待办，并同时关闭 `TERM-15` / `TERM-19` / `UI-13`。
@@ -810,7 +811,9 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 - [x] `ENC-03`：会话标题只剩 `SessionMeta.title`（§9.13），会话状态只剩 `SessionHandle::meta()` 一份；持久化文件名见 §9.12
 - [x] `ENC-04`：`ExplorerState` 私有化、`Frame::row_text` 长度校验、`Layout` 反序列化强制 `normalize`（§9.13）；本轮补完 hunk 归属（`GitHunk` 绑定来源、`DiffHunk` 索引 API）、`TerminalElement` 只画 `Frame`、`cob-secret::Ciphertext` 区分明文/密文（§9.14）
 
-**2. 性能（仅剩元素树复用）**
+**2. 性能（2026-11-10 审计接手；剩余项见审计 §11）**
+
+本清单原有条目已全部收口。2026-11-10 的无 GPU 审计另立了 41 条（含本清单之外的终端/编辑器/搜索/遥测项），当前 **24 完成、1 部分（P2-16 cells 复用）、16 未动（P1-08 与 15 条 P2）**；活跃清单、优先级和验证入口统一放在 [`PERF-AUDIT-2026-11-10.md`](PERF-AUDIT-2026-11-10.md) §11，避免两处漂移。
 
 - [x] `ui/text_field.rs::render_multiline` 每帧两次 shaping 且逐行 `to_string()`；Git 提交信息框常驻时最明显 → 按 `(value revision, 宽度, 字体, 颜色)` 缓存换行与 `ShapedLine`，paint/点击复用；值与字形文本用 `SharedString` 共享，不再每帧复制整个缓冲区
 - [x] `app/modals.rs::hunk_modal` 每帧重建全部 hunk 预览 → `HunkView::new` 时一次性拆分、分类并缓存（`HunkPreview`），行文本为 `SharedString`
@@ -1368,7 +1371,7 @@ FILES 面板此前在 `file_list_view` 里每帧调用 `build_file_rows`，即�
 ### 接受 / 延期
 
 - **EDT-12（远程删除撤销）**：SFTP 没有回收站，远程删除保持永久，删除对话框与 GIT 面板文案已明确说明；GIT 远程未跟踪丢弃在“丢弃到回收站”开启时拒绝 `clean -f`。本地回收站与 `Ctrl+Z` 不受影响。见 `LIMITATIONS.md`。
-- **EDT-17（Markdown 元素树每帧重建）**：缓冲区克隆与解析缓存已修；剩余的是 GPUI 元素树构造，`scripts/smoke.ps1` 的构造耗时远低于帧预算，按 §9.19 的“先测量再动”原则接受。
+- **EDT-17（Markdown 元素树每帧重建）**：缓冲区克隆与解析缓存已修；剩余的是 GPUI 元素树构造，`scripts/smoke.ps1` 的构造耗时远低于帧预算，按 §9.19 的“先测量再动”原则接受。**2026-11-11 更新**：无 GPU 审计的 P0-01 已把预览改为按块虚拟化（`gpui::list`），本条不再适用于 Markdown 预览。
 - **REM-29 的一次性验证码 UI**：`~/.ssh/config` 与 SSH Agent/keyboard-interactive 已可用，但 keyboard-interactive 仍用保存的密码自动应答；要支持 OTP 需要 `cob-ssh` 增加提示回调并在 SSH 表单里加输入框，作为独立功能排期。
 - **REM-36**：`russh-sftp` 2.4 的 `read_dir` 在库内一次性读完目录，无法提前截断；保留 FILES 面板的“只显示前 2000 项”提示，不 fork 依赖。
 - **GIT-15 远程**：SFTP 文件名在 `russh-sftp` 中是 UTF-8 字符串，远程 non-UTF-8 路径无法表示；本地实现已完整。

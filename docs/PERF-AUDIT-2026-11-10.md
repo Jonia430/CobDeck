@@ -125,7 +125,7 @@ for block in blocks {
 - `link_slots_count_every_hitbox_a_block_owns`：链接 id 前缀和的槽位数（含"最宽行 3 列"的表格）。
 - 既有块结构测试改为断言"块类型 + 可见文本"，行内解析本身由 `inline_*` 系列测试覆盖。
 
-**剩下的是第二步**：整篇元素树仍在每帧重建（512 KB ≈ 1.5×10⁴ 元素）、`overflow_scroll` 也不裁剪，滚动 1 px 仍重排整篇。按块虚拟化（`gpui::list` + `ListState`，或可见区间 + 上下各 3 屏）做之前，这一步已经把"每帧解析整篇"降为"每编辑一次解析一次"。
+**当时的下一步（第二步，已落地，见下）**：整篇元素树仍在每帧重建（512 KB ≈ 1.5×10⁴ 元素）、`overflow_scroll` 也不裁剪，滚动 1 px 仍重排整篇。按块虚拟化（`gpui::list` + `ListState`，或可见区间 + 上下各 3 屏）做之前，这一步已经把"每帧解析整篇"降为"每编辑一次解析一次"。
 
 **已落地（2026-11-10，第二步：按块虚拟化）**：
 
@@ -552,6 +552,8 @@ fn sync_meta(&mut self, change: MetaChange, force: bool) {
 14. 结构性（**前提不成立，暂缓**）：拆成独立 `Entity` 并不能启用 `AnyViewState` 复用。GPUI 0.2.2 的复用条件含 `&& !window.refreshing`（`view.rs:213`），而 `AnyView::prepaint` 用 `mem::replace(&mut window.refreshing, true)` 把子树的 render + layout + prepaint 整个包住（`view.rs:225-235`）；只有窗口根视图在 `refreshing == false` 下绘制。要让复用生效必须改/升级 GPUI。与 [`VSCODE-PARITY-TODO.md`](VSCODE-PARITY-TODO.md) §P6 在 2026-10-31 的评估一致。先做 P0-01 第二步（按块虚拟化）与 P1-01 第三步（按 generation 缓存 segment）。
 15. P1-08 / P1-09 / P1-10 / P1-12 / P1-13 等常驻税，按测量结果排
 
+**批次状态（2026-11-11）**：第 1–3 批已全部完成（P0-01 第二步、P0-02、P0-05、P1-01 第三/四步、P1-09、P2-16/17、P2-22），后续又完成 P1-02/03/04/05/06/07/10/11/12/13 与 P2-06/11/12/13/19。第 14 项（Entity 复用）结论不变、不做；第 15 项除 P1-08 外均已完成。剩余清单见 §11。
+
 ---
 
 ## 9. 待人工验证
@@ -568,3 +570,56 @@ fn sync_meta(&mut self, change: MetaChange, force: bool) {
 - `uniform_list` 每帧装箱与重复测量：`gpui src/elements/uniform_list.rs:34-44, 262, 338`
 - 微基准：`target/tmp/alloc_probe.rs`（临时文件，未入库；`rustc -O` 直接编译；0.776 ms → 0.178 ms/帧）
 - 行号为 2026-11-10 工作区状态
+
+---
+
+## 11. 剩余待办（2026-11-11）
+
+41 条审计项当前 **24 完成 / 1 部分 / 16 未动**。本节是唯一的活动清单；各节「已落地」保留细节与证据，避免两处清单漂移。
+
+### 11.1 剩下的 P1
+
+**P1-08 外壳每帧的字符串与 id 税**（`app/shell.rs` / `app.rs`，每帧 150–250 次分配）：
+
+- `tr()` 返回 `String`（全仓 425 处 `self.tr(`），每个标签/按钮每帧一次分配；
+- 侧栏、tab、列表的 `format!` 元素 id 每帧重建（约 20+ 处）；
+- 状态栏每帧重拼分支/选中/计数。
+
+建议顺序：`tr` 返回 `&'static str`（编译器暴露所有需要所有权的调用点）→ id 进模型（`Tab` / `PaneRuntime` / workspace 行，随模型生命周期保存）→ 状态栏按 `(selection, branch, counts)` 修订缓存。面广但每步可独立验证，建议分两批。
+
+### 11.2 部分完成
+
+**P2-16（cells 分配复用）**：同画面不重复发布已完成（见 §5 已落地）。剩下把旧 `Arc<Frame>` 交还 actor 复用 cells；收益低于“不重绘”，需要一条 UI→actor 的回传通道。优先级最低，列在这里防遗忘。
+
+### 11.3 未动的 15 条 P2
+
+| ID | 位置 | 问题 | 建议 |
+| --- | --- | --- | --- |
+| P2-01 | `ui/terminal_view.rs` | 选区拖动同一格也 `cx.notify()` | 值变才 notify |
+| P2-02 | `ui/terminal_view.rs` | `metrics()` 每次指针事件重新 shape "M" | 缓存 cell 尺寸 |
+| P2-03 | `ui/terminal_view.rs` | 每帧每 pane 注册 3 个 window 鼠标监听 | 只在拖动中注册 |
+| P2-04 | `ui/terminal_view.rs` | `line_from_frame` 每字符分配 + 每键克隆 Meta | 直接 push；读 `Arc<SessionMeta>` |
+| P2-05 | `cob-history` | 每键全量前缀扫描 | 前缀 ≥2 或按 `(prefix, revision)` 缓存 |
+| P2-07 | `app/settings.rs` | 主题行无条件建 options；每帧 clone diagnostics | options 进 `when(menu_open)` |
+| P2-08 | `app/settings.rs` | 快捷键页每帧 clone map + O(n²) 冲突检测 | 变更时算一次存 `HashSet` |
+| P2-09 | `app/context_menu.rs` | 每帧重建菜单项 | 打开时建一次，scm 变更时失效 |
+| P2-10 | `app/shell.rs` | zoom 图标 5 div / 8 quad | 一个 `canvas` |
+| P2-14 | `ui/kit/row.rs` / `gpui` | 每行 boxed hover + listener + hitbox | 列表级单 hover |
+| P2-15 | `gpui uniform_list` | 每帧 Box processor + 第 0 行重复测量 | 按 revision 缓存/绕开测量 |
+| P2-18 | `cob-git` | 20 ms 轮询 + 读管道线程 | 阻塞 `wait()` + 看门狗 |
+| P2-20 | `runtime.rs` | 2 个 tokio worker 上跑 decode/sha1 | `spawn_blocking`；按核数 |
+| P2-21 | `clipboard.rs` | 剪贴板被占用时 UI `sleep` 4×15 ms | 搬到一次性线程 |
+| P2-23 | `cob-agent/process.rs` | 每 poll clone 整棵子树 | 指纹不变跳过 clone/classify |
+
+### 11.4 验证
+
+- [`PERF-VERIFY.md`](PERF-VERIFY.md) 当前 **142 条待勾选、0 条已记录**。
+- 自动基线：`scripts/smoke.ps1 -Phases preview,bigfile`（fixture 由 `scripts/perf-fixture.ps1` 生成）需要一次真实桌面会话留档；其余 phase 见脚本头部。
+- 已接受的限制（不再跟踪）：元素树复用（GPUI `refreshing` 门控）、动图帧数上限、最小化检测（Win32 枚举）。
+
+### 11.5 建议施工顺序
+
+1. P1-08 的 `tr` 返回类型（编译器驱动，一次成型）。
+2. P1-08 的 id 进模型 + 状态栏缓存。
+3. P2-14 / P2-15（列表 hover 与 `uniform_list` 测量，列表密集场景收益最大）。
+4. 其余 P2 按“有实际卡顿报告”挑选；P2-16 的 cells 复用最后做。

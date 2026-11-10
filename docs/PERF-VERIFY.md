@@ -5,6 +5,7 @@
 - 关联报告：[`docs/PERF-AUDIT-2026-11-10.md`](PERF-AUDIT-2026-11-10.md)（每条都带审计 ID）
 - 原则：软渲染相关项一律用 `COBDECK_FORCE_SOFTWARE=1` 复现，不必找一台没有显卡的电脑
 - 判定：观感类改动以"与改动前逐屏对比一致"为准；时序类改动以"与浏览器/上一版本节奏一致 + CPU 回落"为准
+- 当前状态（2026-11-11）：**142 条待勾选、0 条已记录**；「已验证」表为空。剩余实现项见审计 §11
 
 ## 怎么跑
 
@@ -20,6 +21,10 @@ powershell -ExecutionPolicy Bypass -File ./scripts/run.ps1 -Release
 
 # 帧预算基准（现有 fixture：10 万文件树 / 2001 变更 / 2 万搜索命中 / 10k 行 diff）
 powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1
+
+# 大文档基线：475 KB Markdown 预览 + 5 MiB 编辑器（需要真实桌面会话）
+powershell -ExecutionPolicy Bypass -File ./scripts/perf-fixture.ps1
+powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1 -Phases preview,bigfile
 ```
 
 日志位置：`%LOCALAPPDATA%\cobdeck\cobdeck.log`。关注两类行：

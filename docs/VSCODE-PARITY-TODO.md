@@ -1,6 +1,6 @@
 # VS Code 对齐待办事项
 
-更新于 2026-11-08。产品需求见 [PRD.md](PRD.md)，已确认的产品意图与架构取舍见 [PRODUCT.md](PRODUCT.md)；本文只记录实现待办，不改变 PRD 的产品目标。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
+更新于 2026-11-11。产品需求见 [PRD.md](PRD.md)，已确认的产品意图与架构取舍见 [PRODUCT.md](PRODUCT.md)；本文只记录实现待办，不改变 PRD 的产品目标。设计与已完成进度见 [VSCODE-PARITY.md](VSCODE-PARITY.md)。
 
 > **优先级（2026-10-30 调整）**：**阶段一 = VS Code 对齐（功能 + 渲染性能）**，按下方 A1–A5 顺序推进；**阶段二 = shell / 终端 / Agent 打磨**（P3 真实 UI 验证、P7 剩余、P8）。Agent 归属、SSH 远端探测和诊断入口已完成并冻结，不在阶段一继续扩展。
 >
@@ -235,7 +235,7 @@
   - [x] 真实窗口 60fps 基准（2026-11-04）：`scripts\smoke.ps1` 在 release 构建下实测 100k 文件树、2001 个 Git 变更、10k 行 diff、20000 条搜索结果；元素构造平均 0.12–0.31 ms、最差 2.37 ms，均低于 16.7 ms。只覆盖构造阶段。
 - [x] 大文件/长行视口：普通编辑器 100k 行上限（超出显示提示，不再静默截断）、单行 4,000 列裁切、图片查看器 32 MB/32 MP 解码上限与降级提示（2026-10-31）。
 - [x] 真实窗口自动化冒烟（2026-11-04）：`scripts\ui.ps1`（wait/shot/click/type/scroll/drag）+ `scripts\smoke.ps1`（每阶段独立状态目录、截图、`frame budget` 报告）；目前覆盖启动、GIT、SEARCH 和 diff 打开/滚动。
-- [x] 交互延迟（2026-11-06 记录并修复）：pane / tab 激活的 Git 刷新改为后台线程 + generation（实测 453 ms → 1.14 ms），分支/日志/储藏只在 GIT 面板可见时取；`persist_layouts` 改为 250 ms 去抖，退出与删除工作区时同步 flush（不再每次布局变更都在 UI 线程 `fsync`）；终端 paint 计时实测平均 0.52 ms / 最大 3.20 ms，`ShapedLine` 缓存经测量后决定不做。见 [CODE-REVIEW-2026-11-01.md](CODE-REVIEW-2026-11-01.md) §9.21 的 `PERF-01 ~ 03`。
+- [x] 交互延迟（2026-11-06 记录并修复）：pane / tab 激活的 Git 刷新改为后台线程 + generation（实测 453 ms → 1.14 ms），分支/日志/储藏只在 GIT 面板可见时取；`persist_layouts` 改为 250 ms 去抖，退出与删除工作区时同步 flush（不再每次布局变更都在 UI 线程 `fsync`）；终端 paint 计时实测平均 0.52 ms / 最大 3.20 ms。**2026-11-11 补**：终端逐行 `ShapedLine` 缓存（`TerminalPaintCache`，按 cells 比较、只 shape 变化行）已落地，见 [PERF-AUDIT](PERF-AUDIT-2026-11-10.md) P1-01 第三步。见 [CODE-REVIEW-2026-11-01.md](CODE-REVIEW-2026-11-01.md) §9.21 的 `PERF-01 ~ 03`。
 
 ## P7：PRD 产品缺口（原生 + SSH）
 
@@ -424,6 +424,7 @@
 - [ ] 远程窗口 GUI 冒烟：FILES 粘贴/上传、SEARCH 替换、编辑器保存（服务层与 e2e 已通过）。
 
 **独立计划**
+- [ ] 无 GPU 性能审计剩余项：**P1-08**（`tr` 返回类型、每帧元素 id、状态栏缓存）、**P2-16**（cells 分配复用）、15 条 P2；活跃清单与建议顺序见 [`PERF-AUDIT-2026-11-10.md`](PERF-AUDIT-2026-11-10.md) §11，人工验证见 [`PERF-VERIFY.md`](PERF-VERIFY.md)（142 项待勾）。
 - [ ] `docs/THEMING.md` P0–P7：主题扩展、`cob-theme`、`ThemeSnapshot`、`ui/kit`、动效与文档（5 个未完成条目，全部是人工验收：14 主题目检、自定义主题/热重载、smoke 帧预算、关闭外观、关闭主题）。P0–P5 与 P1-7、P7 全部完成（2026-11-08：`cob-theme`/TOML/用户目录、`ThemeSnapshot`、`Tone` 行模型、`UiMetrics`/`TerminalStyle`、`ui/kit`、`[motion]`/`ui/motion`/`ui/material`、JSON Schema、作者教程、目录指纹自动重载与 `COBDECK_THEME_DIR`）。P6-3（滚动条淡出/惯性）经产品决定不做（成本高、收益低，且终端必须零动效）；剩余人工项见 `THEMING.md` §9。
 
 **已接受的限制（不再作为待办跟踪）**
@@ -431,6 +432,6 @@
 - keyboard-interactive 一次性验证码无输入 UI（`~/.ssh/config` 与 Agent 已支持）。
 - 远程搜索不读取 `.gitignore`（远程 FILES 会读取）。
 - GIT-15 远程 non-UTF-8 路径不可表示（SFTP 文件名为 UTF-8 字符串）。
-- `render_diff_row` / `render_editor` 元素树复用、Markdown 预览元素树重建（GPUI 结构性成本，测量后接受）。
+- `render_diff_row` / `render_editor` 元素树复用（GPUI 结构性成本，测量后接受）；Markdown 预览已改为按块虚拟化，不再属于此项。
 - 多仓库/多根 workspace、Search Editor、Entity 级渲染隔离（产品决定不做）。
 - 跨 tab 移动 pane（产品决定不做；同 tab 内交换已支持）。
