@@ -2364,9 +2364,16 @@ impl CobDeckApp {
     /// user's per-machine override; a theme without `[material]` stays solid
     /// regardless, and a platform without a backdrop effect (Linux today)
     /// never reports active.
+    ///
+    /// A software rasterizer keeps the window opaque even when the theme asks
+    /// for `[material]`: on Windows the material becomes acrylic, so DWM blurs
+    /// and alpha-blends the whole window on every submitted frame while the
+    /// window loses the opaque flip path. That is the most expensive thing a
+    /// CPU-composited desktop can do, and it would be paid on every frame.
     pub(super) fn glass_active(&self) -> bool {
         self.settings.window_material
             && self.theme.material().is_some()
+            && !crate::gpu::is_software()
             && cfg!(any(target_os = "windows", target_os = "macos"))
     }
 
