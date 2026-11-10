@@ -491,8 +491,9 @@ impl CobDeckApp {
             return false;
         };
         let expected = (!etag.is_empty()).then_some(etag.as_str());
+        let is_remote = remote.is_some();
         match service.write_file_encoded(&path, &text, encoding, eol, expected, force) {
-            FsReply::Ready(result) => self.finish_save(id, result, &text, remote.is_some(), cx),
+            FsReply::Ready(result) => self.finish_save(id, result, &text, is_remote, cx),
             FsReply::Pending(rx) => {
                 if let Some(file) = self.editors.iter_mut().find(|file| file.id == id) {
                     file.saving = true;
@@ -503,7 +504,7 @@ impl CobDeckApp {
                         return;
                     };
                     let _ = this.update(cx, |this, cx| {
-                        this.finish_save(id, result, &saved_text, true, cx);
+                        this.finish_save(id, result, &saved_text, is_remote, cx);
                     });
                 })
                 .detach();

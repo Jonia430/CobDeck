@@ -2453,6 +2453,9 @@ impl Drop for CobDeckApp {
         if self.startup_remote.is_some() {
             return;
         }
+        // A save requested in the final frames runs on a worker so the UI never
+        // waits for `fsync`; wait for the last one so it still reaches the disk.
+        crate::fs_service::wait_for_pending_writes(Duration::from_secs(3));
         // Hot exit: keep dirty buffers in `backups/` for the next launch.
         if self.settings.editor.hot_exit {
             self.write_hot_exit_backups();

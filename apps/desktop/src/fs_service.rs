@@ -3,14 +3,17 @@
 //! The backends keep their own I/O: `LocalFs` is synchronous, `RemoteFs` runs
 //! on the tokio runtime. `FilesService` dispatches to the right one and
 //! normalizes both results to `cob-fs` types, so a handler carries one copy of
-//! the logic instead of a local and a remote branch. Local operations come
-//! back as [`FsReply::Ready`]; remote ones as [`FsReply::Pending`].
+//! the logic instead of a local and a remote branch. Local reads come back as
+//! [`FsReply::Ready`]; a local write runs on a worker, because the write ends
+//! with `fsync` on the UI thread's frame budget, and remote operations are
+//! always [`FsReply::Pending`].
 //!
 //! `cob-explorer` stays a pure model: it never sees this type or a future.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::runtime;
 use async_channel::Receiver;
@@ -509,14 +512,18 @@ impl FilesService {
         force: bool,
     ) -> FsReply<WriteResult> {
         match self {
-            Self::Local(fs) => FsReply::Ready(fs.write_file_encoded(
-                path,
-                text,
-                encoding,
-                eol,
-                expected_etag,
-                force,
-            )),
+            Self::Local(fs) => {
+                // The write ends with `fsync` plus an atomic rename; running it
+                // here froze the UI for the duration of the file. It now runs
+                // on a worker and the result arrives exactly like a remote one.
+                let fs = fs.clone();
+                let path = path.to_string();
+                let text = text.to_string();
+                let expected = expected_etag.map(str::to_string);
+                pending_write(move || {
+                    fs.write_file_encoded(&path, &text, encoding, eol, expected.as_deref(), force)
+                })
+            }
             Self::Remote(fs) => {
                 let fs = fs.clone();
                 let path = path.to_string();
@@ -1175,6 +1182,96 @@ fn pending<T: Send + 'static>(
     let (tx, rx) = async_channel::bounded(1);
     runtime::runtime().spawn(async move {
         let _ = tx.send(future.await.map_err(map_remote_error)).await;
+    });
+    FsReply::Pending(rx)
+}
+
+/// Local writes that have not reached the disk yet.
+///
+/// A save now returns before its bytes are on disk, so the process must be able
+/// to wait for the last one before it exits. Remote writes are not counted:
+/// they belong to a network session the process cannot flush anyway.
+static WRITES_IN_FLIGHT: WriteGate = WriteGate::new();
+
+struct WriteGate {
+    count: Mutex<usize>,
+    drained: Condvar,
+}
+
+/// Decrements the counter when the write it guards is finished (or panicked).
+struct WriteInFlight;
+
+impl WriteGate {
+    const fn new() -> Self {
+        Self {
+            count: Mutex::new(0),
+            drained: Condvar::new(),
+        }
+    }
+
+    fn begin(&self) -> WriteInFlight {
+        *self
+            .count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+        WriteInFlight
+    }
+
+    fn finish(&self) {
+        let mut count = self
+            .count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *count = count.saturating_sub(1);
+        self.drained.notify_all();
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut count = self
+            .count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *count > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, _) = self
+                .drained
+                .wait_timeout(count, remaining.min(Duration::from_millis(50)))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            count = guard;
+        }
+        true
+    }
+}
+
+impl Drop for WriteInFlight {
+    fn drop(&mut self) {
+        WRITES_IN_FLIGHT.finish();
+    }
+}
+
+/// Wait until every local write started so far has reached the disk.
+///
+/// Called from the window's `Drop`: a save requested in the last frames runs on
+/// a worker by design, and the process must not exit before its atomic rename
+/// lands.
+pub(super) fn wait_for_pending_writes(timeout: Duration) -> bool {
+    WRITES_IN_FLIGHT.wait(timeout)
+}
+
+/// Run a blocking local write on a worker thread.
+fn pending_write<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, FsError> + Send + 'static,
+) -> FsReply<T> {
+    let (tx, rx) = async_channel::bounded(1);
+    let in_flight = WRITES_IN_FLIGHT.begin();
+    std::thread::spawn(move || {
+        let result = work();
+        let _ = tx.send_blocking(result);
+        drop(in_flight);
     });
     FsReply::Pending(rx)
 }

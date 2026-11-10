@@ -229,6 +229,8 @@ match service.write_file_encoded(&path, &text, encoding, eol, expected, force) {
 
 **修法**：本地分支也走 `worker`（`FsReply::Pending` 路径已存在），`finish_save` 回 UI 执行；`Drop`/关窗/切工作区对 pending 保存做一次同步 flush。
 
+**已落地（2026-11-10）**：`FilesService::write_file_encoded` 的本地分支改为 `pending_write`（worker 线程 + 有界回执），`save_file_at` 的既有 `Pending` 分支直接接管（`saving` 标志、`close_after_save`、失败保留 buffer 全部复用）；`fs_service` 维护在飞写入计数，`Drop` 里 `wait_for_pending_writes(3s)` 兜住退出前最后几帧的保存。人工验证见 `docs/PERF-VERIFY.md`。
+
 ### P1-04 文件 watcher：无界队列 + 无忽略过滤 + UI 线程逐路径处理
 
 **位置**：`apps/desktop/src/app/files.rs:474-516`（`std::sync::mpsc::channel()` 无界、`collect_watch_event` 无去重、200 ms 合流窗但 `paths` 无上限）、`files.rs:545`（先 push 再判忽略）、`files.rs:594-618`（O(editors×paths) 比较，命中就 `stat` + 整文件读 + etag）
