@@ -177,10 +177,13 @@ pub struct ExplorerState {
     nested_collapsed: BTreeSet<String>,
     /// `explorer.badges`, compiled once when settings change.
     badges: Vec<BadgeRule>,
-    /// Bumped by every mutation. The desktop layer caches the flattened row
-    /// model against this value; a mutation that forgets to bump leaves stale
-    /// rows on screen.
+    /// Bumped by every mutation that changes the flattened rows. The desktop
+    /// layer caches the flattened row model against this value; a mutation that
+    /// forgets to bump leaves stale rows on screen.
     revision: u64,
+    /// Bumped by selection changes. The row model resolves `selected` while
+    /// painting, so selection must not invalidate it.
+    selection_revision: u64,
 }
 
 impl Default for ExplorerState {
@@ -196,6 +199,7 @@ impl Default for ExplorerState {
             nested_collapsed: BTreeSet::new(),
             badges: Vec::new(),
             revision: 0,
+            selection_revision: 0,
         }
     }
 }
@@ -205,13 +209,25 @@ impl ExplorerState {
         Self::default()
     }
 
-    /// Monotonic revision of the tree, selection and presentation settings.
+    /// Monotonic revision of the tree and presentation settings. Selection is
+    /// deliberately excluded: the FILES row model resolves `selected` while
+    /// painting, so a click or an arrow key must not rebuild it.
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
+    /// Monotonic revision of the selection only.
+    pub fn selection_revision(&self) -> u64 {
+        self.selection_revision
+    }
+
     fn touch(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Selection changes get their own counter: the row model ignores them.
+    fn touch_selection(&mut self) {
+        self.selection_revision = self.selection_revision.wrapping_add(1);
     }
 
     pub fn set_nodes(&mut self, mut nodes: Vec<ExplorerNode>) {
@@ -495,7 +511,7 @@ impl ExplorerState {
         self.selection.clear();
         self.selection.insert(path.to_string());
         self.anchor = Some(path.to_string());
-        self.touch();
+        self.touch_selection();
     }
 
     pub fn toggle_selection(&mut self, path: &str) {
@@ -503,7 +519,7 @@ impl ExplorerState {
             self.selection.insert(path.to_string());
         }
         self.anchor = Some(path.to_string());
-        self.touch();
+        self.touch_selection();
     }
 
     /// Shift-click across the flattened visible rows.
@@ -522,13 +538,13 @@ impl ExplorerState {
         self.selection.clear();
         self.selection.extend(ordered[lo..=hi].iter().cloned());
         self.anchor = Some(target.to_string());
-        self.touch();
+        self.touch_selection();
     }
 
     pub fn clear_selection(&mut self) {
         self.selection.clear();
         self.anchor = None;
-        self.touch();
+        self.touch_selection();
     }
 
     /// Expand every ancestor of `path`, select it and return whether it exists
@@ -631,7 +647,7 @@ impl ExplorerState {
         let rows = self.visible_rows();
         self.selection = rows.iter().map(|row| row.path.clone()).collect();
         self.anchor = rows.first().map(|row| row.path.clone());
-        self.touch();
+        self.touch_selection();
     }
 
     // -- rendering ---------------------------------------------------------
@@ -1214,13 +1230,22 @@ mod tests {
         fn assert_bump(state: &mut ExplorerState, before: &mut u64) {
             assert!(
                 state.revision() > *before,
-                "a mutation must bump the revision, otherwise the cached FILES rows go stale"
+                "a tree mutation must bump the revision, otherwise the cached FILES rows go stale"
             );
             *before = state.revision();
+        }
+        /// Selection has its own counter; the row model no longer holds it.
+        fn assert_selection_bump(state: &mut ExplorerState, before: &mut u64) {
+            assert!(
+                state.selection_revision() > *before,
+                "a selection change must bump the selection revision"
+            );
+            *before = state.selection_revision();
         }
 
         let mut state = ExplorerState::new();
         let mut before = state.revision();
+        let mut selection_before = state.selection_revision();
         state.set_nodes(vec![dir(
             "src",
             vec![file("src/main.rs"), file("src/lib.rs")],
@@ -1245,15 +1270,15 @@ mod tests {
         state.set_all_expanded(true);
         assert_bump(&mut state, &mut before);
         state.select_only("src");
-        assert_bump(&mut state, &mut before);
+        assert_selection_bump(&mut state, &mut selection_before);
         state.toggle_selection("src/main.rs");
-        assert_bump(&mut state, &mut before);
+        assert_selection_bump(&mut state, &mut selection_before);
         state.select_range(&["src".to_string()], "src", "src");
-        assert_bump(&mut state, &mut before);
+        assert_selection_bump(&mut state, &mut selection_before);
         state.clear_selection();
-        assert_bump(&mut state, &mut before);
+        assert_selection_bump(&mut state, &mut selection_before);
         state.select_all_visible();
-        assert_bump(&mut state, &mut before);
+        assert_selection_bump(&mut state, &mut selection_before);
         state.insert(None, dir("tools", vec![]));
         assert_bump(&mut state, &mut before);
         state.remove("tools");

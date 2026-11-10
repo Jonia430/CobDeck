@@ -1065,16 +1065,26 @@ enum FileListRow {
         depth: usize,
         kind: ExplorerKind,
         expanded: bool,
-        selected: bool,
         has_error: bool,
         has_nested: bool,
         badge: Option<FileBadge>,
         editing: bool,
         ordered: Rc<Vec<String>>,
-        /// Prebuilt in `build_file_rows`: the whole selection shares one
-        /// payload instead of every selected row collecting it again.
-        drag: Rc<FileDrag>,
     },
+}
+
+/// The selection snapshot every FILES row painted in one frame shares.
+///
+/// Selection used to be baked into the row model, so a click or an arrow key
+/// rebuilt the whole flatten. Rows now resolve `selected` and build their drag
+/// payload from this snapshot, which is rebuilt only when the selection, the
+/// root or the backend actually changes.
+struct FilesSelection {
+    remote: bool,
+    revision: u64,
+    root: Rc<String>,
+    paths: Rc<Vec<String>>,
+    label: Option<String>,
 }
 
 enum GitTreeRow<'a> {
@@ -1637,6 +1647,9 @@ pub struct CobDeckApp {
     /// 10 ms per rebuild, and the dock re-renders on every notify; the key
     /// covers every input `build_file_rows` reads.
     file_rows_cache: RefCell<Option<(FileRowsKey, Rc<Vec<FileListRow>>)>>,
+    /// Selection + drag root shared by the painted FILES rows; see
+    /// [`FilesSelection`].
+    files_selection: RefCell<Option<FilesSelection>>,
     /// Bumped whenever `git_status` is replaced, so the FILES row cache and
     /// the Git badges cannot go stale behind a repository refresh.
     git_status_revision: u64,
@@ -2115,6 +2128,7 @@ impl CobDeckApp {
             git_rows_cache: RefCell::new((0, Rc::new(Vec::new()))),
             search_rows_cache: RefCell::new(SearchRowsCache::default()),
             file_rows_cache: RefCell::new(None),
+            files_selection: RefCell::new(None),
             git_status_revision: 0,
             diff_rows_cache: RefCell::new(None),
             quick_diff_marks: HashMap::new(),

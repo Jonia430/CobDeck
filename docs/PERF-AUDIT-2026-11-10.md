@@ -310,6 +310,8 @@ fn sync_meta(&mut self, change: MetaChange, force: bool) {
 
 **风险**：`FileDrag` 的 `paths` 是模型的一部分（拖拽载荷），摘出 `selected` 后必须在按下拖动时按当前 selection 现算，或另给 revision（与已修复的 `git_rows_revision` 同款约定）。
 
+**已落地（2026-11-10）**：`cob-explorer` 拆出 `selection_revision`，选中操作不再抬 `revision`；`FileListRow::Tree` 去掉 `selected`/`drag`，paint 时用 `explorer.is_selected` 解析，拖拽载荷改由每帧一份 `FilesSelection` 快照（按"选中修订 + 后端 + 根"失效）生成，只有可见行付代价；`build_file_rows` 建一次 `path → &GitFile` 索引传给 `git_badge`，替代逐行全表扫描。剩下的是键盘路径自己再 flatten 一次（`files.rs:385-395`），下次一起收。人工验证见 `docs/PERF-VERIFY.md`。
+
 ### P1-12 GIT：默认展开的提交/储藏行每帧无条件构建 + 行内 action 的 hitbox 密度
 
 **位置**：`apps/desktop/src/app/scm.rs:1004-1021`（`graph_rows` 在折叠判断之外构建；`git_graph_open` 默认 `true`，`app.rs:2111`）、`scm.rs:261`（每个文件行 3–6 个 `row_action`）、`crates/cob-scm/src/lib.rs:417`（`is_selected` 线性 `any`）

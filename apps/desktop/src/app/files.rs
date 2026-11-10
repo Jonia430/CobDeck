@@ -1834,18 +1834,6 @@ impl CobDeckApp {
                 .map(|row| row.path.clone())
                 .collect::<Vec<_>>(),
         );
-        // One drag payload per frame, shared by every row that carries it.
-        let drag_root = Rc::new(if remote {
-            self.tree.root.clone().unwrap_or_default()
-        } else {
-            self.fs
-                .as_ref()
-                .map(|fs| fs.root().to_string_lossy().into_owned())
-                .unwrap_or_default()
-        });
-        let selected_paths: Rc<Vec<String>> = Rc::new(self.explorer_for(remote).selected_paths());
-        let selection_label = (selected_paths.len() > 1)
-            .then(|| format!("{} {}", selected_paths.len(), self.tr("items", "项")));
         let inline = self
             .inline_file_edit
             .as_ref()
@@ -1866,6 +1854,18 @@ impl CobDeckApp {
             directory: matches!(edit.action, InlineFileAction::NewDir),
         };
         let mut inline_rendered = false;
+        // One path index per rebuild instead of a scan per row.
+        let git_by_path: HashMap<&str, &GitFile> = self
+            .git_status
+            .as_ref()
+            .map(|status| {
+                status
+                    .files
+                    .iter()
+                    .map(|file| (file.path.as_str(), file))
+                    .collect()
+            })
+            .unwrap_or_default();
         if let Some(edit) = new_edit
             && anchor.is_none()
         {
@@ -1886,30 +1886,14 @@ impl CobDeckApp {
                     tooltip: None,
                 }
             });
-            let drag = if row.selected && !selected_paths.is_empty() {
-                FileDrag {
-                    remote,
-                    root: drag_root.clone(),
-                    paths: selected_paths.clone(),
-                    label: selection_label.clone().unwrap_or_else(|| row.name.clone()),
-                }
-            } else {
-                FileDrag {
-                    remote,
-                    root: drag_root.clone(),
-                    paths: Rc::new(vec![row.path.clone()]),
-                    label: row.name.clone(),
-                }
-            };
             rows.push(FileListRow::Tree {
-                badge: custom_badge.or_else(|| self.git_badge(&row.path, row.kind.is_dir())),
+                badge: custom_badge
+                    .or_else(|| self.git_badge(&git_by_path, &row.path, row.kind.is_dir())),
                 path: row.path.clone(),
                 name: row.name,
-                drag: Rc::new(drag),
                 depth: row.depth,
                 kind: row.kind,
                 expanded: row.expanded,
-                selected: row.selected,
                 has_error: row.has_error,
                 has_nested: row.has_nested,
                 editing,
@@ -1970,6 +1954,67 @@ impl CobDeckApp {
             .into_any_element()
     }
 
+    /// The drag payload for one row. Selected rows share the frame's selection
+    /// snapshot, which is why the row model no longer carries it.
+    fn file_drag_for(&self, remote: bool, path: &str, name: &str, selected: bool) -> Rc<FileDrag> {
+        let selection = self.files_selection_for(remote);
+        if selected && !selection.paths.is_empty() {
+            Rc::new(FileDrag {
+                remote,
+                root: selection.root.clone(),
+                paths: selection.paths.clone(),
+                label: selection.label.clone().unwrap_or_else(|| name.to_string()),
+            })
+        } else {
+            Rc::new(FileDrag {
+                remote,
+                root: selection.root.clone(),
+                paths: Rc::new(vec![path.to_string()]),
+                label: name.to_string(),
+            })
+        }
+    }
+
+    /// The selection snapshot for the current frame, rebuilt only when the
+    /// selection, the backend or the tree root changes.
+    fn files_selection_for(&self, remote: bool) -> std::cell::Ref<'_, FilesSelection> {
+        let revision = self.explorer_for(remote).selection_revision();
+        let root = self.files_drag_root(remote);
+        let stale = match self.files_selection.borrow().as_ref() {
+            Some(entry) => {
+                entry.remote != remote || entry.revision != revision || *entry.root != *root
+            }
+            None => true,
+        };
+        if stale {
+            let paths = self.explorer_for(remote).selected_paths();
+            let label =
+                (paths.len() > 1).then(|| format!("{} {}", paths.len(), self.tr("items", "项")));
+            *self.files_selection.borrow_mut() = Some(FilesSelection {
+                remote,
+                revision,
+                root: Rc::new(root.into_owned()),
+                paths: Rc::new(paths),
+                label,
+            });
+        }
+        std::cell::Ref::map(self.files_selection.borrow(), |entry| {
+            entry.as_ref().expect("the snapshot was just filled")
+        })
+    }
+
+    /// Root the FILES drag payload is relative to.
+    fn files_drag_root(&self, remote: bool) -> std::borrow::Cow<'_, str> {
+        if remote {
+            std::borrow::Cow::Borrowed(self.tree.root.as_deref().unwrap_or(""))
+        } else {
+            match self.fs.as_ref() {
+                Some(fs) => fs.root().to_string_lossy(),
+                None => std::borrow::Cow::Borrowed(""),
+            }
+        }
+    }
+
     pub(super) fn file_list_row_element(
         &self,
         row: &FileListRow,
@@ -1986,29 +2031,31 @@ impl CobDeckApp {
                 depth,
                 kind,
                 expanded,
-                selected,
                 has_error,
                 has_nested,
                 badge,
                 editing,
                 ordered,
-                drag,
-            } => self.tree_row_element(
-                path,
-                name,
-                *depth,
-                *kind,
-                *expanded,
-                *selected,
-                *has_error,
-                *has_nested,
-                badge.clone(),
-                *editing,
-                ordered.clone(),
-                drag.clone(),
-                remote,
-                cx,
-            ),
+            } => {
+                let selected = self.explorer_for(remote).is_selected(path);
+                let drag = self.file_drag_for(remote, path, name, selected);
+                self.tree_row_element(
+                    path,
+                    name,
+                    *depth,
+                    *kind,
+                    *expanded,
+                    selected,
+                    *has_error,
+                    *has_nested,
+                    badge.clone(),
+                    *editing,
+                    ordered.clone(),
+                    drag,
+                    remote,
+                    cx,
+                )
+            }
         }
     }
 
@@ -2267,9 +2314,20 @@ impl CobDeckApp {
     /// The Git decoration for one FILES row. Directories aggregate every
     /// descendant: the worst status wins, the color is dimmed to show that it
     /// is inherited, and the tooltip lists the status breakdown.
-    pub(super) fn git_badge(&self, path: &str, is_dir: bool) -> Option<FileBadge> {
+    /// Badge for one FILES row, using a status index built once per row model.
+    ///
+    /// `by_path` replaces the per-row `find` over every changed file; a
+    /// repository with thousands of changes made each flattened row scan the
+    /// whole list. A directory still scans for its descendants, but there are
+    /// far fewer visible directories than files.
+    fn git_badge(
+        &self,
+        by_path: &HashMap<&str, &GitFile>,
+        path: &str,
+        is_dir: bool,
+    ) -> Option<FileBadge> {
         let status = self.git_status.as_ref()?;
-        if let Some(file) = status.files.iter().find(|file| file.path == path) {
+        if let Some(file) = by_path.get(path) {
             return Some(self.file_badge(file));
         }
         if !is_dir {
