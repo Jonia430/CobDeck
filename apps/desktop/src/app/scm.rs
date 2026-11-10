@@ -1011,7 +1011,10 @@ impl CobDeckApp {
         });
 
         let mut graph_rows: Vec<AnyElement> = Vec::new();
-        if self.git_log.is_empty() {
+        if !self.git_graph_open {
+            // Collapsed: the consumer below only mounts these rows when open,
+            // so building them here would be pure waste on every frame.
+        } else if self.git_log.is_empty() {
             graph_rows.push(
                 div()
                     .px_3()
@@ -1104,7 +1107,8 @@ impl CobDeckApp {
             );
 
         let mut stash_rows: Vec<AnyElement> = Vec::new();
-        for stash in &self.git_stashes {
+        // Collapsed stashes only paint their header; skip building the rows.
+        for stash in self.git_stashes.iter().filter(|_| self.git_stashes_open) {
             let index = stash.index;
             let name = stash.name.clone();
             let date = stash.date.clone();

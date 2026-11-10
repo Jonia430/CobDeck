@@ -134,6 +134,16 @@ powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1
 - [ ] 在 `target/` 或 `node_modules/` 里制造大量写入：不应触发任何编辑器重读或 FILES 刷新。
 - [ ] `git checkout` 后 GIT 面板仍自动刷新（`.git` 事件仍置 `git_relevant`）。
 
+### GIT 面板与元数据（P1-12 / P1-07）
+
+关联提交：折叠时不再构建提交/储藏行（P1-12）、`sync_meta` 条件先行（P1-07）
+
+- [ ] GIT 面板折叠提交图（GRAPH）后：滚动变更列表应更顺；展开后提交行正常显示。
+- [ ] 储藏（STASHES）折叠时只显示表头，展开后行动作可用（apply/pop/drop）。
+- [ ] 展开/折叠反复切换多次：无行错位、无重复行。
+- [ ] 持续输出（`while(1){echo x}`）时：侧栏的 Agent 状态/标题仍在 ~250ms 内更新，不出现明显延迟。
+- [ ] 进程退出的事件仍立即反映（`meta()` 的 force 路径未受影响）。
+
 ---
 
 ## 已验证

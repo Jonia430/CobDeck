@@ -327,6 +327,8 @@ fn sync_meta(&mut self, change: MetaChange, force: bool) {
 
 **修法**：`graph_rows`/`stash_rows` 的构建搬进 `.when(graph_open, …)` 闭包；action 只在 hover 行构建（列表级一个 `on_mouse_move` 算 hovered index），右侧留固定宽度槽位；`is_selected` 改 `(section, path)` 的哈希/有序索引（索引要在 5 个选中变更点同步维护）。
 
+**已落地（部分，2026-11-10）**：`graph_rows` 在 `git_graph_open` 为假时不再构建（消费点本来就在 `.when(graph_open)` 里），`stash_rows` 在 `git_stashes_open` 为假时跳过（折叠时只画表头）。**未做**：行内 action 的按需构建（hitbox 密度）与 `is_selected` 索引。人工验证见 `docs/PERF-VERIFY.md`。
+
 ### P1-13 列表行的展示串每帧重建（FILES / GIT / SEARCH）
 
 **位置**：
