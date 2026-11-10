@@ -42,6 +42,28 @@ impl CobDeckApp {
             .any(|pane| pane.view.read(cx).owns_keyboard(window, cx))
     }
 
+    /// Tie each pane's frame publishing to what is actually on screen.
+    ///
+    /// A pane in a background tab still owns a live session; without this its
+    /// actor builds a full viewport snapshot (and a wake) every frame interval
+    /// for a picture nobody paints. The command is only sent when the state
+    /// flips, so a settled layout costs one comparison per pane per frame.
+    pub(super) fn sync_pane_visibility(&mut self) {
+        let tab = self.layout.active();
+        let zoomed = tab.and_then(|tab| tab.zoomed_pane());
+        for (pane_id, pane) in self.panes.iter_mut() {
+            let visible = match (tab, zoomed) {
+                (_, Some(zoomed)) => pane_id == zoomed,
+                (Some(tab), None) => tab.contains(pane_id),
+                (None, None) => false,
+            };
+            if pane.visible != visible {
+                pane.visible = visible;
+                pane.session.set_visible(visible);
+            }
+        }
+    }
+
     /// Whether a dialog or the command palette is capturing keys, in which
     /// case editor navigation shortcuts should leave the keys alone.
     pub(super) fn modal_is_open(&self) -> bool {
@@ -345,6 +367,7 @@ impl CobDeckApp {
                 ssh_ip: None,
                 remote_fs: None,
                 remote_root: None,
+                visible: false,
             },
         );
         pane_id

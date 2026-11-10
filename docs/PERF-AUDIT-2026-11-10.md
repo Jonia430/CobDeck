@@ -247,6 +247,8 @@ match service.write_file_encoded(&path, &text, encoding, eol, expected, force) {
 
 **修法**：切换 tab/工作区时对离开的 pane `set_frame_interval(250ms)`，进入的恢复 `gpu::frame_interval()` 并 `publish_now`（`Command::SetFrameInterval` 已存在，`actor.rs:1093`）；更好的做法是新增 `Command::SetVisible(bool)`，隐藏时只累加 dirty 不发布。
 
+**已落地（2026-11-10）**：采用后者。新增 `Command::SetVisible(bool)` / `SessionHandle::set_visible`：隐藏时只置 dirty、不建快照；重新可见时强制发布当前画面。UI 侧 `sync_pane_visibility` 在 render 序言里按"活动 tab 的叶子 / zoom 后的唯一 pane"计算，仅在状态翻转时发命令（每帧每 pane 一次比较、无分配）；`SpaceRuntime::take_active` 会隐藏被 stash 的工作区，新建 pane 初始隐藏，首次同步即校正。人工验证见 `docs/PERF-VERIFY.md`。
+
 ### P1-06 搜索：每个键起一个新线程全树遍历，且不可取消
 
 **位置**：`apps/desktop/src/app/search.rs:206-223`（`sync_file_search` 从 render 每帧调用，签名一变立即 `start_file_search`）、`fs_service.rs:688-719`（每次新起 OS 线程跑 `find_with_timeout` + `cob_search` 全树遍历）

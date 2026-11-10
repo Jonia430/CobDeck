@@ -362,6 +362,7 @@ impl CobDeckApp {
                             ssh_ip: None,
                             remote_fs: None,
                             remote_root: None,
+                            visible: false,
                         },
                     );
                 }

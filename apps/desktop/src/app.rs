@@ -153,6 +153,10 @@ struct PaneRuntime {
     ssh_ip: Option<String>,
     remote_fs: Option<RemoteFs>,
     remote_root: Option<String>,
+    /// Whether this pane is on screen; the session stops building frames while
+    /// it is false. New panes start hidden so the first visibility sync always
+    /// sends the real state instead of assuming one.
+    visible: bool,
 }
 
 struct SpaceRuntime {
@@ -172,12 +176,23 @@ impl SpaceRuntime {
     /// belongs to a workspace must be taken and installed together; a partial
     /// swap is what let one workspace show another's panes or editors.
     fn take_active(app: &mut CobDeckApp) -> Self {
-        Self {
+        let mut space = Self {
             layout: std::mem::take(&mut app.layout),
             panes: std::mem::take(&mut app.panes),
             editors: std::mem::take(&mut app.editors),
             active_editor: std::mem::take(&mut app.active_editor),
             nav: std::mem::take(&mut app.nav),
+        };
+        // A workspace that leaves the screen must stop building frames;
+        // `sync_pane_visibility` shows its panes again when it returns.
+        space.hide_panes();
+        space
+    }
+
+    fn hide_panes(&mut self) {
+        for pane in self.panes.values_mut() {
+            pane.visible = false;
+            pane.session.set_visible(false);
         }
     }
 
@@ -2624,6 +2639,7 @@ impl Render for CobDeckApp {
         self.sync_find(cx);
         self.sync_remote_workspace_picker(cx);
         self.sync_inline_file_edit(window, cx);
+        self.sync_pane_visibility();
         let (root_width, root_height) = logical_window_size(window);
         if let Some(pane_id) = self.focus_pending.take() {
             if let Some(pane) = self.panes.get(&pane_id) {

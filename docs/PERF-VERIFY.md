@@ -94,6 +94,16 @@ powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1
 - [ ] 关闭自动保存后按 Ctrl+S：同样异步，界面不冻结。
 - [ ] 连续快速 Ctrl+S：不会写出两份互相覆盖的内容（`saving` 标志挡住第二次）。
 
+### 隐藏 pane 不再出帧（P1-05）
+
+关联提交：`Command::SetVisible` + `sync_pane_visibility`（见"已验证"表补记）
+
+- [ ] 在标签 A 的终端里跑 `while(1){echo x}`（或一次长构建），切到标签 B 静置：CPU 应明显低于前台时；切回 A 的瞬间应显示**当前**画面，不是切走那一刻的画面。
+- [ ] 一个 tab 里分四个 pane：只有当前 tab 的 pane 出帧；切到别的 tab 后，原 tab 的 pane 停止出帧（可用任务管理器或日志观察）。
+- [ ] zoom 一个 pane：其余 pane 停止出帧；取消 zoom 后全部恢复。
+- [ ] 工作区 A 跑持续输出，切到工作区 B 静置：A 的 pane 停止出帧；切回 A 立即刷新。
+- [ ] 极窄/极矮窗口与 splitter 拖动时，画面不出现"半帧"或空白（可见性切换与 resize 的顺序不应互相打断）。
+
 ---
 
 ## 已验证

@@ -258,6 +258,11 @@ impl SessionHandle {
         let _ = self.cmd.send(Command::SetFrameInterval(interval));
     }
 
+    /// Tell the actor whether this pane is on screen. See [`Command::SetVisible`].
+    pub fn set_visible(&self, visible: bool) {
+        let _ = self.cmd.send(Command::SetVisible(visible));
+    }
+
     pub fn meta(&self) -> SessionMeta {
         self.meta.lock().clone()
     }
@@ -340,6 +345,14 @@ enum Command {
     /// second, and building a viewport snapshot for every dropped frame is
     /// wasted CPU. Bytes are never dropped by this, only intermediate frames.
     SetFrameInterval(Duration),
+    /// The pane is (or is no longer) on screen.
+    ///
+    /// A hidden pane keeps parsing output and accumulating its dirty flag but
+    /// stops building viewport snapshots: a background tab or a stashed
+    /// workspace would otherwise build a full frame per interval for a picture
+    /// nobody paints. Becoming visible publishes the current screen at once, so
+    /// a tab switch never shows the frame that was current when it was hidden.
+    SetVisible(bool),
     Kill,
 }
 
@@ -643,6 +656,7 @@ fn spawn_actor(
         backend,
         dirty: true,
         exited: false,
+        visible: true,
         last_publish: Instant::now() - Duration::from_secs(1),
         frame_interval: DEFAULT_FRAME_INTERVAL,
         tracker,
@@ -823,6 +837,8 @@ struct Actor {
     /// Minimum gap between published frames. The default matches the actor
     /// tick; a software-rendered UI raises it via `Command::SetFrameInterval`.
     frame_interval: Duration,
+    /// Whether the pane is on screen. A hidden pane stops publishing frames.
+    visible: bool,
     tracker: StatusTracker,
     meta: Arc<Mutex<SessionMeta>>,
     search: Arc<Mutex<SearchSnapshot>>,
@@ -1095,6 +1111,17 @@ impl Actor {
                 self.frame_interval = clamp_frame_interval(interval);
                 true
             }
+            Command::SetVisible(visible) => {
+                self.visible = visible;
+                if visible {
+                    // Show the current screen immediately: the last frame in
+                    // the slot is the one that was current when the pane was
+                    // hidden, not what the program has drawn since.
+                    self.dirty = true;
+                    self.publish_now();
+                }
+                true
+            }
             Command::Kill => {
                 self.backend.close();
                 self.finish(None, true)
@@ -1365,6 +1392,12 @@ impl Actor {
     }
 
     fn publish(&mut self, force: bool) {
+        // A hidden pane keeps its dirty flag but builds no snapshot; it catches
+        // up with one forced publish when it becomes visible again.
+        if !self.visible && !force {
+            self.dirty = true;
+            return;
+        }
         if !force && self.last_publish.elapsed() < self.frame_interval {
             return;
         }
@@ -1487,6 +1520,48 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// A pane in a background tab must not build frames for a picture nobody
+    /// paints, and must show the current screen the moment it comes back.
+    #[test]
+    fn a_hidden_session_stops_building_frames_until_it_is_shown_again() {
+        let (handle, peer) =
+            spawn_stream(20, 4, 100, "hidden-session".to_string()).expect("spawn stream");
+
+        // Drain the initial frame and any wake that belongs to it.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while handle.frames.take().is_none() {
+            assert!(Instant::now() < deadline, "no initial frame");
+            thread::sleep(Duration::from_millis(5));
+        }
+        while handle.wake().try_recv().is_ok() {}
+
+        handle.set_visible(false);
+        // Commands and output travel on separate channels; let the actor see
+        // the visibility change before the bytes arrive, then drop anything
+        // that was already in flight.
+        thread::sleep(Duration::from_millis(120));
+        while handle.frames.take().is_some() {}
+
+        peer.output(b"HIDDEN OUTPUT\r\n");
+        thread::sleep(Duration::from_millis(300));
+        assert!(
+            handle.frames.peek().is_none(),
+            "a hidden session must not build viewport snapshots"
+        );
+
+        handle.set_visible(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Some(frame) = handle.frames.peek() {
+                if frame.visible_text().contains("HIDDEN OUTPUT") {
+                    return;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("showing the pane must publish the current screen");
     }
 
     #[test]

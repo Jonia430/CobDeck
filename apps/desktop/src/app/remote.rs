@@ -575,6 +575,7 @@ impl CobDeckApp {
             ssh_ip: remote_ip,
             remote_fs: None,
             remote_root: root,
+            visible: false,
         };
         (pane_id, pane)
     }
