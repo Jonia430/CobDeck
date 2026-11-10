@@ -259,6 +259,8 @@ match service.write_file_encoded(&path, &text, encoding, eol, expected, force) {
 
 **修法**：加 150–250 ms 去抖（复用 git 刷新的 generation + timer 模式）；遍历接受取消标志，每 N 个目录查一次。
 
+**已落地（部分，2026-11-10）**：`sync_file_search` 在启动遍历前加 180 ms 去抖（`search_debounce` 生成号，只有最后一次停顿的查询会真正启动），忙碌状态立即置位。**真取消仍未做**：`cob_search` 的 walk 不能被中断，去抖保证的是"同一时间最多一次遍历"，不是"按键即停"；把 `AtomicBool` 传进 walker 是后续工作。命令面板的 `?term` 搜索仍无去抖。人工验证见 `docs/PERF-VERIFY.md`。
+
 ### P1-07 `sync_meta` 每块输出都克隆整个 `SessionMeta`
 
 **位置**：`crates/cob-session/src/actor.rs:959-966`；调用点 `:1292`（每块输出）、`:1311`、`:972`、`:984`

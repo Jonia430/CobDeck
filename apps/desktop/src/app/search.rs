@@ -220,7 +220,24 @@ impl CobDeckApp {
             self.file_search.busy = false;
             return;
         }
-        self.start_file_search(&query, cx);
+        // Debounce the walk. The signature changes on every keystroke and the
+        // traversal cannot be cancelled, so typing "hello" used to start five
+        // full-tree searches in parallel, each competing with the UI for a
+        // core. Only the last one after a short pause runs.
+        self.file_search.busy = true;
+        self.search_debounce = self.search_debounce.wrapping_add(1);
+        let generation = self.search_debounce;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.search_debounce == generation {
+                    this.start_file_search(&query, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn rerun_file_search(&mut self, cx: &mut Context<Self>) {
