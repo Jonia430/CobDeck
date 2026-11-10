@@ -233,7 +233,7 @@ impl From<&str> for GitError {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GitFile {
     /// Workspace-relative path shown in the UI. A name that is not valid
     /// UTF-8 arrives C-quoted; use [`GitFile::path_bytes`] for the exact
@@ -289,7 +289,7 @@ impl GitOperation {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GitStatus {
     pub is_repo: bool,
     pub root: PathBuf,
@@ -921,7 +921,7 @@ const LCS_CELL_LIMIT: usize = 4_000_000;
 /// whitespace-only edit from shifting the alignment of the untouched lines
 /// below it; the exact LCS then treats "empty" and "one space" as a change on
 /// the same line instead of inserting the next line to find a match.
-fn diff_line_ops(old: &[String], new: &[String]) -> Vec<LineOp> {
+fn diff_line_ops<T: PartialEq>(old: &[T], new: &[T]) -> Vec<LineOp> {
     let mut prefix = 0usize;
     while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
         prefix += 1;
@@ -953,7 +953,7 @@ fn diff_line_ops(old: &[String], new: &[String]) -> Vec<LineOp> {
 /// Exact LCS alignment for the changed middle of a file. The caller has
 /// already removed the common prefix/suffix, so this table only covers lines
 /// that actually differ.
-fn lcs_line_ops(old: &[String], new: &[String], offset: usize, ops: &mut Vec<LineOp>) {
+fn lcs_line_ops<T: PartialEq>(old: &[T], new: &[T], offset: usize, ops: &mut Vec<LineOp>) {
     let rows = old.len();
     let columns = new.len();
     if rows == 0 || columns == 0 {
@@ -1004,7 +1004,7 @@ fn lcs_line_ops(old: &[String], new: &[String], offset: usize, ops: &mut Vec<Lin
 /// Bounded look-ahead matcher used when the changed region is too large for an
 /// exact table. It keeps huge rewrites responsive while still matching nearby
 /// lines better than treating the whole region as replaced.
-fn greedy_line_ops(old: &[String], new: &[String], offset: usize, ops: &mut Vec<LineOp>) {
+fn greedy_line_ops<T: PartialEq>(old: &[T], new: &[T], offset: usize, ops: &mut Vec<LineOp>) {
     const WINDOW: usize = 64;
     let mut i = 0usize;
     let mut j = 0usize;
@@ -1070,6 +1070,95 @@ fn greedy_line_ops(old: &[String], new: &[String], offset: usize, ops: &mut Vec<
         ops.push(LineOp::Insert(offset + j));
         j += 1;
     }
+}
+
+/// What a line looks like next to the baseline it is compared with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// One line a quick-diff gutter decorates.
+///
+/// `line` is 1-based and always refers to the *current* text. A deletion has no
+/// line of its own, so it marks the line the deletion sits after (`1` at the
+/// top of the file), which is where a unified diff puts a `+n,0` hunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineChange {
+    pub line: usize,
+    pub kind: ChangeKind,
+}
+
+/// Lines of `text`, with `\r` stripped so a CRLF buffer and its LF baseline
+/// compare equal.
+fn text_lines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    body.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect()
+}
+
+/// Which lines of `new` differ from `old`.
+///
+/// This is the in-process half of the quick-diff gutter: the caller fetches the
+/// baseline text once (the index copy of the file) and this compares it against
+/// the buffer. No `git diff` subprocess is involved, so it is cheap enough to
+/// run wherever the buffer or the baseline changed.
+pub fn changed_lines(old: &str, new: &str) -> Vec<LineChange> {
+    let old_lines = text_lines(old);
+    let new_lines = text_lines(new);
+    let ops = diff_line_ops(&old_lines, &new_lines);
+    let mut changes = Vec::new();
+    let mut index = 0usize;
+    while index < ops.len() {
+        if matches!(ops[index], LineOp::Equal(..)) {
+            index += 1;
+            continue;
+        }
+        let mut deleted = 0usize;
+        let mut inserted: Vec<usize> = Vec::new();
+        while index < ops.len() {
+            match ops[index] {
+                LineOp::Equal(..) => break,
+                LineOp::Delete(_) => deleted += 1,
+                LineOp::Insert(new_index) => inserted.push(new_index),
+            }
+            index += 1;
+        }
+        if inserted.is_empty() {
+            // The block only removed lines: decorate the line they sat after,
+            // matching where a `+n,0` hunk anchors. `ops[index]` is the first
+            // Equal after the block, whose new index is that line (0-based).
+            let anchor = match ops.get(index) {
+                Some(LineOp::Equal(_, new_index)) => *new_index,
+                _ => new_lines.len(),
+            };
+            changes.push(LineChange {
+                line: anchor.max(1),
+                kind: ChangeKind::Deleted,
+            });
+            continue;
+        }
+        let kind = if deleted == 0 {
+            ChangeKind::Added
+        } else {
+            ChangeKind::Modified
+        };
+        for new_index in inserted {
+            changes.push(LineChange {
+                line: new_index + 1,
+                kind,
+            });
+        }
+    }
+    changes.sort_by_key(|change| change.line);
+    changes.dedup_by_key(|change| change.line);
+    changes
 }
 
 fn count_diff_rows(rows: &[DiffRow]) -> (usize, usize) {
@@ -2165,6 +2254,24 @@ impl GitRepo {
         Ok(parse_log(&output))
     }
 
+    /// The index copy of `path`, for the editor's quick diff.
+    ///
+    /// `None` means the path is not in the index (untracked or ignored), is
+    /// binary, or exceeds the diff limit; the caller shows no marks then.
+    pub fn index_text(&self, path: &str) -> Result<Option<String>, GitError> {
+        let raw_path = decode_status_path(path);
+        match self.read_blob(None, &raw_path)? {
+            RawSide::Data(bytes) => Ok(decode_text(&bytes).map(|decoded| {
+                let mut text = decoded.lines.join("\n");
+                if decoded.ends_with_newline {
+                    text.push('\n');
+                }
+                text
+            })),
+            RawSide::Missing | RawSide::TooLarge => Ok(None),
+        }
+    }
+
     pub fn show(&self, revision: &str) -> Result<String, GitError> {
         if revision != "HEAD"
             && (revision.len() < 4
@@ -2935,6 +3042,117 @@ fn blob_side_missing(error: &GitError) -> bool {
         }
         GitErrorKind::NotInIndex => true,
         GitErrorKind::Io => false,
+    }
+}
+
+#[cfg(test)]
+mod quick_diff_tests {
+    use super::*;
+
+    fn changes(old: &str, new: &str) -> Vec<LineChange> {
+        changed_lines(old, new)
+    }
+
+    #[test]
+    fn identical_text_has_no_changes() {
+        assert!(changes("a\nb\n", "a\nb\n").is_empty());
+        assert!(changes("", "").is_empty());
+    }
+
+    #[test]
+    fn a_modified_line_marks_its_current_line() {
+        assert_eq!(
+            changes("a\nb\nc\n", "a\nB\nc\n"),
+            vec![LineChange {
+                line: 2,
+                kind: ChangeKind::Modified,
+            }]
+        );
+    }
+
+    #[test]
+    fn inserted_lines_are_added() {
+        assert_eq!(
+            changes("a\nc\n", "a\nb\nc\n"),
+            vec![LineChange {
+                line: 2,
+                kind: ChangeKind::Added,
+            }]
+        );
+        assert_eq!(
+            changes("a\n", "a\nb\n"),
+            vec![LineChange {
+                line: 2,
+                kind: ChangeKind::Added,
+            }]
+        );
+    }
+
+    /// A deletion has no line of its own, so it decorates the line it sat
+    /// after, which is where a `+n,0` hunk anchors.
+    #[test]
+    fn a_deleted_line_marks_the_line_it_sat_after() {
+        assert_eq!(
+            changes("a\nb\nc\n", "a\nc\n"),
+            vec![LineChange {
+                line: 1,
+                kind: ChangeKind::Deleted,
+            }]
+        );
+        assert_eq!(
+            changes("a\nb\n", "b\n"),
+            vec![LineChange {
+                line: 1,
+                kind: ChangeKind::Deleted,
+            }]
+        );
+        assert_eq!(
+            changes("a\nb\n", "a\n"),
+            vec![LineChange {
+                line: 1,
+                kind: ChangeKind::Deleted,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_replaced_block_marks_every_new_line() {
+        assert_eq!(
+            changes("a\nb\nc\n", "a\nx\ny\n"),
+            vec![
+                LineChange {
+                    line: 2,
+                    kind: ChangeKind::Modified,
+                },
+                LineChange {
+                    line: 3,
+                    kind: ChangeKind::Modified,
+                },
+            ]
+        );
+    }
+
+    /// The editor keeps a CRLF buffer as CRLF; the index copy is normalised.
+    #[test]
+    fn crlf_and_lf_buffers_compare_equal() {
+        assert!(changes("a\nb\n", "a\r\nb\r\n").is_empty());
+    }
+
+    #[test]
+    fn a_new_file_marks_every_line_added() {
+        assert_eq!(
+            changes("", "a\nb\n"),
+            vec![
+                LineChange {
+                    line: 1,
+                    kind: ChangeKind::Added,
+                },
+                LineChange {
+                    line: 2,
+                    kind: ChangeKind::Added,
+                },
+            ]
+        );
     }
 }
 
