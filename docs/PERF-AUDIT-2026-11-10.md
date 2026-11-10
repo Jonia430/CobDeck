@@ -193,6 +193,8 @@ if run_start < col { window.paint_quad(gpui::fill(rect, to_hsla(run_color))); }
 2. `FrameCell::push_text_into(&mut String)`，`text_segments` 用可复用缓冲区 + `(col, range)` 切片；段构建上移到 view，按 `frame.generation` 缓存。
 3. （可选，收益最大）按 `(row, generation)` 缓存 segments 与 `ShapedLine`：帧没变的重绘只剩 quad。
 
+**已落地（2026-11-10）**：第 1、2 步已完成（`background_runs` 改为 `&mut Vec` 复用缓冲、`push_text_into` 同时用于 paint 与输入镜像、div 底色删除、退化网格仍画底色）；第 3 步未做。人工验证项见 §9.2。
+
 ### P1-02 `refresh_git` 仍在 UI 线程跑 5 条 git 命令（20+ 个动作处理器）
 
 **位置**：`apps/desktop/src/app/scm.rs:1708-1739`；调用点 20 余处（`scm.rs:2104 / 2146 / 2180 / 2262 / 2271 / 2301 / 2617 / 2643 / 2666 / 2693 / 2730 / 2779 / 2815 / 2830 / 2852 / 2873 / 2894 …`）
@@ -417,7 +419,28 @@ fn sync_meta(&mut self, change: MetaChange, force: bool) {
 
 ---
 
-## 9. 附：证据清单
+## 9. 待人工验证（随提交累计）
+
+自动化测试覆盖不到"真实窗口里看起来对不对"，以下每一项都要在真机上跑一次并在合并前勾掉。软渲染相关项用 `COBDECK_FORCE_SOFTWARE=1` 在任何机器上复现，不必找一台没有显卡的电脑。
+
+### 9.1 已提交项
+
+- [ ] **动图按自身帧率播放**（P0-03 / `4faf26e`）：打开一张 ≥30 帧的 GIF（如一帧 100 ms 与一帧 500 ms 各一张），肉眼确认速度与浏览器一致，不是"一帧一顿"也不是"飞快"；切走再切回该标签，动画应从中断处继续而不是停在第一帧。
+- [ ] **动图切静态图不空转**（P0-03 的回归路径）：GIF 标签 → PNG 标签，静置 10 秒。任务管理器里 UI 进程 CPU 应接近 0；`COBDECK_FRAME_BUDGET=1` 时日志不应每 300 帧刷一次 `frame budget`（说明没有持续重绘）。
+- [ ] **软件档位可强制**（P2-22 / `aff1631`）：`$env:COBDECK_FORCE_SOFTWARE="1"; $env:RUST_LOG="cobdeck=info"` 启动，日志应出现 `renderer: adapter is <真实显卡名>`，但终端帧间隔按 33 ms 走（`frame interval` 日志 / 手感），窗口不透明。去掉变量后恢复 8 ms 与半透明。
+- [ ] **毛玻璃关闭的观感**（P0-04 / `240589d`）：`COBDECK_FORCE_SOFTWARE=1` 下窗口为实心，切主题/切浅色主题时标题栏、侧栏、状态栏没有"透出壁纸"的残留；关掉变量后 `[material]` 主题恢复半透明。设置页的 "Translucent window" 开关此时仍显示开启但没有效果——确认这个文案是否需要一个"软渲染下不可用"的说明。
+- [ ] **窗口最小化/失焦时的动图**：动图标签在前台时最小化窗口 10 秒再恢复，画面应正常继续，CPU 在最小化期间不应持续高位。
+
+### 9.2 P1-01 终端渲染（改动已落地，可验证）
+
+- [ ] **终端背景重绘**（P1-01）：改动前后对同一屏内容截图逐像素对比，除选区外应完全一致；纯色背景区、`ls --color`、`htop` 全屏 TUI 各看一次。
+- [ ] **终端字形不受影响**（P1-01 第二步）：CJK、emoji、组合字符（如 `é` 的分解形式）、宽字符光标位置，改动前后逐屏对比；`fzf`/`vim` 里移动光标不应出现列偏移。
+- [ ] **选区颜色**（P1-01）：深色与浅色主题下拖选一段文本，选区底色应为 `0x364f6b` 且不盖住字形。
+- [ ] **pane 缩到极小的瞬间**（P1-01 的退化网格分支）：拖动 splitter 把终端压到几乎为零再放开，不应闪出外壳底色。
+
+---
+
+## 10. 附：证据清单
 
 - GPUI 全窗清屏 + Present：`gpui src/platform/windows/directx_renderer.rs:189-207`
 - 祖先视图标脏：`gpui src/window.rs:1304-1317`；子视图复用条件：`gpui src/view.rs:208-223`

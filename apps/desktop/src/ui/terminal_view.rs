@@ -1895,7 +1895,6 @@ impl Render for TerminalView {
             .size_full()
             .relative()
             .overflow_hidden()
-            .bg(to_color(palette.background))
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::on_key_down))
@@ -2390,15 +2389,6 @@ fn translate_key(keystroke: &gpui::Keystroke) -> Option<(Key, Modifiers)> {
     Some((base, mods))
 }
 
-fn to_color(color: cob_term::Rgb) -> gpui::Rgba {
-    gpui::Rgba {
-        r: color.r as f32 / 255.0,
-        g: color.g as f32 / 255.0,
-        b: color.b as f32 / 255.0,
-        a: 1.0,
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum ScrollAction {
     Older(i32),
@@ -2713,10 +2703,8 @@ fn line_from_frame(frame: &Frame, anchor: (u16, u16)) -> Option<String> {
             return None;
         }
         for col in start..end {
-            if let Some(cell) = frame.cell(row as usize, col)
-                && !cell.spacer
-            {
-                line.push_str(&cell.text());
+            if let Some(cell) = frame.cell(row as usize, col) {
+                cell.push_text_into(&mut line);
             }
         }
     }

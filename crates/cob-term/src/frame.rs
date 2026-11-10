@@ -64,15 +64,21 @@ impl Default for FrameCell {
 impl FrameCell {
     /// The cell's text, including combining marks. Empty for wide spacers.
     pub fn text(&self) -> String {
-        if self.spacer {
-            return String::new();
-        }
         let mut text = String::with_capacity(1 + self.zero_len as usize);
-        text.push(self.ch);
-        for ch in self.zero.iter().take(self.zero_len as usize) {
-            text.push(*ch);
-        }
+        self.push_text_into(&mut text);
         text
+    }
+
+    /// Append the cell's text to `out`. The renderer paints thousands of cells
+    /// per frame, so it reuses one buffer instead of allocating per cell.
+    pub fn push_text_into(&self, out: &mut String) {
+        if self.spacer {
+            return;
+        }
+        out.push(self.ch);
+        for ch in self.zero.iter().take(self.zero_len as usize) {
+            out.push(*ch);
+        }
     }
 }
 

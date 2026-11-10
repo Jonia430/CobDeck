@@ -137,52 +137,43 @@ impl Element for TerminalElement {
     ) {
         let cols = prepaint.cols as usize;
         let rows = prepaint.rows as usize;
+        // The element fills the pane, padding included, so it owns the
+        // background. This runs even for a degenerate grid: a pane squeezed to
+        // nothing keeps its colour instead of showing the shell through.
+        window.paint_quad(gpui::fill(bounds, to_hsla(self.palette.background)));
         if cols == 0 || rows == 0 {
             return;
         }
         let paint_started = paint_stats::enabled().then(Instant::now);
-        // The background covers the whole pane (padding included); the grid
-        // starts after the theme's inset.
-        window.paint_quad(gpui::fill(bounds, to_hsla(self.palette.background)));
+        // The grid starts after the theme's inset.
         let origin = bounds.origin + point(self.padding, self.padding);
 
         let frame = self.frame.clone();
         let cell_w = self.cell_width;
         let line_h = self.line_height;
         let selection = self.selection;
+        // Reused across rows: a row usually has zero or two spans, and this
+        // buffer must not allocate once per row.
+        let mut runs: Vec<BackgroundRun> = Vec::with_capacity(4);
 
         for row in 0..rows {
             let y = origin.y + line_h * row as f32;
-            let mut run_start = 0usize;
-            let mut current_bg =
-                palette_bg(&frame, row, 0, selection).unwrap_or(self.palette.background);
-            let mut run_color = current_bg;
-
             // Group backgrounds into horizontal spans instead of one quad per
-            // cell. Empty space is still painted so the viewport has no gaps.
-            for col in 1..=cols {
-                let bg = if col < cols {
-                    palette_bg(&frame, row, col, selection).unwrap_or(self.palette.background)
-                } else {
-                    // Sentinel that forces the final span to flush.
-                    Rgb {
-                        r: u8::MAX,
-                        g: u8::MAX,
-                        b: u8::MAX,
-                    }
-                };
-                if bg != current_bg || col == cols {
-                    if run_start < col {
-                        let rect = Bounds::new(
-                            point(origin.x + cell_w * run_start as f32, y),
-                            size(cell_w * (col - run_start) as f32, line_h),
-                        );
-                        window.paint_quad(gpui::fill(rect, to_hsla(run_color)));
-                    }
-                    current_bg = bg;
-                    run_color = bg;
-                    run_start = col;
-                }
+            // cell, and skip the spans the pane quad above already covered.
+            background_runs(
+                &frame,
+                row,
+                cols,
+                self.palette.background,
+                selection,
+                &mut runs,
+            );
+            for run in &runs {
+                let rect = Bounds::new(
+                    point(origin.x + cell_w * run.start as f32, y),
+                    size(cell_w * (run.end - run.start) as f32, line_h),
+                );
+                window.paint_quad(gpui::fill(rect, to_hsla(run.color)));
             }
 
             // Cursor is painted behind the glyphs so text remains readable.
@@ -311,6 +302,10 @@ struct Segment {
 /// emoji or symbols at an advance that is not exactly their cell width, and
 /// shaping them together with their neighbours would drag every later glyph off
 /// the grid (which looks like the cursor drifting away from the text).
+///
+/// Cells are read field by field instead of through `FrameCell::text`: the
+/// renderer walks the whole viewport every frame, and a `String` per cell made
+/// that thousands of allocations per frame.
 fn text_segments(frame: &Frame, row: usize) -> Vec<Segment> {
     let mut segments: Vec<Segment> = Vec::new();
     let mut current: Option<Segment> = None;
@@ -318,17 +313,16 @@ fn text_segments(frame: &Frame, row: usize) -> Vec<Segment> {
         let Some(cell) = frame.cell(row, col) else {
             continue;
         };
-        let text = cell.text();
-        if text.is_empty() {
-            if let Some(segment) = current.take() {
-                segments.push(segment);
-            }
+        // The right half of a double-width glyph carries no glyph of its own.
+        if cell.spacer {
             continue;
         }
-        if cell.wide || !text.is_ascii() {
+        if cell.wide || !cell.ch.is_ascii() || cell.zero_len > 0 {
             if let Some(segment) = current.take() {
                 segments.push(segment);
             }
+            let mut text = String::with_capacity(1 + cell.zero_len as usize);
+            cell.push_text_into(&mut text);
             segments.push(Segment {
                 col,
                 text,
@@ -345,12 +339,14 @@ fn text_segments(frame: &Frame, row: usize) -> Vec<Segment> {
                 .as_mut()
                 .expect("current segment was just checked")
                 .text
-                .push_str(&text);
+                .push(cell.ch);
             continue;
         }
         if let Some(segment) = current.take() {
             segments.push(segment);
         }
+        let mut text = String::with_capacity(1);
+        text.push(cell.ch);
         current = Some(Segment {
             col,
             text,
@@ -362,6 +358,55 @@ fn text_segments(frame: &Frame, row: usize) -> Vec<Segment> {
         segments.push(segment);
     }
     segments
+}
+
+/// One horizontal span of a row painted in a single background colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BackgroundRun {
+    start: usize,
+    end: usize,
+    color: Rgb,
+}
+
+/// Collect the background spans of `row` that are worth painting.
+///
+/// `base` is the colour the whole pane is already filled with, so a span in
+/// that colour is skipped: painting it again would blend the same pixels a
+/// second time, which on a software rasterizer costs as much as the first fill.
+/// Selection colour always differs from `base`, so a selection is unaffected.
+fn background_runs(
+    frame: &Frame,
+    row: usize,
+    cols: usize,
+    base: Rgb,
+    selection: Option<Selection>,
+    runs: &mut Vec<BackgroundRun>,
+) {
+    runs.clear();
+    if cols == 0 {
+        return;
+    }
+    let mut start = 0usize;
+    let mut color = palette_bg(frame, row, 0, selection).unwrap_or(base);
+    for col in 1..=cols {
+        // Past the last column the row ends, which closes the final span.
+        let next = if col < cols {
+            palette_bg(frame, row, col, selection).unwrap_or(base)
+        } else {
+            base
+        };
+        if col == cols || next != color {
+            if color != base && start < col {
+                runs.push(BackgroundRun {
+                    start,
+                    end: col,
+                    color,
+                });
+            }
+            start = col;
+            color = next;
+        }
+    }
 }
 
 fn palette_bg(frame: &Frame, row: usize, col: usize, selection: Option<Selection>) -> Option<Rgb> {
@@ -514,6 +559,79 @@ mod tests {
                 (1, "é".to_string()),
                 (2, "b".to_string()),
             ]
+        );
+    }
+
+    /// The whole pane is filled once by the element, so a span in the pane
+    /// colour must not be painted again on top of it.
+    #[test]
+    fn background_runs_skip_the_pane_background() {
+        let base = Rgb { r: 1, g: 2, b: 3 };
+        let marker = Rgb { r: 9, g: 8, b: 7 };
+        let mut frame = Frame::empty(6, 1);
+        for cell in &mut frame.cells {
+            cell.bg = base;
+        }
+        frame.cells[2].bg = marker;
+        frame.cells[3].bg = marker;
+        let mut runs = Vec::new();
+        background_runs(&frame, 0, 6, base, None, &mut runs);
+        assert_eq!(
+            runs,
+            vec![BackgroundRun {
+                start: 2,
+                end: 4,
+                color: marker,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_row_in_the_pane_background_paints_nothing() {
+        let base = Rgb { r: 1, g: 2, b: 3 };
+        let mut frame = Frame::empty(4, 2);
+        for cell in &mut frame.cells {
+            cell.bg = base;
+        }
+        let mut runs = Vec::new();
+        background_runs(&frame, 0, 4, base, None, &mut runs);
+        assert!(runs.is_empty());
+    }
+
+    /// A selection covers cells whose own background is the pane colour, so it
+    /// must still produce a span.
+    #[test]
+    fn a_selection_is_painted_over_the_pane_background() {
+        let base = Rgb::default();
+        let frame = Frame::empty(5, 1);
+        let selection = Selection {
+            start: (0, 1),
+            end: (0, 3),
+        };
+        let mut runs = Vec::new();
+        background_runs(&frame, 0, 5, base, Some(selection), &mut runs);
+        assert_eq!(runs.len(), 1);
+        assert_eq!((runs[0].start, runs[0].end), (1, 4));
+        assert_ne!(runs[0].color, base);
+    }
+
+    #[test]
+    fn background_runs_clip_to_the_row_edges() {
+        let base = Rgb::default();
+        let marker = Rgb { r: 4, g: 5, b: 6 };
+        let mut frame = Frame::empty(4, 1);
+        for cell in &mut frame.cells {
+            cell.bg = marker;
+        }
+        let mut runs = Vec::new();
+        background_runs(&frame, 0, 4, base, None, &mut runs);
+        assert_eq!(
+            runs,
+            vec![BackgroundRun {
+                start: 0,
+                end: 4,
+                color: marker,
+            }]
         );
     }
 }
