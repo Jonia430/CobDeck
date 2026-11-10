@@ -75,7 +75,7 @@ impl CobDeckApp {
             self.fs = None;
             self.files_watcher = None;
             self.tree = TreeState::default();
-            self.sync_git();
+            self.sync_git_async(cx);
             self.sync_tree(cx);
             self.ensure_remote_workspace(cx);
             return;
@@ -88,7 +88,7 @@ impl CobDeckApp {
         self.tree = TreeState::default();
         self.apply_explorer_settings();
         self.reload_tree(cx);
-        self.sync_git();
+        self.sync_git_async(cx);
         self.start_files_watcher(cx);
     }
 

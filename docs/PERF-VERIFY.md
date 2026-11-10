@@ -61,6 +61,16 @@ powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1
 - [ ] 拖动 splitter 把终端压到几乎为零再放开：不闪出外壳底色。
 - [ ] `COBDECK_FRAME_BUDGET=1` 下对比 `terminal paint` 均值：应低于改动前（本机 0.52 ms 基线）。
 
+### Git 动作（P1-02）
+
+关联提交：`refresh_git` 不再是同步路径（见下方"已验证"表补记）
+
+- [ ] GIT 面板对一个文件 Stage / Unstage / Discard：点击后窗口立即响应（拖动标题栏、滚动、切 tab 都不再卡住），列表在 ~0.5 s 内更新到正确状态。
+- [ ] 连续快速点多个文件的 Stage/Unstage：最终状态正确，不出现"中间态回退"（generation 丢弃过期结果）。
+- [ ] Commit / Commit & Push：提交后列表、分支、日志正确刷新；提交失败时提交信息仍保留在输入框里。
+- [ ] 切换工作区后**立即**对一个文件 Stage：面板不应为空（refresh 早于首次 sync 时的 `Open` 回退）。
+- [ ] 10 万文件 fixture（`scripts/bench-fixture.ps1`）里重复以上操作：`COBDECK_FRAME_BUDGET=1` 下不应出现单帧 >100 ms 的尖峰。
+
 ---
 
 ## 已验证

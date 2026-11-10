@@ -212,6 +212,8 @@ if let Some(repo) = self.git.as_ref() {
 
 **修法**：`refresh_git` 改调 `refresh_git_async`（generation 已有）；`sync_git`（`scm.rs:1432`，在 `sync_workspace_fs` 里同步跑 `GitRepo::new` + 4 条命令）同样异步。`quick_diff` 不能再从 UI 同步读 `repo.diff_hunks`。
 
+**已落地（2026-11-10）**：`refresh_git` 走 `spawn_local_git_refresh`（`details` 仍按面板可见性门控，repo 缺失时 `Open` 回退）；`sync_git` 删除，三个调用点改用 `sync_git_async`。`quick_diff` 的 `repo.diff_hunks` 仍在落地的 UI 线程上跑一次，待单独处理。人工验证见 `docs/PERF-VERIFY.md`。
+
 ### P1-03 本地保存整条同步在 UI 线程（默认 350 ms 自动保存）
 
 **位置**：`apps/desktop/src/app/editor/mod.rs:481-495`、`apps/desktop/src/fs_service.rs:502-519`、`crates/cob-fs/src/lib.rs:614-622`

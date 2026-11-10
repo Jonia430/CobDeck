@@ -1397,71 +1397,15 @@ impl CobDeckApp {
         self.git_status_revision = self.git_status_revision.wrapping_add(1);
     }
 
-    pub(super) fn sync_git(&mut self) {
-        // A workspace/pane switch invalidates any in-flight save refresh.
-        self.git_async_generation = self.git_async_generation.wrapping_add(1);
-        // Remote status loads run asynchronously; bumping this makes results
-        // started for the previous workspace/pane land nowhere instead of
-        // repainting the new panel with another repository's files.
-        self.remote_git_generation = self.remote_git_generation.wrapping_add(1);
-        if let Some(remote) = self.active_remote_git() {
-            self.remote_git = Some(remote);
-            self.git = None;
-            self.set_git_status(None);
-            self.git_error = None;
-            self.sync_scm_snapshot();
-            return;
-        }
-        self.remote_git = None;
-        if self.is_remote() {
-            // Without an active remote pane there is nothing to run
-            // `git -C` against; never fall through to a local repository.
-            self.git = None;
-            self.set_git_status(None);
-            self.git_error = None;
-            self.sync_scm_snapshot();
-            return;
-        }
-        let Some(root) = self.workspaces.active_local_root() else {
-            self.git = None;
-            self.set_git_status(None);
-            self.git_error = Some(self.tr("no workspace", "没有工作区"));
-            self.sync_scm_snapshot();
-            return;
-        };
-        match GitRepo::new(root.to_path_buf()) {
-            Ok(repo) => {
-                self.set_git_status(repo.status().ok());
-                self.git_branches = repo.branches().unwrap_or_default();
-                self.git_branch_details = repo.branches_detailed().unwrap_or_default();
-                self.git_log = repo.log(15).unwrap_or_default();
-                self.git_stashes = repo.stash_list().unwrap_or_default();
-                self.git_error = match self.git_status {
-                    Some(_) => None,
-                    None => Some(self.tr("could not read git status", "无法读取 Git 状态")),
-                };
-                self.git = Some(repo);
-                self.sync_scm_snapshot();
-            }
-            Err(error) => {
-                self.git = None;
-                self.set_git_status(None);
-                self.git_error = Some(error.to_string());
-                self.sync_scm_snapshot();
-            }
-        }
-    }
-
-    /// Refresh Git for a pane/tab switch without blocking the UI thread.
+    /// Refresh Git for a pane/tab/workspace switch without blocking the UI.
     ///
-    /// Activating a tab used to run `GitRepo::new` plus status, branches, the
-    /// detailed branch list, the log and the stash list synchronously: six to
-    /// eight `git` processes, measured at about 450 ms on Windows. Only the
-    /// cheap context selection (which repository, which remote connection)
-    /// happens here; the repository work runs on a worker and lands only if
-    /// no newer activation has superseded it. Branch, log and stash are
-    /// fetched only while the GIT panel is visible, because only that panel
-    /// paints them.
+    /// This used to run `GitRepo::new` plus status, branches, the detailed
+    /// branch list, the log and the stash list synchronously: six to eight
+    /// `git` processes, measured at about 450 ms on Windows. Only the cheap
+    /// context selection (which repository, which remote connection) happens
+    /// here; the repository work runs on a worker and lands only if no newer
+    /// switch has superseded it. Branch, log and stash are fetched only while
+    /// the GIT panel is visible, because only that panel paints them.
     pub(super) fn sync_git_async(&mut self, cx: &mut Context<Self>) {
         // A context switch supersedes any in-flight refresh, whether it came
         // from a save or from an earlier activation.
@@ -1706,36 +1650,49 @@ impl CobDeckApp {
     }
 
     pub(super) fn refresh_git(&mut self, cx: &mut Context<Self>) {
-        // A synchronous refresh supersedes any save-triggered worker result.
+        // Status, branches, the detailed branch list, the log and the stash
+        // list are five `git` subprocesses -- about 450 ms on Windows -- and
+        // this ran them on the UI thread at the end of every action (stage,
+        // unstage, discard, commit, hunk operations). It takes the same worker
+        // path activation uses; the generation ticket keeps a late result from
+        // overwriting a newer one.
         self.git_async_generation = self.git_async_generation.wrapping_add(1);
         if self.remote_git.is_some() {
             self.refresh_remote_git(cx);
             return;
         }
-        if let Some(repo) = self.git.as_ref() {
-            // Collect first: `set_git_status` needs `&mut self`, and the
-            // `repo` borrow cannot stay alive across it.
-            let status = repo.status();
-            let branches = repo.branches().unwrap_or_default();
-            let details = repo.branches_detailed().unwrap_or_default();
-            let log = repo.log(15).unwrap_or_default();
-            let stashes = repo.stash_list().unwrap_or_default();
-            match status {
-                Ok(status) => {
-                    self.set_git_status(Some(status));
-                    self.git_branches = branches;
-                    self.git_branch_details = details;
-                    self.git_log = log;
-                    self.git_stashes = stashes;
-                    self.git_error = None;
-                    self.sync_scm_snapshot();
-                    self.close_stale_git_views(cx);
-                    self.refresh_quick_diff();
-                }
-                Err(error) => self.git_error = Some(error.to_string()),
-            }
+        if self.is_remote() {
+            // Without an active remote pane there is nothing to run `git -C`
+            // against; never fall through to a local repository.
+            cx.notify();
+            return;
         }
-        cx.notify();
+        let start = match self.git.clone() {
+            Some(repo) => LocalGitStart::Existing(repo),
+            // A refresh can arrive before the repository was opened (the
+            // first action after a workspace switch). Open it on the worker
+            // instead of skipping the refresh, which would leave the panel
+            // empty until the next action.
+            None => match self.workspaces.active_local_root() {
+                Some(root) => LocalGitStart::Open(root.to_path_buf()),
+                None => {
+                    cx.notify();
+                    return;
+                }
+            },
+        };
+        // Branch, log and stash are painted only by the GIT panel, which asks
+        // for them again when it opens.
+        let details = self.git_panel_visible();
+        self.spawn_local_git_refresh(
+            start,
+            GitRefreshOptions {
+                details,
+                clear_on_error: false,
+                quick_diff: true,
+            },
+            cx,
+        );
     }
 
     pub(super) fn refresh_remote_git(&mut self, cx: &mut Context<Self>) {
