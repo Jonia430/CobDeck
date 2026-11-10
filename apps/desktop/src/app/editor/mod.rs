@@ -107,6 +107,17 @@ impl EditorLineIndex {
     fn range(&self, index: usize) -> Option<Range<usize>> {
         self.ranges.get(index).cloned()
     }
+
+    /// Line index (0-based) of a byte offset, without scanning the buffer.
+    ///
+    /// The editor asks for the caret's line on every paint; `ranges` is sorted
+    /// by start, so this is a binary search instead of a scan from byte zero
+    /// over a buffer that can be megabytes long.
+    fn line_of(&self, offset: usize) -> usize {
+        self.ranges
+            .partition_point(|range| range.start <= offset)
+            .saturating_sub(1)
+    }
 }
 
 /// Whether a freshly loaded `incoming` tab may replace the tab already open at
@@ -1909,7 +1920,9 @@ impl CobDeckApp {
                 let Some(file) = this.active_file() else {
                     return items;
                 };
-                let (cursor_line, _) = file.cursor_line_column();
+                // The caret's line comes from the cached line index: scanning
+                // the buffer for every paint was O(cursor offset) per frame.
+                let cursor_line = lines.line_of(file.cursor);
                 let current_match = this
                     .find
                     .index

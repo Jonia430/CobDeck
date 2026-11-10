@@ -127,6 +127,8 @@ let column = before.rsplit('\n').next().map(str::chars).map(Iterator::count).unw
 - `cursor_line_column()` 用 `ranges.partition_point` 求行号（O(log n)），列只算 `[line_start, cursor)`。
 - `fits()` 的键改为 `OpenFile::content_revision`，降为 O(1)。**不要**削弱现有校验——它防的是同长度 reload 后在多字节字符中间切片的 panic。
 
+**已落地（部分，2026-11-10）**：每帧绘制的那处 `cursor_line_column()` 换成 `EditorLineIndex::line_of(cursor)`（`ranges.partition_point`，O(log n)），大文件把光标放到末尾时不再每帧扫描整段前缀。**未做**：`OpenFile::dirty` 字段（`dirty()` 仍是整段比较，但长度不等时 O(1)）、`fits()` 的 O(1) 键。人工验证见 `docs/PERF-VERIFY.md`。
+
 ### P0-03 动画图片每帧无条件请求下一帧 → 整窗永续重绘
 
 **位置**：`apps/desktop/src/app/image_model.rs:131-144`
