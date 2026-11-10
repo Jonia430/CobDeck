@@ -1,0 +1,427 @@
+# CobDeck 性能审计：无 GPU（WARP 软渲染）路径
+
+日期：2026-11-10
+范围：`apps/desktop` 全部渲染/交互路径 + `cob-session` / `cob-term` / `cob-git` / `cob-scm` / 文件监视与持久化
+方法：五路静态审计（终端、dock 面板、编辑器/Markdown、外壳/模态、运行时）+ 对照 GPUI 0.2.2 源码 + 一处微基准
+状态：审计报告，未改动任何产品代码
+
+---
+
+## 0. 结论摘要
+
+一句话：**无 GPU 的瓶颈不在"画得多"，而在"每帧都在重做本可以不做的事"，以及"帧数与覆盖面积没有被真正压住"。**
+
+- 硬件层：GPUI 在没有硬件适配器时回退到 WARP（`Microsoft Basic Render Driver`），每个像素由 CPU 光栅化。
+- 已有措施有效，但只覆盖了一半：`gpu.rs` 把终端帧间隔从 8 ms 降到 33 ms、软渲染下禁用 motion，`FrameBudget`/`paint_stats` 提供了计时。**这些压的是"帧数"，没有压"每帧覆盖的像素"和"每帧 CPU 侧的重复工作"。**
+- 本轮新发现 30 条：5 条数量级问题（P0）、13 条交互级卡顿（P1）、12 条常驻小税（P2）。
+- 最关键的结构性事实（§1.2）：**任一 pane 的终端发布一帧，GPUI 会把祖先视图一并标脏，root `render` 因此每帧整树重跑**。root 里的面板/编辑器/Markdown 预览都不是独立视图，拿不到 `AnyViewState` 的复用——"终端在出字"等于"整个外壳每帧重建一遍"。
+
+优先级总表见 §7，三批施工顺序见 §8。
+
+---
+
+## 1. 成本模型：为什么"无 GPU"改变了排序
+
+### 1.1 一帧到底做了什么
+
+GPUI 0.2.2 的 D3D11 后端每帧：`ClearRenderTargetView` 清整窗 → 按 primitive 类型（阴影/四边形/字形/图像）各一次实例化批绘制 → `Present`。
+
+- 没有 damage tracking、没有部分重绘：任何一次重绘都是整窗清屏 + 整个场景重画（`directx_renderer.rs:189-199`、`:204-207`）。
+- **按 primitive 类型批绘制**意味着"元素数量"本身只值几 µs 级树/布局成本；WARP 的主导成本是**覆盖像素 × shader 复杂度**（半透明混合、阴影高斯、大图采样）。
+- GPUI 2.2 外壳**没有离屏 surface**：`opacity` 乘进每个 primitive 的 alpha，`paint_layer` 只是批绘制提示，阴影是解析式逐像素 quad，没有 backdrop-filter。真正额外的合成表面只有窗口 acrylic（DWM）。
+
+可动的杠杆只有三个：
+
+| 杠杆 | 含义 | 现状 |
+| --- | --- | --- |
+| 帧数 | 每帧是否真的需要重画 | 部分压制（33 ms、motion off），但隐藏 pane 与动图仍在满速 |
+| 覆盖像素 × shader | 整窗清屏、全窗 scrim、acrlic、阴影 quad、大图采样、重复底色 | 几乎未动 |
+| 每帧 CPU | 元素树、文本 shape、解析、整缓冲区扫描、分配 | 面板数据已按 revision 缓存；编辑器/预览/终端仍有每帧 O(缓冲区) 工作 |
+
+### 1.2 关键机制：root 每帧重建
+
+`Window::mark_view_dirty` 会把**祖先视图**一并标脏（`gpui src/window.rs:1304-1317`），`cx.notify()` 的实体是子视图时也一样。因此：
+
+- 任一 `TerminalView` 因新帧 `cx.notify()` → root 也在 `dirty_views` 里 → root `render` 每帧重跑；
+- 非脏子视图能命中 `AnyViewState` 复用（`gpui src/view.rs:208-223`：bounds、content_mask、text_style 相同且不在 `dirty_views` 时复用上一帧的 prepaint range）；
+- 但 CobDeck 的外壳、编辑器面板、Markdown 预览、dock、状态栏都是 **root render 内部的元素**，不是独立 `Entity`，**没有复用资格**。
+
+推论：终端持续出字时，`app.rs::render` 每帧重跑，Markdown 预览/编辑器/git 面板的元素树每帧重建。面板数据靠 revision 缓存兜住了 O(n) 的数据准备，但**元素构造、文本 shape、以及 §3.2 的几处 O(缓冲区) 扫描每帧都在付**。
+
+### 1.3 已确认做对了的部分（本轮不重复报告）
+
+有界 feed 队列与背压、帧 latest-wins 合流、颜色在 `cob-term` 内解析、`TerminalElement` 只画 `Frame`、Git/搜索/Markdown 解析/diff 行模型按 revision 缓存、`FileDrag` 与上下文菜单用 `Rc` 共享、dock/侧栏收起时跳过构建、进程快照 1 s TTL 共享、SFTP 通道许可、`is_software()` 帧间隔与 motion 降级、`FrameBudget` + `paint_stats` 计时、`ui/text_field` 的 `ShapedLine` 缓存。
+
+---
+
+## 2. 度量与复现
+
+仓库里的验收基线是 `scripts/smoke.ps1`（10 万文件树 / 2001 变更 / 20k 搜索命中 / 10k 行 diff），元素构造耗时 0.11–0.31 ms。**这个基线测不到本轮 P0 的任何一项**，因为：
+
+1. 它只覆盖"元素构造"，不含 GPUI 的 layout/paint（`app.rs:1737` 的注释也这么说）；
+2. fixture 里没有大 Markdown 预览、没有大缓冲区编辑器、没有大 GIF。
+
+复现步骤（有显卡的机器也能跑软渲染档位）：
+
+```powershell
+$env:COBDECK_FRAME_BUDGET="1"; $env:RUST_LOG="cobdeck=debug"
+powershell -ExecutionPolicy Bypass -File ./scripts/run.ps1 -Release
+# 关注日志：frame budget: ... ui cpu avg / P95、terminal paint: avg / max
+```
+
+三个必测场景：
+- a. 打开 ~400 KB 的 `.md` 预览，旁边终端持续出字；
+- b. 打开 ~5 MB 文本文件，光标移到末尾，终端同时出字；
+- c. 打开 60 帧以上的 GIF/WebP，观察窗口是否永不休眠；
+- d. 10 万文件的 FILES 面板里按住方向键（选中重建，见 P1-11）。
+
+基础设施缺口（建议先补，否则"无 GPU 档位"无法回归验证）：
+
+- `gpu::is_software()` 只能从 GPUI 的 info 日志行推断（`gpu.rs:47`），`RUST_LOG` 过滤掉 info 时该记录根本不会送达（`main.rs:101-119` 只抬了全局 `max_level`，env_logger 自己的过滤器仍生效）→ 软渲染档位静默失效。
+- 建议加 `COBDECK_FORCE_SOFTWARE=1` 覆盖，并让 `is_software()` 优先读它。
+
+---
+
+## 3. P0：数量级问题（先做）
+
+### P0-01 Markdown 预览每帧重建整篇文档，且不虚拟化
+
+**位置**：`apps/desktop/src/markdown.rs:124-156`（`render_blocks` 遍历全部 Block）、`:722-745`（`inline()` 每帧重解析）、`apps/desktop/src/app/editor/mod.rs:739-757`（`render_markdown_preview`）
+
+```rust
+// markdown.rs:135-138
+let mut children = Vec::with_capacity(blocks.len());
+for block in blocks {
+    children.push(render_block(theme, block, &mut link_id));   // 全文档，每帧
+}
+```
+
+**为什么贵**：`PreviewCache` 只缓存了 `Vec<Block>`（切块），**行内标记解析 `inline()` 与代码着色 `scan_line()` 仍在 render 期跑**：每帧对全文每个字符走一遍状态机，重新分配 `plain: String` + `spans`/`links` 两个 Vec；未闭合的 `*` 或 `` ` `` 还会触发 `source[after..].find(marker)` 的 O(n²) 回落。随后把整篇文档建成元素——512 KB 约 7000–9000 行文本、1.5×10⁴ 元素——再整篇 layout/shape/paint。
+
+叠加 §1.2：只要终端在出字，这份成本每帧付一次。`overflow_scroll` 不裁剪 layout/prepaint，滚动 1 px 也重排整篇。
+
+**修法**（两步，可分开提交）：
+1. 把 `(plain, spans, links)` 与 `scan_line` 结果搬进 `Block`，随 `PreviewCache` 的 `Rc` 一次算出；`inline()` 的未闭合回落改线性。
+2. 预览按块虚拟化：`gpui::list` + `ListState`（变高处缓存测量），或先做"可见块区间 + 上下各 3 屏"；`link_id` 按块稳定编号。
+
+**验证**：400 KB 文档下 render P95 从数十 ms 降到亚毫秒；滚动条不逐帧跳动。
+
+### P0-02 编辑器每帧对整缓冲区做三遍 O(n) 扫描
+
+**位置**：
+- `apps/desktop/src/app/editor_model.rs:453-455` `dirty()` = `self.text != self.original`（整段 memcmp）；调用点 `editor/mod.rs:1579`、`:1584`（每个标签一次）、`:1799`（`any(dirty)`）
+- `apps/desktop/src/app/editor_model.rs:457-468` `cursor_line_column()`：`matches('\n').count()` + `rsplit` + `chars().count()`；调用点 `editor/mod.rs:1904`（每帧的 `uniform_list` processor）、`1348`、`diff.rs:1678`、`nav.rs:16`
+- `apps/desktop/src/app/editor/mod.rs:96-104` `EditorLineIndex::fits()`：逐行两次 `is_char_boundary`；调用点 `editor/mod.rs:720-727`（每帧）
+
+```rust
+// editor_model.rs:457-466
+let before = &self.text[..clamped];
+let line = before.matches('\n').count();
+let column = before.rsplit('\n').next().map(str::chars).map(Iterator::count).unwrap_or(0);
+```
+
+**为什么贵**：编辑器上限 5 MB、`EDITOR_MAX_LINES = 100_000`。最坏情况每帧：`dirty()` 3–5 次全缓冲比较（15–25 MB memcmp）、`cursor_line_column()` 3 遍光标前字节、`fits()` 10⁵ 行 × 2 次边界检查。弱 CPU 上每帧 1–3 ms 固定税，且与"这帧有没有改动"无关。
+
+**修法**：
+- `OpenFile` 增加 `dirty: bool`，由 `touch()`/undo/redo/reload/save 维护（漏一处会显示错误的未保存标记，需要一致性测试）。
+- `cursor_line_column()` 用 `ranges.partition_point` 求行号（O(log n)），列只算 `[line_start, cursor)`。
+- `fits()` 的键改为 `OpenFile::content_revision`，降为 O(1)。**不要**削弱现有校验——它防的是同长度 reload 后在多字节字符中间切片的 panic。
+
+### P0-03 动画图片每帧无条件请求下一帧 → 整窗永续重绘
+
+**位置**：`apps/desktop/src/app/image_model.rs:131-144`
+
+```rust
+if now.duration_since(last_frame) >= delay { /* 前进一帧 */ } else { /* 什么都不做 */ }
+let frame = animation.frame.min(frame_count - 1);
+window.request_animation_frame();          // 无条件，delay 未到也请求
+```
+
+**为什么贵**：`request_animation_frame()` = `on_next_frame(notify(current_view))`，视图变脏会把 root 标脏（§1.2）→ **整窗按最高刷新率连续重绘**。500 ms/帧的 GIF 也让窗口顶到 60–144 fps 全窗软件重绘。开着动图标签的机器永远不会空闲。
+
+次级问题：
+- `window.paint_image` 按 `(image_id, frame_index)` 建 atlas tile，D3D11 atlas **没有淘汰**（`gpui src/platform/windows/directx_atlas.rs:71-93`，`remove` 需显式调用）→ 循环一圈后每帧全尺寸位图都留在 atlas（内存 + 首圈逐帧上传卡顿）。
+- atlas 无 mipmap：4000×3000 缩到 800 宽仍按全分辨率双线性采样。
+
+**修法**：只在 `now - last_frame >= delay` 时请求下一帧；非活动 tab / 窗口失焦暂停，恢复时补一帧；软渲染档位降到 ≤4 fps 或只显示首帧；大比例缩小时后台预缩放到目标尺寸再上传。
+
+### P0-04 毛玻璃在软渲染下默认开启（一行修复、影响 100% 的帧）
+
+**位置**：`apps/desktop/src/app.rs:2366-2374` `glass_active()`、`crates/cob-config/src/lib.rs:517-519`（默认 `true`）、11 个内置主题全部声明 `[material]`（`window_alpha` 0.68–0.88）
+
+```rust
+self.settings.window_material
+    && self.theme.material().is_some()
+    && cfg!(any(target_os = "windows", target_os = "macos"))   // 没有 gpu::is_software()
+```
+
+**为什么贵**：GPUI 把 `Blurred` 映射成 Windows acrylic，DWM 每提交帧对整窗 blur + alpha blend，**DWM 在无 GPU 机器上本身也跑 WARP**，同时失去 opaque 直排快路径；我们的 root 背景是 alpha 0（`app.rs:2741-2745`），六个外壳面板各带半透明，等于整窗再混合一次。
+
+**修法**：`glass_active()` 加 `&& !crate::gpu::is_software()`（`enter_animation` 已有同样门控，`app.rs:2356`）。`sync_window_material` 已是变化门控，不用改。风险只在观感。
+
+### P0-05 模态打开时背景仍被完整栅格化，再叠一层全窗 scrim
+
+**位置**：`apps/desktop/src/app.rs:2627`（先构建 `content`）→ 全窗 `0xcc` 遮罩 `apps/desktop/src/ui/kit/overlay.rs:35`；调用点 `settings.rs:1423`、`palette.rs:350`、`modals.rs:784`、`ssh.rs:871`、`remote.rs:1417`
+
+**为什么贵**：模态打开时背景的终端/编辑器/列表照常完整 layout + 光栅化，再被 80% 不透明遮罩混合一遍——像素成本接近 2×。设置页"恢复默认"确认框还叠两层 scrim（`settings.rs:1508`）。
+
+**修法**：`modal_is_open()` 时把 `content` 换成占位，scrim 提到 ~0.95；最小改动是此时跳过 `sidebar` / `dock` body / `editor_panel` 构建。代价是失去"背景隐约可见"，属产品取舍，建议做成软渲染档位下的自动行为。
+
+---
+
+## 4. P1：交互级卡顿与每帧固定税
+
+### P1-01 终端每帧 3 次满窗格填充 + 逐单元格分配
+
+**位置**：`apps/desktop/src/ui/terminal_view.rs:1898`（root div 的 `.bg()`）、`apps/desktop/src/ui/terminal.rs:146`（元素整 bounds quad）、`:154-186`（每行对默认背景色的 run 再画满宽 quad）、`:314-365`（`text_segments`）
+
+```rust
+// terminal.rs:146 已经整 pane 铺了一次
+window.paint_quad(gpui::fill(bounds, to_hsla(self.palette.background)));
+// 154-186 仍然每行把默认背景色的 run 画一遍（col == cols 的哨兵强制 flush）
+if run_start < col { window.paint_quad(gpui::fill(rect, to_hsla(run_color))); }
+```
+
+**为什么贵**：同一块窗格面积每帧被纯色填充 3 次（root div 底色 + 元素 quad + 每行 run），WARP 下是纯 overdraw。1160×756 的窗格 ≈ 87.7 万像素，3 次 ≈ 263 万像素/帧，而字形像素只有约 40 万。这是"每帧每 pane 无条件发生、与内容无关"的最大一笔纯像素浪费。
+
+`text_segments` 每行还新建 `Vec<Segment>`，每个非空格调用 `cell.text()` → `String::with_capacity(1+zero_len)`（`crates/cob-term/src/frame.rs:66-78`），ASCII 合并时 `push_str` 进 run 后丢弃，run 再 `SharedString::from`（`terminal.rs:243-248`）拷一次。145×42 全屏 TUI 约 5000–6000 次分配/帧。
+
+**实测（本机 release，`target/tmp/alloc_probe.rs`，模拟 145×42、80% 单元格有字）**：逐单元格 `String` + 每段 `Arc<str>` = **0.776 ms/帧**；复用缓冲区 = **0.178 ms/帧**，省 77%。`paint_stats` 本机整段 paint 均值 0.52 ms——同一量级，说明分配占终端 paint 的大头。
+
+**修法**：
+1. 删掉 root div 的 `.bg()`（元素 quad 已覆盖）；span 循环里 `run_color == palette.background && selection.is_none()` 时跳过。把 run 计算抽成纯函数 `background_runs(frame, row, selection, base)` 便于单测。
+2. `FrameCell::push_text_into(&mut String)`，`text_segments` 用可复用缓冲区 + `(col, range)` 切片；段构建上移到 view，按 `frame.generation` 缓存。
+3. （可选，收益最大）按 `(row, generation)` 缓存 segments 与 `ShapedLine`：帧没变的重绘只剩 quad。
+
+### P1-02 `refresh_git` 仍在 UI 线程跑 5 条 git 命令（20+ 个动作处理器）
+
+**位置**：`apps/desktop/src/app/scm.rs:1708-1739`；调用点 20 余处（`scm.rs:2104 / 2146 / 2180 / 2262 / 2271 / 2301 / 2617 / 2643 / 2666 / 2693 / 2730 / 2779 / 2815 / 2830 / 2852 / 2873 / 2894 …`）
+
+```rust
+if let Some(repo) = self.git.as_ref() {
+    let status = repo.status();
+    let branches = repo.branches().unwrap_or_default();
+    let details = repo.branches_detailed().unwrap_or_default();
+    let log = repo.log(15).unwrap_or_default();
+    let stashes = repo.stash_list().unwrap_or_default();
+```
+
+**为什么贵**：仓库自己记录了实测——"six to eight `git` processes, about 450 ms on Windows"（`scm.rs:1457-1461`）。`PERF-01` 只把**激活路径**改异步（`spawn_local_git_refresh` 已存在，`scm.rs:1550`），**动作路径**（stage/unstage/discard/commit/hunk）仍同步——每次点一下冻结整窗半秒。
+
+**修法**：`refresh_git` 改调 `refresh_git_async`（generation 已有）；`sync_git`（`scm.rs:1432`，在 `sync_workspace_fs` 里同步跑 `GitRepo::new` + 4 条命令）同样异步。`quick_diff` 不能再从 UI 同步读 `repo.diff_hunks`。
+
+### P1-03 本地保存整条同步在 UI 线程（默认 350 ms 自动保存）
+
+**位置**：`apps/desktop/src/app/editor/mod.rs:481-495`、`apps/desktop/src/fs_service.rs:502-519`、`crates/cob-fs/src/lib.rs:614-622`
+
+```rust
+match service.write_file_encoded(&path, &text, encoding, eol, expected, force) {
+    FsReply::Ready(result) => self.finish_save(...),      // 本地 = 同步
+    FsReply::Pending(rx) => { ... }                      // 只有远程走异步
+}
+```
+
+**为什么贵**：默认 `AfterDelay` + 350 ms（`cob-config 264`）。每次停手 350 ms，UI 线程上：clone 整个 buffer → 再编码一份 → 读回旧文件 → sha1 → 写临时文件 → `sync_all()` → rename。复杂度 O(文件大小)，冷缓存 100 ms+。这是全应用**最频繁的同步 IO**。
+
+**修法**：本地分支也走 `worker`（`FsReply::Pending` 路径已存在），`finish_save` 回 UI 执行；`Drop`/关窗/切工作区对 pending 保存做一次同步 flush。
+
+### P1-04 文件 watcher：无界队列 + 无忽略过滤 + UI 线程逐路径处理
+
+**位置**：`apps/desktop/src/app/files.rs:474-516`（`std::sync::mpsc::channel()` 无界、`collect_watch_event` 无去重、200 ms 合流窗但 `paths` 无上限）、`files.rs:545`（先 push 再判忽略）、`files.rs:594-618`（O(editors×paths) 比较，命中就 `stat` + 整文件读 + etag）
+
+**为什么贵**：`RecursiveMode::Recursive` 监听整个工作区，`target/`、`node_modules/`、`.git/` 事件照样上报，忽略表只在 UI 侧事后过滤。一次 `cargo build` / `git checkout` 可攒数千到数万条路径，随后 UI 线程逐条 `to_string_lossy().replace('\\',"/")`（每条 2 次分配）。
+
+**修法**：在 watcher 线程内收敛——按"顶层目录 + 扩展名"去重，忽略前缀入队前丢弃，`paths` 加上限（超限置 `refresh_root` 哨兵退化为整树刷新）；编辑器的 `stat`/`read` 搬到 `worker` 按 etag 应用。
+
+### P1-05 不可见 pane 与 stash 的工作区仍按 33 ms 造整帧
+
+**位置**：`apps/desktop/src/app/panes.rs:325`（**唯一**设置点）、`app/remote.rs:544`、`app/workspaces.rs:339`；`crates/cob-term/src/terminal.rs:296-302`
+
+**为什么贵**：`frame_interval` 只在建 pane 时设一次，之后无论是否可见都不变。非活动 tab 的 pane、`spaces` 里 stash 的工作区仍每 33 ms 做 `terminal.frame()`（`vec![FrameCell::default(); cols*rows]` 全视口扫描 + 调色板解析）并 publish（`actor.rs:1367-1380`），UI 端 wake 循环照样换 Arc 并 `cx.notify()`（`terminal_view.rs:232-256`，`frame=None` 时也 notify）。后台 `yes`/构建日志会持续把整窗拉去重绘。
+
+**修法**：切换 tab/工作区时对离开的 pane `set_frame_interval(250ms)`，进入的恢复 `gpu::frame_interval()` 并 `publish_now`（`Command::SetFrameInterval` 已存在，`actor.rs:1093`）；更好的做法是新增 `Command::SetVisible(bool)`，隐藏时只累加 dirty 不发布。
+
+### P1-06 搜索：每个键起一个新线程全树遍历，且不可取消
+
+**位置**：`apps/desktop/src/app/search.rs:206-223`（`sync_file_search` 从 render 每帧调用，签名一变立即 `start_file_search`）、`fs_service.rs:688-719`（每次新起 OS 线程跑 `find_with_timeout` + `cob_search` 全树遍历）
+
+**为什么贵**：generation 只丢弃**结果**，不停止**遍历**。连打 "hello" = 5 个线程同时走目录树，弱 CPU 上直接抢走渲染线程的核。命令面板 `?term` 同理无去抖。
+
+**修法**：加 150–250 ms 去抖（复用 git 刷新的 generation + timer 模式）；遍历接受取消标志，每 N 个目录查一次。
+
+### P1-07 `sync_meta` 每块输出都克隆整个 `SessionMeta`
+
+**位置**：`crates/cob-session/src/actor.rs:959-966`；调用点 `:1292`（每块输出）、`:1311`、`:972`、`:984`
+
+```rust
+fn sync_meta(&mut self, change: MetaChange, force: bool) {
+    let snapshot = self.tracker.snapshot();    // 3 个 String + activity[48] + diagnostics
+    *self.meta.lock() = snapshot;              // 与 UI 共享的锁
+    if change.changed() || force || self.last_meta.elapsed() >= 250ms { ... }
+```
+
+**为什么贵**：节流只作用在事件上，**快照与加锁无条件执行**。64 KiB 一块的洪水 = 每块一次多 String 分配 + 一把 UI 也在抢的 Mutex；纯 flood 时 160–1000 次/s，全在还要解析 VT 的 actor 线程上。UI 侧 `app.rs:1421` 侧栏每帧又对每个 pane `session.meta()` 克隆一次。
+
+**修法**：条件先算、后建快照；`meta` 改存 `Arc<SessionMeta>`（读侧只 clone Arc）；侧栏改读便宜的 `MetaKey`（`terminal_view.rs:228` 已有）。
+
+### P1-08 外壳每帧的字符串与 id 税
+
+**位置**（均为每帧）：
+- `self.tr(...)` 返回 `String`（`app.rs:2202`，入参全是 `&'static str`）→ 每帧 60–150 次堆分配（状态栏、侧栏、菜单、对话框、pane header、dock 轨道）
+- `SharedString::from(format!("..."))` 每帧为每个可交互元素重造 id：`shell.rs:415/460/813/916`、`shell.rs:58/87`（侧栏每 workspace 4 个）、`editor/mod.rs:1589`（每个标签）→ 常规布局 80–120 次（`String` + `Arc<str>` 两次分配）
+- 状态栏每帧 `format!("{}×{}")` / `label()` / encoding+EOL（`shell.rs:1131/1150`），还有几乎不显示的 tooltip `vec![self.tr("Settings"), "Ctrl+,".to_string()]`
+- 侧栏每帧对每个 pane `session.meta()` 克隆 + `agent_tag` 重解析颜色（`shell.rs:9-48`、`app.rs:1421`）
+
+**修法**：`tr` 返回 `&'static str`/`Cow`（静态分支零分配，编译期会暴露所有依赖 `String` 的点）；id 挂到模型（Tab/PaneRuntime 缓存 `SharedString`，索引用 `ElementId::from(index)`）；状态栏字符串挂到 `frame.generation`/`OpenFile.version`。
+
+### P1-09 阴影 quad 在 WARP 下的像素成本
+
+**位置**：`apps/desktop/src/ui/material.rs:24-40`（`Floating` = blur 32 + blur 4，`Raised` = blur 20 + blur 3）、`ui/kit/surface.rs:22`（`Raised` → 7 个确认框）、`surface.rs:65`（`Floating` → 命令面板、设置页）、`material.rs:73`（输入框聚焦环，聚焦时每帧）
+
+**为什么贵**：GPUI 的阴影是解析式 quad，按模糊半径外扩，每像素做高斯近似采样。命令面板 680×520 加两层阴影约 87 万像素/帧，面板开着就每帧画。WARP 下是几十 ms 级 [待测，需真机数字]。
+
+**修法**：软渲染档位把 blur 降到 6–8 或返回空 Vec，用 `border_strong` + `frosted_highlight` 表达层级（`material.rs:89` 的断言 `floating.blur > raised.blur` 要同步改）。
+
+### P1-10 actor tick 固定 8 ms，与帧间隔脱钩
+
+**位置**：`crates/cob-session/src/actor.rs:868`（`tick(8ms)`）、`:887-943`（每 tick 走 pending_exit/resize/sync/hold/flush + `tracker.tick`）；`SCREEN_POLL = 100ms`（`actor.rs:768`）
+
+**为什么贵**：WARP 下帧发布已降到 33 ms，tick 仍是 125 Hz/pane。8 pane = 1000 次唤醒/秒 + 1000 次状态机求值，与渲染抢核且不随可见性/输出量变化。`SCREEN_POLL` 在持续输出时每秒 10 次整屏 `String` 分配 + manifest 正则（`terminal.rs:396-402`，每行一个 `String`）。
+
+**修法**：tick 周期取 `frame_interval`（33 ms 仍有 4.5 倍余量覆盖 150 ms PTY settle）；`tracker.tick` 只在有输出或 Meta 变化时跑；软渲染档位 `SCREEN_POLL` 提到 200–250 ms；`visible_lines()` 复用缓冲。
+
+### P1-11 FILES：一次选中/方向键 = 整个行模型重建
+
+**位置**：`apps/desktop/src/app/files.rs:385-395`（键盘路径先 `visible_rows()`、再把所有 path clone 进 `paths`）、`:1794-1822`（`FileRowsKey` 含 `explorer_revision`）、`crates/cob-explorer/src/lib.rs:494-499`（`select_only` → `touch()` 抬 revision）、`files.rs:1889-1917`（`build_file_rows` 每行 clone 2–8 个 String）、`:2272/2278-2285`（`git_badge` 对 `git_status.files` 两次线性扫描）
+
+**为什么贵**：选中态被算进了行模型的 revision，于是**一次点击或一个方向键 = 整个行模型重建**：`visible_rows()` 再 flatten 一遍（每行 clone path+name）→ 每行 clone 若干 String + 建 `Rc<FileDrag>` → 每行 `git_badge` 对 2001 个变更做两次线性扫描。基准规模下约 2000 可见行 × 2001 变更 ≈ 4M 次字符串比较 + 3 万次分配/按键；10 万文件全展开更差。这是"按住方向键浏览文件树逐行顿挫"的主因，也是本轮唯一**随 fixture 规模线性增长**的交互项。
+
+**修法**：把 `selected` 从行模型里摘出去（paint 时 `explorer.is_selected(path)`，或给选中集合单独一个 revision）；`git_status_revision` 变化时建一次 `HashMap<&str,&GitFile>` 替代每行两次扫描；键盘导航复用已缓存的 rows。
+
+**风险**：`FileDrag` 的 `paths` 是模型的一部分（拖拽载荷），摘出 `selected` 后必须在按下拖动时按当前 selection 现算，或另给 revision（与已修复的 `git_rows_revision` 同款约定）。
+
+### P1-12 GIT：默认展开的提交/储藏行每帧无条件构建 + 行内 action 的 hitbox 密度
+
+**位置**：`apps/desktop/src/app/scm.rs:1004-1021`（`graph_rows` 在折叠判断之外构建；`git_graph_open` 默认 `true`，`app.rs:2111`）、`scm.rs:261`（每个文件行 3–6 个 `row_action`）、`crates/cob-scm/src/lib.rs:417`（`is_selected` 线性 `any`）
+
+**为什么贵**：
+- 每帧为 15 条提交各建 ~9 个元素 + hitbox + 2 个 String clone + `format!` id，折起来也照建；
+- `kit::row_action` = `cursor_pointer()` + `hover()`，每个子元素每帧产生 1 个 boxed `StyleRefinement`、1 个 boxed mouse listener、1 个 hitbox；一行 2–6 个 → 20 行约 100 hitbox，而每次鼠标事件 hit-test 遍历全部 hitbox；
+- `is_selected` 对 `selection` 线性扫描：每帧每行一次；全选后按方向键是 `|rows| × |selection|`（2001×2001 ≈ 4M）。
+
+**修法**：`graph_rows`/`stash_rows` 的构建搬进 `.when(graph_open, …)` 闭包；action 只在 hover 行构建（列表级一个 `on_mouse_move` 算 hovered index），右侧留固定宽度槽位；`is_selected` 改 `(section, path)` 的哈希/有序索引（索引要在 5 个选中变更点同步维护）。
+
+### P1-13 列表行的展示串每帧重建（FILES / GIT / SEARCH）
+
+**位置**：
+- FILES：`files.rs:2093`（每行 3 个 `format!` id，其中 `nested_row_id`/`badge_id` 对普通行是白造）、`:2063-2068`（每行 4 次 `path.to_string()` + `name.to_string()`）、`:2102`（badge tooltip 每帧每行 `lines().map(to_string)` 切一遍）
+- GIT：`scm.rs:168`（每行 7 次 `file.path.clone()` + `orig_path`/`label`/`display`，在 `Rc<GitFile>` 已共享之后仍存在）
+- SEARCH：`search.rs:1310/1321`（每帧 `preview.to_string()`、`line.to_string()`、`format!("search-hit-{index}")`）；`SearchRowsCache` 只缓存了 index/offset，没缓存展示串
+
+**为什么贵**：20–30 可见行 × 10–20 次分配/行 ≈ 每帧 200–600 次分配；长路径还要每帧被 hash 进 element id。GIT 和 SEARCH 在 2001 变更 / 2 万命中下最明显。
+
+**修法**：把 `id`/`path`/`name`/`label`/`preview` 以 `SharedString`/`Rc<str>` 存进行模型（重建时算一次），行元素只 clone Arc；可选 id 用 `.when(...)` 包住；badge tooltip 的切分搬进 `.tooltip()` 闭包。
+
+---
+
+## 5. P2：常驻小税（有空再做）
+
+| ID | 位置 | 问题 | 修法 |
+| --- | --- | --- | --- |
+| P2-01 | `ui/terminal_view.rs:1345-1349` | 选区拖动每次 mouse move 都 `cx.notify()`，不比较旧值（同一格也重绘） | `if selection.end != (row, col)` 才 notify；指针出文本区直接 return |
+| P2-02 | `ui/terminal_view.rs:1742`、`:1155-1159` | `metrics()` 每帧 1 次、每个指针事件 1 次重新 shape "M"（有缓存命中，仍是 Font clone + 分配 + 哈希） | `TerminalView` 缓存 `(font_family, font_size, scale_factor) → (cell_w, line_h)`，`hit_cell`/`on_wheel` 用缓存 |
+| P2-03 | `ui/terminal_view.rs:1990-2049` | 每帧每 pane 注册 3 个 window 级 mouse listener + 1 个 input handler；鼠标移动跑 3N 个闭包 | 只在拖动中注册 window 级监听，其余用元素级 `on_mouse_move`；或由外壳注册唯一监听分派 |
+| P2-04 | `ui/terminal_view.rs:2715-2721` | `line_from_frame` 每字符 `cell.text()` 分配；每键还克隆一次 `SessionMeta`（`shell_input_blocker`） | 直接 push 字符；`agent_owns_screen` 读 `Arc<SessionMeta>` 或只读 agent 字段 |
+| P2-05 | `crates/cob-history/src/lib.rs:88-106` | 每个键对全部历史做 `starts_with_ignore_case` 全量扫描（5000 条约数十–200 µs） | 按前缀长度 ≥2 才扫，或按 (prefix, 历史 revision) 缓存 |
+| P2-06 | `apps/desktop/src/app/files.rs:2476` + `panes.rs:99-100` | `render_files` 用 `files_service()` → `active_remote()` **每帧 clone 一个 `RemoteFs`**（root + excludes），违反 `panes.rs:91-94` 自己写的规则 | 增加 `files_service_ref(&self)`，`root_display` 返回 `&str` |
+| P2-07 | `apps/desktop/src/app/settings.rs:575-619` | 每个主题行无条件建 options（只有 `:711` 的 `when(menu_open)` 用），每帧还 `theme::diagnostics()` clone 两个 Vec | options 搬进 `when(menu_open)`；diagnostics 只在出错分支取 |
+| P2-08 | `apps/desktop/src/app/settings.rs:1300-1315` | 快捷键页每帧 clone 整张 map + O(n²) 冲突检测 | 冲突集合在快捷键变更时算一次存 `HashSet` |
+| P2-09 | `apps/desktop/src/app/context_menu.rs:162` | 每帧 clear 并重填菜单项（每项 `Rc::new` + tr/format） | `open_context_menu` 时构建一次，scm 变更时失效 |
+| P2-10 | `app/shell.rs:1434-1458` | pane header 的 zoom 图标用 5 个 div / 8 个 1 px quad 画 4 个角 | 一个 `canvas` 画线（保住跨字体一致性） |
+| P2-11 | `app.rs:2591`；`:2385` | `thread_cpu_time()` 每帧调用；`remember_window_size` 每帧 `IsZoomed`、`handle_window_autosave` 每帧 `GetActiveWindow` | 用 `frame_stats_enabled()` 门控；复用 titlebar 已取状态 |
+| P2-12 | `app.rs:2600` → `search.rs:185` | `sync_file_search` 是 render 序言里唯一没有可见性门控的 `sync_*`，每帧 5 次分配 | 加 `show_dock && dock_tab == Search` 早退；签名改结构体比较 |
+| P2-13 | `app.rs:2610-2616` | `focus_editor_pending` 每帧 `on_next_frame` 重试，拿不到焦点就逐帧空转 | 加重试上限（如 3 次） |
+| P2-14 | `ui/kit/row.rs:167`；`gpui div.rs:2068-2078` | 每个可交互元素每帧 1 个 boxed hover `StyleRefinement` + 1 个 boxed listener + 1 个 hitbox；列表越密，每帧分配与每次鼠标事件成本越高 | 列表级单 hover（行容器一个 `on_mouse_move` 求 index），`kit::row` 加 `hover: false` 变体给虚拟列表 |
+| P2-15 | `gpui uniform_list.rs:34-44, 262, 338` | 每帧每列表 `Box::new` processor，`measure_item` 在 layout+prepaint 各调一次（第 0 行被构建 2–3 次），每次调用一个 `Vec` | processor 与行数据一起按 revision 缓存；固定行高的列表绕开测量 |
+| P2-16 | `crates/cob-term/src/terminal.rs:296-345`、`actor.rs:1367-1380` | 每次发布整帧重建（195 KB 分配 + 逐格转换）；内容没变的输出（`\r`、OSC、DEC 2026）也会真发布 | `FrameSink` 交还旧 `Arc<Frame>` 复用 cells；发布前比较新旧 cells + cursor/modes |
+| P2-17 | `ui/terminal_view.rs:232-256` | 事件任务对每次唤醒都 notify，`frame=None` 也 notify；actor 持续输出时每 250 ms 强发一次 Meta | `frame.is_none()` 早退；Meta 只在 `meta_key` 变化时 notify |
+| P2-18 | `crates/cob-git/src/lib.rs:110-125` | git 子进程 20 ms 轮询 `try_wait` + 每命令 2–3 个读管道线程 | 阻塞 `wait()` + 单看门狗超时 |
+| P2-19 | `apps/desktop/src/app/ssh.rs:406-443` | 远程 agent 探针每 pane 每 2 s 一次 exec + 远端 `ps`，未按软渲染降频 | `is_software()` → 5–10 s；空闲退避到 15 s |
+| P2-20 | `apps/desktop/src/runtime.rs:12-13` | tokio 只有 2 个 worker，`decode_text`/`sha1`（≤16 MiB）直接在 async worker 上跑，阻塞其他 pane 的通道读取 | 编解码/etag 用 `spawn_blocking`；worker 数按 `available_parallelism` |
+| P2-21 | `apps/desktop/src/clipboard.rs:134-142` | 剪贴板被占用时 UI 线程 `sleep` 4×15 ms | 整段 `put_files` 搬到一次性线程 |
+| P2-22 | `gpu.rs:47` + `main.rs:101-119` | 软渲染判定依赖 GPUI 的 info 日志行，`RUST_LOG` 过滤会静默失效 | 加 `COBDECK_FORCE_SOFTWARE` 覆盖 + 启动时把该 target 提到 info |
+| P2-23 | `crates/cob-agent/src/process.rs:101-109` | 每个 poll 都 clone 整棵子树并重发 Feed | 子树指纹不变时跳过 clone/classify |
+
+---
+
+## 6. 与既有评审的关系（哪些是补漏）
+
+`docs/CODE-REVIEW-2026-11-01.md` 已修的部分本轮**未重复报告**。关系如下：
+
+- **§9.6 第三轮**修的是"数据准备"（行模型、解析缓存），本轮发现**元素构造与文本 shape 没有虚拟化/缓存**（P0-01、P1-01、P1-13）。
+- **§9.21 / PERF-01** 只把**激活路径**改异步，**动作路径**仍同步（P1-02）。
+- **§9.6 / ENC-07** 的缓存都以"数据未变"为前提；本轮几处是**每次都要付的校验/比较**（P0-02 的 `fits()`、`dirty()`、`cursor_line_column()`、P1-11 的选中 revision）。
+- **§9.7 把 `render_diff_row`/`render_editor` 元素树重建标记为"接受"**：当时基线只测元素构造、fixture 没有大 Markdown/大缓冲区，对这两个场景不成立，建议重新评估（P0-01、P0-02）。
+- **§9.7 `PERF-03`**（终端逐帧 shape 缓存"决定不做"）：当时测的是 shape，没测**每帧分配**。§4 P1-01 的微基准显示分配占大头，建议先做"复用缓冲区 + 删重复底色"两步（低风险），缓存留待实测。
+- **`panes.rs:91-94` 自己写明"渲染路径必须用 `active_remote_ref()`"**，但 `render_files` 仍走 `files_service()`（P2-06）——属于规则写了但没扫到。
+
+---
+
+## 7. 优先级总表
+
+| ID | 位置 | 症状 | 无 GPU 收益 | 改动风险 |
+| --- | --- | --- | --- | --- |
+| P0-01 | `markdown.rs` / `editor/mod.rs` | 大文档预览每帧重建 10⁴ 元素 + 重解析 | 极高 | 中（要设计虚拟化） |
+| P0-02 | `editor_model.rs` / `editor/mod.rs` | 每帧 O(缓冲区) 扫描 | 高 | 低–中（dirty 标志要全链路） |
+| P0-03 | `image_model.rs` | 动图 → 整窗永续重绘 | 高（该场景） | 极低 |
+| P0-04 | `app.rs` `glass_active` | 整窗 acrylic | 高（100% 帧） | 极低 |
+| P0-05 | `app.rs` / `kit/overlay` | 模态 2× 像素 | 中–高 | 低（观感） |
+| P1-01 | `ui/terminal.rs` / `terminal_view.rs` | 3× 满窗格填充 + 每帧数千分配 | 高（终端常驻） | 低 |
+| P1-02 | `app/scm.rs` | 每次 git 动作冻结 ~450 ms | 高 | 中 |
+| P1-03 | `editor/mod.rs` / `fs_service.rs` | 自动保存同步 fsync | 中–高 | 中（关窗 flush） |
+| P1-04 | `app/files.rs` | watcher 风暴 → UI 卡顿 | 中–高 | 中 |
+| P1-05 | `app/panes.rs` | 隐藏 pane 满速造帧 | 中 | 低 |
+| P1-06 | `app/search.rs` | 连键多线程全树遍历 | 中 | 低 |
+| P1-07 | `cob-session/actor.rs` | 每块输出 clone Meta + 抢锁 | 中 | 低 |
+| P1-08 | `app/shell.rs` / `app.rs` | 每帧 150–250 次字符串分配 | 中 | 低（面广） |
+| P1-09 | `ui/material.rs` | 阴影高斯逐像素 | 中 | 低 |
+| P1-10 | `cob-session/actor.rs` | 125 Hz tick/pane | 中 | 低 |
+| P1-11 | `app/files.rs` / `cob-explorer` | 一次选中 = 全量行模型重建 | 中–高（大仓库） | 中 |
+| P1-12 | `app/scm.rs` | 折叠仍建提交行 + 行内 hitbox 密度 | 中 | 低 |
+| P1-13 | `files.rs` / `scm.rs` / `search.rs` | 行展示串每帧重建 | 中 | 低 |
+
+---
+
+## 8. 建议的施工顺序
+
+**第一批（一天内，低风险高确定性）**
+1. P0-04 一行门控（软渲染关毛玻璃）
+2. P0-03 动图按帧延时请求
+3. P1-01 的第 1、2 步（删 root 底色 + 跳过默认背景 run + 复用缓冲区）
+4. P1-07 `sync_meta` 门控
+5. P2-22 软渲染可强制 + 判定加固（为后续所有验证铺路）
+
+**第二批（一周内，交互级冻结）**
+6. P1-02 git 动作异步
+7. P1-03 本地保存移出 UI 线程（含关窗同步 flush）
+8. P1-05 隐藏 pane 降频（`SetFrameInterval` 或 `SetVisible`）
+9. P1-11 FILES 选中摘出模型 + `git_badge` 哈希索引
+10. P1-04 watcher 线程内收敛
+11. P1-06 搜索去抖 + 取消
+
+**第三批（需要设计，数量级收益）**
+12. P0-02 的 dirty/行号/`fits()` 三处 O(n)
+13. P0-01 Markdown 预览预解析 + 虚拟化
+14. 结构性：把编辑器面板 / Markdown 预览 / 侧栏 / dock 拆成独立 `Entity`，让 `AnyViewState` 的 reuse_prepaint（`gpui view.rs:208-223`）真正生效——这是把 §1.2"每帧全树重建"从根上关掉的唯一办法，也顺带缓解 ENC-02 的 god shell
+15. P1-08 / P1-09 / P1-10 / P1-12 / P1-13 等常驻税，按测量结果排
+
+---
+
+## 9. 附：证据清单
+
+- GPUI 全窗清屏 + Present：`gpui src/platform/windows/directx_renderer.rs:189-207`
+- 祖先视图标脏：`gpui src/window.rs:1304-1317`；子视图复用条件：`gpui src/view.rs:208-223`
+- sprite atlas 无淘汰：`gpui src/platform/windows/directx_atlas.rs:71-93`
+- `uniform_list` 每帧装箱与重复测量：`gpui src/elements/uniform_list.rs:34-44, 262, 338`
+- 微基准：`target/tmp/alloc_probe.rs`（临时文件，未入库；`rustc -O` 直接编译；0.776 ms → 0.178 ms/帧）
+- 行号为 2026-11-10 工作区状态
