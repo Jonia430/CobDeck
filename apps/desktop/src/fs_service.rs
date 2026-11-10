@@ -86,6 +86,17 @@ pub(super) struct ServiceSearch {
     pub timed_out: bool,
 }
 
+impl ServiceSearch {
+    fn empty() -> Self {
+        Self {
+            names: Vec::new(),
+            hits: Vec::new(),
+            truncated: false,
+            timed_out: false,
+        }
+    }
+}
+
 /// Everything needed to run one search, independent of the backend.
 pub(super) struct SearchRequest {
     pub query: String,
@@ -98,6 +109,10 @@ pub(super) struct SearchRequest {
     pub excludes: Vec<String>,
     /// Overall remote exec deadline.
     pub timeout: Duration,
+    /// Cooperative cancel flag. The caller flips it when this query is
+    /// superseded (or the panel closes); the local walker stops between
+    /// entries. A remote grep cannot be interrupted, so its result is dropped.
+    pub cancel: cob_fs::Cancellation,
 }
 
 /// Which match a single replacement targets. Local results carry exact byte
@@ -690,6 +705,7 @@ impl FilesService {
                     name_timeout: timeout,
                     excludes: Vec::new(),
                     timeout,
+                    cancel: cob_fs::Cancellation::new(),
                 };
                 async_task(async move {
                     match service.search(request).recv().await {
@@ -713,6 +729,7 @@ impl FilesService {
             name_timeout,
             excludes,
             timeout,
+            cancel,
         } = request;
         match self {
             Self::Local(fs) => {
@@ -724,16 +741,22 @@ impl FilesService {
                             .ok()
                             .map(|mut fs| {
                                 fs.set_excludes(excludes);
-                                fs.find_with_timeout(&query, name_limit, name_timeout)
-                                    .unwrap_or_default()
+                                fs.find_with_timeout_cancelled(
+                                    &query,
+                                    name_limit,
+                                    name_timeout,
+                                    &cancel,
+                                )
+                                .unwrap_or_default()
                             })
                             .unwrap_or_default()
                     } else {
                         Vec::new()
                     };
                     let names_truncated = include_names && names.len() >= name_limit;
-                    let response = cob_search::search(&root, &query, &options)
-                        .map_err(|error| error.to_string())?;
+                    let response =
+                        cob_search::search_cancellable(&root, &query, &options, Some(&cancel))
+                            .map_err(|error| error.to_string())?;
                     Ok(ServiceSearch {
                         names: names
                             .into_iter()
@@ -751,6 +774,9 @@ impl FilesService {
             Self::Remote(fs) => {
                 let remote = fs.clone();
                 async_task(async move {
+                    if cancel.is_cancelled() {
+                        return Ok(ServiceSearch::empty());
+                    }
                     let plan = SearchPlan::new(options, mode);
                     let command =
                         plan.remote_command(remote.root(), &query, cob_session::posix_quote);
@@ -759,6 +785,11 @@ impl FilesService {
                         .exec(&command, timeout, 1024 * 1024)
                         .await
                         .map_err(|error| format!("{error:#}"))?;
+                    if cancel.is_cancelled() {
+                        // The remote grep cannot be interrupted; drop its
+                        // output instead of parsing a result nobody wants.
+                        return Ok(ServiceSearch::empty());
+                    }
                     let stdout = output.stdout_text();
                     match mode {
                         SearchMode::Matches { .. } => {
@@ -1449,6 +1480,7 @@ mod tests {
                 name_timeout: Duration::from_secs(2),
                 excludes: Vec::new(),
                 timeout: Duration::from_secs(1),
+                cancel: cob_fs::Cancellation::new(),
             })
             .recv_blocking()
             .unwrap()
@@ -1812,6 +1844,7 @@ mod remote_e2e {
                     name_timeout: Duration::from_secs(10),
                     excludes: Vec::new(),
                     timeout: Duration::from_secs(15),
+                    cancel: cob_fs::Cancellation::new(),
                 })
                 .recv()
                 .await

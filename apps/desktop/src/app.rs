@@ -639,6 +639,10 @@ struct FileSearchState {
     /// Inputs plus option toggles the running search was started for. `None`
     /// forces the next sync to restart.
     signature: Option<FileSearchSignature>,
+    /// Cancel flag of the walk that signature started. A new query flips it so
+    /// the old traversal stops between entries instead of running to its
+    /// timeout.
+    cancel: Option<cob_fs::Cancellation>,
     /// Root/transport the current results belong to, so switching workspace or
     /// SSH pane cannot show stale hits from another tree.
     context: String,
@@ -1836,6 +1840,11 @@ pub struct CobDeckApp {
     palette_error: Option<String>,
     palette_generation: u64,
     palette_busy: bool,
+    /// Debounce token for the palette's content search (`?term`): typing must
+    /// start at most one walk after a short pause.
+    palette_debounce: u64,
+    /// Cancel flag of the palette walk that is currently running.
+    palette_cancel: Option<cob_fs::Cancellation>,
     /// Read-only "Explain agent state" overlay for the active pane.
     agent_explain_open: bool,
     stored_layouts: LayoutStore,
@@ -2210,6 +2219,7 @@ impl CobDeckApp {
                 max_results: settings.search.max_results,
                 query: String::new(),
                 signature: None,
+                cancel: None,
                 context: String::new(),
                 results: Vec::new(),
                 view_revision: 0,
@@ -2319,6 +2329,8 @@ impl CobDeckApp {
             palette_error: None,
             palette_generation: 0,
             palette_busy: false,
+            palette_debounce: 0,
+            palette_cancel: None,
             agent_explain_open: false,
             layouts_flushed: stored_layouts.clone(),
             layouts_write_generation: 0,

@@ -11,6 +11,8 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use cob_fsops::{
@@ -22,6 +24,29 @@ use sha1::{Digest, Sha1};
 pub const LIST_LIMIT: usize = 2000;
 pub const READ_LIMIT: u64 = 50 * 1024 * 1024;
 pub const TEXT_LIMIT: usize = 5 * 1024 * 1024;
+
+/// Cooperative cancellation for a background tree walk.
+///
+/// The UI keeps one handle per superseded query and flips it when the query
+/// changes or the panel closes; the walker checks it between entries and
+/// returns what it has. `cob-search` reuses the same type so a content walk
+/// and a name walk stop together.
+#[derive(Clone, Debug, Default)]
+pub struct Cancellation(Arc<AtomicBool>);
+
+impl Cancellation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
 
 const IGNORE_DIRS: &[&str] = &[
     "node_modules",
@@ -927,7 +952,7 @@ impl LocalFs {
     }
 
     pub fn find(&self, query: &str, limit: usize) -> Result<Vec<FindHit>, FsError> {
-        self.find_with(query, limit, None)
+        self.find_with(query, limit, None, None)
     }
 
     /// Like [`find`](Self::find), but stops walking after `timeout`. Large
@@ -939,7 +964,21 @@ impl LocalFs {
         limit: usize,
         timeout: Duration,
     ) -> Result<Vec<FindHit>, FsError> {
-        self.find_with(query, limit, Some(timeout))
+        self.find_with(query, limit, Some(timeout), None)
+    }
+
+    /// [`Self::find_with_timeout`] with cooperative cancellation.
+    ///
+    /// A superseded query can stop the walk between two entries instead of
+    /// running to its timeout while the next query already started.
+    pub fn find_with_timeout_cancelled(
+        &self,
+        query: &str,
+        limit: usize,
+        timeout: Duration,
+        cancel: &Cancellation,
+    ) -> Result<Vec<FindHit>, FsError> {
+        self.find_with(query, limit, Some(timeout), Some(cancel))
     }
 
     fn find_with(
@@ -947,9 +986,10 @@ impl LocalFs {
         query: &str,
         limit: usize,
         timeout: Option<Duration>,
+        cancel: Option<&Cancellation>,
     ) -> Result<Vec<FindHit>, FsError> {
         let query = query.trim().to_lowercase();
-        if query.is_empty() {
+        if query.is_empty() || cancel.is_some_and(Cancellation::is_cancelled) {
             return Ok(Vec::new());
         }
         let limit = limit.clamp(1, 200);
@@ -965,7 +1005,9 @@ impl LocalFs {
                 && IGNORE_DIRS.iter().any(|ignored| ignored == &name))
         });
         for entry in builder.build().flatten() {
-            if timeout.is_some_and(|timeout| started.elapsed() >= timeout) {
+            if timeout.is_some_and(|timeout| started.elapsed() >= timeout)
+                || cancel.is_some_and(Cancellation::is_cancelled)
+            {
                 break;
             }
             let Some(kind) = entry.file_type() else {
@@ -1727,6 +1769,17 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn a_cancelled_name_walk_stops_before_reading_the_tree() {
+        let fs = LocalFs::new(env!("CARGO_MANIFEST_DIR")).expect("crate root");
+        let cancel = Cancellation::new();
+        cancel.cancel();
+        let hits = fs
+            .find_with_timeout_cancelled("lib", 10, Duration::from_secs(5), &cancel)
+            .expect("find");
+        assert!(hits.is_empty(), "a cancelled walk must not return hits");
     }
 
     #[test]

@@ -209,7 +209,16 @@ impl CobDeckApp {
         }
     }
 
+    /// Stop the in-flight walk, if any. Called when the query changes or the
+    /// panel is cleared; cancelling an already-finished walk is a no-op.
+    fn cancel_file_search(&mut self) {
+        if let Some(cancel) = self.file_search.cancel.take() {
+            cancel.cancel();
+        }
+    }
+
     pub(super) fn clear_file_search(&mut self, cx: &mut Context<Self>) {
+        self.cancel_file_search();
         self.file_search.generation += 1;
         self.file_search.query.clear();
         self.file_search.signature = None;
@@ -273,6 +282,9 @@ impl CobDeckApp {
             }
             (query.to_string(), include.to_string(), exclude.to_string())
         };
+        // The previous walk is now obsolete; stop it before the debounce even
+        // starts a new one.
+        self.cancel_file_search();
         self.file_search.signature = Some(FileSearchSignature {
             query: query.clone(),
             include,
@@ -343,6 +355,8 @@ impl CobDeckApp {
         };
         let limit = local_search_limit(in_search_view, configured);
         options.limit = limit;
+        let cancel = cob_fs::Cancellation::new();
+        self.file_search.cancel = Some(cancel.clone());
         let request = SearchRequest {
             query: query.to_string(),
             options,
@@ -351,6 +365,7 @@ impl CobDeckApp {
             name_timeout: Duration::from_millis(700),
             excludes: self.settings.search.exclude.clone(),
             timeout: Duration::from_secs(6),
+            cancel,
         };
         let rx = service.search(request);
         cx.spawn(async move |this, cx| {

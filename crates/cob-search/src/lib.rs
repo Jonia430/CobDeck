@@ -151,6 +151,20 @@ pub fn search(
     query: &str,
     options: &SearchOptions,
 ) -> Result<SearchResponse, SearchError> {
+    search_cancellable(root, query, options, None)
+}
+
+/// [`search`] with cooperative cancellation.
+///
+/// The SEARCH panel flips the flag as soon as the query changes; the walker
+/// then stops between two entries instead of running to its timeout while the
+/// next query already started.
+pub fn search_cancellable(
+    root: impl AsRef<Path>,
+    query: &str,
+    options: &SearchOptions,
+    cancel: Option<&cob_fs::Cancellation>,
+) -> Result<SearchResponse, SearchError> {
     let started = Instant::now();
     let query = query.trim();
     let mut response = SearchResponse {
@@ -161,7 +175,7 @@ pub fn search(
         files_skipped: 0,
         elapsed_ms: 0,
     };
-    if query.is_empty() {
+    if query.is_empty() || cancel.is_some_and(cob_fs::Cancellation::is_cancelled) {
         return Ok(response);
     }
     let root =
@@ -175,6 +189,9 @@ pub fn search(
     let timeout = std::time::Duration::from_millis(options.timeout_ms.clamp(100, 60_000));
     let builder = build_walker(&root, options);
     for entry in builder.build().flatten() {
+        if cancel.is_some_and(cob_fs::Cancellation::is_cancelled) {
+            break;
+        }
         if started.elapsed() >= timeout {
             response.timed_out = true;
             break;
@@ -759,6 +776,21 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_cancelled_content_walk_stops_before_scanning() {
+        let cancel = cob_fs::Cancellation::new();
+        cancel.cancel();
+        let response = search_cancellable(
+            env!("CARGO_MANIFEST_DIR"),
+            "fn",
+            &SearchOptions::default(),
+            Some(&cancel),
+        )
+        .expect("search");
+        assert!(response.hits.is_empty());
+        assert_eq!(response.files_scanned, 0);
     }
 
     #[test]

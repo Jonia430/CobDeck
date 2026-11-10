@@ -33,8 +33,18 @@ impl CobDeckApp {
         self.palette_open = false;
         self.palette_busy = false;
         self.palette_generation += 1;
+        self.palette_debounce = self.palette_debounce.wrapping_add(1);
+        self.cancel_palette_search();
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    /// Stop the palette's content walk, if one is running. A superseded query
+    /// must not keep scanning the tree while the next one is already queued.
+    fn cancel_palette_search(&mut self) {
+        if let Some(cancel) = self.palette_cancel.take() {
+            cancel.cancel();
+        }
     }
 
     pub(super) fn sync_palette(&mut self, cx: &mut Context<Self>) {
@@ -48,6 +58,10 @@ impl CobDeckApp {
         self.palette_query = query.clone();
         self.palette_index = 0;
         self.palette_error = None;
+        // Any query change supersedes both the running content walk and a
+        // pending debounce timer.
+        self.cancel_palette_search();
+        self.palette_debounce = self.palette_debounce.wrapping_add(1);
         let commands = palette_commands(&query);
         if let Some(term) = query.strip_prefix('?') {
             let term = term.trim().to_string();
@@ -56,55 +70,26 @@ impl CobDeckApp {
             if term.chars().count() < 2 {
                 return;
             }
-            let Some(service) = self.files_service() else {
-                self.palette_error = Some(self.tr("no workspace", "没有工作区"));
-                return;
-            };
-            self.palette_generation += 1;
-            let generation = self.palette_generation;
-            self.palette_busy = true;
             let options = SearchOptions {
                 hidden: self.tree.explorer.show_hidden(),
                 exclude: self.settings.search.exclude.clone(),
                 ..SearchOptions::default()
             };
-            let rx = service.search(SearchRequest {
-                query: term,
-                options,
-                mode: SearchMode::Content { limit: 100 },
-                name_limit: 0,
-                name_timeout: Duration::ZERO,
-                excludes: Vec::new(),
-                timeout: Duration::from_secs(8),
-            });
+            self.palette_generation += 1;
+            let generation = self.palette_generation;
+            // One walk per pause: typing "?hello" must not start five full-tree
+            // traversals that all compete with the UI.
+            self.palette_debounce = self.palette_debounce.wrapping_add(1);
+            let debounce = self.palette_debounce;
+            self.palette_busy = true;
             cx.spawn(async move |this, cx| {
-                let Ok(result) = rx.recv().await else {
-                    return;
-                };
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
                 let _ = this.update(cx, |this, cx| {
-                    if this.palette_generation != generation {
-                        return;
+                    if this.palette_debounce == debounce {
+                        this.start_palette_content_search(term, options, generation, cx);
                     }
-                    this.palette_busy = false;
-                    match result {
-                        Ok(result) => {
-                            this.palette_results
-                                .extend(result.hits.into_iter().map(|hit| PaletteItem::Content {
-                                    path: hit.path,
-                                    line: hit.line,
-                                    column: hit.column,
-                                    preview: hit.preview.chars().take(160).collect(),
-                                }));
-                            if result.timed_out {
-                                this.palette_error = Some(this.tr(
-                                    "search timed out; refine the query",
-                                    "搜索超时，请缩小查询范围",
-                                ));
-                            }
-                        }
-                        Err(error) => this.palette_error = Some(error),
-                    }
-                    cx.notify();
                 });
             })
             .detach();
@@ -149,6 +134,69 @@ impl CobDeckApp {
             })
             .detach();
         }
+        cx.notify();
+    }
+
+    /// Start the debounced `?term` content walk. The debounce timer calls this
+    /// only while its token is still current, so a query typed during the
+    /// pause never starts a walk.
+    fn start_palette_content_search(
+        &mut self,
+        term: String,
+        options: SearchOptions,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(service) = self.files_service() else {
+            self.palette_busy = false;
+            self.palette_error = Some(self.tr("no workspace", "没有工作区"));
+            cx.notify();
+            return;
+        };
+        self.cancel_palette_search();
+        let cancel = cob_fs::Cancellation::new();
+        self.palette_cancel = Some(cancel.clone());
+        let rx = service.search(SearchRequest {
+            query: term,
+            options,
+            mode: SearchMode::Content { limit: 100 },
+            name_limit: 0,
+            name_timeout: Duration::ZERO,
+            excludes: Vec::new(),
+            timeout: Duration::from_secs(8),
+            cancel,
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.palette_generation != generation {
+                    return;
+                }
+                this.palette_busy = false;
+                match result {
+                    Ok(result) => {
+                        this.palette_results
+                            .extend(result.hits.into_iter().map(|hit| PaletteItem::Content {
+                                path: hit.path,
+                                line: hit.line,
+                                column: hit.column,
+                                preview: hit.preview.chars().take(160).collect(),
+                            }));
+                        if result.timed_out {
+                            this.palette_error = Some(this.tr(
+                                "search timed out; refine the query",
+                                "搜索超时，请缩小查询范围",
+                            ));
+                        }
+                    }
+                    Err(error) => this.palette_error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 

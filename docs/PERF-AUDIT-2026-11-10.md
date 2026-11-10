@@ -14,7 +14,7 @@
 - 硬件层：GPUI 在没有硬件适配器时回退到 WARP（`Microsoft Basic Render Driver`），每个像素由 CPU 光栅化。
 - 已有措施有效，但只覆盖了一半：`gpu.rs` 把终端帧间隔从 8 ms 降到 33 ms、软渲染下禁用 motion，`FrameBudget`/`paint_stats` 提供了计时。**这些压的是"帧数"，没有压"每帧覆盖的像素"和"每帧 CPU 侧的重复工作"。**
 - 本轮新发现 **41 条**：5 条数量级问题（P0）、13 条交互级卡顿（P1）、23 条常驻小税（P2）。早期草稿的摘要写的是 30 条（P2 记 12 条），以 §5 的表为准。
-- 进度（2026-11-10 晚）：23 条完成、2 条部分完成、16 条未动；以各节的「已落地」标注为准。剩余部分项：P1-06（真取消）、P2-16（cells 分配复用）。
+- 进度（2026-11-11）：24 条完成、1 条部分完成、16 条未动；以各节的「已落地」标注为准。剩余部分项：P2-16（cells 分配复用）。
 - 最关键的结构性事实（§1.2）：**任一 pane 的终端发布一帧，GPUI 会把祖先视图一并标脏，root `render` 因此每帧整树重跑**。root 里的面板/编辑器/Markdown 预览不是独立视图，而 GPUI 0.2.2 的 `refreshing` 门控让子视图即使拆成独立 `Entity` 也拿不到 `AnyViewState` 复用——"终端在出字"等于"整个外壳每帧重建一遍"。§1.2 与 §8 第 14 条已按此更正。
 
 优先级总表见 §7，三批施工顺序见 §8。
@@ -330,7 +330,16 @@ match service.write_file_encoded(&path, &text, encoding, eol, expected, force) {
 
 **修法**：加 150–250 ms 去抖（复用 git 刷新的 generation + timer 模式）；遍历接受取消标志，每 N 个目录查一次。
 
-**已落地（部分，2026-11-10）**：`sync_file_search` 在启动遍历前加 180 ms 去抖（`search_debounce` 生成号，只有最后一次停顿的查询会真正启动），忙碌状态立即置位。**真取消仍未做**：`cob_search` 的 walk 不能被中断，去抖保证的是"同一时间最多一次遍历"，不是"按键即停"；把 `AtomicBool` 传进 walker 是后续工作。命令面板的 `?term` 搜索仍无去抖。人工验证见 `docs/PERF-VERIFY.md`。
+**已落地（2026-11-10，第一步）**：`sync_file_search` 在启动遍历前加 180 ms 去抖（`search_debounce` 生成号，只有最后一次停顿的查询会真正启动），忙碌状态立即置位。
+
+**已落地（2026-11-11，真取消 + 面板去抖）**：
+
+1. `cob_fs::Cancellation`（`Arc<AtomicBool>`）作为本地 walk 的协作取消标志；`LocalFs::find_with_timeout_cancelled` 和 `cob_search::search_cancellable` 在入口与每个条目之间检查它，命中即带部分结果返回。
+2. `FileSearchState` 持有当前遍历的取消句柄：`sync_file_search` 在签名变化时**先取消旧遍历**再去抖；`clear_file_search`（关闭面板/切工作区）也取消。generation 仍负责丢弃过期结果，二者互补。
+3. 命令面板 `?term` 内容搜索加同样的 180 ms 去抖（`palette_debounce` 令牌）并持有取消句柄；关闭面板或改查询会同时取消在跑的遍历。普通快速打开的文件名搜索保持即时响应（有 5 s 上限）。
+4. 远程 grep 无法中断进程，只能在启动前和返回后检查标志并丢弃输出；这一点在 `SearchRequest::cancel` 的注释里写明。
+
+新增单测：`a_cancelled_name_walk_stops_before_reading_the_tree`（cob-fs）、`a_cancelled_content_walk_stops_before_scanning`（cob-search）。人工验证见 `docs/PERF-VERIFY.md`。
 
 ### P1-07 `sync_meta` 每块输出都克隆整个 `SessionMeta`
 
