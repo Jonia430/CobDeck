@@ -1811,6 +1811,27 @@ impl CobDeckApp {
         cx.notify();
     }
 
+    /// Debounce a gutter refresh after an edit.
+    ///
+    /// The marks now compare the buffer with the index copy, so they can follow
+    /// typing; the delay keeps a burst of keystrokes to one recompute.
+    pub(super) fn schedule_quick_diff(&mut self, cx: &mut Context<Self>) {
+        self.quick_diff_schedule = self.quick_diff_schedule.wrapping_add(1);
+        let generation = self.quick_diff_schedule;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.quick_diff_schedule == generation {
+                    this.refresh_quick_diff(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Recompute gutter marks for the active editor from the index copy of the
     /// file. Quick Diff is local-only; remote panes fall back to the diff tab.
     ///

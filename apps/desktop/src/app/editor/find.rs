@@ -214,7 +214,7 @@ impl CobDeckApp {
         file.tab_preview = false;
         self.refresh_find(cx);
         self.reveal_find_match();
-        self.schedule_autosave(cx);
+        self.schedule_after_edit(cx);
         cx.notify();
     }
 
@@ -260,7 +260,7 @@ impl CobDeckApp {
         self.refresh_find(cx);
         self.find.index = None;
         self.find.replaced = Some(count);
-        self.schedule_autosave(cx);
+        self.schedule_after_edit(cx);
         cx.notify();
     }
 

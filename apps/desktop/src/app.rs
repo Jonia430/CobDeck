@@ -1635,6 +1635,8 @@ pub struct CobDeckApp {
     quick_diff_key: Option<(String, u64, u64)>,
     /// Ticket for the worker that fetches the baseline.
     quick_diff_generation: u64,
+    /// Ticket for the debounced gutter refresh after an edit.
+    quick_diff_schedule: u64,
     git_error: Option<String>,
     git_message: Entity<TextField>,
     git_branches: Vec<String>,
@@ -2104,6 +2106,7 @@ impl CobDeckApp {
             quick_diff_baseline: None,
             quick_diff_key: None,
             quick_diff_generation: 0,
+            quick_diff_schedule: 0,
             git_error: None,
             git_message,
             git_branches: Vec::new(),
@@ -2546,7 +2549,7 @@ impl EntityInputHandler for CobDeckApp {
             .is_some()
         {
             self.reveal_editor_cursor();
-            self.schedule_autosave(cx);
+            self.schedule_after_edit(cx);
         }
         cx.notify();
     }

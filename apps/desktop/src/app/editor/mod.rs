@@ -600,7 +600,13 @@ impl CobDeckApp {
         self.refresh_diff_models(cx);
     }
 
-    pub(super) fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
+    /// Run the debounced work that follows an edit: the Quick Diff gutter
+    /// follows the buffer, and the autosave timer lands the write.
+    ///
+    /// Every edit path calls this instead of scheduling each piece itself, so
+    /// a new input path cannot update the buffer without refreshing the marks.
+    pub(super) fn schedule_after_edit(&mut self, cx: &mut Context<Self>) {
+        self.schedule_quick_diff(cx);
         // Off and focus-change modes do not run a timer. Focus-change saves are
         // performed when the active editor or workspace changes; window-change
         // saves are performed from `render` when activation drops.
@@ -963,7 +969,7 @@ impl CobDeckApp {
             }
             self.reveal_editor_cursor();
             cx.notify();
-            self.schedule_autosave(cx);
+            self.schedule_after_edit(cx);
             cx.stop_propagation();
             return;
         }
@@ -973,7 +979,7 @@ impl CobDeckApp {
             }
             self.reveal_editor_cursor();
             cx.notify();
-            self.schedule_autosave(cx);
+            self.schedule_after_edit(cx);
             cx.stop_propagation();
             return;
         }
@@ -1133,7 +1139,7 @@ impl CobDeckApp {
         file.error = None;
         cx.notify();
         self.reveal_editor_cursor();
-        self.schedule_autosave(cx);
+        self.schedule_after_edit(cx);
         let _ = window;
         cx.stop_propagation();
     }
@@ -1185,7 +1191,7 @@ impl CobDeckApp {
             replace_editor_text(file, range, "", true);
         }
         self.reveal_editor_cursor();
-        self.schedule_autosave(cx);
+        self.schedule_after_edit(cx);
         cx.notify();
     }
 
@@ -1219,7 +1225,7 @@ impl CobDeckApp {
             replace_editor_text(file, range, &text, true);
         }
         self.reveal_editor_cursor();
-        self.schedule_autosave(cx);
+        self.schedule_after_edit(cx);
         cx.notify();
     }
 
