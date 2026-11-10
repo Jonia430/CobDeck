@@ -212,7 +212,7 @@ if let Some(repo) = self.git.as_ref() {
 
 **修法**：`refresh_git` 改调 `refresh_git_async`（generation 已有）；`sync_git`（`scm.rs:1432`，在 `sync_workspace_fs` 里同步跑 `GitRepo::new` + 4 条命令）同样异步。`quick_diff` 不能再从 UI 同步读 `repo.diff_hunks`。
 
-**已落地（2026-11-10）**：`refresh_git` 走 `spawn_local_git_refresh`（`details` 仍按面板可见性门控，repo 缺失时 `Open` 回退）；`sync_git` 删除，三个调用点改用 `sync_git_async`。`quick_diff` 的 `repo.diff_hunks` 仍在落地的 UI 线程上跑一次，待单独处理。人工验证见 `docs/PERF-VERIFY.md`。
+**已落地（2026-11-10）**：`refresh_git` 走 `spawn_local_git_refresh`（`details` 仍按面板可见性门控，repo 缺失时 `Open` 回退）；`sync_git` 删除，三个调用点改用 `sync_git_async`。Quick Diff 也按 VS Code 的模型重做：不再跑 `git diff`，而是取 index 里的基线（`GitRepo::index_text`，一次 `git show`，按 `git_status_revision` 缓存、在 worker 上取）再用 `cob_git::changed_lines` 进程内比对；带 `(路径, 缓冲区版本, 状态修订)` 缓存键，保存与去抖落地不再各算一次；`set_git_status` 在状态未变时不再抬修订号。人工验证见 `docs/PERF-VERIFY.md`。
 
 ### P1-03 本地保存整条同步在 UI 线程（默认 350 ms 自动保存）
 

@@ -569,9 +569,10 @@ impl CobDeckApp {
         };
         if saved {
             self.schedule_git_refresh(cx);
-            if !remote {
-                self.refresh_quick_diff();
-            }
+            // Quick Diff compares the buffer with the index copy, so a save
+            // does not move the marks; the call only picks up a buffer that
+            // changed while the write was in flight.
+            self.refresh_quick_diff(cx);
             // The user asked to close while the write was in flight; now that
             // it landed the tab can go.
             if self.editors[position].close_after_save {
@@ -2248,7 +2249,7 @@ impl CobDeckApp {
             self.editor_lines_scroll
                 .scroll_to_item(0, ScrollStrategy::Top);
         }
-        self.refresh_quick_diff();
+        self.refresh_quick_diff(cx);
     }
 
     /// Activate an editor tab by index and scroll it into view. Used by the

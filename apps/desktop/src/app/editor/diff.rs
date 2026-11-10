@@ -2093,7 +2093,7 @@ impl CobDeckApp {
                 if active {
                     self.diff_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 }
-                self.refresh_quick_diff();
+                self.refresh_quick_diff(cx);
                 active
             }
             None if current => {

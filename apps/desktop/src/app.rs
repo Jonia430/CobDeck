@@ -1628,6 +1628,13 @@ pub struct CobDeckApp {
     /// Flattened rows of the diff being painted; see [`DiffRowsCache`].
     diff_rows_cache: DiffRowsCache,
     quick_diff_marks: HashMap<String, Vec<QuickDiffMark>>,
+    /// Index copy of the active file, compared against the buffer in process.
+    quick_diff_baseline: Option<QuickDiffBaseline>,
+    /// `(path, buffer version, git status revision)` the marks were computed
+    /// for. An equal key means there is nothing to recompute.
+    quick_diff_key: Option<(String, u64, u64)>,
+    /// Ticket for the worker that fetches the baseline.
+    quick_diff_generation: u64,
     git_error: Option<String>,
     git_message: Entity<TextField>,
     git_branches: Vec<String>,
@@ -2094,6 +2101,9 @@ impl CobDeckApp {
             git_status_revision: 0,
             diff_rows_cache: RefCell::new(None),
             quick_diff_marks: HashMap::new(),
+            quick_diff_baseline: None,
+            quick_diff_key: None,
+            quick_diff_generation: 0,
             git_error: None,
             git_message,
             git_branches: Vec::new(),
@@ -2867,23 +2877,6 @@ impl Render for CobDeckApp {
 fn logical_window_size(window: &Window) -> (f32, f32) {
     let size = window.viewport_size();
     (f32::from(size.width), f32::from(size.height))
-}
-
-/// Child index of a hunk's first row in the diff scroll container. Every gap
-/// between hunks is a single child, no matter how many context lines it shows,
-/// and every hunk row is a direct child.
-/// Parse `@@ -old_start,old_count +new_start,new_count @@`.
-fn parse_hunk_header(header: &str) -> Option<(usize, usize, usize, usize)> {
-    let rest = header.strip_prefix("@@ -")?;
-    let rest = rest.split(" @@").next()?;
-    let (old, new) = rest.split_once(" +")?;
-    let parse = |value: &str| -> Option<(usize, usize)> {
-        let (start, count) = value.split_once(',').unwrap_or((value, "1"));
-        Some((start.parse().ok()?, count.parse().ok()?))
-    };
-    let (old_start, old_count) = parse(old)?;
-    let (new_start, new_count) = parse(new)?;
-    Some((old_start, old_count, new_start, new_count))
 }
 
 /// Byte ranges of the differing middle of two modified lines. Keeping the
@@ -4441,16 +4434,6 @@ mod tests {
             diff_tab_label("src/main.rs", true),
             "diff (staged): src/main.rs"
         );
-    }
-
-    #[test]
-    fn hunk_headers_parse_for_quick_diff() {
-        assert_eq!(
-            parse_hunk_header("@@ -1,3 +1,5 @@ fn main()"),
-            Some((1, 3, 1, 5))
-        );
-        assert_eq!(parse_hunk_header("@@ -12 +14,2 @@"), Some((12, 1, 14, 2)));
-        assert_eq!(parse_hunk_header("not a hunk"), None);
     }
 
     #[test]

@@ -71,6 +71,17 @@ powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1
 - [ ] 切换工作区后**立即**对一个文件 Stage：面板不应为空（refresh 早于首次 sync 时的 `Open` 回退）。
 - [ ] 10 万文件 fixture（`scripts/bench-fixture.ps1`）里重复以上操作：`COBDECK_FRAME_BUDGET=1` 下不应出现单帧 >100 ms 的尖峰。
 
+### Quick Diff 标记（P1-02）
+
+关联提交：gutter 改为"index 基线 + 进程内 diff"（见"已验证"表补记）
+
+- [ ] 修改一个已跟踪文件并保存：gutter 在改动的行上显示标记，与 `git diff` 的结果一致（新增=`Added`、改行=`Modified`、删行标在删除点前一行）。
+- [ ] 在**未保存**的状态下切到别的标签再切回：标记应反映当前缓冲区（VS Code 语义），而不是磁盘上的旧内容。
+- [ ] `git add` 一个文件后再看 gutter：该文件的标记全部消失（index 已与工作区一致）。
+- [ ] 新建一个未跟踪文件：没有 gutter 标记；`git add` 之后仍无标记（index 内容与缓冲区一致），编辑后才出现。
+- [ ] 超过 2 MiB 的文件：不显示标记，且滚动编辑器不卡。
+- [ ] 在 10 万文件仓库里来回切标签：每次切换不应出现可感知的停顿（旧实现每次都跑 `git diff`）。
+
 ---
 
 ## 已验证

@@ -49,6 +49,26 @@ fn git_panel_visible(show_dock: bool, tab: DockTab) -> bool {
     show_dock && tab == DockTab::Git
 }
 
+/// Buffers larger than this skip the gutter marks: the line diff would cost
+/// more than the decorations are worth, and the LCS budget would fall back to
+/// the greedy matcher anyway.
+const QUICK_DIFF_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// Map in-process line changes onto the gutter's mark model.
+fn quick_diff_marks(baseline: &str, text: &str) -> Vec<QuickDiffMark> {
+    cob_git::changed_lines(baseline, text)
+        .into_iter()
+        .map(|change| QuickDiffMark {
+            line: change.line,
+            kind: match change.kind {
+                cob_git::ChangeKind::Added => QuickDiffKind::Added,
+                cob_git::ChangeKind::Modified => QuickDiffKind::Modified,
+                cob_git::ChangeKind::Deleted => QuickDiffKind::Deleted,
+            },
+        })
+        .collect()
+}
+
 impl CobDeckApp {
     /// Render one row of the virtualized SCM list. Only the visible slice is
     /// built each frame, which keeps dragging/resizing smooth even when the
@@ -1391,8 +1411,13 @@ impl CobDeckApp {
             .into_any_element()
     }
     /// Replace the Git status and invalidate the cached FILES row model:
-    /// its badges are derived from this snapshot.
+    /// its badges are derived from this snapshot. A refresh that produced an
+    /// identical status does not bump the revision, so the row model, the FILES
+    /// badges and the quick-diff baseline are not invalidated for nothing.
     fn set_git_status(&mut self, status: Option<GitStatus>) {
+        if self.git_status == status {
+            return;
+        }
         self.git_status = status;
         self.git_status_revision = self.git_status_revision.wrapping_add(1);
     }
@@ -1557,7 +1582,7 @@ impl CobDeckApp {
                         if status_ok {
                             this.close_stale_git_views(cx);
                             if options.quick_diff {
-                                this.refresh_quick_diff();
+                                this.refresh_quick_diff(cx);
                             }
                         }
                     }
@@ -1786,9 +1811,16 @@ impl CobDeckApp {
         cx.notify();
     }
 
-    /// Recompute gutter marks for the active editor from `git diff`. Quick Diff
-    /// is local-only; remote panes fall back to the diff tab.
-    pub(super) fn refresh_quick_diff(&mut self) {
+    /// Recompute gutter marks for the active editor from the index copy of the
+    /// file. Quick Diff is local-only; remote panes fall back to the diff tab.
+    ///
+    /// This used to run `git diff -U0` for the active file — a subprocess on
+    /// the UI thread, once per save and again when the debounced refresh
+    /// landed. Like VS Code's quick diff it now compares the live buffer
+    /// against the index copy: the baseline is fetched once per index change
+    /// (on a worker) and the line diff is pure, so a save or a tab switch costs
+    /// no subprocess. `QUICK_DIFF_MAX_BYTES` bounds the worst case.
+    pub(super) fn refresh_quick_diff(&mut self, cx: &mut Context<Self>) {
         let Some(file) = self.active_file() else {
             return;
         };
@@ -1796,43 +1828,76 @@ impl CobDeckApp {
             return;
         }
         let path = file.path.clone();
-        let Some(repo) = self.git.as_ref() else {
-            self.quick_diff_marks.remove(&path);
+        let version = file.version;
+        let text_len = file.text.len();
+        let status_revision = self.git_status_revision;
+        if self.quick_diff_key.as_ref() == Some(&(path.clone(), version, status_revision)) {
             return;
-        };
-        let Ok(hunks) = repo.diff_hunks(&path, false) else {
-            self.quick_diff_marks.remove(&path);
-            return;
-        };
-        let mut marks = Vec::new();
-        for hunk in hunks {
-            let Some((old_start, old_count, new_start, new_count)) =
-                parse_hunk_header(hunk.header())
-            else {
-                continue;
-            };
-            if new_count == 0 {
-                marks.push(QuickDiffMark {
-                    line: new_start.max(1),
-                    kind: QuickDiffKind::Deleted,
-                });
-                continue;
-            }
-            for line in new_start..new_start + new_count {
-                marks.push(QuickDiffMark {
-                    line,
-                    kind: if old_count == 0 {
-                        QuickDiffKind::Added
-                    } else {
-                        QuickDiffKind::Modified
-                    },
-                });
-            }
-            let _ = old_start;
         }
-        marks.sort_by_key(|mark| mark.line);
-        marks.dedup_by_key(|mark| mark.line);
-        self.quick_diff_marks.insert(path, marks);
+        if text_len > QUICK_DIFF_MAX_BYTES {
+            // Diffing a buffer this large would cost more than the marks are
+            // worth, and the LCS budget would fall back to the greedy matcher
+            // anyway. Remember the key so this is not retried per frame.
+            self.quick_diff_key = Some((path.clone(), version, status_revision));
+            self.quick_diff_marks.remove(&path);
+            return;
+        }
+        let baseline_current = self.quick_diff_baseline.as_ref().is_some_and(|baseline| {
+            baseline.path == path && baseline.status_revision == status_revision
+        });
+        if !baseline_current {
+            self.request_quick_diff_baseline(path, cx);
+            return;
+        }
+        let baseline = self
+            .quick_diff_baseline
+            .as_ref()
+            .and_then(|baseline| baseline.text.clone());
+        let Some(file) = self.active_file() else {
+            return;
+        };
+        let marks = match baseline {
+            Some(baseline) => quick_diff_marks(&baseline, &file.text),
+            None => Vec::new(),
+        };
+        self.quick_diff_marks.insert(path.clone(), marks);
+        self.quick_diff_key = Some((path, version, status_revision));
+    }
+
+    /// Read the index copy of `path` on a worker. The marks are recomputed when
+    /// it lands; one fetch serves every edit until the index changes.
+    fn request_quick_diff_baseline(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(repo) = self.git.clone() else {
+            self.quick_diff_marks.remove(&path);
+            return;
+        };
+        self.quick_diff_generation = self.quick_diff_generation.wrapping_add(1);
+        let generation = self.quick_diff_generation;
+        let status_revision = self.git_status_revision;
+        let (tx, rx) = async_channel::bounded(1);
+        let requested = path.clone();
+        std::thread::spawn(move || {
+            let text = repo.index_text(&requested).ok().flatten();
+            let _ = tx.send_blocking(text);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(text) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.quick_diff_generation != generation {
+                    return;
+                }
+                this.quick_diff_baseline = Some(QuickDiffBaseline {
+                    path,
+                    status_revision,
+                    text: text.map(Rc::from),
+                });
+                this.refresh_quick_diff(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Close Git views whose changes no longer exist, for example after the

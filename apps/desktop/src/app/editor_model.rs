@@ -88,6 +88,21 @@ pub(super) struct QuickDiffMark {
     pub(super) kind: QuickDiffKind,
 }
 
+/// The index copy of a file, kept for the editor's quick-diff gutter.
+///
+/// VS Code's quick diff compares the live document against the index copy
+/// instead of running `git diff`, so one fetch serves every edit until the
+/// index itself changes.
+#[derive(Clone, Debug)]
+pub(super) struct QuickDiffBaseline {
+    pub(super) path: String,
+    /// `git_status_revision` the baseline was read at.
+    pub(super) status_revision: u64,
+    /// `None` when the file is not in the index (untracked), binary, or too
+    /// large to diff; the gutter shows no marks then.
+    pub(super) text: Option<Rc<str>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ExternalChange {
     pub(super) mtime: u64,
