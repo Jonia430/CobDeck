@@ -103,6 +103,7 @@ powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1
 - [ ] zoom 一个 pane：其余 pane 停止出帧；取消 zoom 后全部恢复。
 - [ ] 工作区 A 跑持续输出，切到工作区 B 静置：A 的 pane 停止出帧；切回 A 立即刷新。
 - [ ] 极窄/极矮窗口与 splitter 拖动时，画面不出现"半帧"或空白（可见性切换与 resize 的顺序不应互相打断）。
+- [ ] 编辑器全屏（覆盖整个窗口）时，下面的终端 pane 也应停止出帧；退出全屏后立即恢复。
 
 ---
 

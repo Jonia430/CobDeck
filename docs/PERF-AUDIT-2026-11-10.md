@@ -247,7 +247,9 @@ match service.write_file_encoded(&path, &text, encoding, eol, expected, force) {
 
 **修法**：切换 tab/工作区时对离开的 pane `set_frame_interval(250ms)`，进入的恢复 `gpu::frame_interval()` 并 `publish_now`（`Command::SetFrameInterval` 已存在，`actor.rs:1093`）；更好的做法是新增 `Command::SetVisible(bool)`，隐藏时只累加 dirty 不发布。
 
-**已落地（2026-11-10）**：采用后者。新增 `Command::SetVisible(bool)` / `SessionHandle::set_visible`：隐藏时只置 dirty、不建快照；重新可见时强制发布当前画面。UI 侧 `sync_pane_visibility` 在 render 序言里按"活动 tab 的叶子 / zoom 后的唯一 pane"计算，仅在状态翻转时发命令（每帧每 pane 一次比较、无分配）；`SpaceRuntime::take_active` 会隐藏被 stash 的工作区，新建 pane 初始隐藏，首次同步即校正。人工验证见 `docs/PERF-VERIFY.md`。
+**已落地（2026-11-10）**：采用后者。新增 `Command::SetVisible(bool)` / `SessionHandle::set_visible`：隐藏时只置 dirty、不建快照；重新可见时强制发布当前画面。UI 侧 `sync_pane_visibility` 在 render 序言里按"活动 tab 的叶子 / zoom 后的唯一 pane"计算，仅在状态翻转时发命令（每帧每 pane 一次比较、无分配）；`SpaceRuntime::take_active` 会隐藏被 stash 的工作区，新建 pane 初始隐藏，首次同步即校正；编辑器全屏时所有 pane 也算隐藏。人工验证见 `docs/PERF-VERIFY.md`。
+
+**已知残留：窗口最小化**。GPUI 0.2.2 没有公开的 minimize / occlusion 钩子；Windows 平台层在 `WM_SIZE`/`SIZE_MINIMIZED` 时把 `request_frame` 回调摘走（`gpui src/platform/windows/events.rs:175-179`，`draw_window` 因此直接返回），所以最小化期间**不会重绘**，但 actor 仍按"可见 pane"以 33 ms 出帧、UI 侧仍做换帧与 notify。要彻底消除只能在本进程枚举顶层窗口查 `IsIconic`（多窗口还要区分是哪个窗口），而剩余成本是"每 33 ms 每可见 pane 一次快照"，低于引入 Win32 窗口枚举的复杂度，暂不处理。
 
 ### P1-06 搜索：每个键起一个新线程全树遍历，且不可取消
 

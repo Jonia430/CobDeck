@@ -51,12 +51,15 @@ impl CobDeckApp {
     pub(super) fn sync_pane_visibility(&mut self) {
         let tab = self.layout.active();
         let zoomed = tab.and_then(|tab| tab.zoomed_pane());
+        // A fullscreen editor covers the whole window; no pane is painted.
+        let covered = self.editor_fullscreen;
         for (pane_id, pane) in self.panes.iter_mut() {
-            let visible = match (tab, zoomed) {
-                (_, Some(zoomed)) => pane_id == zoomed,
-                (Some(tab), None) => tab.contains(pane_id),
-                (None, None) => false,
-            };
+            let visible = !covered
+                && match (tab, zoomed) {
+                    (_, Some(zoomed)) => pane_id == zoomed,
+                    (Some(tab), None) => tab.contains(pane_id),
+                    (None, None) => false,
+                };
             if pane.visible != visible {
                 pane.visible = visible;
                 pane.session.set_visible(visible);
