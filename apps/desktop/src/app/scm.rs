@@ -102,6 +102,7 @@ impl CobDeckApp {
                 depth,
                 name,
                 file,
+                ids,
                 ordered,
                 drag,
             } => self.git_file_row(
@@ -109,6 +110,7 @@ impl CobDeckApp {
                 *section,
                 *depth,
                 name,
+                ids,
                 ordered.clone(),
                 drag.clone(),
                 cx,
@@ -181,27 +183,29 @@ impl CobDeckApp {
         kind: ScmSectionKind,
         depth: usize,
         name: &str,
+        ids: &GitRowIds,
         ordered: Rc<Vec<String>>,
         drag: Rc<FileDrag>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let path = file.path.clone();
-        let open_path = file.path.clone();
+        // Every clone below is a refcount bump: the path and the element ids
+        // are shared with the row model instead of being rebuilt per frame.
+        let path = ids.path.clone();
+        let open_path = ids.path.clone();
         let open_orig = file.orig_path.clone();
-        let select_path = file.path.clone();
-        let context_path = file.path.clone();
-        let hunk_path = file.path.clone();
-        let discard_path = file.path.clone();
+        let select_path = ids.path.clone();
+        let context_path = ids.path.clone();
+        let hunk_path = ids.path.clone();
+        let discard_path = ids.path.clone();
         // Shared with the whole section instead of copied per row.
         let ordered_for_click = ordered;
         let label = file.label.clone();
         let display = name.to_string();
         let staged = kind == ScmSectionKind::Staged;
-        let section = kind.id();
         let drag_theme = self.theme.clone();
-        let selected = self.scm.is_selected(kind, &file.path);
+        let selected = self.scm.is_selected(kind, &ids.path);
         let mut row = kit::row(
-            div().id(SharedString::from(format!("git-{section}-{}", file.path))),
+            div().id(ids.row.clone()),
             &self.theme,
             kit::RowProps {
                 depth,
@@ -230,7 +234,7 @@ impl CobDeckApp {
                 let anchor = this
                     .scm
                     .anchor_path(kind)
-                    .unwrap_or_else(|| select_path.clone());
+                    .unwrap_or_else(|| select_path.to_string());
                 this.scm
                     .select_range(kind, &ordered_for_click, &anchor, &select_path);
             } else if ctrl {
@@ -254,7 +258,7 @@ impl CobDeckApp {
                 this.open_context_menu(
                     ContextMenuTarget::GitResource {
                         section: kind,
-                        path: context_path.clone(),
+                        path: context_path.to_string(),
                     },
                     f32::from(event.position.x),
                     f32::from(event.position.y),
@@ -282,41 +286,38 @@ impl CobDeckApp {
             row = row
                 .child(
                     kit::row_action(
-                        div().id(SharedString::from(format!("git-unstage-{}", file.path))),
+                        div().id(ids.primary.clone()),
                         &self.theme,
                         kit::ActionTone::Muted,
                     )
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         cx.stop_propagation();
-                        this.git_unstage(path.clone(), cx);
+                        this.git_unstage(path.to_string(), cx);
                     }))
                     .child("−"),
                 )
                 .child(
                     kit::row_action(
-                        div().id(SharedString::from(format!("git-hunks-{}", file.path))),
+                        div().id(ids.hunks.clone()),
                         &self.theme,
                         kit::ActionTone::Muted,
                     )
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         cx.stop_propagation();
-                        this.open_hunks(hunk_path.clone(), true, cx);
+                        this.open_hunks(hunk_path.to_string(), true, cx);
                     }))
                     .child("▤"),
                 )
                 .child(
                     kit::row_action(
-                        div().id(SharedString::from(format!(
-                            "git-discard-staged-{}",
-                            file.path
-                        ))),
+                        div().id(ids.discard.clone()),
                         &self.theme,
                         kit::ActionTone::Danger,
                     )
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         cx.stop_propagation();
                         this.pending_discard = Some(PendingDiscard {
-                            path: discard_path.clone(),
+                            path: discard_path.to_string(),
                             staged: true,
                         });
                         cx.notify();
@@ -325,55 +326,44 @@ impl CobDeckApp {
                 );
         } else {
             let resolving = kind == ScmSectionKind::Merge;
-            if resolving {
-                let ours_path = file.path.clone();
-                let theirs_path = file.path.clone();
+            if let (Some(ours), Some(theirs)) = (ids.ours.clone(), ids.theirs.clone()) {
+                let ours_path = ids.path.clone();
+                let theirs_path = ids.path.clone();
                 row = row
                     .child(
-                        kit::row_action(
-                            div().id(SharedString::from(format!("git-ours-{}", file.path))),
-                            &self.theme,
-                            kit::ActionTone::Accent,
-                        )
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            cx.stop_propagation();
-                            this.resolve_git_conflict(
-                                ours_path.clone(),
-                                Some(ConflictSide::Ours),
-                                cx,
-                            );
-                        }))
-                        .child("O"),
+                        kit::row_action(div().id(ours), &self.theme, kit::ActionTone::Accent)
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.resolve_git_conflict(
+                                    ours_path.to_string(),
+                                    Some(ConflictSide::Ours),
+                                    cx,
+                                );
+                            }))
+                            .child("O"),
                     )
                     .child(
-                        kit::row_action(
-                            div().id(SharedString::from(format!("git-theirs-{}", file.path))),
-                            &self.theme,
-                            kit::ActionTone::Info,
-                        )
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            cx.stop_propagation();
-                            this.resolve_git_conflict(
-                                theirs_path.clone(),
-                                Some(ConflictSide::Theirs),
-                                cx,
-                            );
-                        }))
-                        .child("T"),
+                        kit::row_action(div().id(theirs), &self.theme, kit::ActionTone::Info)
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.resolve_git_conflict(
+                                    theirs_path.to_string(),
+                                    Some(ConflictSide::Theirs),
+                                    cx,
+                                );
+                            }))
+                            .child("T"),
                     );
             }
             row = row.child(
                 kit::row_action(
-                    div().id(SharedString::from(format!(
-                        "git-stage-{section}-{}",
-                        file.path
-                    ))),
+                    div().id(ids.primary.clone()),
                     &self.theme,
                     kit::ActionTone::Accent,
                 )
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     cx.stop_propagation();
-                    this.git_stage(path.clone(), cx);
+                    this.git_stage(path.to_string(), cx);
                 }))
                 .child(if resolving { "✓" } else { "+" }),
             );
@@ -383,32 +373,26 @@ impl CobDeckApp {
                 row = row
                     .child(
                         kit::row_action(
-                            div().id(SharedString::from(format!(
-                                "git-hunks-{section}-{}",
-                                file.path
-                            ))),
+                            div().id(ids.hunks.clone()),
                             &self.theme,
                             kit::ActionTone::Muted,
                         )
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             cx.stop_propagation();
-                            this.open_hunks(hunk_path.clone(), false, cx);
+                            this.open_hunks(hunk_path.to_string(), false, cx);
                         }))
                         .child("▤"),
                     )
                     .child(
                         kit::row_action(
-                            div().id(SharedString::from(format!(
-                                "git-discard-{section}-{}",
-                                file.path
-                            ))),
+                            div().id(ids.discard.clone()),
                             &self.theme,
                             kit::ActionTone::Danger,
                         )
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             cx.stop_propagation();
                             this.pending_discard = Some(PendingDiscard {
-                                path: discard_path.clone(),
+                                path: discard_path.to_string(),
                                 staged: false,
                             });
                             cx.notify();
@@ -971,6 +955,7 @@ impl CobDeckApp {
                                         section: kind,
                                         depth,
                                         name,
+                                        ids: GitRowIds::new(kind, &file.path),
                                         file: Rc::new(file.clone()),
                                         ordered: ordered.clone(),
                                         drag,
@@ -985,6 +970,7 @@ impl CobDeckApp {
                                 section: kind,
                                 depth: 0,
                                 name: file.path.clone(),
+                                ids: GitRowIds::new(kind, &file.path),
                                 file: Rc::new(file.clone()),
                                 ordered: ordered.clone(),
                                 drag,

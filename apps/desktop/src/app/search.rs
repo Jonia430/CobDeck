@@ -41,12 +41,37 @@ pub(super) enum SearchListRow {
     ContextAfter { index: usize, offset: usize },
 }
 
+/// One file group of the SEARCH panel: the file, the element id of its header
+/// row and the indices of its hits in the result list.
+///
+/// The path and its id are built with the row model. A repaint used to format
+/// `search-group-{path}` and clone the path for the header's click handler on
+/// every visible group row, which re-hashed a long path every frame.
+pub(super) struct SearchGroup {
+    pub path: SharedString,
+    pub id: SharedString,
+    pub hits: Vec<usize>,
+}
+
+/// Display strings of one result, built with the row model.
+///
+/// A hit's id and label used to be rebuilt for every visible row on every
+/// frame. The preview and context text deliberately stay in `results`: they are
+/// the row's content, so caching them here would duplicate the whole result set
+/// instead of a small per-row label.
+pub(super) struct SearchHitText {
+    /// `search-hit-{index}`, the id of the hit's own row.
+    pub id: SharedString,
+    /// `▤ name` for a file hit, the line number for a content hit.
+    pub label: SharedString,
+}
+
 /// Group hits by file in the order the search produced them.
 ///
 /// A `find` over the groups for every hit made this O(hits × files) per
 /// frame; the index keeps it linear.
-fn group_search_hits(results: &[FileSearchHit]) -> (usize, Vec<(String, Vec<usize>)>) {
-    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+fn group_search_hits(results: &[FileSearchHit]) -> (usize, Vec<SearchGroup>) {
+    let mut groups: Vec<SearchGroup> = Vec::new();
     let mut index_of: HashMap<String, usize> = HashMap::new();
     let mut content_hits = 0usize;
     for (index, hit) in results.iter().enumerate() {
@@ -55,28 +80,47 @@ fn group_search_hits(results: &[FileSearchHit]) -> (usize, Vec<(String, Vec<usiz
         }
         let path = hit.path();
         match index_of.get(path) {
-            Some(&group) => groups[group].1.push(index),
+            Some(&group) => groups[group].hits.push(index),
             None => {
                 index_of.insert(path.to_string(), groups.len());
-                groups.push((path.to_string(), vec![index]));
+                groups.push(SearchGroup {
+                    path: SharedString::new(path),
+                    id: SharedString::new(format!("search-group-{path}")),
+                    hits: vec![index],
+                });
             }
         }
     }
     (content_hits, groups)
 }
 
+/// The per-result display strings of one search.
+fn search_hit_texts(results: &[FileSearchHit]) -> Vec<SearchHitText> {
+    results
+        .iter()
+        .enumerate()
+        .map(|(index, hit)| SearchHitText {
+            id: SharedString::new(format!("search-hit-{index}")),
+            label: match hit {
+                FileSearchHit::File { name, .. } => SharedString::new(format!("▤ {name}")),
+                FileSearchHit::Content { line, .. } => SharedString::new(line.to_string()),
+            },
+        })
+        .collect()
+}
+
 fn search_list_rows(
-    groups: &[(String, Vec<usize>)],
+    groups: &[SearchGroup],
     results: &[FileSearchHit],
     collapsed: &HashSet<String>,
 ) -> Vec<SearchListRow> {
     let mut rows = Vec::new();
-    for (group, (path, indices)) in groups.iter().enumerate() {
+    for (group, entry) in groups.iter().enumerate() {
         rows.push(SearchListRow::Group { group });
-        if collapsed.contains(path) {
+        if collapsed.contains(entry.path.as_str()) {
             continue;
         }
-        for &index in indices {
+        for &index in &entry.hits {
             match results.get(index) {
                 Some(FileSearchHit::File { .. }) => rows.push(SearchListRow::File { index }),
                 Some(FileSearchHit::Content {
@@ -772,10 +816,16 @@ impl CobDeckApp {
         let revision = self.file_search.view_revision;
         let cached = {
             let cache = self.search_rows_cache.borrow();
-            (cache.valid && cache.revision == revision)
-                .then(|| (cache.content_hits, cache.groups.clone(), cache.rows.clone()))
+            (cache.valid && cache.revision == revision).then(|| {
+                (
+                    cache.content_hits,
+                    cache.groups.clone(),
+                    cache.rows.clone(),
+                    cache.hits.clone(),
+                )
+            })
         };
-        let (content_hits, groups, rows) = match cached {
+        let (content_hits, groups, rows, hits) = match cached {
             Some(cached) => cached,
             None => {
                 let (content_hits, groups) = group_search_hits(&self.file_search.results);
@@ -785,22 +835,25 @@ impl CobDeckApp {
                     &self.file_search.results,
                     &self.file_search.collapsed_files,
                 ));
+                let hits = Rc::new(search_hit_texts(&self.file_search.results));
                 let mut cache = self.search_rows_cache.borrow_mut();
                 cache.revision = revision;
                 cache.valid = true;
                 cache.content_hits = content_hits;
                 cache.groups = groups.clone();
                 cache.rows = rows.clone();
-                (content_hits, groups, rows)
+                cache.hits = hits.clone();
+                (content_hits, groups, rows, hits)
             }
         };
         let row_count = rows.len();
         let groups_for_rows = groups.clone();
+        let hits_for_rows = hits.clone();
         let processor = cx.processor(move |this, range: Range<usize>, _window, cx| {
             let mut items = Vec::with_capacity(range.len());
             for index in range {
                 if let Some(row) = rows.get(index) {
-                    items.push(this.search_result_row(&groups_for_rows, *row, cx));
+                    items.push(this.search_result_row(&groups_for_rows, &hits_for_rows, *row, cx));
                 }
             }
             items
@@ -1168,32 +1221,38 @@ impl CobDeckApp {
     /// Render one flattened SEARCH result row.
     fn search_result_row(
         &self,
-        groups: &[(String, Vec<usize>)],
+        groups: &[SearchGroup],
+        hits: &[SearchHitText],
         row: SearchListRow,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match row {
             SearchListRow::Group { group } => {
-                let Some((path, indices)) = groups.get(group) else {
+                let Some(entry) = groups.get(group) else {
                     return div().into_any_element();
                 };
-                let collapsed = self.file_search.collapsed_files.contains(path);
-                self.search_group_row(path, indices.len(), collapsed, cx)
+                let collapsed = self
+                    .file_search
+                    .collapsed_files
+                    .contains(entry.path.as_str());
+                self.search_group_row(&entry.path, &entry.id, entry.hits.len(), collapsed, cx)
             }
             SearchListRow::File { index } => {
-                let Some(FileSearchHit::File { name, .. }) = self.file_search.results.get(index)
-                else {
+                let Some(text) = hits.get(index) else {
                     return div().into_any_element();
                 };
-                self.search_file_row(index, name, cx)
+                self.search_file_row(index, &text.id, &text.label, cx)
             }
             SearchListRow::Content { index } => {
-                let Some(FileSearchHit::Content { line, preview, .. }) =
+                let Some(FileSearchHit::Content { preview, .. }) =
                     self.file_search.results.get(index)
                 else {
                     return div().into_any_element();
                 };
-                self.search_content_row(index, *line, preview, cx)
+                let Some(text) = hits.get(index) else {
+                    return div().into_any_element();
+                };
+                self.search_content_row(index, &text.id, &text.label, preview, cx)
             }
             SearchListRow::ContextBefore { index, offset } => {
                 let Some(FileSearchHit::Content { context_before, .. }) =
@@ -1222,56 +1281,58 @@ impl CobDeckApp {
 
     fn search_group_row(
         &self,
-        path: &str,
+        path: &SharedString,
+        id: &SharedString,
         count: usize,
         collapsed: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let path_for_click = path.to_string();
-        kit::row(
-            div().id(SharedString::from(format!("search-group-{path}"))),
-            &self.theme,
-            kit::RowProps::compact(),
-        )
-        .on_click(cx.listener(move |this, _event, window, cx| {
-            window.focus(&this.search_focus);
-            if !this.file_search.collapsed_files.remove(&path_for_click) {
-                this.file_search
-                    .collapsed_files
-                    .insert(path_for_click.clone());
-            }
-            this.file_search.view_revision += 1;
-            cx.notify();
-        }))
-        .child(
-            div()
-                .w(px(12.0))
-                .text_xs()
-                .text_color(rgba(self.theme.muted))
-                .child(if collapsed { "▸" } else { "▾" }),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .truncate()
-                .text_xs()
-                .text_color(rgba(self.theme.text))
-                .child(path.to_string()),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgba(self.theme.faint))
-                .child(count.to_string()),
-        )
-        .into_any_element()
+        let path_for_click = path.clone();
+        kit::row(div().id(id.clone()), &self.theme, kit::RowProps::compact())
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                window.focus(&this.search_focus);
+                let path = path_for_click.as_str();
+                if !this.file_search.collapsed_files.remove(path) {
+                    this.file_search.collapsed_files.insert(path.to_string());
+                }
+                this.file_search.view_revision += 1;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(12.0))
+                    .text_xs()
+                    .text_color(rgba(self.theme.muted))
+                    .child(if collapsed { "▸" } else { "▾" }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgba(self.theme.text))
+                    .child(path.clone()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(self.theme.faint))
+                    .child(count.to_string()),
+            )
+            .into_any_element()
     }
 
-    fn search_file_row(&self, index: usize, name: &str, cx: &mut Context<Self>) -> AnyElement {
+    fn search_file_row(
+        &self,
+        index: usize,
+        id: &SharedString,
+        label: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let selected = index == self.file_search.index;
         kit::row(
-            div().id(SharedString::from(format!("search-hit-{index}"))),
+            div().id(id.clone()),
             &self.theme,
             kit::RowProps {
                 padding_left: 24.0,
@@ -1289,7 +1350,7 @@ impl CobDeckApp {
                 .truncate()
                 .text_xs()
                 .text_color(rgba(self.theme.text_secondary))
-                .child(format!("▤ {name}")),
+                .child(label.clone()),
         )
         .into_any_element()
     }
@@ -1297,13 +1358,14 @@ impl CobDeckApp {
     fn search_content_row(
         &self,
         index: usize,
-        line: usize,
+        id: &SharedString,
+        line: &SharedString,
         preview: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = index == self.file_search.index;
         kit::row(
-            div().id(SharedString::from(format!("search-hit-{index}"))),
+            div().id(id.clone()),
             &self.theme,
             kit::RowProps {
                 padding_left: 24.0,
@@ -1322,7 +1384,7 @@ impl CobDeckApp {
                 .text_right()
                 .text_xs()
                 .text_color(rgba(self.theme.faint))
-                .child(line.to_string()),
+                .child(line.clone()),
         )
         .child(
             div()
@@ -1410,8 +1472,16 @@ mod tests {
             },
         ];
         let groups = vec![
-            ("a.rs".to_string(), vec![0, 1]),
-            ("b.rs".to_string(), vec![2]),
+            SearchGroup {
+                path: SharedString::new("a.rs"),
+                id: SharedString::new("search-group-a.rs"),
+                hits: vec![0, 1],
+            },
+            SearchGroup {
+                path: SharedString::new("b.rs"),
+                id: SharedString::new("search-group-b.rs"),
+                hits: vec![2],
+            },
         ];
 
         // group a, context-before, hit, hit, context-after, group b, file b
@@ -1420,6 +1490,30 @@ mod tests {
 
         let collapsed = search_list_rows(&groups, &results, &HashSet::from(["a.rs".to_string()]));
         assert_eq!(collapsed.len(), 3); // group a, group b, file b
+    }
+
+    #[test]
+    fn hit_texts_carry_the_row_id_and_label_of_each_result() {
+        // These strings used to be formatted for every visible row on every
+        // frame; the model now owns them, so the rendered text must not drift.
+        let results = vec![
+            content("a.rs", 12, &[], &[]),
+            FileSearchHit::File {
+                path: "b.rs".into(),
+                name: "b.rs".into(),
+            },
+        ];
+        let texts = search_hit_texts(&results);
+        assert_eq!(texts[0].id.as_ref(), "search-hit-0");
+        assert_eq!(texts[0].label.as_ref(), "12");
+        assert_eq!(texts[1].id.as_ref(), "search-hit-1");
+        assert_eq!(texts[1].label.as_ref(), "▤ b.rs");
+
+        // A group header's path and id come from the same model.
+        let (_, groups) = group_search_hits(&results);
+        assert_eq!(groups[0].path.as_ref(), "a.rs");
+        assert_eq!(groups[0].id.as_ref(), "search-group-a.rs");
+        assert_eq!(groups[0].hits, vec![0]);
     }
 
     #[test]
@@ -1437,7 +1531,7 @@ mod tests {
         assert_eq!(content_hits, 3);
         let summary: Vec<(&str, &[usize])> = groups
             .iter()
-            .map(|(path, indices)| (path.as_str(), indices.as_slice()))
+            .map(|group| (group.path.as_str(), group.hits.as_slice()))
             .collect();
         // First-seen order, and a repeated file keeps every hit.
         assert_eq!(

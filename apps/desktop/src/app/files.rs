@@ -1910,7 +1910,7 @@ impl CobDeckApp {
             rows.push(FileListRow::Tree {
                 badge: custom_badge
                     .or_else(|| self.git_badge(&git_by_path, &row.path, row.kind.is_dir())),
-                path: row.path.clone(),
+                path: SharedString::new(row.path.as_str()),
                 name: row.name,
                 depth: row.depth,
                 kind: row.kind,
@@ -2113,7 +2113,7 @@ impl CobDeckApp {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tree_row_element(
         &self,
-        path: &str,
+        path: &SharedString,
         name: &str,
         depth: usize,
         kind: ExplorerKind,
@@ -2128,7 +2128,9 @@ impl CobDeckApp {
         remote: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let path = path.to_string();
+        // Every clone below is a refcount bump: the path is shared with the
+        // row model instead of being copied into each listener's closure.
+        let path = path.clone();
         let path_for_menu = path.clone();
         let nested_path = path.clone();
         let select_path = path.clone();
@@ -2160,13 +2162,15 @@ impl CobDeckApp {
         };
         let drop_view = cx.entity().downgrade();
         let drop_target = path.clone();
-        let row_id = if remote {
+        let row_id = SharedString::from(if remote {
             format!("remote-file-{}", path)
         } else {
             format!("file-{}", path)
-        };
-        let nested_row_id = format!("{row_id}-nested");
-        let badge_id = format!("{row_id}-badge");
+        });
+        // The badge and the nested disclosure are children of the row, so their
+        // ids are built only for the rows that paint them; deriving them here
+        // cost two `format!` per visible row, badge or not.
+        let child_id_prefix = row_id.clone();
         let badge_element: Option<AnyElement> = badge.as_ref().map(|badge| {
             // The tooltip text is split only when the tooltip is actually
             // built (on hover); doing it here cost one `String` per line of
@@ -2181,7 +2185,7 @@ impl CobDeckApp {
                 color = theme::blend(color, self.theme.panel, 0.35);
             }
             let element = div()
-                .id(SharedString::from(badge_id))
+                .id(SharedString::from(format!("{child_id_prefix}-badge")))
                 .w(px(10.0))
                 .text_xs()
                 .text_color(rgba(color))
@@ -2211,7 +2215,7 @@ impl CobDeckApp {
                 .selected(selected)
                 .text(kit::RowText::Small)
         };
-        kit::row(div().id(SharedString::from(row_id)), &self.theme, props)
+        kit::row(div().id(row_id), &self.theme, props)
             .when(!editing, |this| {
                 this.on_drag((*drag).clone(), move |drag, _, _, cx| {
                     cx.new(|_| FileDragGhost {
@@ -2224,7 +2228,7 @@ impl CobDeckApp {
                     let _ = drop_view.update(cx, |this, cx| {
                         this.handle_file_drop(
                             drag.clone(),
-                            Some(drop_target.clone()),
+                            Some(drop_target.to_string()),
                             remote,
                             copy,
                             cx,
@@ -2249,7 +2253,7 @@ impl CobDeckApp {
                     this.open_context_menu(
                         ContextMenuTarget::Files {
                             remote,
-                            target: Some(path_for_menu.clone()),
+                            target: Some(path_for_menu.to_string()),
                         },
                         f32::from(event.position.x),
                         f32::from(event.position.y),
@@ -2278,7 +2282,7 @@ impl CobDeckApp {
                         .explorer_for(remote)
                         .anchor_path()
                         .map(str::to_string)
-                        .unwrap_or_else(|| select_path.clone());
+                        .unwrap_or_else(|| select_path.to_string());
                     this.explorer_mut(remote).select_range(
                         ordered_for_click.as_slice(),
                         &anchor,
@@ -2304,7 +2308,7 @@ impl CobDeckApp {
                 };
                 if has_nested && !is_dir {
                     kit::disclosure(div(), &self.theme)
-                        .id(SharedString::from(nested_row_id))
+                        .id(SharedString::from(format!("{child_id_prefix}-nested")))
                         .text_color(rgba(icon_color))
                         .child(icon)
                         .on_click(cx.listener(move |this, _event, _window, cx| {

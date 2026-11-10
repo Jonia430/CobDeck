@@ -342,6 +342,19 @@ fn sync_meta(&mut self, change: MetaChange, force: bool) {
 
 **修法**：把 `id`/`path`/`name`/`label`/`preview` 以 `SharedString`/`Rc<str>` 存进行模型（重建时算一次），行元素只 clone Arc；可选 id 用 `.when(...)` 包住；badge tooltip 的切分搬进 `.tooltip()` 闭包。
 
+**已落地（2026-11-10）**：
+
+- FILES：`FileListRow::Tree.path` 改成 `SharedString`，行元素里的 4 次 `path.to_string()` 变成 4 次 refcount bump；`nested`/`badge` 两个子 id 只在该行真的要画它们时才 `format!`（普通行从 3 次 `format!` 降到 1 次）。
+- GIT：新增 `GitRowIds`（路径 + 行 id + stage/unstage/hunks/discard/ours/theirs id），随行模型建一次；`git_file_row` 的 7 次 `file.path.clone()` 变成 refcount bump，6 个 `format!` 长路径 id 变成 clone。
+- SEARCH：`SearchGroup` 带 `path`/`id`（组表头的长路径 id 与点击捕获不再是每帧重建）；新增 `SearchHitText`（命中行的 id 与标签）随 `SearchRowsCache` 缓存。
+
+**有意保留的每帧分配**（不是漏做）：
+
+- FILES 的行 id 仍是每帧 `format!("file-{path}")`。行模型有全树的可见行（10 万级），而每帧只画 ~25 行；把 id 预算进模型等于把每帧的固定开销换成每次重建的开销，方向相反。更彻底的做法是让子元素 id 靠祖先 id 作用域（GPUI 的 `GlobalElementId` 就是祖先 id 栈）用常量 id，但那会改写元素状态键，留到"把 dock 拆成独立 `Entity`"的结构性重构一起做。
+- SEARCH 的 `preview`/上下文行文本仍在 `results` 里、每帧 `to_string()` 一次。它们是"行的内容"而不是"行的小标签"：缓存一份等于把结果集内存翻倍（用户可把上限设到 20 万条），而可见行每帧只复制几 KB。
+
+人工验证见 `docs/PERF-VERIFY.md`。
+
 ---
 
 ## 5. P2：常驻小税（有空再做）

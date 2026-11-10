@@ -554,8 +554,10 @@ struct SearchRowsCache {
     revision: u64,
     valid: bool,
     content_hits: usize,
-    groups: Rc<Vec<(String, Vec<usize>)>>,
+    groups: Rc<Vec<search::SearchGroup>>,
     rows: Rc<Vec<search::SearchListRow>>,
+    /// Per-result display strings, in the same order as `results`.
+    hits: Rc<Vec<search::SearchHitText>>,
 }
 
 struct FileSearchState {
@@ -1060,7 +1062,11 @@ enum FileListRow {
         directory: bool,
     },
     Tree {
-        path: String,
+        /// Shared, so the four closures that need the path (click, context
+        /// menu, nested disclosure, drop target) bump a refcount instead of
+        /// copying the path — and copying it again is what a repaint used to
+        /// do for every visible row.
+        path: SharedString,
         name: String,
         depth: usize,
         kind: ExplorerKind,
@@ -1128,6 +1134,9 @@ enum GitPanelRow {
         /// The file itself, so painting a row never rescans the whole status
         /// list (that was O(rows × files) every frame).
         file: Rc<GitFile>,
+        /// Path and element ids of the row and its inline actions, formatted
+        /// with the row model instead of on every repaint.
+        ids: GitRowIds,
         /// Every path of the row's section, shared with all its rows; only
         /// shift-click range selection needs it.
         ordered: Rc<Vec<String>>,
@@ -1135,6 +1144,55 @@ enum GitPanelRow {
         /// is collected once per section instead of once per painted row.
         drag: Rc<FileDrag>,
     },
+}
+
+/// Path and element ids of one GIT row, built with the row model.
+///
+/// The row and each of its inline actions are separate interactive elements, so
+/// each needs its own id. Formatting them from the path on every repaint both
+/// allocated and re-hashed a long path six times per visible row per frame; the
+/// model now holds them and a repaint only bumps refcounts.
+struct GitRowIds {
+    /// Shared with every listener of the row instead of one `String` clone per
+    /// closure.
+    path: SharedString,
+    row: SharedString,
+    /// `stage` for an unstaged row, `unstage` for a staged one.
+    primary: SharedString,
+    hunks: SharedString,
+    discard: SharedString,
+    /// Resolve buttons, painted only on a merge-conflict row.
+    ours: Option<SharedString>,
+    theirs: Option<SharedString>,
+}
+
+impl GitRowIds {
+    fn new(kind: ScmSectionKind, path: &str) -> Self {
+        let section = kind.id();
+        let merge = kind == ScmSectionKind::Merge;
+        let (primary, hunks, discard) = if kind == ScmSectionKind::Staged {
+            (
+                format!("git-unstage-{path}"),
+                format!("git-hunks-{path}"),
+                format!("git-discard-staged-{path}"),
+            )
+        } else {
+            (
+                format!("git-stage-{section}-{path}"),
+                format!("git-hunks-{section}-{path}"),
+                format!("git-discard-{section}-{path}"),
+            )
+        };
+        Self {
+            path: SharedString::new(path),
+            row: SharedString::new(format!("git-{section}-{path}")),
+            primary: SharedString::new(primary),
+            hunks: SharedString::new(hunks),
+            discard: SharedString::new(discard),
+            ours: merge.then(|| SharedString::new(format!("git-ours-{path}"))),
+            theirs: merge.then(|| SharedString::new(format!("git-theirs-{path}"))),
+        }
+    }
 }
 
 fn git_tree_rows<'a>(
@@ -3613,6 +3671,56 @@ fn dropped_path_line(paths: &[String], root: &str, remote: bool, shell: ShellKin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Element ids must be unique per interactive element: two rows (or two
+    /// actions of one row) that share an id share their hover and pressed
+    /// state. The GIT row builds its ids from the section, so the staging and
+    /// unstaging ids have to differ for the same path.
+    #[test]
+    fn git_row_ids_are_unique_per_section_and_action() {
+        let path = "crates/cob-term/src/grid.rs";
+        let changes = GitRowIds::new(ScmSectionKind::Changes, path);
+        let staged = GitRowIds::new(ScmSectionKind::Staged, path);
+        let merge = GitRowIds::new(ScmSectionKind::Merge, path);
+
+        let mut ids = vec![
+            changes.path.as_ref(),
+            changes.row.as_ref(),
+            changes.primary.as_ref(),
+            changes.hunks.as_ref(),
+            changes.discard.as_ref(),
+            staged.row.as_ref(),
+            staged.primary.as_ref(),
+            staged.hunks.as_ref(),
+            staged.discard.as_ref(),
+            merge.row.as_ref(),
+            merge.primary.as_ref(),
+        ];
+        ids.push(merge.ours.as_deref().expect("merge rows resolve conflicts"));
+        ids.push(
+            merge
+                .theirs
+                .as_deref()
+                .expect("merge rows resolve conflicts"),
+        );
+        assert_eq!(
+            changes.row.as_ref(),
+            "git-workingTree-crates/cob-term/src/grid.rs"
+        );
+        assert_eq!(
+            changes.primary.as_ref(),
+            "git-stage-workingTree-crates/cob-term/src/grid.rs"
+        );
+        assert_eq!(
+            staged.primary.as_ref(),
+            "git-unstage-crates/cob-term/src/grid.rs"
+        );
+        assert!(changes.ours.is_none() && staged.ours.is_none());
+        let mut seen = std::collections::HashSet::new();
+        for id in ids {
+            assert!(seen.insert(id), "{id} is used by two elements");
+        }
+    }
 
     /// The motion gate uses the nearest-rank P95, not the average: one slow
     /// frame in twenty must not decide, and the maximum must not either.
