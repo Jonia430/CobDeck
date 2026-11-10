@@ -973,12 +973,17 @@ impl Actor {
     }
 
     fn sync_meta(&mut self, change: MetaChange, force: bool) {
+        // Most calls come from an output chunk that changed nothing the UI
+        // shows. Building the snapshot (several `String`s plus the activity
+        // window) and taking the lock the UI reads cost more than the event,
+        // so decide first and snapshot only when a wake-up is due.
+        if !(change.changed() || force || self.last_meta.elapsed() >= Duration::from_millis(250)) {
+            return;
+        }
         let snapshot = self.tracker.snapshot();
         *self.meta.lock() = snapshot;
-        if change.changed() || force || self.last_meta.elapsed() >= Duration::from_millis(250) {
-            let _ = self.events.try_send(SessionEvent::Meta);
-            self.last_meta = Instant::now();
-        }
+        let _ = self.events.try_send(SessionEvent::Meta);
+        self.last_meta = Instant::now();
     }
 
     fn handle_command(&mut self, command: Command, feed_rx: &CbReceiver<Feed>) -> bool {
