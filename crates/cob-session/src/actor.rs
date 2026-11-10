@@ -60,9 +60,19 @@ pub struct SearchSnapshot {
 
 /// Latest-wins frame slot plus a one-shot wake. Intermediate frames are
 /// intentionally dropped: only the newest complete picture matters.
+///
+/// A baseline of the last published snapshot lets the actor skip a publish
+/// when the new picture is identical (an OSC reply, a `\r` that repaints the
+/// same cells, a DEC 2026 flush with no visual change). Without it every feed
+/// would become a full-window repaint on the UI thread, which is the dominant
+/// cost on a software renderer.
 #[derive(Clone)]
 pub struct FrameSink {
     latest: Arc<Mutex<Option<Arc<Frame>>>>,
+    /// The last frame handed to the UI. Kept so an unchanged viewport can be
+    /// recognised without a round trip; it shares the allocation with the
+    /// UI's copy whenever the UI has taken that frame.
+    baseline: Arc<Mutex<Option<Arc<Frame>>>>,
     wake: Sender<()>,
 }
 
@@ -72,6 +82,7 @@ impl FrameSink {
         (
             Self {
                 latest: Arc::new(Mutex::new(None)),
+                baseline: Arc::new(Mutex::new(None)),
                 wake,
             },
             rx,
@@ -86,9 +97,22 @@ impl FrameSink {
         self.latest.lock().clone()
     }
 
-    fn publish(&self, frame: Arc<Frame>) {
+    /// Publish `frame` unless it shows the same picture as the last one.
+    /// Returns whether a frame was published (and the UI woken).
+    fn publish(&self, frame: Arc<Frame>) -> bool {
+        {
+            let mut baseline = self.baseline.lock();
+            if baseline
+                .as_ref()
+                .is_some_and(|previous| previous.shows_same_picture(&frame))
+            {
+                return false;
+            }
+            *baseline = Some(frame.clone());
+        }
         *self.latest.lock() = Some(frame);
         let _ = self.wake.try_send(());
+        true
     }
 }
 
@@ -117,7 +141,9 @@ pub struct SessionHandle {
     frames: FrameSink,
     wake: Receiver<()>,
     events: SessionEvents,
-    meta: Arc<Mutex<SessionMeta>>,
+    /// The current metadata snapshot. Readers clone the `Arc`, never the
+    /// snapshot itself: the UI asks for it once per pane per frame.
+    meta: Arc<Mutex<Arc<SessionMeta>>>,
     search: Arc<Mutex<SearchSnapshot>>,
     cmd: CbSender<Command>,
 }
@@ -263,7 +289,7 @@ impl SessionHandle {
         let _ = self.cmd.send(Command::SetVisible(visible));
     }
 
-    pub fn meta(&self) -> SessionMeta {
+    pub fn meta(&self) -> Arc<SessionMeta> {
         self.meta.lock().clone()
     }
 
@@ -646,7 +672,7 @@ fn spawn_actor(
     terminal.set_palette(config.palette);
     let tracker = StatusTracker::new(config.label.clone(), 0);
     let started = tracker.started_at();
-    let meta = Arc::new(Mutex::new(tracker.snapshot()));
+    let meta = Arc::new(Mutex::new(Arc::new(tracker.snapshot())));
     let search = Arc::new(Mutex::new(SearchSnapshot::default()));
     let mut actor = Actor {
         id,
@@ -660,6 +686,10 @@ fn spawn_actor(
         last_publish: Instant::now() - Duration::from_secs(1),
         frame_interval: DEFAULT_FRAME_INTERVAL,
         tracker,
+        screen: Screen {
+            title: String::new(),
+            lines: Vec::new(),
+        },
         meta: meta.clone(),
         search: search.clone(),
         started,
@@ -776,10 +806,18 @@ fn spawn_waiter(
     }
 }
 
-/// How often the live screen is handed to the agent-state detector. Blocked /
-/// idle prompts only need to be noticed within a frame or two; reading the
-/// whole viewport on every output chunk would be wasteful.
-const SCREEN_POLL: Duration = Duration::from_millis(100);
+/// Floor and ceiling for the viewport poll handed to the agent detector.
+///
+/// The poll scales with the frame interval: a software-rendered window already
+/// runs at 33 ms frames, and reading the whole viewport ten times a second
+/// while the UI is that slow only competes with it. Blocked/idle prompts are
+/// still noticed within a couple of frames at 33 ms × 6 ≈ 200 ms.
+const SCREEN_POLL_MIN: Duration = Duration::from_millis(100);
+const SCREEN_POLL_MAX: Duration = Duration::from_millis(250);
+
+fn screen_poll_for(frame_interval: Duration) -> Duration {
+    (frame_interval * 6).clamp(SCREEN_POLL_MIN, SCREEN_POLL_MAX)
+}
 
 /// Bounded queue between the transport (PTY reader thread or SSH task) and the
 /// actor. Chunks are at most 64 KiB, so this caps buffered output at 8 MiB; a
@@ -817,8 +855,9 @@ const PTY_MIN_COLS: u16 = 20;
 /// PTY size stale forever.
 const PTY_HOLD_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Default minimum gap between published frames. The actor tick is 8 ms; a
-/// software-rendered UI raises this with `Command::SetFrameInterval`.
+/// Default gap between published frames and the initial actor tick. A
+/// software-rendered UI raises both with `Command::SetFrameInterval`; the tick
+/// timer is rebuilt when it changes.
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_millis(8);
 
 fn clamp_frame_interval(interval: Duration) -> Duration {
@@ -840,7 +879,10 @@ struct Actor {
     /// Whether the pane is on screen. A hidden pane stops publishing frames.
     visible: bool,
     tracker: StatusTracker,
-    meta: Arc<Mutex<SessionMeta>>,
+    /// Reused viewport buffer for the agent detector: the poll runs on the
+    /// actor thread every few frames and must not allocate per row each time.
+    screen: Screen,
+    meta: Arc<Mutex<Arc<SessionMeta>>>,
     search: Arc<Mutex<SearchSnapshot>>,
     started: Instant,
     last_meta: Instant,
@@ -881,14 +923,21 @@ const EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl Actor {
     fn run(mut self, cmd_rx: CbReceiver<Command>, feed_rx: CbReceiver<Feed>) {
-        let tick = crossbeam_channel::tick(Duration::from_millis(8));
+        // The tick follows the frame interval: a software-rendered window
+        // publishes at 33 ms, and a 125 Hz wake-up per pane only competes with
+        // the rasterizer. `SetFrameInterval` can change it, so the timer is
+        // rebuilt after that command.
+        let mut tick_interval = self.frame_interval;
+        let mut tick = crossbeam_channel::tick(tick_interval);
         loop {
+            let mut retune = false;
             select! {
                 recv(cmd_rx) -> message => match message {
                     Ok(command) => {
                         if !self.handle_command(command, &feed_rx) {
                             break;
                         }
+                        retune = self.frame_interval != tick_interval;
                     }
                     Err(_) => break,
                 },
@@ -945,7 +994,7 @@ impl Actor {
                     // Re-reading the viewport costs a String per row; skip it
                     // when nothing was drawn since the last observation. The
                     // time-based transitions are handled by `tick` below.
-                    if self.last_screen.elapsed() >= SCREEN_POLL
+                    if self.last_screen.elapsed() >= screen_poll_for(self.frame_interval)
                         && self.tracker.tracks_screen()
                         && (self.terminal.generation() != self.last_screen_generation
                             || self.tracker.needs_idle_confirmation())
@@ -957,6 +1006,10 @@ impl Actor {
                         self.sync_meta(change, false);
                     }
                 }
+            }
+            if retune {
+                tick_interval = self.frame_interval;
+                tick = crossbeam_channel::tick(tick_interval);
             }
         }
 
@@ -981,7 +1034,7 @@ impl Actor {
             return;
         }
         let snapshot = self.tracker.snapshot();
-        *self.meta.lock() = snapshot;
+        *self.meta.lock() = Arc::new(snapshot);
         let _ = self.events.try_send(SessionEvent::Meta);
         self.last_meta = Instant::now();
     }
@@ -1330,15 +1383,15 @@ impl Actor {
     /// Hand the live viewport to the agent detector. Runs on the actor thread
     /// and reads the same grid the next frame will show.
     fn observe_screen(&mut self) {
-        let screen = Screen {
-            // Same authority as `SessionMeta::title`; the emulator no longer
-            // stores a competing copy.
-            title: self.tracker.title().unwrap_or_default().to_string(),
-            lines: self.terminal.visible_lines(),
-        };
+        let title = self.tracker.title().unwrap_or_default();
+        if self.screen.title != title {
+            self.screen.title.clear();
+            self.screen.title.push_str(title);
+        }
+        self.terminal.visible_lines_into(&mut self.screen.lines);
         self.last_screen = Instant::now();
         self.last_screen_generation = self.terminal.generation();
-        let change = self.tracker.observe_screen(&screen, self.now_ms());
+        let change = self.tracker.observe_screen(&self.screen, self.now_ms());
         if change.changed() {
             self.sync_meta(change, false);
         }
@@ -1410,9 +1463,10 @@ impl Actor {
     }
 
     fn publish_now(&mut self) {
-        log::trace!("publishing frame for session {}", self.id);
         let frame = Arc::new(self.terminal.frame());
-        self.frames.publish(frame);
+        if self.frames.publish(frame) {
+            log::trace!("publishing frame for session {}", self.id);
+        }
         self.dirty = false;
         self.last_publish = Instant::now();
     }
@@ -1493,6 +1547,41 @@ mod tests {
         let frame = sink.take().expect("frame after wake");
         assert_eq!((frame.cols, frame.rows), (6, 2));
         assert!(sink.take().is_none(), "take empties the latest-wins slot");
+    }
+
+    #[test]
+    fn an_unchanged_picture_is_published_only_once() {
+        let (sink, wake) = FrameSink::new();
+        let first = Frame::empty(4, 2);
+        assert!(sink.publish(Arc::new(first.clone())));
+        wake.recv_blocking()
+            .expect("the first picture wakes the UI");
+        assert!(sink.take().is_some());
+
+        // Output that bumps only the generation counter (OSC replies, a
+        // redraw of the same cells) must not become another repaint.
+        let mut same = first.clone();
+        same.generation += 3;
+        assert!(!sink.publish(Arc::new(same)));
+        assert!(
+            sink.take().is_none(),
+            "an unchanged picture must not reach the frame slot"
+        );
+        assert!(
+            wake.try_recv().is_err(),
+            "an unchanged picture must not wake the UI"
+        );
+
+        // A real change still goes through.
+        let mut changed = first;
+        changed.cursor.col = 2;
+        assert!(sink.publish(Arc::new(changed)));
+        assert!(wake.try_recv().is_ok());
+        assert_eq!(
+            sink.take().expect("changed picture").cursor.col,
+            2,
+            "the UI gets the newest picture"
+        );
     }
 
     #[test]
@@ -2424,6 +2513,26 @@ mod tests {
         assert_eq!(
             clamp_frame_interval(Duration::from_millis(33)),
             Duration::from_millis(33)
+        );
+    }
+
+    #[test]
+    fn the_screen_poll_follows_the_frame_interval() {
+        // Hardware: the 8 ms frame interval keeps the original 100 ms poll.
+        assert_eq!(
+            screen_poll_for(Duration::from_millis(8)),
+            Duration::from_millis(100)
+        );
+        // Software: ~200 ms, so the viewport read does not compete with a
+        // 33 ms rasterizer.
+        assert_eq!(
+            screen_poll_for(Duration::from_millis(33)),
+            Duration::from_millis(198)
+        );
+        // A clamped maximum interval does not push the poll past 250 ms.
+        assert_eq!(
+            screen_poll_for(Duration::from_millis(250)),
+            Duration::from_millis(250)
         );
     }
 }

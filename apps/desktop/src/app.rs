@@ -46,10 +46,11 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, ClickEvent, ClipboardItem, Context, Corners, CursorStyle,
     ElementInputHandler, Entity, EntityInputHandler, HighlightStyle, Hsla, ImgResourceLoader,
-    KeyDownEvent, ListHorizontalSizingBehavior, MouseButton, MouseClickEvent, MouseDownEvent,
-    NavigationDirection, Pixels, Point, Render, Resource, Rgba, ScrollDelta, ScrollHandle,
-    ScrollStrategy, SharedString, Size, StyledText, UTF16Selection, UniformListScrollHandle,
-    Window, WindowControlArea, canvas, deferred, div, img, px, relative, rgb, uniform_list,
+    KeyDownEvent, ListAlignment, ListHorizontalSizingBehavior, ListState, MouseButton,
+    MouseClickEvent, MouseDownEvent, NavigationDirection, Pixels, Point, Render, Resource, Rgba,
+    ScrollDelta, ScrollHandle, ScrollStrategy, SharedString, Size, StyledText, UTF16Selection,
+    UniformListScrollHandle, Window, WindowControlArea, canvas, deferred, div, img, px, relative,
+    rgb, uniform_list,
 };
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -245,6 +246,39 @@ impl KeyboardOwner {
     /// value that leaves global shortcuts and FILES keys active.
     pub(super) fn is_modal(self) -> bool {
         self != Self::Layout
+    }
+
+    /// Whether this surface paints a full-window scrim and therefore hides the
+    /// shell behind it.
+    ///
+    /// Only scrim-backed dialogs qualify. Context menus, the theme/branch
+    /// dropdowns and the inline rename field float over live content and must
+    /// keep it visible. The match is exhaustive on purpose: a new surface has
+    /// to choose a side instead of defaulting into the wrong one.
+    pub(super) fn covers_window(self) -> bool {
+        use KeyboardOwner::*;
+        match self {
+            Layout | ContextMenu | ThemeMenu | BranchInput | InlineFileEdit => false,
+            AppCloseConfirm
+            | NewTabInput
+            | SshDeleteConfirm
+            | SshPicker
+            | SshForm
+            | WorkspaceInput
+            | FileDialog
+            | WorkspaceCloseConfirm
+            | DiscardConfirm
+            | SettingsResetConfirm
+            | MoveConflictConfirm
+            | Palette
+            | Rename
+            | AgentExplain
+            | Settings
+            | Hunks
+            | CustomAgentForm
+            | StartupRemote
+            | ShortcutRecording => true,
+        }
     }
 }
 
@@ -560,6 +594,31 @@ struct SearchRowsCache {
     hits: Rc<Vec<search::SearchHitText>>,
 }
 
+/// Everything that decides whether the SEARCH panel must restart its walk.
+///
+/// Compared field by field against the live inputs (borrowed), so a frame with
+/// unchanged inputs allocates nothing; the owned copy is only written when the
+/// search actually restarts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileSearchSignature {
+    query: String,
+    include: String,
+    exclude: String,
+    options: FileSearchOptionsKey,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileSearchOptionsKey {
+    case_sensitive: bool,
+    whole_word: bool,
+    regex: bool,
+    preserve_case: bool,
+    smart_case: bool,
+    multiline: bool,
+    context_lines: usize,
+    max_results: usize,
+}
+
 struct FileSearchState {
     input: Entity<TextField>,
     replace: Entity<TextField>,
@@ -577,8 +636,9 @@ struct FileSearchState {
     max_results: usize,
     /// Last started query.
     query: String,
-    /// Query plus option toggles, used to avoid restarting unchanged searches.
-    signature: String,
+    /// Inputs plus option toggles the running search was started for. `None`
+    /// forces the next sync to restart.
+    signature: Option<FileSearchSignature>,
     /// Root/transport the current results belong to, so switching workspace or
     /// SSH pane cannot show stale hits from another tree.
     context: String,
@@ -738,6 +798,7 @@ enum SettingsToggle {
     PreviewTabs,
     UseGitignore,
     WindowMaterial,
+    FrostedPanes,
 }
 
 /// Restore-default actions that ask for confirmation first.
@@ -1654,6 +1715,10 @@ pub struct CobDeckApp {
     custom_agent_form: Option<CustomAgentForm>,
     file_error: Option<String>,
     focus_editor_pending: bool,
+    /// How many frames the pending editor focus has been retried. A focus
+    /// request can fail when the editor is not mounted yet; retrying forever
+    /// turns a lost request into a permanent idle wake-up.
+    focus_editor_attempts: u8,
     show_dock: bool,
     dock_tab: DockTab,
     editors: Vec<OpenFile>,
@@ -1677,7 +1742,16 @@ pub struct CobDeckApp {
     editor_lines_scroll: UniformListScrollHandle,
     /// Scroll state of the virtualized SEARCH result list.
     search_scroll: UniformListScrollHandle,
-    preview_scroll: ScrollHandle,
+    /// Virtualized Markdown preview: one item per top-level block. GPUI's
+    /// `list` measures only the visible items, so a 512 KB document no longer
+    /// builds ~15k elements on every frame.
+    preview_list: ListState,
+    /// Number of items currently installed in `preview_list`; `splice` replaces
+    /// a range by index, so the previous count has to be remembered.
+    preview_list_len: std::cell::Cell<usize>,
+    /// `(tab id, version, block count)` the list was last synchronised with. A
+    /// block content change must invalidate the measured heights.
+    preview_list_key: std::cell::Cell<Option<(u64, u64, usize)>>,
     /// Parsed Markdown of the previewed tab; re-parsed only when the buffer
     /// changes, not on every painted frame. The cached blocks already carry
     /// their inline emphasis, link targets and code tokens.
@@ -1700,6 +1774,12 @@ pub struct CobDeckApp {
     /// frame is what made resizing feel sluggish.
     git_rows_revision: u64,
     git_rows_cache: RefCell<(u64, Rc<Vec<GitPanelRow>>)>,
+    /// Bounds of the GIT list as of the last prepaint. Hover is derived from
+    /// the pointer and the list's scroll offset, so the per-row action buttons
+    /// are built only for the row under the pointer instead of for every
+    /// painted row. A cell rather than a field mutation: the bounds are
+    /// captured during prepaint, where re-entering the entity is unsafe.
+    git_list_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     /// Cached grouped SEARCH rows, keyed by `FileSearchState::view_revision`.
     search_rows_cache: RefCell<SearchRowsCache>,
     /// Cached FILES rows. A 100k-file tree flattened to rows costs about
@@ -1800,6 +1880,11 @@ pub struct CobDeckApp {
     recording_shortcut: Option<String>,
     last_window_size: Option<(f32, f32)>,
     last_window_save: Instant,
+    /// When the window size was last sampled. `remember_window_size` runs in
+    /// the render prologue; asking the platform for `IsZoomed` and the window
+    /// rect on every frame is pure syscall tax when the size changes at most a
+    /// few times a second.
+    last_window_size_check: Instant,
     /// Last observed activation state, for `on_window_change` auto save.
     last_window_active: bool,
     /// Rolling window of root-render construction times (debug builds, or a
@@ -2001,7 +2086,9 @@ impl CobDeckApp {
         let diff_scroll = UniformListScrollHandle::new();
         let editor_lines_scroll = UniformListScrollHandle::new();
         let search_scroll = UniformListScrollHandle::new();
-        let preview_scroll = ScrollHandle::new();
+        // A screen of overdraw above and below keeps the preview from popping
+        // in while the wheel moves.
+        let preview_list = ListState::new(0, ListAlignment::Top, px(600.0));
         let hunk_scroll = ScrollHandle::new();
         let git_message = cx.new(|cx| TextField::new("", "commit message", false, cx).multiline());
         git_message.update(cx, |field, cx| {
@@ -2122,7 +2209,7 @@ impl CobDeckApp {
                 context_lines: settings.search.context_lines,
                 max_results: settings.search.max_results,
                 query: String::new(),
-                signature: String::new(),
+                signature: None,
                 context: String::new(),
                 results: Vec::new(),
                 view_revision: 0,
@@ -2142,6 +2229,7 @@ impl CobDeckApp {
             custom_agent_form: None,
             file_error: None,
             focus_editor_pending: false,
+            focus_editor_attempts: 0,
             show_dock: true,
             dock_tab: DockTab::Files,
             editors: Vec::new(),
@@ -2154,7 +2242,9 @@ impl CobDeckApp {
             diff_revert_undo: None,
             editor_lines_scroll,
             search_scroll,
-            preview_scroll,
+            preview_list,
+            preview_list_len: std::cell::Cell::new(0),
+            preview_list_key: std::cell::Cell::new(None),
             markdown_cache: markdown::PreviewCache::default(),
             editor_lines_cache: RefCell::new(None),
             editor_open_seq: 0,
@@ -2188,6 +2278,7 @@ impl CobDeckApp {
             git_scroll: UniformListScrollHandle::new(),
             git_rows_revision: 1,
             git_rows_cache: RefCell::new((0, Rc::new(Vec::new()))),
+            git_list_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             search_rows_cache: RefCell::new(SearchRowsCache::default()),
             file_rows_cache: RefCell::new(None),
             files_selection: RefCell::new(None),
@@ -2252,6 +2343,7 @@ impl CobDeckApp {
             recording_shortcut: None,
             last_window_size: None,
             last_window_save: Instant::now() - Duration::from_secs(1),
+            last_window_size_check: Instant::now() - Duration::from_secs(1),
             last_window_active: true,
         };
         if let Some(warning) = app.connections.take_warnings().into_iter().next() {
@@ -2483,13 +2575,70 @@ impl CobDeckApp {
     }
 
     /// Chrome background: the theme colour, made translucent while the window
-    /// material is active. Content panes keep their own opaque backgrounds,
-    /// so terminal and editor text never sits on the wallpaper.
+    /// material is active. The editor keeps its own opaque background; the
+    /// terminal follows only through [`Self::pane_surface`].
     pub(super) fn chrome_bg(&self, colour: u32) -> Rgba {
         match self.theme.window_alpha() {
             Some(alpha) if self.glass_active() => self.theme.translucent(colour, alpha),
             _ => rgba(colour),
         }
+    }
+
+    /// Whether terminal panes and the editor follow the frosted window.
+    /// Separate from `glass_active`: the user may want frosted chrome while
+    /// the content stays solid.
+    pub(super) fn pane_glass_active(&self) -> bool {
+        self.settings.frosted_panes && self.glass_active()
+    }
+
+    /// The pane tint and its opacity, or `None` for the opaque content plane.
+    /// The tint is `editor_bg`, the palette's existing content-plane colour,
+    /// so a frosted pane reads as the same family as the chrome without
+    /// becoming as light as the sidebar.
+    pub(super) fn pane_surface(&self) -> Option<(u32, u8)> {
+        if !self.pane_glass_active() {
+            return None;
+        }
+        Some((self.theme.editor_bg, self.theme.pane_alpha()?))
+    }
+
+    /// The pane header is part of the same glass sheet as the pane body. While
+    /// frosted it adds only a small state wash over the pane well; painting the
+    /// full state colour at the pane alpha would stack a second translucent
+    /// layer and make the header nearly opaque.
+    pub(super) fn pane_header_bg(&self, active: bool, drag: bool) -> Rgba {
+        if self.pane_surface().is_none() {
+            return rgba(if drag {
+                self.theme.accent_bg
+            } else if active {
+                self.theme.tab_active_bg
+            } else {
+                self.theme.tab_inactive_bg
+            });
+        }
+        if drag {
+            self.theme.translucent(self.theme.accent_bg, 44)
+        } else if active {
+            self.theme.translucent(self.theme.tab_active_bg, 28)
+        } else {
+            self.theme.translucent(self.theme.tab_active_bg, 0)
+        }
+    }
+
+    /// The glass surface for a content area, or `opaque` when frosted panes
+    /// are off. The pane well and the editor panel share it so the content
+    /// side reads as one sheet rather than two different planes.
+    pub(super) fn glass_surface_bg(&self, opaque: u32) -> Rgba {
+        match self.pane_surface() {
+            Some((tint, alpha)) => self.theme.translucent(tint, alpha),
+            None => rgba(opaque),
+        }
+    }
+
+    /// The pane well behind every terminal pane. It matches the editor panel
+    /// so the p_2 gutter cannot show a darker seam around a translucent pane.
+    pub(super) fn pane_well_bg(&self) -> Rgba {
+        self.glass_surface_bg(self.theme.bg)
     }
 
     /// Push the window blur state to the platform only when it changed:
@@ -2703,7 +2852,9 @@ impl EntityInputHandler for CobDeckApp {
 impl Render for CobDeckApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame_started = Instant::now();
-        let cpu_started = crate::perf::thread_cpu_time();
+        let cpu_started = frame_stats_enabled()
+            .then(crate::perf::thread_cpu_time)
+            .flatten();
         self.remember_window_size(window);
         self.sync_window_material(window);
         self.handle_window_autosave(window, cx);
@@ -2726,9 +2877,17 @@ impl Render for CobDeckApp {
         if self.focus_editor_pending {
             if self.editor_focus.is_focused(window) {
                 self.focus_editor_pending = false;
-            } else {
+                self.focus_editor_attempts = 0;
+            } else if self.focus_editor_attempts < 3 {
+                // The editor panel may not be mounted on the frame that asked
+                // for focus; retry a couple of frames, then stop instead of
+                // waking the window forever.
+                self.focus_editor_attempts += 1;
                 let focus = self.editor_focus.clone();
                 window.on_next_frame(move |window, _cx| window.focus(&focus));
+            } else {
+                self.focus_editor_pending = false;
+                self.focus_editor_attempts = 0;
             }
         }
 
@@ -2740,7 +2899,18 @@ impl Render for CobDeckApp {
                 None => tab.root.clone().map(|root| (tab.id.clone(), root)),
             }
         });
-        let content = if let Some((tab_id, root)) = active_root {
+        // A software renderer pays per rasterized pixel, so a scrim-backed
+        // dialog that hides the shell should also stop building it. Chrome
+        // (titlebar, tab bar, status) stays: it is cheap, and keeping it means
+        // closing the dialog does not make the window jump.
+        let covering_modal = crate::gpu::is_software() && self.keyboard_owner().covers_window();
+        let content = if covering_modal {
+            // A scrim-backed dialog covers the shell at 80% opacity; behind it
+            // only a solid surface is visible, so building the panes, editor
+            // and dock would rasterize pixels nobody can see (a software
+            // renderer pays for every one of them twice).
+            div().size_full().into_any_element()
+        } else if let Some((tab_id, root)) = active_root {
             self.render_node(&tab_id, &root, window, cx)
         } else if self.is_remote() {
             let no_workspace = self.workspaces.active().is_none();
@@ -2788,17 +2958,34 @@ impl Render for CobDeckApp {
 
         // Only build the sidebar's session list when it is on screen: it walks
         // every workspace, tab and pane and allocates per session.
-        let sidebar = self
-            .sidebar_open
+        let sidebar = (!covering_modal && self.sidebar_open)
             .then(|| self.sidebar(window, cx).into_any_element());
         let sidebar_gutter = self.sidebar_gutter(cx);
-        let tab_bar = self.tab_bar(window, cx).into_any_element();
-        let status = self.status_bar(cx).into_any_element();
-        let editor_panel = (!self.editors.is_empty() && !self.editor_fullscreen)
+        // The tab bar and status bar are chrome, but they are also per-frame
+        // element and string work, and the scrim covers them. The titlebar
+        // stays so the window controls do not move.
+        let tab_bar = if covering_modal {
+            div().into_any_element()
+        } else {
+            self.tab_bar(window, cx).into_any_element()
+        };
+        let status = if covering_modal {
+            div().into_any_element()
+        } else {
+            self.status_bar(cx).into_any_element()
+        };
+        let editor_panel = (!covering_modal && !self.editors.is_empty() && !self.editor_fullscreen)
             .then(|| self.render_editor_panel(window, cx).into_any_element());
-        let editor_overlay = (self.editor_fullscreen && !self.editors.is_empty())
-            .then(|| self.render_editor_fullscreen(root_width, window, cx));
-        let dock = self.render_dock(window, cx);
+        let editor_overlay =
+            (!covering_modal && self.editor_fullscreen && !self.editors.is_empty())
+                .then(|| self.render_editor_fullscreen(window, cx));
+        let dock = if covering_modal {
+            // The dock rail is chrome, but the panel body is a whole FILES /
+            // SEARCH / GIT model; the scrim hides both.
+            div().into_any_element()
+        } else {
+            self.render_dock(window, cx)
+        };
         let ssh_modal = self.show_ssh.then(|| self.ssh_modal(cx).into_any_element());
         let ssh_picker_modal = self.show_ssh_picker.then(|| self.ssh_picker_modal(cx));
         let ssh_delete_modal = self
@@ -2924,11 +3111,11 @@ impl Render for CobDeckApp {
                             .overflow_hidden()
                             .child(tab_bar)
                             .child(
-                                // The pane well is a solid surface even when
-                                // the window material is active: its padding is
-                                // inside the content area, and a transparent
-                                // root would otherwise show the desktop through
-                                // the p_2 gutter as a bright seam.
+                                // The pane well matches the pane surface. With
+                                // frosted panes it is the same translucent
+                                // content plane, so the p_2 gutter cannot show
+                                // a darker seam; otherwise it stays the opaque
+                                // window background.
                                 div()
                                     .flex_grow()
                                     .flex_shrink()
@@ -2936,7 +3123,7 @@ impl Render for CobDeckApp {
                                     .min_h(px(0.0))
                                     .overflow_hidden()
                                     .p_2()
-                                    .bg(rgba(self.theme.bg))
+                                    .bg(self.pane_well_bg())
                                     .child(content),
                             ),
                     )
@@ -3343,24 +3530,24 @@ fn collect_watch_event(result: notify::Result<notify::Event>, paths: &mut Vec<Pa
     }
 }
 
-fn watch_path_ignored(relative: &str) -> bool {
-    relative.split('/').any(|part| {
-        matches!(
-            part,
-            ".git"
-                | ".hg"
-                | ".svn"
-                | "node_modules"
-                | "target"
-                | "dist"
-                | "build"
-                | ".next"
-                | ".venv"
-                | "venv"
-                | "__pycache__"
-        )
-    })
-}
+/// Directories whose watcher events never reach the UI or the open editors.
+///
+/// Checked by the watcher thread on `Path` components, before an ignored entry
+/// pays for the lossy string conversion a build storm would repeat thousands
+/// of times. A root-level `.git` still raises the GIT refresh flag there.
+const WATCH_IGNORED_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".venv",
+    "venv",
+    "__pycache__",
+];
 
 /// Replace `range` in the editor buffer with `text`.
 ///
@@ -3673,6 +3860,34 @@ fn dropped_path_line(paths: &[String], root: &str, remote: bool, shell: ShellKin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only scrim-backed dialogs may replace the shell with a placeholder.
+    /// Menus and the inline rename float over live content and must keep it.
+    #[test]
+    fn only_scrim_backed_surfaces_cover_the_shell() {
+        for owner in [
+            KeyboardOwner::Layout,
+            KeyboardOwner::ContextMenu,
+            KeyboardOwner::ThemeMenu,
+            KeyboardOwner::BranchInput,
+            KeyboardOwner::InlineFileEdit,
+        ] {
+            assert!(!owner.covers_window(), "{owner:?} floats over content");
+        }
+        for owner in [
+            KeyboardOwner::Settings,
+            KeyboardOwner::Palette,
+            KeyboardOwner::SshForm,
+            KeyboardOwner::WorkspaceInput,
+            KeyboardOwner::Hunks,
+            KeyboardOwner::AppCloseConfirm,
+        ] {
+            assert!(
+                owner.covers_window(),
+                "{owner:?} paints a full-window scrim"
+            );
+        }
+    }
 
     /// Element ids must be unique per interactive element: two rows (or two
     /// actions of one row) that share an id share their hover and pressed

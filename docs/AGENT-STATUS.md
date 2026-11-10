@@ -16,14 +16,14 @@
 ```text
 Terminal (actor 线程，唯一 VT)
   ├── OSC 7501 / OSC 133 ──┐
-  ├── visible_lines() 100ms │（仅对带屏幕清单的 agent）
+  ├── visible_lines() 100ms（软渲染 ~200ms）│（仅对带屏幕清单的 agent）
   └── 标题 ────────────────┤
                            ▼
                  StatusTracker（cob-agent，纯逻辑）
                            ▲
 本地进程监听 750ms ────────┤
   └── 枚举 shell 后代 → identify_agent → Feed::Agent
-SSH exec 探测 2s ─────────┘
+SSH exec 探测 2s（软渲染 5s；空闲 15s）───┘
   └── echo $$ + ps → identify_agent_from_ps → set_agent_from_process
                            ▼
               SessionMeta → SessionEvent → UI

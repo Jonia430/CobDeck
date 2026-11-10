@@ -8,7 +8,7 @@
 //! filesystem, spawn Git, or depend on GPUI, so grouping and selection rules can
 //! be tested without a window.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use cob_git::{GitFile, GitOperation, GitStatus};
@@ -382,11 +382,80 @@ impl ScmSnapshot {
 #[derive(Clone, Debug, Default)]
 pub struct ScmViewState {
     pub snapshot: Option<ScmSnapshot>,
-    pub selection: BTreeSet<ScmSelection>,
+    /// Ordered selection. Iteration order is stable (`paths_in`), while
+    /// [`Selection::contains`] answers a row's membership in O(1): the GIT
+    /// panel asks once per painted row, and a scan over a select-all selection
+    /// made every arrow key quadratic.
+    selection: Selection,
     /// The resource a shift-click range starts from.
     pub anchor: Option<ScmSelection>,
     pub collapsed: HashSet<ScmSectionKind>,
     pub filter: String,
+}
+
+/// The ordered selection plus a per-section membership index.
+///
+/// Every mutation goes through this type so the two views cannot drift.
+#[derive(Clone, Debug, Default)]
+struct Selection {
+    ordered: BTreeSet<ScmSelection>,
+    by_section: HashMap<ScmSectionKind, HashSet<String>>,
+}
+
+impl Selection {
+    fn clear(&mut self) {
+        self.ordered.clear();
+        self.by_section.clear();
+    }
+
+    fn insert(&mut self, item: ScmSelection) {
+        if self.ordered.insert(item.clone()) {
+            self.by_section
+                .entry(item.section)
+                .or_default()
+                .insert(item.path);
+        }
+    }
+
+    fn remove(&mut self, item: &ScmSelection) -> bool {
+        if !self.ordered.remove(item) {
+            return false;
+        }
+        if let Some(paths) = self.by_section.get_mut(&item.section) {
+            paths.remove(&item.path);
+            if paths.is_empty() {
+                self.by_section.remove(&item.section);
+            }
+        }
+        true
+    }
+
+    fn contains(&self, section: ScmSectionKind, path: &str) -> bool {
+        self.by_section
+            .get(&section)
+            .is_some_and(|paths| paths.contains(path))
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&ScmSelection) -> bool) {
+        self.ordered.retain(keep);
+        // Rebuild the index from the ordered set: a retain removes an unknown
+        // subset, and this runs on a snapshot change, not per frame.
+        self.by_section.clear();
+        for item in &self.ordered {
+            self.by_section
+                .entry(item.section)
+                .or_default()
+                .insert(item.path.clone());
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.ordered.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &ScmSelection> {
+        self.ordered.iter()
+    }
 }
 
 impl ScmViewState {
@@ -415,9 +484,7 @@ impl ScmViewState {
     }
 
     pub fn is_selected(&self, section: ScmSectionKind, path: &str) -> bool {
-        self.selection
-            .iter()
-            .any(|item| item.section == section && item.path == path)
+        self.selection.contains(section, path)
     }
 
     pub fn selected_count(&self) -> usize {
@@ -651,14 +718,8 @@ mod tests {
         let status = make_status(vec![file('M', 'M', true, true, "modified", "M")]);
         state.set_snapshot(ScmSnapshot::from_status(&status, &ScmOptions::default()));
 
-        state.selection.insert(ScmSelection {
-            section: ScmSectionKind::Staged,
-            path: "src/main.rs".to_string(),
-        });
-        state.selection.insert(ScmSelection {
-            section: ScmSectionKind::Changes,
-            path: "src/main.rs".to_string(),
-        });
+        state.toggle_selection(ScmSectionKind::Staged, "src/main.rs");
+        state.toggle_selection(ScmSectionKind::Changes, "src/main.rs");
         assert_eq!(
             state.paths_in(ScmSectionKind::Staged),
             vec!["src/main.rs".to_string()]
@@ -712,6 +773,35 @@ mod tests {
             state.anchor_path(ScmSectionKind::Changes).as_deref(),
             Some("a")
         );
+    }
+
+    /// The O(1) membership index must follow every mutation path: a stale
+    /// entry paints a selected row that no operation will act on.
+    #[test]
+    fn the_membership_index_follows_every_selection_mutation() {
+        let mut state = ScmViewState::default();
+        state.select_only(ScmSectionKind::Changes, "a");
+        state.toggle_selection(ScmSectionKind::Changes, "b");
+        state.toggle_selection(ScmSectionKind::Staged, "a");
+        assert!(state.is_selected(ScmSectionKind::Changes, "a"));
+        assert!(state.is_selected(ScmSectionKind::Changes, "b"));
+        assert!(state.is_selected(ScmSectionKind::Staged, "a"));
+        assert!(!state.is_selected(ScmSectionKind::Staged, "b"));
+
+        state.toggle_selection(ScmSectionKind::Changes, "b");
+        assert!(!state.is_selected(ScmSectionKind::Changes, "b"));
+
+        let ordered = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        state.select_range(ScmSectionKind::Changes, &ordered, "a", "c");
+        assert!(state.is_selected(ScmSectionKind::Changes, "b"));
+        assert!(
+            state.is_selected(ScmSectionKind::Staged, "a"),
+            "a range in Changes must not clear Staged"
+        );
+
+        state.clear_selection();
+        assert!(!state.is_selected(ScmSectionKind::Changes, "a"));
+        assert!(!state.is_selected(ScmSectionKind::Staged, "a"));
     }
 
     #[test]

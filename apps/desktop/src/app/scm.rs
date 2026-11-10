@@ -9,6 +9,11 @@ use super::*;
 
 use cob_gitcmd::{GitCommand, PathPlatform};
 
+/// Width reserved for a file row's action buttons. The buttons are built only
+/// for the row under the pointer, but the space is always reserved so the name
+/// column does not shift as the pointer moves between rows.
+const GIT_ACTION_SLOT: f32 = 54.0;
+
 /// Input for one background refresh in [`CobDeckApp::sync_git_async`]: reuse
 /// an open repository or open one from the workspace root.
 enum LocalGitStart {
@@ -70,10 +75,36 @@ fn quick_diff_marks(baseline: &str, text: &str) -> Vec<QuickDiffMark> {
 }
 
 impl CobDeckApp {
+    /// Index of the GIT row under the pointer, if the pointer is over the list.
+    ///
+    /// It is derived from the list bounds (captured after prepaint), the list's
+    /// scroll offset and the fixed row height. That replaces one hover listener
+    /// per row: a repaint happens whenever the hovered row changes, and the
+    /// index then points at the new row.
+    fn git_hovered_row(&self, window: &Window) -> Option<usize> {
+        let bounds = self.git_list_bounds.get()?;
+        let mouse = window.mouse_position();
+        if !bounds.contains(&mouse) {
+            return None;
+        }
+        let offset = self.git_scroll.0.borrow().base_handle.offset();
+        let y = f32::from(mouse.y - bounds.origin.y) - f32::from(offset.y);
+        if y < 0.0 {
+            return None;
+        }
+        Some((y / LIST_ROW_HEIGHT).floor() as usize)
+    }
+
     /// Render one row of the virtualized SCM list. Only the visible slice is
     /// built each frame, which keeps dragging/resizing smooth even when the
     /// repository has thousands of changed paths.
-    fn render_git_panel_row(&self, row: &GitPanelRow, cx: &mut Context<Self>) -> AnyElement {
+    fn render_git_panel_row(
+        &self,
+        row: &GitPanelRow,
+        index: usize,
+        hover: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match row {
             GitPanelRow::Section {
                 kind,
@@ -113,6 +144,7 @@ impl CobDeckApp {
                 ids,
                 ordered.clone(),
                 drag.clone(),
+                hover == Some(index),
                 cx,
             ),
         }
@@ -186,17 +218,15 @@ impl CobDeckApp {
         ids: &GitRowIds,
         ordered: Rc<Vec<String>>,
         drag: Rc<FileDrag>,
+        hovered: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // Every clone below is a refcount bump: the path and the element ids
         // are shared with the row model instead of being rebuilt per frame.
-        let path = ids.path.clone();
         let open_path = ids.path.clone();
         let open_orig = file.orig_path.clone();
         let select_path = ids.path.clone();
         let context_path = ids.path.clone();
-        let hunk_path = ids.path.clone();
-        let discard_path = ids.path.clone();
         // Shared with the whole section instead of copied per row.
         let ordered_for_click = ordered;
         let label = file.label.clone();
@@ -204,7 +234,7 @@ impl CobDeckApp {
         let staged = kind == ScmSectionKind::Staged;
         let drag_theme = self.theme.clone();
         let selected = self.scm.is_selected(kind, &ids.path);
-        let mut row = kit::row(
+        let row = kit::row(
             div().id(ids.row.clone()),
             &self.theme,
             kit::RowProps {
@@ -282,9 +312,17 @@ impl CobDeckApp {
                 .text_color(rgba(self.theme.text))
                 .child(display),
         );
-        if staged {
-            row = row
-                .child(
+        // The action buttons exist only for the row under the pointer: a
+        // painted GIT list otherwise creates 3–6 hitboxes per file row, and
+        // every mouse event hit-tests all of them. The fixed-width slot keeps
+        // the name column from shifting as the buttons appear.
+        let mut actions: Vec<AnyElement> = Vec::new();
+        if hovered {
+            let path = ids.path.clone();
+            let hunk_path = ids.path.clone();
+            let discard_path = ids.path.clone();
+            if staged {
+                actions.push(
                     kit::row_action(
                         div().id(ids.primary.clone()),
                         &self.theme,
@@ -294,9 +332,10 @@ impl CobDeckApp {
                         cx.stop_propagation();
                         this.git_unstage(path.to_string(), cx);
                     }))
-                    .child("−"),
-                )
-                .child(
+                    .child("−")
+                    .into_any_element(),
+                );
+                actions.push(
                     kit::row_action(
                         div().id(ids.hunks.clone()),
                         &self.theme,
@@ -306,9 +345,10 @@ impl CobDeckApp {
                         cx.stop_propagation();
                         this.open_hunks(hunk_path.to_string(), true, cx);
                     }))
-                    .child("▤"),
-                )
-                .child(
+                    .child("▤")
+                    .into_any_element(),
+                );
+                actions.push(
                     kit::row_action(
                         div().id(ids.discard.clone()),
                         &self.theme,
@@ -322,15 +362,15 @@ impl CobDeckApp {
                         });
                         cx.notify();
                     }))
-                    .child("↺"),
+                    .child("↺")
+                    .into_any_element(),
                 );
-        } else {
-            let resolving = kind == ScmSectionKind::Merge;
-            if let (Some(ours), Some(theirs)) = (ids.ours.clone(), ids.theirs.clone()) {
-                let ours_path = ids.path.clone();
-                let theirs_path = ids.path.clone();
-                row = row
-                    .child(
+            } else {
+                let resolving = kind == ScmSectionKind::Merge;
+                if let (Some(ours), Some(theirs)) = (ids.ours.clone(), ids.theirs.clone()) {
+                    let ours_path = ids.path.clone();
+                    let theirs_path = ids.path.clone();
+                    actions.push(
                         kit::row_action(div().id(ours), &self.theme, kit::ActionTone::Accent)
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
@@ -340,9 +380,10 @@ impl CobDeckApp {
                                     cx,
                                 );
                             }))
-                            .child("O"),
-                    )
-                    .child(
+                            .child("O")
+                            .into_any_element(),
+                    );
+                    actions.push(
                         kit::row_action(div().id(theirs), &self.theme, kit::ActionTone::Info)
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 cx.stop_propagation();
@@ -352,26 +393,27 @@ impl CobDeckApp {
                                     cx,
                                 );
                             }))
-                            .child("T"),
+                            .child("T")
+                            .into_any_element(),
                     );
-            }
-            row = row.child(
-                kit::row_action(
-                    div().id(ids.primary.clone()),
-                    &self.theme,
-                    kit::ActionTone::Accent,
-                )
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    cx.stop_propagation();
-                    this.git_stage(path.to_string(), cx);
-                }))
-                .child(if resolving { "✓" } else { "+" }),
-            );
-            // Conflicts have no meaningful hunk preview and must not be
-            // discarded from this row; staging the file is the resolve action.
-            if !resolving {
-                row = row
-                    .child(
+                }
+                actions.push(
+                    kit::row_action(
+                        div().id(ids.primary.clone()),
+                        &self.theme,
+                        kit::ActionTone::Accent,
+                    )
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.git_stage(path.to_string(), cx);
+                    }))
+                    .child(if resolving { "✓" } else { "+" })
+                    .into_any_element(),
+                );
+                // Conflicts have no meaningful hunk preview and must not be
+                // discarded from this row; staging the file is the resolve action.
+                if !resolving {
+                    actions.push(
                         kit::row_action(
                             div().id(ids.hunks.clone()),
                             &self.theme,
@@ -381,9 +423,10 @@ impl CobDeckApp {
                             cx.stop_propagation();
                             this.open_hunks(hunk_path.to_string(), false, cx);
                         }))
-                        .child("▤"),
-                    )
-                    .child(
+                        .child("▤")
+                        .into_any_element(),
+                    );
+                    actions.push(
                         kit::row_action(
                             div().id(ids.discard.clone()),
                             &self.theme,
@@ -397,11 +440,21 @@ impl CobDeckApp {
                             });
                             cx.notify();
                         }))
-                        .child("↺"),
+                        .child("↺")
+                        .into_any_element(),
                     );
+                }
             }
         }
-        row.into_any_element()
+        row.child(
+            div()
+                .w(px(GIT_ACTION_SLOT))
+                .flex_shrink_0()
+                .flex()
+                .justify_end()
+                .children(actions),
+        )
+        .into_any_element()
     }
 
     fn git_folder_row(
@@ -608,6 +661,7 @@ impl CobDeckApp {
         };
         let tree_view = self.git_tree_view;
         let graph_open = self.git_graph_open;
+        let git_list_bounds = self.git_list_bounds.clone();
 
         let top = div()
             .px_2()
@@ -984,11 +1038,16 @@ impl CobDeckApp {
             }
         };
         let row_count = rows.len();
-        let processor = cx.processor(move |this, range: Range<usize>, _window, cx| {
+        let processor = cx.processor(move |this, range: Range<usize>, window, cx| {
             let mut items = Vec::with_capacity(range.len());
+            // Derived from the pointer, not from per-row listeners: only the
+            // row under it builds its action buttons.
+            let hover = this
+                .git_hovered_row(window)
+                .filter(|index| *index < row_count);
             for index in range {
                 if let Some(row) = rows.get(index) {
-                    items.push(this.render_git_panel_row(row, cx));
+                    items.push(this.render_git_panel_row(row, index, hover, cx));
                 } else {
                     items.push(div().h(px(LIST_ROW_HEIGHT)).into_any_element());
                 }
@@ -1325,6 +1384,13 @@ impl CobDeckApp {
             })
             .child(
                 div()
+                    .on_children_prepainted(move |bounds, _window, _cx| {
+                        // Absolute list bounds for the hover derivation. Set
+                        // during prepaint, so it must not re-enter the entity.
+                        if let Some(bounds) = bounds.first() {
+                            git_list_bounds.set(Some(*bounds));
+                        }
+                    })
                     .id("git-scroll")
                     .flex_1()
                     .min_h(px(0.0))

@@ -38,6 +38,10 @@ pub struct FrameCell {
     pub zero_len: u8,
     pub fg: Rgb,
     pub bg: Rgb,
+    /// The cell has no explicit background (SGR default), so the pane surface
+    /// may show through it instead of painting `bg`. The resolved `bg` is still
+    /// the theme background, for callers that paint an opaque pane.
+    pub bg_default: bool,
     pub style: Style,
     /// This cell is the left half of a double-width character.
     pub wide: bool,
@@ -54,6 +58,7 @@ impl Default for FrameCell {
             zero_len: 0,
             fg: Rgb::default(),
             bg: Rgb::default(),
+            bg_default: true,
             style: Style::default(),
             wide: false,
             spacer: false,
@@ -203,6 +208,24 @@ impl Frame {
             .map(|found| self.hyperlinks[found].1.as_ref())
     }
 
+    /// Whether two snapshots would paint the same picture.
+    ///
+    /// `generation` is a cache key, not part of the picture: a feed that only
+    /// sets a title, answers a device query or repaints the same cells bumps it
+    /// without changing one pixel. The session actor uses this to skip
+    /// publishing (and therefore skip a full-window repaint) in that case, so
+    /// everything the renderer reads is compared and the counter is not.
+    pub fn shows_same_picture(&self, other: &Self) -> bool {
+        self.cols == other.cols
+            && self.rows == other.rows
+            && self.cells == other.cells
+            && self.cursor == other.cursor
+            && self.display_offset == other.display_offset
+            && self.history_size == other.history_size
+            && self.modes == other.modes
+            && self.hyperlinks == other.hyperlinks
+    }
+
     #[inline]
     pub fn cell(&self, row: usize, col: usize) -> Option<&FrameCell> {
         if row >= self.rows as usize || col >= self.cols as usize {
@@ -266,5 +289,41 @@ mod tests {
         // left in the buffer.
         assert_eq!(frame.row_text(1), "");
         assert_eq!(frame.visible_text(), "\n");
+    }
+
+    #[test]
+    fn the_same_picture_ignores_the_generation_counter() {
+        let before = Frame::empty(4, 2);
+        let mut after = before.clone();
+        after.generation = before.generation + 1;
+        assert!(
+            before.shows_same_picture(&after),
+            "a feed that changed no pixel must not force a repaint"
+        );
+
+        // Every field the renderer reads still counts.
+        after.cursor.col = 1;
+        assert!(!before.shows_same_picture(&after));
+        after.cursor.col = 0;
+
+        after.history_size = 9;
+        assert!(!before.shows_same_picture(&after));
+        after.history_size = 0;
+
+        after.modes.show_cursor = !before.modes.show_cursor;
+        assert!(!before.shows_same_picture(&after));
+        after.modes = before.modes;
+
+        after
+            .hyperlinks
+            .push((0, std::sync::Arc::from("https://example.com")));
+        assert!(!before.shows_same_picture(&after));
+        after.hyperlinks.clear();
+
+        after.cells[0].ch = 'x';
+        assert!(!before.shows_same_picture(&after));
+        after.cells[0].ch = before.cells[0].ch;
+
+        assert!(before.shows_same_picture(&after));
     }
 }

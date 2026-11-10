@@ -23,6 +23,14 @@ use crate::syntax::{Lang, scan_line};
 /// 5 MB, this keeps the renderer well below that.
 const MAX_PREVIEW_BYTES: usize = 512 * 1024;
 
+/// Outer inset of the preview, in logical pixels. It is applied by each list
+/// item (top item gets the top inset, the last one the bottom inset) because a
+/// virtualized list measures items in isolation.
+pub const PREVIEW_PADDING: f32 = 16.0;
+
+/// Space between two consecutive top-level blocks.
+pub const PREVIEW_GAP: f32 = 12.0;
+
 /// One block of a Markdown document.
 ///
 /// Every text run in a block carries its already-parsed inline form
@@ -106,7 +114,15 @@ pub enum SpanStyle {
 /// theme's colours.
 #[derive(Default)]
 pub struct PreviewCache {
-    cached: std::cell::RefCell<Option<(PreviewKey, Rc<Vec<Block>>)>>,
+    cached: std::cell::RefCell<Option<CachedPreview>>,
+}
+
+#[derive(Clone)]
+struct CachedPreview {
+    key: PreviewKey,
+    blocks: Rc<Vec<Block>>,
+    /// Each block's first link-hitbox id; see [`link_offsets`].
+    link_offsets: Rc<Vec<usize>>,
 }
 
 /// Identity of a parsed document: the tab it belongs to, its edit version and
@@ -115,21 +131,47 @@ pub struct PreviewCache {
 type PreviewKey = (u64, u64, usize);
 
 impl PreviewCache {
-    /// Parsed document, or `None` when the file is too large to preview.
-    pub fn blocks(&self, id: u64, version: u64, markdown: &str) -> Option<Rc<Vec<Block>>> {
+    fn load(&self, id: u64, version: u64, markdown: &str) -> Option<CachedPreview> {
         if markdown.len() > MAX_PREVIEW_BYTES {
             return None;
         }
         let key = (id, version, markdown.len());
-        let mut cached = self.cached.borrow_mut();
-        if let Some((cached_key, blocks)) = cached.as_ref()
-            && *cached_key == key
         {
-            return Some(blocks.clone());
+            let cached = self.cached.borrow();
+            if let Some(cached) = cached.as_ref()
+                && cached.key == key
+            {
+                return Some(cached.clone());
+            }
         }
         let blocks = Rc::new(parse(markdown));
-        *cached = Some((key, blocks.clone()));
-        Some(blocks)
+        let cached = CachedPreview {
+            key,
+            link_offsets: Rc::new(link_offsets(&blocks)),
+            blocks,
+        };
+        *self.cached.borrow_mut() = Some(cached.clone());
+        Some(cached)
+    }
+
+    /// Parsed document, or `None` when the file is too large to preview.
+    /// Only the tests need the blocks without the link offsets.
+    #[cfg(test)]
+    pub fn blocks(&self, id: u64, version: u64, markdown: &str) -> Option<Rc<Vec<Block>>> {
+        self.load(id, version, markdown).map(|cached| cached.blocks)
+    }
+
+    /// Everything the virtualized preview builds from: the parsed blocks and
+    /// the per-block link-id prefix sums. Both are derived once per document,
+    /// not once per frame.
+    pub fn render_data(
+        &self,
+        id: u64,
+        version: u64,
+        markdown: &str,
+    ) -> Option<(Rc<Vec<Block>>, Rc<Vec<usize>>)> {
+        self.load(id, version, markdown)
+            .map(|cached| (cached.blocks, cached.link_offsets))
     }
 
     /// Forget the cached document (the preview was closed).
@@ -151,43 +193,21 @@ pub fn render_too_large(theme: &crate::theme::ThemeSnapshot) -> AnyElement {
         .into_any_element()
 }
 
-/// Render already parsed blocks into a column of elements that wraps at
-/// `width`.
-pub fn render_blocks(
-    theme: &crate::theme::ThemeSnapshot,
-    blocks: &[Block],
-    width: f32,
-) -> AnyElement {
-    if blocks.is_empty() {
-        return div()
-            .p_4()
-            .text_sm()
-            .text_color(rgba(theme.muted))
-            .child("Nothing to preview")
-            .into_any_element();
-    }
-    let mut children = Vec::with_capacity(blocks.len());
-    // Link hitboxes need a stable id per rendered link. Numbering them from a
-    // running total (instead of a per-frame counter that only advances for
-    // painted links) keeps each block's ids independent of what else is drawn,
-    // which is what a virtualized or partially visible preview needs.
-    let mut link_id = 0usize;
+/// Prefix offset of each block's first link hitbox id.
+///
+/// Link ids must be independent of which blocks are painted: a virtualized
+/// preview builds only the visible blocks, and a per-frame counter that only
+/// advanced for painted links would make two blocks share an id (sending a
+/// click to the wrong URL). A prefix sum over the whole document fixes each
+/// block's first slot forever.
+pub fn link_offsets(blocks: &[Block]) -> Vec<usize> {
+    let mut offsets = Vec::with_capacity(blocks.len());
+    let mut next = 0usize;
     for block in blocks {
-        children.push(render_block(theme, block, link_id));
-        link_id += link_slots(block);
+        offsets.push(next);
+        next += link_slots(block);
     }
-    // A definite width is what makes the paragraphs wrap; inside a scroll
-    // container a percentage resolves against the content width instead.
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .p_4()
-        .w(px(width))
-        .text_sm()
-        .text_color(rgba(theme.text))
-        .children(children)
-        .into_any_element()
+    offsets
 }
 
 /// How many interactive link hitboxes a block owns. A text run without links
@@ -202,7 +222,11 @@ fn link_slots(block: &Block) -> usize {
     }
 }
 
-fn render_block(theme: &crate::theme::ThemeSnapshot, block: &Block, link_id: usize) -> AnyElement {
+pub fn render_block(
+    theme: &crate::theme::ThemeSnapshot,
+    block: &Block,
+    link_id: usize,
+) -> AnyElement {
     match block {
         Block::Heading { level, text } => heading(theme, *level, text, link_id),
         Block::Paragraph(text) => paragraph(theme, text, link_id),
@@ -1185,6 +1209,9 @@ mod tests {
         // Heading, paragraph, one per quote line, one per list item, the fence,
         // then a table: three columns for each of its three cells per row.
         assert_eq!(slots, vec![1, 1, 2, 2, 0, 3 * 3]);
+        // The offsets are the prefix sum of the same slots, so every block's
+        // first hitbox id is fixed whether or not earlier blocks are painted.
+        assert_eq!(link_offsets(&blocks), vec![0, 1, 2, 4, 6, 6]);
     }
 
     #[test]

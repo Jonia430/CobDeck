@@ -22,11 +22,31 @@ pub enum Elevation {
 
 /// Soft shadows for an elevated surface. Two layers (a wide ambient one and a
 /// tight contact one) read as depth without a visible hard edge.
+///
+/// On a software renderer the wide Gaussian layers are replaced with one short
+/// blur: GPUI's shadows are per-pixel analytic quads, so a 32 px ambient layer
+/// around the command palette is a full extra pass over most of the window.
 pub fn elevation(theme: &ThemeSnapshot, level: Elevation) -> Vec<BoxShadow> {
+    elevation_for(theme, level, crate::gpu::is_software())
+}
+
+fn elevation_for(theme: &ThemeSnapshot, level: Elevation, software: bool) -> Vec<BoxShadow> {
     let (offset, ambient, contact, alpha) = match level {
         Elevation::Raised => (6.0, 20.0, 3.0, 0x38),
         Elevation::Floating => (10.0, 32.0, 4.0, 0x4a),
     };
+    if software {
+        let blur = match level {
+            Elevation::Raised => 6.0,
+            Elevation::Floating => 8.0,
+        };
+        return vec![BoxShadow {
+            color: theme.shadow(alpha / 2).into(),
+            offset: point(px(0.0), px(offset / 2.0)),
+            blur_radius: px(blur),
+            spread_radius: px(0.0),
+        }];
+    }
     vec![
         BoxShadow {
             color: theme.shadow(alpha).into(),
@@ -71,25 +91,31 @@ pub fn frosted_highlight(theme: &ThemeSnapshot) -> Rgba {
 /// primitive to a focus ring: GPUI has no outline, and a border would replace
 /// the field's own accent border.
 pub fn focus_ring(theme: &ThemeSnapshot) -> Vec<BoxShadow> {
+    focus_ring_for(theme, crate::gpu::is_software())
+}
+
+fn focus_ring_for(theme: &ThemeSnapshot, software: bool) -> Vec<BoxShadow> {
     vec![BoxShadow {
         color: theme.translucent(theme.accent, 0x66).into(),
         offset: point(px(0.0), px(0.0)),
-        blur_radius: px(4.0),
+        // The ring hugs the field, so its area is small; shortening the blur
+        // still helps on a software renderer without losing the affordance.
+        blur_radius: px(if software { 2.0 } else { 4.0 }),
         spread_radius: px(1.0),
     }]
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Elevation, elevation, focus_ring};
+    use super::{Elevation, elevation_for, focus_ring};
     use crate::theme;
     use gpui::px;
 
     #[test]
     fn floating_surfaces_cast_a_larger_shadow_than_cards() {
         let snapshot = theme::snapshot();
-        let raised = elevation(&snapshot, Elevation::Raised);
-        let floating = elevation(&snapshot, Elevation::Floating);
+        let raised = elevation_for(&snapshot, Elevation::Raised, false);
+        let floating = elevation_for(&snapshot, Elevation::Floating, false);
         assert!(raised.len() == 2 && floating.len() == 2);
         assert!(
             floating[0].blur_radius > raised[0].blur_radius,
@@ -100,6 +126,21 @@ mod tests {
         let shadow = snapshot.shadow(0x40);
         assert_eq!((shadow.a * 255.0).round() as u8, 0x40);
         assert!(floating[0].color.a > 0.0);
+    }
+
+    /// A software renderer gets one short blur instead of two wide layers:
+    /// elevation must stay visible, but the per-pixel Gaussian cost is what
+    /// this path cannot afford.
+    #[test]
+    fn software_shadows_are_one_short_blur_but_keep_the_order() {
+        let snapshot = theme::snapshot();
+        let raised = elevation_for(&snapshot, Elevation::Raised, true);
+        let floating = elevation_for(&snapshot, Elevation::Floating, true);
+        assert_eq!((raised.len(), floating.len()), (1, 1));
+        assert_eq!(raised[0].blur_radius, px(6.0));
+        assert_eq!(floating[0].blur_radius, px(8.0));
+        assert!(floating[0].blur_radius > raised[0].blur_radius);
+        assert!(raised[0].color.a > 0.0, "elevation must stay visible");
     }
 
     /// The focus halo is a spread-only shadow from the accent; a border would

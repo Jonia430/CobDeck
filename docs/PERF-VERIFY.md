@@ -173,19 +173,18 @@ powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1
 
 关联提交：行内解析与代码 token 搬进 `Block`、`inline()` 改为线性（见"已验证"表补记）
 
-先准备两个样本（`ctrl+shift+v` 切换预览）：
+先准备样本（`Ctrl+Shift+V` 切换预览）：
 
 ```powershell
-New-Item -ItemType Directory -Force target\bench | Out-Null
-# 约 370 KB（低于 512 KB 的预览上限）：四份最大的文档拼起来，不写 BOM
-$text = (Get-Content docs\CODE-REVIEW-2026-11-01.md -Raw) + "`n" +
-        (Get-Content docs\VSCODE-PARITY.md -Raw) + "`n" +
-        (Get-Content docs\VSCODE-PARITY-TODO.md -Raw) + "`n" +
-        (Get-Content docs\THEMING.md -Raw)
-[System.IO.File]::WriteAllText("$PWD\target\bench\preview-370k.md", $text)
+# 475 KB 的 Markdown（四份最大的文档拼起来，不写 BOM）和 5 MiB 的编辑器缓冲区
+powershell -ExecutionPolicy Bypass -File ./scripts/perf-fixture.ps1
 # 病态样本：一行 5 万个 `[`，只有一个 `]`
-[System.IO.File]::WriteAllText("$PWD\target\bench\stray-brackets.md", ("[" * 50000) + "]")
+[System.IO.File]::WriteAllText("$PWD\target\perf-fixture\stray-brackets.md", ("[" * 50000) + "]")
 ```
+
+自动基线：`powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1 -Phases preview,bigfile`
+会在真实窗口里打开这两个 fixture 并滚动，截图到 `target\smoke\shots\bench-preview-*` /
+`bench-bigfile-*`，frame budget 的构造均值必须低于 16.7 ms。下面的观感项仍需人工看。
 
 - [ ] 打开 `preview-370k.md`（源码里按 `Ctrl+Shift+V`）：首屏立刻出现，不是"先白一两秒"再出画面。
 - [ ] 继续滚动整篇：滚轮连续滚顺畅，滚动条不逐帧跳动。
@@ -197,6 +196,109 @@ $text = (Get-Content docs\CODE-REVIEW-2026-11-01.md -Raw) + "`n" +
 - [ ] 打开 `stray-brackets.md` 预览：立刻出画面（线性化之前这里会卡十秒以上），内容为一串字面 `[`。
 - [ ] 未闭合标记：写一段 `**没闭合` 和 `` `也没闭合 `` 的文本，预览里按字面显示，不会吞掉后面的内容。
 - [ ] 参差表格（某一行比表头多一列）：列数按最宽行，空单元格的显示与改动前一致。
+
+### 模态占位（P0-05）
+
+关联提交：软渲染下 `KeyboardOwner::covers_window()` + 占位（见"已验证"表补记）
+
+- [ ] `COBDECK_FORCE_SOFTWARE=1` 打开设置/命令面板：背景是整块主题底色 + 标题栏，没有终端/编辑器/侧栏/状态栏透出；关闭后原布局立即恢复。
+- [ ] 打开右键菜单、主题下拉、分支下拉、行内重命名：背景保持实时内容（这些表面不应触发占位）。
+- [ ] 有 GPU 的机器重复：任何对话框下背景与改动前一致（占位只在软渲染生效）。
+- [ ] 对话框打开期间拖动/缩放窗口：对话框保持居中；关闭后终端尺寸、光标位置正确（占位期间不发 resize）。
+- [ ] 设置页连续开关对话框 10 次：无闪烁、无残留占位、焦点回到原处。
+
+### 软渲染阴影（P1-09）
+
+关联提交：`elevation_for` 单层短模糊（见"已验证"表补记）
+
+- [ ] `COBDECK_FORCE_SOFTWARE=1`：命令面板、设置、确认框仍有可见的轻微投影，不是完全平的；与改动前逐屏对比只差阴影厚度。
+- [ ] 有 GPU 时：阴影与改动前一致（仍是两层宽模糊）。
+- [ ] 聚焦输入框：软渲染下仍有细环，但光晕更紧。
+
+### 帧发布与通知（P2-16 / P2-17）
+
+关联提交：`Frame::shows_same_picture` + `FrameSink` 基线、wake/事件循环早退（见"已验证"表补记）
+
+- [ ] 终端静置时 `frame budget` 不再每 300 帧刷（无输出 = 无发布、无 notify）。
+- [ ] 只产生 OSC 应答/标题更新、或 `printf '\r'` 重绘同一屏：不出现新的整窗重绘；状态栏标题仍更新（Meta 事件独立于帧）。
+- [ ] `while(1){echo x}`：画面按帧率推进，不卡、不丢字；`terminal paint` 均值不升高。
+- [ ] Agent 状态变化（启动/退出 claude 等）：侧栏徽标仍在 ~250 ms 内更新（`meta_key` 变化必须仍 notify）。
+- [ ] 复制到剪贴板（OSC 52）后：窗口不因该事件重绘。
+- [ ] 切换主题后终端颜色立即更新（调色板变化会改变 cells 的 fg/bg，必须发布）。
+- [ ] 滚轮回看、拖滚动条、滚到底部后继续输出：画面更新与跟随都正确。
+
+### Markdown 预览虚拟化（P0-01 第二步）
+
+关联提交：预览改为 `gpui::list` + `ListState`，按块渲染（见"已验证"表补记）
+
+先按上一节的命令生成 `preview-370k.md` 和 `stray-brackets.md`。
+
+- [ ] 打开 `preview-370k.md`（`Ctrl+Shift+V`）：首屏立即出现；继续滚动整篇顺畅，块在可视区边缘出现时没有空白、重叠或闪烁。
+- [ ] 滚到文档中部后，在末尾连续输入几十个字符：视图停留在原来的块附近（内容整体位移可接受），不跳回顶部；滚动位置不逐帧抖动。
+- [ ] 拖动编辑器分界线改变面板宽度：每块重新折行，高度重新测量，无裁切/重叠；滚动位置合理。
+- [ ] 逐屏对比改动前后：标题字号/粗体、**粗体**、*斜体*、`行内代码`、链接下划线、引用竖线、嵌套列表缩进、表格边框、围栏代码块 token 配色完全一致；上下留白与块间距一致。
+- [ ] 链接点击：段落、列表项、表格单元格、引用行各点一次，都打开对应 URL（重点验按块编号的 `link_id`）。
+- [ ] 打开设置切换主题（预览保持打开）：代码 token、行内代码底色、链接颜色立即跟着变。
+- [ ] 空文档显示"Nothing to preview"；超过 512 KB 的文档显示超限提示（与改动前一致）。
+- [ ] 打开 `stray-brackets.md`：立即出画面，内容为一串字面 `[`。
+
+### 终端逐行 shape 缓存（P1-01 第三步）
+
+关联提交：`TerminalPaintCache` 按行比较 cells（见"已验证"表补记）
+
+- [ ] 同一屏内容与改动前逐像素对比：纯色背景、`ls --color`、`htop` 全屏 TUI 各一次，除选区外完全一致。
+- [ ] CJK、emoji、组合字符、宽字符光标：改动前后逐屏一致；`fzf` / `vim` 里移动光标不出现列偏移。
+- [ ] `COBDECK_FRAME_BUDGET=1`：`terminal paint` 均值明显低于 0.52 ms 基线，尤其 `yes` / 持续构建日志时。
+- [ ] `while(1){echo x}` 连续输出：旧行不重影、不残影、不闪烁；停止输出后画面稳定。
+- [ ] 拖动选区、悬停滚动条、光标闪烁：文字不闪、不偏移、不撕裂（这些重绘应复用已 shape 的行）。
+- [ ] 滚轮回看历史、拖滚动条、滚到底部后继续输出：内容与跟随都正确，没有整屏重新 shape 造成的卡顿。
+- [ ] 切换主题（字体/字号变化）：整屏重新 shape，颜色与字号正确；`Ctrl+-`/`Ctrl+=` 缩放同样正确。
+- [ ] 拖动 splitter 改变列数、窗口跨不同 DPI 的显示器移动：不出现错位、残影或半行。
+
+### 文件 watcher 上限与外部变更 worker（P1-04）
+
+关联提交：`WatchBatch` 上限/哨兵 + 编辑器 `stat`/`read` 搬 worker（见"已验证"表补记）
+
+- [ ] 工作区里跑一次 `cargo build`（10 万文件 fixture 更好）：FILES/GIT 正常更新，窗口不卡；`target/` 的写入不触发编辑器重读。
+- [ ] 在 10 万文件 fixture 里 `git checkout` 一个大分支（超过 2048 条真实路径）：树只整体刷新一次，打开的编辑器仍收到外部变更提示，没有路径被吞掉。
+- [ ] 打开一个 5 MB 文件后在外部覆盖它：干净文件自动重载、脏文件显示 Reload/Force；期间可拖动/滚动窗口，无可感知停顿。
+- [ ] 外部修改后立刻在编辑器里保存：不出现旧内容覆盖新保存、不重复弹冲突横幅（快照 etag 校验）。
+- [ ] 外部删除一个干净文件（`close_on_file_delete` 开启）：标签自动关闭；脏文件变 orphan 且不关闭。
+- [ ] 在 `target/` 或 `node_modules/` 里制造大量写入：不触发 FILES 刷新或编辑器重读，CPU 无尖峰。
+
+### GIT 行内动作与选择（P1-12）
+
+关联提交：hover 行才构建 action + `Selection` 索引（见"已验证"表补记）
+
+- [ ] 鼠标移到 GIT 文件行：三个动作按钮出现；移开消失；文件名列不左右跳动（固定槽位）。
+- [ ] 快速在 20 行之间移动鼠标：动作始终在指针所在行，不残留在上一行。
+- [ ] 悬停后点击暂存/取消暂存/查看 hunk/丢弃：只作用于该行；合并冲突行的 O/T 只出现在冲突行。
+- [ ] 滚轮滚动列表而指针不动：动作跟随指针下的新行，不停留在滚动前的行。
+- [ ] 2001 个变更下 Ctrl+A 全选后按方向键：选中高亮即时、无卡顿；折叠/展开 section 后选择仍正确。
+- [ ] 右键菜单、键盘 Enter、Shift/Ctrl 点击的行为与改动前一致。
+
+### Agent 元数据读侧（P1-07）
+
+关联提交：`SessionMeta` 改存 `Arc`（见"已验证"表补记）
+
+- [ ] 持续输出 `while(1){echo x}`：侧栏标题、Agent 徽标、状态仍在 ~250 ms 内更新，无明显延迟。
+- [ ] Agent 启动/退出：徽标出现/清除的时机与改动前一致。
+- [ ] 8 个 pane 同时输出：UI 线程 CPU 相比改动前下降；`frame budget` 的 `ui cpu` 不升高。
+- [ ] 切换标签/工作区后：侧栏显示的标题与状态立即正确，不残留上一个 pane 的快照。
+
+### 常驻小税（P1-10 / P2-06/11/12/13/19）
+
+关联提交：tick 跟随帧间隔、屏幕轮询复用缓冲、`FilesServiceRef`、窗口尺寸节流、搜索门控、焦点重试上限、SSH 探针退避（见"已验证"表补记）
+
+- [ ] `COBDECK_FORCE_SOFTWARE=1`，一个 pane 持续输出 `while(1){echo x}`：任务管理器里 UI 线程 CPU 相比改动前下降；`frame budget` 的 `frame interval` 仍约 33 ms。
+- [ ] 拖动 splitter 改变终端宽度：网格仍实时跟随，松手后 PTY 尺寸在 ~150 ms 内同步；输出不丢、不重排错乱。
+- [ ] 命令立即退出（`sh -c "echo hi"`）：最后一帧输出和退出状态仍在，不因 tick 变慢而丢尾部。
+- [ ] 软渲染下 Agent 状态（启动/审批框/退出）仍在 ~250 ms 内反映到侧栏；8 个 pane 同时输出时 CPU 低于改动前。
+- [ ] 远程窗口打开 FILES 面板，另一侧终端持续输出：面板滚动/拖分界线无每帧停顿；切换远端目录正常（不再每帧 clone `RemoteFs`）。
+- [ ] 调整窗口大小后静置并重启：尺寸被记住；拖动过程中保存延迟最多 ~1.4 s，可接受。
+- [ ] 在 SEARCH 面板搜索后切到 FILES 再切回：结果与查询仍在；修改查询后重新搜索正常；切换工作区后查询清空。
+- [ ] 从 FILES 单击打开 Markdown 文件后立刻 `Ctrl+Shift+V`：编辑器已获得焦点，预览正常切换（3 帧内焦点请求成功）。
+- [ ] 远程 pane 空闲 1 分钟后 Agent 探针降频：远端 `ps` 次数下降，启动新 Agent 后 ≤15 s 内出现徽标；软渲染下基础间隔 5 s。
 
 ---
 

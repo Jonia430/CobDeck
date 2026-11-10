@@ -7,6 +7,115 @@ use super::*;
 
 use crate::fs_service::{FsReply, MovePolicy, PasteRequest, PasteUndo};
 
+/// One coalesced watcher burst, already stripped of ignored trees.
+#[derive(Debug, Default)]
+pub(super) struct WatchBatch {
+    /// Workspace-absolute paths outside the ignored directories.
+    paths: Vec<PathBuf>,
+    /// A `.git`-internal change was seen; the GIT panel must refresh.
+    git_relevant: bool,
+    /// The burst was too large to apply path by path: `paths` is empty and the
+    /// tree must be reloaded from disk instead.
+    rescan: bool,
+}
+
+/// Upper bound on the paths one batch may carry to the UI thread.
+///
+/// A checkout or a package install can touch tens of thousands of files; even
+/// deduplicated, the per-path work (relative string, parent hash, editor scan)
+/// is unbounded and lands on the frame thread in one go. Above this many paths
+/// a full tree rescan is strictly cheaper and means the same thing. The number
+/// sits well above a save-all burst (dozens of paths) and below the point where
+/// the per-path pass can overrun a frame.
+const MAX_WATCH_PATHS: usize = 2048;
+
+/// Filter, deduplicate and bound one coalesced burst.
+///
+/// Ignored directories are dropped before any lossy string conversion: this is
+/// the hot path during `cargo build`, where thousands of `target/` paths would
+/// otherwise each pay a `to_string_lossy` and a `replace`.
+fn prepare_watch_batch(root: &Path, paths: Vec<PathBuf>) -> WatchBatch {
+    let mut git_relevant = false;
+    let mut kept = Vec::with_capacity(paths.len().min(MAX_WATCH_PATHS + 1));
+    for path in paths {
+        let Ok(relative) = path.strip_prefix(root) else {
+            // Outside the watched tree: the UI would drop it as well.
+            continue;
+        };
+        if watch_relative_ignored(relative) {
+            // A change inside the repository metadata still means the GIT
+            // panel is stale, even though the path itself is ignored.
+            if relative
+                .components()
+                .next()
+                .is_some_and(|component| component.as_os_str() == ".git")
+            {
+                git_relevant = true;
+            }
+            continue;
+        }
+        git_relevant = true;
+        kept.push(path);
+    }
+    kept.sort_unstable();
+    kept.dedup();
+    let rescan = kept.len() > MAX_WATCH_PATHS;
+    if rescan {
+        kept.clear();
+    }
+    WatchBatch {
+        paths: kept,
+        git_relevant,
+        rescan,
+    }
+}
+
+/// The watcher-thread form of the ignore check: it works on `Path` components
+/// so an ignored entry is dropped before it pays a lossy string conversion.
+fn watch_relative_ignored(relative: &Path) -> bool {
+    relative.components().any(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|name| WATCH_IGNORED_DIRS.contains(&name))
+    })
+}
+
+/// The result of checking one open editor against the disk on the worker.
+struct ExternalCheck {
+    /// `OpenFile::id` at snapshot time; the tab may have been replaced since.
+    id: u64,
+    path: String,
+    /// The buffer's etag when the check was snapshotted. A save or reload while
+    /// the worker runs moves it on, and the stale answer is discarded.
+    etag: String,
+    outcome: ExternalOutcome,
+}
+
+enum ExternalOutcome {
+    Missing,
+    /// `stat` failed with something other than "not found".
+    StatError(String),
+    /// The file exists but could not be read; keep the current buffer silently,
+    /// like the synchronous version did.
+    ReadFailed,
+    Unchanged,
+    Changed(FileContent),
+}
+
+/// The blocking half of an external-change check, run off the UI thread.
+fn check_external_file(fs: &LocalFs, path: &str, snapshot_etag: &str) -> ExternalOutcome {
+    match fs.stat(path) {
+        Err(FsError::NotFound(_)) => ExternalOutcome::Missing,
+        Err(error) => ExternalOutcome::StatError(error.to_string()),
+        Ok(_) => match fs.read_file(path) {
+            Err(_) => ExternalOutcome::ReadFailed,
+            Ok(content) if content.etag == snapshot_etag => ExternalOutcome::Unchanged,
+            Ok(content) => ExternalOutcome::Changed(content),
+        },
+    }
+}
+
 impl CobDeckApp {
     pub(super) fn apply_explorer_settings(&mut self) {
         let sort = self.explorer_sort();
@@ -502,6 +611,7 @@ impl CobDeckApp {
         }
         self.files_watcher = Some(watcher);
 
+        let watch_root = root.to_path_buf();
         std::thread::spawn(move || {
             while let Ok(first) = event_rx.recv() {
                 let mut paths = Vec::new();
@@ -523,69 +633,69 @@ impl CobDeckApp {
                 if paths.is_empty() {
                     continue;
                 }
-                // A checkout or an install touches many files; one event per
-                // path is enough for the UI and keeps the batch small.
-                paths.sort_unstable();
-                paths.dedup();
-                if tx.send_blocking(paths).is_err() {
+                if tx
+                    .send_blocking(prepare_watch_batch(&watch_root, paths))
+                    .is_err()
+                {
                     return;
                 }
             }
         });
 
         cx.spawn(async move |this, cx| {
-            while let Ok(paths) = rx.recv().await {
-                let _ = this.update(cx, |this, cx| this.handle_files_changed(paths, cx));
+            while let Ok(batch) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| this.handle_files_changed(batch, cx));
             }
         })
         .detach();
     }
 
-    pub(super) fn handle_files_changed(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    pub(super) fn handle_files_changed(&mut self, batch: WatchBatch, cx: &mut Context<Self>) {
         let Some(root) = self.workspaces.active_local_root() else {
             return;
         };
-        let mut refresh_root = false;
-        let mut dirs = HashSet::new();
-        let mut git_relevant = false;
-        let mut relatives = Vec::new();
-
-        for path in paths {
-            let Ok(relative) = path.strip_prefix(root) else {
-                continue;
-            };
-            let relative = relative.to_string_lossy().replace('\\', "/");
-            if relative.is_empty() {
-                refresh_root = true;
-                git_relevant = true;
-                continue;
-            }
-            // Ignored trees (`target/`, `node_modules/`, `.git/`) are checked
-            // before the editor list: a build storm would otherwise push every
-            // object file into the per-editor external-change scan.
-            if watch_path_ignored(&relative) {
-                if relative == ".git" || relative.starts_with(".git/") {
-                    git_relevant = true;
-                }
-                continue;
-            }
-            relatives.push(relative.clone());
-            git_relevant = true;
-            match relative.rsplit_once('/') {
-                Some((parent, _)) if !parent.is_empty() => {
-                    dirs.insert(parent.to_string());
-                }
-                _ => refresh_root = true,
-            }
-        }
-
-        if refresh_root {
+        let WatchBatch {
+            paths,
+            git_relevant,
+            rescan,
+        } = batch;
+        if rescan {
+            // The burst was too large to attribute path by path. Reload what
+            // the tree shows and re-check every open local editor instead of
+            // walking tens of thousands of paths on the frame thread.
             self.reload_tree(cx);
+            self.handle_external_file_changes(None, cx);
+        } else {
+            let mut refresh_root = false;
+            let mut dirs = HashSet::new();
+            let mut relatives = Vec::new();
+            for path in paths {
+                let Ok(relative) = path.strip_prefix(root) else {
+                    continue;
+                };
+                let relative = relative.to_string_lossy().replace('\\', "/");
+                if relative.is_empty() {
+                    refresh_root = true;
+                    continue;
+                }
+                relatives.push(relative.clone());
+                match relative.rsplit_once('/') {
+                    Some((parent, _)) if !parent.is_empty() => {
+                        dirs.insert(parent.to_string());
+                    }
+                    _ => refresh_root = true,
+                }
+            }
+            if refresh_root {
+                self.reload_tree(cx);
+            }
+            for dir in dirs {
+                self.refresh_tree_dir(&dir, cx);
+            }
+            if !relatives.is_empty() {
+                self.handle_external_file_changes(Some(&relatives), cx);
+            }
         }
-        for dir in dirs {
-            self.refresh_tree_dir(&dir, cx);
-        }
-        self.handle_external_file_changes(&relatives, cx);
         if git_relevant {
             self.schedule_git_refresh(cx);
         }
@@ -594,64 +704,116 @@ impl CobDeckApp {
 
     /// Keep open editors in sync with the watcher. Clean buffers reload; dirty
     /// buffers only get a conflict marker; deleted files become orphans.
+    ///
+    /// `changed` is the set of workspace-relative paths the batch touched, or
+    /// `None` after a rescan (check every open local editor). The `stat` and
+    /// the full file read run on a worker: reading a 5 MB file on the frame
+    /// thread was a visible stall after every external save.
     pub(super) fn handle_external_file_changes(
         &mut self,
-        paths: &[String],
+        changed: Option<&[String]>,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() || self.editors.is_empty() {
+        if self.editors.is_empty() {
             return;
         }
+        let Some(fs) = self.fs.clone() else {
+            return;
+        };
+        let changed: Option<HashSet<&str>> =
+            changed.map(|paths| paths.iter().map(String::as_str).collect());
+        let candidates: Vec<(u64, String, String)> = self
+            .editors
+            .iter()
+            .filter(|editor| editor.remote.is_none() && editor.diff.is_none())
+            .filter(|editor| {
+                changed
+                    .as_ref()
+                    .is_none_or(|changed| changed.contains(editor.path.as_str()))
+            })
+            .map(|editor| (editor.id, editor.path.clone(), editor.etag.clone()))
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let checks = candidates
+                .into_iter()
+                .map(|(id, path, etag)| ExternalCheck {
+                    outcome: check_external_file(&fs, &path, &etag),
+                    id,
+                    path,
+                    etag,
+                })
+                .collect::<Vec<_>>();
+            let _ = tx.send_blocking(checks);
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(checks) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| this.apply_external_checks(checks, cx));
+        })
+        .detach();
+    }
+
+    /// Apply finished worker checks on the UI thread.
+    ///
+    /// Results are matched by `OpenFile::id` and discarded when the buffer's
+    /// etag moved on: a save or a reload while the worker ran makes the answer
+    /// describe a file state the tab no longer has.
+    fn apply_external_checks(&mut self, checks: Vec<ExternalCheck>, cx: &mut Context<Self>) {
         let close_on_delete = self.settings.editor.close_on_file_delete;
         let mut remove = Vec::new();
         let mut reloaded = false;
-        {
-            let Some(fs) = self.fs.as_ref() else {
-                return;
+        for check in checks {
+            let Some(editor) = self
+                .editors
+                .iter_mut()
+                .find(|editor| editor.id == check.id && editor.path == check.path)
+            else {
+                continue;
             };
-            for (index, editor) in self.editors.iter_mut().enumerate() {
-                if editor.remote.is_some()
-                    || editor.diff.is_some()
-                    || !paths.iter().any(|path| path == &editor.path)
-                {
-                    continue;
+            if editor.etag != check.etag {
+                continue;
+            }
+            match check.outcome {
+                // Only a missing file means "deleted". A permission or read
+                // error must not mark the buffer as an orphan or close it.
+                ExternalOutcome::Missing => {
+                    editor.orphan = true;
+                    editor.external_change = Some(ExternalChange {
+                        mtime: 0,
+                        size: 0,
+                        deleted: true,
+                    });
+                    if close_on_delete && !editor.dirty() {
+                        remove.push(editor.id);
+                    }
                 }
-                match fs.stat(&editor.path) {
-                    // Only a missing file means "deleted". A permission or I/O
-                    // error must not mark the buffer as an orphan or close it.
-                    Err(FsError::NotFound(_)) => {
-                        editor.orphan = true;
+                ExternalOutcome::StatError(message) => editor.error = Some(message),
+                ExternalOutcome::ReadFailed => editor.orphan = false,
+                ExternalOutcome::Unchanged => {
+                    editor.orphan = false;
+                    if !editor.dirty() {
+                        editor.external_change = None;
+                    }
+                }
+                ExternalOutcome::Changed(content) => {
+                    editor.orphan = false;
+                    if !editor.dirty() {
+                        if content.etag != editor.etag {
+                            editor::replace_open_file_from_content(editor, content, true);
+                            reloaded = true;
+                        }
+                        editor.external_change = None;
+                    } else if content.etag != editor.etag {
                         editor.external_change = Some(ExternalChange {
-                            mtime: 0,
-                            size: 0,
-                            deleted: true,
+                            mtime: content.mtime,
+                            size: content.size,
+                            deleted: false,
                         });
-                        if close_on_delete && !editor.dirty() {
-                            remove.push(index);
-                        }
-                    }
-                    Err(error) => {
-                        editor.error = Some(error.to_string());
-                        continue;
-                    }
-                    Ok(_) => {
-                        editor.orphan = false;
-                        let Ok(content) = fs.read_file(&editor.path) else {
-                            continue;
-                        };
-                        if !editor.dirty() {
-                            if content.etag != editor.etag {
-                                editor::replace_open_file_from_content(editor, content, true);
-                                reloaded = true;
-                            }
-                            editor.external_change = None;
-                        } else if content.etag != editor.etag {
-                            editor.external_change = Some(ExternalChange {
-                                mtime: content.mtime,
-                                size: content.size,
-                                deleted: false,
-                            });
-                        }
                     }
                 }
             }
@@ -661,19 +823,18 @@ impl CobDeckApp {
             // index so the next frame rebuilds it from the new text.
             *self.editor_lines_cache.borrow_mut() = None;
         }
-        if remove.is_empty() {
-            if reloaded {
-                cx.notify();
-            }
-            return;
-        }
-        for index in remove.into_iter().rev() {
-            self.editors.remove(index);
-            if self.active_editor >= self.editors.len() {
-                self.active_editor = self.editors.len().saturating_sub(1);
+        let removed = !remove.is_empty();
+        for id in remove {
+            if let Some(index) = self.editors.iter().position(|editor| editor.id == id) {
+                self.editors.remove(index);
+                if self.active_editor >= self.editors.len() {
+                    self.active_editor = self.editors.len().saturating_sub(1);
+                }
             }
         }
-        cx.notify();
+        if reloaded || removed {
+            cx.notify();
+        }
     }
 
     pub(super) fn refresh_tree_dir(&mut self, dir: &str, cx: &mut Context<Self>) {
@@ -2560,7 +2721,7 @@ impl CobDeckApp {
     /// The FILES dock body. One render path for local and SSH; the rows come
     /// from the shared tree and only the header labels the backend.
     pub(super) fn render_files(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
-        let Some(service) = self.files_service() else {
+        let Some(service) = self.files_service_ref() else {
             let message = if self.is_remote() {
                 self.tr("remote workspace is connecting…", "远程工作区连接中…")
             } else {
@@ -2852,6 +3013,61 @@ fn file_row_kind(rows: &[FileListRow], path: &str) -> Option<ExplorerKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn watch_batch(root: &Path, entries: &[PathBuf]) -> WatchBatch {
+        prepare_watch_batch(root, entries.to_vec())
+    }
+
+    #[test]
+    fn ignored_trees_never_reach_the_ui() {
+        let root = Path::new("ws");
+        let batch = watch_batch(
+            root,
+            &[
+                root.join("target/debug/obj.o"),
+                root.join("node_modules/pkg/index.js"),
+                root.join("src/main.rs"),
+            ],
+        );
+        assert_eq!(batch.paths, vec![root.join("src/main.rs")]);
+        assert!(batch.git_relevant);
+        assert!(!batch.rescan);
+    }
+
+    #[test]
+    fn a_git_internal_change_only_marks_git_for_refresh() {
+        let root = Path::new("ws");
+        let batch = watch_batch(root, &[root.join(".git/index")]);
+        assert!(batch.paths.is_empty(), "the repository metadata is ignored");
+        assert!(batch.git_relevant, "the GIT panel is stale");
+
+        // A nested `.git` belongs to a submodule; it is ignored but does not
+        // mark this repository stale, matching the pre-cap behaviour.
+        let batch = watch_batch(root, &[root.join("sub/.git/index")]);
+        assert!(batch.paths.is_empty());
+        assert!(!batch.git_relevant);
+    }
+
+    #[test]
+    fn a_burst_above_the_cap_degrades_to_a_rescan() {
+        let root = Path::new("ws");
+        let entries: Vec<PathBuf> = (0..=MAX_WATCH_PATHS)
+            .map(|index| root.join(format!("src/f{index}.rs")))
+            .collect();
+        let batch = watch_batch(root, &entries);
+        assert!(batch.rescan, "the per-path pass would be unbounded");
+        assert!(batch.paths.is_empty(), "a rescan carries no per-path work");
+        assert!(batch.git_relevant);
+    }
+
+    #[test]
+    fn duplicate_paths_are_collapsed_before_the_cap() {
+        let root = Path::new("ws");
+        let entries = vec![root.join("src/lib.rs"); MAX_WATCH_PATHS * 2];
+        let batch = watch_batch(root, &entries);
+        assert!(!batch.rescan, "dedupe must run before the bound");
+        assert_eq!(batch.paths, vec![root.join("src/lib.rs")]);
+    }
 
     #[test]
     fn a_short_path_is_shown_unchanged() {

@@ -204,6 +204,29 @@ pub(super) enum FilesService {
     Remote(RemoteFs),
 }
 
+/// Borrowed form of [`FilesService`] for render paths.
+///
+/// A `FilesService` owns its backend; cloning one per painted frame would
+/// clone a `RemoteFs` root and excludes list. Render code only needs identity
+/// and the root display, so it borrows instead.
+pub(super) enum FilesServiceRef<'a> {
+    Local(&'a LocalFs),
+    Remote(&'a RemoteFs),
+}
+
+impl FilesServiceRef<'_> {
+    pub(super) fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote(_))
+    }
+
+    pub(super) fn root_display(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Local(fs) => fs.root().to_string_lossy(),
+            Self::Remote(fs) => std::borrow::Cow::Borrowed(fs.root()),
+        }
+    }
+}
+
 impl FilesService {
     pub(super) fn is_remote(&self) -> bool {
         matches!(self, Self::Remote(_))

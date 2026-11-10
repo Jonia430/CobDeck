@@ -15,7 +15,9 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
-use alacritty_terminal::vte::ansi::{CursorShape as AnsiCursorShape, Processor, Rgb as AnsiRgb};
+use alacritty_terminal::vte::ansi::{
+    Color, CursorShape as AnsiCursorShape, NamedColor, Processor, Rgb as AnsiRgb,
+};
 
 use crate::color::{Palette, Rgb};
 use crate::frame::{Cursor, CursorShape, Frame, FrameCell, Modes, Style};
@@ -311,6 +313,11 @@ impl Terminal {
             let cell = indexed.cell;
             let flags = cell.flags;
             let (fg, bg) = self.palette.cell_colors(cell.fg, cell.bg, flags);
+            // Only a cell that never received an SGR background may show the
+            // pane surface. INVERSE swaps the two colours, so its resolved
+            // background is a real foreground colour, not the pane base.
+            let bg_default = !flags.contains(Flags::INVERSE)
+                && matches!(cell.bg, Color::Named(NamedColor::Background));
             let style = Style {
                 bold: flags.contains(Flags::BOLD),
                 italic: flags.intersects(Flags::ITALIC | Flags::BOLD_ITALIC),
@@ -338,6 +345,7 @@ impl Terminal {
                 zero_len,
                 fg,
                 bg,
+                bg_default,
                 style,
                 wide: flags.contains(Flags::WIDE_CHAR),
                 spacer: flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER),
@@ -394,12 +402,25 @@ impl Terminal {
     /// viewing offset: agent-status detection must read what is visible at the
     /// bottom of the pane, not what the user scrolled back to.
     pub fn visible_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        self.visible_lines_into(&mut lines);
+        lines
+    }
+
+    /// [`Self::visible_lines`] into a reusable buffer.
+    ///
+    /// The agent detector reads the viewport every few ticks; reusing the row
+    /// `String`s keeps that poll from allocating one string per row each time.
+    pub fn visible_lines_into(&self, lines: &mut Vec<String>) {
         let grid = self.term.grid();
         let cols = grid.columns();
         let rows = grid.screen_lines();
-        let mut lines = Vec::with_capacity(rows);
-        for row in 0..rows {
-            let mut text = String::with_capacity(cols);
+        lines.truncate(rows);
+        while lines.len() < rows {
+            lines.push(String::with_capacity(cols));
+        }
+        for (row, text) in lines.iter_mut().enumerate() {
+            text.clear();
             for col in 0..cols {
                 let cell = &grid[Line(row as i32)][Column(col)];
                 if cell
@@ -415,9 +436,9 @@ impl Terminal {
                     }
                 }
             }
-            lines.push(text.trim_end().to_string());
+            let trimmed = text.trim_end().len();
+            text.truncate(trimmed);
         }
-        lines
     }
 
     /// Case-insensitive search across scrollback and the live screen.
@@ -850,6 +871,32 @@ mod tests {
         assert_eq!(term.visible_lines(), ["L5", "L6", "L7", ""]);
     }
 
+    /// The actor's screen poll reuses its buffer; a second read must overwrite
+    /// the rows in place instead of appending or reallocating them.
+    #[test]
+    fn visible_lines_into_reuses_the_row_buffers() {
+        let mut term = Terminal::new(20, 3, 100);
+        term.feed(b"one\r\ntwo\r\nthree");
+        let mut lines = Vec::new();
+        term.visible_lines_into(&mut lines);
+        assert_eq!(lines, ["one", "two", "three"]);
+        let pointers: Vec<*const u8> = lines.iter().map(|line| line.as_ptr()).collect();
+        let capacities: Vec<usize> = lines.iter().map(String::capacity).collect();
+
+        term.feed(b"\r\x1b[2Kshort");
+        term.visible_lines_into(&mut lines);
+        assert_eq!(lines, ["one", "two", "short"]);
+        assert_eq!(
+            lines.iter().map(|line| line.as_ptr()).collect::<Vec<_>>(),
+            pointers,
+            "the row Strings must be reused, not reallocated"
+        );
+        assert_eq!(
+            lines.iter().map(String::capacity).collect::<Vec<_>>(),
+            capacities
+        );
+    }
+
     #[test]
     fn soft_wrapped_content_survives_continuous_column_changes() {
         let mut term = Terminal::new(40, 8, 4000);
@@ -951,6 +998,24 @@ mod tests {
         assert!(
             frame.cells.iter().all(|cell| cell.bg == Rgb::new(4, 5, 6)),
             "a cell kept the previous background"
+        );
+    }
+
+    /// The renderer can only let a pane surface show through when it knows
+    /// which cells never had an explicit background. SGR 49 returns to the
+    /// default; an ANSI background or INVERSE must stay opaque.
+    #[test]
+    fn default_background_cells_are_marked() {
+        let mut term = Terminal::new(10, 2, 10);
+        term.feed(b"A\x1b[41mB\x1b[49mC\x1b[7mD");
+        let frame = term.frame();
+        assert!(frame.cells[0].bg_default, "plain output uses the pane base");
+        assert!(!frame.cells[1].bg_default, "SGR 41 sets a real background");
+        assert!(frame.cells[2].bg_default, "SGR 49 restores the default");
+        assert!(!frame.cells[3].bg_default, "INVERSE paints the foreground");
+        assert!(
+            frame.cells[5].bg_default,
+            "cells past the output still use the pane base"
         );
     }
 

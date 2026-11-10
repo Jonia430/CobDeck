@@ -1,5 +1,7 @@
 //! The terminal renderer. It paints immutable frames; it never parses bytes.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,7 +10,7 @@ use std::time::Instant;
 use cob_term::{Frame, FrameCell, Palette, Rgb};
 use gpui::{
     Bounds, Element, Font, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, Point,
-    SharedString, Style, TextRun, UnderlineStyle, Window, point, px, size,
+    ShapedLine, SharedString, Style, TextRun, UnderlineStyle, Window, point, px, size,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +69,131 @@ pub struct TerminalElement {
     pub padding: Pixels,
     pub palette: Palette,
     pub selection: Option<Selection>,
+    /// When set, the pane well behind the terminal already paints a
+    /// translucent surface, so the terminal must not fill its own background
+    /// and default-background cells stay clear. Explicit SGR backgrounds are
+    /// still painted opaque.
+    pub frosted: bool,
+    /// Shaped rows shared with the view; only rows whose cells changed are
+    /// re-shaped. See [`TerminalPaintCache`].
+    pub cache: Rc<RefCell<TerminalPaintCache>>,
+}
+
+/// Per-row shaped text kept between frames.
+///
+/// Shaping dominates a terminal repaint on a software renderer: a 145×42 screen
+/// holds one to two thousand text runs, and building a `ShapedLine` positions
+/// glyphs even when the only thing that changed is one prompt line. The cache
+/// compares each row's cells with the previous frame and re-shapes only the
+/// rows that differ, so output that rewrites the bottom row leaves the other
+/// 41 rows' shaped lines untouched. Frames that are not repainted by the actor
+/// at all (selection, hover, cursor blink) reuse every row.
+#[derive(Default)]
+pub struct TerminalPaintCache {
+    /// Dimensions the cache was built for. `frame_cols` is the frame's stride,
+    /// which can differ from the painted grid while a resize settles.
+    rows: usize,
+    frame_cols: usize,
+    font: Option<Font>,
+    font_size: Pixels,
+    scale: f32,
+    rows_cache: Vec<CachedRow>,
+}
+
+#[derive(Default)]
+struct CachedRow {
+    /// The frame row the segments were shaped from, for change detection.
+    cells: Vec<FrameCell>,
+    segments: Vec<CachedSegment>,
+}
+
+struct CachedSegment {
+    col: usize,
+    line: ShapedLine,
+}
+
+impl TerminalPaintCache {
+    fn sync(
+        &mut self,
+        frame: &Frame,
+        font: &Font,
+        font_size: Pixels,
+        scale: f32,
+        rows: usize,
+        window: &mut Window,
+    ) {
+        let frame_cols = frame.cols as usize;
+        let font_changed =
+            self.font.as_ref() != Some(font) || self.font_size != font_size || self.scale != scale;
+        if self.rows != rows || self.frame_cols != frame_cols || font_changed {
+            self.rows = rows;
+            self.frame_cols = frame_cols;
+            self.font = Some(font.clone());
+            self.font_size = font_size;
+            self.scale = scale;
+            self.rows_cache.clear();
+            self.rows_cache.resize_with(rows, CachedRow::default);
+        }
+        for row in 0..rows {
+            let start = row * frame_cols;
+            let expected = frame.cells.get(start..start + frame_cols);
+            let cached = &mut self.rows_cache[row];
+            let unchanged = row_matches(&cached.cells, expected);
+            if unchanged {
+                continue;
+            }
+            cached.cells.clear();
+            match expected {
+                Some(cells) => cached.cells.extend_from_slice(cells),
+                None => cached.cells.resize(frame_cols, FrameCell::default()),
+            }
+            cached.segments.clear();
+            for segment in text_segments(frame, row) {
+                let mut run_font = font.clone();
+                if segment.style.bold {
+                    run_font = run_font.bold();
+                }
+                if segment.style.italic {
+                    run_font = run_font.italic();
+                }
+                let color = to_hsla(segment.fg);
+                let underline_color = segment.style.underline_color.map_or(color, to_hsla);
+                let underline = segment.style.underline.then_some(UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(underline_color),
+                    wavy: false,
+                });
+                let run = TextRun {
+                    len: segment.text.len(),
+                    font: run_font,
+                    color,
+                    background_color: None,
+                    underline,
+                    strikethrough: segment.style.strikeout.then_some(gpui::StrikethroughStyle {
+                        thickness: px(1.0),
+                        color: Some(color),
+                    }),
+                };
+                let line = window.text_system().shape_line(
+                    SharedString::from(segment.text),
+                    font_size,
+                    std::slice::from_ref(&run),
+                    None,
+                );
+                cached.segments.push(CachedSegment {
+                    col: segment.col,
+                    line,
+                });
+            }
+        }
+    }
+}
+
+/// A cached row can be reused only when the frame still has exactly those
+/// cells. A missing slice means the frame is narrower/shorter than the painted
+/// grid (a resize in flight), which must re-shape rather than reuse.
+fn row_matches(cached: &[FrameCell], expected: Option<&[FrameCell]>) -> bool {
+    expected.is_some_and(|cells| cached == cells)
 }
 
 pub struct Prepaint {
@@ -140,7 +267,12 @@ impl Element for TerminalElement {
         // The element fills the pane, padding included, so it owns the
         // background. This runs even for a degenerate grid: a pane squeezed to
         // nothing keeps its colour instead of showing the shell through.
-        window.paint_quad(gpui::fill(bounds, to_hsla(self.palette.background)));
+        // A frosted pane leaves the fill to the pane well behind it: filling
+        // again with the same alpha would stack two translucent layers and
+        // make the surface nearly opaque.
+        if !self.frosted {
+            window.paint_quad(gpui::fill(bounds, to_hsla(self.palette.background)));
+        }
         if cols == 0 || rows == 0 {
             return;
         }
@@ -152,6 +284,19 @@ impl Element for TerminalElement {
         let cell_w = self.cell_width;
         let line_h = self.line_height;
         let selection = self.selection;
+        // Shape only the rows that changed since the last paint. The cache
+        // borrow ends before the row loop so painting can borrow it again.
+        {
+            let scale = window.scale_factor();
+            let mut cache = self.cache.borrow_mut();
+            cache.sync(&frame, &self.font, self.font_size, scale, rows, window);
+        }
+        let cache = self.cache.borrow();
+        // In opaque mode the pane quad above already has the terminal
+        // background, so default cells need no span. While frosted, `None`
+        // means "default": only an explicit SGR background is painted over the
+        // pane well's surface.
+        let base = (!self.frosted).then_some(self.palette.background);
         // Reused across rows: a row usually has zero or two spans, and this
         // buffer must not allocate once per row.
         let mut runs: Vec<BackgroundRun> = Vec::with_capacity(4);
@@ -160,14 +305,7 @@ impl Element for TerminalElement {
             let y = origin.y + line_h * row as f32;
             // Group backgrounds into horizontal spans instead of one quad per
             // cell, and skip the spans the pane quad above already covered.
-            background_runs(
-                &frame,
-                row,
-                cols,
-                self.palette.background,
-                selection,
-                &mut runs,
-            );
+            background_runs(&frame, row, cols, base, selection, &mut runs);
             for run in &runs {
                 let rect = Bounds::new(
                     point(origin.x + cell_w * run.start as f32, y),
@@ -205,39 +343,8 @@ impl Element for TerminalElement {
             // glyph away from the grid and leaves a widening gap before the
             // cursor. Narrow runs stay batched, double-width cells are shaped
             // on their own so they start at their own column.
-            for segment in text_segments(&frame, row) {
-                let mut font = self.font.clone();
-                if segment.style.bold {
-                    font = font.bold();
-                }
-                if segment.style.italic {
-                    font = font.italic();
-                }
-                let color = to_hsla(segment.fg);
-                let underline_color = segment.style.underline_color.map_or(color, to_hsla);
-                let underline = segment.style.underline.then_some(UnderlineStyle {
-                    thickness: px(1.0),
-                    color: Some(underline_color),
-                    wavy: false,
-                });
-                let run = TextRun {
-                    len: segment.text.len(),
-                    font,
-                    color,
-                    background_color: None,
-                    underline,
-                    strikethrough: segment.style.strikeout.then_some(gpui::StrikethroughStyle {
-                        thickness: px(1.0),
-                        color: Some(color),
-                    }),
-                };
-                let line = window.text_system().shape_line(
-                    SharedString::from(segment.text),
-                    self.font_size,
-                    std::slice::from_ref(&run),
-                    None,
-                );
-                let _ = line.paint(
+            for segment in &cache.rows_cache[row].segments {
+                let _ = segment.line.paint(
                     point(origin.x + cell_w * segment.col as f32, y),
                     line_h,
                     window,
@@ -373,12 +480,13 @@ struct BackgroundRun {
 /// `base` is the colour the whole pane is already filled with, so a span in
 /// that colour is skipped: painting it again would blend the same pixels a
 /// second time, which on a software rasterizer costs as much as the first fill.
-/// Selection colour always differs from `base`, so a selection is unaffected.
+/// `None` means the pane base is a translucent surface: default-background
+/// cells stay clear and only explicit cell backgrounds are painted.
 fn background_runs(
     frame: &Frame,
     row: usize,
     cols: usize,
-    base: Rgb,
+    base: Option<Rgb>,
     selection: Option<Selection>,
     runs: &mut Vec<BackgroundRun>,
 ) {
@@ -387,16 +495,19 @@ fn background_runs(
         return;
     }
     let mut start = 0usize;
-    let mut color = palette_bg(frame, row, 0, selection).unwrap_or(base);
+    let mut color = palette_bg(frame, row, 0, selection).or(base);
     for col in 1..=cols {
         // Past the last column the row ends, which closes the final span.
         let next = if col < cols {
-            palette_bg(frame, row, col, selection).unwrap_or(base)
+            palette_bg(frame, row, col, selection).or(base)
         } else {
             base
         };
         if col == cols || next != color {
-            if color != base && start < col {
+            if let Some(color) = color
+                && Some(color) != base
+                && start < col
+            {
                 runs.push(BackgroundRun {
                     start,
                     end: col,
@@ -409,6 +520,8 @@ fn background_runs(
     }
 }
 
+/// The background a cell asks for. `None` means the default background, which
+/// the pane surface may cover; an explicit SGR background is always opaque.
 fn palette_bg(frame: &Frame, row: usize, col: usize, selection: Option<Selection>) -> Option<Rgb> {
     if selection.is_some_and(|selection| selection.contains(row, col)) {
         return Some(Rgb {
@@ -417,7 +530,9 @@ fn palette_bg(frame: &Frame, row: usize, col: usize, selection: Option<Selection
             b: 0x6b,
         });
     }
-    frame.cell(row, col).map(|cell| cell.bg)
+    frame
+        .cell(row, col)
+        .and_then(|cell| (!cell.bg_default).then_some(cell.bg))
 }
 
 fn to_hsla(color: Rgb) -> Hsla {
@@ -484,6 +599,29 @@ mod tests {
 
         let pane = Bounds::new(point(px(4.0), px(8.0)), size(px(800.0), px(480.0)));
         assert_eq!(grid_size(pane, px(8.0), px(16.0), px(0.0)), (100, 30));
+    }
+
+    /// The shape cache may reuse a row only while its cells are byte-identical.
+    /// A resize in flight can leave the frame shorter than the painted grid;
+    /// that must re-shape instead of reusing a stale line.
+    #[test]
+    fn a_row_is_reused_only_while_its_cells_are_unchanged() {
+        let mut frame = Frame::empty(4, 2);
+        frame.cells[0].ch = 'a';
+        let row = &frame.cells[0..4];
+
+        assert!(row_matches(row, Some(row)));
+        assert!(!row_matches(row, None));
+
+        let mut changed = row.to_vec();
+        changed[2].ch = 'b';
+        assert!(!row_matches(&changed, Some(row)), "a glyph change");
+        changed[2].ch = ' ';
+        changed[1].fg = Rgb { r: 1, g: 2, b: 3 };
+        assert!(!row_matches(&changed, Some(row)), "a colour change");
+        changed[1].fg = row[1].fg;
+        changed[3].style.bold = true;
+        assert!(!row_matches(&changed, Some(row)), "a style change");
     }
 
     /// P4-5: a theme metric change must recompute the grid. Padding is
@@ -571,11 +709,12 @@ mod tests {
         let mut frame = Frame::empty(6, 1);
         for cell in &mut frame.cells {
             cell.bg = base;
+            cell.bg_default = false;
         }
         frame.cells[2].bg = marker;
         frame.cells[3].bg = marker;
         let mut runs = Vec::new();
-        background_runs(&frame, 0, 6, base, None, &mut runs);
+        background_runs(&frame, 0, 6, Some(base), None, &mut runs);
         assert_eq!(
             runs,
             vec![BackgroundRun {
@@ -592,9 +731,10 @@ mod tests {
         let mut frame = Frame::empty(4, 2);
         for cell in &mut frame.cells {
             cell.bg = base;
+            cell.bg_default = false;
         }
         let mut runs = Vec::new();
-        background_runs(&frame, 0, 4, base, None, &mut runs);
+        background_runs(&frame, 0, 4, Some(base), None, &mut runs);
         assert!(runs.is_empty());
     }
 
@@ -609,7 +749,7 @@ mod tests {
             end: (0, 3),
         };
         let mut runs = Vec::new();
-        background_runs(&frame, 0, 5, base, Some(selection), &mut runs);
+        background_runs(&frame, 0, 5, Some(base), Some(selection), &mut runs);
         assert_eq!(runs.len(), 1);
         assert_eq!((runs[0].start, runs[0].end), (1, 4));
         assert_ne!(runs[0].color, base);
@@ -622,9 +762,10 @@ mod tests {
         let mut frame = Frame::empty(4, 1);
         for cell in &mut frame.cells {
             cell.bg = marker;
+            cell.bg_default = false;
         }
         let mut runs = Vec::new();
-        background_runs(&frame, 0, 4, base, None, &mut runs);
+        background_runs(&frame, 0, 4, Some(base), None, &mut runs);
         assert_eq!(
             runs,
             vec![BackgroundRun {
@@ -632,6 +773,37 @@ mod tests {
                 end: 4,
                 color: marker,
             }]
+        );
+    }
+
+    /// While frosted, a default-background cell must stay clear so the pane
+    /// surface shows; a cell that explicitly asks for the terminal background
+    /// is still opaque, so a program cannot accidentally punch a hole.
+    #[test]
+    fn a_frosted_pane_paints_only_explicit_cell_backgrounds() {
+        let background = Rgb { r: 1, g: 2, b: 3 };
+        let marker = Rgb { r: 9, g: 8, b: 7 };
+        let mut frame = Frame::empty(5, 1);
+        frame.cells[1].bg = background;
+        frame.cells[1].bg_default = false;
+        frame.cells[3].bg = marker;
+        frame.cells[3].bg_default = false;
+        let mut runs = Vec::new();
+        background_runs(&frame, 0, 5, None, None, &mut runs);
+        assert_eq!(
+            runs,
+            vec![
+                BackgroundRun {
+                    start: 1,
+                    end: 2,
+                    color: background,
+                },
+                BackgroundRun {
+                    start: 3,
+                    end: 4,
+                    color: marker,
+                },
+            ]
         );
     }
 }

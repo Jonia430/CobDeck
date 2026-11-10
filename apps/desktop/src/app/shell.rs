@@ -726,7 +726,7 @@ impl CobDeckApp {
                             .px_2()
                             .flex()
                             .items_center()
-                            .bg(rgba(self.theme.tab_active_bg))
+                            .bg(self.pane_header_bg(true, false))
                             .border_b_2()
                             .border_color(rgba(self.theme.border))
                             .child(
@@ -816,13 +816,7 @@ impl CobDeckApp {
             .flex()
             .items_center()
             .gap_2()
-            .bg(rgba(if is_drag_target {
-                self.theme.accent_bg
-            } else if active {
-                self.theme.tab_active_bg
-            } else {
-                self.theme.tab_inactive_bg
-            }))
+            .bg(self.pane_header_bg(active, is_drag_target))
             // The active pane gets a 2 px accent underline; the height is the
             // same in every state, so switching panes never nudges the header.
             .border_b_2()

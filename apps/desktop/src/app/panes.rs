@@ -5,7 +5,7 @@
 
 use super::*;
 
-use crate::fs_service::FilesService;
+use crate::fs_service::{FilesService, FilesServiceRef};
 
 impl CobDeckApp {
     pub(super) fn active_pane(&self) -> Option<&PaneRuntime> {
@@ -132,6 +132,18 @@ impl CobDeckApp {
     /// [`crate::fs_service::FilesService`].
     pub(super) fn files_service(&self) -> Option<FilesService> {
         self.files_service_for(self.active_remote())
+    }
+
+    /// Borrowed backend for render paths.
+    ///
+    /// `files_service()` owns (and therefore clones) a `RemoteFs`; the FILES
+    /// panel only needs the backend identity and the root display, so painting
+    /// it must not allocate a copy of the root and excludes list every frame.
+    pub(super) fn files_service_ref(&self) -> Option<FilesServiceRef<'_>> {
+        match self.active_remote_ref() {
+            Some(remote) => Some(FilesServiceRef::Remote(remote)),
+            None => self.fs.as_ref().map(FilesServiceRef::Local),
+        }
     }
 
     /// The backend for an already-open tab: its `remote` marker wins, because

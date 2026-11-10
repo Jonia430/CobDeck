@@ -1,7 +1,9 @@
 //! A terminal pane view: owns the session handle, consumes frames, and routes
 //! keyboard, wheel and clipboard events to the session actor.
 
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use cob_session::{SessionEvent, SessionHandle};
@@ -29,7 +31,7 @@ const SEARCH_MATCH_LIMIT: usize = 2000;
 /// Minimum spacing between scrollback rescans while output streams.
 const SEARCH_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-use crate::ui::terminal::{Selection, TerminalElement, grid_size, metrics};
+use crate::ui::terminal::{Selection, TerminalElement, TerminalPaintCache, grid_size, metrics};
 use crate::ui::text_field::TextField;
 
 /// Something the app shell paints from a session changed. The terminal view
@@ -80,6 +82,9 @@ pub struct TerminalStyle {
     /// Width of the scrollback thumb while hovered or dragged; the resting
     /// thumb stays 1px like Windows Terminal.
     pub scrollbar_width: f32,
+    /// The frosted pane surface, when the user asked for one. `None` keeps the
+    /// terminal on its opaque theme background.
+    pub frosted_panes: bool,
 }
 
 impl TerminalStyle {
@@ -97,6 +102,9 @@ impl TerminalStyle {
             font_size,
             padding: metrics.terminal_padding,
             scrollbar_width: metrics.scrollbar_width,
+            // The app turns this on when the settings ask for a frosted pane;
+            // a theme on its own never changes how the pane is composited.
+            frosted_panes: false,
         }
     }
 
@@ -121,6 +129,7 @@ impl TerminalStyle {
                 || self.font_size != old.font_size
                 || self.padding != old.padding
                 || self.scrollbar_width != old.scrollbar_width,
+            material: self.frosted_panes != old.frosted_panes,
         }
     }
 }
@@ -130,11 +139,13 @@ impl TerminalStyle {
 struct StyleChange {
     palette: bool,
     metrics: bool,
+    /// The frosted surface changed: repaint, but do not touch the session.
+    material: bool,
 }
 
 impl StyleChange {
     fn is_none(self) -> bool {
-        !self.palette && !self.metrics
+        !self.palette && !self.metrics && !self.material
     }
 }
 
@@ -192,6 +203,9 @@ pub struct TerminalView {
     /// Localized placeholder for the search box. The view cannot reach the
     /// app's language state, so its owner passes the string in.
     search_placeholder: SharedString,
+    /// Shape cache shared with the painted [`TerminalElement`]; it keeps the
+    /// per-row `ShapedLine`s so a repaint only re-shapes changed rows.
+    paint_cache: Rc<RefCell<TerminalPaintCache>>,
     /// Agent/status/title last reported to the shell. Only a change in this
     /// subset emits [`TerminalViewEvent::MetaChanged`].
     meta_key: Option<MetaKey>,
@@ -231,20 +245,23 @@ impl TerminalView {
         let wake = session.wake().clone();
         cx.spawn(async move |this, cx| {
             while wake.recv().await.is_ok() {
-                let frame = frames.take();
+                // A wake is sent per published frame, but the actor may also
+                // wake for a picture it decided was unchanged; there is
+                // nothing to repaint then.
+                let Some(frame) = frames.take() else {
+                    continue;
+                };
                 let result = this.update(cx, |this, cx| {
-                    if let Some(frame) = frame {
-                        this.frame = Some(frame);
-                        this.last_frame_at = std::time::Instant::now();
-                        // Output shifts scrollback line numbers; refresh an
-                        // open search so its matches and count stay honest.
-                        this.refresh_search_if_stale();
-                        // The menu is anchored to the live prompt; a program
-                        // that took over the screen or a scrollback view owns
-                        // the keys now.
-                        if this.completion.is_some() && !this.shell_input_allowed() {
-                            this.completion = None;
-                        }
+                    this.frame = Some(frame);
+                    this.last_frame_at = std::time::Instant::now();
+                    // Output shifts scrollback line numbers; refresh an
+                    // open search so its matches and count stay honest.
+                    this.refresh_search_if_stale();
+                    // The menu is anchored to the live prompt; a program
+                    // that took over the screen or a scrollback view owns
+                    // the keys now.
+                    if this.completion.is_some() && !this.shell_input_allowed() {
+                        this.completion = None;
                     }
                     cx.notify();
                 });
@@ -260,11 +277,18 @@ impl TerminalView {
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.events().recv().await {
                 let result = this.update(cx, |this, cx| {
-                    match event {
-                        SessionEvent::Exited { code } => this.exit = Some(code),
-                        SessionEvent::Error(message) => this.error = Some(message),
+                    let repaint = match event {
+                        SessionEvent::Exited { code } => {
+                            this.exit = Some(code);
+                            true
+                        }
+                        SessionEvent::Error(message) => {
+                            this.error = Some(message);
+                            true
+                        }
                         SessionEvent::Clipboard(text) => {
                             cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            false
                         }
                         // Metadata lives in the handle's mutex; the event only
                         // wakes the view so it repaints with the new snapshot.
@@ -275,11 +299,15 @@ impl TerminalView {
                             if this.meta_key.as_ref() != Some(&key) {
                                 this.meta_key = Some(key);
                                 cx.emit(TerminalViewEvent::MetaChanged);
+                                true
+                            } else {
+                                false
                             }
                         }
                         SessionEvent::Search => {
                             let snapshot = this.session.search_results();
                             this.apply_search_results(snapshot);
+                            true
                         }
                         SessionEvent::Bell => {
                             this.bell_until = Some(
@@ -301,9 +329,12 @@ impl TerminalView {
                                 });
                             })
                             .detach();
+                            true
                         }
+                    };
+                    if repaint {
+                        cx.notify();
                     }
-                    cx.notify();
                 });
                 if result.is_err() {
                     break;
@@ -337,6 +368,7 @@ impl TerminalView {
             ime_composing: false,
             search_field: None,
             search_placeholder: search_placeholder.into(),
+            paint_cache: Rc::new(RefCell::new(TerminalPaintCache::default())),
             meta_key,
             search_bounds: Arc::new(Mutex::new(None)),
             scrollbar_grab: None,
@@ -1770,6 +1802,8 @@ impl Render for TerminalView {
             padding,
             palette: palette.clone(),
             selection: self.selection,
+            frosted: self.style.frosted_panes,
+            cache: self.paint_cache.clone(),
         };
 
         // The history completion menu hangs below the shell's caret and flips
@@ -2722,6 +2756,7 @@ mod tests {
             font_size: 14.0,
             padding: 6.0,
             scrollbar_width: 8.0,
+            frosted_panes: false,
         }
     }
 
@@ -2752,6 +2787,14 @@ mod tests {
             assert!(change.metrics, "metric change must re-measure the grid");
             assert!(!change.palette, "metrics do not touch the actor palette");
         }
+
+        // The frosted surface is a paint-only change: no palette push and no
+        // resize, but the view must repaint.
+        let mut frosted = base.clone();
+        frosted.frosted_panes = true;
+        let change = frosted.change_from(&base);
+        assert!(change.material, "a frosted surface must repaint");
+        assert!(!change.palette && !change.metrics);
     }
 
     #[test]

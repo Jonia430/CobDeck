@@ -1,6 +1,6 @@
 # 主题系统设计与待办
 
-更新于 2026-11-09（P9 窗口材质完成：`[material]` + 毛玻璃开关，全部内置主题均已声明；Proof / Ink / Dusk 为纯数据内置主题；P6-3 滚动按产品决定不做，剩余仅人工验收）。目标：把**显示层**从**内核**里彻底剥离，让主题成为可外部编辑、可热加载的显示数据；让同类组件只有一份交互实现；改主题/改外观只改显示效果，不改终端/会话/行模型/文件/Git 的任何行为。
+更新于 2026-11-10（P9 窗口材质完成：`[material]` + 毛玻璃开关，全部内置主题均已声明；P10 增加独立的 **毛玻璃内容区** 开关，终端 pane 与文件编辑器以 `editor_bg` 内容平面色透出背景；Proof / Ink / Dusk 为纯数据内置主题；P6-3 滚动按产品决定不做，剩余仅人工验收）。目标：把**显示层**从**内核**里彻底剥离，让主题成为可外部编辑、可热加载的显示数据；让同类组件只有一份交互实现；改主题/改外观只改显示效果，不改终端/会话/行模型/文件/Git 的任何行为。
 
 相关：[ARCHITECTURE.md](ARCHITECTURE.md)（会话数据流与 `SetPalette` 契约）、[CODE-REVIEW-2026-11-01.md](CODE-REVIEW-2026-11-01.md)（P0-17 主题调色板到不了终端单元格的修复记录）。
 
@@ -209,7 +209,7 @@ window_alpha = 0.78            # 0.2–1.0；只影响 chrome，编辑器/终端
 ### 5.3 终端样式（P4）
 
 - 保持内核接口不变：**actor 只接收 `Palette`**（`Command::SetPalette`）。
-- 显示层新增 `TerminalStyle { palette, font_family, font_size, padding, scrollbar_width }`，由 `TerminalView::apply_style` 一次性应用：`palette` 变了才推给 `SessionHandle`，字体/字号/内缩/滚动条变了才让缓存失效并重测网格。光标色本来就在 `Palette` 里，所以“文字变色、光标还是旧色”的中间帧不存在。
+- 显示层新增 `TerminalStyle { palette, font_family, font_size, padding, scrollbar_width, frosted_panes }`，由 `TerminalView::apply_style` 一次性应用：`palette` 变了才推给 `SessionHandle`，字体/字号/内缩/滚动条变了才让缓存失效并重测网格；`frosted_panes` 只触发重绘（默认背景格透明），不推 palette、不重测网格。光标色本来就在 `Palette` 里，所以“文字变色、光标还是旧色”的中间帧不存在。
 - 优先级：`settings.font_size`（显式用户选择）> 主题 `font_size`（若将来加入）> 内置默认。现有设置页字号仍是唯一字号入口。
 - 主题的 `font_family` 由应用解析（要查 text system），`TerminalStyle` 只接收解析后的 family；未安装时的回退与提示只在设置页出现一次。
 
@@ -295,6 +295,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 - **Settings → General → 主题**：列表分“内置 / 用户”，卡片显示名称、明暗、主要 swatch；当前主题打勾；悬停可预览（P2 后快照可临时替换）。
 - **毛玻璃窗口**开关：默认开，对声明了 `[material]` 的主题生效（全部内置主题都声明；省略该段的用户主题保持实心）；关闭后所有主题强制实心（性能/可读性逃生口，尤其 Win10）。窗口外观由 `render` 里的 `sync_window_material` 按状态推送，切换不需要重启。
+- **毛玻璃内容区**开关：默认关，只在 **毛玻璃窗口** 生效时有效。终端 pane 的 well 与文件编辑器面板都用 `editor_bg` + `max(window_alpha, Material::MIN_PANE_ALPHA)` 画同一层内容平面；终端默认背景格透明，显式 SGR 背景与全屏 TUI 底色保持不透明；全屏编辑器覆盖实时内容、GPUI 无法模糊应用内背景，因此保持不透明。
 - 设置页只保留一个入口：
   - **Open themes folder**：用系统文件管理器打开 `<state dir>/themes/`（无目录则先创建）。Windows 上在独立 OLE 线程里调用 `ShellExecuteExW`，绝不在 GPUI UI 线程同步调用——该调用会抽取调用线程的消息队列，在 UI 线程上会重入事件循环并撞上 “RefCell already borrowed” 崩溃（2026-11-09 修复）。
 - 错误展示：设置页主题区顶部 banner，列出“文件名: 行: 原因”，最多 5 条 + “还有 N 条”。
@@ -419,10 +420,18 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] 内置示例 **Dusk**（`crates/cob-theme/themes/dusk.toml`，`window_alpha = 0.68`）：不需要先装用户主题，Settings → Theme → Dusk 就能验证开关。同日补：其余 11 个内置主题也都声明了 `[material]`（深色 0.74–0.80、浅色 0.86–0.88），单测 `every_builtin_theme_supports_the_frosted_window` 防止再次漏掉。
 - [x] `AppSettings.window_material`（默认开）+ Settings → General 主题区的 **毛玻璃窗口** 开关；关闭后所有主题强制实心。
 - [x] Windows 走 GPUI 的 `WindowBackgroundAppearance::Blurred`（内部 `ACCENT_ENABLE_ACRYLICBLURBEHIND`），macOS 走 `NSVisualEffectView`；窗口外观只在 `render` 的 `sync_window_material` 里按状态推送，切换不重启。
-- [x] 只有 chrome（titlebar / sidebar / dock / rail / statusbar / 工作区 tab 条）半透明；终端和编辑器保持不透明，正文对比度不依赖壁纸。根视图在材质启用时透明，材质关闭时仍是不透明 `bg`。
+- [x] 只有 chrome（titlebar / sidebar / dock / rail / statusbar / 工作区 tab 条）默认半透明；终端默认保持不透明，**毛玻璃内容区** 开启时 pane well 与文件编辑器面板以内容平面色透出背景（终端显式背景格仍不透明，全屏编辑器保持不透明）。根视图在材质启用时透明，材质关闭时仍是不透明 `bg`。
 - [x] 真实窗口验证（2026-11-09，120 DPI，Win11）：开 `window_alpha = 0.72` 时侧栏/dock 能透出桌面，关掉开关后恢复实心；截图 `target/glass-window.png` / `target/glass-off.png`（仅本地）。
 - [ ] Win10 自动关闭：`ACCENT_ENABLE_ACRYLICBLURBEHIND` 在 1803–21H2 掉帧明显，目前靠用户关开关，尚未按 build 号自动关。
 - [ ] 应用内浮层的 backdrop blur：GPUI 只能模糊窗口后面的桌面，命令面板仍是 95% 面板 + 顶部高光（`ui/material.rs`）。`design/glide/glass.html` 里“面板后面内容虚化”是 Chromium 能力，不是应用行为。
+
+### P10 内容区材质（2026-11-10）
+
+- [x] `AppSettings.frosted_panes`（默认关）+ Settings → General 的 **毛玻璃内容区** 开关；只在 `window_material` 开、当前主题声明 `[material]`、平台支持时生效。切换时通过 `TerminalStyle` 重推所有 pane（含 stash 的 workspace），不重建会话。
+- [x] pane well 与文件编辑器面板共用 `editor_bg`（`mix(bg, panel, 0.75)`）半透明内容平面，alpha 取 `max(window_alpha, Material::MIN_PANE_ALPHA = 0.86)`；pane header 只叠加低 alpha 状态色，避免第二层玻璃叠加成实心；全屏编辑器覆盖实时内容且 GPUI 无法模糊应用内背景，保持不透明（玻璃开启时用不透明 `editor_bg` 匹配色，不跳色）。
+- [x] `FrameCell.bg_default` 标记默认背景格：毛玻璃内容区下默认格透明，显式 SGR 背景（含 INVERSE）与全屏 TUI 底色仍不透明；`Frame::shows_same_picture` 仍比较整个 `cells`，不会漏掉这一位。
+- [x] 单测：`default_background_cells_are_marked`、`a_frosted_pane_keeps_more_body_than_the_chrome`、`a_frosted_pane_paints_only_explicit_cell_backgrounds`、`frosted_panes_round_trips`。
+- [ ] 真实窗口目检：亮/暗壁纸下的终端与编辑器文字对比度、Markdown 预览、并排 diff、全屏 TUI（vim/htop）、选中与光标；Win10 Acrylic 掉帧仍靠用户关闭开关。
 
 ## 8. 风险与对策
 

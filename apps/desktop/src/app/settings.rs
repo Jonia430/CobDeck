@@ -41,11 +41,13 @@ const SSH_IDLE_TIMEOUT_PRESETS: [u64; 5] = [0, 30 * 60, 60 * 60, 4 * 60 * 60, 24
 impl CobDeckApp {
     /// The terminal style the current theme and settings ask for.
     pub(super) fn terminal_style(&self) -> TerminalStyle {
-        TerminalStyle::from_theme(
+        let mut style = TerminalStyle::from_theme(
             &self.theme,
             self.terminal_font.clone(),
             self.settings.font_size,
-        )
+        );
+        style.frosted_panes = self.pane_surface().is_some();
+        style
     }
 
     pub(super) fn apply_font_size(&mut self, cx: &mut Context<Self>) {
@@ -102,6 +104,12 @@ impl CobDeckApp {
     }
 
     pub(super) fn remember_window_size(&mut self, window: &Window) {
+        // Sample the platform at a readable rate instead of once per rendered
+        // frame; a resize drag still persists within ~700 ms of settling.
+        if self.last_window_size_check.elapsed() < Duration::from_millis(700) {
+            return;
+        }
+        self.last_window_size_check = Instant::now();
         if window.is_maximized() {
             return;
         }
@@ -331,6 +339,13 @@ impl CobDeckApp {
                 // The appearance itself is pushed from `render`; this only
                 // records the user's choice.
                 self.settings.window_material = !self.settings.window_material;
+                // Panes are only frosted while the window material is on, so a
+                // change here can add or remove their translucent surface.
+                self.apply_terminal_style(cx);
+            }
+            SettingsToggle::FrostedPanes => {
+                self.settings.frosted_panes = !self.settings.frosted_panes;
+                self.apply_terminal_style(cx);
             }
         }
         self.save_settings();
@@ -758,6 +773,23 @@ impl CobDeckApp {
                                             .child(self.tr(
                                                 "The chrome tints over the system backdrop when the theme declares [material] (all built-in themes do). Off keeps every theme solid.",
                                                 "主题声明 [material] 时，窗口外壳会透出系统背景（所有内置主题都已声明）；关闭后所有主题保持实心。",
+                                            )),
+                                    )
+                                    .child(self.settings_toggle_row(
+                                        "frosted-panes",
+                                        self.tr("Frosted content", "毛玻璃内容区"),
+                                        self.settings.frosted_panes,
+                                        SettingsToggle::FrostedPanes,
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .whitespace_normal()
+                                            .text_xs()
+                                            .text_color(rgba(self.theme.faint))
+                                            .child(self.tr(
+                                                "Terminal panes and the file editor share the chrome tint at a higher opacity; the fullscreen editor stays opaque. Requires Frosted window.",
+                                                "终端窗格与文件编辑器使用与外壳相同的玻璃色、但不透明度更高；全屏编辑器保持不透明。需先开启毛玻璃窗口。",
                                             )),
                                     ),
                             )

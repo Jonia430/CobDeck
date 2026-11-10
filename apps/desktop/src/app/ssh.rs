@@ -393,6 +393,15 @@ impl CobDeckApp {
             // Only clear a badge this probe published; a typed command or the
             // screen manifest may own the current agent.
             let mut announced: Option<String> = None;
+            // Consecutive "no agent on the host" probes. A pane that has been
+            // idle for a minute does not need a remote `ps` every two seconds;
+            // any agent appearance resets the backoff.
+            let mut idle_probes = 0u32;
+            let base_interval = if crate::gpu::is_software() {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(2)
+            };
             loop {
                 // Check ownership before probing: an `Unavailable` result does
                 // not upgrade the weak handle, and without this check the task
@@ -423,6 +432,7 @@ impl CobDeckApp {
                         // update, and this corrects a line editor that saw an
                         // agent name typed into the running agent's prompt.
                         announced = Some(found.agent.id.clone());
+                        idle_probes = 0;
                         handle.set_agent_from_process(Some(found.agent));
                     }
                     ProcessProbe::Snapshot(None) => {
@@ -430,6 +440,7 @@ impl CobDeckApp {
                         // expire a typed command that never started. A
                         // confirmed agent clears immediately.
                         announced = None;
+                        idle_probes = idle_probes.saturating_add(1);
                         let Some(handle) = weak.upgrade() else {
                             break;
                         };
@@ -440,7 +451,12 @@ impl CobDeckApp {
                     // current badge and wait for the next probe.
                     ProcessProbe::Unavailable => {}
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                let interval = if idle_probes >= 30 {
+                    Duration::from_secs(15)
+                } else {
+                    base_interval
+                };
+                tokio::time::sleep(interval).await;
             }
         });
     }

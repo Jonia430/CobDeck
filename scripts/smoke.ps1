@@ -4,6 +4,7 @@
 #   .\scripts\smoke.ps1 -Scenario smoke     # quick functional pass on a small repo
 #   .\scripts\smoke.ps1 -NoBuild            # reuse target\release\cobdeck.exe
 #   .\scripts\smoke.ps1 -Phases tree,search # only some benchmark phases
+#   .\scripts\smoke.ps1 -Phases preview,bigfile # large Markdown preview / 5 MiB editor
 #
 # The script launches the release binary with an isolated state directory
 # (`COBDECK_STATE_DIR`), drives it through scripts\ui.ps1, screenshots each
@@ -22,7 +23,7 @@ param(
     [string]$Scenario = 'bench',
     [switch]$NoBuild,
     [switch]$KeepState,
-    [string[]]$Phases = @('tree', 'git', 'search', 'diff'),
+    [string[]]$Phases = @('tree', 'git', 'search', 'diff', 'preview', 'bigfile'),
     [int]$ScrollTicks = 300,
     [int]$WheelIntervalMs = 60,
     [int]$SettleMs = 2500,
@@ -106,6 +107,25 @@ function New-WorkspaceState([string]$dir, [string]$workspaceRoot) {
         }
     }
     Write-Utf8 (Join-Path $dir 'settings.json') ($settings | ConvertTo-Json -Depth 6 -Compress)
+}
+
+function New-EditorState([string]$dir, [string]$workspaceRoot, [string]$relativePath, [int]$cursor) {
+    New-WorkspaceState $dir $workspaceRoot
+    $editorState = @{
+        version    = 1
+        workspaces = @{
+            w1 = @{
+                open   = @(@{
+                    path    = $relativePath
+                    remote  = $false
+                    cursor  = $cursor
+                    preview = $false
+                })
+                active = 0
+            }
+        }
+    }
+    Write-Utf8 (Join-Path $dir 'workspace-state.json') ($editorState | ConvertTo-Json -Depth 8 -Compress)
 }
 
 function Invoke-Ui([hashtable]$Arguments) {
@@ -269,9 +289,18 @@ function Scroll-Point($rect, [double]$logicalX, [double]$logicalY) {
         IntervalMs = $WheelIntervalMs; WaitMs = 300 } | Out-Null
 }
 
-function Invoke-BenchPhase([string]$name, [string]$workspaceRoot, [scriptblock]$steps) {
+function Invoke-BenchPhase(
+    [string]$name,
+    [string]$workspaceRoot,
+    [scriptblock]$steps,
+    [scriptblock]$Prepare = $null
+) {
     $stateDir = Join-Path $work "state-$name"
-    New-WorkspaceState $stateDir $workspaceRoot
+    if ($Prepare) {
+        & $Prepare $stateDir $workspaceRoot
+    } else {
+        New-WorkspaceState $stateDir $workspaceRoot
+    }
     Write-Host "== phase $name =="
     $process = $null
     try {
@@ -357,6 +386,50 @@ if ($Scenario -eq 'bench') {
             Save-Shot $rect.ProcessId 'bench-diff-open' | Out-Null
             Scroll-Point $rect (Editor-CenterX $g) ($g.LogicalHeight * 0.55)
             Save-Shot $rect.ProcessId 'bench-diff-after' | Out-Null
+        }
+    }
+
+    # Editor scenarios: a 475 KB Markdown preview (virtualized by block) and
+    # the 5 MiB editor buffer with the caret at the end (the O(1) line-index /
+    # dirty-flag paths). Fixtures are generated once and reused by both
+    # phases; see docs/PERF-VERIFY.md.
+    if (($Phases -contains 'preview') -or ($Phases -contains 'bigfile')) {
+        $editorRoot = Join-Path $work 'editor-fixture'
+        & (Join-Path $PSScriptRoot 'perf-fixture.ps1') -Out $editorRoot | Out-Null
+    }
+
+    if ($Phases -contains 'preview') {
+        Invoke-BenchPhase 'preview' $editorRoot {
+            param($rect)
+            $g = $rect.Geometry
+            # Focus the editor tab, then toggle the rendered preview with the
+            # global chord. The editor panel is right-anchored and its width
+            # comes from the settings the script writes.
+            $editorLeft = $g.LogicalWidth - (
+                $RAIL_WIDTH + $SPLITTER + $DOCK_PANEL + $SPLITTER + $EDITOR_PANEL
+            )
+            Click-Point $rect ($editorLeft + 60) ($TITLEBAR + 22) 500 | Out-Null
+            Invoke-Ui @{ Action = 'key'; ProcessId = $rect.ProcessId; Keys = '^+v'; WaitMs = 1500 } | Out-Null
+            Save-Shot $rect.ProcessId 'bench-preview-top' | Out-Null
+            Scroll-Point $rect (Editor-CenterX $g) ($g.LogicalHeight * 0.55)
+            Save-Shot $rect.ProcessId 'bench-preview-scrolled' | Out-Null
+        } {
+            param($stateDir, $workspaceRoot)
+            New-EditorState $stateDir $workspaceRoot 'preview-370k.md' 0
+        }
+    }
+
+    if ($Phases -contains 'bigfile') {
+        Invoke-BenchPhase 'bigfile' $editorRoot {
+            param($rect)
+            $g = $rect.Geometry
+            Save-Shot $rect.ProcessId 'bench-bigfile-top' | Out-Null
+            Scroll-Point $rect (Editor-CenterX $g) ($g.LogicalHeight * 0.55)
+            Save-Shot $rect.ProcessId 'bench-bigfile-scrolled' | Out-Null
+        } {
+            param($stateDir, $workspaceRoot)
+            $length = (Get-Item (Join-Path $workspaceRoot 'big-5mb.txt')).Length
+            New-EditorState $stateDir $workspaceRoot 'big-5mb.txt' ([int]$length)
         }
     }
 } else {

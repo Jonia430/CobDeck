@@ -261,8 +261,9 @@ pub struct ThemeData {
 /// Window material: how much of the chrome is tinted over the system backdrop
 /// (Windows Acrylic, macOS vibrancy) instead of a solid plane.
 ///
-/// Only the chrome uses this; the terminal and editor keep their own opaque
-/// backgrounds, so text contrast never depends on the wallpaper.
+/// The chrome uses this directly. A terminal pane can follow it through the
+/// app's Frosted panes setting, but never below [`Material::MIN_PANE_ALPHA`];
+/// the editor always keeps its opaque background.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Material {
     /// Opacity of the chrome planes (titlebar, sidebar, dock, rail, status bar).
@@ -275,6 +276,9 @@ impl Material {
     /// The schema floor; below this the chrome stops being readable over a
     /// bright wallpaper.
     pub const MIN_WINDOW_ALPHA: f32 = 0.2;
+    /// A pane surface carries terminal text directly, so it needs more body
+    /// than the chrome even when the theme asks for a very transparent window.
+    pub const MIN_PANE_ALPHA: f32 = 0.86;
 }
 
 impl ThemeData {

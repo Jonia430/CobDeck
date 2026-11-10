@@ -6,6 +6,7 @@
 use super::*;
 
 use crate::fs_service::{FilesService, FsReply, ServiceFile};
+use gpui::{ListOffset, list};
 
 mod diff;
 mod find;
@@ -771,7 +772,10 @@ impl CobDeckApp {
         file.preview = !file.preview;
         let previewing = file.preview;
         if previewing {
-            self.preview_scroll.scroll_to_item(0);
+            self.preview_list.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.0),
+            });
         } else {
             self.markdown_cache.clear();
             self.focus_editor_pending = true;
@@ -808,26 +812,81 @@ impl CobDeckApp {
         }
     }
 
-    pub(super) fn render_markdown_preview(&self, file: &OpenFile, width: f32) -> AnyElement {
-        // The parse is cached per (tab, version, length) and already holds the
-        // inline emphasis, link targets and code tokens, so a frame only builds
-        // elements; it still rebuilds them because every frame paints a fresh
-        // tree.
-        let body = match self
-            .markdown_cache
-            .blocks(file.id, file.version, &file.text)
-        {
-            Some(blocks) => markdown::render_blocks(&self.theme, &blocks, width),
-            None => markdown::render_too_large(&self.theme),
+    /// The Markdown preview as a virtualized list: one item per top-level
+    /// block, so only the blocks around the viewport are turned into elements.
+    /// The parse (and every block's inline spans and link targets) is already
+    /// cached, so scrolling a 512 KB document no longer rebuilds ~15k elements
+    /// per frame.
+    pub(super) fn render_markdown_preview(&self, file: &OpenFile) -> AnyElement {
+        let Some((blocks, offsets)) =
+            self.markdown_cache
+                .render_data(file.id, file.version, &file.text)
+        else {
+            return markdown::render_too_large(&self.theme);
         };
-        div()
-            .id("markdown-preview")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_scroll()
-            .track_scroll(&self.preview_scroll)
-            .child(body)
-            .into_any_element()
+        if blocks.is_empty() {
+            return div()
+                .p_4()
+                .text_sm()
+                .text_color(rgba(self.theme.muted))
+                .child("Nothing to preview")
+                .into_any_element();
+        }
+        self.sync_preview_list(file, &blocks);
+
+        let items = blocks.clone();
+        let theme = self.theme.clone();
+        let count = items.len();
+        list(self.preview_list.clone(), move |index, _window, _cx| {
+            // Item padding replaces the old column's `p_4` + `gap_3`: a list
+            // item is measured on its own, so the spacing has to be part of it.
+            div()
+                .w_full()
+                .px(px(markdown::PREVIEW_PADDING))
+                .pt(px(if index == 0 {
+                    markdown::PREVIEW_PADDING
+                } else {
+                    0.0
+                }))
+                .pb(px(if index + 1 == count {
+                    markdown::PREVIEW_PADDING
+                } else {
+                    markdown::PREVIEW_GAP
+                }))
+                .text_sm()
+                .text_color(rgba(theme.text))
+                .child(markdown::render_block(
+                    &theme,
+                    &items[index],
+                    offsets[index],
+                ))
+                .into_any_element()
+        })
+        .flex_1()
+        .w_full()
+        .min_h(px(0.0))
+        .into_any_element()
+    }
+
+    /// Keep the preview list's item range and measured heights in sync with
+    /// the parsed document. The viewport stays on the same block across an
+    /// edit: `splice` rewinds a full-range replacement to the first item, so
+    /// the previous logical offset is restored afterwards.
+    fn sync_preview_list(&self, file: &OpenFile, blocks: &[markdown::Block]) {
+        let key = (file.id, file.version, blocks.len());
+        if self.preview_list_key.get() == Some(key) {
+            return;
+        }
+        let top = self.preview_list.logical_scroll_top();
+        let previous = self.preview_list_len.get();
+        if previous == 0 {
+            self.preview_list.reset(blocks.len());
+        } else {
+            self.preview_list.splice(0..previous, blocks.len());
+            self.preview_list.scroll_to(top);
+        }
+        self.preview_list_len.set(blocks.len());
+        self.preview_list_key.set(Some(key));
     }
 
     /// Focus the text area and move the caret to the character under the
@@ -1491,10 +1550,19 @@ impl CobDeckApp {
 
     pub(super) fn render_editor_fullscreen(
         &self,
-        width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // A fullscreen editor covers the live panes, and GPUI can only blur
+        // the desktop behind the window, not the app content. It therefore
+        // stays opaque even when the pane/editor surface is frosted; matching
+        // the content-plane colour keeps the switch from looking like a jump
+        // to a different theme.
+        let fullscreen_bg = if self.pane_surface().is_some() {
+            rgba(self.theme.editor_bg)
+        } else {
+            rgba(self.theme.bg)
+        };
         div()
             .id("editor-fullscreen-panel")
             .absolute()
@@ -1505,7 +1573,7 @@ impl CobDeckApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(rgba(self.theme.bg))
+            .bg(fullscreen_bg)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event, window, _cx| {
@@ -1513,7 +1581,7 @@ impl CobDeckApp {
                     this.focus_editor_pending = false;
                 }),
             )
-            .child(self.render_editor(width, window, cx))
+            .child(self.render_editor(window, cx))
             .into_any_element()
     }
 
@@ -1544,7 +1612,7 @@ impl CobDeckApp {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .bg(rgba(self.theme.editor_bg))
+                    .bg(self.glass_surface_bg(self.theme.editor_bg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _event, window, _cx| {
@@ -1552,7 +1620,7 @@ impl CobDeckApp {
                             this.focus_editor_pending = false;
                         }),
                     )
-                    .child(self.render_editor(width, window, cx)),
+                    .child(self.render_editor(window, cx)),
             )
             .child(
                 // The grab area extends into the editor panel, away from the
@@ -1607,12 +1675,7 @@ impl CobDeckApp {
             .into_any_element()
     }
 
-    pub(super) fn render_editor(
-        &self,
-        width: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn render_editor(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // Borrow, never clone: an `OpenFile` owns the buffer and up to 100
         // undo snapshots of it, so cloning one per frame copies the whole
         // editing history.
@@ -1942,7 +2005,7 @@ impl CobDeckApp {
                     .into_any_element()
             }
         } else if file.preview {
-            self.render_markdown_preview(file, width)
+            self.render_markdown_preview(file)
         } else {
             let lines = self.editor_line_index(file);
             let line_count = lines.len();

@@ -212,7 +212,7 @@ impl CobDeckApp {
     pub(super) fn clear_file_search(&mut self, cx: &mut Context<Self>) {
         self.file_search.generation += 1;
         self.file_search.query.clear();
-        self.file_search.signature.clear();
+        self.file_search.signature = None;
         self.file_search.results.clear();
         self.file_search.view_revision += 1;
         self.file_search.index = 0;
@@ -227,30 +227,58 @@ impl CobDeckApp {
     }
 
     pub(super) fn sync_file_search(&mut self, cx: &mut Context<Self>) {
+        // The SEARCH panel is the only writer of these inputs. While another
+        // dock tab is active nothing can change, and this runs in the render
+        // prologue of every frame; skip the reads and the comparison entirely.
+        if !(self.show_dock && self.dock_tab == DockTab::Search) {
+            return;
+        }
         let context = self.file_search_context();
         if context != self.file_search.context {
             self.file_search.context = context;
             self.clear_file_search(cx);
             return;
         }
-        let query = self.file_search.input.read(cx).value().trim().to_string();
-        let include = self.file_search.include.read(cx).value().trim().to_string();
-        let exclude = self.file_search.exclude.read(cx).value().trim().to_string();
-        let signature = format!(
-            "{query}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{include}\u{0}{exclude}",
-            self.file_search.case_sensitive,
-            self.file_search.whole_word,
-            self.file_search.regex,
-            self.file_search.preserve_case,
-            self.file_search.smart_case,
-            self.file_search.multiline,
-            self.file_search.context_lines,
-            self.file_search.max_results,
-        );
-        if signature == self.file_search.signature {
-            return;
-        }
-        self.file_search.signature = signature;
+        let options = FileSearchOptionsKey {
+            case_sensitive: self.file_search.case_sensitive,
+            whole_word: self.file_search.whole_word,
+            regex: self.file_search.regex,
+            preserve_case: self.file_search.preserve_case,
+            smart_case: self.file_search.smart_case,
+            multiline: self.file_search.multiline,
+            context_lines: self.file_search.context_lines,
+            max_results: self.file_search.max_results,
+        };
+        let (query, include, exclude) = {
+            let input = self.file_search.input.read(cx);
+            let include_field = self.file_search.include.read(cx);
+            let exclude_field = self.file_search.exclude.read(cx);
+            let query = input.value().trim();
+            let include = include_field.value().trim();
+            let exclude = exclude_field.value().trim();
+            // `is_some_and` on the last signature keeps this allocation-free;
+            // the owned strings below are only built when it changed.
+            if self
+                .file_search
+                .signature
+                .as_ref()
+                .is_some_and(|signature| {
+                    signature.query == query
+                        && signature.include == include
+                        && signature.exclude == exclude
+                        && signature.options == options
+                })
+            {
+                return;
+            }
+            (query.to_string(), include.to_string(), exclude.to_string())
+        };
+        self.file_search.signature = Some(FileSearchSignature {
+            query: query.clone(),
+            include,
+            exclude,
+            options,
+        });
         self.file_search.query = query.clone();
         self.file_search.index = 0;
         self.file_search.results.clear();
@@ -285,7 +313,7 @@ impl CobDeckApp {
     }
 
     pub(super) fn rerun_file_search(&mut self, cx: &mut Context<Self>) {
-        self.file_search.signature.clear();
+        self.file_search.signature = None;
         self.sync_file_search(cx);
         cx.notify();
     }

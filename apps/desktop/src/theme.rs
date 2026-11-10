@@ -84,6 +84,14 @@ impl ThemeSnapshot {
             .map(|material| (material.window_alpha.clamp(0.0, 1.0) * 255.0).round() as u8)
     }
 
+    /// The opacity a frosted terminal pane uses: the theme's chrome alpha,
+    /// raised to [`Material::MIN_PANE_ALPHA`] because text sits directly on it.
+    pub fn pane_alpha(&self) -> Option<u8> {
+        self.window_alpha().map(|alpha| {
+            alpha.max((Material::MIN_PANE_ALPHA.clamp(0.0, 1.0) * 255.0).round() as u8)
+        })
+    }
+
     /// A shadow colour derived from the theme background, so an elevation can
     /// never be a hard-coded black that vanishes on a light theme.
     pub fn shadow(&self, alpha: u8) -> Rgba {
@@ -334,6 +342,32 @@ mod tests {
         assert!(errors.is_empty());
         assert!(warnings.is_empty());
         assert_eq!(super::directory(), None);
+    }
+
+    /// A terminal pane sits directly under its text, so it must never be as
+    /// transparent as the chrome even when the theme asks for a light veil.
+    #[test]
+    fn a_frosted_pane_keeps_more_body_than_the_chrome() {
+        let data = cob_theme::builtin_data(cob_theme::Theme::CobDeck).expect("built-in theme");
+        let theme = super::ThemeSnapshot::new(data);
+        let chrome = theme.window_alpha().expect("CobDeck declares [material]");
+        let pane = theme
+            .pane_alpha()
+            .expect("a material theme has a pane alpha");
+        assert!(
+            pane > chrome,
+            "pane {pane} must be more opaque than chrome {chrome}"
+        );
+        let floor = (cob_theme::Material::MIN_PANE_ALPHA * 255.0).round() as u8;
+        assert!(pane >= floor);
+    }
+
+    #[test]
+    fn a_theme_without_a_material_has_no_pane_alpha() {
+        let mut data = cob_theme::builtin_data(cob_theme::Theme::CobDeck).expect("built-in theme");
+        data.material = None;
+        let theme = super::ThemeSnapshot::new(data);
+        assert_eq!(theme.pane_alpha(), None);
     }
 
     /// The directory fingerprint is what "open Settings → reload changed
