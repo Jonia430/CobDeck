@@ -125,6 +125,15 @@ powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1
 - [ ] 单字符查询也应有结果（去抖不应吞掉最后一次输入）。
 - [ ] 命令面板的文件搜索行为不变（它还没接去抖）。
 
+### 文件 watcher 收敛（P1-04）
+
+关联提交：watcher 批次去重 + 忽略树提前丢弃（见"已验证"表补记）
+
+- [ ] 工作区里跑一次 `cargo build`（或 `git checkout` 切分支）：编辑器里打开的文件不应被无谓重读，FILES/GIT 更新正常，界面不卡。
+- [ ] 打开一个文件后在外部修改它：编辑器仍弹出外部变更提示（忽略路径的提前丢弃不能误伤真实文件）。
+- [ ] 在 `target/` 或 `node_modules/` 里制造大量写入：不应触发任何编辑器重读或 FILES 刷新。
+- [ ] `git checkout` 后 GIT 面板仍自动刷新（`.git` 事件仍置 `git_relevant`）。
+
 ---
 
 ## 已验证

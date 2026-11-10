@@ -523,6 +523,10 @@ impl CobDeckApp {
                 if paths.is_empty() {
                     continue;
                 }
+                // A checkout or an install touches many files; one event per
+                // path is enough for the UI and keeps the batch small.
+                paths.sort_unstable();
+                paths.dedup();
                 if tx.send_blocking(paths).is_err() {
                     return;
                 }
@@ -556,13 +560,16 @@ impl CobDeckApp {
                 git_relevant = true;
                 continue;
             }
-            relatives.push(relative.clone());
+            // Ignored trees (`target/`, `node_modules/`, `.git/`) are checked
+            // before the editor list: a build storm would otherwise push every
+            // object file into the per-editor external-change scan.
             if watch_path_ignored(&relative) {
                 if relative == ".git" || relative.starts_with(".git/") {
                     git_relevant = true;
                 }
                 continue;
             }
+            relatives.push(relative.clone());
             git_relevant = true;
             match relative.rsplit_once('/') {
                 Some((parent, _)) if !parent.is_empty() => {

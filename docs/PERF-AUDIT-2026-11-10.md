@@ -239,6 +239,8 @@ match service.write_file_encoded(&path, &text, encoding, eol, expected, force) {
 
 **修法**：在 watcher 线程内收敛——按"顶层目录 + 扩展名"去重，忽略前缀入队前丢弃，`paths` 加上限（超限置 `refresh_root` 哨兵退化为整树刷新）；编辑器的 `stat`/`read` 搬到 `worker` 按 etag 应用。
 
+**已落地（部分，2026-11-10）**：批次在 watcher 线程内按路径去重（`sort_unstable` + `dedup`，一次 checkout 每个路径只送一次）；忽略树（`target/`、`node_modules/`、`.git/`）在进入编辑器外部变更扫描**之前**就被丢弃（`.git` 仍置 `git_relevant`），编译风暴不再把每个目标文件灌进 O(编辑器 × 路径) 的比较。**仍未做**：路径数上限 + 溢出哨兵（超大突发仍会整批送到 UI），以及把编辑器的 `stat`/`read` 搬到 worker。人工验证见 `docs/PERF-VERIFY.md`。
+
 ### P1-05 不可见 pane 与 stash 的工作区仍按 33 ms 造整帧
 
 **位置**：`apps/desktop/src/app/panes.rs:325`（**唯一**设置点）、`app/remote.rs:544`、`app/workspaces.rs:339`；`crates/cob-term/src/terminal.rs:296-302`
