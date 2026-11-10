@@ -2168,11 +2168,10 @@ impl CobDeckApp {
         let nested_row_id = format!("{row_id}-nested");
         let badge_id = format!("{row_id}-badge");
         let badge_element: Option<AnyElement> = badge.as_ref().map(|badge| {
-            let lines: Vec<String> = badge
-                .tooltip
-                .as_ref()
-                .map(|text| text.lines().map(str::to_string).collect())
-                .unwrap_or_default();
+            // The tooltip text is split only when the tooltip is actually
+            // built (on hover); doing it here cost one `String` per line of
+            // every visible badge row on every frame.
+            let tooltip_text = badge.tooltip.clone();
             // The row model carries a tone, not a colour: resolve it here so a
             // theme switch repaints the cached rows as-is.
             let mut color = self.theme.tone(badge.tone);
@@ -2187,13 +2186,18 @@ impl CobDeckApp {
                 .text_xs()
                 .text_color(rgba(color))
                 .child(badge.label.clone());
-            if lines.is_empty() {
+            if tooltip_text.as_deref().is_none_or(str::is_empty) {
                 element.into_any_element()
             } else {
                 let tooltip_theme = self.theme.clone();
                 element
                     .tooltip(move |_window, cx| {
-                        let lines = lines.clone();
+                        let lines: Vec<String> = tooltip_text
+                            .as_deref()
+                            .unwrap_or_default()
+                            .lines()
+                            .map(str::to_string)
+                            .collect();
                         cx.new(|_| TextTooltip::new(tooltip_theme.clone(), lines))
                             .into()
                     })
