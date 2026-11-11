@@ -584,16 +584,34 @@ impl TerminalView {
     }
 
     /// The line the shell currently has, or `None` when it cannot be known.
+    /// Text adopted from the grid counts here: the suggestion list wants the
+    /// newest text, and adopting it never makes it authoritative.
     fn current_line(&mut self) -> Option<String> {
-        if let Some(line) = self.input.known() {
+        if let Some(line) = self.input.text_at_end() {
             return Some(line.to_string());
         }
         if !self.cursor_at_line_end() {
             return None;
         }
         let line = self.frame_input_line()?;
-        self.input.set(&line);
+        self.input.adopt(&line);
         Some(line)
+    }
+
+    /// The line the shell really has, for the two places that must not be
+    /// wrong: the prefix Tab replaces and the command Enter records. The mirror
+    /// wins when it replayed every edit; after a forwarded key (shell
+    /// completion, history recall, inline prediction) the grid is the
+    /// authority, because the text adopted for the suggestion list can still be
+    /// the line from before that key was echoed.
+    fn confirmed_line(&mut self) -> Option<String> {
+        if let Some(line) = self.input.known() {
+            return Some(line.to_string());
+        }
+        if !self.cursor_at_line_end() {
+            return None;
+        }
+        self.frame_input_line()
     }
 
     /// Show or refresh the suggestion list for the line as it is now.
@@ -636,7 +654,7 @@ impl TerminalView {
             ));
             return false;
         }
-        let Some(line) = self.current_line() else {
+        let Some(line) = self.confirmed_line() else {
             self.log_completion_failure(
                 "history completion skipped: input line is unknown".to_string(),
             );
@@ -688,7 +706,7 @@ impl TerminalView {
     fn record_pending_command(&mut self) {
         if let Some(reason) = self.shell_input_blocker() {
             log::debug!("history record: skipped ({reason})");
-        } else if let Some(line) = self.current_line() {
+        } else if let Some(line) = self.confirmed_line() {
             log::debug!("history record: {line:?}");
             self.history.record(&line);
         }
@@ -2598,13 +2616,22 @@ fn completion_action(key: &str, mods: Modifiers) -> Option<CompletionAction> {
 /// pane sent: the shell can recall its own history, redraw the prompt or
 /// complete a word itself. `anchor` records where the prompt ended when the
 /// line began, so the line can be re-read from the grid after an edit the
-/// mirror cannot replay. `text` is the fast path and the text Enter records.
+/// mirror cannot replay. `text` is the fast path for the suggestion list, and
+/// it is what Enter records **only while the mirror replayed every edit**: text
+/// adopted from the grid can still show the line as it was before a key the
+/// shell has not echoed yet (see [`InputLine::adopted`]).
 #[derive(Debug, Default)]
 struct InputLine {
     /// Grid position of the prompt end when this line started.
     anchor: Option<(u16, u16)>,
     /// Our copy of the line; `None` after an edit that is not modelled.
     text: Option<String>,
+    /// `text` was read back from the grid to build the suggestion list, not
+    /// replayed from our own keys. The shell may not have echoed a forwarded
+    /// key yet, so the grid can still show the previous line: entering it as
+    /// the command would record `cd sc` after Tab completed it to
+    /// `cd .\scripts`.
+    adopted: bool,
     /// Caret position as a char index into `text`.
     caret: usize,
     /// A line has been started (input was sent) since the last Enter/interrupt.
@@ -2632,25 +2659,48 @@ impl InputLine {
         self.active = true;
         self.anchor = anchor;
         self.text = Some(String::new());
+        self.adopted = false;
         self.caret = 0;
     }
 
     /// Mark the tracked text unknown while keeping the line active.
     fn forget(&mut self) {
         self.text = None;
+        self.adopted = false;
         self.caret = 0;
     }
 
+    /// The text this pane sent itself: it is the line's authority for Enter.
     fn set(&mut self, text: &str) {
         self.text = Some(text.to_string());
+        self.adopted = false;
         self.caret = text.chars().count();
     }
 
-    /// The tracked line, but only when the caret sits at its end: a prefix read
-    /// with the caret in the middle would leave the tail behind on replace.
-    fn known(&self) -> Option<&str> {
+    /// Take the line from the grid for the suggestion list. Adopted text is
+    /// never recorded: the grid lags the keys this pane forwards, so right
+    /// after Tab or an arrow key it still shows the line from before.
+    fn adopt(&mut self, text: &str) {
+        self.text = Some(text.to_string());
+        self.adopted = true;
+        self.caret = text.chars().count();
+    }
+
+    /// The tracked line with the caret at its end, whoever built it.
+    fn text_at_end(&self) -> Option<&str> {
         let text = self.text.as_deref()?;
         (self.caret == text.chars().count()).then_some(text)
+    }
+
+    /// The tracked line, but only when the mirror replayed every edit and the
+    /// caret sits at its end: a prefix read with the caret in the middle would
+    /// leave the tail behind on replace. Adopted text is excluded because its
+    /// caret says nothing about what the shell actually holds.
+    fn known(&self) -> Option<&str> {
+        if self.adopted {
+            return None;
+        }
+        self.text_at_end()
     }
 
     /// Whether the tracked caret sits at the end (or there is no line yet).
@@ -3235,6 +3285,38 @@ mod tests {
         assert_eq!(line.known(), Some("> "));
         line.kill_to_start();
         assert_eq!(line.known(), Some(""));
+    }
+
+    #[test]
+    fn text_adopted_from_the_grid_is_never_recorded_as_the_command() {
+        let mut line = InputLine::default();
+        line.begin(Some((0, 6)));
+        line.insert("cd sc");
+        assert_eq!(line.known(), Some("cd sc"), "typed keys are authoritative");
+
+        // Tab went to the shell: the mirror forgets the line, and the
+        // suggestion refresh reads the grid, which still shows the text from
+        // before the shell echoed its completion.
+        line.forget();
+        line.adopt("cd sc");
+        assert_eq!(
+            line.text_at_end(),
+            Some("cd sc"),
+            "the suggestion list still uses the newest text"
+        );
+        assert_eq!(
+            line.known(),
+            None,
+            "entering the adopted text would record `cd sc` instead of the completed line"
+        );
+
+        // A completion this pane wrote itself is authoritative again: the
+        // mirror knows exactly what it sent.
+        line.set("cd .\\scripts");
+        assert_eq!(line.known(), Some("cd .\\scripts"));
+        line.forget();
+        assert_eq!(line.known(), None);
+        assert_eq!(line.text_at_end(), None);
     }
 
     #[test]
