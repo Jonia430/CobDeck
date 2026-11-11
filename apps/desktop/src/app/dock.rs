@@ -152,7 +152,7 @@ impl CobDeckApp {
 
         let rail_button = |id: &'static str,
                            glyph: &'static str,
-                           label: String,
+                           label: &'static str,
                            active: bool,
                            tab: DockTab,
                            cx: &mut Context<Self>| {
@@ -211,14 +211,7 @@ impl CobDeckApp {
             DockTab::Search,
             cx,
         );
-        let git_button = rail_button(
-            "rail-git",
-            "⑂",
-            "Git".to_string(),
-            git_active,
-            DockTab::Git,
-            cx,
-        );
+        let git_button = rail_button("rail-git", "⑂", "Git", git_active, DockTab::Git, cx);
 
         div()
             .relative()

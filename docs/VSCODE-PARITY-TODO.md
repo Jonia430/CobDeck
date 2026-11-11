@@ -424,7 +424,7 @@
 - [ ] 远程窗口 GUI 冒烟：FILES 粘贴/上传、SEARCH 替换、编辑器保存（服务层与 e2e 已通过）。
 
 **独立计划**
-- [ ] 无 GPU 性能审计剩余项：**P1-08**（`tr` 返回类型、每帧元素 id、状态栏缓存）、**P2-16**（cells 分配复用）、15 条 P2；活跃清单与建议顺序见 [`PERF-AUDIT-2026-11-10.md`](PERF-AUDIT-2026-11-10.md) §11，人工验证见 [`PERF-VERIFY.md`](PERF-VERIFY.md)（142 项待勾）。
+- [ ] 无 GPU 性能审计剩余项：**P1-08**（元素 id 进模型、状态栏缓存，`tr` 返回类型已完成）、**P2-16**（cells 分配复用）、14 条 P2，另有 P0-03 的三项图片查看器后续；活跃清单与建议顺序见 [`PERF-AUDIT-2026-11-10.md`](PERF-AUDIT-2026-11-10.md) §11，人工验证见 [`PERF-VERIFY.md`](PERF-VERIFY.md)（147 项待勾）。P2-04 已在 2026-11-11 复核中确认解决。
 - [ ] `docs/THEMING.md` P0–P7：主题扩展、`cob-theme`、`ThemeSnapshot`、`ui/kit`、动效与文档（5 个未完成条目，全部是人工验收：14 主题目检、自定义主题/热重载、smoke 帧预算、关闭外观、关闭主题）。P0–P5 与 P1-7、P7 全部完成（2026-11-08：`cob-theme`/TOML/用户目录、`ThemeSnapshot`、`Tone` 行模型、`UiMetrics`/`TerminalStyle`、`ui/kit`、`[motion]`/`ui/motion`/`ui/material`、JSON Schema、作者教程、目录指纹自动重载与 `COBDECK_THEME_DIR`）。P6-3（滚动条淡出/惯性）经产品决定不做（成本高、收益低，且终端必须零动效）；剩余人工项见 `THEMING.md` §9。
 
 **已接受的限制（不再作为待办跟踪）**

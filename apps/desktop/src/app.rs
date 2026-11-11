@@ -2408,14 +2408,14 @@ impl CobDeckApp {
         app
     }
 
-    fn tr(&self, en: &'static str, zh: &'static str) -> String {
+    fn tr(&self, en: &'static str, zh: &'static str) -> &'static str {
         match self.settings.language {
-            Language::En => en.to_string(),
-            Language::Zh => zh.to_string(),
+            Language::En => en,
+            Language::Zh => zh,
         }
     }
 
-    fn tr_status(&self, status: SessionStatus) -> String {
+    fn tr_status(&self, status: SessionStatus) -> &'static str {
         let (en, zh) = match status {
             SessionStatus::Starting => ("starting", "启动中"),
             SessionStatus::Working => ("working", "工作中"),
@@ -2429,7 +2429,7 @@ impl CobDeckApp {
         self.tr(en, zh)
     }
 
-    fn tr_command(&self, command: PaletteCommand) -> String {
+    fn tr_command(&self, command: PaletteCommand) -> &'static str {
         let (en, zh) = match command {
             PaletteCommand::NewLocalWindow => ("New local window", "新建本地窗口"),
             PaletteCommand::NewShell => ("New shell", "新建终端"),
@@ -3755,19 +3755,24 @@ fn parse_hex_color(value: &str) -> Option<u32> {
     u32::from_str_radix(&expanded, 16).ok()
 }
 
-fn field_label_string(theme: &theme::ThemeSnapshot, text: String) -> impl IntoElement {
+fn field_label_string(
+    theme: &theme::ThemeSnapshot,
+    text: impl Into<SharedString>,
+) -> impl IntoElement {
+    let text: SharedString = text.into();
     div().text_xs().text_color(rgba(theme.faint)).child(text)
 }
 
 fn seg_button(
     theme: &theme::ThemeSnapshot,
-    label: String,
+    label: impl Into<SharedString>,
     active: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
+    let label: SharedString = label.into();
     kit::button(
         div()
-            .id(SharedString::from(label.clone()))
+            .id(label.clone())
             .text_color(rgba(if active { theme.accent } else { theme.muted })),
         theme,
         if active {

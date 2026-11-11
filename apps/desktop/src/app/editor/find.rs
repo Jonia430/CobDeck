@@ -494,11 +494,12 @@ impl CobDeckApp {
     pub(in crate::app) fn find_text_button(
         &self,
         id: &'static str,
-        label: String,
+        label: impl Into<SharedString>,
         enabled: bool,
         all: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let label: SharedString = label.into();
         div()
             .id(id)
             .px_2()

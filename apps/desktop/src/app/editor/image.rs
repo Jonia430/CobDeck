@@ -11,7 +11,7 @@ impl CobDeckApp {
     ) -> AnyElement {
         let label = match self.active_file().and_then(|file| file.image_zoom) {
             Some(zoom) => format!("{:.0}%", zoom * 100.0),
-            None => self.tr("Fit", "适应"),
+            None => self.tr("Fit", "适应").to_string(),
         };
         let metrics_out = metrics.clone();
         let metrics_in = metrics.clone();

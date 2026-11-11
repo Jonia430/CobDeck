@@ -1323,7 +1323,12 @@ impl CobDeckApp {
         }
     }
 
-    pub(super) fn set_inline_file_error(&mut self, message: String, cx: &mut Context<Self>) {
+    pub(super) fn set_inline_file_error(
+        &mut self,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let message: String = message.into();
         let remote = self
             .inline_file_edit
             .as_ref()
@@ -1700,10 +1705,12 @@ impl CobDeckApp {
                     Some(Ok(_)) => {}
                     Some(Err(error)) => return Err(error.to_string()),
                     None => {
-                        return Err(self.tr(
-                            "This undo is only available for local files.",
-                            "该撤销只对本地文件可用。",
-                        ));
+                        return Err(self
+                            .tr(
+                                "This undo is only available for local files.",
+                                "该撤销只对本地文件可用。",
+                            )
+                            .to_string());
                     }
                 }
                 self.forget_editors_under(&path);
@@ -1718,10 +1725,12 @@ impl CobDeckApp {
                     Some(Ok(())) => {}
                     Some(Err(error)) => return Err(error.to_string()),
                     None => {
-                        return Err(self.tr(
-                            "This undo is only available for local files.",
-                            "该撤销只对本地文件可用。",
-                        ));
+                        return Err(self
+                            .tr(
+                                "This undo is only available for local files.",
+                                "该撤销只对本地文件可用。",
+                            )
+                            .to_string());
                     }
                 }
                 self.rename_open_editor(&to, &from);
@@ -1740,10 +1749,12 @@ impl CobDeckApp {
                     Some(Ok(())) => {}
                     Some(Err(error)) => return Err(error.to_string()),
                     None => {
-                        return Err(self.tr(
-                            "This undo is only available for local files.",
-                            "该撤销只对本地文件可用。",
-                        ));
+                        return Err(self
+                            .tr(
+                                "This undo is only available for local files.",
+                                "该撤销只对本地文件可用。",
+                            )
+                            .to_string());
                     }
                 }
                 let parent = parent_path(&path);
@@ -2560,7 +2571,7 @@ impl CobDeckApp {
         }
         if let Some(original) = &file.orig_path {
             tooltip.push('\n');
-            tooltip.push_str(&self.tr("from", "来自"));
+            tooltip.push_str(self.tr("from", "来自"));
             tooltip.push(' ');
             tooltip.push_str(original);
         }
@@ -2587,6 +2598,7 @@ impl CobDeckApp {
             "I" => self.tr("Ignored", "已忽略"),
             _ => self.tr("Changed", "已更改"),
         }
+        .to_string()
     }
 
     pub(super) fn git_status_qualifier(&self, file: &GitFile) -> String {
@@ -2599,8 +2611,9 @@ impl CobDeckApp {
             (true, true) => self.tr("staged + unstaged", "已暂存 + 未暂存"),
             (true, false) => self.tr("staged", "已暂存"),
             (false, true) => self.tr("unstaged", "未暂存"),
-            (false, false) => String::new(),
+            (false, false) => "",
         }
+        .to_string()
     }
 
     /// Header row shared by the local and remote FILES panels: the workspace
@@ -2617,7 +2630,7 @@ impl CobDeckApp {
         let budget = path_char_budget(width).saturating_sub(prefix.chars().count());
         let label = format!("{prefix}{}", elide_path(root, budget));
         let tooltip_text = root.to_string();
-        let refresh_label = self.tr("Refresh", "刷新");
+        let refresh_label = self.tr("Refresh", "刷新").to_string();
         div()
             .px_2()
             .py_1()
@@ -2870,7 +2883,7 @@ impl CobDeckApp {
                                 self.tr("Moving", "移动"),
                                 self.tr("item(s) into", "个项目到"),
                                 if target.is_empty() {
-                                    self.tr("the workspace root", "工作区根目录")
+                                    self.tr("the workspace root", "工作区根目录").to_string()
                                 } else {
                                     target.clone()
                                 },

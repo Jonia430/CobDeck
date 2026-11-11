@@ -204,7 +204,7 @@ impl CobDeckApp {
                             .rounded(px(self.theme.metrics().radius_md))
                             .gap_2()
                             .tooltip({
-                                let status_label = self.tr_status(status);
+                                let status_label = self.tr_status(status).to_string();
                                 let tooltip_theme = self.theme.clone();
                                 move |_window, cx| {
                                     cx.new(|_| {
@@ -733,7 +733,7 @@ impl CobDeckApp {
                                 div()
                                     .text_xs()
                                     .text_color(rgba(self.theme.muted))
-                                    .child(message.clone()),
+                                    .child(message),
                             ),
                     )
                     .child(
@@ -1151,7 +1151,10 @@ impl CobDeckApp {
                     }
                 )
             });
-        let settings_tooltip = vec![self.tr("Settings", "设置"), "Ctrl+,".to_string()];
+        let settings_tooltip = vec![
+            self.tr("Settings", "设置").to_string(),
+            "Ctrl+,".to_string(),
+        ];
 
         div()
             .h(px(26.0))

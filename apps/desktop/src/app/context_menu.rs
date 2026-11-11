@@ -92,7 +92,7 @@ impl CobDeckApp {
     pub(super) fn context_item(
         &self,
         id: impl Into<SharedString>,
-        label: String,
+        label: impl Into<SharedString>,
         danger: bool,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
@@ -103,13 +103,14 @@ impl CobDeckApp {
     pub(super) fn context_item_enabled(
         &self,
         id: impl Into<SharedString>,
-        label: String,
+        label: impl Into<SharedString>,
         danger: bool,
         enabled: bool,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = id.into();
+        let label = label.into();
         let color = if !enabled {
             self.theme.disabled
         } else if danger {
@@ -174,7 +175,7 @@ impl CobDeckApp {
                 let label = if show_terminals {
                     format!("✓ {}", self.tr("Show terminals", "显示终端"))
                 } else {
-                    self.tr("Show terminals", "显示终端")
+                    self.tr("Show terminals", "显示终端").to_string()
                 };
                 items.push(self.context_item(
                     "ctx-workspace-terminals",

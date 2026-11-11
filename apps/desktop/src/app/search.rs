@@ -335,7 +335,7 @@ impl CobDeckApp {
     /// shape, so this panel no longer branches on the backend.
     pub(super) fn start_file_search(&mut self, query: &str, cx: &mut Context<Self>) {
         let Some(service) = self.files_service() else {
-            self.file_search.error = Some(self.tr("no workspace", "没有工作区"));
+            self.file_search.error = Some(self.tr("no workspace", "没有工作区").to_string());
             self.file_search.busy = false;
             return;
         };
@@ -457,16 +457,22 @@ impl CobDeckApp {
             .get(self.file_search.index)
             .cloned()
         else {
-            self.file_search.notice = Some(self.tr(
-                "Select a content result to replace.",
-                "请选择一条内容搜索结果。",
-            ));
+            self.file_search.notice = Some(
+                self.tr(
+                    "Select a content result to replace.",
+                    "请选择一条内容搜索结果。",
+                )
+                .to_string(),
+            );
             cx.notify();
             return;
         };
         let query = self.file_search.input.read(cx).value().trim().to_string();
         if query.is_empty() {
-            self.file_search.error = Some(self.tr("Enter a query first.", "请先输入搜索内容。"));
+            self.file_search.error = Some(
+                self.tr("Enter a query first.", "请先输入搜索内容。")
+                    .to_string(),
+            );
             cx.notify();
             return;
         }
@@ -522,7 +528,10 @@ impl CobDeckApp {
     pub(super) fn replace_all_file_search(&mut self, cx: &mut Context<Self>) {
         let query = self.file_search.input.read(cx).value().trim().to_string();
         if query.is_empty() {
-            self.file_search.error = Some(self.tr("Enter a query first.", "请先输入搜索内容。"));
+            self.file_search.error = Some(
+                self.tr("Enter a query first.", "请先输入搜索内容。")
+                    .to_string(),
+            );
             cx.notify();
             return;
         }
@@ -535,7 +544,7 @@ impl CobDeckApp {
         options.timeout_ms = 30_000;
         options.max_files = 20_000;
         let generation = self.file_search.generation;
-        self.file_search.notice = Some(self.tr("replacing…", "替换中…"));
+        self.file_search.notice = Some(self.tr("replacing…", "替换中…").to_string());
         let messages = ReplaceMessages {
             timed_out: self
                 .tr(
@@ -677,7 +686,7 @@ impl CobDeckApp {
                     Ok(errors) => {
                         this.file_search.error = (!errors.is_empty()).then(|| errors.join("\n"));
                         this.file_search.notice =
-                            Some(this.tr("replacements undone", "已撤销替换"));
+                            Some(this.tr("replacements undone", "已撤销替换").to_string());
                         if remote {
                             this.refresh_remote_git(cx);
                         } else {
@@ -900,7 +909,7 @@ impl CobDeckApp {
             items
         });
         let mut summary = if self.file_search.busy {
-            self.tr("searching…", "搜索中…")
+            self.tr("searching…", "搜索中…").to_string()
         } else {
             format!(
                 "{} {} · {} {}",
@@ -912,11 +921,11 @@ impl CobDeckApp {
         };
         if self.file_search.timed_out {
             summary.push_str(" · ");
-            summary.push_str(&self.tr("timed out", "已超时"));
+            summary.push_str(self.tr("timed out", "已超时"));
         }
         if self.file_search.truncated {
             summary.push_str(" · ");
-            summary.push_str(&self.tr("partial results", "结果已截断"));
+            summary.push_str(self.tr("partial results", "结果已截断"));
         }
 
         div()

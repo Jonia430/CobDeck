@@ -493,7 +493,7 @@ impl CobDeckApp {
                     root.file_name()
                         .and_then(|name| name.to_str())
                         .filter(|name| !name.is_empty())
-                        .unwrap_or(fallback_title.as_str())
+                        .unwrap_or(fallback_title)
                         .to_string(),
                     display_path(root),
                 ),

@@ -14,7 +14,7 @@
 - 硬件层：GPUI 在没有硬件适配器时回退到 WARP（`Microsoft Basic Render Driver`），每个像素由 CPU 光栅化。
 - 已有措施有效，但只覆盖了一半：`gpu.rs` 把终端帧间隔从 8 ms 降到 33 ms、软渲染下禁用 motion，`FrameBudget`/`paint_stats` 提供了计时。**这些压的是"帧数"，没有压"每帧覆盖的像素"和"每帧 CPU 侧的重复工作"。**
 - 本轮新发现 **41 条**：5 条数量级问题（P0）、13 条交互级卡顿（P1）、23 条常驻小税（P2）。早期草稿的摘要写的是 30 条（P2 记 12 条），以 §5 的表为准。
-- 进度（2026-11-11）：24 条完成、1 条部分完成、16 条未动；以各节的「已落地」标注为准。剩余部分项：P2-16（cells 分配复用）。
+- 进度（2026-11-11，复核后）：25 条完成、2 条部分完成、14 条未动；以各节的「已落地」标注为准。剩余部分项：P1-08（`tr` 返回类型已完成，id 与状态栏未做）与 P2-16（cells 分配复用）。P2-04 在复核中确认已由 `faff2e2` / `a6417a4` 顺带解决（见 §5）。
 - 最关键的结构性事实（§1.2）：**任一 pane 的终端发布一帧，GPUI 会把祖先视图一并标脏，root `render` 因此每帧整树重跑**。root 里的面板/编辑器/Markdown 预览不是独立视图，而 GPUI 0.2.2 的 `refreshing` 门控让子视图即使拆成独立 `Entity` 也拿不到 `AnyViewState` 复用——"终端在出字"等于"整个外壳每帧重建一遍"。§1.2 与 §8 第 14 条已按此更正。
 
 优先级总表见 §7，三批施工顺序见 §8。
@@ -488,6 +488,7 @@ fn sync_meta(&mut self, change: MetaChange, force: bool) {
 - **P2-12**：`sync_file_search` 在 dock 不在 SEARCH 时直接返回（render 序言里的唯一常驻分配点消失）；签名从每帧 `format!` 改成 `FileSearchSignature` 结构体按借用字段比较，只有真正换查询/选项时才克隆字符串。
 - **P2-13**：`focus_editor_pending` 增加重试计数，3 帧拿不到焦点就放弃并清零，不再每帧 `on_next_frame` 空转。
 - **P2-19**：远程 agent 探针基础间隔按 `is_software()` 取 5 s（硬件仍是 2 s）；连续 30 次「无 agent」后降到 15 s，任何 agent 出现即恢复。
+- **P2-04（2026-11-11 复核确认，顺带解决）**：`line_from_frame` 改用 `cell.push_text_into`（`faff2e2` 的逐格分配改造），不再每字符分配；`SessionHandle::meta()` 改为返回 `Arc<SessionMeta>`（`a6417a4`，PERF-VERIFY 的「常驻小税」一节已记这条），每键只克隆指针而非快照。仅剩的逐字符 `cell.text()` 在 `selected_text`（复制/选区路径，不是每次按键）。
 
 ---
 
@@ -552,7 +553,7 @@ fn sync_meta(&mut self, change: MetaChange, force: bool) {
 14. 结构性（**前提不成立，暂缓**）：拆成独立 `Entity` 并不能启用 `AnyViewState` 复用。GPUI 0.2.2 的复用条件含 `&& !window.refreshing`（`view.rs:213`），而 `AnyView::prepaint` 用 `mem::replace(&mut window.refreshing, true)` 把子树的 render + layout + prepaint 整个包住（`view.rs:225-235`）；只有窗口根视图在 `refreshing == false` 下绘制。要让复用生效必须改/升级 GPUI。与 [`VSCODE-PARITY-TODO.md`](VSCODE-PARITY-TODO.md) §P6 在 2026-10-31 的评估一致。先做 P0-01 第二步（按块虚拟化）与 P1-01 第三步（按 generation 缓存 segment）。
 15. P1-08 / P1-09 / P1-10 / P1-12 / P1-13 等常驻税，按测量结果排
 
-**批次状态（2026-11-11）**：第 1–3 批已全部完成（P0-01 第二步、P0-02、P0-05、P1-01 第三/四步、P1-09、P2-16/17、P2-22），后续又完成 P1-02/03/04/05/06/07/10/11/12/13 与 P2-06/11/12/13/19。第 14 项（Entity 复用）结论不变、不做；第 15 项除 P1-08 外均已完成。剩余清单见 §11。
+**批次状态（2026-11-11）**：第 1–3 批已全部完成（P0-01 第二步、P0-02、P0-05、P1-01 第三/四步、P1-09、P2-16/17、P2-22），后续又完成 P1-02/03/04/05/06/07/10/11/12/13 与 P2-06/11/12/13/19。第 14 项（Entity 复用）结论不变、不做；第 15 项除 P1-08 外均已完成，P1-08 的 `tr` 返回类型也已落地（id 进模型与状态栏缓存未做）。剩余清单见 §11。
 
 ---
 
@@ -575,30 +576,29 @@ fn sync_meta(&mut self, change: MetaChange, force: bool) {
 
 ## 11. 剩余待办（2026-11-11）
 
-41 条审计项当前 **24 完成 / 1 部分 / 16 未动**。本节是唯一的活动清单；各节「已落地」保留细节与证据，避免两处清单漂移。
+41 条审计项当前 **25 完成 / 2 部分 / 14 未动**（2026-11-11 复核：P2-04 已解决，P1-08 第一步已完成，见 §5 / §11.1）。本节是唯一的活动清单；各节「已落地」保留细节与证据，避免两处清单漂移。
 
 ### 11.1 剩下的 P1
 
-**P1-08 外壳每帧的字符串与 id 税**（`app/shell.rs` / `app.rs`，每帧 150–250 次分配）：
+**P1-08 外壳每帧的字符串与 id 税**（`app/shell.rs` / `app.rs`，每帧 150–250 次分配）：三步里第一步已完成（2026-11-11）。
 
-- `tr()` 返回 `String`（全仓 425 处 `self.tr(`），每个标签/按钮每帧一次分配；
-- 侧栏、tab、列表的 `format!` 元素 id 每帧重建（约 20+ 处）；
-- 状态栏每帧重拼分支/选中/计数。
+- ✅ `tr()` 与 `tr_status()` / `tr_command()` 改为返回 `&'static str`（全仓 425 处调用）。只有真正需要所有权的调用点显式 `.to_string()`（错误提示字段、tooltip 的 `Vec<String>`、`format!` 混入的分支）；共享 label helper（`field_label_string` / `seg_button` / `settings_toggle_row` / `find_text_button` / `context_item`）改为接收 `impl Into<SharedString>`，`SharedString` 从 `&'static str` 构造不分配；右键菜单 label、设置页 tab/分组标题、dock 轨道按钮、Agent 解释表的键都走静态字符串。人工验证项见 [`PERF-VERIFY.md`](PERF-VERIFY.md)「`tr()` 返回类型」。
+- 侧栏、tab、列表的 `format!` 元素 id 每帧重建（约 20+ 处）——**未做**。
+- 状态栏每帧重拼分支/选中/计数——**未做**。
 
-建议顺序：`tr` 返回 `&'static str`（编译器暴露所有需要所有权的调用点）→ id 进模型（`Tab` / `PaneRuntime` / workspace 行，随模型生命周期保存）→ 状态栏按 `(selection, branch, counts)` 修订缓存。面广但每步可独立验证，建议分两批。
+建议顺序：id 进模型（`Tab` / `PaneRuntime` / workspace 行，随模型生命周期保存）→ 状态栏按 `(selection, branch, counts)` 修订缓存。面广但每步可独立验证。
 
 ### 11.2 部分完成
 
 **P2-16（cells 分配复用）**：同画面不重复发布已完成（见 §5 已落地）。剩下把旧 `Arc<Frame>` 交还 actor 复用 cells；收益低于“不重绘”，需要一条 UI→actor 的回传通道。优先级最低，列在这里防遗忘。
 
-### 11.3 未动的 15 条 P2
+### 11.3 未动的 14 条 P2
 
 | ID | 位置 | 问题 | 建议 |
 | --- | --- | --- | --- |
 | P2-01 | `ui/terminal_view.rs` | 选区拖动同一格也 `cx.notify()` | 值变才 notify |
 | P2-02 | `ui/terminal_view.rs` | `metrics()` 每次指针事件重新 shape "M" | 缓存 cell 尺寸 |
 | P2-03 | `ui/terminal_view.rs` | 每帧每 pane 注册 3 个 window 鼠标监听 | 只在拖动中注册 |
-| P2-04 | `ui/terminal_view.rs` | `line_from_frame` 每字符分配 + 每键克隆 Meta | 直接 push；读 `Arc<SessionMeta>` |
 | P2-05 | `cob-history` | 每键全量前缀扫描 | 前缀 ≥2 或按 `(prefix, revision)` 缓存 |
 | P2-07 | `app/settings.rs` | 主题行无条件建 options；每帧 clone diagnostics | options 进 `when(menu_open)` |
 | P2-08 | `app/settings.rs` | 快捷键页每帧 clone map + O(n²) 冲突检测 | 变更时算一次存 `HashSet` |
@@ -611,15 +611,24 @@ fn sync_meta(&mut self, change: MetaChange, force: bool) {
 | P2-21 | `clipboard.rs` | 剪贴板被占用时 UI `sleep` 4×15 ms | 搬到一次性线程 |
 | P2-23 | `cob-agent/process.rs` | 每 poll clone 整棵子树 | 指纹不变跳过 clone/classify |
 
-### 11.4 验证
+### 11.4 P0-03 的后续（图片查看器，原条目里标过「未做」）
 
-- [`PERF-VERIFY.md`](PERF-VERIFY.md) 当前 **142 条待勾选、0 条已记录**。
+P0-03 的主体（按帧延时请求、非活动标签不排程）已完成，但下面三项当时留在 §3 条目内、没进本清单，这里补登：
+
+- atlas tile 淘汰与 mipmap：`(image_id, frame_index)` 每帧建 tile，D3D11 atlas 无淘汰（内存随循环增长，缩小显示按全分辨率采样）。
+- 软渲染档位降到 ≤4 fps 或只画首帧。
+- 窗口失焦时暂停动画，恢复后补一帧（现在只按标签是否活动判断）。
+
+### 11.5 验证
+
+- [`PERF-VERIFY.md`](PERF-VERIFY.md) 当前 **147 条待勾选、0 条已记录**；其中 19 处「见『已验证』表补记」引用的表格仍为空，人工验证做完时一并在那里补记。
 - 自动基线：`scripts/smoke.ps1 -Phases preview,bigfile`（fixture 由 `scripts/perf-fixture.ps1` 生成）需要一次真实桌面会话留档；其余 phase 见脚本头部。
 - 已接受的限制（不再跟踪）：元素树复用（GPUI `refreshing` 门控）、动图帧数上限、最小化检测（Win32 枚举）。
 
-### 11.5 建议施工顺序
+### 11.6 建议施工顺序
 
 1. P1-08 的 `tr` 返回类型（编译器驱动，一次成型）。
 2. P1-08 的 id 进模型 + 状态栏缓存。
-3. P2-14 / P2-15（列表 hover 与 `uniform_list` 测量，列表密集场景收益最大）。
+3. P2-14 / P2-15（列表 hover 与 `uniform_list` 测量，列表密集场景收益最大；P2-15 在 GPUI 内部，除非 vendor/升级否则只能标记接受）。
 4. 其余 P2 按“有实际卡顿报告”挑选；P2-16 的 cells 复用最后做。
+5. P0-03 的三项后续按图片查看器的产品需要排期，不属于本轮验收范围。

@@ -340,12 +340,7 @@ impl CobDeckApp {
                     let search_placeholder = self.tr("search…", "搜索…");
                     let history = self.command_history.clone();
                     let view = cx.new(|cx| {
-                        TerminalView::new(
-                            handle.clone(),
-                            history.clone(),
-                            search_placeholder.clone(),
-                            cx,
-                        )
+                        TerminalView::new(handle.clone(), history.clone(), search_placeholder, cx)
                     });
                     self.subscribe_terminal_meta(&view, cx);
                     panes.insert(
@@ -647,7 +642,10 @@ impl CobDeckApp {
         };
         let raw = input.read(cx).value().trim().to_string();
         if raw.is_empty() {
-            self.workspace_error = Some(self.tr("Enter a folder path.", "请输入文件夹路径。"));
+            self.workspace_error = Some(
+                self.tr("Enter a folder path.", "请输入文件夹路径。")
+                    .to_string(),
+            );
             cx.notify();
             return;
         }

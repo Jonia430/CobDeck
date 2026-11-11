@@ -362,30 +362,34 @@ impl CobDeckApp {
             .and_then(|(_, pane)| self.panes.get(&pane))
             .map(|pane| pane.session.meta());
 
-        let mut rows: Vec<(String, String)> = Vec::new();
+        let mut rows: Vec<(&'static str, String)> = Vec::new();
         if let Some(meta) = &meta {
             let agent = meta
                 .agent
                 .as_ref()
                 .map(|agent| agent.name.clone())
-                .unwrap_or_else(|| self.tr("none", "无"));
+                .unwrap_or_else(|| self.tr("none", "无").to_string());
             let source = meta
                 .agent_source
                 .map(cob_agent::source_label)
                 .unwrap_or("—");
             rows.push((self.tr("Agent", "Agent"), format!("{agent} · {source}")));
-            rows.push((self.tr("Status", "状态"), self.tr_status(meta.status)));
+            rows.push((
+                self.tr("Status", "状态"),
+                self.tr_status(meta.status).to_string(),
+            ));
             rows.push((
                 self.tr("Decided by", "判定来源"),
                 meta.diagnostics.reason.label().to_string(),
             ));
             rows.push((
                 self.tr("Screen manifest", "屏幕清单"),
-                if meta.diagnostics.has_manifest {
+                (if meta.diagnostics.has_manifest {
                     self.tr("yes", "是")
                 } else {
                     self.tr("no", "否")
-                },
+                })
+                .to_string(),
             ));
             rows.push((
                 self.tr("Matched rule", "命中规则"),
@@ -419,7 +423,7 @@ impl CobDeckApp {
         } else {
             rows.push((
                 self.tr("Session", "会话"),
-                self.tr("no active pane", "没有活动窗格"),
+                self.tr("no active pane", "没有活动窗格").to_string(),
             ));
         }
 

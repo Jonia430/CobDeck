@@ -404,10 +404,13 @@ impl CobDeckApp {
             return;
         }
         if pane.kind != SessionKind::Local {
-            self.error = Some(self.tr(
-                "SSH split needs a saved connection profile (next milestone).",
-                "SSH 分屏需要已保存的连接配置（后续版本）。",
-            ));
+            self.error = Some(
+                self.tr(
+                    "SSH split needs a saved connection profile (next milestone).",
+                    "SSH 分屏需要已保存的连接配置（后续版本）。",
+                )
+                .to_string(),
+            );
             cx.notify();
             return;
         }

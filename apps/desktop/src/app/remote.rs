@@ -548,14 +548,8 @@ impl CobDeckApp {
         self.import_remote_history(&control);
         let search_placeholder = self.tr("search…", "搜索…");
         let history = self.command_history.clone();
-        let view = cx.new(|cx| {
-            TerminalView::new(
-                handle.clone(),
-                history.clone(),
-                search_placeholder.clone(),
-                cx,
-            )
-        });
+        let view =
+            cx.new(|cx| TerminalView::new(handle.clone(), history.clone(), search_placeholder, cx));
         self.subscribe_terminal_meta(&view, cx);
         let style = self.terminal_style();
         view.update(cx, |view, cx| {

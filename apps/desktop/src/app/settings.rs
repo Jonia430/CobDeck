@@ -205,7 +205,7 @@ impl CobDeckApp {
     /// The current SSH idle timeout, localized for the Settings row.
     fn ssh_idle_timeout_label(&self) -> String {
         match self.settings.ssh_inactivity_timeout_secs {
-            0 => self.tr("never", "永不").to_string(),
+            0 => self.tr("Never", "永不").to_string(),
             secs if secs % 3600 == 0 => format!("{} h", secs / 3600),
             secs if secs % 60 == 0 => format!("{} min", secs / 60),
             secs => format!("{secs} s"),
@@ -293,27 +293,132 @@ impl CobDeckApp {
             .clamp(240.0, self.dock_width_max(viewport_width))
     }
 
-    pub(super) fn settings_toggle_row(
+    /// A settings row whose whole surface toggles one option: label on the
+    /// left, switch on the right. `hint` adds one short line under the label;
+    /// it is the only place a setting may explain itself.
+    fn settings_toggle_row(
         &self,
         id: &'static str,
-        label: String,
+        label: impl Into<SharedString>,
+        hint: Option<SharedString>,
         active: bool,
         option: SettingsToggle,
         cx: &Context<Self>,
     ) -> AnyElement {
-        kit::row(div().id(id), &self.theme, kit::RowProps::list())
-            .gap_2()
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                this.toggle_settings_option(option, cx);
-            }))
-            .child(kit::toggle(div(), &self.theme, active))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgba(self.theme.text_secondary))
-                    .child(label),
-            )
-            .into_any_element()
+        let label: SharedString = label.into();
+        let height = if hint.is_some() { 52.0 } else { 40.0 };
+        kit::row(
+            div().id(id),
+            &self.theme,
+            kit::RowProps {
+                height,
+                padding_left: 10.0,
+                padding_right: 12.0,
+                ..kit::RowProps::list()
+            },
+        )
+        .gap_3()
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            this.toggle_settings_option(option, cx);
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgba(self.theme.text_secondary))
+                        .child(label),
+                )
+                .when_some(hint, |this, hint| {
+                    this.child(
+                        div()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(rgba(self.theme.muted))
+                            .child(hint),
+                    )
+                }),
+        )
+        .child(kit::toggle(div(), &self.theme, active))
+        .into_any_element()
+    }
+
+    /// A row that cycles through its values on click (auto save, SSH idle
+    /// timeout). The current value sits on the right with a small change glyph.
+    fn settings_cycle_row<F>(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        value: impl Into<SharedString>,
+        hint: Option<SharedString>,
+        cx: &Context<Self>,
+        on_click: F,
+    ) -> AnyElement
+    where
+        F: Fn(&mut Self, &mut Context<Self>) + 'static,
+    {
+        let label: SharedString = label.into();
+        let value: SharedString = value.into();
+        let height = if hint.is_some() { 52.0 } else { 40.0 };
+        kit::row(
+            div().id(id),
+            &self.theme,
+            kit::RowProps {
+                height,
+                padding_left: 10.0,
+                padding_right: 12.0,
+                ..kit::RowProps::list()
+            },
+        )
+        .gap_3()
+        .on_click(cx.listener(move |this, _event, _window, cx| on_click(this, cx)))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgba(self.theme.text_secondary))
+                        .child(label),
+                )
+                .when_some(hint, |this, hint| {
+                    this.child(
+                        div()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(rgba(self.theme.muted))
+                            .child(hint),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(self.theme.text))
+                        .child(value),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(self.theme.faint))
+                        .child("↻"),
+                ),
+        )
+        .into_any_element()
     }
 
     pub(super) fn toggle_settings_option(
@@ -528,7 +633,7 @@ impl CobDeckApp {
 
     pub(super) fn settings_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let active = self.settings_tab;
-        let tab = |label: String, value: SettingsTab| {
+        let tab = |label: &'static str, value: SettingsTab| {
             kit::section_tab(
                 div().id(SharedString::from(format!("settings-tab-{label}"))),
                 &self.theme,
@@ -548,928 +653,32 @@ impl CobDeckApp {
         };
 
         let body = match self.settings_tab {
-            SettingsTab::General => {
-                let language = self.settings.language;
-                let font_size = self.settings.font_size;
-                let current_accent = self.theme.accent;
-                let current_name = self.theme.data.name.clone();
-                let (theme_errors, theme_warnings) = theme::diagnostics();
-                let theme_problem = if !theme_errors.is_empty() {
-                    Some(format!(
-                        "{} ({})",
-                        self.tr(
-                            "some theme files could not be loaded",
-                            "部分主题文件无法加载"
-                        ),
-                        theme_errors.len()
-                    ))
-                } else if !theme_warnings.is_empty() {
-                    Some(format!(
-                        "{} ({})",
-                        self.tr("some theme files have warnings", "部分主题文件有警告"),
-                        theme_warnings.len()
-                    ))
-                } else {
-                    None
-                };
-                // One line per diagnostic, with the file path the parser saw.
-                // The list is only built while the details are open.
-                let details_open = self.theme_details_open;
-                let diagnostics: Vec<String> =
-                    theme_errors
-                        .iter()
-                        .map(|error| format!("error · {}: {}", error.path, error.message))
-                        .chain(theme_warnings.iter().map(|warning| {
-                            format!("warning · {}: {}", warning.path, warning.message)
-                        }))
-                        .collect();
-                let diagnostics_copy = diagnostics.join("\n");
-                let themes_dir = theme::directory();
-                let menu_open = self.theme_menu_open;
-
-                let mut options = Vec::new();
-                // Built-in themes and user `themes/*.toml` files are shown in
-                // separate groups: the same list, but the user group answers
-                // "is my file actually being picked up?" at a glance.
-                let catalog = theme::catalog();
-                let builtin: Vec<_> = catalog
-                    .iter()
-                    .filter(|theme_data| !theme_data.id.is_user())
-                    .collect();
-                let user: Vec<_> = catalog
-                    .iter()
-                    .filter(|theme_data| theme_data.id.is_user())
-                    .collect();
-                let group_header = |label: String| {
-                    div()
-                        .px_2()
-                        .pt_1()
-                        .text_xs()
-                        .text_color(rgba(self.theme.faint))
-                        .child(label)
-                        .into_any_element()
-                };
-                options.push(group_header(self.tr("BUILT-IN", "内置")));
-                for theme_data in builtin {
-                    options.push(self.theme_option_row(theme_data, cx));
-                }
-                options.push(group_header(self.tr("USER", "用户")));
-                if user.is_empty() {
-                    options.push(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .whitespace_normal()
-                            .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .child(self.tr(
-                                "No user themes. Open the themes folder and add a .toml file.",
-                                "还没有用户主题。打开主题目录，放入一个 .toml 文件即可。",
-                            ))
-                            .into_any_element(),
-                    );
-                }
-                for theme_data in user {
-                    options.push(self.theme_option_row(theme_data, cx));
-                }
-
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(field_label_string(&self.theme, self.tr("LANGUAGE", "语言")))
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(seg_button(&self.theme,
-                                        "English".to_string(),
-                                        language == Language::En,
-                                        cx.listener(|this, _event, _window, cx| {
-                                            this.settings.language = Language::En;
-                                            this.theme_menu_open = false;
-                                            this.sync_ssh_secret_tooltip(cx);
-                                            this.save_settings();
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(seg_button(&self.theme,
-                                        "中文".to_string(),
-                                        language == Language::Zh,
-                                        cx.listener(|this, _event, _window, cx| {
-                                            this.settings.language = Language::Zh;
-                                            this.theme_menu_open = false;
-                                            this.sync_ssh_secret_tooltip(cx);
-                                            this.save_settings();
-                                            cx.notify();
-                                        }),
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(320.0))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(field_label_string(&self.theme, self.tr("THEME", "主题")))
-                            .child(
-                                div()
-                                    .relative()
-                                    .w_full()
-                                    .child(
-                                        kit::field_trigger(
-                                            div().id("theme-select").w_full(),
-                                            &self.theme,
-                                            menu_open,
-                                        )
-                                            .on_click(cx.listener(
-                                                |this, _event, _window, cx| {
-                                                    // Opening the list is the
-                                                    // reload point: a theme file
-                                                    // added while Settings stayed
-                                                    // open shows up here without a
-                                                    // separate Reload button.
-                                                    if !this.theme_menu_open {
-                                                        this.refresh_themes(cx);
-                                                    }
-                                                    this.theme_menu_open =
-                                                        !this.theme_menu_open;
-                                                    cx.notify();
-                                                },
-                                            ))
-                                            .child(
-                                                div()
-                                                    .size(px(8.0))
-                                                    .rounded_full()
-                                                    .bg(rgba(current_accent)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .text_sm()
-                                                    .text_color(rgba(self.theme.text))
-                                                    .child(current_name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgba(self.theme.muted))
-                                                    .child(if menu_open { "▴" } else { "▾" }),
-                                            ),
-                                    )
-                                    .when(menu_open, |this| {
-                                        let menu = kit::menu_surface(&self.theme)
-                                            .id("theme-menu")
-                                            .absolute()
-                                            .top(px(36.0))
-                                            .left_0()
-                                            .w_full()
-                                            .max_h(px(240.0))
-                                            .overflow_y_scroll()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .children(options);
-                                        this.child(deferred(crate::ui::motion::fade_in(
-                                            menu,
-                                            "theme-menu-enter",
-                                            self.enter_animation(),
-                                        )))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgba(self.theme.faint))
-                                    .child(format!(
-                                        "{} · {}",
-                                        self.tr("applied immediately", "选择后立即生效"),
-                                        self.tr("also recolors the terminal", "同时重设终端配色")
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(self.settings_toggle_row(
-                                        "window-material",
-                                        self.tr("Frosted window", "毛玻璃窗口"),
-                                        self.settings.window_material,
-                                        SettingsToggle::WindowMaterial,
-                                        cx,
-                                    ))
-                                    .child(
-                                        div()
-                                            .whitespace_normal()
-                                            .text_xs()
-                                            .text_color(rgba(self.theme.faint))
-                                            .child(self.tr(
-                                                "The chrome tints over the system backdrop when the theme declares [material] (all built-in themes do). Off keeps every theme solid.",
-                                                "主题声明 [material] 时，窗口外壳会透出系统背景（所有内置主题都已声明）；关闭后所有主题保持实心。",
-                                            )),
-                                    )
-                                    .child(self.settings_toggle_row(
-                                        "frosted-panes",
-                                        self.tr("Frosted content", "毛玻璃内容区"),
-                                        self.settings.frosted_panes,
-                                        SettingsToggle::FrostedPanes,
-                                        cx,
-                                    ))
-                                    .child(
-                                        div()
-                                            .whitespace_normal()
-                                            .text_xs()
-                                            .text_color(rgba(self.theme.faint))
-                                            .child(self.tr(
-                                                "Terminal panes and the file editor share the chrome tint at a higher opacity; the fullscreen editor stays opaque. Requires Frosted window.",
-                                                "终端窗格与文件编辑器使用与外壳相同的玻璃色、但不透明度更高；全屏编辑器保持不透明。需先开启毛玻璃窗口。",
-                                            )),
-                                    ),
-                            )
-                            .when_some(themes_dir, |this, dir| {
-                                this.child(
-                                    kit::button(
-                                        div().id("open-themes-folder"),
-                                        &self.theme,
-                                        kit::ButtonKind::Secondary,
-                                        kit::ButtonSize::Compact,
-                                    )
-                                    .on_click(cx.listener(move |_this, _event, _window, cx| {
-                                        // The folder may not exist yet on a fresh
-                                        // profile; create it so the file manager
-                                        // opens somewhere.
-                                        if let Err(error) = std::fs::create_dir_all(&dir) {
-                                            log::warn!(
-                                                "create themes dir {}: {error}",
-                                                dir.display()
-                                            );
-                                        }
-                                        if let Err(error) =
-                                            crate::platform::open_directory(&dir)
-                                        {
-                                            log::warn!(
-                                                "open themes dir {}: {error}",
-                                                dir.display()
-                                            );
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(self.tr("Open themes folder", "打开主题目录")),
-                                )
-                            })
-                            .when_some(theme_problem, |this, problem| {
-                                this.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .whitespace_normal()
-                                                        .text_xs()
-                                                        .text_color(rgba(self.theme.warn))
-                                                        .child(problem),
-                                                )
-                                                .when(!diagnostics.is_empty(), |this| {
-                                                    this.child(
-                                                        kit::button(
-                                                            div().id("theme-details-toggle"),
-                                                            &self.theme,
-                                                            kit::ButtonKind::Ghost,
-                                                            kit::ButtonSize::Compact,
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            |this, _event, _window, cx| {
-                                                                this.theme_details_open =
-                                                                    !this.theme_details_open;
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                        .child(if details_open {
-                                                            self.tr("Hide details", "收起详情")
-                                                        } else {
-                                                            self.tr("Details", "详情")
-                                                        }),
-                                                    )
-                                                }),
-                                        )
-                                        .when(details_open, |this| {
-                                            this.child(
-                                                div()
-                                                    .id("theme-details")
-                                                    .max_h(px(160.0))
-                                                    .overflow_y_scroll()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .justify_end()
-                                                            .child(
-                                                                kit::button(
-                                                                    div().id(
-                                                                        "theme-details-copy",
-                                                                    ),
-                                                                    &self.theme,
-                                                                    kit::ButtonKind::Ghost,
-                                                                    kit::ButtonSize::Compact,
-                                                                )
-                                                                .on_click(cx.listener(
-                                                                    move |_this,
-                                                                          _event,
-                                                                          _window,
-                                                                          cx| {
-                                                                        cx.write_to_clipboard(
-                                                                            ClipboardItem::new_string(
-                                                                                diagnostics_copy
-                                                                                    .clone(),
-                                                                            ),
-                                                                        );
-                                                                    },
-                                                                ))
-                                                                .child(self.tr("Copy", "复制")),
-                                                            ),
-                                                    )
-                                                    .children(diagnostics.iter().map(
-                                                        |line| {
-                                                            div()
-                                                                .whitespace_normal()
-                                                                .text_xs()
-                                                                .text_color(rgba(
-                                                                    self.theme.muted,
-                                                                ))
-                                                                .child(line.clone())
-                                                        },
-                                                    )),
-                                            )
-                                        }),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(field_label_string(&self.theme, self.tr("TERMINAL FONT SIZE", "终端字号")))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(rgba(self.theme.border_strong))
-                                            .bg(rgba(self.theme.input_bg))
-                                            .child(stepper_button(&self.theme,
-                                                "font-smaller",
-                                                "−",
-                                                cx.listener(|this, _event, _window, cx| {
-                                                    this.settings.font_size =
-                                                        (this.settings.font_size - 1.0).max(10.0);
-                                                    this.apply_font_size(cx);
-                                                    this.save_settings();
-                                                    cx.notify();
-                                                }),
-                                            ))
-                                            .child(
-                                                div()
-                                                    .w(px(58.0))
-                                                    .text_center()
-                                                    .text_sm()
-                                                    .text_color(rgba(self.theme.text))
-                                                    .child(format!("{font_size:.0} px")),
-                                            )
-                                            .child(stepper_button(&self.theme,
-                                                "font-larger",
-                                                "+",
-                                                cx.listener(|this, _event, _window, cx| {
-                                                    this.settings.font_size =
-                                                        (this.settings.font_size + 1.0).min(22.0);
-                                                    this.apply_font_size(cx);
-                                                    this.save_settings();
-                                                    cx.notify();
-                                                }),
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(self.terminal_font.clone())
-                                            .text_size(px(font_size))
-                                            .text_color(rgba(self.theme.text_secondary))
-                                            .child(format!("Aa {}", cob_brand::NAME)),
-                                    )
-                                    // The theme decides the terminal font; when
-                                    // the requested family is not installed the
-                                    // bundled one is used, and this line is the
-                                    // only place that says so.
-                                    .child({
-                                        let font_note = match &self.theme_font_missing {
-                                            Some(name) => format!(
-                                                "{} \"{name}\" — {} {}",
-                                                self.tr("theme font", "主题字体"),
-                                                self.tr("not installed, using", "未安装，已回退到"),
-                                                self.terminal_font
-                                            ),
-                                            None => format!(
-                                                "{} {}",
-                                                self.tr("font:", "字体："),
-                                                self.terminal_font
-                                            ),
-                                        };
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgba(if self.theme_font_missing.is_some() {
-                                                self.theme.warn
-                                            } else {
-                                                self.theme.muted
-                                            }))
-                                            .child(font_note)
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(320.0))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(field_label_string(&self.theme, self.tr(
-                                "EDITOR & SOURCE CONTROL",
-                                "编辑器与源代码管理",
-                            )))
-                            .child(
-                                kit::row(
-                                    div().id("setting-auto-save"),
-                                    &self.theme,
-                                    kit::RowProps::list(),
-                                )
-                                    .gap_2()
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.cycle_auto_save(cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .w(px(24.0))
-                                            .text_xs()
-                                            .text_color(rgba(self.theme.accent))
-                                            .child("↻"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgba(self.theme.text_secondary))
-                                            .child(format!(
-                                                "{}: {}",
-                                                self.tr("auto save", "自动保存"),
-                                                match self.settings.editor.auto_save {
-                                                    AutoSaveMode::Off => self.tr("off", "关闭"),
-                                                    AutoSaveMode::AfterDelay =>
-                                                        self.tr("after delay", "延迟后"),
-                                                    AutoSaveMode::OnFocusChange =>
-                                                        self.tr("on focus change", "焦点变化时"),
-                                                    AutoSaveMode::OnWindowChange =>
-                                                        self.tr("on window change", "窗口失焦时"),
-                                                }
-                                            )),
-                                    ),
-                            )
-                            .child(self.settings_toggle_row(
-                                "setting-confirm-delete",
-                                self.tr("confirm before delete", "删除前确认"),
-                                self.settings.explorer.confirm_delete,
-                                SettingsToggle::ConfirmDelete,
-                                cx,
-                            ))
-                            .child(self.settings_toggle_row(
-                                "setting-auto-reveal",
-                                self.tr("auto reveal the active file", "自动定位当前文件"),
-                                self.settings.explorer.auto_reveal,
-                                SettingsToggle::AutoReveal,
-                                cx,
-                            ))
-                            .child(self.settings_toggle_row(
-                                "setting-preview-tabs",
-                                self.tr("preview tabs on single click", "单击打开预览标签"),
-                                self.settings.editor.preview_tabs,
-                                SettingsToggle::PreviewTabs,
-                                cx,
-                            ))
-                            .child(self.settings_toggle_row(
-                                "setting-use-gitignore",
-                                self.tr("search uses .gitignore", "搜索使用 .gitignore"),
-                                self.settings.search.use_gitignore,
-                                SettingsToggle::UseGitignore,
-                                cx,
-                            ))
-                            .child(
-                                div()
-                                    .pt_2()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .text_xs()
-                                            .text_color(rgba(self.theme.faint))
-                                            .child(self.tr(
-                                                "Less common options are not exposed; they use the shipped defaults.",
-                                                "不常用的选项不开放，使用内置默认值。",
-                                            )),
-                                    )
-                                    .child(
-                                        kit::button(
-                                            div().id("restore-editor-scm"),
-                                            &self.theme,
-                                            kit::ButtonKind::Primary,
-                                            kit::ButtonSize::Compact,
-                                        )
-                                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                                this.request_settings_reset(
-                                                    SettingsReset::EditorScm,
-                                                    cx,
-                                                );
-                                            }))
-                                            .child(self.tr("Restore defaults", "恢复默认")),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(320.0))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(field_label_string(&self.theme, self.tr("SSH", "SSH")))
-                            .child(
-                                kit::row(
-                                    div().id("setting-ssh-idle-timeout"),
-                                    &self.theme,
-                                    kit::RowProps::list(),
-                                )
-                                .gap_2()
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.cycle_ssh_idle_timeout();
-                                    this.save_settings();
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .w(px(24.0))
-                                        .text_xs()
-                                        .text_color(rgba(self.theme.accent))
-                                        .child("↻"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(rgba(self.theme.text_secondary))
-                                        .child(format!(
-                                            "{}: {}",
-                                            self.tr("idle timeout", "空闲超时"),
-                                            self.ssh_idle_timeout_label()
-                                        )),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .whitespace_normal()
-                                    .text_xs()
-                                    .text_color(rgba(self.theme.faint))
-                                    .child(self.tr(
-                                        "0 never disconnects a silent connection; the 30 s keepalive probe still detects a dead link.",
-                                        "0 表示连接沉默时也不断开；30 秒一次的保活探测仍会发现死链。",
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div().text_xs().text_color(rgba(self.theme.faint)).child(
-                            self.tr(
-                                "UI language covers the main window, Settings, dialogs, files, editor, Git and SSH controls.",
-                                "界面语言覆盖主窗口、设置、对话框、文件树、编辑器、Git 与 SSH 控件。",
-                            ),
-                        ),
-                    )
-                    .into_any_element()
-            }
-            SettingsTab::Agents => {
-                // A remote window monitors the SSH host, a local window the
-                // machine running CobDeck. Show the list the active scan fills
-                // instead of the (empty) local list in remote windows.
-                let remote = self.is_remote();
-                let views = if remote {
-                    &self.remote_agents
-                } else {
-                    &self.agents
-                };
-                let scanning = if remote {
-                    self.remote_agents_scanning
-                } else {
-                    self.agents_scanning
-                };
-                let mut rows = Vec::new();
-                for view in views {
-                    let definition = &view.agent.definition;
-                    let id = definition.id.clone();
-                    // A saved definition can also carry `enabled: false`; both
-                    // flags have to agree or the row could never be turned
-                    // back on.
-                    let disabled = self.settings.disabled(&id) || !definition.enabled;
-                    let installed = view.installed;
-                    let enabled = installed && !disabled;
-                    rows.push(
-                        kit::row(
-                            div().id(SharedString::from(format!("setting-agent-{id}"))),
-                            &self.theme,
-                            kit::RowProps {
-                                height: 32.0,
-                                ..kit::RowProps::list()
-                            },
-                        )
-                        .rounded(px(self.theme.metrics().radius_md))
-                        .gap_2()
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            let defined_disabled = this
-                                .settings
-                                .agents
-                                .iter()
-                                .any(|agent| agent.id == id && !agent.enabled);
-                            let next = !(this.settings.disabled(&id) || defined_disabled);
-                            this.settings.set_disabled(&id, next);
-                            if let Some(agent) =
-                                this.settings.agents.iter_mut().find(|agent| agent.id == id)
-                            {
-                                agent.enabled = !next;
-                            }
-                            this.save_settings();
-                            this.scan_agents(cx);
-                            cx.notify();
-                        }))
-                        .child(kit::toggle(div(), &self.theme, enabled))
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_sm()
-                                .text_color(rgba(if installed {
-                                    self.theme.text
-                                } else {
-                                    self.theme.dim
-                                }))
-                                .child(
-                                    definition
-                                        .localized_name(matches!(
-                                            self.settings.language,
-                                            Language::Zh
-                                        ))
-                                        .to_string(),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgba(if installed {
-                                    self.theme.muted
-                                } else {
-                                    self.theme.danger
-                                }))
-                                .child(if installed {
-                                    view.version.clone().unwrap_or_else(|| {
-                                        self.tr("installed", "已安装").to_string()
-                                    })
-                                } else {
-                                    self.tr("not installed", "未安装").to_string()
-                                }),
-                        )
-                        .into_any_element(),
-                    );
-                }
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(rgba(self.theme.faint))
-                                    .child(if scanning {
-                                        self.tr(
-                                            "Scanning installed agents…",
-                                            "正在扫描已安装的 Agent…",
-                                        )
-                                    } else if remote {
-                                        self.tr(
-                                            "Agents on the connected SSH host.",
-                                            "当前 SSH 主机上的 Agent。",
-                                        )
-                                    } else {
-                                        self.tr(
-                                            "Agents installed on this machine.",
-                                            "本机已安装的 Agent。",
-                                        )
-                                    }),
-                            )
-                            .child(
-                                kit::button(
-                                    div().id("refresh-agents"),
-                                    &self.theme,
-                                    kit::ButtonKind::Primary,
-                                    kit::ButtonSize::Compact,
-                                )
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.rescan_agents(cx);
-                                }))
-                                .child(self.tr("Refresh", "刷新")),
-                            ),
-                    )
-                    .children(rows)
-                    .child(
-                        kit::text_action(
-                            div().id("add-custom-agent").pt_2(),
-                            &self.theme,
-                            kit::ActionTone::Accent,
-                        )
-                        .on_click(cx.listener(|this, _event, window, cx| {
-                            this.theme_menu_open = false;
-                            this.open_custom_agent(window, cx);
-                        }))
-                        .child(self.tr("+ Register custom agent", "+ 注册自定义 Agent")),
-                    )
-                    .when(views.is_empty(), |this| {
-                        this.child(div().text_xs().text_color(rgba(self.theme.muted)).child(
-                            self.tr(
-                                "No agents discovered yet; press Refresh to scan.",
-                                "还没有发现 Agent，点击“刷新”重新扫描。",
-                            ),
-                        ))
-                    })
-                    .into_any_element()
-            }
-            SettingsTab::Shortcuts => {
-                let mut rows = Vec::new();
-                let shortcuts = self.settings.shortcuts.clone();
-                for (key, value) in &self.settings.shortcuts {
-                    let action = key.clone();
-                    let recording = self.recording_shortcut.as_deref() == Some(key.as_str());
-                    // Prefix chords ("Ctrl+B c") contain a space and cannot
-                    // collide with a single keystroke; two single chords that
-                    // are equal would silently shadow each other.
-                    let conflict = !recording
-                        && !value.contains(' ')
-                        && shortcuts
-                            .values()
-                            .filter(|other| other.eq_ignore_ascii_case(value))
-                            .count()
-                            > 1;
-                    rows.push(
-                        kit::row(
-                            div().id(SharedString::from(format!("shortcut-{key}"))),
-                            &self.theme,
-                            kit::RowProps {
-                                padding_left: 4.0,
-                                padding_right: 4.0,
-                                ..kit::RowProps::list()
-                            },
-                        )
-                        .rounded(px(self.theme.metrics().radius_sm))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.recording_shortcut = Some(action.clone());
-                            cx.notify();
-                        }))
-                        .border_b_1()
-                        .border_color(rgba(self.theme.border))
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_xs()
-                                .text_color(rgba(self.theme.muted))
-                                .child(key.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgba(if recording || conflict {
-                                    self.theme.warn
-                                } else {
-                                    self.theme.accent
-                                }))
-                                .child(if recording {
-                                    self.tr("press keys…", "按下快捷键…")
-                                } else if conflict {
-                                    format!("{} (!)", value)
-                                } else {
-                                    value.clone()
-                                }),
-                        )
-                        .into_any_element(),
-                    );
-                }
-                div()
-                    .flex()
-                    .flex_col()
-                    .children(rows)
-                    .child(
-                        div()
-                            .pt_2()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(rgba(self.theme.faint))
-                                    .child(self.tr(
-                                        "Click a shortcut, then press the new key combination. Esc cancels.",
-                                        "点击一个快捷键，然后按下新的组合键；Esc 取消。",
-                                    )),
-                            )
-                            .child(
-                                kit::button(
-                                    div().id("restore-shortcuts"),
-                                    &self.theme,
-                                    kit::ButtonKind::Primary,
-                                    kit::ButtonSize::Compact,
-                                )
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.request_settings_reset(
-                                            SettingsReset::Shortcuts,
-                                            cx,
-                                        );
-                                    }))
-                                    .child(self.tr("Restore defaults", "恢复默认")),
-                            ),
-                    )
-                    .into_any_element()
-            }
-            SettingsTab::About => div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .text_sm()
-                .child(div().child(format!("{} {}", cob_brand::NAME, cob_brand::VERSION)))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgba(self.theme.muted))
-                        .child("Rust 2024 · GPUI · alacritty_terminal · russh"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgba(self.theme.muted))
-                        .child(format!(
-                            "theme: {}\nstate: {}\nsettings: {}",
-                            self.theme.data.name,
-                            self.state_path.display(),
-                            self.settings_path.display()
-                        )),
-                )
-                .into_any_element(),
+            SettingsTab::General => self.settings_general(cx),
+            SettingsTab::Agents => self.settings_agents(cx),
+            SettingsTab::Shortcuts => self.settings_shortcuts(cx),
+            SettingsTab::About => self.settings_about(),
         };
 
         kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))
             .child(kit::fade_body(
                 div()
                     .w(px(640.0))
-                    .max_h(px(600.0))
+                    .max_h(px(640.0))
+                    .overflow_hidden()
                     .rounded_lg()
                     .bg(rgba(self.theme.panel))
                     .border_1()
                     .border_color(rgba(self.theme.border_strong))
-                    .p_4()
                     .flex()
                     .flex_col()
-                    .gap_3()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
+                            .px_5()
+                            .pt_4()
+                            .pb_2()
                             .child(
                                 div()
                                     .flex_1()
@@ -1478,10 +687,17 @@ impl CobDeckApp {
                                     .child(self.tr("Settings", "设置")),
                             )
                             .child(
-                                kit::row_action(
-                                    div().id("settings-close"),
+                                kit::icon_button(
+                                    div()
+                                        .id("settings-close")
+                                        .size(px(26.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(self.theme.metrics().radius_sm))
+                                        .text_lg()
+                                        .text_color(rgba(self.theme.muted)),
                                     &self.theme,
-                                    kit::ActionTone::Muted,
                                 )
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.close_settings(cx);
@@ -1492,7 +708,10 @@ impl CobDeckApp {
                     .child(
                         div()
                             .flex()
+                            .items_center()
                             .gap_1()
+                            .px_4()
+                            .pb_1()
                             .child(tab(self.tr("General", "通用"), SettingsTab::General))
                             .child(tab(self.tr("Agents", "Agent"), SettingsTab::Agents))
                             .child(tab(self.tr("Shortcuts", "快捷键"), SettingsTab::Shortcuts))
@@ -1504,12 +723,819 @@ impl CobDeckApp {
                             .flex_1()
                             .min_h(px(0.0))
                             .overflow_y_scroll()
+                            .px_5()
                             .pt_2()
+                            .pb_5()
                             .child(body),
                     ),
                 self.enter_animation(),
             ))
             .into_any_element()
+    }
+
+    /// General settings, grouped into three sections in one column: labels are
+    /// left-aligned and every control sits on the same right edge.
+    fn settings_general(&self, cx: &Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(self.settings_appearance(cx))
+            .child(self.settings_editor_section(cx))
+            .child(self.settings_ssh_section(cx))
+            .into_any_element()
+    }
+
+    fn settings_appearance(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = &self.theme;
+        let language = self.settings.language;
+        let font_size = self.settings.font_size;
+
+        let language_row = settings_row(
+            theme,
+            self.tr("Language", "语言"),
+            None,
+            div()
+                .flex()
+                .gap_1()
+                .child(seg_button(
+                    theme,
+                    "English".to_string(),
+                    language == Language::En,
+                    cx.listener(|this, _event, _window, cx| {
+                        this.settings.language = Language::En;
+                        this.theme_menu_open = false;
+                        this.sync_ssh_secret_tooltip(cx);
+                        this.save_settings();
+                        cx.notify();
+                    }),
+                ))
+                .child(seg_button(
+                    theme,
+                    "中文".to_string(),
+                    language == Language::Zh,
+                    cx.listener(|this, _event, _window, cx| {
+                        this.settings.language = Language::Zh;
+                        this.theme_menu_open = false;
+                        this.sync_ssh_secret_tooltip(cx);
+                        this.save_settings();
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element(),
+        );
+
+        let (theme_errors, theme_warnings) = theme::diagnostics();
+        let theme_problem = if !theme_errors.is_empty() {
+            Some(format!(
+                "{} ({})",
+                self.tr(
+                    "some theme files could not be loaded",
+                    "部分主题文件无法加载"
+                ),
+                theme_errors.len()
+            ))
+        } else if !theme_warnings.is_empty() {
+            Some(format!(
+                "{} ({})",
+                self.tr("some theme files have warnings", "部分主题文件有警告"),
+                theme_warnings.len()
+            ))
+        } else {
+            None
+        };
+        // One line per diagnostic, with the file path the parser saw. The list
+        // is only built while the details are open.
+        let details_open = self.theme_details_open;
+        let diagnostics: Vec<String> = theme_errors
+            .iter()
+            .map(|error| format!("error · {}: {}", error.path, error.message))
+            .chain(
+                theme_warnings
+                    .iter()
+                    .map(|warning| format!("warning · {}: {}", warning.path, warning.message)),
+            )
+            .collect();
+        let diagnostics_copy = diagnostics.join("\n");
+        let menu_open = self.theme_menu_open;
+
+        let mut options = Vec::new();
+        // Built-in themes and user `themes/*.toml` files are shown in separate
+        // groups: the same list, but the user group answers "is my file
+        // actually being picked up?" at a glance.
+        let catalog = theme::catalog();
+        let builtin: Vec<_> = catalog
+            .iter()
+            .filter(|theme_data| !theme_data.id.is_user())
+            .collect();
+        let user: Vec<_> = catalog
+            .iter()
+            .filter(|theme_data| theme_data.id.is_user())
+            .collect();
+        let group_header = |label: &'static str| {
+            div()
+                .px_2()
+                .pt_1()
+                .text_xs()
+                .text_color(rgba(theme.faint))
+                .child(label)
+                .into_any_element()
+        };
+        options.push(group_header(self.tr("BUILT-IN", "内置")));
+        for theme_data in builtin {
+            options.push(self.theme_option_row(theme_data, cx));
+        }
+        options.push(group_header(self.tr("USER", "用户")));
+        if user.is_empty() {
+            options.push(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgba(theme.muted))
+                    .child(self.tr("No user themes yet.", "还没有用户主题。"))
+                    .into_any_element(),
+            );
+        }
+        for theme_data in user {
+            options.push(self.theme_option_row(theme_data, cx));
+        }
+
+        let current_name = theme.data.name.clone();
+        let current_accent = theme.accent;
+        let theme_row = settings_row(
+            theme,
+            self.tr("Theme", "主题"),
+            None,
+            div()
+                .relative()
+                .w(px(260.0))
+                .child(
+                    kit::field_trigger(div().id("theme-select").w_full(), theme, menu_open)
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            // Opening the list is the reload point: a theme
+                            // file added while Settings stayed open shows
+                            // up here without a separate Reload button.
+                            if !this.theme_menu_open {
+                                this.refresh_themes(cx);
+                            }
+                            this.theme_menu_open = !this.theme_menu_open;
+                            cx.notify();
+                        }))
+                        .child(div().size(px(8.0)).rounded_full().bg(rgba(current_accent)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .text_sm()
+                                .text_color(rgba(theme.text))
+                                .child(current_name),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(theme.muted))
+                                .child(if menu_open { "▴" } else { "▾" }),
+                        ),
+                )
+                .when(menu_open, |this| {
+                    let menu = kit::menu_surface(theme)
+                        .id("theme-menu")
+                        .absolute()
+                        .top(px(36.0))
+                        .right_0()
+                        .w(px(260.0))
+                        .max_h(px(260.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(options);
+                    this.child(deferred(crate::ui::motion::fade_in(
+                        menu,
+                        "theme-menu-enter",
+                        self.enter_animation(),
+                    )))
+                })
+                .into_any_element(),
+        );
+
+        let font_size_row = settings_row(
+            theme,
+            self.tr("Font size", "字号"),
+            None,
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .rounded(px(theme.metrics().radius_sm))
+                        .border(px(theme.metrics().border_width))
+                        .border_color(rgba(theme.border_strong))
+                        .bg(rgba(theme.input_bg))
+                        .child(stepper_button(
+                            theme,
+                            "font-smaller",
+                            "−",
+                            cx.listener(|this, _event, _window, cx| {
+                                this.settings.font_size = (this.settings.font_size - 1.0).max(10.0);
+                                this.apply_font_size(cx);
+                                this.save_settings();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .w(px(56.0))
+                                .text_center()
+                                .text_xs()
+                                .text_color(rgba(theme.text))
+                                .child(format!("{font_size:.0} px")),
+                        )
+                        .child(stepper_button(
+                            theme,
+                            "font-larger",
+                            "+",
+                            cx.listener(|this, _event, _window, cx| {
+                                this.settings.font_size = (this.settings.font_size + 1.0).min(22.0);
+                                this.apply_font_size(cx);
+                                this.save_settings();
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .font_family(self.terminal_font.clone())
+                        .text_size(px(font_size))
+                        .text_color(rgba(theme.text_secondary))
+                        .child(format!("Aa {}", cob_brand::NAME)),
+                )
+                .into_any_element(),
+        );
+
+        // The theme decides the terminal font. When the requested family is
+        // not installed the bundled one is used, and this hint is the only
+        // place that says so.
+        let font_hint = self.theme_font_missing.as_ref().map(|requested| {
+            (
+                SharedString::from(format!(
+                    "{} \"{}\" — {} {}",
+                    self.tr("theme font", "主题字体"),
+                    requested,
+                    self.tr("not installed, using", "未安装，已回退到"),
+                    self.terminal_font
+                )),
+                theme.warn,
+            )
+        });
+        let font_row = settings_row(
+            theme,
+            self.tr("Font", "字体"),
+            font_hint,
+            div()
+                .max_w(px(260.0))
+                .overflow_hidden()
+                .truncate()
+                .text_xs()
+                .text_color(rgba(theme.muted))
+                .child(self.terminal_font.clone())
+                .into_any_element(),
+        );
+
+        let window_row = self.settings_toggle_row(
+            "window-material",
+            self.tr("Frosted window", "毛玻璃窗口"),
+            None,
+            self.settings.window_material,
+            SettingsToggle::WindowMaterial,
+            cx,
+        );
+        let panes_row = self.settings_toggle_row(
+            "frosted-panes",
+            self.tr("Frosted content", "毛玻璃内容区"),
+            Some(SharedString::from(
+                self.tr("Needs Frosted window.", "需先开启毛玻璃窗口。"),
+            )),
+            self.settings.frosted_panes,
+            SettingsToggle::FrostedPanes,
+            cx,
+        );
+
+        let mut rows = vec![language_row, theme_row];
+        if let Some(problem) = theme_problem {
+            rows.push(
+                div()
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(rgba(theme.warn))
+                            .child(problem),
+                    )
+                    .child(
+                        kit::button(
+                            div().id("theme-details-toggle"),
+                            theme,
+                            kit::ButtonKind::Ghost,
+                            kit::ButtonSize::Compact,
+                        )
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.theme_details_open = !this.theme_details_open;
+                            cx.notify();
+                        }))
+                        .child(if details_open {
+                            self.tr("Hide details", "收起详情")
+                        } else {
+                            self.tr("Details", "详情")
+                        }),
+                    )
+                    .into_any_element(),
+            );
+            if details_open {
+                rows.push(
+                    div()
+                        .px_3()
+                        .pb_2()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div().flex().justify_end().child(
+                                kit::button(
+                                    div().id("theme-details-copy"),
+                                    theme,
+                                    kit::ButtonKind::Ghost,
+                                    kit::ButtonSize::Compact,
+                                )
+                                .on_click(cx.listener(move |_this, _event, _window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        diagnostics_copy.clone(),
+                                    ));
+                                }))
+                                .child(self.tr("Copy", "复制")),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .id("theme-details")
+                                .max_h(px(140.0))
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .children(diagnostics.iter().map(|line| {
+                                    div()
+                                        .whitespace_normal()
+                                        .text_xs()
+                                        .text_color(rgba(theme.muted))
+                                        .child(line.clone())
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+        rows.push(font_size_row);
+        rows.push(font_row);
+        rows.push(window_row);
+        rows.push(panes_row);
+
+        let open_folder = theme::directory().map(|dir| {
+            kit::text_action(
+                div().id("open-themes-folder").text_xs(),
+                theme,
+                kit::ActionTone::Muted,
+            )
+            .on_click(cx.listener(move |_this, _event, _window, cx| {
+                // The folder may not exist yet on a fresh profile; create it
+                // so the file manager opens somewhere.
+                if let Err(error) = std::fs::create_dir_all(&dir) {
+                    log::warn!("create themes dir {}: {error}", dir.display());
+                }
+                if let Err(error) = crate::platform::open_directory(&dir) {
+                    log::warn!("open themes dir {}: {error}", dir.display());
+                }
+                cx.notify();
+            }))
+            .child(self.tr("Open themes folder", "打开主题目录"))
+            .into_any_element()
+        });
+
+        settings_section(theme, self.tr("APPEARANCE", "外观"), open_folder, rows)
+    }
+
+    fn settings_editor_section(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = &self.theme;
+        let auto_save = match self.settings.editor.auto_save {
+            AutoSaveMode::Off => self.tr("Off", "关闭"),
+            AutoSaveMode::AfterDelay => self.tr("After delay", "延迟后"),
+            AutoSaveMode::OnFocusChange => self.tr("On focus change", "焦点变化时"),
+            AutoSaveMode::OnWindowChange => self.tr("On window change", "窗口失焦时"),
+        };
+        let rows = vec![
+            self.settings_cycle_row(
+                "setting-auto-save",
+                self.tr("Auto save", "自动保存"),
+                auto_save,
+                None,
+                cx,
+                |this, cx| this.cycle_auto_save(cx),
+            ),
+            self.settings_toggle_row(
+                "setting-confirm-delete",
+                self.tr("Confirm before delete", "删除前确认"),
+                None,
+                self.settings.explorer.confirm_delete,
+                SettingsToggle::ConfirmDelete,
+                cx,
+            ),
+            self.settings_toggle_row(
+                "setting-auto-reveal",
+                self.tr("Reveal active file", "自动定位当前文件"),
+                None,
+                self.settings.explorer.auto_reveal,
+                SettingsToggle::AutoReveal,
+                cx,
+            ),
+            self.settings_toggle_row(
+                "setting-preview-tabs",
+                self.tr("Preview tabs on single click", "单击打开预览标签"),
+                None,
+                self.settings.editor.preview_tabs,
+                SettingsToggle::PreviewTabs,
+                cx,
+            ),
+            self.settings_toggle_row(
+                "setting-use-gitignore",
+                self.tr("Search respects .gitignore", "搜索使用 .gitignore"),
+                None,
+                self.settings.search.use_gitignore,
+                SettingsToggle::UseGitignore,
+                cx,
+            ),
+        ];
+        let restore = kit::text_action(
+            div().id("restore-editor-scm").text_xs(),
+            theme,
+            kit::ActionTone::Muted,
+        )
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.request_settings_reset(SettingsReset::EditorScm, cx);
+        }))
+        .child(self.tr("Restore defaults", "恢复默认"))
+        .into_any_element();
+        settings_section(
+            theme,
+            self.tr("EDITOR & FILES", "编辑器与文件"),
+            Some(restore),
+            rows,
+        )
+    }
+
+    fn settings_ssh_section(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = &self.theme;
+        let rows = vec![self.settings_cycle_row(
+            "setting-ssh-idle-timeout",
+            self.tr("Idle timeout", "空闲超时"),
+            self.ssh_idle_timeout_label(),
+            Some(SharedString::from(self.tr(
+                "Never at 0; the keepalive probe still detects dead links.",
+                "0 表示永不断开；保活探测仍能发现死链。",
+            ))),
+            cx,
+            |this, cx| {
+                this.cycle_ssh_idle_timeout();
+                this.save_settings();
+                cx.notify();
+            },
+        )];
+        settings_section(theme, self.tr("SSH", "SSH"), None, rows)
+    }
+
+    fn settings_agents(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = &self.theme;
+        // A remote window monitors the SSH host, a local window the machine
+        // running CobDeck. Show the list the active scan fills instead of the
+        // (empty) local list in remote windows.
+        let remote = self.is_remote();
+        let views = if remote {
+            &self.remote_agents
+        } else {
+            &self.agents
+        };
+        let scanning = if remote {
+            self.remote_agents_scanning
+        } else {
+            self.agents_scanning
+        };
+        let zh = matches!(self.settings.language, Language::Zh);
+        let mut rows = Vec::new();
+        for view in views {
+            let definition = &view.agent.definition;
+            let id = definition.id.clone();
+            // A saved definition can also carry `enabled: false`; both flags
+            // have to agree or the row could never be turned back on.
+            let disabled = self.settings.disabled(&id) || !definition.enabled;
+            let installed = view.installed;
+            let enabled = installed && !disabled;
+            let status = if installed {
+                view.version
+                    .clone()
+                    .unwrap_or_else(|| self.tr("installed", "已安装").to_string())
+            } else {
+                self.tr("not installed", "未安装").to_string()
+            };
+            rows.push(
+                kit::row(
+                    div().id(SharedString::from(format!("setting-agent-{id}"))),
+                    theme,
+                    kit::RowProps {
+                        height: 40.0,
+                        padding_left: 10.0,
+                        padding_right: 12.0,
+                        ..kit::RowProps::list()
+                    },
+                )
+                .gap_3()
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    let defined_disabled = this
+                        .settings
+                        .agents
+                        .iter()
+                        .any(|agent| agent.id == id && !agent.enabled);
+                    let next = !(this.settings.disabled(&id) || defined_disabled);
+                    this.settings.set_disabled(&id, next);
+                    if let Some(agent) =
+                        this.settings.agents.iter_mut().find(|agent| agent.id == id)
+                    {
+                        agent.enabled = !next;
+                    }
+                    this.save_settings();
+                    this.scan_agents(cx);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .text_sm()
+                        .text_color(rgba(if installed { theme.text } else { theme.dim }))
+                        .child(definition.localized_name(zh).to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(if installed { theme.muted } else { theme.dim }))
+                        .child(status),
+                )
+                .child(kit::toggle(div(), theme, enabled))
+                .into_any_element(),
+            );
+        }
+        if rows.is_empty() {
+            rows.push(
+                div()
+                    .px_3()
+                    .py_3()
+                    .text_xs()
+                    .text_color(rgba(theme.muted))
+                    .child(self.tr("No agents discovered.", "没有发现 Agent。"))
+                    .into_any_element(),
+            );
+        }
+        let refresh = kit::button(
+            div().id("refresh-agents"),
+            theme,
+            kit::ButtonKind::Secondary,
+            kit::ButtonSize::Compact,
+        )
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.rescan_agents(cx);
+        }))
+        .child(self.tr("Refresh", "刷新"))
+        .into_any_element();
+        let caption = if remote {
+            self.tr("AGENTS ON THIS HOST", "此主机上的 AGENT")
+        } else {
+            self.tr("AGENTS ON THIS MACHINE", "本机 AGENT")
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(settings_section(theme, caption, Some(refresh), rows))
+            .when(scanning, |this| {
+                this.child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .text_color(rgba(theme.muted))
+                        .child(self.tr("Scanning installed agents…", "正在扫描已安装的 Agent…")),
+                )
+            })
+            .child(
+                kit::text_action(
+                    div().id("add-custom-agent").text_xs(),
+                    theme,
+                    kit::ActionTone::Accent,
+                )
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.theme_menu_open = false;
+                    this.open_custom_agent(window, cx);
+                }))
+                .child(self.tr("+ Register custom agent", "+ 注册自定义 Agent")),
+            )
+            .into_any_element()
+    }
+
+    fn settings_shortcuts(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = &self.theme;
+        let mut rows = Vec::new();
+        let shortcuts = self.settings.shortcuts.clone();
+        // A settings map is sorted by action id, which puts "palette" between
+        // "next_tab" and "prev_tab". Group related actions instead so the list
+        // reads as a tool the user can scan.
+        let mut entries: Vec<(&String, &String)> = self.settings.shortcuts.iter().collect();
+        entries.sort_by_key(|(action, _)| {
+            (
+                shortcut_rank(action.as_str()),
+                self.shortcut_label(action.as_str()).to_lowercase(),
+            )
+        });
+        for (key, value) in entries {
+            let action = key.clone();
+            let recording = self.recording_shortcut.as_deref() == Some(key.as_str());
+            // Prefix chords ("Ctrl+B c") contain a space and cannot collide
+            // with a single keystroke; two single chords that are equal would
+            // silently shadow each other.
+            let conflict = !recording
+                && !value.contains(' ')
+                && shortcuts
+                    .values()
+                    .filter(|other| other.eq_ignore_ascii_case(value))
+                    .count()
+                    > 1;
+            rows.push(
+                kit::row(
+                    div().id(SharedString::from(format!("shortcut-{key}"))),
+                    theme,
+                    kit::RowProps {
+                        height: 38.0,
+                        padding_left: 10.0,
+                        padding_right: 12.0,
+                        ..kit::RowProps::list()
+                    },
+                )
+                .gap_3()
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.recording_shortcut = Some(action.clone());
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_sm()
+                        .text_color(rgba(theme.text_secondary))
+                        .child(self.shortcut_label(key)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(if recording || conflict {
+                            theme.warn
+                        } else {
+                            theme.accent
+                        }))
+                        .child(if recording {
+                            self.tr("press keys…", "按下快捷键…").to_string()
+                        } else if conflict {
+                            format!("{value} (!)")
+                        } else {
+                            value.clone()
+                        }),
+                )
+                .into_any_element(),
+            );
+        }
+        let restore = kit::text_action(
+            div().id("restore-shortcuts").text_xs(),
+            theme,
+            kit::ActionTone::Muted,
+        )
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.request_settings_reset(SettingsReset::Shortcuts, cx);
+        }))
+        .child(self.tr("Restore defaults", "恢复默认"))
+        .into_any_element();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(settings_section(
+                theme,
+                self.tr("KEYBOARD SHORTCUTS", "键盘快捷键"),
+                Some(restore),
+                rows,
+            ))
+            .child(
+                div()
+                    .px_1()
+                    .whitespace_normal()
+                    .text_xs()
+                    .text_color(rgba(theme.faint))
+                    .child(self.tr(
+                        "Click a shortcut and press the new keys. Esc cancels.",
+                        "点击快捷键后按下新的组合键；Esc 取消。",
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn settings_about(&self) -> AnyElement {
+        let theme = &self.theme;
+        let value = |text: String| {
+            div()
+                .max_w(px(360.0))
+                .overflow_hidden()
+                .truncate()
+                .text_xs()
+                .text_color(rgba(theme.muted))
+                .child(text)
+                .into_any_element()
+        };
+        let rows = vec![
+            settings_row(
+                theme,
+                self.tr("Version", "版本"),
+                None,
+                value(format!("{} {}", cob_brand::NAME, cob_brand::VERSION)),
+            ),
+            settings_row(
+                theme,
+                self.tr("Built with", "技术栈"),
+                None,
+                value("Rust 2024 · GPUI · alacritty_terminal · russh".to_string()),
+            ),
+            settings_row(
+                theme,
+                self.tr("Theme", "主题"),
+                None,
+                value(self.theme.data.name.clone()),
+            ),
+            settings_row(
+                theme,
+                self.tr("State", "状态文件"),
+                None,
+                value(self.state_path.display().to_string()),
+            ),
+            settings_row(
+                theme,
+                self.tr("Settings", "设置文件"),
+                None,
+                value(self.settings_path.display().to_string()),
+            ),
+        ];
+        settings_section(theme, self.tr("ABOUT", "关于"), None, rows)
+    }
+
+    /// Human label for a shortcut action id, so the list reads as actions
+    /// instead of raw settings keys.
+    fn shortcut_label(&self, action: &str) -> String {
+        match action {
+            "palette" => self.tr("Command palette", "命令面板"),
+            "quick_open" => self.tr("Quick open", "快速打开"),
+            "toggle_sidebar" => self.tr("Toggle sidebar", "切换侧边栏"),
+            "toggle_dock" => self.tr("Toggle dock", "切换右侧面板"),
+            "save" => self.tr("Save file", "保存文件"),
+            "split_right" => self.tr("Split right", "向右分屏"),
+            "split_down" => self.tr("Split down", "向下分屏"),
+            "close_pane" => self.tr("Close pane", "关闭窗格"),
+            "new_tab" => self.tr("New tab", "新建标签"),
+            "next_tab" => self.tr("Next tab", "下一个标签"),
+            "prev_tab" => self.tr("Previous tab", "上一个标签"),
+            "focus_pane" => self.tr("Focus pane", "聚焦窗格"),
+            "go_back" => self.tr("Go back", "后退"),
+            "go_forward" => self.tr("Go forward", "前进"),
+            "markdown_preview" => self.tr("Markdown preview", "Markdown 预览"),
+            "find" => self.tr("Find", "查找"),
+            "replace" => self.tr("Replace", "替换"),
+            "new_window" => self.tr("New window", "新建窗口"),
+            other => other,
+        }
+        .to_string()
     }
 
     /// Confirmation for the two restore-default buttons. Both rewrite saved
@@ -1521,19 +1547,19 @@ impl CobDeckApp {
         let (title, body) = match target {
             SettingsReset::EditorScm => (
                 self.tr(
-                    "Restore editor & source control defaults?",
-                    "恢复编辑器与源代码管理默认设置？",
+                    "Restore editor & file defaults?",
+                    "恢复编辑器与文件默认设置？",
                 ),
                 self.tr(
-                    "Auto save, delete confirmation, reveal, preview tabs, search .gitignore and every hidden editor/SCM value return to their shipped defaults.",
-                    "自动保存、删除确认、自动定位、预览标签、搜索 .gitignore，以及未开放的编辑器/Git 选项都会恢复为内置默认值。",
+                    "Auto save, delete confirmation, reveal, preview tabs and .gitignore filtering return to their defaults. Hidden editor and SCM values reset too.",
+                    "自动保存、删除确认、自动定位、预览标签与搜索 .gitignore 恢复默认，未开放的编辑器与 Git 选项也一并重置。",
                 ),
             ),
             SettingsReset::Shortcuts => (
                 self.tr("Restore default shortcuts?", "恢复默认快捷键？"),
                 self.tr(
-                    "Every shortcut returns to its default key combination. Custom bindings are lost.",
-                    "所有快捷键都会恢复为默认组合键，自定义绑定会丢失。",
+                    "All shortcuts return to their default keys; custom bindings are lost.",
+                    "所有快捷键恢复默认组合键，自定义绑定会丢失。",
                 ),
             ),
         };
@@ -1562,4 +1588,102 @@ impl CobDeckApp {
         )
         .into_any_element()
     }
+}
+
+/// A settings section: a quiet caption, an optional trailing action and the
+/// card that holds the rows. Every tab uses this skeleton, so switching tabs
+/// cannot change the card chrome.
+fn settings_section(
+    theme: &theme::ThemeSnapshot,
+    title: impl Into<SharedString>,
+    trailing: Option<AnyElement>,
+    rows: Vec<AnyElement>,
+) -> AnyElement {
+    let title: SharedString = title.into();
+    let mut header = div().flex().items_center().gap_2().px_1().child(
+        div()
+            .flex_1()
+            .text_xs()
+            .text_color(rgba(theme.faint))
+            .child(title),
+    );
+    if let Some(trailing) = trailing {
+        header = header.child(trailing);
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(header)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .rounded(px(theme.metrics().radius_md))
+                .border(px(theme.metrics().border_width))
+                .border_color(rgba(theme.border_soft))
+                .bg(rgba(theme.panel_alt))
+                .p_1()
+                .children(rows),
+        )
+        .into_any_element()
+}
+
+/// Group order for the shortcut list: navigation, editing, tabs, panes,
+/// layout and windows. Unknown actions sort last.
+fn shortcut_rank(action: &str) -> u8 {
+    match action {
+        "palette" | "quick_open" => 0,
+        "save" => 1,
+        "find" | "replace" | "markdown_preview" => 2,
+        "go_back" | "go_forward" => 3,
+        "new_tab" | "next_tab" | "prev_tab" => 4,
+        "split_right" | "split_down" | "close_pane" | "focus_pane" => 5,
+        "toggle_sidebar" | "toggle_dock" => 6,
+        "new_window" => 7,
+        _ => 9,
+    }
+}
+
+/// One static settings row: the label (and an optional hint line) on the left,
+/// the control on the right. Interactive rows use `kit::row` for their hover.
+fn settings_row(
+    theme: &theme::ThemeSnapshot,
+    label: impl Into<SharedString>,
+    hint: Option<(SharedString, u32)>,
+    control: AnyElement,
+) -> AnyElement {
+    let label: SharedString = label.into();
+    div()
+        .min_h(px(40.0))
+        .px_3()
+        .py_2()
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgba(theme.text_secondary))
+                        .child(label),
+                )
+                .when_some(hint, |this, (hint, color)| {
+                    this.child(
+                        div()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(rgba(color))
+                            .child(hint),
+                    )
+                }),
+        )
+        .child(control)
+        .into_any_element()
 }

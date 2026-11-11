@@ -168,7 +168,10 @@ impl CobDeckApp {
             }
         };
         if host.is_empty() || user.is_empty() {
-            self.ssh.error = Some(self.tr("Host and user are required.", "主机和用户名不能为空。"));
+            self.ssh.error = Some(
+                self.tr("Host and user are required.", "主机和用户名不能为空。")
+                    .to_string(),
+            );
             cx.notify();
             return;
         }
@@ -342,10 +345,13 @@ impl CobDeckApp {
                 session.terminal.kill();
                 let _ = this.update(cx, |this, cx| {
                     this.ssh.busy = false;
-                    this.ssh.error = Some(this.tr(
-                        "remote pwd did not return an absolute path",
-                        "远程 pwd 没有返回绝对路径",
-                    ));
+                    this.ssh.error = Some(
+                        this.tr(
+                            "remote pwd did not return an absolute path",
+                            "远程 pwd 没有返回绝对路径",
+                        )
+                        .to_string(),
+                    );
                     this.show_ssh = true;
                     cx.notify();
                 });

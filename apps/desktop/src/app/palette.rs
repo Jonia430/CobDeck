@@ -149,7 +149,7 @@ impl CobDeckApp {
     ) {
         let Some(service) = self.files_service() else {
             self.palette_busy = false;
-            self.palette_error = Some(self.tr("no workspace", "没有工作区"));
+            self.palette_error = Some(self.tr("no workspace", "没有工作区").to_string());
             cx.notify();
             return;
         };
@@ -185,10 +185,13 @@ impl CobDeckApp {
                                 preview: hit.preview.chars().take(160).collect(),
                             }));
                         if result.timed_out {
-                            this.palette_error = Some(this.tr(
-                                "search timed out; refine the query",
-                                "搜索超时，请缩小查询范围",
-                            ));
+                            this.palette_error = Some(
+                                this.tr(
+                                    "search timed out; refine the query",
+                                    "搜索超时，请缩小查询范围",
+                                )
+                                .to_string(),
+                            );
                         }
                     }
                     Err(error) => this.palette_error = Some(error),
@@ -278,7 +281,7 @@ impl CobDeckApp {
             let index = start + offset;
             let active = index == self.palette_index;
             let label = match item {
-                PaletteItem::Command { command, .. } => self.tr_command(*command),
+                PaletteItem::Command { command, .. } => self.tr_command(*command).to_string(),
                 _ => item.label().to_string(),
             };
             let detail = item.detail().to_string();
