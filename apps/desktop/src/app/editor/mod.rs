@@ -1770,7 +1770,9 @@ impl CobDeckApp {
             );
         }
         let tabs = div()
-            .h(px(26.0))
+            // Same height as the shell's tab bar so both strips share one rule
+            // across the seam with the pane column.
+            .h(px(TOP_BAR_HEIGHT))
             .w_full()
             .min_w(px(0.0))
             .flex()

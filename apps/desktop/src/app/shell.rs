@@ -3,6 +3,9 @@
 //! Child module of `app`. Methods were moved out of `app.rs` mechanically and
 //! still take `CobDeckApp`; they share the state defined in the parent module.
 
+use super::pane_icons::{
+    SPLIT_COLUMN_ICON, SPLIT_ROW_ICON, WORKSPACE_ICON, ZOOM_IN_ICON, ZOOM_OUT_ICON, pane_icon,
+};
 use super::*;
 
 impl CobDeckApp {
@@ -263,12 +266,16 @@ impl CobDeckApp {
                 },
             ))
             .child(
+                // The header row shares the tab bar's height so its bottom
+                // rule lines up with the pane tab strip, the editor tabs and
+                // the dock's path row.
                 div()
+                    .h(px(TOP_BAR_HEIGHT))
                     .px_5()
-                    .pt_4()
-                    .pb_1()
                     .flex()
                     .items_center()
+                    .border_b_1()
+                    .border_color(rgba(self.theme.border))
                     .child(
                         div()
                             .flex_1()
@@ -462,7 +469,7 @@ impl CobDeckApp {
         }
 
         div()
-            .h(px(38.0))
+            .h(px(TOP_BAR_HEIGHT))
             .flex()
             .items_center()
             .bg(self.chrome_bg(self.theme.panel))
@@ -902,7 +909,7 @@ impl CobDeckApp {
                 div()
                     .id(self.element_id("zoom-pane", pane_id))
                     // Same box as the split buttons (their `text_xs` line box),
-                    // so the four header buttons line up and are equally easy
+                    // so the header buttons line up and are equally easy
                     // to click; the glyph is centred in it.
                     .w(px(19.0))
                     .h(px(19.0))
@@ -929,7 +936,10 @@ impl CobDeckApp {
                             this.toggle_pane_zoom(&tab_id, &pane_id, cx);
                         }
                     }))
-                    .child(zoom_icon(zoom_color)),
+                    .child(pane_icon(
+                        if zoomed { ZOOM_IN_ICON } else { ZOOM_OUT_ICON },
+                        zoom_color,
+                    )),
             )
             .child(
                 kit::toolbar_button(
@@ -954,7 +964,7 @@ impl CobDeckApp {
                         );
                     }
                 }))
-                .child("◫"),
+                .child(pane_icon(SPLIT_ROW_ICON, self.theme.muted)),
             )
             .child(
                 kit::toolbar_button(
@@ -979,7 +989,41 @@ impl CobDeckApp {
                         );
                     }
                 }))
-                .child("⬓"),
+                .child(pane_icon(SPLIT_COLUMN_ICON, self.theme.muted)),
+            )
+            .child(
+                // The pane's live directory as a workspace. The header already
+                // carries split and close; this one is about the folder, so it
+                // sits next to them and never re-opens an existing workspace.
+                kit::toolbar_button(
+                    div()
+                        .id(self.element_id("open-workspace", pane_id))
+                        .px_1()
+                        .rounded(px(self.theme.metrics().radius_sm))
+                        .text_xs()
+                        .text_color(rgba(self.theme.muted)),
+                    &self.theme,
+                )
+                .tooltip({
+                    let theme = self.theme.clone();
+                    let label = self
+                        .tr("Open this folder as a workspace", "以此目录打开工作区")
+                        .to_string();
+                    move |_window, cx| {
+                        let lines = vec![label.clone()];
+                        cx.new(|_| TextTooltip::new(theme.clone(), lines)).into()
+                    }
+                })
+                .on_click(cx.listener({
+                    let pane_id = pane_id.to_string();
+                    move |this, _event, window, cx| {
+                        // Keep the click off the header's activate/rename
+                        // handlers: the button opens a workspace, nothing else.
+                        cx.stop_propagation();
+                        this.open_workspace_at_pane(&pane_id, window, cx);
+                    }
+                }))
+                .child(pane_icon(WORKSPACE_ICON, self.theme.muted)),
             )
             .child(
                 kit::toolbar_button(
@@ -1416,35 +1460,6 @@ impl CobDeckApp {
             ))
             .into_any_element()
     }
-}
-
-/// The pane zoom glyph: four corner brackets. It is drawn from bordered boxes
-/// instead of a font character so it matches in every UI font and theme. Its
-/// 10 px frame is the size the split glyphs render at next to it.
-fn zoom_icon(color: u32) -> gpui::Div {
-    let corner = |top: bool, bottom: bool, left: bool, right: bool| {
-        let mut corner = div().absolute().size(px(3.5)).border_color(rgba(color));
-        if top {
-            corner = corner.top_0().border_t(px(1.0));
-        }
-        if bottom {
-            corner = corner.bottom_0().border_b(px(1.0));
-        }
-        if left {
-            corner = corner.left_0().border_l(px(1.0));
-        }
-        if right {
-            corner = corner.right_0().border_r(px(1.0));
-        }
-        corner
-    };
-    div()
-        .relative()
-        .size(px(10.0))
-        .child(corner(true, false, true, false))
-        .child(corner(true, false, false, true))
-        .child(corner(false, true, true, false))
-        .child(corner(false, true, false, true))
 }
 
 /// `unique_title` appends ` #2`, ` #3`, … when several panes share a default

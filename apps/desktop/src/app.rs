@@ -66,6 +66,7 @@ mod keys;
 mod modals;
 mod nav;
 mod palette;
+mod pane_icons;
 mod panes;
 mod remote;
 mod scm;
@@ -115,6 +116,11 @@ static TITLEBAR_LOGO: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
 });
 
 const DOCK_RAIL_WIDTH: f32 = 46.0;
+/// Height of the window's top chrome: the terminal tab bar, the sidebar's
+/// WORKSPACE header, the editor's file tabs and the dock's path row. All four
+/// share this height so their bottom rules form one continuous line across
+/// the window.
+const TOP_BAR_HEIGHT: f32 = 34.0;
 /// Visible width of every splitter (sidebar, editor, dock). The drag handle is
 /// a wider transparent overlay so a 1px line stays easy to grab.
 const SPLITTER_WIDTH: f32 = 1.0;

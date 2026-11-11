@@ -2638,8 +2638,10 @@ impl CobDeckApp {
         let tooltip_text = root.to_string();
         let refresh_label = self.tr("Refresh", "刷新").to_string();
         div()
+            // Matches the tab bar height: the path row's bottom rule continues
+            // the same line as the sidebar, pane tabs and editor tabs.
+            .h(px(TOP_BAR_HEIGHT))
             .px_2()
-            .py_1()
             .flex()
             .items_center()
             .gap_2()

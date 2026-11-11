@@ -271,6 +271,30 @@ impl WorkspaceSet {
         Ok(workspace)
     }
 
+    /// The local workspace rooted at `root`, if one is open. The query is
+    /// canonicalized exactly like [`add_local`](Self::add_local) canonicalizes
+    /// a new root, so a differently spelled or symlinked path still matches.
+    /// The lookup never changes the active workspace.
+    pub fn find_local(&self, root: &Path) -> Option<&Workspace> {
+        let canonical = fs::canonicalize(root).ok().map(simplify_path);
+        let query = canonical.as_deref().unwrap_or(root);
+        self.workspaces.iter().find(|workspace| {
+            workspace
+                .local_root()
+                .is_some_and(|stored| same_path(stored, query))
+        })
+    }
+
+    /// The remote workspace rooted at `root`, if one is open. The query is
+    /// normalized exactly like [`add_remote`](Self::add_remote) normalizes a
+    /// new root; the active workspace is not changed.
+    pub fn find_remote(&self, root: &str) -> Option<&Workspace> {
+        let root = normalize_remote_root(root)?;
+        self.workspaces
+            .iter()
+            .find(|workspace| workspace.remote_root() == Some(root.as_str()))
+    }
+
     pub fn remove(&mut self, id: &str) -> Option<Workspace> {
         let index = self
             .workspaces
@@ -595,6 +619,64 @@ mod tests {
         assert!(set.active_id().is_some());
         let _ = fs::remove_dir_all(first);
         let _ = fs::remove_dir_all(second);
+    }
+
+    #[test]
+    fn find_local_matches_canonically_but_does_not_activate() {
+        let first = temp_dir("find-local-one");
+        let second = temp_dir("find-local-two");
+        let mut set = WorkspaceSet::new_default(first.clone()).unwrap();
+        let first_id = set.active_id().unwrap().to_string();
+        let second_id = set.add_local(second.clone()).unwrap().id;
+        assert!(set.activate(&first_id));
+
+        assert_eq!(
+            set.find_local(&second)
+                .map(|workspace| workspace.id.as_str()),
+            Some(second_id.as_str())
+        );
+        // A dotted spelling canonicalizes to the same folder.
+        assert_eq!(
+            set.find_local(&second.join("."))
+                .map(|workspace| workspace.id.as_str()),
+            Some(second_id.as_str())
+        );
+        assert_eq!(
+            set.active_id(),
+            Some(first_id.as_str()),
+            "a lookup must not switch the active workspace"
+        );
+
+        let missing = temp_dir("find-local-missing");
+        assert!(set.find_local(&missing).is_none());
+        let _ = fs::remove_dir_all(first);
+        let _ = fs::remove_dir_all(second);
+        let _ = fs::remove_dir_all(missing);
+    }
+
+    #[test]
+    fn find_remote_normalizes_the_query_without_activating() {
+        let mut set = WorkspaceSet::default();
+        let first = set.add_remote("/srv/app").unwrap();
+        let second = set.add_remote("/srv/other").unwrap();
+        assert!(set.activate(&first.id));
+
+        assert_eq!(
+            set.find_remote("/srv//other/")
+                .map(|workspace| workspace.id.as_str()),
+            Some(second.id.as_str())
+        );
+        assert_eq!(
+            set.find_remote("/srv/other")
+                .map(|workspace| workspace.id.as_str()),
+            Some(second.id.as_str())
+        );
+        assert!(set.find_remote("/srv/missing").is_none());
+        assert_eq!(
+            set.active_id(),
+            Some(first.id.as_str()),
+            "a lookup must not switch the active workspace"
+        );
     }
 
     #[test]

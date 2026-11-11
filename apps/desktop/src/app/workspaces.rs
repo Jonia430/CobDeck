@@ -666,6 +666,101 @@ impl CobDeckApp {
             }
         }
     }
+
+    /// Open a workspace rooted at this pane's live directory.
+    ///
+    /// A local shell reports its cwd from the OS, so a manual `cd` counts; an
+    /// SSH pane asks its own control channel, exactly like a split does, and
+    /// falls back to the pane's remote root when the probe fails. A workspace
+    /// that already exists for that directory is left untouched: this only
+    /// creates a workspace, it never switches to an existing one.
+    pub(super) fn open_workspace_at_pane(
+        &mut self,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self.panes.get(pane_id) else {
+            return;
+        };
+        if self.is_remote() {
+            let Some(control) = pane.ssh_control.clone() else {
+                return;
+            };
+            let fallback = pane.remote_root.clone();
+            // The probe is a remote exec channel: run it off the frame thread
+            // and cap it, like the split path. A folder the remote shell cannot
+            // report is not worth blocking the click.
+            cx.spawn_in(window, async move |this, cx| {
+                let probed = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    control.probe_shell_cwd(Duration::from_secs(4), 512 * 1024),
+                )
+                .await
+                .ok()
+                .flatten();
+                let Some(root) = probed.or(fallback) else {
+                    return;
+                };
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.open_remote_workspace_at(root, window, cx);
+                });
+            })
+            .detach();
+            return;
+        }
+        // The spawn directory is the fallback for platforms that cannot report
+        // a live cwd (macOS local panes), exactly like a split.
+        let cwd = pane.session.current_dir().or_else(|| pane.cwd.clone());
+        let Some(cwd) = cwd else {
+            return;
+        };
+        if self.workspaces.find_local(&cwd).is_some() {
+            return;
+        }
+        let previous = self.workspaces.active_id().map(str::to_string);
+        match self.workspaces.add_local(cwd) {
+            Ok(workspace) => {
+                // `add_local` activates the new workspace; restore the previous
+                // one so `switch_workspace` runs its full transition.
+                if let Some(previous) = previous {
+                    self.workspaces.activate(&previous);
+                }
+                self.switch_workspace(&workspace.id, window, cx);
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Add and switch to a remote workspace root discovered from a pane.
+    /// Separate from [`open_workspace_at_pane`] because the probe completes
+    /// after the click (see the `spawn_in` above).
+    fn open_remote_workspace_at(
+        &mut self,
+        root: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspaces.find_remote(&root).is_some() {
+            return;
+        }
+        let previous = self.workspaces.active_id().map(str::to_string);
+        match self.workspaces.add_remote(root) {
+            Ok(workspace) => {
+                if let Some(previous) = previous {
+                    self.workspaces.activate(&previous);
+                }
+                self.switch_workspace(&workspace.id, window, cx);
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
 }
 
 /// Write one workspace's hot-exit backup atomically.
