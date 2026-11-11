@@ -251,7 +251,7 @@
 - [x] **状态诊断入口**（P3，2026-10-29）：`SessionMeta.diagnostics` 暴露屏幕清单与否、命中规则、`visible_*`、集成上报状态/年龄和判定层；命令面板新增 **Explain agent state** 只读弹窗，展示 agent 来源（builtin/user/process）与上述证据。
 - [x] **真实 SSH 主机验证**（P3，2026-10-29）：Alibaba Cloud Linux 8 + OpenSSH + procps-ng 3.3.15 上验证了 `Snapshot(None)` 基线、改名 `claude` 进程的 `Direct` 归属和退出后清除；固化为 `crates/cob-ssh/tests/remote_probe_e2e.rs`（opt-in，凭据只从环境变量读取）。fish 已由 `sh -c` 包装 + 合成快照覆盖（2026-11-01）；BusyBox/容器已由合成输入覆盖（2026-11-06），真实 BusyBox/容器主机仍未实测。
 - [x] **真实 Agent UI 验证（Claude Code 部分）**（P3，2026-10-31）：Claude Code 2.1.316 逐条核对审批框、transcript viewer、窄窗口换行、`/btw`、启动与退出清徽标；修正 `permission_prompt`、新增 `workspace_trust`、把 `/btw` 改为 `Skip`，并固化 4 个合成屏幕测试。证据见 [AGENT-STATUS.md](AGENT-STATUS.md)。
-- [ ] **真实 Agent UI 验证（其余 agent）**：Codex / Gemini / OpenCode / Cursor / Amp 仍未实测（当前开发机未安装），沿用 `agent_ui_capture.rs` 的采集流程。范围仅这五个（Herdr 内置集合），不再扩大。
+- **真实 Agent UI 验证（其余 agent）**：未做。Codex / Gemini / OpenCode / Cursor / Amp 仍未实测（当前开发机未安装），沿用 `agent_ui_capture.rs` 的采集流程，范围仅这五个（Herdr 内置集合）。逐项清单与证据只维护在 [AGENT-STATUS.md](AGENT-STATUS.md) P3，本文件不再重复复选框。
 - [x] **更多 agent 的屏幕清单**（2026-11-06 定为不做）：当前内置 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp 已覆盖 Herdr 的内置集合；`aider`/`crush`/`goose` 等继续走通用启发式，不再新增清单。`osc_progress` 区域和 `prompt_box_body`/prompt marker 区域同样决定不实现（见 S2）。
 - [x] 文件内容全屏：已支持（PRD P2 已完成），保留验收。
 - [x] 本地布局/会话恢复：已支持 `layouts.json` / `workspace-state.json`，保留验收；跨设备同步按已确认架构不做。
@@ -336,7 +336,7 @@
 - [x] 本地文件拖出仍走 shell `CF_HDROP` 绝对路径；FILES/GIT 拖动影子保持不变；
 - [x] 删除虚拟文件数据对象、`RemoteReadStream`/`open_read_stream` 及其 OLE 依赖；保留启动时清理旧 staging 目录的 `prune`；
 - [x] 测试：`windows_names_replace_characters_the_shell_cannot_create`、`a_file_url_becomes_a_local_folder_path`、`the_shell_data_object_exposes_cf_hdrop`；`transfers::remote_e2e` 改为校验下载清单与本地落盘内容；`an_explorer_window_maps_to_its_folder`（ignored，需要打开 `D:\iso`；自动化会话里 ShellWindows 返回 E_ACCESSDENIED，普通会话可跑）；
-- [ ] **待人工验收**：真实 Explorer/桌面拖放单文件、多文件、目录树与大文件（5.3G），确认落点、进度、取消与断线表现。
+- ~~**待人工验收**：真实 Explorer/桌面拖放单文件、多文件、目录树与大文件（5.3G），确认落点、进度、取消与断线表现。~~ 该功能连同整条拖出链路已于 2026-11-07 随 S7 撤销，验收对象不复存在；此条仅作历史记录，不再是待办。
 
 ## 2026-11-06 已完成：S4 远端边缘环境（BusyBox `ps` / 容器内 sshd）
 
@@ -410,22 +410,22 @@
 - [x] P6-6：新增 `scripts/motion-spike.ps1`，release 真窗口连续开合命令面板 60 次，采样 1200 帧：avg 0.09 ms / P95 0.11 ms / max 1.19 ms，未触发 8 ms 闸门；Tab 指示条与毛玻璃结论为不投入（理由见 THEMING §7）。`scripts/smoke.ps1` 同步解析新日志格式（含 P95）并在报告增加 P95 列。
 - [x] 验证：`cargo test -p cob-theme` 23 通过；`cargo test -p cobdeck` 212 通过（3 ignored）；`cargo test --workspace -- --test-threads=1` 712 通过 / 0 失败；`cargo fmt --all -- --check` 通过；`scripts/check-layers.ps1` OK；`cargo clippy -p cobdeck -p cob-theme --all-targets` 对改动文件无告警。
 
-## 当前剩余待办（2026-11-08）
+## 当前剩余待办（2026-11-11 复核）
 
-代码评审遗留已收口，以下按“外部环境 / 独立计划 / 已接受限制”列出剩余项：
+代码评审遗留已收口，以下按“外部环境 / 独立计划 / 已接受限制”列出剩余项。各项只在最具体的位置维护复选框（本节或指向的明细处），其余位置只做索引。
 
-**需要外部环境或人工验收**
-- [ ] 真实 Agent UI 核对：Codex / Gemini / OpenCode / Cursor / Amp（开发机未安装，范围已冻结为这 5 个）。
-- [ ] 真实 BusyBox 主机 / 容器内 sshd 的实机验证（合成测试已覆盖）。
-- [ ] 干净 Windows 10 22H2 / 11 x64 VM 兼容性测试（6 项，含缩放、4K、WARP）。
-- [ ] Inno Setup 安装包（9 项：安装位置、依赖检查、快捷方式、升级卸载、签名、许可证、VM 验收）。
-- [ ] 100k 文件仓库的批量选择响应实测（滚动/展开帧预算已自动化）。
-- [ ] SFTP 拖入/拖出在普通桌面会话的投放验收（自动化会话受 UIPI/OLE 限制）。
+**需要外部环境或人工验收**（带 → 的条目只做索引，复选框在指向的明细处）
+
 - [ ] 远程窗口 GUI 冒烟：FILES 粘贴/上传、SEARCH 替换、编辑器保存（服务层与 e2e 已通过）。
+- 干净 Windows 10 22H2 / 11 x64 VM 兼容性测试（6 项，含缩放、4K、WARP）→ 「待排期：兼容性测试」。
+- Inno Setup 安装包（9 项：安装位置、依赖检查、快捷方式、升级卸载、签名、许可证、VM 验收）→ 「待排期：Windows 安装程序」。
+- 100k 文件仓库的批量选择响应实测（滚动/展开帧预算已自动化）→ P1「大仓库实测」。
+- 真实 Agent UI 核对：Codex / Gemini / OpenCode / Cursor / Amp（开发机未安装，范围已冻结为这 5 个）→ [AGENT-STATUS.md](AGENT-STATUS.md) P3。
+- 真实 BusyBox 主机 / 容器内 sshd 的实机验证（合成测试已覆盖）→ 上文「2026-11-06 已完成：S4 远端边缘环境」条目。
 
 **独立计划**
 - [ ] 无 GPU 性能审计剩余项：**P1-14**（拖动编辑器分割线掉帧，待测量）、**P2-16**（cells 分配复用）、8 条 P2（P2-15 已标接受），另有 P0-03 的三项图片查看器后续；P1-08 与 P2-01/02/03/04/20/21 已完成。活跃清单与建议顺序见 [`PERF-AUDIT-2026-11-10.md`](PERF-AUDIT-2026-11-10.md) §11，人工验证见 [`PERF-VERIFY.md`](PERF-VERIFY.md)（171 项待勾）。
-- [ ] `docs/THEMING.md` P0–P7：主题扩展、`cob-theme`、`ThemeSnapshot`、`ui/kit`、动效与文档（5 个未完成条目，全部是人工验收：14 主题目检、自定义主题/热重载、smoke 帧预算、关闭外观、关闭主题）。P0–P5 与 P1-7、P7 全部完成（2026-11-08：`cob-theme`/TOML/用户目录、`ThemeSnapshot`、`Tone` 行模型、`UiMetrics`/`TerminalStyle`、`ui/kit`、`[motion]`/`ui/motion`/`ui/material`、JSON Schema、作者教程、目录指纹自动重载与 `COBDECK_THEME_DIR`）。P6-3（滚动条淡出/惯性）经产品决定不做（成本高、收益低，且终端必须零动效）；剩余人工项见 `THEMING.md` §9。
+- [ ] `docs/THEMING.md` P0–P7：主题扩展、`cob-theme`、`ThemeSnapshot`、`ui/kit`、动效与文档（§9 还有 5 个未完成条目，全部是人工验收：12 个示例主题目检、自定义主题/热重载、smoke 帧预算、关闭外观、关闭主题；P9/P10 另有 3 条后续：Win10 Acrylic 按 build 自动关闭、浮层 backdrop blur、真实窗口目检）。P0–P5 与 P1-7、P7 全部完成（2026-11-08：`cob-theme`/TOML/用户目录、`ThemeSnapshot`、`Tone` 行模型、`UiMetrics`/`TerminalStyle`、`ui/kit`、`[motion]`/`ui/motion`/`ui/material`、JSON Schema、作者教程、目录指纹自动重载与 `COBDECK_THEME_DIR`）。P6-3（滚动条淡出/惯性）经产品决定不做（成本高、收益低，且终端必须零动效）；剩余人工项见 `THEMING.md` §9 与 P9/P10。
 
 **已接受的限制（不再作为待办跟踪）**
 - 远程删除永久、无回收站；SSH 窗口暂不支持 stash 界面。

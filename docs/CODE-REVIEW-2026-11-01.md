@@ -791,7 +791,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | `5f7c2c0` | 第十六轮：zoom 点击延迟（§9.21） | zoom 按钮按下不再触发 header 的同步 Git 激活；`activate_pane` / `activate_tab` 在目标已激活时只聚焦；尺寸探针改用 `defer` 在绘制后立即发 resize，不再依赖 paint 中无效的 `refresh` |
 | 待提交（工作区） | 第十七轮：交互延迟 `PERF-01 ~ 03`（§9.21） | 切 tab / 点 pane 改为异步刷新 Git（worker + generation），分支/日志/储藏只在 GIT 面板可见时取；布局持久化改为 250 ms 去抖，退出和删除工作区时同步 flush；终端 paint 计时实测 0.52 ms 均值，P3 不做 |
 | `438bb5d` + 2026-11-10 提交串 | 无 GPU（WARP）性能审计与第一批修复 | 见 [`PERF-AUDIT-2026-11-10.md`](PERF-AUDIT-2026-11-10.md)：Markdown 行内解析进缓存、编辑器每帧 O(n) 扫描、动图重绘、软渲染毛玻璃、终端底色/分配、Git 动作异步、本地保存异步、隐藏 pane、FILES 选中、搜索去抖、行展示串；本轮补 P0-05 / P1-09 / P2-16 / P2-17。同时更正 §9.7「元素树复用」的结论：GPUI 0.2.2 的 `refreshing` 门控使拆 `Entity` 无法启用 `AnyViewState` 复用，该条仍按「接受」处理 |
-| `a6417a4` / `c56c7ab`（2026-11-11 提交串） | 无 GPU 审计后续批次 | P0-01 第二步（Markdown 预览按块虚拟化 + `link_offsets` 前缀和）、P1-01 第三步（终端逐行 shape 缓存）、P1-04（watcher 批次上限 + 编辑器 stat/read 搬 worker）、P1-06（协作取消 + 面板 `?term` 去抖）、P1-07（`Arc<SessionMeta>` 读侧）、P1-10/12、P2-06/11/12/13/19；`scripts/smoke.ps1` 新增 preview/bigfile fixture 与 phase。审计进度 **24 完成 / 1 部分 / 16 未动**，剩余清单见审计 §11 |
+| `a6417a4` / `c56c7ab`（2026-11-11 提交串） | 无 GPU 审计后续批次 | P0-01 第二步（Markdown 预览按块虚拟化 + `link_offsets` 前缀和）、P1-01 第三步（终端逐行 shape 缓存）、P1-04（watcher 批次上限 + 编辑器 stat/read 搬 worker）、P1-06（协作取消 + 面板 `?term` 去抖）、P1-07（`Arc<SessionMeta>` 读侧）、P1-10/12、P2-06/11/12/13/19；`scripts/smoke.ps1` 新增 preview/bigfile fixture 与 phase。审计进度（2026-11-11）**31 完成 / 1 部分 / 9 未动 / 1 接受**，剩余清单见审计 §11 |
 
 - P0：25 / 25 已修，全部有触发路径复核（P0-13 的报告描述已更正，见 §9.1）。
 - P1：已修 60 余条、部分修复 40 余条（§9.3–§9.15 相加）；2026-11-02 已按当前代码逐条复核，§9.7 第 3 项改为精确清单；2026-11-04 第十二轮再关闭 11 个 A 类 ID（§9.16）。 2026-11-05 第十五轮补齐 §5 的全部测试缺口（§9.20），`TEST-01 ~ 25` 已无待办，并同时关闭 `TERM-15` / `TERM-19` / `UI-13`。
@@ -813,7 +813,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 
 **2. 性能（2026-11-10 审计接手；剩余项见审计 §11）**
 
-本清单原有条目已全部收口。2026-11-10 的无 GPU 审计另立了 41 条（含本清单之外的终端/编辑器/搜索/遥测项），当前 **24 完成、1 部分（P2-16 cells 复用）、16 未动（P1-08 与 15 条 P2）**；活跃清单、优先级和验证入口统一放在 [`PERF-AUDIT-2026-11-10.md`](PERF-AUDIT-2026-11-10.md) §11，避免两处漂移。
+本清单原有条目已全部收口。2026-11-10 的无 GPU 审计另立了 41 条，2026-11-11 追加 P1-14，共 42 条（含本清单之外的终端/编辑器/搜索/遥测项）；截至 2026-11-11 为 **31 完成、1 部分（P2-16 cells 复用）、9 未动（P1-14 与 8 条 P2）、1 接受（P2-15，`uniform_list` 在 GPUI 内部）**。计数与逐条状态以 [`PERF-AUDIT-2026-11-10.md`](PERF-AUDIT-2026-11-10.md) §11 为准，本节不再单独维护。
 
 - [x] `ui/text_field.rs::render_multiline` 每帧两次 shaping 且逐行 `to_string()`；Git 提交信息框常驻时最明显 → 按 `(value revision, 宽度, 字体, 颜色)` 缓存换行与 `ShapedLine`，paint/点击复用；值与字形文本用 `SharedString` 共享，不再每帧复制整个缓冲区
 - [x] `app/modals.rs::hunk_modal` 每帧重建全部 hunk 预览 → `HunkView::new` 时一次性拆分、分类并缓存（`HunkPreview`），行文本为 `SharedString`

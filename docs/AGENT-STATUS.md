@@ -1,6 +1,6 @@
 # Agent 状态检测（Herdr 对齐）
 
-更新于 2026-10-31。实现位置：`crates/cob-agent/src/detect.rs`、`crates/cob-agent/src/process.rs`（进程树归属与 `ps` 解析）、`crates/cob-agent/src/status.rs`、`crates/cob-session/src/process.rs`（本地平台枚举与监听线程）、`crates/cob-session/src/actor.rs`、`crates/cob-session/tests/agent_ui_capture.rs`（S1 真实 UI 采集器）、`crates/cob-ssh/src/lib.rs`（远端探测）、`apps/desktop/src/app.rs`（远端监听循环）。待办汇总见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) P7。
+更新于 2026-10-31。实现位置：`crates/cob-agent/src/detect.rs`、`crates/cob-agent/src/process.rs`（进程树归属与 `ps` 解析）、`crates/cob-agent/src/status.rs`、`crates/cob-session/src/process.rs`（本地平台枚举与监听线程）、`crates/cob-session/src/actor.rs`、`crates/cob-session/tests/agent_ui_capture.rs`（S1 真实 UI 采集器）、`crates/cob-ssh/src/lib.rs`（远端探测）、`apps/desktop/src/app.rs`（远端监听循环）。执行顺序见 [VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) P7；其余 Agent UI 核对的逐项清单只在本文 P3 维护。
 
 参考实现：Herdr v0.9.5（Apache-2.0）的 `src/detect/manifest.rs`、`src/detect/mod.rs`、`src/pane/agent_detection.rs`、`src/detect/manifests/*.toml`。本项目的规则是按这些清单重写的子集，不是原样复制；语义（大小写、门结构、优先级、回退）已按源码对齐。
 
@@ -200,7 +200,7 @@ COBDECK_AGENT_UI_CAPTURE=1 cargo test -p cob-session --test agent_ui_capture -- 
 
 - [x] `SessionMeta.diagnostics`（`AgentDiagnostics` / `StatusReason`）+ 命令面板 **Explain agent state** 只读弹窗，见上文“状态诊断”。
 - [x] 用真实 Claude Code 2.1.316 核对审批框、transcript viewer、窄窗口换行、`/btw`、启动与退出清徽标（2026-10-31，见上）。采集器直接读取 `SessionMeta` 的判定层与命中规则，等价于诊断弹窗的证据。
-- [ ] Codex / Gemini / OpenCode / Cursor / Amp 的同类核对；这些 CLI 在当前开发机上未安装。
+- [ ] Codex / Gemini / OpenCode / Cursor / Amp 的同类核对；这些 CLI 在当前开发机上未安装。**这项核对的复选框只在本节维护**；[VSCODE-PARITY-TODO.md](VSCODE-PARITY-TODO.md) 的 P7 与「当前剩余待办」只做索引，不重复记录。
 - [x] 在真实 SSH 主机上核对 P2 的 `ps` 探测（Alibaba Cloud Linux 8 + procps-ng，见 P2 的“真实主机验证”）；fish 登录 shell 已通过 `sh -c` 包装与合成快照覆盖。
 - [x] BusyBox `ps` 与容器内 sshd 的合成输入覆盖（2026-11-06）：宽输出命令链（去掉 BusyBox 语义不同的 `-e`）、BusyBox applet 登录 shell、默认 `ps` 无 PPID 时安全退化、`sshd -D` 为 PID 1 / `sshd-session` / 改名根 / PID 命名空间边界，以及不向监听器上爬的串会话防护。真实 BusyBox/容器主机验证仍未做（没有环境）。
 - [x] 把 Claude Code 的误报/漏报固化为合成屏幕测试（`detect.rs` 的 4 个新测试）。
