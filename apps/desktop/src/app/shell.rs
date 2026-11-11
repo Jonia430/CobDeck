@@ -55,7 +55,7 @@ impl CobDeckApp {
             let workspace_name = workspace.name.clone();
 
             let header = kit::row(
-                div().id(SharedString::from(format!("workspace-{}", workspace.id))),
+                div().id(self.element_id("workspace", &workspace.id)),
                 &self.theme,
                 kit::RowProps {
                     padding_left: 4.0,
@@ -84,10 +84,7 @@ impl CobDeckApp {
             .child(
                 kit::disclosure(
                     div()
-                        .id(SharedString::from(format!(
-                            "toggle-workspace-{}",
-                            toggle_id
-                        )))
+                        .id(self.element_id("toggle-workspace", &toggle_id))
                         .w(px(16.0))
                         .flex()
                         .items_center()
@@ -131,7 +128,7 @@ impl CobDeckApp {
             .child(
                 kit::row_action(
                     div()
-                        .id(SharedString::from(format!("remove-workspace-{remove_id}")))
+                        .id(self.element_id("remove-workspace", &remove_id))
                         .rounded(px(self.theme.metrics().radius_sm)),
                     &self.theme,
                     kit::ActionTone::Danger,
@@ -144,10 +141,7 @@ impl CobDeckApp {
             );
 
             let mut group = div()
-                .id(SharedString::from(format!(
-                    "workspace-group-{}",
-                    workspace.id
-                )))
+                .id(self.element_id("workspace-group", &workspace.id))
                 .flex()
                 .flex_col()
                 .child(header);
@@ -178,7 +172,6 @@ impl CobDeckApp {
                     );
                 } else {
                     for session in sessions {
-                        let session_id = format!("{}:{}", session.workspace_id, session.pane_id);
                         let workspace_id = session.workspace_id.clone();
                         let tab_id = session.tab_id.clone();
                         let pane_id = session.pane_id.clone();
@@ -196,7 +189,7 @@ impl CobDeckApp {
                         });
                         session_column = session_column.child(
                             kit::row(
-                                div().id(SharedString::from(format!("session-{session_id}"))),
+                                div().id(self.element_id("session", &session.pane_id)),
                                 &self.theme,
                                 kit::RowProps::list().selected(active),
                             )
@@ -412,7 +405,7 @@ impl CobDeckApp {
                     .all(|pane| pane.view.read(cx).exit.is_some());
             tabs.push(
                 kit::editor_tab(
-                    div().id(SharedString::from(format!("tab-{tab_id}"))),
+                    div().id(self.element_id("tab", &tab_id)),
                     &self.theme,
                     is_active,
                 )
@@ -457,7 +450,7 @@ impl CobDeckApp {
                 })
                 .child(
                     kit::tab_close(
-                        div().id(SharedString::from(format!("close-tab-{tab_id_for_close}"))),
+                        div().id(self.element_id("close-tab", &tab_id_for_close)),
                         &self.theme,
                     )
                     .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -544,9 +537,9 @@ impl CobDeckApp {
                 // The visible divider is a 1px line; the grab area is a wider
                 // transparent overlay painted after both panes, so the mouse
                 // can grab it from either side without stealing layout space.
-                let group_name = SharedString::from(format!("split-handle-{split_id}"));
+                let group_name = self.element_id("split-handle", &split_id);
                 let handle = div()
-                    .id(SharedString::from(format!("split-{split_id}")))
+                    .id(self.element_id("split", &split_id))
                     // The grab area overlaps the neighbouring pane; occlude so
                     // its clicks never reach that pane's terminal (which would
                     // start a selection and move the shell caret).
@@ -810,7 +803,7 @@ impl CobDeckApp {
         let drag_entity = cx.entity().downgrade();
 
         let header = div()
-            .id(SharedString::from(format!("pane-header-{pane_id}")))
+            .id(self.element_id("pane-header", pane_id))
             .h(px(27.0))
             .px_2()
             .flex()
@@ -883,7 +876,7 @@ impl CobDeckApp {
                 // and the four buttons below keep their own interactions; a
                 // click still activates the pane through the header.
                 div()
-                    .id(SharedString::from(format!("pane-drag-{pane_id}")))
+                    .id(self.element_id("pane-drag", pane_id))
                     .flex_1()
                     .h_full()
                     .cursor(CursorStyle::OpenHand)
@@ -907,7 +900,7 @@ impl CobDeckApp {
                 // With a single pane it is disabled, since that pane already
                 // fills the tab.
                 div()
-                    .id(SharedString::from(format!("zoom-pane-{pane_id}")))
+                    .id(self.element_id("zoom-pane", pane_id))
                     // Same box as the split buttons (their `text_xs` line box),
                     // so the four header buttons line up and are equally easy
                     // to click; the glyph is centred in it.
@@ -941,7 +934,7 @@ impl CobDeckApp {
             .child(
                 kit::toolbar_button(
                     div()
-                        .id(SharedString::from(format!("split-row-{pane_id}")))
+                        .id(self.element_id("split-row", pane_id))
                         .px_1()
                         .rounded(px(self.theme.metrics().radius_sm))
                         .text_xs()
@@ -966,7 +959,7 @@ impl CobDeckApp {
             .child(
                 kit::toolbar_button(
                     div()
-                        .id(SharedString::from(format!("split-col-{pane_id}")))
+                        .id(self.element_id("split-col", pane_id))
                         .px_1()
                         .rounded(px(self.theme.metrics().radius_sm))
                         .text_xs()
@@ -991,7 +984,7 @@ impl CobDeckApp {
             .child(
                 kit::toolbar_button(
                     div()
-                        .id(SharedString::from(format!("close-pane-{pane_id}")))
+                        .id(self.element_id("close-pane", pane_id))
                         .px_1()
                         .rounded(px(self.theme.metrics().radius_sm))
                         .text_xs()

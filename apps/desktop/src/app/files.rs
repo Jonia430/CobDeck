@@ -910,17 +910,23 @@ impl CobDeckApp {
             return;
         };
         let absolute: Vec<PathBuf> = paths.iter().map(|path| fs.root().join(path)).collect();
-        let accepted = if cut {
-            crate::clipboard::cut_files(&absolute)
-        } else {
-            crate::clipboard::copy_files(&absolute)
-        };
-        if !accepted {
-            log::debug!(
-                "system clipboard did not accept {} file path(s)",
-                absolute.len()
-            );
-        }
+        // Opening the clipboard can fail for a few milliseconds while another
+        // process owns it, and the retry loop sleeps up to 60 ms; keep that off
+        // the UI thread. Ordering is preserved per copy/cut action, and the
+        // payload is an absolute-path snapshot, so nothing else is needed.
+        std::thread::spawn(move || {
+            let accepted = if cut {
+                crate::clipboard::cut_files(&absolute)
+            } else {
+                crate::clipboard::copy_files(&absolute)
+            };
+            if !accepted {
+                log::debug!(
+                    "system clipboard did not accept {} file path(s)",
+                    absolute.len()
+                );
+            }
+        });
     }
 
     pub(super) fn paste_files(&mut self, target: Option<String>, cx: &mut Context<Self>) {
@@ -3138,12 +3144,8 @@ mod tests {
         };
         let before = key();
         // Two themes really do resolve the same tone to different colours...
-        let dark = cob_theme::builtin_data(cob_theme::Theme::CobDeck)
-            .unwrap()
-            .palette;
-        let light = cob_theme::builtin_data(cob_theme::Theme::OneLight)
-            .unwrap()
-            .palette;
+        let dark = cob_theme::example_theme("cobdeck").unwrap().palette;
+        let light = cob_theme::example_theme("one-light").unwrap().palette;
         assert_ne!(
             crate::theme::tone_color(&dark, crate::theme::Tone::Accent),
             crate::theme::tone_color(&light, crate::theme::Tone::Accent)

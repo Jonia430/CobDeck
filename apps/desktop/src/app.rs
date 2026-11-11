@@ -1802,6 +1802,14 @@ pub struct CobDeckApp {
     /// Selection + drag root shared by the painted FILES rows; see
     /// [`FilesSelection`].
     files_selection: RefCell<Option<FilesSelection>>,
+    /// Element ids for chrome painted every frame (workspaces, tabs, panes and
+    /// their header buttons). GPUI ids are `SharedString`s, so formatting one
+    /// per frame allocates on every paint; the string is built on first use and
+    /// the `SharedString` (an `Arc`) is cloned afterwards. Keys are model ids,
+    /// so the cache stays bounded by the window's workspace/tab/pane count.
+    element_ids: RefCell<
+        std::collections::HashMap<&'static str, std::collections::HashMap<String, SharedString>>,
+    >,
     /// Bumped whenever `git_status` is replaced, so the FILES row cache and
     /// the Git badges cannot go stale behind a repository refresh.
     git_status_revision: u64,
@@ -2303,6 +2311,7 @@ impl CobDeckApp {
             search_rows_cache: RefCell::new(SearchRowsCache::default()),
             file_rows_cache: RefCell::new(None),
             files_selection: RefCell::new(None),
+            element_ids: RefCell::new(std::collections::HashMap::new()),
             git_status_revision: 0,
             diff_rows_cache: RefCell::new(None),
             quick_diff_marks: HashMap::new(),
@@ -2424,6 +2433,23 @@ impl CobDeckApp {
             Language::En => en,
             Language::Zh => zh,
         }
+    }
+
+    /// A stable element id for chrome that is painted every frame.
+    ///
+    /// The first call for `(kind, key)` formats `"kind-key"` once; later frames
+    /// clone the `SharedString` (an `Arc`) instead of allocating. Callers pass
+    /// model ids (`Tab::id`, pane id, workspace id), so the cache cannot grow
+    /// with the workspace contents.
+    fn element_id(&self, kind: &'static str, key: &str) -> SharedString {
+        let mut ids = self.element_ids.borrow_mut();
+        let group = ids.entry(kind).or_default();
+        if let Some(id) = group.get(key) {
+            return id.clone();
+        }
+        let id = SharedString::from(format!("{kind}-{key}"));
+        group.insert(key.to_string(), id.clone());
+        id
     }
 
     fn tr_status(&self, status: SessionStatus) -> &'static str {

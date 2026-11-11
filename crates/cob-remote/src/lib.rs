@@ -540,35 +540,30 @@ impl RemoteFs {
             .map(|(_, extension)| extension.to_ascii_lowercase())
             .unwrap_or_default();
         let image = is_image_extension(&extension);
-        let encoding = cob_fs::detect_encoding(&bytes);
-        let binary = image
-            || match encoding {
-                cob_fs::TextEncoding::Utf8 | cob_fs::TextEncoding::Utf8Bom => looks_binary(&bytes),
-                cob_fs::TextEncoding::Utf16Le | cob_fs::TextEncoding::Utf16Be => {
-                    looks_binary(cob_fs::decode_text(&bytes, encoding).as_bytes())
-                }
-            };
-        let truncated = bytes.len() > TEXT_LIMIT;
-        let slice = &bytes[..bytes.len().min(TEXT_LIMIT)];
-        let eol = cob_fs::detect_eol(slice, encoding);
-        let text = if binary {
-            String::new()
-        } else {
-            cob_fs::decode_text(slice, encoding)
+        // Decoding and hashing touch the whole read buffer (up to
+        // `READ_LIMIT`); the SSH runtime shares a few workers with every pane's
+        // channel, so one large file must not stall them.
+        let body = tokio::task::spawn_blocking(move || decode_read_body(bytes, image, size))
+            .await
+            .map_err(|error| {
+                RemoteFsError::Sftp(format!("remote read decode task failed: {error}"))
+            })?;
+        let etag = match body.etag_hash {
+            Some(hash) => format!("{mtime}-{size}-{hash}"),
+            None => format!("{mtime}-{size}"),
         };
-        let etag = remote_etag(&metadata, Some(&bytes));
         Ok(RemoteFile {
             path,
             abs_path: abs,
-            bytes,
-            text,
+            bytes: body.bytes,
+            text: body.text,
             size,
             mtime,
-            binary,
+            binary: body.binary,
             image,
-            truncated,
-            encoding,
-            eol,
+            truncated: body.truncated,
+            encoding: body.encoding,
+            eol: body.eol,
             etag,
         })
     }
@@ -1266,20 +1261,74 @@ const ETAG_HASH_LIMIT: u64 = 16 * 1024 * 1024;
 /// A second-resolution mtime plus the size cannot tell two edits apart inside
 /// the same second that keep the size, so the content hash is what actually
 /// catches a remote change. It matches the local backend's etag scheme.
+/// The CPU half of `read_file`, run on the blocking pool so a large file does
+/// not stall the SSH runtime's workers (they also service every pane's
+/// channel).
+struct ReadBody {
+    bytes: Vec<u8>,
+    text: String,
+    encoding: cob_fs::TextEncoding,
+    eol: cob_fs::LineEnding,
+    binary: bool,
+    truncated: bool,
+    etag_hash: Option<String>,
+}
+
+fn decode_read_body(bytes: Vec<u8>, image: bool, size: u64) -> ReadBody {
+    let encoding = cob_fs::detect_encoding(&bytes);
+    let binary = image
+        || match encoding {
+            cob_fs::TextEncoding::Utf8 | cob_fs::TextEncoding::Utf8Bom => looks_binary(&bytes),
+            cob_fs::TextEncoding::Utf16Le | cob_fs::TextEncoding::Utf16Be => {
+                looks_binary(cob_fs::decode_text(&bytes, encoding).as_bytes())
+            }
+        };
+    let truncated = bytes.len() > TEXT_LIMIT;
+    let slice = &bytes[..bytes.len().min(TEXT_LIMIT)];
+    let eol = cob_fs::detect_eol(slice, encoding);
+    let text = if binary {
+        String::new()
+    } else {
+        cob_fs::decode_text(slice, encoding)
+    };
+    let etag_hash = (size <= ETAG_HASH_LIMIT).then(|| sha1_prefix(&bytes));
+    ReadBody {
+        bytes,
+        text,
+        encoding,
+        eol,
+        binary,
+        truncated,
+        etag_hash,
+    }
+}
+
 fn remote_etag(metadata: &russh_sftp::protocol::FileAttributes, bytes: Option<&[u8]>) -> String {
     let mtime = metadata.modified().ok().and_then(to_secs).unwrap_or(0);
     let size = metadata.len();
     match bytes {
         Some(bytes) if size <= ETAG_HASH_LIMIT => {
-            let mut hasher = sha1::Sha1::new();
-            use sha1::Digest;
-            hasher.update(bytes);
-            let digest = hasher.finalize();
-            let hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-            format!("{mtime}-{size}-{}", &hash[..12])
+            format!("{mtime}-{size}-{}", sha1_prefix(bytes))
         }
         _ => format!("{mtime}-{size}"),
     }
+}
+
+/// The first 12 hex digits of the content hash, matching the local
+/// `mtime-size-sha1[:12]` scheme.
+fn sha1_prefix(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    use sha1::Digest;
+
+    let mut hasher = sha1::Sha1::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut hash = String::with_capacity(12);
+    for byte in digest.iter().take(6) {
+        let _ = write!(hash, "{byte:02x}");
+    }
+    hash
 }
 
 fn to_secs(time: std::time::SystemTime) -> Option<u64> {
