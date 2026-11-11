@@ -1,4 +1,4 @@
-//! Built-in color themes and the process-wide active palette.
+//! Theme files and the process-wide active palette.
 //!
 //! The theme data itself lives in `cob-theme` (display data, no `gpui`); this
 //! module is the render-side adapter: it keeps the active snapshot for the
@@ -137,11 +137,10 @@ struct ActiveTheme {
 static LAST_REVISION: AtomicU64 = AtomicU64::new(0);
 
 static ACTIVE: LazyLock<RwLock<ActiveTheme>> = LazyLock::new(|| {
-    let mut themes = cob_theme::builtins().themes;
-    let data = themes
-        .drain(..)
-        .next()
-        .expect("the built-in theme catalogue cannot be empty");
+    // Before `configure` runs there is no directory yet; the embedded default
+    // example keeps the first frame paintable.
+    let data =
+        cob_theme::example_theme(cob_brand::SLUG).expect("the default example theme must parse");
     RwLock::new(ActiveTheme {
         snapshot: Arc::new(ThemeSnapshot::new(data)),
     })
@@ -160,13 +159,12 @@ struct Catalog {
 }
 
 static CATALOG: LazyLock<RwLock<Catalog>> = LazyLock::new(|| {
-    let builtins = cob_theme::builtins();
     RwLock::new(Catalog {
         dir: PathBuf::new(),
         stamp: Vec::new(),
-        themes: Arc::new(builtins.themes),
-        errors: builtins.errors,
-        warnings: builtins.warnings,
+        themes: Arc::new(Vec::new()),
+        errors: Vec::new(),
+        warnings: Vec::new(),
     })
 });
 
@@ -188,9 +186,35 @@ fn read() -> std::sync::RwLockReadGuard<'static, ActiveTheme> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Load the built-in catalogue plus user themes from `dir`, then apply `id`.
+/// Load every theme file in `dir`, then apply `id`.
+///
+/// A fresh directory is seeded with the example files first, so a user can
+/// open the folder, copy a file and edit it. Seeding runs once (a marker in
+/// the directory records it), which means a theme file the user deletes stays
+/// deleted. If no readable theme is left at all, the examples are restored so
+/// the app always starts with a palette.
 pub fn configure(dir: &Path, id: &ThemeId) -> Arc<ThemeSnapshot> {
-    let loaded = cob_theme::load_all(dir);
+    seed_examples(dir);
+    let mut loaded = cob_theme::load_dir(dir);
+    if loaded.themes.is_empty() {
+        log::warn!(
+            "theme: no readable themes in {}; restoring the examples",
+            dir.display()
+        );
+        if let Err(error) = cob_theme::restore_examples(dir) {
+            log::warn!("theme: cannot restore examples: {error}");
+        } else {
+            loaded = cob_theme::load_dir(dir);
+        }
+    }
+    // The product default first, then by display name, so the dropdown does
+    // not depend on file-system order and the fallback is the default theme.
+    loaded.themes.sort_by(|a, b| {
+        let rank = |theme: &cob_theme::ThemeData| theme.id.as_str() != cob_brand::SLUG;
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
     {
         let mut catalog = catalog_write();
         catalog.dir = dir.to_path_buf();
@@ -200,6 +224,23 @@ pub fn configure(dir: &Path, id: &ThemeId) -> Arc<ThemeSnapshot> {
         catalog.warnings = loaded.warnings;
     }
     set_theme_id(id)
+}
+
+/// Write the example theme files the first time the directory is configured.
+/// Failures are logged, not fatal: an unwritable directory still uses the
+/// embedded default until the user fixes it.
+fn seed_examples(dir: &Path) {
+    match cob_theme::ensure_examples(dir) {
+        Ok(0) => {}
+        Ok(count) => log::info!(
+            "theme: wrote {count} example theme file(s) to {}",
+            dir.display()
+        ),
+        Err(error) => log::warn!(
+            "theme: cannot seed example themes in {}: {error}",
+            dir.display()
+        ),
+    }
 }
 
 /// Reload only when a file in the theme directory was added, removed,
@@ -295,7 +336,7 @@ pub fn snapshot() -> Arc<ThemeSnapshot> {
     read().snapshot.clone()
 }
 
-/// Every theme the settings page can offer, built-in and user-defined.
+/// Every theme file the settings page offers.
 pub fn catalog() -> Arc<Vec<cob_theme::ThemeData>> {
     catalog_read().themes.clone()
 }
@@ -308,9 +349,9 @@ pub fn diagnostics() -> (Vec<ThemeError>, Vec<ThemeWarning>) {
     (catalog.errors.clone(), catalog.warnings.clone())
 }
 
-/// The directory user themes are loaded from. `None` until `configure` ran
-/// (the built-in-only default), so "Open themes folder" can stay inert instead
-/// of opening the process working directory.
+/// The directory themes are loaded from. `None` until `configure` ran, so
+/// "Open themes folder" can stay inert instead of opening the process working
+/// directory.
 pub fn directory() -> Option<PathBuf> {
     let dir = catalog_read().dir.clone();
     (!dir.as_os_str().is_empty()).then_some(dir)
@@ -333,9 +374,9 @@ fn with_alpha(hex: u32, alpha: u8) -> Rgba {
 
 #[cfg(test)]
 mod tests {
-    /// Before `configure` runs the catalogue is the built-in set: nothing to
-    /// report and no user directory to open, so the settings banner stays
-    /// hidden instead of pointing at an empty path.
+    /// Before `configure` runs the catalogue is empty: nothing to report and no
+    /// directory to open, so the settings banner stays hidden instead of
+    /// pointing at an empty path.
     #[test]
     fn diagnostics_are_empty_until_a_theme_directory_is_configured() {
         let (errors, warnings) = super::diagnostics();
@@ -348,7 +389,7 @@ mod tests {
     /// transparent as the chrome even when the theme asks for a light veil.
     #[test]
     fn a_frosted_pane_keeps_more_body_than_the_chrome() {
-        let data = cob_theme::builtin_data(cob_theme::Theme::CobDeck).expect("built-in theme");
+        let data = cob_theme::example_theme("cobdeck").expect("example theme");
         let theme = super::ThemeSnapshot::new(data);
         let chrome = theme.window_alpha().expect("CobDeck declares [material]");
         let pane = theme
@@ -364,7 +405,7 @@ mod tests {
 
     #[test]
     fn a_theme_without_a_material_has_no_pane_alpha() {
-        let mut data = cob_theme::builtin_data(cob_theme::Theme::CobDeck).expect("built-in theme");
+        let mut data = cob_theme::example_theme("cobdeck").expect("example theme");
         data.material = None;
         let theme = super::ThemeSnapshot::new(data);
         assert_eq!(theme.pane_alpha(), None);

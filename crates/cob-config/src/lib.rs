@@ -18,11 +18,10 @@ pub enum Language {
     Zh,
 }
 
-/// Built-in color themes. The palette itself lives in `cob-theme` as display
-/// data with no rendering dependency; this re-export keeps the durable
-/// identifier (and its stable `settings.json` keys) available to the settings
-/// layer and to callers that already import `cob_config::Theme`.
-pub use cob_theme::{Theme, ThemeId};
+/// Theme file ids. The palette itself lives in `cob-theme` as display data
+/// with no rendering dependency; this re-export keeps the durable identifier
+/// available to the settings layer.
+pub use cob_theme::ThemeId;
 
 impl Language {
     pub fn label(self) -> &'static str {
@@ -890,7 +889,7 @@ mod tests {
     #[test]
     fn theme_roundtrip_and_unknown_key_is_preserved() {
         let settings: AppSettings = serde_json::from_str(r#"{"theme":"tokyo-night"}"#).unwrap();
-        assert_eq!(settings.theme, ThemeId::builtin("tokyo-night"));
+        assert_eq!(settings.theme, ThemeId::parse("tokyo-night"));
         let json = serde_json::to_string(&settings).unwrap();
         assert!(json.contains("tokyo-night"));
 
@@ -910,20 +909,6 @@ mod tests {
     }
 
     #[test]
-    fn every_theme_key_matches_its_serde_name() {
-        for theme in Theme::ALL {
-            let json = serde_json::to_string(&theme).unwrap();
-            assert_eq!(json, format!("\"{}\"", theme.key()));
-            assert_eq!(Theme::from_key(theme.key()), Some(theme));
-            assert_eq!(
-                serde_json::from_str::<Theme>(&json).unwrap(),
-                theme,
-                "serde and key() disagree for {json}"
-            );
-        }
-    }
-
-    #[test]
     fn disabled_roundtrip() {
         let mut settings = AppSettings::default();
         settings.set_disabled("codex", true);
@@ -940,7 +925,7 @@ mod tests {
         let path = dir.join("settings.json");
         let mut settings = AppSettings {
             language: Language::Zh,
-            theme: ThemeId::builtin("dracula"),
+            theme: ThemeId::parse("dracula"),
             font_size: 16.0,
             ..AppSettings::default()
         };
@@ -951,7 +936,7 @@ mod tests {
         settings.save(&path).unwrap();
         let loaded = AppSettings::load_or_default(&path);
         assert_eq!(loaded.language, Language::Zh);
-        assert_eq!(loaded.theme, ThemeId::builtin("dracula"));
+        assert_eq!(loaded.theme, ThemeId::parse("dracula"));
         assert_eq!(loaded.font_size, 16.0);
         assert_eq!(loaded.agents.len(), 1);
         assert!(loaded.disabled("codex"));
@@ -1159,7 +1144,7 @@ mod tests {
     fn a_settings_save_keeps_another_windows_changes() {
         let baseline = AppSettings::default();
         let mut local = baseline.clone();
-        local.theme = ThemeId::builtin("dracula");
+        local.theme = ThemeId::parse("dracula");
         let mut disk = baseline.clone();
         disk.font_size = 18.0;
         disk.language = Language::Zh;
@@ -1168,7 +1153,7 @@ mod tests {
 
         // The local change wins; untouched fields take what the other window
         // wrote instead of being reset to this window's stale snapshot.
-        assert_eq!(local.theme, ThemeId::builtin("dracula"));
+        assert_eq!(local.theme, ThemeId::parse("dracula"));
         assert_eq!(local.font_size, 18.0);
         assert_eq!(local.language, Language::Zh);
     }

@@ -34,7 +34,7 @@
       "properties": {
         "key": {
           "type": "string",
-          "description": "Stable settings key. Only built-in themes ship one; a file theme is identified by its file stem."
+          "description": "Optional stable label. A theme is identified by its file stem, not this field."
         },
         "name": {
           "type": "string",
@@ -49,7 +49,7 @@
         "author": { "type": "string" },
         "extends": {
           "type": "string",
-          "description": "Built-in key (e.g. cobdeck, tokyo-night) or another file stem in the same directory. The child document is deep-merged over the parent; cycles are rejected."
+          "description": "Another theme file stem in the same directory (older files may use the `file:` prefix). The child document is deep-merged over the parent; cycles are rejected."
         },
         "font_family": {
           "type": "string",

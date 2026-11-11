@@ -1,4 +1,4 @@
-//! Built-in color themes, expressed as display data.
+//! Theme files, parsed into display data.
 //!
 //! This crate is the display layer's data model: it knows colours and how to
 //! derive the full palette from a handful of core values, but nothing about
@@ -6,18 +6,16 @@
 //! plain `cob_term::Palette`. Kernel crates must never depend on it; colours
 //! reach them only as a `Palette` value.
 //!
-//! `Theme` is also the durable settings identifier, so the settings layer
-//! depends on this crate for the enum and its stable `key()` strings.
+//! Every theme is a TOML file in the theme directory; [`ThemeId`] is the file
+//! stem. A fresh directory is seeded with the embedded example files.
 
 use cob_term::{Palette as TerminalPalette, Rgb};
-use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 mod doc;
 pub use doc::{
     LoadedThemes, MOTION_MAX_MS, Material, MotionEasing, MotionSpec, SCHEMA, SyntaxColors,
-    SyntaxToken, ThemeData, ThemeError, ThemeId, ThemeWarning, USER_PREFIX, UiMetrics,
-    builtin_data, builtins, load_all, load_dir,
+    SyntaxToken, ThemeData, ThemeError, ThemeId, ThemeWarning, UiMetrics, ensure_examples,
+    example_theme, example_themes, load_dir, restore_examples,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,127 +30,8 @@ impl Scheme {
     }
 }
 
-/// Built-in color themes. This is only the durable identifier; the palette
-/// itself is derived from [`ThemeSpec`].
-///
-/// Serialization goes through [`Theme::key`] instead of a serde rename so the
-/// default theme follows the product slug: a brand rename must not leave an
-/// old name hard-coded in `settings.json`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Theme {
-    /// The built-in palette; its key is the product slug.
-    #[default]
-    CobDeck,
-    CatppuccinMocha,
-    TokyoNight,
-    Dracula,
-    RosePine,
-    Kanagawa,
-    Vesper,
-    CatppuccinLatte,
-    OneLight,
-}
-
-impl Theme {
-    pub const ALL: [Self; 9] = [
-        Self::CobDeck,
-        Self::CatppuccinMocha,
-        Self::TokyoNight,
-        Self::Dracula,
-        Self::RosePine,
-        Self::Kanagawa,
-        Self::Vesper,
-        Self::CatppuccinLatte,
-        Self::OneLight,
-    ];
-
-    /// Stable key used by `settings.json`. Kept in sync with the serde rename.
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::CobDeck => cob_brand::SLUG,
-            Self::CatppuccinMocha => "catppuccin-mocha",
-            Self::TokyoNight => "tokyo-night",
-            Self::Dracula => "dracula",
-            Self::RosePine => "rose-pine",
-            Self::Kanagawa => "kanagawa",
-            Self::Vesper => "vesper",
-            Self::CatppuccinLatte => "catppuccin-latte",
-            Self::OneLight => "one-light",
-        }
-    }
-
-    pub fn from_key(key: &str) -> Option<Self> {
-        // Settings written before the rename used the old product slug for the
-        // default palette; keep loading them as the same theme. `"hive"` was
-        // written by an early build that used the short name, before the slug
-        // settled on `"hive-deck"`.
-        if key == cob_brand::LEGACY_SLUG || key == "hive" {
-            return Some(Self::CobDeck);
-        }
-        Self::ALL.into_iter().find(|theme| theme.key() == key)
-    }
-}
-
-impl Serialize for Theme {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.key())
-    }
-}
-
-impl<'de> Deserialize<'de> for Theme {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let key = String::deserialize(deserializer)?;
-        Self::from_key(&key).ok_or_else(|| D::Error::unknown_variant(&key, &[]))
-    }
-}
-
-/// A built-in theme described by a handful of core colors. Surface, hover,
-/// border and terminal colors are derived from these so every theme stays
-/// internally consistent without hand-tuning dozens of tokens.
-#[derive(Clone, Copy, Debug)]
-pub struct ThemeSpec {
-    pub theme: Theme,
-    pub name: &'static str,
-    pub scheme: Scheme,
-    pub bg: u32,
-    pub panel: u32,
-    pub panel_alt: u32,
-    pub surface: u32,
-    pub border: u32,
-    pub text: u32,
-    pub muted: u32,
-    pub accent: u32,
-    pub danger: u32,
-    pub warn: u32,
-    pub info: u32,
-    /// ANSI red, green, yellow, blue, magenta, cyan.
-    pub ansi: [u32; 6],
-}
-
-impl ThemeSpec {
-    pub fn palette(&self) -> UiPalette {
-        derive_palette(&PaletteInputs {
-            scheme: self.scheme,
-            bg: self.bg,
-            panel: self.panel,
-            panel_alt: self.panel_alt,
-            surface: self.surface,
-            border: self.border,
-            text: self.text,
-            muted: self.muted,
-            accent: self.accent,
-            danger: self.danger,
-            warn: self.warn,
-            info: self.info,
-            success: self.ansi[1],
-            ansi: self.ansi,
-        })
-    }
-}
-
-/// Inputs shared by the built-in catalogue and the TOML theme model. Keeping
-/// the derivation in one function is what guarantees that a theme file resolves
-/// to exactly the same palette as the built-in Rust catalogue.
+/// Inputs for the TOML theme model. Keeping the derivation in one function is
+/// what guarantees that every theme file resolves consistently.
 pub(crate) struct PaletteInputs {
     pub scheme: Scheme,
     pub bg: u32,
@@ -166,7 +45,6 @@ pub(crate) struct PaletteInputs {
     pub danger: u32,
     pub warn: u32,
     pub info: u32,
-    /// Resolved success colour; the built-in catalogue uses ANSI green.
     pub success: u32,
     /// ANSI red, green, yellow, blue, magenta, cyan.
     pub ansi: [u32; 6],
@@ -293,173 +171,6 @@ pub(crate) fn derive_palette(input: &PaletteInputs) -> UiPalette {
     }
 }
 
-pub const CATALOG: [ThemeSpec; 9] = [
-    ThemeSpec {
-        theme: Theme::CobDeck,
-        name: cob_brand::NAME,
-        scheme: Scheme::Dark,
-        bg: 0x0a0e14,
-        panel: 0x111823,
-        panel_alt: 0x172031,
-        surface: 0x1f2b3d,
-        border: 0x263246,
-        text: 0xe4e9f0,
-        muted: 0x8d99aa,
-        accent: 0x5eead4,
-        danger: 0xff7a85,
-        warn: 0xf2c077,
-        info: 0x7cc4ff,
-        ansi: [0xff7a85, 0x8be9a8, 0xf2c077, 0x7cb8ff, 0xc9a7ff, 0x5eead4],
-    },
-    ThemeSpec {
-        theme: Theme::CatppuccinMocha,
-        name: "Catppuccin Mocha",
-        scheme: Scheme::Dark,
-        bg: 0x11111b,
-        panel: 0x1e1e2e,
-        panel_alt: 0x181825,
-        surface: 0x313244,
-        border: 0x45475a,
-        text: 0xcdd6f4,
-        muted: 0xa6adc8,
-        accent: 0xcba6f7,
-        danger: 0xf38ba8,
-        warn: 0xf9e2af,
-        info: 0x89b4fa,
-        ansi: [0xf38ba8, 0xa6e3a1, 0xf9e2af, 0x89b4fa, 0xcba6f7, 0x94e2d5],
-    },
-    ThemeSpec {
-        theme: Theme::TokyoNight,
-        name: "Tokyo Night",
-        scheme: Scheme::Dark,
-        bg: 0x16161e,
-        panel: 0x1a1b26,
-        panel_alt: 0x1f2335,
-        surface: 0x24283b,
-        border: 0x2f3549,
-        text: 0xc0caf5,
-        muted: 0x737aa2,
-        accent: 0x7aa2f7,
-        danger: 0xf7768e,
-        warn: 0xe0af68,
-        info: 0x7dcfff,
-        ansi: [0xf7768e, 0x9ece6a, 0xe0af68, 0x7aa2f7, 0xbb9af7, 0x7dcfff],
-    },
-    ThemeSpec {
-        theme: Theme::Dracula,
-        name: "Dracula",
-        scheme: Scheme::Dark,
-        bg: 0x191a21,
-        panel: 0x282a36,
-        panel_alt: 0x21222c,
-        surface: 0x343746,
-        border: 0x44475a,
-        text: 0xf8f8f2,
-        muted: 0x8a93bd,
-        accent: 0xbd93f9,
-        danger: 0xff5555,
-        warn: 0xf1fa8c,
-        info: 0x8be9fd,
-        ansi: [0xff5555, 0x50fa7b, 0xf1fa8c, 0x8be9fd, 0xbd93f9, 0xff79c6],
-    },
-    ThemeSpec {
-        theme: Theme::RosePine,
-        name: "Rosé Pine",
-        scheme: Scheme::Dark,
-        bg: 0x191724,
-        panel: 0x1f1d2e,
-        panel_alt: 0x26233a,
-        surface: 0x2a273f,
-        border: 0x403d52,
-        text: 0xe0def4,
-        muted: 0x908caa,
-        accent: 0xc4a7e7,
-        danger: 0xeb6f92,
-        warn: 0xf6c177,
-        info: 0x9ccfd8,
-        ansi: [0xeb6f92, 0x31748f, 0xf6c177, 0x9ccfd8, 0xc4a7e7, 0xebbcba],
-    },
-    ThemeSpec {
-        theme: Theme::Kanagawa,
-        name: "Kanagawa",
-        scheme: Scheme::Dark,
-        bg: 0x16161d,
-        panel: 0x1f1f28,
-        panel_alt: 0x2a2a37,
-        surface: 0x363646,
-        border: 0x54546d,
-        text: 0xdcd7ba,
-        muted: 0x727169,
-        accent: 0x7e9cd8,
-        danger: 0xe46876,
-        warn: 0xe6c384,
-        info: 0x7fb4ca,
-        ansi: [0xe46876, 0x98bb6c, 0xe6c384, 0x7e9cd8, 0x957fb8, 0x7fb4ca],
-    },
-    ThemeSpec {
-        theme: Theme::Vesper,
-        name: "Vesper",
-        scheme: Scheme::Dark,
-        bg: 0x101010,
-        panel: 0x161616,
-        panel_alt: 0x1c1c1c,
-        surface: 0x232323,
-        border: 0x2a2a2a,
-        text: 0xffffff,
-        muted: 0xa0a0a0,
-        accent: 0xffc799,
-        danger: 0xff8080,
-        warn: 0xffd7a8,
-        info: 0x99ffe4,
-        ansi: [0xff8080, 0x99ffe4, 0xffd7a8, 0xa0b8ff, 0xffa0d0, 0x99ffe4],
-    },
-    ThemeSpec {
-        theme: Theme::CatppuccinLatte,
-        name: "Catppuccin Latte",
-        scheme: Scheme::Light,
-        bg: 0xeff1f5,
-        panel: 0xe6e9ef,
-        panel_alt: 0xdce0e8,
-        surface: 0xccd0da,
-        border: 0xbcc0cc,
-        text: 0x4c4f69,
-        muted: 0x6c6f85,
-        accent: 0x8839ef,
-        danger: 0xd20f39,
-        warn: 0xdf8e1d,
-        info: 0x1e66f5,
-        ansi: [0xd20f39, 0x40a02b, 0xdf8e1d, 0x1e66f5, 0x8839ef, 0x179299],
-    },
-    ThemeSpec {
-        theme: Theme::OneLight,
-        name: "One Light",
-        scheme: Scheme::Light,
-        bg: 0xfafafa,
-        panel: 0xf0f0f1,
-        panel_alt: 0xe5e5e6,
-        surface: 0xdcdcdc,
-        border: 0xc9c9c9,
-        text: 0x383a42,
-        muted: 0x696c77,
-        accent: 0x4078f2,
-        danger: 0xe45649,
-        warn: 0xc18401,
-        info: 0x0184bc,
-        ansi: [0xe45649, 0x50a14f, 0xc18401, 0x4078f2, 0xa626a4, 0x0997b3],
-    },
-];
-
-pub fn spec(theme: Theme) -> &'static ThemeSpec {
-    CATALOG
-        .iter()
-        .find(|spec| spec.theme == theme)
-        .unwrap_or(&CATALOG[0])
-}
-
-pub fn name(theme: Theme) -> &'static str {
-    spec(theme).name
-}
-
 /// The resolved UI palette for a theme. Every value is plain RGB; the renderer
 /// converts it to its own colour type, so this crate never depends on `gpui`.
 #[derive(Clone, Debug, PartialEq)]
@@ -569,7 +280,7 @@ mod tests {
 
     #[test]
     fn tones_resolve_from_the_palette_and_pass_custom_through() {
-        let palette = spec(Theme::CobDeck).palette();
+        let palette = example_theme("cobdeck").expect("example theme").palette;
         assert_eq!(Tone::Accent.color(&palette), palette.accent);
         assert_eq!(Tone::Danger.color(&palette), palette.danger);
         assert_eq!(Tone::Warn.color(&palette), palette.warn);
@@ -582,9 +293,9 @@ mod tests {
 
     #[test]
     fn omitted_syntax_colours_are_derived_from_the_palette() {
-        // No built-in theme writes a `[syntax]` section, so every built-in gets
+        // No example theme writes a `[syntax]` section, so every example gets
         // the derived defaults: a token always has a colour to paint with.
-        for data in builtins().themes {
+        for data in example_themes().themes {
             let palette = &data.palette;
             assert_eq!(data.syntax.keyword, palette.accent, "{}", data.name);
             assert_eq!(data.syntax.comment, palette.muted, "{}", data.name);
@@ -599,15 +310,8 @@ mod tests {
     }
 
     #[test]
-    fn every_builtin_theme_resolves_to_itself() {
-        for theme in Theme::ALL {
-            assert_eq!(spec(theme).theme, theme);
-        }
-    }
-
-    #[test]
     fn palettes_have_readable_contrast() {
-        for theme in builtins().themes {
+        for theme in example_themes().themes {
             let palette = &theme.palette;
             assert!(
                 contrast(palette.text, palette.bg) >= 4.0,
@@ -636,7 +340,7 @@ mod tests {
             let channel = |shift: u32| ((a >> shift) & 0xff) as f32 - ((b >> shift) & 0xff) as f32;
             (channel(16).powi(2) + channel(8).powi(2) + channel(0).powi(2)).sqrt()
         }
-        for theme in builtins().themes {
+        for theme in example_themes().themes {
             let palette = &theme.palette;
             assert!(
                 distance(palette.selected, palette.hover) > 24.0,
@@ -648,7 +352,7 @@ mod tests {
 
     #[test]
     fn terminal_background_matches_window_background() {
-        for theme in builtins().themes {
+        for theme in example_themes().themes {
             let palette = &theme.palette;
             assert_eq!(palette.terminal.background, Rgb::from_hex(palette.bg));
             assert_eq!(palette.terminal.foreground, Rgb::from_hex(palette.text));
@@ -657,7 +361,7 @@ mod tests {
 
     #[test]
     fn light_terminal_palette_stays_readable() {
-        for theme in builtins()
+        for theme in example_themes()
             .themes
             .into_iter()
             .filter(|theme| theme.scheme == Scheme::Light)

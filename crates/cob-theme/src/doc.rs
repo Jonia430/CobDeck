@@ -1,9 +1,8 @@
 //! Data-driven themes: TOML documents, validation, inheritance and resolution.
 //!
 //! A theme file only describes colours. Resolution turns it into a
-//! [`ThemeData`] with a complete [`UiPalette`], reusing the same derivation as
-//! the built-in catalogue so a hand-written theme and a built-in one follow
-//! identical rules.
+//! [`ThemeData`] with a complete [`UiPalette`] through one derivation, so every
+//! theme follows identical rules.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -11,46 +10,33 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{PaletteInputs, Scheme, Theme, UiPalette, derive_palette, mix};
+use crate::{PaletteInputs, Scheme, UiPalette, derive_palette, mix};
 use cob_term::Rgb;
 
 /// Only schema version 1 exists.
 pub const SCHEMA: u32 = 1;
 
-/// Prefix that distinguishes a user theme id from a built-in key.
-pub const USER_PREFIX: &str = "file:";
+/// Prefix that older settings and `extends` values used in front of a file
+/// stem. Ids are bare stems now; the prefix is still accepted when reading.
+const LEGACY_FILE_PREFIX: &str = "file:";
 
-/// The durable identity of a theme.
+/// The durable identity of a theme: the stem of its `.toml` file in the theme
+/// directory.
 ///
-/// Built-in themes use their stable key (`"cobdeck"`, `"tokyo-night"`); user
-/// themes use `"file:<stem>"` so a user file can never shadow a built-in one.
+/// There is no built-in/user split. Every theme is a file; the app seeds a
+/// fresh directory with example files, and deleting one removes that theme.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ThemeId(String);
 
 impl ThemeId {
-    pub fn builtin(key: impl Into<String>) -> Self {
-        Self(key.into())
-    }
-
-    pub fn user(stem: impl Into<String>) -> Self {
-        Self(format!("{USER_PREFIX}{}", stem.into()))
-    }
-
+    /// An id from a theme file stem (`"cobdeck"`, `"aurora"`).
     pub fn parse(raw: &str) -> Self {
-        Self(raw.to_string())
+        let stem = raw.strip_prefix(LEGACY_FILE_PREFIX).unwrap_or(raw);
+        Self(stem.to_string())
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-
-    pub fn is_user(&self) -> bool {
-        self.0.starts_with(USER_PREFIX)
-    }
-
-    /// The file stem for a user theme.
-    pub fn stem(&self) -> Option<&str> {
-        self.0.strip_prefix(USER_PREFIX)
     }
 }
 
@@ -60,15 +46,9 @@ impl fmt::Display for ThemeId {
     }
 }
 
-impl From<Theme> for ThemeId {
-    fn from(theme: Theme) -> Self {
-        Self::builtin(theme.key())
-    }
-}
-
 impl Default for ThemeId {
     fn default() -> Self {
-        Self::builtin(cob_brand::SLUG)
+        Self::parse(cob_brand::SLUG)
     }
 }
 
@@ -82,21 +62,12 @@ impl<'de> Deserialize<'de> for ThemeId {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
         // Settings written before the rename used the old product slug (or the
-        // short early name) for the default palette.
+        // short early name) for the default theme.
         if raw == cob_brand::LEGACY_SLUG || raw == "hive" {
             return Ok(Self::default());
         }
-        // Nord, Gruvbox and Solarized were removed from the built-in
-        // catalogue on 2026-11-08. A settings file that still names one moves
-        // to the default instead of pinning a key that can never resolve.
-        if matches!(
-            raw.as_str(),
-            "nord" | "gruvbox-dark" | "gruvbox-light" | "solarized-dark" | "solarized-light"
-        ) {
-            return Ok(Self::default());
-        }
         // An unknown key is preserved: the user may restore the theme file
-        // later, and the loader falls back to the default until then.
+        // later, and the loader falls back to the first theme until then.
         Ok(Self::parse(&raw))
     }
 }
@@ -311,8 +282,8 @@ impl fmt::Display for ThemeWarning {
     }
 }
 
-/// The result of loading one directory or the built-in catalogue. A bad file
-/// never prevents the others from loading.
+/// The result of loading one directory. A bad file never prevents the others
+/// from loading.
 #[derive(Clone, Debug, Default)]
 pub struct LoadedThemes {
     pub themes: Vec<ThemeData>,
@@ -552,10 +523,13 @@ const SYNTAX_KEYS: &[&str] = &[
 ];
 const MATERIAL_KEYS: &[&str] = &["window_alpha"];
 
-// -- built-ins -------------------------------------------------------------
+// -- example files ----------------------------------------------------------
 
-/// Built-in themes, compiled into the binary as data.
-const BUILTIN_SOURCES: &[(&str, &str)] = &[
+/// Theme files written into a fresh themes directory. The TOML is the whole
+/// theme: these are examples, not a runtime catalogue. Every theme the app
+/// offers is loaded from the directory, so the user can edit or delete any of
+/// them exactly like one they wrote.
+const EXAMPLE_SOURCES: &[(&str, &str)] = &[
     ("cobdeck", include_str!("../themes/cobdeck.toml")),
     (
         "catppuccin-mocha",
@@ -571,20 +545,57 @@ const BUILTIN_SOURCES: &[(&str, &str)] = &[
         include_str!("../themes/catppuccin-latte.toml"),
     ),
     ("one-light", include_str!("../themes/one-light.toml")),
-    // Data-only built-ins: no `Theme` variant and no Rust palette to keep in
-    // sync — the TOML is the whole theme.
+    // Data-only examples: no Rust palette to keep in sync — the TOML is the
+    // whole theme.
     ("proof", include_str!("../themes/proof.toml")),
     ("ink", include_str!("../themes/ink.toml")),
     ("dusk", include_str!("../themes/dusk.toml")),
 ];
 
-/// Load the compiled-in catalogue. A broken built-in is a build/test failure,
-/// but it is reported as an error rather than panicking at runtime.
-pub fn builtins() -> LoadedThemes {
+/// Marks a directory whose examples were already written. Seeding runs once so
+/// a theme the user deleted stays deleted on the next start.
+const SEED_MARKER: &str = ".seeded";
+
+/// Write the example theme files into `dir` once, without overwriting a file
+/// that already exists. Returns the number of files written.
+pub fn ensure_examples(dir: &Path) -> std::io::Result<usize> {
+    if dir.join(SEED_MARKER).is_file() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(dir)?;
+    let written = write_missing_examples(dir)?;
+    std::fs::write(dir.join(SEED_MARKER), "1\n")?;
+    Ok(written)
+}
+
+/// Write any missing example file again, ignoring the seed marker. This is the
+/// recovery path for a directory with no readable theme left.
+pub fn restore_examples(dir: &Path) -> std::io::Result<usize> {
+    std::fs::create_dir_all(dir)?;
+    write_missing_examples(dir)
+}
+
+fn write_missing_examples(dir: &Path) -> std::io::Result<usize> {
+    let mut written = 0;
+    for (stem, source) in EXAMPLE_SOURCES {
+        let path = dir.join(format!("{stem}.toml"));
+        if path.exists() {
+            continue;
+        }
+        std::fs::write(&path, source)?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+/// The embedded examples, parsed. Used to validate the seed files and by tests
+/// that need a palette without a directory; the live catalogue is always the
+/// directory contents.
+pub fn example_themes() -> LoadedThemes {
     let mut loaded = LoadedThemes::default();
-    for (key, source) in BUILTIN_SOURCES {
-        let path = format!("builtin:{key}");
-        match parse_and_resolve(&ThemeId::builtin(*key), source, &path) {
+    for (stem, source) in EXAMPLE_SOURCES {
+        let id = ThemeId::parse(stem);
+        match parse_and_resolve(&id, source, &format!("example:{stem}")) {
             Ok((theme, warnings)) => {
                 loaded.themes.push(theme);
                 loaded.warnings.extend(warnings);
@@ -595,8 +606,17 @@ pub fn builtins() -> LoadedThemes {
     loaded
 }
 
-/// Load user themes from `dir`, resolving `extends` against both the built-in
-/// catalogue and other files in the same directory.
+/// One embedded example palette, for tests that need a resolved theme without
+/// touching the file system. Not part of the loaded catalogue.
+pub fn example_theme(stem: &str) -> Option<ThemeData> {
+    example_themes()
+        .themes
+        .into_iter()
+        .find(|theme| theme.id.as_str() == stem)
+}
+
+/// Load every theme file in `dir`, resolving `extends` against the other files
+/// in the same directory.
 ///
 /// Non-`.toml` and hidden files are skipped. One bad file does not affect the
 /// others.
@@ -637,7 +657,7 @@ pub fn load_dir(dir: &Path) -> LoadedThemes {
         let Some(stem) = file.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
-        let id = ThemeId::user(stem);
+        let id = ThemeId::parse(stem);
         let path = file.display().to_string();
         let source = match std::fs::read_to_string(&file) {
             Ok(source) => source,
@@ -661,19 +681,11 @@ pub fn load_dir(dir: &Path) -> LoadedThemes {
         }
     }
 
-    let builtin_values = builtin_values();
     let mut resolved: BTreeMap<ThemeId, ThemeData> = BTreeMap::new();
     let ids: Vec<ThemeId> = values.keys().cloned().collect();
     for id in ids {
         let mut stack = Vec::new();
-        match resolve_with_extends(
-            &id,
-            &values,
-            &paths,
-            &builtin_values,
-            &mut stack,
-            &mut loaded,
-        ) {
+        match resolve_with_extends(&id, &values, &paths, &mut stack, &mut loaded) {
             Some(theme) => {
                 resolved.insert(id, theme);
             }
@@ -688,31 +700,10 @@ pub fn load_dir(dir: &Path) -> LoadedThemes {
     loaded
 }
 
-/// Built-in themes plus user themes.
-pub fn load_all(dir: &Path) -> LoadedThemes {
-    let mut loaded = builtins();
-    let user = load_dir(dir);
-    loaded.themes.extend(user.themes);
-    loaded.errors.extend(user.errors);
-    loaded.warnings.extend(user.warnings);
-    loaded
-}
-
-fn builtin_values() -> BTreeMap<ThemeId, toml::Value> {
-    let mut values = BTreeMap::new();
-    for (key, source) in BUILTIN_SOURCES {
-        if let Ok(value) = toml::from_str::<toml::Value>(source) {
-            values.insert(ThemeId::builtin(*key), value);
-        }
-    }
-    values
-}
-
 fn resolve_with_extends(
     id: &ThemeId,
     values: &BTreeMap<ThemeId, toml::Value>,
     paths: &BTreeMap<ThemeId, String>,
-    builtin_values: &BTreeMap<ThemeId, toml::Value>,
     stack: &mut Vec<ThemeId>,
     loaded: &mut LoadedThemes,
 ) -> Option<ThemeData> {
@@ -723,7 +714,7 @@ fn resolve_with_extends(
     // document.
     warn_unknown_keys(value, &path, &mut loaded.warnings);
 
-    let merged = merged_value(id, values, builtin_values, stack, &mut loaded.errors, &path)?;
+    let merged = merged_value(id, values, stack, &mut loaded.errors, &path)?;
 
     match doc_from_value(&merged).and_then(|doc| resolve_doc(id, &doc)) {
         Ok(theme) => Some(theme),
@@ -737,7 +728,6 @@ fn resolve_with_extends(
 fn merged_value(
     id: &ThemeId,
     values: &BTreeMap<ThemeId, toml::Value>,
-    builtin_values: &BTreeMap<ThemeId, toml::Value>,
     stack: &mut Vec<ThemeId>,
     errors: &mut Vec<ThemeError>,
     path: &str,
@@ -750,20 +740,18 @@ fn merged_value(
         });
         return None;
     }
-    let value = values.get(id).or_else(|| builtin_values.get(id))?.clone();
+    let value = values.get(id)?.clone();
     stack.push(id.clone());
 
     let mut merged = match meta_extends(&value) {
-        Some(parent) => match extends_id(&parent, values, builtin_values) {
-            Some(parent_id) => {
-                match merged_value(&parent_id, values, builtin_values, stack, errors, path) {
-                    Some(parent_value) => parent_value,
-                    None => {
-                        stack.pop();
-                        return None;
-                    }
+        Some(parent) => match extends_id(&parent, values) {
+            Some(parent_id) => match merged_value(&parent_id, values, stack, errors, path) {
+                Some(parent_value) => parent_value,
+                None => {
+                    stack.pop();
+                    return None;
                 }
-            }
+            },
             None => {
                 errors.push(ThemeError {
                     path: path.to_string(),
@@ -780,21 +768,9 @@ fn merged_value(
     Some(merged)
 }
 
-fn extends_id(
-    raw: &str,
-    values: &BTreeMap<ThemeId, toml::Value>,
-    builtin_values: &BTreeMap<ThemeId, toml::Value>,
-) -> Option<ThemeId> {
-    if raw.starts_with(USER_PREFIX) {
-        let id = ThemeId::parse(raw);
-        return (values.contains_key(&id) || builtin_values.contains_key(&id)).then_some(id);
-    }
-    let builtin = ThemeId::builtin(raw);
-    if builtin_values.contains_key(&builtin) {
-        return Some(builtin);
-    }
-    let user = ThemeId::user(raw);
-    values.contains_key(&user).then_some(user)
+fn extends_id(raw: &str, values: &BTreeMap<ThemeId, toml::Value>) -> Option<ThemeId> {
+    let id = ThemeId::parse(raw);
+    values.contains_key(&id).then_some(id)
 }
 
 fn meta_extends(value: &toml::Value) -> Option<String> {
@@ -1154,19 +1130,6 @@ fn apply_components(components: &Components, palette: &mut UiPalette) -> Result<
     Ok(())
 }
 
-/// A built-in theme as [`ThemeData`], used by tests and by callers that need
-/// the resolved form without spelling out the key.
-pub fn builtin_data(theme: Theme) -> Option<ThemeData> {
-    let id = ThemeId::from(theme);
-    builtins().themes.into_iter().find(|theme| theme.id == id)
-}
-
-/// Kept for the parity test: the built-in Rust spec for a theme.
-#[cfg(test)]
-fn rust_catalogue() -> Vec<&'static crate::ThemeSpec> {
-    crate::CATALOG.iter().collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1230,21 +1193,14 @@ mod tests {
     }
 
     #[test]
-    fn every_builtin_toml_resolves() {
-        let loaded = builtins();
+    fn every_example_toml_resolves() {
+        let loaded = example_themes();
         assert!(
             loaded.errors.is_empty(),
-            "built-in theme errors: {:?}",
+            "example theme errors: {:?}",
             loaded.errors
         );
-        // A built-in may be data-only (Proof, Ink) and have no `Theme` variant,
-        // so the legacy catalogue is a subset of the compiled-in themes, not
-        // an exhaustive list of them.
-        assert!(loaded.themes.len() >= Theme::ALL.len());
-        for theme in Theme::ALL {
-            let id = ThemeId::from(theme);
-            assert!(loaded.get(&id).is_some(), "missing built-in theme {id}");
-        }
+        assert_eq!(loaded.themes.len(), EXAMPLE_SOURCES.len());
         let mut ids: Vec<String> = loaded
             .themes
             .iter()
@@ -1252,24 +1208,45 @@ mod tests {
             .collect();
         ids.sort();
         ids.dedup();
-        assert_eq!(ids.len(), loaded.themes.len(), "duplicate built-in ids");
+        assert_eq!(ids.len(), loaded.themes.len(), "duplicate example ids");
     }
 
-    /// The data-driven catalogue must resolve to exactly the same palette as
-    /// the Rust catalogue it was generated from.
+    /// Seeding happens once: an existing file is never overwritten and a file
+    /// the user deleted is not brought back on the next start.
     #[test]
-    fn builtin_toml_matches_the_rust_catalogue() {
-        let loaded = builtins();
-        for spec in rust_catalogue() {
-            let id = ThemeId::builtin(spec.theme.key());
-            let theme = loaded.get(&id).expect("built-in theme present");
-            assert_eq!(theme.name, spec.name, "{}", spec.name);
-            assert_eq!(theme.palette, spec.palette(), "{}", spec.name);
-        }
+    fn examples_are_seeded_once_and_never_overwrite() {
+        let dir = temp_dir("seed");
+        let written = ensure_examples(&dir).unwrap();
+        assert_eq!(written, EXAMPLE_SOURCES.len());
+        assert!(
+            ensure_examples(&dir).unwrap() == 0,
+            "the marker stops reseeding"
+        );
+
+        let file = dir.join("cobdeck.toml");
+        let edited = format!(
+            "{}\n# edited by the user\n",
+            std::fs::read_to_string(&file).unwrap()
+        );
+        std::fs::write(&file, &edited).unwrap();
+        assert_eq!(ensure_examples(&dir).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+
+        std::fs::remove_file(dir.join("dusk.toml")).unwrap();
+        assert_eq!(ensure_examples(&dir).unwrap(), 0);
+        assert!(
+            !dir.join("dusk.toml").exists(),
+            "a deleted theme stays deleted"
+        );
+
+        // The recovery path rewrites only what is missing.
+        assert_eq!(restore_examples(&dir).unwrap(), 1);
+        assert!(dir.join("dusk.toml").is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn a_user_theme_resolves_from_foundation_and_semantic() {
+    fn a_theme_file_resolves_from_foundation_and_semantic() {
         let source = r##"
 schema = 1
 
@@ -1293,7 +1270,7 @@ warn = "#f2c14e"
 info = "#7aa2f7"
 "##;
         let (theme, warnings) =
-            parse_and_resolve(&ThemeId::user("aurora"), source, "aurora.toml").unwrap();
+            parse_and_resolve(&ThemeId::parse("aurora"), source, "aurora.toml").unwrap();
         assert!(warnings.is_empty());
         assert_eq!(theme.name, "Aurora");
         assert_eq!(theme.scheme, Scheme::Dark);
@@ -1323,13 +1300,13 @@ border = "#1f2733"
 text = "#d7dde7"
 muted = "#8a94a6"
 "##;
-        let solid = parse_and_resolve(&ThemeId::user("glass"), base, "glass.toml")
+        let solid = parse_and_resolve(&ThemeId::parse("glass"), base, "glass.toml")
             .unwrap()
             .0;
         assert_eq!(solid.material, None);
 
         let section = format!("{base}\n[material]\n");
-        let empty = parse_and_resolve(&ThemeId::user("glass"), &section, "glass.toml")
+        let empty = parse_and_resolve(&ThemeId::parse("glass"), &section, "glass.toml")
             .unwrap()
             .0;
         assert_eq!(
@@ -1338,7 +1315,7 @@ muted = "#8a94a6"
         );
 
         let tuned = format!("{base}\n[material]\nwindow_alpha = 0.62\n");
-        let value = parse_and_resolve(&ThemeId::user("glass"), &tuned, "glass.toml")
+        let value = parse_and_resolve(&ThemeId::parse("glass"), &tuned, "glass.toml")
             .unwrap()
             .0;
         assert_eq!(
@@ -1347,7 +1324,7 @@ muted = "#8a94a6"
         );
 
         let clamped = format!("{base}\n[material]\nwindow_alpha = 0.0\n");
-        let floor = parse_and_resolve(&ThemeId::user("glass"), &clamped, "glass.toml")
+        let floor = parse_and_resolve(&ThemeId::parse("glass"), &clamped, "glass.toml")
             .unwrap()
             .0;
         assert_eq!(
@@ -1357,11 +1334,11 @@ muted = "#8a94a6"
     }
 
     /// The Frosted window switch is a per-machine setting, so the theme only
-    /// has to opt in. Every built-in must do that: otherwise the toggle looks
+    /// has to opt in. Every example must do that: otherwise the toggle looks
     /// broken for every theme except the one that declared the section.
     #[test]
-    fn every_builtin_theme_supports_the_frosted_window() {
-        for theme in builtins().themes {
+    fn every_example_theme_supports_the_frosted_window() {
+        for theme in example_themes().themes {
             let Some(material) = theme.material else {
                 panic!("{} does not declare [material]", theme.id);
             };
@@ -1406,7 +1383,7 @@ terminal_padding = 0.0
 scrollbar_width = 12.0
 "##;
         let (theme, warnings) =
-            parse_and_resolve(&ThemeId::user("dense"), source, "dense.toml").unwrap();
+            parse_and_resolve(&ThemeId::parse("dense"), source, "dense.toml").unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(
             theme.metrics,
@@ -1425,7 +1402,7 @@ scrollbar_width = 12.0
     /// `[motion]` is not an error.
     #[test]
     fn motion_defaults_when_the_section_is_omitted() {
-        let theme = builtin_data(Theme::CobDeck).expect("built-in theme");
+        let theme = example_theme("cobdeck").expect("example theme");
         assert_eq!(theme.motion, MotionSpec::default());
         assert!(theme.motion.enabled);
         assert_eq!(theme.motion.easing, MotionEasing::EaseOut);
@@ -1455,7 +1432,7 @@ duration_ms = 0
 easing = "spring"
 "##;
         let (theme, warnings) =
-            parse_and_resolve(&ThemeId::user("calm"), source, "calm.toml").unwrap();
+            parse_and_resolve(&ThemeId::parse("calm"), source, "calm.toml").unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(
             theme.motion,
@@ -1488,7 +1465,8 @@ muted = "#888888"
 [motion]
 easing = "bounce"
 "##;
-        let error = parse_and_resolve(&ThemeId::user("bouncy"), source, "bouncy.toml").unwrap_err();
+        let error =
+            parse_and_resolve(&ThemeId::parse("bouncy"), source, "bouncy.toml").unwrap_err();
         assert!(error.message.contains("motion.easing"), "{error}");
     }
 
@@ -1513,7 +1491,7 @@ muted = "#888888"
 [motion]
 duration_ms = 9000
 "##;
-        let error = parse_and_resolve(&ThemeId::user("slow"), source, "slow.toml").unwrap_err();
+        let error = parse_and_resolve(&ThemeId::parse("slow"), source, "slow.toml").unwrap_err();
         assert!(error.message.contains("duration_ms"), "{error}");
     }
 
@@ -1556,7 +1534,7 @@ accent = "#ff0000"
         let loaded = load_dir(&dir);
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         let child = loaded
-            .get(&ThemeId::user("child"))
+            .get(&ThemeId::parse("child"))
             .expect("child theme resolves through its parent");
         assert_eq!(child.palette.accent, 0xff0000);
         assert_eq!(child.palette.bg, 0x000000);
@@ -1613,7 +1591,7 @@ border = "#141414"
 text = "#ffffff"
 muted = "#888888"
 "##;
-        let error = parse_and_resolve(&ThemeId::user("bad"), source, "bad.toml").unwrap_err();
+        let error = parse_and_resolve(&ThemeId::parse("bad"), source, "bad.toml").unwrap_err();
         assert!(error.message.contains("foundation.bg"), "{error}");
     }
 
@@ -1638,7 +1616,7 @@ muted = "#888888"
 [terminal]
 ansi = ["#000000"]
 "##;
-        let error = parse_and_resolve(&ThemeId::user("ansi"), source, "ansi.toml").unwrap_err();
+        let error = parse_and_resolve(&ThemeId::parse("ansi"), source, "ansi.toml").unwrap_err();
         assert!(error.message.contains("16 entries"), "{error}");
     }
 
@@ -1663,7 +1641,8 @@ muted = "#888888"
 [foundation.extra]
 nope = true
 "##;
-        let (_, warnings) = parse_and_resolve(&ThemeId::user("warn"), source, "warn.toml").unwrap();
+        let (_, warnings) =
+            parse_and_resolve(&ThemeId::parse("warn"), source, "warn.toml").unwrap();
         assert!(
             warnings
                 .iter()
@@ -1713,9 +1692,9 @@ bg = "#000000"
     }
 
     #[test]
-    fn builtin_theme_extends_works() {
-        let dir = temp_dir("builtin-extends");
-        std::fs::create_dir_all(&dir).unwrap();
+    fn a_theme_extends_a_seeded_example() {
+        let dir = temp_dir("example-extends");
+        ensure_examples(&dir).unwrap();
         let source = r##"
 schema = 1
 
@@ -1731,39 +1710,36 @@ bg = "#101010"
         let loaded = load_dir(&dir);
         assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
         let theme = loaded
-            .get(&ThemeId::user("warmer"))
-            .expect("theme extends the built-in catalogue");
+            .get(&ThemeId::parse("warmer"))
+            .expect("theme extends a seeded example");
         assert_eq!(theme.palette.bg, 0x101010);
-        // Inherited from the built-in theme.
-        assert_eq!(theme.palette.panel, crate::spec(Theme::CobDeck).panel);
+        // Inherited from the example file.
+        let base = loaded
+            .get(&ThemeId::parse("cobdeck"))
+            .expect("example file");
+        assert_eq!(theme.palette.panel, base.palette.panel);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Themes deleted from the built-in catalogue must not survive as dead
-    /// settings keys; a user file with the same name is unaffected.
+    /// Older settings stored `"file:<stem>"`; ids are bare stems now and both
+    /// forms point at the same file. An unknown id is preserved so restoring
+    /// the file re-applies it.
     #[test]
-    fn removed_builtin_keys_fall_back_to_the_default() {
-        for key in [
-            "nord",
-            "gruvbox-dark",
-            "gruvbox-light",
-            "solarized-dark",
-            "solarized-light",
-        ] {
-            let id: ThemeId =
-                serde_json::from_str(&format!("\"{key}\"")).expect("theme id deserializes");
-            assert_eq!(id, ThemeId::default(), "{key}");
-        }
-        let user: ThemeId =
-            serde_json::from_str("\"file:nord\"").expect("user theme id deserializes");
-        assert_eq!(user, ThemeId::user("nord"));
+    fn legacy_theme_ids_migrate_to_file_stems() {
+        let legacy: ThemeId =
+            serde_json::from_str("\"file:aurora\"").expect("theme id deserializes");
+        assert_eq!(legacy, ThemeId::parse("aurora"));
+        let hive: ThemeId = serde_json::from_str("\"hive\"").expect("theme id deserializes");
+        assert_eq!(hive, ThemeId::default());
+        let unknown: ThemeId =
+            serde_json::from_str("\"some-future-theme\"").expect("theme id deserializes");
+        assert_eq!(unknown.as_str(), "some-future-theme");
     }
 
     #[test]
     fn theme_id_roundtrips() {
-        assert_eq!(ThemeId::from(Theme::TokyoNight).as_str(), "tokyo-night");
-        assert_eq!(ThemeId::user("aurora").as_str(), "file:aurora");
-        assert!(ThemeId::user("aurora").is_user());
-        assert_eq!(ThemeId::user("aurora").stem(), Some("aurora"));
+        assert_eq!(ThemeId::parse("tokyo-night").as_str(), "tokyo-night");
+        assert_eq!(ThemeId::parse("file:aurora").as_str(), "aurora");
+        assert_eq!(ThemeId::default().as_str(), cob_brand::SLUG);
     }
 }

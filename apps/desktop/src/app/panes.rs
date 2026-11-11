@@ -100,7 +100,7 @@ impl CobDeckApp {
             custom_agent_form: self.custom_agent_form.is_some(),
             hunks: self.hunks.is_some(),
             rename: self.rename.is_some(),
-            theme_menu: self.theme_menu_open,
+            settings_dropdown: self.settings_dropdown.is_some(),
             settings: self.show_settings,
             branch_input: self.branch_input.is_some(),
         }
@@ -794,7 +794,7 @@ mod tests {
             (|s| s.custom_agent_form = true, CustomAgentForm),
             (|s| s.hunks = true, Hunks),
             (|s| s.rename = true, Rename),
-            (|s| s.theme_menu = true, ThemeMenu),
+            (|s| s.settings_dropdown = true, SettingsDropdown),
             (|s| s.settings = true, Settings),
             (|s| s.branch_input = true, BranchInput),
         ]
@@ -963,10 +963,10 @@ mod tests {
             ),
             (
                 |s| {
-                    s.theme_menu = true;
+                    s.settings_dropdown = true;
                     s.settings = true;
                 },
-                ThemeMenu,
+                SettingsDropdown,
             ),
         ];
         for (set, expected) in pairs {

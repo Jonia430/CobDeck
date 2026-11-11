@@ -236,7 +236,7 @@ pub(super) enum KeyboardOwner {
     Hunks,
     CustomAgentForm,
     StartupRemote,
-    ThemeMenu,
+    SettingsDropdown,
     BranchInput,
     ShortcutRecording,
 }
@@ -251,14 +251,14 @@ impl KeyboardOwner {
     /// Whether this surface paints a full-window scrim and therefore hides the
     /// shell behind it.
     ///
-    /// Only scrim-backed dialogs qualify. Context menus, the theme/branch
+    /// Only scrim-backed dialogs qualify. Context menus, the settings/branch
     /// dropdowns and the inline rename field float over live content and must
     /// keep it visible. The match is exhaustive on purpose: a new surface has
     /// to choose a side instead of defaulting into the wrong one.
     pub(super) fn covers_window(self) -> bool {
         use KeyboardOwner::*;
         match self {
-            Layout | ContextMenu | ThemeMenu | BranchInput | InlineFileEdit => false,
+            Layout | ContextMenu | SettingsDropdown | BranchInput | InlineFileEdit => false,
             AppCloseConfirm
             | NewTabInput
             | SshDeleteConfirm
@@ -312,7 +312,7 @@ pub(super) struct ModalSurfaces {
     pub custom_agent_form: bool,
     pub hunks: bool,
     pub rename: bool,
-    pub theme_menu: bool,
+    pub settings_dropdown: bool,
     pub settings: bool,
     pub branch_input: bool,
 }
@@ -366,8 +366,8 @@ impl ModalSurfaces {
             Hunks
         } else if self.rename {
             Rename
-        } else if self.theme_menu {
-            ThemeMenu
+        } else if self.settings_dropdown {
+            SettingsDropdown
         } else if self.settings {
             Settings
         } else if self.branch_input {
@@ -793,6 +793,15 @@ enum SettingsTab {
     Agents,
     Shortcuts,
     About,
+}
+
+/// The settings-page select whose menu is open. Only one can be open at a
+/// time, so a second toggle cannot leave two floating menus on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsDropdown {
+    Theme,
+    AutoSave,
+    SshIdleTimeout,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1877,12 +1886,14 @@ pub struct CobDeckApp {
     settings_path: PathBuf,
     show_settings: bool,
     settings_tab: SettingsTab,
+    /// Which settings select (theme, auto save, idle timeout) has its menu
+    /// open. `None` means every menu is closed.
+    settings_dropdown: Option<SettingsDropdown>,
     /// A restore-defaults click waiting for confirmation.
     pending_settings_reset: Option<SettingsReset>,
     /// The window's close button was pressed and the app is waiting for the
     /// quit confirmation.
     pending_app_close: bool,
-    theme_menu_open: bool,
     /// The theme diagnostics banner is expanded to show per-file errors.
     theme_details_open: bool,
     new_tab_input: Option<Entity<TextField>>,
@@ -2347,9 +2358,9 @@ impl CobDeckApp {
             settings_path,
             show_settings: false,
             settings_tab: SettingsTab::General,
+            settings_dropdown: None,
             pending_settings_reset: None,
             pending_app_close: false,
-            theme_menu_open: false,
             theme_details_open: false,
             new_tab_input: None,
             recording_shortcut: None,
@@ -3885,7 +3896,7 @@ mod tests {
         for owner in [
             KeyboardOwner::Layout,
             KeyboardOwner::ContextMenu,
-            KeyboardOwner::ThemeMenu,
+            KeyboardOwner::SettingsDropdown,
             KeyboardOwner::BranchInput,
             KeyboardOwner::InlineFileEdit,
         ] {

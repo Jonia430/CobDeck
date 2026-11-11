@@ -202,9 +202,9 @@ impl CobDeckApp {
             .then(|| std::time::Duration::from_secs(self.settings.ssh_inactivity_timeout_secs))
     }
 
-    /// The current SSH idle timeout, localized for the Settings row.
-    fn ssh_idle_timeout_label(&self) -> String {
-        match self.settings.ssh_inactivity_timeout_secs {
+    /// A timeout preset, localized for the SSH select.
+    fn ssh_timeout_label(&self, secs: u64) -> String {
+        match secs {
             0 => self.tr("Never", "永不").to_string(),
             secs if secs % 3600 == 0 => format!("{} h", secs / 3600),
             secs if secs % 60 == 0 => format!("{} min", secs / 60),
@@ -212,15 +212,15 @@ impl CobDeckApp {
         }
     }
 
-    /// Walk the preset list; a hand-edited value outside it restarts at "never".
-    fn cycle_ssh_idle_timeout(&mut self) {
-        let current = self.settings.ssh_inactivity_timeout_secs;
-        let index = SSH_IDLE_TIMEOUT_PRESETS
-            .iter()
-            .position(|secs| *secs == current)
-            .unwrap_or(0);
-        self.settings.ssh_inactivity_timeout_secs =
-            SSH_IDLE_TIMEOUT_PRESETS[(index + 1) % SSH_IDLE_TIMEOUT_PRESETS.len()];
+    /// The auto-save mode, localized for the select row and the theme-style
+    /// menu options.
+    fn auto_save_label(&self, mode: AutoSaveMode) -> &'static str {
+        match mode {
+            AutoSaveMode::Off => self.tr("Off", "关闭"),
+            AutoSaveMode::AfterDelay => self.tr("After delay", "延迟后"),
+            AutoSaveMode::OnFocusChange => self.tr("On focus change", "焦点变化时"),
+            AutoSaveMode::OnWindowChange => self.tr("On window change", "窗口失焦时"),
+        }
     }
 
     pub(super) fn save_settings(&mut self) {
@@ -348,76 +348,116 @@ impl CobDeckApp {
         .into_any_element()
     }
 
-    /// A row that cycles through its values on click (auto save, SSH idle
-    /// timeout). The current value sits on the right with a small change glyph.
-    fn settings_cycle_row<F>(
+    /// A settings select: the shared field chrome with a chevron, plus its menu
+    /// below it. The app stores one open dropdown at a time, so opening this
+    /// one closes any other.
+    fn settings_select(
         &self,
         id: &'static str,
-        label: impl Into<SharedString>,
-        value: impl Into<SharedString>,
-        hint: Option<SharedString>,
+        kind: SettingsDropdown,
+        width: f32,
+        leading: Option<AnyElement>,
+        label: AnyElement,
+        options: Vec<AnyElement>,
         cx: &Context<Self>,
-        on_click: F,
-    ) -> AnyElement
-    where
-        F: Fn(&mut Self, &mut Context<Self>) + 'static,
-    {
+    ) -> AnyElement {
+        let theme = &self.theme;
+        let open = self.settings_dropdown == Some(kind);
+        div()
+            .relative()
+            .w(px(width))
+            .child(
+                kit::field_trigger(div().id(id).w_full(), theme, open)
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        // Opening the theme list is the reload point: a file
+                        // added while Settings stayed open shows up without a
+                        // separate Reload button.
+                        if kind == SettingsDropdown::Theme && this.settings_dropdown != Some(kind) {
+                            this.refresh_themes(cx);
+                        }
+                        this.settings_dropdown =
+                            (this.settings_dropdown != Some(kind)).then_some(kind);
+                        cx.notify();
+                    }))
+                    .children(leading)
+                    .child(label)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(theme.muted))
+                            .child(if open { "▴" } else { "▾" }),
+                    ),
+            )
+            .when(open, |this| {
+                let menu = kit::menu_surface(theme)
+                    .id(SharedString::from(format!("{id}-menu")))
+                    .absolute()
+                    .top(px(36.0))
+                    .right_0()
+                    .w(px(width))
+                    .max_h(px(280.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(options);
+                this.child(deferred(crate::ui::motion::fade_in(
+                    menu,
+                    "settings-menu-enter",
+                    self.enter_animation(),
+                )))
+            })
+            .into_any_element()
+    }
+
+    /// One option in a settings select. Picking it applies the change and
+    /// closes the menu; the check mark and tint show the current value.
+    fn settings_menu_option(
+        &self,
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        selected: bool,
+        cx: &Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
         let label: SharedString = label.into();
-        let value: SharedString = value.into();
-        let height = if hint.is_some() { 52.0 } else { 40.0 };
+        let id: SharedString = id.into();
         kit::row(
             div().id(id),
             &self.theme,
             kit::RowProps {
-                height,
-                padding_left: 10.0,
-                padding_right: 12.0,
-                ..kit::RowProps::list()
+                height: 30.0,
+                padding_left: 8.0,
+                padding_right: 8.0,
+                ..kit::RowProps::list().selected(selected)
             },
         )
-        .gap_3()
-        .on_click(cx.listener(move |this, _event, _window, cx| on_click(this, cx)))
+        .gap_2()
+        .on_click(cx.listener(move |this, _event, _window, cx| {
+            on_click(this, cx);
+            this.settings_dropdown = None;
+            cx.notify();
+        }))
         .child(
             div()
                 .flex_1()
                 .min_w(px(0.0))
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgba(self.theme.text_secondary))
-                        .child(label),
-                )
-                .when_some(hint, |this, hint| {
-                    this.child(
-                        div()
-                            .whitespace_normal()
-                            .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .child(hint),
-                    )
-                }),
+                .text_xs()
+                .text_color(rgba(if selected {
+                    self.theme.accent
+                } else {
+                    self.theme.text_secondary
+                }))
+                .child(label),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgba(self.theme.text))
-                        .child(value),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgba(self.theme.faint))
-                        .child("↻"),
-                ),
-        )
+        .when(selected, |this| {
+            this.child(
+                div()
+                    .text_xs()
+                    .text_color(rgba(self.theme.accent))
+                    .child("✓"),
+            )
+        })
         .into_any_element()
     }
 
@@ -453,17 +493,6 @@ impl CobDeckApp {
                 self.apply_terminal_style(cx);
             }
         }
-        self.save_settings();
-        cx.notify();
-    }
-
-    pub(super) fn cycle_auto_save(&mut self, cx: &mut Context<Self>) {
-        self.settings.editor.auto_save = match self.settings.editor.auto_save {
-            AutoSaveMode::AfterDelay => AutoSaveMode::Off,
-            AutoSaveMode::Off => AutoSaveMode::OnFocusChange,
-            AutoSaveMode::OnFocusChange => AutoSaveMode::OnWindowChange,
-            AutoSaveMode::OnWindowChange => AutoSaveMode::AfterDelay,
-        };
         self.save_settings();
         cx.notify();
     }
@@ -518,7 +547,7 @@ impl CobDeckApp {
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.show_settings = true;
         self.settings_tab = SettingsTab::General;
-        self.theme_menu_open = false;
+        self.settings_dropdown = None;
         self.refresh_themes(cx);
     }
 
@@ -536,13 +565,13 @@ impl CobDeckApp {
 
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.show_settings = false;
-        self.theme_menu_open = false;
+        self.settings_dropdown = None;
         cx.notify();
     }
 
     pub(super) fn select_theme(&mut self, value: ThemeId, cx: &mut Context<Self>) {
         self.settings.theme = value;
-        self.theme_menu_open = false;
+        self.settings_dropdown = None;
         self.apply_theme(cx);
         self.save_settings();
     }
@@ -593,7 +622,12 @@ impl CobDeckApp {
                 theme_data.id
             ))),
             &self.theme,
-            kit::RowProps::list(),
+            kit::RowProps {
+                height: 30.0,
+                padding_left: 8.0,
+                padding_right: 8.0,
+                ..kit::RowProps::list()
+            },
         )
         .rounded(px(self.theme.metrics().radius_sm))
         .gap_2()
@@ -606,7 +640,9 @@ impl CobDeckApp {
         .child(
             div()
                 .flex_1()
-                .text_sm()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .text_xs()
                 .text_color(rgba(if selected {
                     self.theme.accent
                 } else {
@@ -641,7 +677,7 @@ impl CobDeckApp {
             )
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 this.settings_tab = value;
-                this.theme_menu_open = false;
+                this.settings_dropdown = None;
                 if value == SettingsTab::Agents {
                     // Pick up agents installed since launch when the tab is
                     // opened; the Refresh button forces it again.
@@ -764,7 +800,7 @@ impl CobDeckApp {
                     language == Language::En,
                     cx.listener(|this, _event, _window, cx| {
                         this.settings.language = Language::En;
-                        this.theme_menu_open = false;
+                        this.settings_dropdown = None;
                         this.sync_ssh_secret_tooltip(cx);
                         this.save_settings();
                         cx.notify();
@@ -776,7 +812,7 @@ impl CobDeckApp {
                     language == Language::Zh,
                     cx.listener(|this, _event, _window, cx| {
                         this.settings.language = Language::Zh;
-                        this.theme_menu_open = false;
+                        this.settings_dropdown = None;
                         this.sync_ssh_secret_tooltip(cx);
                         this.save_settings();
                         cx.notify();
@@ -785,7 +821,7 @@ impl CobDeckApp {
                 .into_any_element(),
         );
 
-        let (theme_errors, theme_warnings) = theme::diagnostics();
+        let (theme_errors, theme_warnings) = crate::theme::diagnostics();
         let theme_problem = if !theme_errors.is_empty() {
             Some(format!(
                 "{} ({})",
@@ -817,108 +853,106 @@ impl CobDeckApp {
             )
             .collect();
         let diagnostics_copy = diagnostics.join("\n");
-        let menu_open = self.theme_menu_open;
-
+        // One flat list: every theme is a file in the same folder, so there is
+        // nothing to group and no "user theme" second class.
+        let catalog = crate::theme::catalog();
         let mut options = Vec::new();
-        // Built-in themes and user `themes/*.toml` files are shown in separate
-        // groups: the same list, but the user group answers "is my file
-        // actually being picked up?" at a glance.
-        let catalog = theme::catalog();
-        let builtin: Vec<_> = catalog
-            .iter()
-            .filter(|theme_data| !theme_data.id.is_user())
-            .collect();
-        let user: Vec<_> = catalog
-            .iter()
-            .filter(|theme_data| theme_data.id.is_user())
-            .collect();
-        let group_header = |label: &'static str| {
-            div()
-                .px_2()
-                .pt_1()
-                .text_xs()
-                .text_color(rgba(theme.faint))
-                .child(label)
-                .into_any_element()
-        };
-        options.push(group_header(self.tr("BUILT-IN", "内置")));
-        for theme_data in builtin {
+        for theme_data in catalog.iter() {
             options.push(self.theme_option_row(theme_data, cx));
         }
-        options.push(group_header(self.tr("USER", "用户")));
-        if user.is_empty() {
+        if options.is_empty() {
             options.push(
                 div()
                     .px_2()
                     .py_1()
+                    .whitespace_normal()
                     .text_xs()
                     .text_color(rgba(theme.muted))
-                    .child(self.tr("No user themes yet.", "还没有用户主题。"))
+                    .child(self.tr(
+                        "No themes found in the theme folder.",
+                        "主题目录里没有可用的主题。",
+                    ))
                     .into_any_element(),
             );
         }
-        for theme_data in user {
-            options.push(self.theme_option_row(theme_data, cx));
+        // The folder action lives where it is used: at the bottom of the theme
+        // list. The examples are already in the folder, so copying one is the
+        // whole customisation workflow.
+        if let Some(dir) = crate::theme::directory() {
+            options.push(
+                div()
+                    .mt_1()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(rgba(theme.border_soft))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        kit::text_action(
+                            div().id("open-themes-folder").px_2().py_1().text_xs(),
+                            theme,
+                            kit::ActionTone::Muted,
+                        )
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.settings_dropdown = None;
+                            // The folder may not exist yet on a fresh profile;
+                            // create it so the file manager opens somewhere.
+                            if let Err(error) = std::fs::create_dir_all(&dir) {
+                                log::warn!("create themes dir {}: {error}", dir.display());
+                            }
+                            if let Err(error) = crate::platform::open_directory(&dir) {
+                                log::warn!("open themes dir {}: {error}", dir.display());
+                            }
+                            cx.notify();
+                        }))
+                        .child(self.tr("Open themes folder", "打开主题目录")),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .pb_1()
+                            .whitespace_normal()
+                            .text_xs()
+                            .text_color(rgba(theme.faint))
+                            .child(self.tr(
+                                "Edit or copy a .toml file; reopening this list applies it.",
+                                "编辑或复制 .toml 文件，重新打开此列表后生效。",
+                            )),
+                    )
+                    .into_any_element(),
+            );
         }
 
         let current_name = theme.data.name.clone();
         let current_accent = theme.accent;
+        let theme_label = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .text_sm()
+            .text_color(rgba(theme.text))
+            .child(current_name)
+            .into_any_element();
         let theme_row = settings_row(
             theme,
             self.tr("Theme", "主题"),
             None,
-            div()
-                .relative()
-                .w(px(260.0))
-                .child(
-                    kit::field_trigger(div().id("theme-select").w_full(), theme, menu_open)
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            // Opening the list is the reload point: a theme
-                            // file added while Settings stayed open shows
-                            // up here without a separate Reload button.
-                            if !this.theme_menu_open {
-                                this.refresh_themes(cx);
-                            }
-                            this.theme_menu_open = !this.theme_menu_open;
-                            cx.notify();
-                        }))
-                        .child(div().size(px(8.0)).rounded_full().bg(rgba(current_accent)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .overflow_hidden()
-                                .text_sm()
-                                .text_color(rgba(theme.text))
-                                .child(current_name),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgba(theme.muted))
-                                .child(if menu_open { "▴" } else { "▾" }),
-                        ),
-                )
-                .when(menu_open, |this| {
-                    let menu = kit::menu_surface(theme)
-                        .id("theme-menu")
-                        .absolute()
-                        .top(px(36.0))
-                        .right_0()
-                        .w(px(260.0))
-                        .max_h(px(260.0))
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .children(options);
-                    this.child(deferred(crate::ui::motion::fade_in(
-                        menu,
-                        "theme-menu-enter",
-                        self.enter_animation(),
-                    )))
-                })
-                .into_any_element(),
+            self.settings_select(
+                "theme-select",
+                SettingsDropdown::Theme,
+                260.0,
+                Some(
+                    div()
+                        .size(px(8.0))
+                        .rounded_full()
+                        .bg(rgba(current_accent))
+                        .into_any_element(),
+                ),
+                theme_label,
+                options,
+                cx,
+            ),
         );
 
         let font_size_row = settings_row(
@@ -1111,47 +1145,69 @@ impl CobDeckApp {
         rows.push(window_row);
         rows.push(panes_row);
 
-        let open_folder = theme::directory().map(|dir| {
-            kit::text_action(
-                div().id("open-themes-folder").text_xs(),
-                theme,
-                kit::ActionTone::Muted,
-            )
-            .on_click(cx.listener(move |_this, _event, _window, cx| {
-                // The folder may not exist yet on a fresh profile; create it
-                // so the file manager opens somewhere.
-                if let Err(error) = std::fs::create_dir_all(&dir) {
-                    log::warn!("create themes dir {}: {error}", dir.display());
-                }
-                if let Err(error) = crate::platform::open_directory(&dir) {
-                    log::warn!("open themes dir {}: {error}", dir.display());
-                }
-                cx.notify();
-            }))
-            .child(self.tr("Open themes folder", "打开主题目录"))
-            .into_any_element()
-        });
-
-        settings_section(theme, self.tr("APPEARANCE", "外观"), open_folder, rows)
+        settings_section(theme, self.tr("APPEARANCE", "外观"), None, rows)
     }
 
     fn settings_editor_section(&self, cx: &Context<Self>) -> AnyElement {
         let theme = &self.theme;
-        let auto_save = match self.settings.editor.auto_save {
-            AutoSaveMode::Off => self.tr("Off", "关闭"),
-            AutoSaveMode::AfterDelay => self.tr("After delay", "延迟后"),
-            AutoSaveMode::OnFocusChange => self.tr("On focus change", "焦点变化时"),
-            AutoSaveMode::OnWindowChange => self.tr("On window change", "窗口失焦时"),
-        };
-        let rows = vec![
-            self.settings_cycle_row(
-                "setting-auto-save",
-                self.tr("Auto save", "自动保存"),
-                auto_save,
-                None,
-                cx,
-                |this, cx| this.cycle_auto_save(cx),
+        let auto_save = self.settings.editor.auto_save;
+        let auto_save_options = [
+            (AutoSaveMode::Off, "auto-save-off", "Off", "关闭"),
+            (
+                AutoSaveMode::AfterDelay,
+                "auto-save-delay",
+                "After delay",
+                "延迟后",
             ),
+            (
+                AutoSaveMode::OnFocusChange,
+                "auto-save-focus",
+                "On focus change",
+                "焦点变化时",
+            ),
+            (
+                AutoSaveMode::OnWindowChange,
+                "auto-save-window",
+                "On window change",
+                "窗口失焦时",
+            ),
+        ]
+        .into_iter()
+        .map(|(mode, id, en, zh)| {
+            self.settings_menu_option(
+                id,
+                self.tr(en, zh),
+                auto_save == mode,
+                cx,
+                move |this, cx| {
+                    this.settings.editor.auto_save = mode;
+                    this.save_settings();
+                    cx.notify();
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+        let auto_save_row = settings_row(
+            theme,
+            self.tr("Auto save", "自动保存"),
+            None,
+            self.settings_select(
+                "setting-auto-save",
+                SettingsDropdown::AutoSave,
+                200.0,
+                None,
+                div()
+                    .flex_1()
+                    .text_sm()
+                    .text_color(rgba(theme.text))
+                    .child(self.auto_save_label(auto_save))
+                    .into_any_element(),
+                auto_save_options,
+                cx,
+            ),
+        );
+        let rows = vec![
+            auto_save_row,
             self.settings_toggle_row(
                 "setting-confirm-delete",
                 self.tr("Confirm before delete", "删除前确认"),
@@ -1205,22 +1261,49 @@ impl CobDeckApp {
 
     fn settings_ssh_section(&self, cx: &Context<Self>) -> AnyElement {
         let theme = &self.theme;
-        let rows = vec![self.settings_cycle_row(
-            "setting-ssh-idle-timeout",
+        let current = self.settings.ssh_inactivity_timeout_secs;
+        let timeout_options = SSH_IDLE_TIMEOUT_PRESETS
+            .into_iter()
+            .map(|secs| {
+                self.settings_menu_option(
+                    format!("ssh-timeout-{secs}"),
+                    self.ssh_timeout_label(secs),
+                    current == secs,
+                    cx,
+                    move |this, cx| {
+                        this.settings.ssh_inactivity_timeout_secs = secs;
+                        this.save_settings();
+                        cx.notify();
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let row = settings_row(
+            theme,
             self.tr("Idle timeout", "空闲超时"),
-            self.ssh_idle_timeout_label(),
-            Some(SharedString::from(self.tr(
-                "Never at 0; the keepalive probe still detects dead links.",
-                "0 表示永不断开；保活探测仍能发现死链。",
-            ))),
-            cx,
-            |this, cx| {
-                this.cycle_ssh_idle_timeout();
-                this.save_settings();
-                cx.notify();
-            },
-        )];
-        settings_section(theme, self.tr("SSH", "SSH"), None, rows)
+            Some((
+                SharedString::from(self.tr(
+                    "0 means never; the keepalive probe still detects dead links.",
+                    "0 表示永不断开；保活探测仍能发现死链。",
+                )),
+                theme.muted,
+            )),
+            self.settings_select(
+                "setting-ssh-idle-timeout",
+                SettingsDropdown::SshIdleTimeout,
+                200.0,
+                None,
+                div()
+                    .flex_1()
+                    .text_sm()
+                    .text_color(rgba(theme.text))
+                    .child(self.ssh_timeout_label(current))
+                    .into_any_element(),
+                timeout_options,
+                cx,
+            ),
+        );
+        settings_section(theme, self.tr("SSH", "SSH"), None, vec![row])
     }
 
     fn settings_agents(&self, cx: &Context<Self>) -> AnyElement {
@@ -1352,7 +1435,7 @@ impl CobDeckApp {
                     kit::ActionTone::Accent,
                 )
                 .on_click(cx.listener(|this, _event, window, cx| {
-                    this.theme_menu_open = false;
+                    this.settings_dropdown = None;
                     this.open_custom_agent(window, cx);
                 }))
                 .child(self.tr("+ Register custom agent", "+ 注册自定义 Agent")),
