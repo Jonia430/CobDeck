@@ -544,7 +544,10 @@ fn to_hsla(color: Rgb) -> Hsla {
     })
 }
 
-/// A small helper used by the view to compute metrics once per frame.
+/// Cell metrics for `font` at `font_size`. Shaping a probe glyph costs more than
+/// the rest of a hit test, so [`TerminalView`](super::terminal_view::TerminalView)
+/// caches the result per font instead of calling this per frame or per pointer
+/// event.
 pub fn metrics(window: &Window, font: &Font, font_size: Pixels) -> (Pixels, Pixels) {
     let run = TextRun {
         len: 1,

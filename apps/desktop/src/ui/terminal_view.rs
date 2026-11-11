@@ -156,6 +156,10 @@ pub struct TerminalView {
     /// Palette, font, inset and scrollbar width, replaced only by
     /// [`TerminalView::apply_style`].
     style: TerminalStyle,
+    /// Cell metrics for the current font. `metrics()` shapes a probe glyph, and
+    /// pointer moves resolve a cell on every event, so the result is cached
+    /// under `(font family, font size)` instead of re-shaped per hit test.
+    metrics_cache: RefCell<Option<(SharedString, f32, Pixels, Pixels)>>,
     /// Cell grid last sent to the session actor.
     last_size: (u16, u16),
     /// Cell metrics last sent to the session actor, in device-independent
@@ -348,6 +352,7 @@ impl TerminalView {
             frame: None,
             focus_handle,
             style: TerminalStyle::process_default(),
+            metrics_cache: RefCell::new(None),
             last_size: (0, 0),
             last_cell_size: (0, 0),
             bell_until: None,
@@ -379,6 +384,26 @@ impl TerminalView {
             last_frame_at: std::time::Instant::now(),
             completion_block_logged: false,
         }
+    }
+
+    /// Cell metrics for the current font, shaped once per font instead of once
+    /// per frame and once per pointer event.
+    fn cell_metrics(&self, window: &Window, font: &Font, font_size: Pixels) -> (Pixels, Pixels) {
+        let cached = self.metrics_cache.borrow().clone();
+        if let Some((family, cached_size, cell_width, line_height)) = cached
+            && family == self.style.font_family
+            && cached_size == self.style.font_size
+        {
+            return (cell_width, line_height);
+        }
+        let (cell_width, line_height) = metrics(window, font, font_size);
+        *self.metrics_cache.borrow_mut() = Some((
+            self.style.font_family.clone(),
+            self.style.font_size,
+            cell_width,
+            line_height,
+        ));
+        (cell_width, line_height)
     }
 
     pub fn focus(&self, window: &mut Window) {
@@ -1184,11 +1209,8 @@ impl TerminalView {
         window: &Window,
     ) -> Option<(usize, usize, bool)> {
         let bounds = self.bounds?;
-        let (cell_width, line_height) = metrics(
-            window,
-            &gpui::font(self.style.font_family.clone()),
-            px(self.style.font_size),
-        );
+        let font = gpui::font(self.style.font_family.clone());
+        let (cell_width, line_height) = self.cell_metrics(window, &font, px(self.style.font_size));
         let x = position.x - bounds.origin.x - px(self.style.padding);
         let y = position.y - bounds.origin.y - px(self.style.padding);
         if x < px(0.0) || y < px(0.0) {
@@ -1376,8 +1398,12 @@ impl TerminalView {
         }
         if let Some((row, col)) = self.cell_at(event.position, window) {
             if let Some(selection) = self.selection.as_mut() {
-                selection.end = (row, col);
-                cx.notify();
+                // Pointer events arrive far faster than cells change, and each
+                // notify repaints the whole window on a software renderer.
+                if selection.end != (row, col) {
+                    selection.end = (row, col);
+                    cx.notify();
+                }
             }
         }
     }
@@ -1771,7 +1797,7 @@ impl Render for TerminalView {
         let font: Font = gpui::font(self.style.font_family.clone());
         let font_size = px(self.style.font_size);
         let padding = px(self.style.padding);
-        let (cell_width, line_height) = metrics(window, &font, font_size);
+        let (cell_width, line_height) = self.cell_metrics(window, &font, font_size);
 
         // The paint probe writes the measured bounds into the mutex instead of
         // updating the view mid-paint; consume it here so the grid resize (and
