@@ -13,8 +13,8 @@
 
 - 硬件层：GPUI 在没有硬件适配器时回退到 WARP（`Microsoft Basic Render Driver`），每个像素由 CPU 光栅化。
 - 已有措施有效，但只覆盖了一半：`gpu.rs` 把终端帧间隔从 8 ms 降到 33 ms、软渲染下禁用 motion，`FrameBudget`/`paint_stats` 提供了计时。**这些压的是"帧数"，没有压"每帧覆盖的像素"和"每帧 CPU 侧的重复工作"。**
-- 本轮新发现 **41 条**：5 条数量级问题（P0）、13 条交互级卡顿（P1）、23 条常驻小税（P2）。早期草稿的摘要写的是 30 条（P2 记 12 条），以 §5 的表为准。
-- 进度（2026-11-11，第三批后）：31 条完成、1 条部分完成、8 条未动、1 条接受（P2-15，GPUI 内部，除非 vendor/升级）；以各节的「已落地」标注为准。剩余部分项：P2-16（cells 分配复用）。完成项含 P1-08（`tr` 返回类型 + chrome 元素 id 缓存；状态栏按测量判为不做）与 P2-01/02/03/20/21。
+- 本轮新发现 **42 条**：5 条数量级问题（P0）、14 条交互级卡顿（P1，含 2026-11-11 用户报告补充的 P1-14）、23 条常驻小税（P2）。早期草稿的摘要写的是 30 条（P2 记 12 条），以 §5 的表为准。
+- 进度（2026-11-11，第三批后）：31 条完成、1 条部分完成、9 条未动、1 条接受（P2-15，GPUI 内部，除非 vendor/升级）；以各节的「已落地」标注为准。剩余部分项：P2-16（cells 分配复用）。完成项含 P1-08（`tr` 返回类型 + chrome 元素 id 缓存；状态栏按测量判为不做）与 P2-01/02/03/20/21。新增 P1-14（拖动编辑器分割线的掉帧，用户报告，未测量）。
 - 最关键的结构性事实（§1.2）：**任一 pane 的终端发布一帧，GPUI 会把祖先视图一并标脏，root `render` 因此每帧整树重跑**。root 里的面板/编辑器/Markdown 预览不是独立视图，而 GPUI 0.2.2 的 `refreshing` 门控让子视图即使拆成独立 `Entity` 也拿不到 `AnyViewState` 复用——"终端在出字"等于"整个外壳每帧重建一遍"。§1.2 与 §8 第 14 条已按此更正。
 
 优先级总表见 §7，三批施工顺序见 §8。
@@ -448,6 +448,36 @@ fn sync_meta(&mut self, change: MetaChange, force: bool) {
 
 人工验证见 `docs/PERF-VERIFY.md`。
 
+### P1-14 拖动「编辑器 ↔ 终端」分割线：每帧整窗重绘 + 终端 reflow + 全行 re-shape
+
+（2026-11-11 用户报告补充，**尚未测量**：无 GPU 的虚拟机里打开编辑器后拖这条分割线，明显掉帧、不跟手。）
+
+**位置**：
+- `app.rs:3113-3128`：`on_drag_move::<EditorResizeDrag>` 挂在 root 上，每个鼠标移动事件写 `settings.editor_width` 并 `cx.notify()`。
+- `app/editor/mod.rs:1640-1674`：`editor-resizer` 只有 `on_drag`（画一个 2px ghost）和 mouse-up 时的 `save_settings`，**没有** pane 分割线那样的 `begin_split_drag`（`shell.rs:496`）。
+- 宽度变化 → 右侧终端 pane 的 canvas bounds 每帧变化 → `TerminalView::apply_bounds` 下发 `Command::Resize` → actor `apply_resize`（`actor.rs:1194`）→ `Terminal::resize` 即 alacritty `Term::resize`（整条 scrollback 重排）→ `publish_now()` 重建整帧。
+- `ui/terminal.rs:128-136`：`frame_cols` 一变就 `rows_cache.clear()`，下一帧所有可见行重新 `shape_line`。
+
+**每帧成本（一次拖动，按代码顺序）**：
+
+1. 整窗重绘：GPUI 0.2.2 没有 damage tracking（§1.1），这是与拖动无关的地板成本；
+2. 编辑器列重排 + 约 40 个可见行重新 shape：`StyledText` 的 `TextLayout` 缓存挂在**元素实例**上（`gpui elements/text.rs:374` 的命中条件），而 root 每帧重建元素树，所以每帧都是新实例、必然重新 shape（编辑器行是 `whitespace_nowrap()`，与宽度无关，但仍会重 shape）；
+3. 终端：一次 scrollback reflow（`Term::resize`，历史越长越贵）+ 全部可见行 re-shape + 一次约 195 KB 的 `Frame` 重建（P2-16）。
+
+**为什么 pane 分割线轻一些**：`begin_split_drag` 只按住 PTY 尺寸同步（`flush_pty_sync`），网格仍然每帧 reflow；所以它也有第 1、3 条的成本，只是没有第 2 条的编辑器那一路。
+
+**修法候选**：
+
+1. 拖动期间按住终端的网格 resize（把 `HoldPty` 的思路扩展到网格）：分割线仍然每帧走布局，但 `Command::Resize` 只在 ~120 ms 的节拍上发一次，松手补最后一次。绘制路径本来就容忍这种状态——`TerminalPaintCache` 的注释写明 `frame_cols` 可以与实际绘制宽度不同（settle 窗口就是这个状态）。代价：拖动期间终端内容按旧列宽绘制（右侧留白或裁切），松手即恢复。
+2. 编辑器跨帧缓存 `ShapedLine`（键 = 行文本 + 高亮 + 字体）：这是编辑器的常驻成本，不只为拖动，按 PERF-03 的口径要先测。
+3. 第 1 条之外的整窗重绘成本无法绕开（GPUI 无部分重绘），只能靠减少拖动帧数或缩小窗口。
+
+**先测再改**：release + `COBDECK_FRAME_BUDGET=1`，在 VM 里做三组 A/B，读日志里的 `frame budget: render avg / frame interval avg / ui cpu avg`：
+
+- 拖侧栏分割线（只改布局，不 resize 终端）↔ 拖编辑器分割线：差值就是第 3 条；
+- 终端有 2 万行 scrollback（`seq 1 20000`）↔ 刚启动的空 shell：差值反映 reflow 的价格；
+- 拖编辑器分割线 ↔ 只移动鼠标：`ui cpu avg` 与 `frame interval avg` 一起升高说明 UI 线程被第 1–3 条打满；若 `ui cpu` 不高而 `frame interval` 高，则是等 WARP/合成。
+
 ---
 
 ## 5. P2：常驻小税（有空再做）
@@ -580,11 +610,13 @@ fn sync_meta(&mut self, change: MetaChange, force: bool) {
 
 ## 11. 剩余待办（2026-11-11）
 
-41 条审计项当前 **31 完成 / 1 部分 / 8 未动 / 1 接受**（2026-11-11 复核 + 第三批：P2-04 已解决，P1-08 完成，P2-01/02/03/20/21 落地，P2-15 标记接受）。本节是唯一的活动清单；各节「已落地」保留细节与证据，避免两处清单漂移。
+42 条审计项当前 **31 完成 / 1 部分 / 9 未动 / 1 接受**（2026-11-11 复核 + 第三批：P2-04 已解决，P1-08 完成，P2-01/02/03/20/21 落地，P2-15 标记接受，新增 P1-14 待测量）。本节是唯一的活动清单；各节「已落地」保留细节与证据，避免两处清单漂移。
 
 ### 11.1 剩下的 P1
 
-无。**P1-08 已完成**（三小项全部落地，2026-11-11）：
+**P1-14 新增（2026-11-11，用户报告，未测量）**：拖动「编辑器 ↔ 终端」分割线掉帧，见 §4 P1-14（含三组 A/B 测量协议）。因为它不是静态审计发现的，先按协议测出量级再定改法。
+
+**P1-08 已完成**（三小项全部落地，2026-11-11）：
 
 - ✅ `tr()` / `tr_status()` / `tr_command()` 返回 `&'static str`（全仓 425 处调用）；共享 label helper 接收 `impl Into<SharedString>`。
 - ✅ 常驻 chrome 的 `format!` 元素 id 进缓存：`CobDeckApp::element_id(kind, model_id)` 首次拼串、之后克隆 `SharedString`；侧栏工作区行、会话行（不再每帧拼 `workspace:pane`）、tab / 关闭按钮、分屏手柄、窗格头与四个按钮共 15 处不再每帧分配。
@@ -626,6 +658,7 @@ P0-03 的主体（按帧延时请求、非活动标签不排程）已完成，�
 
 ### 11.6 建议施工顺序
 
+0. **P1-14 先测**（§4 的三组 A/B）：拿到 `ui cpu` / `frame interval` 的差值再决定是否做「拖动期按住网格 resize」。
 1. P2-14（列表级 hover，列表密集场景收益最大；P2-15 已归入 §11.5 的接受项）。
 2. P2-05 / P2-23（历史前缀扫描、进程子树轮询；都有真实使用路径但要先测出量级）。
 3. P2-07 / P2-08 / P2-09 / P2-10 / P2-18（只在面板打开或后台任务里付费）。
