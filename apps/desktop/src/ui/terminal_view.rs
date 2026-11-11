@@ -218,7 +218,12 @@ pub struct TerminalView {
     search_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     /// Pointer offset inside the scrollbar thumb while it is being dragged.
     scrollbar_grab: Option<f32>,
-    /// Pointer is over the scrollbar thumb; widens the 1px indicator.
+    /// The hovered state painted last frame; it widens the 1px indicator.
+    ///
+    /// It is derived from the live pointer in `render` instead of being tracked by
+    /// a window-level mouse listener. `on_mouse_move` only asks for a frame when
+    /// the derived value flips, so a pointer that leaves the pane or the window
+    /// cannot leave a widened thumb behind.
     scrollbar_hovered: bool,
     /// Shell command history shared by every pane.
     history: Arc<CommandHistoryStore>,
@@ -1362,6 +1367,21 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Scrollbar hover and drag. This element-level event is the only per-move
+        // signal a pane needs while the pointer is inside it; the window-level
+        // listener exists only while the thumb is grabbed, and only for moves that
+        // leave the pane. Hover is painted from the pointer in `render`, so only a
+        // flip has to request the next frame.
+        let hovered = self.scrollbar_grab.is_none() && self.scrollbar_hover_at(event.position);
+        if self.scrollbar_hovered != hovered {
+            self.scrollbar_hovered = hovered;
+            cx.notify();
+        }
+        if let Some(grab) = self.scrollbar_grab {
+            self.scrollbar_scroll_to(event.position, grab);
+            cx.notify();
+            return;
+        }
         let modes = self
             .frame
             .as_ref()
@@ -1915,6 +1935,15 @@ impl Render for TerminalView {
         let search_field = self.search_field.clone();
         let search_bounds = self.search_bounds.clone();
         let dragging = self.scrollbar_grab.is_some();
+        // Read the hovered state from the live pointer rather than keeping it in a
+        // window-level listener: the listener ran for every mouse event of every pane,
+        // while this derivation costs one hit test per painted pane. `on_mouse_move`
+        // requests the frame when the value flips, and any frame requested for another
+        // reason already paints the right width.
+        let hovered = !dragging
+            && window.is_window_hovered()
+            && self.scrollbar_hover_at(window.mouse_position());
+        self.scrollbar_hovered = hovered;
         let thumb_color = if dragging {
             gpui::rgb(theme.muted)
         } else {
@@ -1924,14 +1953,13 @@ impl Render for TerminalView {
             .then(|| scrollbar_thumb(frame.history_size, frame.display_offset, frame.rows))
             .flatten()
             .map(|(top, height)| {
-                // 1px at rest like Windows Terminal; the window-level mouse
-                // listener widens it as soon as the pointer enters the thumb
-                // area, without waiting for a click.
+                // 1px at rest, the click band wide while hovered or dragged, so the
+                // pointer never has to find a 1px target.
                 div()
                     .absolute()
                     .top(relative(top))
                     .right(px(0.0))
-                    .w(px(if dragging || self.scrollbar_hovered {
+                    .w(px(if dragging || hovered {
                         // Matches the click band exactly, so the widened
                         // thumb is the whole target.
                         self.style.scrollbar_width
@@ -2037,75 +2065,63 @@ impl Render for TerminalView {
                                 });
                             });
                         }
-                        // Window-wide listeners keep an active scrollbar drag
-                        // following the pointer after it leaves the pane (or
-                        // the window): GPUI's per-element move events stop at
-                        // the hitbox edge, the platform capture does not.
+                        // A grabbed scrollbar thumb keeps following the pointer
+                        // after it leaves the pane (or the window): GPUI's
+                        // per-element move events stop at the hitbox edge, the
+                        // platform does not. Both listeners exist only while the
+                        // thumb is grabbed; registering them every frame made the
+                        // move handler run for every mouse event of every pane,
+                        // drag or not.
+                        //
                         // GPUI invokes window listeners in both the capture and
                         // bubble phases, so each listener acts on bubble only;
                         // without the filter every move ran twice (two scroll
                         // commands per drag step) and the capture-phase mouse-up
                         // cleared the grab before `on_mouse_up` could see it.
-                        window.on_mouse_event({
-                            let entity = entity.clone();
-                            move |event: &gpui::MouseUpEvent, phase, _, cx| {
-                                if phase != gpui::DispatchPhase::Bubble {
-                                    return;
-                                }
-                                entity.update(cx, |this, cx| {
-                                    // Releases over the pane belong to
-                                    // `on_mouse_up` / `on_mouse_up_out`; this
-                                    // only ends a drag whose release never
-                                    // reached the pane (pointer outside it).
-                                    if this.pointer_inside(event.position) {
+                        if dragging {
+                            window.on_mouse_event({
+                                let entity = entity.clone();
+                                move |event: &gpui::MouseUpEvent, phase, _, cx| {
+                                    if phase != gpui::DispatchPhase::Bubble {
                                         return;
                                     }
-                                    if this.scrollbar_grab.take().is_some() {
-                                        this.suppress_click_move = false;
-                                        cx.notify();
-                                    }
-                                });
-                            }
-                        });
-                        window.on_mouse_event({
-                            let entity = entity.clone();
-                            move |event: &gpui::MouseMoveEvent, phase, _, cx| {
-                                if phase != gpui::DispatchPhase::Bubble {
-                                    return;
+                                    entity.update(cx, |this, cx| {
+                                        // Releases over the pane belong to
+                                        // `on_mouse_up` / `on_mouse_up_out`; this
+                                        // only ends a drag whose release never
+                                        // reached the pane (pointer outside it).
+                                        if this.pointer_inside(event.position) {
+                                            return;
+                                        }
+                                        if this.scrollbar_grab.take().is_some() {
+                                            this.suppress_click_move = false;
+                                            cx.notify();
+                                        }
+                                    });
                                 }
-                                let position = event.position;
-                                let dragging = event.dragging();
-                                entity.update(cx, |this, cx| {
-                                    let hovered = this.scrollbar_hover_at(position);
-                                    let mut changed = false;
-                                    if this.scrollbar_hovered != hovered {
-                                        this.scrollbar_hovered = hovered;
-                                        changed = true;
+                            });
+                            window.on_mouse_event({
+                                let entity = entity.clone();
+                                move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                                    if phase != gpui::DispatchPhase::Bubble {
+                                        return;
                                     }
-                                    if dragging && let Some(grab) = this.scrollbar_grab {
-                                        this.scrollbar_scroll_to(position, grab);
-                                        changed = true;
-                                    }
-                                    if changed {
-                                        cx.notify();
-                                    }
-                                });
-                            }
-                        });
-                        window.on_mouse_event({
-                            let entity = entity.clone();
-                            move |_: &gpui::MouseExitEvent, phase, _, cx| {
-                                if phase != gpui::DispatchPhase::Bubble {
-                                    return;
+                                    let position = event.position;
+                                    entity.update(cx, |this, cx| {
+                                        // Moves over the pane belong to
+                                        // `on_mouse_move`, which already scrolled
+                                        // and asked for the frame.
+                                        if this.pointer_inside(position) {
+                                            return;
+                                        }
+                                        if let Some(grab) = this.scrollbar_grab {
+                                            this.scrollbar_scroll_to(position, grab);
+                                            cx.notify();
+                                        }
+                                    });
                                 }
-                                entity.update(cx, |this, cx| {
-                                    if this.scrollbar_hovered {
-                                        this.scrollbar_hovered = false;
-                                        cx.notify();
-                                    }
-                                });
-                            }
-                        });
+                            });
+                        }
                     },
                 )
                 .absolute()

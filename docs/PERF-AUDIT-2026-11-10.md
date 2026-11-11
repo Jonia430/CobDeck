@@ -14,7 +14,7 @@
 - 硬件层：GPUI 在没有硬件适配器时回退到 WARP（`Microsoft Basic Render Driver`），每个像素由 CPU 光栅化。
 - 已有措施有效，但只覆盖了一半：`gpu.rs` 把终端帧间隔从 8 ms 降到 33 ms、软渲染下禁用 motion，`FrameBudget`/`paint_stats` 提供了计时。**这些压的是"帧数"，没有压"每帧覆盖的像素"和"每帧 CPU 侧的重复工作"。**
 - 本轮新发现 **41 条**：5 条数量级问题（P0）、13 条交互级卡顿（P1）、23 条常驻小税（P2）。早期草稿的摘要写的是 30 条（P2 记 12 条），以 §5 的表为准。
-- 进度（2026-11-11，第二批后）：30 条完成、1 条部分完成、10 条未动；以各节的「已落地」标注为准。剩余部分项：P2-16（cells 分配复用）。完成项含 P1-08（`tr` 返回类型 + chrome 元素 id 缓存；状态栏按测量判为不做）与 P2-01/02/20/21。
+- 进度（2026-11-11，第三批后）：31 条完成、1 条部分完成、8 条未动、1 条接受（P2-15，GPUI 内部，除非 vendor/升级）；以各节的「已落地」标注为准。剩余部分项：P2-16（cells 分配复用）。完成项含 P1-08（`tr` 返回类型 + chrome 元素 id 缓存；状态栏按测量判为不做）与 P2-01/02/03/20/21。
 - 最关键的结构性事实（§1.2）：**任一 pane 的终端发布一帧，GPUI 会把祖先视图一并标脏，root `render` 因此每帧整树重跑**。root 里的面板/编辑器/Markdown 预览不是独立视图，而 GPUI 0.2.2 的 `refreshing` 门控让子视图即使拆成独立 `Entity` 也拿不到 `AnyViewState` 复用——"终端在出字"等于"整个外壳每帧重建一遍"。§1.2 与 §8 第 14 条已按此更正。
 
 优先级总表见 §7，三批施工顺序见 §8。
@@ -492,6 +492,7 @@ fn sync_meta(&mut self, change: MetaChange, force: bool) {
 - **P2-01 / P2-02（2026-11-11，`517dfae` 之后）**：选区拖动只在命中格变化时 `cx.notify()`（软渲染下每次 notify 都是整窗重绘）；`TerminalView` 按 `(font family, font size)` 缓存 cell 尺寸，`metrics()` 不再每帧与每次指针事件各 shape 一次探针字形。
 - **P2-20（2026-11-11）**：`RemoteFs::read_file` 的 decode、二进制嗅探、EOL 与 etag 哈希移入 `tokio::task::spawn_blocking`；SSH runtime 的 worker 数按 `available_parallelism` 取 2–8（原为固定 2），一个大文件不再阻塞所有 pane 的通道。
 - **P2-21（2026-11-11）**：FILES 复制/剪切的 `CF_HDROP` 写入移到一次性线程；剪贴板被占用时的重试最多 sleep 60 ms，原本整段跑在 UI 线程上。
+- **P2-03（2026-11-11）**：`TerminalView` 不再每帧每 pane 在 prepaint 里注册 3 个 window 级鼠标监听（GPUI 0.2.2 把所有类型的监听放在**同一个** `next_frame.mouse_listeners` 向量里，每个鼠标事件都会逐个 `downcast` 试一遍，所以 drag 与否、事件类型是否匹配都不影响它们被调用）。悬停态改由 `render` 从 `window.mouse_position()` + `is_window_hovered()` 推导，`on_mouse_move` 只在推导值翻转时请求下一帧；拖拽用的 move/up 两个监听改为只在 `scrollbar_grab` 存在时注册，pane 内的拖动由已有的元素级 `on_mouse_move` 处理、窗口监听按 `pointer_inside` 只处理移出 pane 的移动（分区保证一次移动不会下发两个滚动命令）。`MouseExit` 监听整条删除：移出 pane/窗口后的加宽由推导本身保证，不再需要清理事件。
 
 ---
 
@@ -579,7 +580,7 @@ fn sync_meta(&mut self, change: MetaChange, force: bool) {
 
 ## 11. 剩余待办（2026-11-11）
 
-41 条审计项当前 **30 完成 / 1 部分 / 10 未动**（2026-11-11 复核 + 第二批：P2-04 已解决，P1-08 完成，P2-01/02/20/21 落地）。本节是唯一的活动清单；各节「已落地」保留细节与证据，避免两处清单漂移。
+41 条审计项当前 **31 完成 / 1 部分 / 8 未动 / 1 接受**（2026-11-11 复核 + 第三批：P2-04 已解决，P1-08 完成，P2-01/02/03/20/21 落地，P2-15 标记接受）。本节是唯一的活动清单；各节「已落地」保留细节与证据，避免两处清单漂移。
 
 ### 11.1 剩下的 P1
 
@@ -594,18 +595,18 @@ fn sync_meta(&mut self, change: MetaChange, force: bool) {
 
 **P2-16（cells 分配复用）**：同画面不重复发布已完成（见 §5 已落地）。剩下把旧 `Arc<Frame>` 交还 actor 复用 cells；收益低于“不重绘”，需要一条 UI→actor 的回传通道。优先级最低，列在这里防遗忘。
 
-### 11.3 未动的 10 条 P2
+### 11.3 未动的 8 条 P2
+
+**P2-03 已完成**（2026-11-11，见 §5 已落地列表）；**P2-15 标记为接受**（见 §11.5）。剩下 8 条都只在某个界面打开或某个动作进行中付费，按「有测量再动」处理：
 
 | ID | 位置 | 问题 | 建议 |
 | --- | --- | --- | --- |
-| P2-03 | `ui/terminal_view.rs` | 每帧每 pane 注册 3 个 window 鼠标监听 | 只在拖动中注册 |
 | P2-05 | `cob-history` | 每键全量前缀扫描 | 前缀 ≥2 或按 `(prefix, revision)` 缓存 |
 | P2-07 | `app/settings.rs` | 主题行无条件建 options；每帧 clone diagnostics | options 进 `when(menu_open)` |
 | P2-08 | `app/settings.rs` | 快捷键页每帧 clone map + O(n²) 冲突检测 | 变更时算一次存 `HashSet` |
 | P2-09 | `app/context_menu.rs` | 每帧重建菜单项 | 打开时建一次，scm 变更时失效 |
 | P2-10 | `app/shell.rs` | zoom 图标 5 div / 8 quad | 一个 `canvas` |
 | P2-14 | `ui/kit/row.rs` / `gpui` | 每行 boxed hover + listener + hitbox | 列表级单 hover |
-| P2-15 | `gpui uniform_list` | 每帧 Box processor + 第 0 行重复测量 | 按 revision 缓存/绕开测量 |
 | P2-18 | `cob-git` | 20 ms 轮询 + 读管道线程 | 阻塞 `wait()` + 看门狗 |
 | P2-23 | `cob-agent/process.rs` | 每 poll clone 整棵子树 | 指纹不变跳过 clone/classify |
 
@@ -619,14 +620,14 @@ P0-03 的主体（按帧延时请求、非活动标签不排程）已完成，�
 
 ### 11.5 验证
 
-- [`PERF-VERIFY.md`](PERF-VERIFY.md) 当前 **165 条待勾选、0 条已记录**；其中 19 处「见『已验证』表补记」引用的表格仍为空，人工验证做完时一并在那里补记。
+- [`PERF-VERIFY.md`](PERF-VERIFY.md) 当前 **171 条待勾选、0 条已记录**；其中「见『已验证』表补记」引用的表格仍为空，人工验证做完时一并在那里补记。
 - 自动基线：`scripts/smoke.ps1 -Phases preview,bigfile`（fixture 由 `scripts/perf-fixture.ps1` 生成）需要一次真实桌面会话留档；其余 phase 见脚本头部。
-- 已接受的限制（不再跟踪）：元素树复用（GPUI `refreshing` 门控）、动图帧数上限、最小化检测（Win32 枚举）。
+- 已接受的限制（不再跟踪）：元素树复用（GPUI `refreshing` 门控）、动图帧数上限、最小化检测（Win32 枚举）、**P2-15**（`uniform_list` 每帧 `Box` processor 与第 0 行重复测量——在 GPUI 0.2.2 内部，除非 vendor 或升级上游否则改不到；App 侧能做的只有少建列表实例，收益与该条不成比例）。
 
 ### 11.6 建议施工顺序
 
-1. P2-14 / P2-15（列表 hover 与 `uniform_list` 测量，列表密集场景收益最大；P2-15 在 GPUI 内部，除非 vendor/升级否则只能标记接受）。
-2. P2-03 / P2-05 / P2-23（终端 window 监听、历史前缀扫描、进程子树轮询；都有真实使用路径但要先测出量级）。
+1. P2-14（列表级 hover，列表密集场景收益最大；P2-15 已归入 §11.5 的接受项）。
+2. P2-05 / P2-23（历史前缀扫描、进程子树轮询；都有真实使用路径但要先测出量级）。
 3. P2-07 / P2-08 / P2-09 / P2-10 / P2-18（只在面板打开或后台任务里付费）。
 4. P2-16 的 cells 复用最后做。
 5. P0-03 的三项后续按图片查看器的产品需要排期，不属于本轮验收范围。
