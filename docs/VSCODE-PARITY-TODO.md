@@ -206,7 +206,7 @@
 
 - [x] hot exit：dirty buffer 备份到 `backups/<workspace>.json`，下次启动恢复为 dirty（2026-11-01：覆盖活动与所有 stash 的工作区；写入改为临时文件 + fsync + rename；删除工作区时删除其备份；关闭仍有未保存文件的工作区会被拒绝）。
 - [x] 编码检测（UTF-8 BOM / UTF-16LE/BE），保存时保持原编码、BOM 与 EOL。
-- [x] preview tab：单击预览、双击固定；`editor.previewTabs` 默认关闭以保持现有习惯。
+- [x] preview tab：**已移除**（2026-11-12 产品决定）；单击直接打开普通标签，`editor.previewTabs` 设置删除。
 - [x] 外部修改检测：干净文件自动 reload，dirty 文件显示 Reload / Keep / Overwrite，删除后 orphan。
 - [x] 按 workspace 恢复 open editors / active file / 光标位置（`workspace-state.json`）。
 - [x] find/replace 的 preserve case（`AB`）与 regex capture 替换。

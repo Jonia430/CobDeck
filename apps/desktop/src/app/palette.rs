@@ -73,6 +73,7 @@ impl CobDeckApp {
             let options = SearchOptions {
                 hidden: self.tree.explorer.show_hidden(),
                 exclude: self.settings.search.exclude.clone(),
+                use_gitignore: false,
                 ..SearchOptions::default()
             };
             self.palette_generation += 1;

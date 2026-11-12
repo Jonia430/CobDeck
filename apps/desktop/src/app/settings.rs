@@ -38,6 +38,13 @@ pub(super) fn resolve_theme_font(
 /// but healthy connection survives indefinitely.
 const SSH_IDLE_TIMEOUT_PRESETS: [u64; 5] = [0, 30 * 60, 60 * 60, 4 * 60 * 60, 24 * 60 * 60];
 
+/// The one control column: every select, the font stepper and the font value
+/// fill or right-align to this width, so the rows read as a grid instead of
+/// a ragged right edge with controls of arbitrary length.
+const CONTROL_WIDTH: f32 = 220.0;
+/// The square folder action that shares the theme row with its select.
+const CONTROL_ICON_SIZE: f32 = 32.0;
+
 impl CobDeckApp {
     /// The terminal style the current theme and settings ask for.
     pub(super) fn terminal_style(&self) -> TerminalStyle {
@@ -294,57 +301,67 @@ impl CobDeckApp {
     }
 
     /// A settings row whose whole surface toggles one option: label on the
-    /// left, switch on the right. `hint` adds one short line under the label;
-    /// it is the only place a setting may explain itself.
+    /// left, switch on the right. `disabled` greys the row out and removes its
+    /// click handler (for a switch that depends on another one).
     fn settings_toggle_row(
         &self,
         id: &'static str,
         label: impl Into<SharedString>,
-        hint: Option<SharedString>,
+        disabled: bool,
         active: bool,
         option: SettingsToggle,
         cx: &Context<Self>,
     ) -> AnyElement {
         let label: SharedString = label.into();
-        let height = if hint.is_some() { 52.0 } else { 40.0 };
-        kit::row(
+        let row = kit::row(
             div().id(id),
             &self.theme,
             kit::RowProps {
-                height,
+                height: 40.0,
                 padding_left: 10.0,
                 padding_right: 12.0,
+                state: if disabled {
+                    kit::RowState::Disabled
+                } else {
+                    kit::RowState::Normal
+                },
                 ..kit::RowProps::list()
             },
         )
-        .gap_3()
-        .on_click(cx.listener(move |this, _event, _window, cx| {
-            this.toggle_settings_option(option, cx);
-        }))
-        .child(
+        .gap_3();
+        let row = if disabled {
+            row
+        } else {
+            row.on_click(cx.listener(move |this, _event, _window, cx| {
+                this.toggle_settings_option(option, cx);
+            }))
+        };
+        let label_color = if disabled {
+            self.theme.disabled
+        } else {
+            self.theme.text_secondary
+        };
+        let switch = if disabled {
+            kit::toggle_disabled(div(), &self.theme, active)
+        } else {
+            kit::toggle(div(), &self.theme, active)
+        };
+        row.child(
             div()
                 .flex_1()
                 .min_w(px(0.0))
                 .flex()
-                .flex_col()
-                .gap_0p5()
+                .items_center()
+                .gap_2()
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_sm()
-                        .text_color(rgba(self.theme.text_secondary))
+                        .text_color(rgba(label_color))
                         .child(label),
-                )
-                .when_some(hint, |this, hint| {
-                    this.child(
-                        div()
-                            .whitespace_normal()
-                            .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .child(hint),
-                    )
-                }),
+                ),
         )
-        .child(kit::toggle(div(), &self.theme, active))
+        .child(switch)
         .into_any_element()
     }
 
@@ -356,13 +373,15 @@ impl CobDeckApp {
         id: &'static str,
         kind: SettingsDropdown,
         width: f32,
-        leading: Option<AnyElement>,
-        label: AnyElement,
+        content: AnyElement,
         options: Vec<AnyElement>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = &self.theme;
         let open = self.settings_dropdown == Some(kind);
+        // A narrow trigger may sit next to another control (the theme folder
+        // button), so the menu keeps a readable minimum width and grows left.
+        let menu_width = width.max(200.0);
         div()
             .relative()
             .w(px(width))
@@ -379,8 +398,7 @@ impl CobDeckApp {
                             (this.settings_dropdown != Some(kind)).then_some(kind);
                         cx.notify();
                     }))
-                    .children(leading)
-                    .child(label)
+                    .child(content)
                     .child(
                         div()
                             .text_xs()
@@ -394,7 +412,7 @@ impl CobDeckApp {
                     .absolute()
                     .top(px(36.0))
                     .right_0()
-                    .w(px(width))
+                    .w(px(menu_width))
                     .max_h(px(280.0))
                     .overflow_y_scroll()
                     .flex()
@@ -467,19 +485,6 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         match option {
-            SettingsToggle::ConfirmDelete => {
-                self.settings.explorer.confirm_delete = !self.settings.explorer.confirm_delete;
-            }
-            SettingsToggle::AutoReveal => {
-                self.settings.explorer.auto_reveal = !self.settings.explorer.auto_reveal;
-            }
-            SettingsToggle::PreviewTabs => {
-                self.settings.editor.preview_tabs = !self.settings.editor.preview_tabs;
-            }
-            SettingsToggle::UseGitignore => {
-                self.settings.search.use_gitignore = !self.settings.search.use_gitignore;
-                self.rerun_file_search(cx);
-            }
             SettingsToggle::WindowMaterial => {
                 // The appearance itself is pushed from `render`; this only
                 // records the user's choice.
@@ -489,8 +494,12 @@ impl CobDeckApp {
                 self.apply_terminal_style(cx);
             }
             SettingsToggle::FrostedPanes => {
-                self.settings.frosted_panes = !self.settings.frosted_panes;
-                self.apply_terminal_style(cx);
+                // The row is disabled while the window material is off, so a
+                // stale click must not flip an inert setting.
+                if self.settings.window_material {
+                    self.settings.frosted_panes = !self.settings.frosted_panes;
+                    self.apply_terminal_style(cx);
+                }
             }
         }
         self.save_settings();
@@ -527,13 +536,8 @@ impl CobDeckApp {
     fn apply_editor_scm_defaults(&mut self, cx: &mut Context<Self>) {
         self.settings.editor = cob_config::EditorSettings::default();
         self.settings.scm = cob_config::ScmSettings::default();
-        let explorer = cob_config::ExplorerSettings::default();
-        self.settings.explorer.confirm_delete = explorer.confirm_delete;
-        self.settings.explorer.auto_reveal = explorer.auto_reveal;
-        self.settings.search.use_gitignore = cob_config::SearchSettings::default().use_gitignore;
         self.save_settings();
         self.sync_scm_snapshot();
-        self.rerun_file_search(cx);
         cx.notify();
     }
 
@@ -695,8 +699,8 @@ impl CobDeckApp {
             SettingsTab::About => self.settings_about(),
         };
 
-        kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))
-            .child(kit::fade_body(
+        let modal = kit::centered(kit::backdrop(&self.theme, true, self.enter_animation())).child(
+            kit::fade_body(
                 div()
                     .w(px(640.0))
                     .max_h(px(640.0))
@@ -765,8 +769,24 @@ impl CobDeckApp {
                             .child(body),
                     ),
                 self.enter_animation(),
-            ))
-            .into_any_element()
+            ),
+        );
+        if self.settings_dropdown.is_some() {
+            // Any click outside an open select closes it before it can reach
+            // another row. The select's menu is deferred, so it paints (and
+            // hit-tests) above this layer.
+            modal
+                .child(kit::hit_layer().on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| {
+                        this.settings_dropdown = None;
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element()
+        } else {
+            modal.into_any_element()
+        }
     }
 
     /// General settings, grouped into three sections in one column: labels are
@@ -786,39 +806,47 @@ impl CobDeckApp {
         let theme = &self.theme;
         let language = self.settings.language;
         let font_size = self.settings.font_size;
-
+        let language_options = [
+            (Language::En, "language-en", "English", "English"),
+            (Language::Zh, "language-zh", "中文", "中文"),
+        ]
+        .into_iter()
+        .map(|(value, id, en, zh)| {
+            self.settings_menu_option(
+                id,
+                self.tr(en, zh),
+                language == value,
+                cx,
+                move |this, cx| {
+                    this.settings.language = value;
+                    this.sync_ssh_secret_tooltip(cx);
+                    this.save_settings();
+                    cx.notify();
+                },
+            )
+        })
+        .collect::<Vec<_>>();
         let language_row = settings_row(
             theme,
             self.tr("Language", "语言"),
             None,
-            div()
-                .flex()
-                .gap_1()
-                .child(seg_button(
-                    theme,
-                    "English".to_string(),
-                    language == Language::En,
-                    cx.listener(|this, _event, _window, cx| {
-                        this.settings.language = Language::En;
-                        this.settings_dropdown = None;
-                        this.sync_ssh_secret_tooltip(cx);
-                        this.save_settings();
-                        cx.notify();
-                    }),
-                ))
-                .child(seg_button(
-                    theme,
-                    "中文".to_string(),
-                    language == Language::Zh,
-                    cx.listener(|this, _event, _window, cx| {
-                        this.settings.language = Language::Zh;
-                        this.settings_dropdown = None;
-                        this.sync_ssh_secret_tooltip(cx);
-                        this.save_settings();
-                        cx.notify();
-                    }),
-                ))
-                .into_any_element(),
+            self.settings_select(
+                "setting-language",
+                SettingsDropdown::Language,
+                CONTROL_WIDTH,
+                div()
+                    .flex_1()
+                    .text_center()
+                    .text_sm()
+                    .text_color(rgba(theme.text))
+                    .child(match language {
+                        Language::En => "English",
+                        Language::Zh => "中文",
+                    })
+                    .into_any_element(),
+                language_options,
+                cx,
+            ),
         );
 
         let (theme_errors, theme_warnings) = crate::theme::diagnostics();
@@ -875,84 +903,66 @@ impl CobDeckApp {
                     .into_any_element(),
             );
         }
-        // The folder action lives where it is used: at the bottom of the theme
-        // list. The examples are already in the folder, so copying one is the
-        // whole customisation workflow.
-        if let Some(dir) = crate::theme::directory() {
-            options.push(
-                div()
-                    .mt_1()
-                    .pt_1()
-                    .border_t_1()
-                    .border_color(rgba(theme.border_soft))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        kit::text_action(
-                            div().id("open-themes-folder").px_2().py_1().text_xs(),
-                            theme,
-                            kit::ActionTone::Muted,
-                        )
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.settings_dropdown = None;
-                            // The folder may not exist yet on a fresh profile;
-                            // create it so the file manager opens somewhere.
-                            if let Err(error) = std::fs::create_dir_all(&dir) {
-                                log::warn!("create themes dir {}: {error}", dir.display());
-                            }
-                            if let Err(error) = crate::platform::open_directory(&dir) {
-                                log::warn!("open themes dir {}: {error}", dir.display());
-                            }
-                            cx.notify();
-                        }))
-                        .child(self.tr("Open themes folder", "打开主题目录")),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .pb_1()
-                            .whitespace_normal()
-                            .text_xs()
-                            .text_color(rgba(theme.faint))
-                            .child(self.tr(
-                                "Edit or copy a .toml file; reopening this list applies it.",
-                                "编辑或复制 .toml 文件，重新打开此列表后生效。",
-                            )),
-                    )
-                    .into_any_element(),
-            );
-        }
-
         let current_name = theme.data.name.clone();
-        let current_accent = theme.accent;
         let theme_label = div()
             .flex_1()
             .min_w(px(0.0))
             .overflow_hidden()
+            .text_center()
             .text_sm()
             .text_color(rgba(theme.text))
             .child(current_name)
             .into_any_element();
+        let theme_select_width = CONTROL_WIDTH - CONTROL_ICON_SIZE - 4.0;
+        let mut theme_control = div()
+            .w(px(CONTROL_WIDTH))
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(self.settings_select(
+                "theme-select",
+                SettingsDropdown::Theme,
+                theme_select_width,
+                theme_label,
+                options,
+                cx,
+            ));
+        if let Some(dir) = crate::theme::directory() {
+            theme_control = theme_control.child(
+                kit::icon_button(
+                    div()
+                        .id("open-themes-folder")
+                        .size(px(CONTROL_ICON_SIZE))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(theme.metrics().radius_md))
+                        .border(px(theme.metrics().border_width))
+                        .border_color(rgba(theme.border_strong))
+                        .bg(rgba(theme.input_bg))
+                        .text_sm()
+                        .text_color(rgba(theme.muted)),
+                    theme,
+                )
+                .on_click(cx.listener(move |_this, _event, _window, cx| {
+                    // The folder may not exist yet on a fresh profile; create
+                    // it so the file manager opens somewhere.
+                    if let Err(error) = std::fs::create_dir_all(&dir) {
+                        log::warn!("create themes dir {}: {error}", dir.display());
+                    }
+                    if let Err(error) = crate::platform::open_directory(&dir) {
+                        log::warn!("open themes dir {}: {error}", dir.display());
+                    }
+                    cx.notify();
+                }))
+                .child("📂"),
+            );
+        }
         let theme_row = settings_row(
             theme,
             self.tr("Theme", "主题"),
             None,
-            self.settings_select(
-                "theme-select",
-                SettingsDropdown::Theme,
-                260.0,
-                Some(
-                    div()
-                        .size(px(8.0))
-                        .rounded_full()
-                        .bg(rgba(current_accent))
-                        .into_any_element(),
-                ),
-                theme_label,
-                options,
-                cx,
-            ),
+            theme_control.into_any_element(),
         );
 
         let font_size_row = settings_row(
@@ -960,55 +970,43 @@ impl CobDeckApp {
             self.tr("Font size", "字号"),
             None,
             div()
+                .w(px(CONTROL_WIDTH))
                 .flex()
                 .items_center()
-                .gap_3()
+                .rounded(px(theme.metrics().radius_sm))
+                .border(px(theme.metrics().border_width))
+                .border_color(rgba(theme.border_strong))
+                .bg(rgba(theme.input_bg))
+                .child(stepper_button(
+                    theme,
+                    "font-smaller",
+                    "−",
+                    cx.listener(|this, _event, _window, cx| {
+                        this.settings.font_size = (this.settings.font_size - 1.0).max(10.0);
+                        this.apply_font_size(cx);
+                        this.save_settings();
+                        cx.notify();
+                    }),
+                ))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .rounded(px(theme.metrics().radius_sm))
-                        .border(px(theme.metrics().border_width))
-                        .border_color(rgba(theme.border_strong))
-                        .bg(rgba(theme.input_bg))
-                        .child(stepper_button(
-                            theme,
-                            "font-smaller",
-                            "−",
-                            cx.listener(|this, _event, _window, cx| {
-                                this.settings.font_size = (this.settings.font_size - 1.0).max(10.0);
-                                this.apply_font_size(cx);
-                                this.save_settings();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(
-                            div()
-                                .w(px(56.0))
-                                .text_center()
-                                .text_xs()
-                                .text_color(rgba(theme.text))
-                                .child(format!("{font_size:.0} px")),
-                        )
-                        .child(stepper_button(
-                            theme,
-                            "font-larger",
-                            "+",
-                            cx.listener(|this, _event, _window, cx| {
-                                this.settings.font_size = (this.settings.font_size + 1.0).min(22.0);
-                                this.apply_font_size(cx);
-                                this.save_settings();
-                                cx.notify();
-                            }),
-                        )),
+                        .flex_1()
+                        .text_center()
+                        .text_sm()
+                        .text_color(rgba(theme.text))
+                        .child(format!("{font_size:.0} px")),
                 )
-                .child(
-                    div()
-                        .font_family(self.terminal_font.clone())
-                        .text_size(px(font_size))
-                        .text_color(rgba(theme.text_secondary))
-                        .child(format!("Aa {}", cob_brand::NAME)),
-                )
+                .child(stepper_button(
+                    theme,
+                    "font-larger",
+                    "+",
+                    cx.listener(|this, _event, _window, cx| {
+                        this.settings.font_size = (this.settings.font_size + 1.0).min(22.0);
+                        this.apply_font_size(cx);
+                        this.save_settings();
+                        cx.notify();
+                    }),
+                ))
                 .into_any_element(),
         );
 
@@ -1032,29 +1030,43 @@ impl CobDeckApp {
             self.tr("Font", "字体"),
             font_hint,
             div()
-                .max_w(px(260.0))
-                .overflow_hidden()
-                .truncate()
-                .text_xs()
-                .text_color(rgba(theme.muted))
-                .child(self.terminal_font.clone())
+                .w(px(CONTROL_WIDTH))
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(self.terminal_font.clone())
+                        .text_size(px(font_size))
+                        .text_color(rgba(theme.text_secondary))
+                        .child("Aa"),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgba(theme.muted))
+                        .child(self.terminal_font.clone()),
+                )
                 .into_any_element(),
         );
 
         let window_row = self.settings_toggle_row(
             "window-material",
             self.tr("Frosted window", "毛玻璃窗口"),
-            None,
+            false,
             self.settings.window_material,
             SettingsToggle::WindowMaterial,
             cx,
         );
         let panes_row = self.settings_toggle_row(
             "frosted-panes",
-            self.tr("Frosted content", "毛玻璃内容区"),
-            Some(SharedString::from(
-                self.tr("Needs Frosted window.", "需先开启毛玻璃窗口。"),
-            )),
+            self.tr("Frosted terminal", "毛玻璃终端"),
+            !self.settings.window_material,
             self.settings.frosted_panes,
             SettingsToggle::FrostedPanes,
             cx,
@@ -1194,10 +1206,10 @@ impl CobDeckApp {
             self.settings_select(
                 "setting-auto-save",
                 SettingsDropdown::AutoSave,
-                200.0,
-                None,
+                CONTROL_WIDTH,
                 div()
                     .flex_1()
+                    .text_center()
                     .text_sm()
                     .text_color(rgba(theme.text))
                     .child(self.auto_save_label(auto_save))
@@ -1206,41 +1218,7 @@ impl CobDeckApp {
                 cx,
             ),
         );
-        let rows = vec![
-            auto_save_row,
-            self.settings_toggle_row(
-                "setting-confirm-delete",
-                self.tr("Confirm before delete", "删除前确认"),
-                None,
-                self.settings.explorer.confirm_delete,
-                SettingsToggle::ConfirmDelete,
-                cx,
-            ),
-            self.settings_toggle_row(
-                "setting-auto-reveal",
-                self.tr("Reveal active file", "自动定位当前文件"),
-                None,
-                self.settings.explorer.auto_reveal,
-                SettingsToggle::AutoReveal,
-                cx,
-            ),
-            self.settings_toggle_row(
-                "setting-preview-tabs",
-                self.tr("Preview tabs on single click", "单击打开预览标签"),
-                None,
-                self.settings.editor.preview_tabs,
-                SettingsToggle::PreviewTabs,
-                cx,
-            ),
-            self.settings_toggle_row(
-                "setting-use-gitignore",
-                self.tr("Search respects .gitignore", "搜索使用 .gitignore"),
-                None,
-                self.settings.search.use_gitignore,
-                SettingsToggle::UseGitignore,
-                cx,
-            ),
-        ];
+        let rows = vec![auto_save_row];
         let restore = kit::text_action(
             div().id("restore-editor-scm").text_xs(),
             theme,
@@ -1251,12 +1229,7 @@ impl CobDeckApp {
         }))
         .child(self.tr("Restore defaults", "恢复默认"))
         .into_any_element();
-        settings_section(
-            theme,
-            self.tr("EDITOR & FILES", "编辑器与文件"),
-            Some(restore),
-            rows,
-        )
+        settings_section(theme, self.tr("EDITOR", "编辑器"), Some(restore), rows)
     }
 
     fn settings_ssh_section(&self, cx: &Context<Self>) -> AnyElement {
@@ -1291,10 +1264,10 @@ impl CobDeckApp {
             self.settings_select(
                 "setting-ssh-idle-timeout",
                 SettingsDropdown::SshIdleTimeout,
-                200.0,
-                None,
+                CONTROL_WIDTH,
                 div()
                     .flex_1()
+                    .text_center()
                     .text_sm()
                     .text_color(rgba(theme.text))
                     .child(self.ssh_timeout_label(current))
@@ -1629,13 +1602,10 @@ impl CobDeckApp {
         };
         let (title, body) = match target {
             SettingsReset::EditorScm => (
+                self.tr("Restore editor defaults?", "恢复编辑器默认设置？"),
                 self.tr(
-                    "Restore editor & file defaults?",
-                    "恢复编辑器与文件默认设置？",
-                ),
-                self.tr(
-                    "Auto save, delete confirmation, reveal, preview tabs and .gitignore filtering return to their defaults. Hidden editor and SCM values reset too.",
-                    "自动保存、删除确认、自动定位、预览标签与搜索 .gitignore 恢复默认，未开放的编辑器与 Git 选项也一并重置。",
+                    "Auto save returns to its default. Hidden editor and SCM values reset too.",
+                    "自动保存恢复默认，未开放的编辑器与 Git 选项也一并重置。",
                 ),
             ),
             SettingsReset::Shortcuts => (

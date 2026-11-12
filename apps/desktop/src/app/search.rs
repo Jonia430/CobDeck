@@ -174,7 +174,10 @@ impl CobDeckApp {
             preserve_case: self.file_search.preserve_case,
             context_lines: self.file_search.context_lines,
             multiline: self.file_search.multiline,
-            use_gitignore: self.settings.search.use_gitignore,
+            // `.gitignore` filtering is fixed off: search always walks the
+            // ignore rules' contents (the built-in exclude list still skips
+            // VCS metadata and dependency directories).
+            use_gitignore: false,
             ..SearchOptions::default()
         }
     }

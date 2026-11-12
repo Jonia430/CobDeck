@@ -733,15 +733,6 @@ impl CobDeckApp {
                         self.tr("Connect to SSH", "连接 SSH")
                     }),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgba(self.theme.muted))
-                    .child(self.tr(
-                        "A dedicated remote window opens for this host; it never mixes local and remote panes.",
-                        "连接后会为该主机打开独立的远程窗口，本地与远程窗格不会混在一起。",
-                    )),
-            )
             .child(self.ssh_remember_toggle(cx))
             .child(
                 div()
@@ -930,23 +921,9 @@ impl CobDeckApp {
                     div()
                         .flex_1()
                         .min_w(px(0.0))
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(rgba(self.theme.text))
-                                .child(self.tr("Open Local Window…", "打开本地窗口…")),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgba(self.theme.dim))
-                                .child(self.tr(
-                                    "A separate local window, independent of this SSH host",
-                                    "一个独立的本地窗口，与该 SSH 主机互不影响",
-                                )),
-                        ),
+                        .text_sm()
+                        .text_color(rgba(self.theme.text))
+                        .child(self.tr("Open Local Window…", "打开本地窗口…")),
                 )
                 .into_any_element(),
             );
@@ -975,23 +952,9 @@ impl CobDeckApp {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgba(self.theme.text))
-                            .child(self.tr("Connect to Host…", "连接到主机…")),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgba(self.theme.dim))
-                            .child(self.tr(
-                                "Enter host, user, port and authentication",
-                                "输入主机、用户、端口和认证方式",
-                            )),
-                    ),
+                    .text_sm()
+                    .text_color(rgba(self.theme.text))
+                    .child(self.tr("Connect", "连接")),
             )
             .into_any_element(),
         );
@@ -1125,21 +1088,6 @@ impl CobDeckApp {
             );
         }
 
-        if sessions.is_empty() {
-            rows.push(
-                div()
-                    .px_2()
-                    .py_2()
-                    .text_xs()
-                    .text_color(rgba(self.theme.faint))
-                    .child(self.tr(
-                        "No saved hosts yet. Connect once and choose Save this session.",
-                        "还没有已保存主机。连接一次并勾选“保存此会话”即可。",
-                    ))
-                    .into_any_element(),
-            );
-        }
-
         let panel = div()
             .w(px(520.0))
             .rounded_lg()
@@ -1166,27 +1114,20 @@ impl CobDeckApp {
                         kit::icon_button(
                             div()
                                 .id("ssh-picker-close")
-                                .px_2()
-                                .py_1()
+                                .size(px(26.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .rounded(px(self.theme.metrics().radius_sm))
-                                .text_xs()
+                                .text_lg()
                                 .text_color(rgba(self.theme.muted)),
                             &self.theme,
                         )
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.close_ssh_picker(cx);
-                            }))
-                            .child(self.tr("Close", "关闭")),
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.close_ssh_picker(cx);
+                        }))
+                        .child("×"),
                     ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgba(self.theme.muted))
-                    .child(self.tr(
-                        "A connection opens its own window. Pick a saved host to reconnect, or enter a new one.",
-                        "连接会在独立窗口打开。选择已保存主机可直接重连，或输入新主机。",
-                    )),
             )
             .child(
                 div()
@@ -1198,15 +1139,6 @@ impl CobDeckApp {
                     .gap_1()
                     .track_focus(&self.ssh_picker_focus)
                     .children(rows),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgba(self.theme.faint))
-                    .child(self.tr(
-                        "Saved passwords are encrypted on Windows (DPAPI).",
-                        "已保存密码在 Windows 上通过 DPAPI 加密。",
-                    )),
             );
 
         kit::centered(kit::backdrop(&self.theme, true, self.enter_animation()))

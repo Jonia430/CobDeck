@@ -378,9 +378,7 @@ impl CobDeckApp {
                 file.cursor = line_column_offset(&file.text, line.saturating_sub(1), column);
                 self.reveal_editor_cursor();
             }
-            if self.settings.explorer.auto_reveal {
-                self.reveal_open_path(path, remote, cx);
-            }
+            self.reveal_open_path(path, remote, cx);
             cx.notify();
             return;
         }
@@ -455,14 +453,11 @@ impl CobDeckApp {
                     line: line.unwrap_or(1).saturating_sub(1),
                     column,
                 };
-                let preview = self.settings.editor.preview_tabs;
                 if remember {
                     self.remember_position(&target);
                 }
-                self.set_active_file(file, preview, cx);
-                if self.settings.explorer.auto_reveal {
-                    self.reveal_open_path(path, remote, cx);
-                }
+                self.set_active_file(file, false, cx);
+                self.reveal_open_path(path, remote, cx);
                 self.reveal_editor_cursor();
                 self.focus_editor_pending = true;
             }

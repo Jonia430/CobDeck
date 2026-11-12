@@ -127,7 +127,6 @@ impl CobDeckApp {
                             path: file.path.clone(),
                             remote: file.remote.is_some(),
                             cursor: file.cursor,
-                            preview: file.tab_preview,
                         })
                         .collect(),
                     active: self.active_editor,
@@ -197,7 +196,8 @@ impl CobDeckApp {
             // The saved offset may fall inside a multi-byte character after the
             // file changed; slicing the buffer there would panic on render.
             file.cursor = editor_floor_char_boundary(&file.text, entry.cursor);
-            file.tab_preview = entry.preview && self.settings.editor.preview_tabs;
+            // Preview tabs are fixed off now; a tab saved as a preview from an
+            // older build reopens as a normal tab.
             self.editors.push(file);
         }
         if !self.editors.is_empty() {

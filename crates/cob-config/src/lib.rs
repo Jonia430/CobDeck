@@ -192,15 +192,11 @@ pub fn default_file_nesting_patterns() -> Vec<FileNestingPattern> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExplorerSettings {
-    /// Ask before deleting an entry.
-    pub confirm_delete: bool,
     /// Allow dragging rows inside the tree.
     pub enable_drag_and_drop: bool,
     /// Collapse single-child directory chains into one row.
     pub compact_folders: bool,
     pub sort_order: ExplorerSortOrder,
-    /// Reveal the active editor in the tree.
-    pub auto_reveal: bool,
     /// Show aggregated Git decorations in the tree.
     pub decorations: bool,
     pub incremental_naming: IncrementalNaming,
@@ -217,11 +213,9 @@ pub struct ExplorerSettings {
 impl Default for ExplorerSettings {
     fn default() -> Self {
         Self {
-            confirm_delete: true,
             enable_drag_and_drop: true,
             compact_folders: false,
             sort_order: ExplorerSortOrder::Default,
-            auto_reveal: true,
             decorations: true,
             incremental_naming: IncrementalNaming::Simple,
             file_nesting: false,
@@ -241,9 +235,6 @@ pub struct EditorSettings {
     /// Delay for [`AutoSaveMode::AfterDelay`]. Kept at CobDeck's historical
     /// 350 ms so existing users see no change.
     pub auto_save_delay_ms: u64,
-    /// Open a file with a single click as a preview tab (italic, replaced by
-    /// the next preview). Double-click pins it.
-    pub preview_tabs: bool,
     /// Restore open editors and the active file when a workspace is selected.
     pub restore_open_editors: bool,
     pub find_regex: bool,
@@ -261,7 +252,6 @@ impl Default for EditorSettings {
         Self {
             auto_save: AutoSaveMode::AfterDelay,
             auto_save_delay_ms: 350,
-            preview_tabs: false,
             restore_open_editors: true,
             find_regex: false,
             find_preserve_case: false,
@@ -283,7 +273,6 @@ pub struct SearchSettings {
     pub preserve_case: bool,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
-    pub use_gitignore: bool,
     pub context_lines: usize,
     /// Maximum number of matches returned. `0` means unlimited.
     pub max_results: usize,
@@ -302,7 +291,6 @@ impl Default for SearchSettings {
             preserve_case: false,
             include: Vec::new(),
             exclude: Vec::new(),
-            use_gitignore: true,
             context_lines: 0,
             max_results: 2000,
             multiline: false,
@@ -947,12 +935,9 @@ mod tests {
     fn option_group_defaults_match_vs_code() {
         let settings = AppSettings::default().normalize();
         assert_eq!(settings.explorer.sort_order, ExplorerSortOrder::Default);
-        assert!(settings.explorer.confirm_delete);
-        assert!(settings.explorer.auto_reveal);
         assert_eq!(settings.editor.auto_save, AutoSaveMode::AfterDelay);
         assert_eq!(settings.editor.auto_save_delay_ms, 350);
         assert!(settings.editor.hot_exit);
-        assert!(settings.search.use_gitignore);
         assert_eq!(settings.search.max_results, 2000);
         assert_eq!(settings.search.context_lines, 0);
         assert_eq!(settings.scm.untracked_changes, UntrackedChanges::Mixed);
@@ -970,7 +955,7 @@ mod tests {
         assert_eq!(settings.editor.auto_save_delay_ms, 350);
         assert_eq!(settings.scm.untracked_changes, UntrackedChanges::Mixed);
         assert!(settings.search.include.is_empty());
-        assert!(settings.explorer.confirm_delete);
+        assert!(!settings.explorer.compact_folders);
     }
 
     #[test]
@@ -989,10 +974,10 @@ mod tests {
         assert!(parents.contains(&"package.json"));
 
         // An `explorer` object written before nesting existed still gains the
-        // built-in rules instead of silently ending up empty.
+        // built-in rules instead of silently ending up empty. The old
+        // `confirm_delete` key is ignored now that the choice is fixed.
         let old: AppSettings =
             serde_json::from_str(r#"{"explorer":{"confirm_delete":false}}"#).unwrap();
-        assert!(!old.explorer.confirm_delete);
         assert!(
             old.explorer
                 .file_nesting_patterns

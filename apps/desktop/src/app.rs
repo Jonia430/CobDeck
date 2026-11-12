@@ -399,8 +399,6 @@ struct StoredEditor {
     remote: bool,
     #[serde(default)]
     cursor: usize,
-    #[serde(default)]
-    preview: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -805,6 +803,7 @@ enum SettingsTab {
 /// time, so a second toggle cannot leave two floating menus on screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsDropdown {
+    Language,
     Theme,
     AutoSave,
     SshIdleTimeout,
@@ -812,10 +811,6 @@ enum SettingsDropdown {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsToggle {
-    ConfirmDelete,
-    AutoReveal,
-    PreviewTabs,
-    UseGitignore,
     WindowMaterial,
     FrostedPanes,
 }
@@ -4194,13 +4189,11 @@ mod tests {
                             path: "src/main.rs".to_string(),
                             remote: false,
                             cursor: 12,
-                            preview: false,
                         },
                         StoredEditor {
                             path: "/srv/app/README.md".to_string(),
                             remote: true,
                             cursor: 0,
-                            preview: true,
                         },
                     ],
                     active: 1,

@@ -210,20 +210,43 @@ pub fn toggle<E>(el: E, theme: &ThemeSnapshot, on: bool) -> E
 where
     E: Styled + InteractiveElement + ParentElement + FluentBuilder,
 {
+    toggle_with(el, theme, on, false)
+}
+
+/// A switch for a row that cannot be used right now: the same shape, a muted
+/// track and no pointer cursor.
+pub fn toggle_disabled<E>(el: E, theme: &ThemeSnapshot, on: bool) -> E
+where
+    E: Styled + InteractiveElement + ParentElement + FluentBuilder,
+{
+    toggle_with(el, theme, on, true)
+}
+
+fn toggle_with<E>(el: E, theme: &ThemeSnapshot, on: bool, disabled: bool) -> E
+where
+    E: Styled + InteractiveElement + ParentElement + FluentBuilder,
+{
     let accent = theme.accent;
-    let track = if on { accent } else { theme.border_strong };
+    let track = if disabled {
+        theme.disabled
+    } else if on {
+        accent
+    } else {
+        theme.border_strong
+    };
+    let knob = if disabled { theme.faint } else { theme.bg };
     el.w(px(26.0))
         .h(px(14.0))
         .flex()
         .items_center()
         .rounded_full()
         .bg(rgb(track))
-        .cursor_pointer()
+        .when(!disabled, |this| this.cursor_pointer())
         .child(
             gpui::div()
                 .size(px(10.0))
                 .rounded_full()
-                .bg(rgb(theme.bg))
+                .bg(rgb(knob))
                 .ml(px(2.0))
                 .when(on, |this| this.ml(px(14.0))),
         )

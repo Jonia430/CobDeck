@@ -1186,11 +1186,6 @@ impl CobDeckApp {
             recyclable,
         });
         self.file_error = None;
-        if !self.settings.explorer.confirm_delete {
-            // `explorer.confirmDelete = false`: delete without a modal.
-            self.commit_file_dialog(cx);
-            return;
-        }
         cx.notify();
     }
 
