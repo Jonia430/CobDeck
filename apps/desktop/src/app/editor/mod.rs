@@ -1595,7 +1595,14 @@ impl CobDeckApp {
             .flex()
             .flex_row()
             .flex_shrink_0()
-            .child(div().w(px(SPLITTER_WIDTH)).h_full().flex_shrink_0())
+            .child(
+                div()
+                    .w(px(SPLITTER_WIDTH))
+                    .h_full()
+                    .flex_shrink_0()
+                    // Base colour for the seam: the root paints no background.
+                    .bg(self.pane_well_bg()),
+            )
             .child(
                 div()
                     .id("editor-panel")

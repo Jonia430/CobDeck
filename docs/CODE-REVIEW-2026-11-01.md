@@ -791,6 +791,7 @@ Phase 3（ENC-01 ~ ENC-07 抽 `GitCommand` / `SearchPlan` / `FsOps`）与 §3、
 | `5f7c2c0` | 第十六轮：zoom 点击延迟（§9.21） | zoom 按钮按下不再触发 header 的同步 Git 激活；`activate_pane` / `activate_tab` 在目标已激活时只聚焦；尺寸探针改用 `defer` 在绘制后立即发 resize，不再依赖 paint 中无效的 `refresh` |
 | 待提交（工作区） | 第十七轮：交互延迟 `PERF-01 ~ 03`（§9.21） | 切 tab / 点 pane 改为异步刷新 Git（worker + generation），分支/日志/储藏只在 GIT 面板可见时取；布局持久化改为 250 ms 去抖，退出和删除工作区时同步 flush；终端 paint 计时实测 0.52 ms 均值，P3 不做 |
 | `438bb5d` + 2026-11-10 提交串 | 无 GPU（WARP）性能审计与第一批修复 | 见 [`PERF-AUDIT-2026-11-10.md`](PERF-AUDIT-2026-11-10.md)：Markdown 行内解析进缓存、编辑器每帧 O(n) 扫描、动图重绘、软渲染毛玻璃、终端底色/分配、Git 动作异步、本地保存异步、隐藏 pane、FILES 选中、搜索去抖、行展示串；本轮补 P0-05 / P1-09 / P2-16 / P2-17。同时更正 §9.7「元素树复用」的结论：GPUI 0.2.2 的 `refreshing` 门控使拆 `Entity` 无法启用 `AnyViewState` 复用，该条仍按「接受」处理 |
+| 2026-11-12（工作区） | 无 GPU 逐帧成本：消除整窗过量绘制（审计第四批） | 见 [`PERF-NO-GPU-2026-11-12.md`](PERF-NO-GPU-2026-11-12.md)：场景覆盖面积 3.20→1.67 个整窗（内容井底色与 root 底色重复、终端 pane 底色与底色重复、root 整窗底色本身都是纯过量绘制）；2400×1300 + 6 万行洪水下 `frame interval` 67.9 ms→38–42 ms（≈15→25 fps），洪水期进程 CPU 386%→289%，空闲 CPU 不变。同时记录本机（Schannel 全坏、无 Rust/MinGW）的构建引导方式。反例：减少边框 quad、`radius=0` 两个实验无可测收益，未采用 |
 | `a6417a4` / `c56c7ab`（2026-11-11 提交串） | 无 GPU 审计后续批次 | P0-01 第二步（Markdown 预览按块虚拟化 + `link_offsets` 前缀和）、P1-01 第三步（终端逐行 shape 缓存）、P1-04（watcher 批次上限 + 编辑器 stat/read 搬 worker）、P1-06（协作取消 + 面板 `?term` 去抖）、P1-07（`Arc<SessionMeta>` 读侧）、P1-10/12、P2-06/11/12/13/19；`scripts/smoke.ps1` 新增 preview/bigfile fixture 与 phase。审计进度（2026-11-11）**31 完成 / 1 部分 / 9 未动 / 1 接受**，剩余清单见审计 §11 |
 
 - P0：25 / 25 已修，全部有触发路径复核（P0-13 的报告描述已更正，见 §9.1）。

@@ -132,6 +132,26 @@ impl PaneNode {
         }
     }
 
+    fn find_split(&self, split_id: &str) -> Option<&f32> {
+        match self {
+            Self::Leaf { .. } => None,
+            Self::Split {
+                split_id: id,
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                if id == split_id {
+                    return Some(ratio);
+                }
+                first
+                    .find_split(split_id)
+                    .or_else(|| second.find_split(split_id))
+            }
+        }
+    }
+
     fn find_split_mut(&mut self, split_id: &str) -> Option<&mut f32> {
         match self {
             Self::Leaf { .. } => None,
@@ -569,6 +589,17 @@ impl Layout {
         }
     }
 
+    /// The split's current ratio, or `None` when the tab or the split is gone.
+    ///
+    /// A splitter drag repaints on every pointer move; reading the ratio first
+    /// lets the caller skip the repaint once the clamp stops the divider from
+    /// moving (see `docs/PERF-NO-GPU-2026-11-12.md` §5).
+    pub fn split_ratio(&self, tab_id: &str, split_id: &str) -> Option<f32> {
+        let tab = self.tab(tab_id)?;
+        let root = tab.root.as_ref()?;
+        root.find_split(split_id).copied()
+    }
+
     pub fn set_ratio(&mut self, tab_id: &str, split_id: &str, ratio: f32) -> bool {
         let Some(tab) = self.tab_mut(tab_id) else {
             return false;
@@ -692,6 +723,21 @@ mod tests {
         assert_eq!(layout.tab("t1").unwrap().leaves(), vec!["p1", "p3"]);
         assert!(layout.remove_pane("t1", "p3"));
         assert_eq!(layout.tab("t1").unwrap().leaves(), vec!["p1"]);
+    }
+
+    /// The splitter drag reads the ratio before writing it, so the getter has
+    /// to report the clamped value the setter stored, and `None` for anything
+    /// that is not there.
+    #[test]
+    fn split_ratio_reads_back_the_clamped_value() {
+        let mut layout = layout_with_tab();
+        assert_eq!(layout.split_ratio("t1", "s1"), None);
+        assert!(layout.split_pane("t1", "p1", SplitDirection::Row, "s1", "p2", 0.5));
+        assert_eq!(layout.split_ratio("t1", "s1"), Some(0.5));
+        assert!(layout.set_ratio("t1", "s1", 0.99));
+        assert_eq!(layout.split_ratio("t1", "s1"), Some(MAX_RATIO));
+        assert_eq!(layout.split_ratio("nope", "s1"), None);
+        assert_eq!(layout.split_ratio("t1", "nope"), None);
     }
 
     #[test]

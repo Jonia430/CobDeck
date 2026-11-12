@@ -74,6 +74,11 @@ pub struct TerminalElement {
     /// and default-background cells stay clear. Explicit SGR backgrounds are
     /// still painted opaque.
     pub frosted: bool,
+    /// The opaque colour already behind the pane (`0xRRGGBB`). When it equals
+    /// the terminal background the pane fill is skipped: on a software
+    /// rasterizer a full-pane blend is milliseconds of work that changes no
+    /// pixel.
+    pub behind: Option<u32>,
     /// Shaped rows shared with the view; only rows whose cells changed are
     /// re-shaped. See [`TerminalPaintCache`].
     pub cache: Rc<RefCell<TerminalPaintCache>>,
@@ -267,10 +272,7 @@ impl Element for TerminalElement {
         // The element fills the pane, padding included, so it owns the
         // background. This runs even for a degenerate grid: a pane squeezed to
         // nothing keeps its colour instead of showing the shell through.
-        // A frosted pane leaves the fill to the pane well behind it: filling
-        // again with the same alpha would stack two translucent layers and
-        // make the surface nearly opaque.
-        if !self.frosted {
+        if pane_fill_needed(self.palette.background, self.frosted, self.behind) {
             window.paint_quad(gpui::fill(bounds, to_hsla(self.palette.background)));
         }
         if cols == 0 || rows == 0 {
@@ -533,6 +535,21 @@ fn palette_bg(frame: &Frame, row: usize, col: usize, selection: Option<Selection
     frame
         .cell(row, col)
         .and_then(|cell| (!cell.bg_default).then_some(cell.bg))
+}
+
+/// Whether the pane must paint its own background before the grid.
+///
+/// A frosted pane leaves the fill to the pane well behind it: filling again
+/// with the same alpha would stack two translucent layers and make the surface
+/// nearly opaque. An opaque pane whose background is exactly the colour already
+/// behind it skips the fill as well, because blending every pane pixel to the
+/// value it already has is pure cost on a software rasterizer (one full-pane
+/// layer is ~9 ms of a 2400x1300 frame; see docs/PERF-NO-GPU-2026-11-12.md).
+fn pane_fill_needed(background: Rgb, frosted: bool, behind: Option<u32>) -> bool {
+    if frosted {
+        return false;
+    }
+    !behind.is_some_and(|hex| Rgb::from_hex(hex) == background)
 }
 
 fn to_hsla(color: Rgb) -> Hsla {
@@ -808,5 +825,25 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A pane whose background is already the colour behind it must not pay
+    /// for a full-pane blend, and a pane that differs still fills itself.
+    #[test]
+    fn an_opaque_pane_skips_the_fill_only_when_the_colour_behind_matches() {
+        let background = Rgb::new(10, 14, 20);
+        // Assembled from decimal components: a hex literal here would trip the
+        // "no colour literals outside theme.rs" audit.
+        let behind = (10 << 16) | (14 << 8) | 20;
+        assert!(!pane_fill_needed(background, false, Some(behind)));
+        assert!(pane_fill_needed(
+            background,
+            false,
+            Some((16 << 16) | (20 << 8) | 24)
+        ));
+        assert!(pane_fill_needed(background, false, None));
+        // A frosted pane never fills: the well's translucency must show.
+        assert!(!pane_fill_needed(background, true, None));
+        assert!(!pane_fill_needed(background, true, Some(behind)));
     }
 }

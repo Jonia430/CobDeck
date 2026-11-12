@@ -3088,14 +3088,19 @@ impl Render for CobDeckApp {
             .map(|_| self.startup_remote_overlay(cx));
         let app_close_modal = self.pending_app_close.then(|| self.app_close_modal(cx));
 
-        // The root is transparent while the window material is active: the
-        // chrome paints its own translucent plane, and the terminal/editor
-        // keep opaque backgrounds on top.
-        let root_background = if self.glass_active() {
-            self.theme.translucent(self.theme.bg, 0)
-        } else {
-            rgba(self.theme.bg)
-        };
+        // The root itself paints nothing. Every top-level region (titlebar,
+        // sidebar, content well, editor, dock, status bar) fills its own area
+        // opaquely, and the well owns the base colour the pane gutters show, so
+        // a full-window fill underneath all of them would be pure overdraw: on a
+        // software rasterizer one blended full-window layer is ~23 ms of the
+        // frame (measured on a 2400x1300 WARP window, see
+        // docs/PERF-NO-GPU-2026-11-12.md). While the window material is active
+        // the regions paint translucent planes instead, which is why the root
+        // must stay transparent in that mode too.
+        let root_background = self.theme.translucent(self.theme.bg, 0);
+        // The content well is the base colour of the content area: it is what
+        // the pane gutter shows, and it is the only full-area fill there.
+        let well_bg = self.pane_well_bg();
         let root = div()
             .id("cobdeck-root")
             .relative()
@@ -3123,8 +3128,14 @@ impl Render for CobDeckApp {
                     let right = viewport_width - dock;
                     let width = (right - f32::from(event.event.position.x))
                         .clamp(320.0, this.editor_width_max(viewport_width));
-                    this.settings.editor_width = width;
-                    cx.notify();
+                    // A clamped drag keeps sending moves after the divider has
+                    // stopped moving. Repainting for those is the most
+                    // expensive possible no-op on a software rasterizer (one
+                    // full-window pass), so only notify when the width moved.
+                    if width != this.settings.editor_width {
+                        this.settings.editor_width = width;
+                        cx.notify();
+                    }
                 },
             ))
             .on_mouse_down(
@@ -3173,7 +3184,7 @@ impl Render for CobDeckApp {
                                     .min_h(px(0.0))
                                     .overflow_hidden()
                                     .p_2()
-                                    .bg(self.pane_well_bg())
+                                    .bg(well_bg)
                                     .child(content),
                             ),
                     )

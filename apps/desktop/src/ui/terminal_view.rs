@@ -85,6 +85,12 @@ pub struct TerminalStyle {
     /// The frosted pane surface, when the user asked for one. `None` keeps the
     /// terminal on its opaque theme background.
     pub frosted_panes: bool,
+    /// The opaque colour already painted behind this pane (`0xRRGGBB`), from
+    /// the pane well. When it is exactly the terminal background, filling the
+    /// pane again would blend a whole pane of pixels to change nothing, so the
+    /// element skips that fill. `None` means the surface behind is translucent
+    /// and the pane must paint itself.
+    pub behind: Option<u32>,
 }
 
 impl TerminalStyle {
@@ -105,6 +111,7 @@ impl TerminalStyle {
             // The app turns this on when the settings ask for a frosted pane;
             // a theme on its own never changes how the pane is composited.
             frosted_panes: false,
+            behind: None,
         }
     }
 
@@ -130,6 +137,7 @@ impl TerminalStyle {
                 || self.padding != old.padding
                 || self.scrollbar_width != old.scrollbar_width,
             material: self.frosted_panes != old.frosted_panes,
+            behind: self.behind != old.behind,
         }
     }
 }
@@ -141,11 +149,14 @@ struct StyleChange {
     metrics: bool,
     /// The frosted surface changed: repaint, but do not touch the session.
     material: bool,
+    /// The colour behind the pane changed, so a pane fill that was elided may
+    /// have to come back (or the other way round). Paint-only.
+    behind: bool,
 }
 
 impl StyleChange {
     fn is_none(self) -> bool {
-        !self.palette && !self.metrics && !self.material
+        !self.palette && !self.metrics && !self.material && !self.behind
     }
 }
 
@@ -1867,6 +1878,7 @@ impl Render for TerminalView {
             palette: palette.clone(),
             selection: self.selection,
             frosted: self.style.frosted_panes,
+            behind: self.style.behind,
             cache: self.paint_cache.clone(),
         };
 
@@ -2849,6 +2861,7 @@ mod tests {
             padding: 6.0,
             scrollbar_width: 8.0,
             frosted_panes: false,
+            behind: None,
         }
     }
 
@@ -2882,6 +2895,14 @@ mod tests {
 
         // The frosted surface is a paint-only change: no palette push and no
         // resize, but the view must repaint.
+        // The colour behind the pane decides whether the pane fill is elided,
+        // so a change there must repaint even though the palette is identical.
+        let mut moved = base.clone();
+        moved.behind = Some((10 << 16) | (14 << 8) | 20);
+        let change = moved.change_from(&base);
+        assert!(change.behind, "the surface behind the pane changed");
+        assert!(!change.palette && !change.metrics && !change.material);
+
         let mut frosted = base.clone();
         frosted.frosted_panes = true;
         let change = frosted.change_from(&base);

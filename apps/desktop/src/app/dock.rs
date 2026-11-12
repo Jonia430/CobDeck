@@ -89,19 +89,28 @@ impl CobDeckApp {
                     |this, event: &gpui::DragMoveEvent<DockResizeDrag>, window, cx| {
                         let width = f32::from(event.bounds.right() - event.event.position.x);
                         let max = this.dock_width_max(logical_window_size(window).0);
-                        this.settings.dock_width = width.clamp(240.0, max);
-                        let message_width = (this.settings.dock_width - 16.0).max(120.0);
-                        this.git_message
-                            .update(cx, |field, cx| field.set_wrap_width(message_width, cx));
-                        cx.notify();
+                        let width = width.clamp(240.0, max);
+                        // Clamped moves change nothing; do not repaint for them.
+                        if width != this.settings.dock_width {
+                            this.settings.dock_width = width;
+                            let message_width = (width - 16.0).max(120.0);
+                            this.git_message
+                                .update(cx, |field, cx| field.set_wrap_width(message_width, cx));
+                            cx.notify();
+                        }
                     },
                 ))
                 .child(body)
         });
 
-        let resizer = self
-            .show_dock
-            .then(|| div().w(px(SPLITTER_WIDTH)).h_full().flex_shrink_0());
+        let resizer = self.show_dock.then(|| {
+            div()
+                .w(px(SPLITTER_WIDTH))
+                .h_full()
+                .flex_shrink_0()
+                // Base colour for the seam: the root paints no background.
+                .bg(self.pane_well_bg())
+        });
         let drag_theme = self.theme.clone();
         // Painted after the dock panel and extending into it, so the grab
         // area never overlaps the terminal scrollbar on the left.

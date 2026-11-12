@@ -28,3 +28,6 @@ certs/
 # Local screenshot, not part of the app
 /linux_service.png
 tmp/
+
+# Local toolchain bootstrap (mirror.py, rustup/cargo homes, mingw)
+.tooling/

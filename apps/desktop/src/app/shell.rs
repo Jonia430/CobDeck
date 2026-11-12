@@ -261,8 +261,12 @@ impl CobDeckApp {
             .on_drag_move::<SidebarResizeDrag>(cx.listener(
                 |this, event: &gpui::DragMoveEvent<SidebarResizeDrag>, _window, cx| {
                     let width = f32::from(event.event.position.x - event.bounds.origin.x);
-                    this.settings.sidebar_width = width.clamp(200.0, 360.0);
-                    cx.notify();
+                    let width = width.clamp(200.0, 360.0);
+                    // Clamped moves change nothing; do not repaint for them.
+                    if width != this.settings.sidebar_width {
+                        this.settings.sidebar_width = width;
+                        cx.notify();
+                    }
                 },
             ))
             .child(
@@ -343,6 +347,10 @@ impl CobDeckApp {
             .w(px(SPLITTER_WIDTH))
             .h_full()
             .flex_shrink_0()
+            // The strip is 1 px of layout: give it the base colour so the
+            // window never shows its clear colour through the seam (the root
+            // no longer paints one, see docs/PERF-NO-GPU-2026-11-12.md).
+            .bg(self.pane_well_bg())
             .child(
                 div()
                     .id("sidebar-resizer")
@@ -694,8 +702,16 @@ impl CobDeckApp {
                             }
                         };
                         let _ = entity.update(cx, |this, cx| {
-                            this.layout.set_ratio(&drag.tab_id, &drag.split_id, ratio);
-                            cx.notify();
+                            // The divider stops at MIN_RATIO/MAX_RATIO while the
+                            // pointer keeps moving; a repaint there would cost a
+                            // whole window for no visual change.
+                            let clamped = ratio.clamp(cob_layout::MIN_RATIO, cob_layout::MAX_RATIO);
+                            if this.layout.split_ratio(&drag.tab_id, &drag.split_id)
+                                != Some(clamped)
+                            {
+                                this.layout.set_ratio(&drag.tab_id, &drag.split_id, clamped);
+                                cx.notify();
+                            }
                         });
                     })
                     .into_any_element()

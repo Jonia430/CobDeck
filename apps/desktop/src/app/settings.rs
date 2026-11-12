@@ -54,6 +54,9 @@ impl CobDeckApp {
             self.settings.font_size,
         );
         style.frosted_panes = self.pane_surface().is_some();
+        // Without the frosted surface the pane well is the opaque window
+        // background, so the terminal knows exactly what is behind it.
+        style.behind = (!style.frosted_panes).then_some(self.theme.bg);
         style
     }
 
