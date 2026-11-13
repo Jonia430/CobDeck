@@ -418,7 +418,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] 内置示例 **Dusk**（`crates/cob-theme/themes/dusk.toml`，`window_alpha = 0.68`）：首次启动会把示例写进主题目录，Settings → Theme → Dusk 就能验证开关。同日补：其余 11 个示例主题也都声明了 `[material]`（深色 0.74–0.80、浅色 0.86–0.88），单测 `every_example_theme_supports_the_frosted_window` 防止再次漏掉。
 - [x] `AppSettings.window_material`（默认开）+ Settings → General 主题区的 **毛玻璃窗口** 开关；关闭后所有主题强制实心。
 - [x] Windows 走 GPUI 的 `WindowBackgroundAppearance::Blurred`（内部 `ACCENT_ENABLE_ACRYLICBLURBEHIND`），macOS 走 `NSVisualEffectView`；窗口外观只在 `render` 的 `sync_window_material` 里按状态推送，切换不重启。
-- [x] 只有 chrome（titlebar / sidebar / dock / rail / statusbar / 工作区 tab 条）默认半透明；终端默认保持不透明，**毛玻璃终端** 开启时 pane well 与文件编辑器面板以内容平面色透出背景（终端显式背景格仍不透明，全屏编辑器保持不透明）。根视图在材质启用时透明，材质关闭时仍是不透明 `bg`。
+- [x] 只有 chrome（titlebar / sidebar / dock / rail / statusbar / 工作区 tab 条）默认半透明；终端默认保持不透明，**毛玻璃终端** 开启时 pane well 与文件编辑器面板以内容平面色透出背景（终端显式背景格仍不透明，全屏编辑器保持不透明）。根视图在材质启用时透明，材质关闭时仍是不透明 `bg`。区域之间的 **1px 分隔缝**用 `splitter_bg()`（= 内容平面色）填满，并画得比布局列宽 1px（编辑器/dock 缝两侧各 1px，侧栏缝只向右 1px）：分数缩放下 1px 元素后面会留 1 设备像素的裂缝，溢出层把裂缝盖住；分隔线本身不常驻绘制（只在悬停时出现 accent 线），所以静止时看不到一条"线"。
 - [x] 真实窗口验证（2026-11-09，120 DPI，Win11）：开 `window_alpha = 0.72` 时侧栏/dock 能透出桌面，关掉开关后恢复实心；截图 `target/glass-window.png` / `target/glass-off.png`（仅本地）。
 - [ ] Win10 自动关闭：`ACCENT_ENABLE_ACRYLICBLURBEHIND` 在 1803–21H2 掉帧明显，目前靠用户关开关，尚未按 build 号自动关。
 - [ ] 应用内浮层的 backdrop blur：GPUI 只能模糊窗口后面的桌面，命令面板仍是 95% 面板 + 顶部高光（`ui/material.rs`）。`design/glide/glass.html` 里“面板后面内容虚化”是 Chromium 能力，不是应用行为。

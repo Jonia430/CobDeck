@@ -1597,11 +1597,25 @@ impl CobDeckApp {
             .flex_shrink_0()
             .child(
                 div()
+                    .relative()
                     .w(px(SPLITTER_WIDTH))
                     .h_full()
                     .flex_shrink_0()
-                    // Base colour for the seam: the root paints no background.
-                    .bg(self.pane_well_bg()),
+                    // The seam fills its 1px layout column, and its base is
+                    // painted one pixel wider on both sides: GPUI can leave a
+                    // one-device-pixel crack between adjacent flex items at
+                    // fractional scaling, and the window is composited over the
+                    // desktop while the material is on. The well (before this
+                    // seam) and the editor panel (after it) hide the overlap.
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(-SPLITTER_WIDTH))
+                            .w(px(SPLITTER_WIDTH * 3.0))
+                            .h_full()
+                            .bg(self.splitter_bg()),
+                    ),
             )
             .child(
                 div()
@@ -1668,7 +1682,8 @@ impl CobDeckApp {
                             .left_0()
                             .w(px(SPLITTER_WIDTH))
                             .h_full()
-                            .bg(rgba(self.theme.border_strong))
+                            // No idle divider line; the accent line is only a
+                            // hover affordance for the drag target.
                             .group_hover(splitter_group, |style| {
                                 style.bg(rgba(self.theme.accent_border))
                             }),

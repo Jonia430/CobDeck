@@ -9,10 +9,16 @@
 ; exe (see scripts/build.ps1 -Package and scripts/verify-portable.ps1).
 ;
 ; Pass /DAppVersion=x.y.z to override the version taken from Cargo.toml;
-; scripts/installer.ps1 does that automatically.
+; scripts/installer.ps1 does that automatically. /DAppNumericVersion overrides
+; just the version resource, which rejects a pre-release suffix.
 
 #ifndef AppVersion
   #define AppVersion "0.1.0"
+#endif
+
+; VersionInfoVersion must be numeric (x.y.z[.w]), unlike AppVersion.
+#ifndef AppNumericVersion
+  #define AppNumericVersion AppVersion
 #endif
 
 #define AppName "CobDeck"
@@ -28,7 +34,7 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher={#AppPublisher}
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#AppNumericVersion}
 VersionInfoProductName={#AppName}
 VersionInfoDescription={#AppName} {#AppVersion} Setup
 
@@ -103,7 +109,11 @@ const
 
 function SystemDllPresent(const FileName: String): Boolean;
 begin
-  Result := FileExists(ExpandConstant('{sys}\' + FileName));
+  // {sysnative} is System32 even when Setup runs as a 32-bit process, which is
+  // where a 64-bit app resolves its imports; {sys} covers 32-bit Windows and
+  // the 32-bit copies Windows keeps in SysWOW64.
+  Result := FileExists(ExpandConstant('{sysnative}\' + FileName)) or
+            FileExists(ExpandConstant('{sys}\' + FileName));
 end;
 
 function GitOnPath(): Boolean;
@@ -115,7 +125,8 @@ end;
 
 // Windows 10 22H2 and Windows 11 ship every DLL below; a stripped or very old
 // image does not, and CobDeck would then fail to create its window. Say which
-// one is missing instead of dying at first launch.
+// one is missing instead of dying at first launch. icuuc.dll is a hard import
+// of the 64-bit exe (see scripts/verify-portable.ps1), so it is checked too.
 function InitializeSetup(): Boolean;
 var
   Missing: String;
@@ -127,6 +138,8 @@ begin
     Missing := Missing + '  Direct3D shader compiler (d3dcompiler_47.dll)' + #13#10;
   if not SystemDllPresent('dwrite.dll') then
     Missing := Missing + '  DirectWrite (dwrite.dll)' + #13#10;
+  if not SystemDllPresent('icuuc.dll') then
+    Missing := Missing + '  ICU (icuuc.dll)' + #13#10;
 
   if Missing <> '' then
   begin

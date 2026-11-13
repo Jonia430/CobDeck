@@ -879,9 +879,30 @@ impl CobDeckApp {
         }
     }
 
-    /// Resolve the `RemoteFs` root for the active pane once. Workspace
-    /// switching, the first tab and every new tab call this; the pending pane
-    /// id keeps repeated frames from opening duplicate SFTP channels.
+    /// Install the workspace's shared file backend on one pane.
+    fn attach_remote_fs(&mut self, pane_id: &str, fs: &RemoteFs) {
+        if let Some(pane) = self.panes.get_mut(pane_id) {
+            pane.remote_root = Some(fs.root().to_string());
+            pane.remote_fs = Some(fs.clone());
+        }
+    }
+
+    /// Drop the sidebar banner only when it is the SFTP message we own, so an
+    /// unrelated error is never cleared by a recovered file backend.
+    fn clear_remote_fs_error(&mut self) {
+        if self.remote_fs_error.is_some()
+            && self.error.as_deref() == self.remote_fs_error.as_deref()
+        {
+            self.error = None;
+        }
+        self.remote_fs_error = None;
+    }
+
+    /// Resolve the workspace's `RemoteFs` once. Workspace switching and the
+    /// first tab open it; later tabs reuse the same backend, so the file
+    /// manager never opens a second SFTP channel for a new shell. The pending
+    /// pane id keeps repeated frames from opening duplicates during that first
+    /// resolution.
     pub(super) fn ensure_remote_workspace(&mut self, cx: &mut Context<Self>) {
         if !self.is_remote() {
             return;
@@ -898,17 +919,33 @@ impl CobDeckApp {
         let Some(control) = pane.ssh_control.clone() else {
             return;
         };
-        if self.remote_fs_pending.as_deref() == Some(pane_id.as_str()) {
+        let root = pane
+            .remote_root
+            .clone()
+            .or_else(|| self.remote_root_string());
+        // The file backend is workspace-scoped, not pane-scoped: every tab and
+        // split shares the first pane's `RemoteFs` (same `SshControl` and its
+        // cached SFTP subsystem) instead of opening one SFTP channel per shell.
+        if let Some(mut fs) = self.panes.values().find_map(|pane| pane.remote_fs.clone()) {
+            fs.set_excludes(self.settings.search.exclude.clone());
+            self.attach_remote_fs(&pane_id, &fs);
+            self.clear_remote_fs_error();
+            cx.notify();
             return;
+        }
+        // Another pane is already resolving the backend; its completion fills
+        // every pane that still lacks one. Ignore an id left behind by a
+        // workspace switch so it cannot block the new workspace.
+        if let Some(pending) = self.remote_fs_pending.clone() {
+            if self.panes.contains_key(&pending) {
+                return;
+            }
+            self.remote_fs_pending = None;
         }
         if self.remote_fs_retry_pane.as_deref() != Some(pane_id.as_str()) {
             self.remote_fs_retries = 0;
             self.remote_fs_retry_pane = Some(pane_id.clone());
         }
-        let root = pane
-            .remote_root
-            .clone()
-            .or_else(|| self.remote_root_string());
         self.remote_fs_pending = Some(pane_id.clone());
         let (tx, rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
@@ -945,27 +982,35 @@ impl CobDeckApp {
                     this.remote_fs_pending = None;
                 }
                 match result {
-                    Ok((_, Ok(fs))) => {
+                    Ok((_, Ok(mut fs))) => {
                         this.remote_fs_retries = 0;
-                        // Store the server's canonical root so Git, search
-                        // and drag-to-terminal paths agree with SFTP even
-                        // when the workspace was a symlink.
-                        let root = fs.root().to_string();
-                        let mut fs = fs;
+                        this.clear_remote_fs_error();
                         fs.set_excludes(this.settings.search.exclude.clone());
-                        if let Some(pane) = this.panes.get_mut(&pane_id) {
-                            pane.remote_root = Some(root.clone());
-                            pane.remote_fs = Some(fs);
-                        } else {
-                            return;
+                        // Store the server's canonical root so Git, search and
+                        // drag-to-terminal paths agree with SFTP even when the
+                        // workspace was a symlink.
+                        let root = fs.root().to_string();
+                        // The backend is workspace-scoped: fill every tab that
+                        // lacks one (a tab opened while this was still pending,
+                        // or the pane that resolved it).
+                        for pane in this.panes.values_mut() {
+                            if pane.remote_fs.is_none() {
+                                let mut copy = fs.clone();
+                                copy.set_excludes(this.settings.search.exclude.clone());
+                                pane.remote_root = Some(root.clone());
+                                pane.remote_fs = Some(copy);
+                            }
                         }
-                        this.record_connected_ssh(&pane_id, &root);
-                        let active = this
+                        if this.panes.contains_key(&pane_id) {
+                            this.record_connected_ssh(&pane_id, &root);
+                        }
+                        let active_has_fs = this
                             .layout
                             .active()
                             .and_then(|tab| tab.active_pane.as_deref())
-                            == Some(pane_id.as_str());
-                        if active {
+                            .and_then(|id| this.panes.get(id))
+                            .is_some_and(|pane| pane.remote_fs.is_some());
+                        if active_has_fs {
                             this.sync_git_async(cx);
                             this.sync_tree(cx);
                             this.scan_remote_agents(cx);
@@ -982,6 +1027,7 @@ impl CobDeckApp {
                             .and_then(|tab| tab.active_pane.as_deref())
                             == Some(pane_id.as_str());
                         if active {
+                            this.remote_fs_error = Some(error.clone());
                             this.error = Some(error);
                         }
                         this.schedule_remote_fs_retry(pane_id.clone(), cx);
@@ -994,6 +1040,7 @@ impl CobDeckApp {
                             .and_then(|tab| tab.active_pane.as_deref())
                             == Some(pane_id.as_str());
                         if active {
+                            this.remote_fs_error = Some(error.clone());
                             this.error = Some(error);
                         }
                         this.schedule_remote_fs_retry(pane_id.clone(), cx);

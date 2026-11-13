@@ -1665,6 +1665,10 @@ pub struct CobDeckApp {
     remote_fs_retries: u32,
     remote_fs_retry_pane: Option<String>,
     remote_fs_retry_generation: u64,
+    /// The SFTP error currently shown in the sidebar banner, so a later
+    /// successful (retried) connection can clear only its own message instead
+    /// of an unrelated error.
+    remote_fs_error: Option<String>,
     rename: Option<RenameState>,
     context_menu: Option<ContextMenuState>,
     focus_pending: Option<String>,
@@ -2192,6 +2196,7 @@ impl CobDeckApp {
             remote_fs_retries: 0,
             remote_fs_retry_pane: None,
             remote_fs_retry_generation: 0,
+            remote_fs_error: None,
             rename: None,
             context_menu: None,
             context_menu_actions: std::cell::RefCell::new(Vec::new()),
@@ -2714,6 +2719,21 @@ impl CobDeckApp {
     /// so the p_2 gutter cannot show a darker seam around a translucent pane.
     pub(super) fn pane_well_bg(&self) -> Rgba {
         self.glass_surface_bg(self.theme.bg)
+    }
+
+    /// The base colour of a 1px splitter seam (sidebar, editor, dock). The
+    /// root paints no background (see `PERF-NO-GPU-2026-11-12.md`), so a
+    /// seam has to fill its own layout column. It uses the content-plane
+    /// colour, not a chrome or border colour: in the solid theme it is the
+    /// opaque window background, and with frosted panes it is the same
+    /// translucent sheet as the panes, so the seam never reads as a cut
+    /// through the content. Each seam paints this colour wider than its own
+    /// 1px column (see `render_dock` and `sidebar_gutter`), because GPUI can
+    /// leave a one-device-pixel crack after a 1px flex item at fractional
+    /// scaling, and the window is composited over the desktop while the
+    /// material is on.
+    pub(super) fn splitter_bg(&self) -> Rgba {
+        self.pane_well_bg()
     }
 
     /// Push the window blur state to the platform only when it changed:

@@ -105,11 +105,26 @@ impl CobDeckApp {
 
         let resizer = self.show_dock.then(|| {
             div()
+                .relative()
                 .w(px(SPLITTER_WIDTH))
                 .h_full()
                 .flex_shrink_0()
-                // Base colour for the seam: the root paints no background.
-                .bg(self.pane_well_bg())
+                // The seam fills its 1px layout column, and its base is painted
+                // one pixel wider on both sides: GPUI can leave a
+                // one-device-pixel crack between adjacent flex items at
+                // fractional scaling, and the window is composited over the
+                // desktop while the material is on, so a crack would be a
+                // see-through slit. The well (painted before this seam) and the
+                // dock panel (painted after it) hide the overlap.
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(-SPLITTER_WIDTH))
+                        .w(px(SPLITTER_WIDTH * 3.0))
+                        .h_full()
+                        .bg(self.splitter_bg()),
+                )
         });
         let drag_theme = self.theme.clone();
         // Painted after the dock panel and extending into it, so the grab
@@ -154,7 +169,11 @@ impl CobDeckApp {
                         .left_0()
                         .w(px(SPLITTER_WIDTH))
                         .h_full()
-                        .bg(rgba(self.theme.border_strong))
+                        // No idle divider line: the seam is only the boundary
+                        // between two surfaces. The accent line appears while
+                        // the splitter is hovered, which keeps the drag target
+                        // discoverable without drawing a line across the
+                        // content.
                         .group_hover(group, |style| style.bg(rgba(self.theme.accent_border))),
                 )
         });

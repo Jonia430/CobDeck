@@ -327,6 +327,7 @@ impl CobDeckApp {
             .when(self.error.is_some(), |this| {
                 this.child(
                     div()
+                        .id("error-banner")
                         .mx_3()
                         .mb_2()
                         .p_2()
@@ -334,7 +335,19 @@ impl CobDeckApp {
                         .bg(rgba(self.theme.danger_bg))
                         .text_xs()
                         .text_color(rgba(self.theme.danger_text))
-                        .child(self.error.clone().unwrap_or_default()),
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        // A stale background failure (for example an SFTP
+                        // timeout that a retry already recovered from) must not
+                        // pin the sidebar forever: clicking the banner
+                        // dismisses it.
+                        .on_click(cx.listener(|this, _: &gpui::ClickEvent, _window, cx| {
+                            this.error = None;
+                            cx.notify();
+                        }))
+                        .child(div().flex_1().child(self.error.clone().unwrap_or_default()))
+                        .child(div().child("×")),
                 )
             })
     }
@@ -347,10 +360,23 @@ impl CobDeckApp {
             .w(px(SPLITTER_WIDTH))
             .h_full()
             .flex_shrink_0()
-            // The strip is 1 px of layout: give it the base colour so the
-            // window never shows its clear colour through the seam (the root
-            // no longer paints one, see docs/PERF-NO-GPU-2026-11-12.md).
-            .bg(self.pane_well_bg())
+            // The seam fills its 1px layout column, and its base is painted
+            // one pixel wider: GPUI can leave a one-device-pixel crack after a
+            // 1px flex item at fractional scaling, and the window is
+            // composited over the desktop while the material is on (the root
+            // no longer paints a background, see
+            // docs/PERF-NO-GPU-2026-11-12.md). The well (painted after this
+            // seam) hides the overlap; the sidebar side needs no overlap
+            // because it is painted before the seam.
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(SPLITTER_WIDTH * 2.0))
+                    .h_full()
+                    .bg(self.splitter_bg()),
+            )
             .child(
                 div()
                     .id("sidebar-resizer")
@@ -390,7 +416,8 @@ impl CobDeckApp {
                             .right_0()
                             .w(px(SPLITTER_WIDTH))
                             .h_full()
-                            .bg(rgba(self.theme.border_strong))
+                            // No idle divider line; the accent line is only a
+                            // hover affordance for the drag target.
                             .group_hover(group, |style| style.bg(rgba(self.theme.accent_border))),
                     ),
             )
