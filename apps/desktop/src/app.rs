@@ -1980,6 +1980,15 @@ fn frame_stats_enabled() -> bool {
     *ENABLED
 }
 
+/// One `frame trace:` line per frame, for burst analysis; see
+/// [`CobDeckApp::record_frame_time`]. Off unless explicitly asked for, and
+/// resolved once so a normal frame pays nothing.
+fn trace_frames_enabled() -> bool {
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os(cob_brand::FRAME_TRACE_ENV).is_some());
+    *ENABLED
+}
+
 /// Nearest-rank P95 of a sample window.
 fn frame_p95(samples: &VecDeque<Duration>) -> Duration {
     if samples.is_empty() {
@@ -2494,6 +2503,14 @@ impl CobDeckApp {
     /// Once per window the P95 is compared with the motion budget. If it is
     /// too high and transitions are in use, motion is turned off for the rest
     /// of the process; this returns `true` so the caller can repaint.
+    ///
+    /// `COBDECK_FRAME_TRACE=1` additionally logs one line per frame with the
+    /// gap since the previous frame and the UI-thread CPU that frame used.
+    /// The rolling summary above is the right tool for a steady workload, but
+    /// it cannot tell "one expensive frame" from "several frames painted per
+    /// input event", because it only knows the average. A slow pause that
+    /// contains six frames is a very different bug from a pause that contains
+    /// one, and only the per-frame trace separates them.
     fn record_frame_time(
         &mut self,
         started: Instant,
@@ -2505,6 +2522,14 @@ impl CobDeckApp {
         budget.frames += 1;
         budget.total += elapsed;
         budget.max = budget.max.max(elapsed);
+        if trace_frames_enabled() {
+            let interval = budget.last_render.map(|last| started.duration_since(last));
+            let cpu = match (budget.last_cpu, cpu_started) {
+                (Some(previous), Some(current)) => Some(current.saturating_sub(previous)),
+                _ => None,
+            };
+            log::debug!("frame trace: interval {interval:?} ui-cpu {cpu:?} build {elapsed:?}");
+        }
         if budget.samples.len() == FRAME_BUDGET_WINDOW {
             budget.samples.pop_front();
         }
