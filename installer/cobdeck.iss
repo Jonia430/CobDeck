@@ -1,0 +1,167 @@
+; Inno Setup script for CobDeck (Windows x64).
+;
+;   powershell -ExecutionPolicy Bypass -File .\scripts\installer.ps1
+;
+; The installer is a thin wrapper around the single self-contained release
+; executable: CobDeck needs no VC++ redistributable, .NET, WebView2, MinGW
+; runtime DLLs, OpenSSH client or Nerd Font, because every import is a Windows
+; system DLL and fonts, icons and the GPUI shader bytecode are embedded in the
+; exe (see scripts/build.ps1 -Package and scripts/verify-portable.ps1).
+;
+; Pass /DAppVersion=x.y.z to override the version taken from Cargo.toml;
+; scripts/installer.ps1 does that automatically.
+
+#ifndef AppVersion
+  #define AppVersion "0.1.0"
+#endif
+
+#define AppName "CobDeck"
+#define AppPublisher "CobDeck contributors"
+#define AppExeName "cobdeck.exe"
+#define RepoRoot ".."
+
+[Setup]
+; One AppId for every release: a newer setup upgrades an existing install and
+; reuses its directory instead of appearing as a second product.
+AppId={{8F4C2E51-7A6D-4C1B-9E3A-5D2B6F0C7A19}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppVerName={#AppName} {#AppVersion}
+AppPublisher={#AppPublisher}
+VersionInfoVersion={#AppVersion}
+VersionInfoProductName={#AppName}
+VersionInfoDescription={#AppName} {#AppVersion} Setup
+
+; Per-user by default: %LOCALAPPDATA%\Programs\CobDeck, no elevation needed.
+; "Install for all users" in the dialog switches {autopf} to Program Files.
+DefaultDirName={autopf}\{#AppName}
+DefaultGroupName={#AppName}
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
+AllowNoIcons=yes
+
+; CobDeck is Windows 10 x64 or newer (D3D11 + DirectWrite + GPUI); Windows 10
+; 22H2 / Windows 11 is the supported baseline, 1809 is the tested floor.
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.17763
+
+; The product icon: setup.exe and the Programs-and-Features entry.
+SetupIconFile={#RepoRoot}\apps\desktop\assets\icon.ico
+UninstallDisplayIcon={app}\{#AppExeName}
+UninstallDisplayName={#AppName}
+
+OutputDir={#RepoRoot}\target\dist
+OutputBaseFilename=CobDeck-Setup-{#AppVersion}-x64
+Compression=lzma2/ultra64
+SolidCompression=yes
+WizardStyle=modern
+SetupLogging=yes
+
+; Upgrade over a running instance: Inno asks the app to close (files in use)
+; and starts nothing again by itself.
+CloseApplications=yes
+RestartApplications=no
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+
+[CustomMessages]
+english.MissingDeps=CobDeck needs Windows 10 22H2 or Windows 11 x64, but these system components are missing:
+chinesesimplified.MissingDeps=CobDeck 需要 Windows 10 22H2 或 Windows 11 x64，但缺少以下系统组件：
+english.GitMissing=Git was not found on PATH.%n%nThe GIT panel needs git.exe; every other feature works without it. Install Git for Windows if you want it.
+chinesesimplified.GitMissing=未在 PATH 中找到 Git。%n%nGIT 面板需要 git.exe，其它功能不受影响；需要时请安装 Git for Windows。
+english.DeleteConfig=Also delete CobDeck settings, workspaces and logs?%n%n%1%n%nChoose No to keep them for a later reinstall.
+chinesesimplified.DeleteConfig=是否同时删除 CobDeck 的设置、工作区和日志？%n%n%1%n%n选择“否”将保留这些数据，便于以后重新安装。
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[Files]
+Source: "{#RepoRoot}\target\release\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "{#RepoRoot}\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RepoRoot}\apps\desktop\resources\fonts\LICENSE"; DestDir: "{app}\LICENSES"; DestName: "CaskaydiaMono.txt"; Flags: ignoreversion
+
+[Icons]
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
+
+[Registry]
+; Plain "cobdeck" (and "cobdeck.exe") from Win+R, cmd or PowerShell.
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppExeName}"; ValueType: string; ValueName: ""; ValueData: "{app}\{#AppExeName}"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#AppExeName}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"
+
+[Run]
+Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+const
+  AppDataDir = 'cobdeck';
+
+function SystemDllPresent(const FileName: String): Boolean;
+begin
+  Result := FileExists(ExpandConstant('{sys}\' + FileName));
+end;
+
+function GitOnPath(): Boolean;
+var
+  Code: Integer;
+begin
+  Result := Exec('where.exe', 'git.exe', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
+// Windows 10 22H2 and Windows 11 ship every DLL below; a stripped or very old
+// image does not, and CobDeck would then fail to create its window. Say which
+// one is missing instead of dying at first launch.
+function InitializeSetup(): Boolean;
+var
+  Missing: String;
+begin
+  Missing := '';
+  if not SystemDllPresent('d3d11.dll') then
+    Missing := Missing + '  Direct3D 11 (d3d11.dll)' + #13#10;
+  if not SystemDllPresent('d3dcompiler_47.dll') then
+    Missing := Missing + '  Direct3D shader compiler (d3dcompiler_47.dll)' + #13#10;
+  if not SystemDllPresent('dwrite.dll') then
+    Missing := Missing + '  DirectWrite (dwrite.dll)' + #13#10;
+
+  if Missing <> '' then
+  begin
+    MsgBox(ExpandConstant('{cm:MissingDeps}') + #13#10#13#10 + Missing,
+      mbCriticalError, MB_OK);
+    Result := False;
+  end
+  else
+    Result := True;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    if (not WizardSilent()) and (not GitOnPath()) then
+      MsgBox(ExpandConstant('{cm:GitMissing}'), mbInformation, MB_OK);
+end;
+
+// Uninstalling keeps %APPDATA%\cobdeck (settings, workspaces, SSH sessions) and
+// %LOCALAPPDATA%\cobdeck (logs) unless the user explicitly asks for deletion.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDirs: String;
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    DataDirs := ExpandConstant('{userappdata}') + '\' + AppDataDir + #13#10 +
+                ExpandConstant('{localappdata}') + '\' + AppDataDir;
+    if (DirExists(ExpandConstant('{userappdata}') + '\' + AppDataDir)) or
+       (DirExists(ExpandConstant('{localappdata}') + '\' + AppDataDir)) then
+      if SuppressibleMsgBox(FmtMessage(ExpandConstant('{cm:DeleteConfig}'), [DataDirs]),
+           mbConfirmation, MB_YESNO, IDNO) = IDYES then
+      begin
+        DelTree(ExpandConstant('{userappdata}') + '\' + AppDataDir, True, True, True);
+        DelTree(ExpandConstant('{localappdata}') + '\' + AppDataDir, True, True, True);
+      end;
+  end;
+end;
