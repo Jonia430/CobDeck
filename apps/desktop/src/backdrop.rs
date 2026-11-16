@@ -1,0 +1,215 @@
+//! The translucent-window backdrop, chosen per operating system.
+//!
+//! A theme only declares `[material]`: how the frost is painted is a platform
+//! decision, exactly like a UI toolkit that switches between DWM Mica/acrylic
+//! and older APIs depending on the Windows build.
+//!
+//! - Windows 11 22H2+ (build 22621+): the DWM system backdrop
+//!   (`DWMWA_SYSTEMBACKDROP_TYPE`), the call WinUI and Tauri make. The GPU
+//!   composites it and the window keeps the opaque flip path.
+//! - Windows 10 1809+ (build 17763+): the legacy accent policy GPUI
+//!   implements (`ACCENT_ENABLE_ACRYLICBLURBEHIND`), the only option there.
+//! - macOS: GPUI's `NSVisualEffectView` vibrancy.
+//! - Anything else: the window stays opaque.
+//!
+//! [`apply`] reports whether the window is translucent afterwards, so the
+//! chrome can fall back to opaque planes when the platform says no.
+
+use gpui::Window;
+
+/// Which implementation the current platform ends up using. Kept for logging
+/// and for the settings page; the painting code only cares about [`apply`].
+///
+/// One variant is never constructed on another platform (vibrancy on Windows,
+/// the accent policy on macOS), so dead-code analysis is off for this enum.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Backdrop {
+    /// Windows 11 22H2+: DWM system backdrop.
+    SystemBackdrop,
+    /// Windows 10 1809+: legacy accent policy.
+    LegacyAccent,
+    /// macOS: `NSVisualEffectView`.
+    Vibrancy,
+    /// No translucent backdrop.
+    Solid,
+}
+
+/// Turn the translucent backdrop on or off. Returns whether the window is
+/// translucent afterwards; a `false` result means the chrome must paint
+/// opaque planes. The path actually taken is logged once per change.
+pub(crate) fn apply(window: &Window, on: bool) -> bool {
+    platform_apply(window, on)
+}
+
+/// The backend this platform uses.
+pub(crate) fn backend() -> Backdrop {
+    #[cfg(target_os = "windows")]
+    {
+        // `DWMWA_SYSTEMBACKDROP_TYPE` is Windows 11 22H2 (22621); Windows 11
+        // 21H2 is build 22000 and rejects it.
+        if windows::build() >= 22_621 {
+            Backdrop::SystemBackdrop
+        } else if windows::build() >= 17_763 {
+            Backdrop::LegacyAccent
+        } else {
+            Backdrop::Solid
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Backdrop::Vibrancy
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Backdrop::Solid
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn platform_apply(window: &Window, on: bool) -> bool {
+    if !on {
+        // Clear whichever path was used; the opaque appearance also disables
+        // the legacy accent policy.
+        if windows::build() >= 22_621 {
+            windows::system_backdrop(window, false);
+        }
+        window.set_background_appearance(gpui::WindowBackgroundAppearance::Opaque);
+        log::info!("backdrop: solid");
+        return false;
+    }
+    match backend() {
+        Backdrop::SystemBackdrop => {
+            if windows::system_backdrop(window, true) {
+                log::info!("backdrop: DWM system backdrop on");
+                return true;
+            }
+            // A DWM call can still be rejected (remote session, composition
+            // disabled); the accent policy below is the safe fallback.
+            log::warn!("backdrop: DWM rejected the system backdrop; using the accent policy");
+            window.set_background_appearance(gpui::WindowBackgroundAppearance::Blurred);
+            true
+        }
+        Backdrop::LegacyAccent => {
+            window.set_background_appearance(gpui::WindowBackgroundAppearance::Blurred);
+            log::info!("backdrop: legacy accent policy on");
+            true
+        }
+        _ => {
+            log::info!("backdrop: solid");
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn platform_apply(window: &Window, on: bool) -> bool {
+    window.set_background_appearance(if on {
+        gpui::WindowBackgroundAppearance::Blurred
+    } else {
+        gpui::WindowBackgroundAppearance::Opaque
+    });
+    log::info!("backdrop: vibrancy {}", if on { "on" } else { "solid" });
+    on
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn platform_apply(_window: &Window, on: bool) -> bool {
+    if on {
+        log::info!("backdrop: this platform has no backdrop; the window stays solid");
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+mod windows {
+    use std::ffi::c_void;
+
+    use gpui::Window;
+    use raw_window_handle::RawWindowHandle;
+    use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
+    use windows_sys::Win32::Foundation::{HWND, NTSTATUS};
+    use windows_sys::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
+    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+    use windows_sys::Win32::UI::Controls::MARGINS;
+
+    /// Dark window frame (titlebar border, caption text); we draw our own
+    /// titlebar, but DWM still paints the 1px outer border.
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    /// `DWMWA_SYSTEMBACKDROP_TYPE`, Windows 11 22H2+.
+    const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+    const DWMSBT_NONE: i32 = 1;
+    /// Acrylic; `DWMSBT_MAINWINDOW` (2) is Mica, which samples the wallpaper
+    /// only and disappears on an occluded window.
+    const DWMSBT_TRANSIENTWINDOW: i32 = 3;
+
+    /// The Windows build number, or `0` when it cannot be read. Read once;
+    /// the value cannot change while the process runs.
+    pub(super) fn build() -> u32 {
+        static BUILD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *BUILD.get_or_init(|| {
+            let mut info: OSVERSIONINFOW = unsafe { std::mem::zeroed() };
+            info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+            let status: NTSTATUS = unsafe { RtlGetVersion(&mut info) };
+            if status == 0 { info.dwBuildNumber } else { 0 }
+        })
+    }
+
+    fn hwnd(window: &Window) -> Option<HWND> {
+        // `Window` has an inherent `window_handle()` that returns GPUI's own
+        // handle type, so the raw-window-handle trait has to be named here.
+        let handle = raw_window_handle::HasWindowHandle::window_handle(window).ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as HWND),
+            _ => None,
+        }
+    }
+
+    fn set_attribute(hwnd: HWND, attribute: u32, value: i32) -> bool {
+        let result = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute,
+                &value as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            )
+        };
+        result >= 0
+    }
+
+    /// Apply the DWM system backdrop. Returns `false` when the OS rejects the
+    /// call, in which case the caller falls back to the accent policy.
+    pub(super) fn system_backdrop(window: &Window, on: bool) -> bool {
+        let Some(hwnd) = hwnd(window) else {
+            return false;
+        };
+        let backdrop = if on {
+            DWMSBT_TRANSIENTWINDOW
+        } else {
+            DWMSBT_NONE
+        };
+        if !set_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, backdrop) {
+            return false;
+        }
+        // The backdrop only covers the frame unless the client area is treated
+        // as part of it; a negative margin means "the whole window".
+        let margins = if on {
+            MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            }
+        } else {
+            MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 0,
+                cyBottomHeight: 0,
+            }
+        };
+        unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
+        set_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
+        true
+    }
+}
