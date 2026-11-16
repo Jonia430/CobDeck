@@ -1890,6 +1890,11 @@ pub struct CobDeckApp {
     /// compares it with `glass_active()` so the DWM/NSWindow call only runs
     /// when the state actually changes.
     window_material_applied: bool,
+    /// Whether the platform actually made the window translucent. The
+    /// backdrop is chosen per OS (DWM system backdrop on Windows 11 22H2+, the
+    /// legacy accent policy on Windows 10, vibrancy on macOS), so chrome must
+    /// paint opaque planes when the platform says no.
+    backdrop_active: bool,
     /// The terminal font family in effect: the theme's `font_family` when the
     /// text system has it, otherwise the bundled Nerd Font.
     terminal_font: SharedString,
@@ -2377,6 +2382,7 @@ impl CobDeckApp {
             settings,
             theme: theme_snapshot,
             window_material_applied: false,
+            backdrop_active: false,
             terminal_font,
             theme_font_missing,
             settings_path,
@@ -2651,7 +2657,7 @@ impl CobDeckApp {
         self.settings.window_material
             && self.theme.material().is_some()
             && !crate::gpu::is_software()
-            && cfg!(any(target_os = "windows", target_os = "macos"))
+            && self.backdrop_active
     }
 
     /// Chrome background: the theme colour, made translucent while the window
@@ -2736,18 +2742,20 @@ impl CobDeckApp {
         self.pane_well_bg()
     }
 
-    /// Push the window blur state to the platform only when it changed:
-    /// `render` runs every frame and the DWM/NSWindow call is not free.
+    /// Push the backdrop state to the platform only when it changed: `render`
+    /// runs every frame and the DWM/NSWindow call is not free.
+    ///
+    /// `wanted` is what the theme and the user asked for; the platform picks
+    /// how to deliver it (see [`crate::backdrop`]). `backdrop_active` records
+    /// what it actually did, and that is what chrome painting reads.
     fn sync_window_material(&mut self, window: &Window) {
-        let wanted = self.glass_active();
+        let wanted = self.settings.window_material
+            && self.theme.material().is_some()
+            && !crate::gpu::is_software();
         if self.window_material_applied == wanted {
             return;
         }
-        window.set_background_appearance(if wanted {
-            gpui::WindowBackgroundAppearance::Blurred
-        } else {
-            gpui::WindowBackgroundAppearance::Opaque
-        });
+        self.backdrop_active = crate::backdrop::apply(window, wanted);
         self.window_material_applied = wanted;
     }
 }

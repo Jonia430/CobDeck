@@ -27,7 +27,7 @@ powershell -ExecutionPolicy Bypass -File ./scripts/perf-fixture.ps1
 powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1 -Phases preview,bigfile
 ```
 
-日志位置：`%LOCALAPPDATA%\cobdeck\cobdeck.log`。关注两类行：
+日志位置：状态目录里的 `cobdeck.log`——仓库构建是 `target\debug\.cobdeck\cobdeck.log`，程序目录不可写时是 `%LOCALAPPDATA%\cobdeck\cobdeck.log`。关注两类行：
 
 - `frame budget: render avg … P95 … ; frame interval avg … ; ui cpu avg … P95 …`
   空闲时不应每 300 帧刷一次（说明有东西在持续重绘）；`ui cpu` 才是含 layout/paint 的真实成本。

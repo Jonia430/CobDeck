@@ -30,7 +30,7 @@
    - 把 `libktmw32.a` 复制进 Rust GNU sysroot（GPUI 依赖的 `windows` crate 需要它）；
    - 调用 `cargo build -p cobdeck`。
 
-   运行日志默认写到 `%LOCALAPPDATA%\cobdeck\cobdeck.log`。
+   运行日志写在状态目录里：仓库构建是 `target\debug\.cobdeck\cobdeck.log`；程序目录不可写时（例如装在 `Program Files`）退回 `%LOCALAPPDATA%\cobdeck\cobdeck.log`。
 
    **改代码后快速看效果**：用 `dev.ps1`，它复用同一套环境，直接 `cargo run`（只重编改动过的 crate，不会整包重来）：
    ```powershell
@@ -138,8 +138,9 @@ cargo test --workspace
 - 每次重新构建 release 后，**第一次启动**可能被 Windows Defender 实时扫描拖住几分钟
   （`Start-Process` 在进程创建前等待扫描）；不是应用卡死，等它完成后后续启动正常。
 
-设置 `COBDECK_STATE_DIR` 也会把 `cobdeck.log` / `panic.log` 放进该目录（默认在
-`%LOCALAPPDATA%\cobdeck\`），这是自动化运行与便携部署的入口。
+设置 `COBDECK_STATE_DIR` 会把 `state.json`、`themes/`、`cobdeck.log` / `panic.log` 全部放进该目录。
+默认状态目录是 exe 旁的 `.cobdeck\`（仓库里跑就是 `target\debug\.cobdeck\`）；程序目录不可写时退回
+`%APPDATA%\cobdeck\`（配置）与 `%LOCALAPPDATA%\cobdeck\`（日志）。这是自动化运行与便携部署的入口。
 
 发布构建：
 

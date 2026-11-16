@@ -294,7 +294,7 @@
 - [ ] 只用系统默认组件（不装 Git、不装 PowerShell 7、不装额外字体）启动，记录哪些功能降级；
 - [ ] 100% / 125% / 150% 缩放和 1080p / 4K 下首屏不超出屏幕；
 - [ ] 至少一台无 3D 加速或使用 WARP 的 VM 尝试启动，确认失败信息可读；
-- [ ] 失败时记录 Windows 版本、显卡/VM 类型、`%LOCALAPPDATA%\cobdeck\cobdeck.log`，结论回写到 `docs/LIMITATIONS.md`。
+- [ ] 失败时记录 Windows 版本、显卡/VM 类型、日志（`<安装目录>\.cobdeck\cobdeck.log`；安装目录不可写时 `%LOCALAPPDATA%\cobdeck\cobdeck.log`），结论回写到 `docs/LIMITATIONS.md`。
 
 > 当前状态：release 已改为 `debug-assertions=false`，GPUI 的 HLSL 在构建时嵌入 exe；`scripts/build.ps1 -Release -Package` 会生成单文件便携包并检查导入表。兼容性验收仍需在干净 VM 上实际跑一遍；exe 默认未签名，SmartScreen 可能提示。
 
@@ -308,7 +308,7 @@
 - [ ] 一键依赖检查：Windows 10 22H2+ / Windows 11 x64；检测系统 DirectX 11、DirectWrite、ICU、`d3dcompiler_47.dll`，缺失时给出明确提示并中止；**当前构建没有 VC++/.NET/WebView2/MinGW 运行库依赖，不需要额外 redistributable**；
 - [ ] 可选依赖：检测 `git.exe`（本地 Git 面板需要，未安装时安装包只提示、不静默捆绑）；SSH 使用内置 russh，不需要 OpenSSH 客户端；Nerd Font 已嵌入 exe；
 - [ ] 快捷方式与系统集成：开始菜单、桌面快捷方式、卸载入口、`App Paths`、应用图标、版本号；安装/卸载时关闭正在运行的 CobDeck；
-- [ ] 升级与卸载：同一 `AppId` 支持覆盖升级；默认保留 `%APPDATA%\cobdeck` 配置，卸载时提供“删除配置/缓存”可选勾选；
+- [ ] 升级与卸载：同一 `AppId` 支持覆盖升级；默认保留 `<安装目录>\.cobdeck`（state 目录就在 exe 旁）与 `%APPDATA%\cobdeck` 配置，卸载时提供“删除配置/缓存”可选勾选；
 - [ ] 签名：先签 `cobdeck.exe`，再签安装包；自签名只用于开发，正式分发用 CA 证书；记录 SmartScreen 仍可能提示；
 - [ ] 文档与许可证：安装包内附 `LICENSE`、字体第三方许可证，README 增加安装/卸载说明；
 - [ ] 验收：在干净 Windows 10 22H2 和 Windows 11 x64 VM 上执行安装 → 首次启动到主窗口 → 打开本地 shell → 卸载；与「兼容性测试」待办共用测试记录。

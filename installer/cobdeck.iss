@@ -158,21 +158,27 @@ begin
       MsgBox(ExpandConstant('{cm:GitMissing}'), mbInformation, MB_OK);
 end;
 
-// Uninstalling keeps %APPDATA%\cobdeck (settings, workspaces, SSH sessions) and
-// %LOCALAPPDATA%\cobdeck (logs) unless the user explicitly asks for deletion.
+// Uninstalling keeps the state directory beside the executable and
+// %APPDATA%\cobdeck (settings, workspaces, SSH sessions) / %LOCALAPPDATA%\cobdeck
+// (logs) unless the user explicitly asks for deletion.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
+  PortableDir: String;
   DataDirs: String;
 begin
   if CurUninstallStep = usPostUninstall then
   begin
-    DataDirs := ExpandConstant('{userappdata}') + '\' + AppDataDir + #13#10 +
+    PortableDir := ExpandConstant('{app}') + '\.cobdeck';
+    DataDirs := PortableDir + #13#10 +
+                ExpandConstant('{userappdata}') + '\' + AppDataDir + #13#10 +
                 ExpandConstant('{localappdata}') + '\' + AppDataDir;
-    if (DirExists(ExpandConstant('{userappdata}') + '\' + AppDataDir)) or
-       (DirExists(ExpandConstant('{localappdata}') + '\' + AppDataDir)) then
+    if DirExists(PortableDir) or
+       DirExists(ExpandConstant('{userappdata}') + '\' + AppDataDir) or
+       DirExists(ExpandConstant('{localappdata}') + '\' + AppDataDir) then
       if SuppressibleMsgBox(FmtMessage(ExpandConstant('{cm:DeleteConfig}'), [DataDirs]),
            mbConfirmation, MB_YESNO, IDNO) = IDYES then
       begin
+        DelTree(PortableDir, True, True, True);
         DelTree(ExpandConstant('{userappdata}') + '\' + AppDataDir, True, True, True);
         DelTree(ExpandConstant('{localappdata}') + '\' + AppDataDir, True, True, True);
       end;

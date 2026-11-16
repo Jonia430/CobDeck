@@ -292,7 +292,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 ## 6. 设置与交互
 
 - **Settings → General → 主题**：一个扁平列表，列出 `themes/*.toml` 里的全部主题，卡片显示名称、明暗、主要 swatch；当前主题打勾。下拉本身只有主题行，右侧的文件夹按钮用于打开主题目录。
-- **毛玻璃窗口**开关：默认开，对声明了 `[material]` 的主题生效（全部示例主题都声明；省略该段的主题保持实心）；关闭后所有主题强制实心（性能/可读性逃生口，尤其 Win10）。窗口外观由 `render` 里的 `sync_window_material` 按状态推送，切换不需要重启。
+- **毛玻璃窗口**开关：默认开，对声明了 `[material]` 的主题生效（全部示例主题都声明；省略该段的主题保持实心）；关闭后所有主题强制实心（性能/可读性逃生口，尤其 Win10）。窗口外观由 `render` 里的 `sync_window_material` 按状态推送，具体实现由 `backdrop.rs` 按系统选择（Win11 DWM system backdrop / Win10 legacy accent / macOS vibrancy），切换不需要重启。
 - **毛玻璃终端**开关：默认关，只在 **毛玻璃窗口** 生效时有效；毛玻璃窗口关闭时该行置灰、不可点击。终端 pane 的 well 与文件编辑器面板都用 `editor_bg` + `max(window_alpha, Material::MIN_PANE_ALPHA)` 画同一层内容平面；终端默认背景格透明，显式 SGR 背景与全屏 TUI 底色保持不透明；全屏编辑器覆盖实时内容、GPUI 无法模糊应用内背景，因此保持不透明。
 - 设置页只保留一个入口：
   - **Open themes folder**：主题下拉右侧的文件夹图标按钮，用系统文件管理器打开 `<state dir>/themes/`（无目录则先创建）。首次启动会把 12 个示例 `.toml` 写进去，所以打开后可以直接复制、修改或删除任何主题文件。Windows 上在独立 OLE 线程里调用 `ShellExecuteExW`，绝不在 GPUI UI 线程同步调用——该调用会抽取调用线程的消息队列，在 UI 线程上会重入事件循环并撞上 “RefCell already borrowed” 崩溃（2026-11-09 修复）。
@@ -319,7 +319,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
   - 2026-11-07 进度：crate 已建并加入 workspace，`Theme` / `Scheme` / `ThemeSpec` / `UiPalette` / `CATALOG` / 派生规则已迁入，单测随迁通过；`ThemeDoc` / `ThemeId` / `ThemeData` / `load_dir` / `load_all` / `builtins` 已实现，`toml` 已接入。`ThemeSnapshot` 留待 P2。`UiPalette.overlay` 改为 RGB `u32`，由渲染层加 alpha，避免 crate 依赖 `gpui`。
 - [x] **P1-2** 把 [theme.rs](../apps/desktop/src/theme.rs) 的 `ThemeSpec`、`palette()` 派生、`mix`、light/dark 规则搬进 `cob-theme`（`resolve.rs` / `derive.rs`），带原样单测。2026-11-07 完成（派生入口为 `derive_palette(PaletteInputs)`，TOML 与内置目录共用同一函数）；`theme.rs` 只保留进程级 `ActiveTheme`、GPUI `Rgba` 转换与访问器。
 - [x] **P1-3** 12 个示例主题写成 `crates/cob-theme/themes/*.toml`，以 `include_str!` 编译进二进制，首次启动由 `ensure_examples()` 写入 `themes/`。2026-11-11 起 `Theme` 枚举、`CATALOG`、`spec()`、`builtin_data()` 删除；示例 TOML 与普通文件走同一条加载路径，`example_themes()` 只用于校验示例与测试。
-- [x] **P1-4** 目录加载：`<config>/cobdeck/themes/*.toml`，`load_dir() -> LoadedThemes { themes, errors, warnings }`；跳过非 `.toml`、隐藏文件；单文件失败不影响其他；支持 `extends`（同目录主题文件）与循环检测。2026-11-07 完成。
+- [x] **P1-4** 目录加载：`<state>/themes/*.toml`（state 目录默认是 exe 旁的 `.cobdeck`，见 §11.1），`load_dir() -> LoadedThemes { themes, errors, warnings }`；跳过非 `.toml`、隐藏文件；单文件失败不影响其他；支持 `extends`（同目录主题文件）与循环检测。2026-11-07 完成。
 - [x] **P1-5** `theme.rs` 变薄适配层：`set_theme_id(ThemeId)` 是应用入口，`configure()` 负责播种示例、加载目录并按“默认主题优先 + 名称”排序；目录为空时补回示例。旧的 `spec()` / `CATALOG` 已删除。
 - [x] **P1-6** `cob-config`：`AppSettings.theme: ThemeId`，serde 兼容旧 key，未知 key 保留；2026-11-07 完成：`ThemeId` 自带 serde（`hive-deck` / `hive` 映射到默认主题，`file:<stem>` 剥前缀），未知 key 原样保留。
 - [x] **P1-7** 设置页：主题列表（2026-11-11 起不再分内置/用户）、Open themes folder、错误 banner。**Open themes folder** 移到主题列表底部，通过 `platform::open_directory` 打开并自动创建目录；banner 显示错误/告警计数，**Details** 展开逐条“路径: 原因”列表，**Copy** 复制全部诊断。**Reload themes** 按产品决定移除（打开设置页或展开主题列表已自动重扫）。
@@ -418,9 +418,11 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] 内置示例 **Dusk**（`crates/cob-theme/themes/dusk.toml`，`window_alpha = 0.68`）：首次启动会把示例写进主题目录，Settings → Theme → Dusk 就能验证开关。同日补：其余 11 个示例主题也都声明了 `[material]`（深色 0.74–0.80、浅色 0.86–0.88），单测 `every_example_theme_supports_the_frosted_window` 防止再次漏掉。
 - [x] `AppSettings.window_material`（默认开）+ Settings → General 主题区的 **毛玻璃窗口** 开关；关闭后所有主题强制实心。
 - [x] Windows 走 GPUI 的 `WindowBackgroundAppearance::Blurred`（内部 `ACCENT_ENABLE_ACRYLICBLURBEHIND`），macOS 走 `NSVisualEffectView`；窗口外观只在 `render` 的 `sync_window_material` 里按状态推送，切换不重启。
+  - 2026-11-16 改：实现从 GPUI 挪到 `apps/desktop/src/backdrop.rs`，按系统自适应——**Win11 22H2+（build ≥ 22621）**用 DWM system backdrop（`DWMWA_SYSTEMBACKDROP_TYPE` + 沉浸式深色 + `DwmExtendFrameIntoClientArea(-1)`，WinUI/Tauri 同款），**Win10 1809+**用 legacy accent policy（GPUI 原实现），DWM 调用被拒时自动退回 legacy；`backdrop_active` 记录实际生效结果，没生效时 chrome 画实心。主题里 `[material]` 只表达意图，不再需要为某个 Windows 版本单独做主题。
 - [x] 只有 chrome（titlebar / sidebar / dock / rail / statusbar / 工作区 tab 条）默认半透明；终端默认保持不透明，**毛玻璃终端** 开启时 pane well 与文件编辑器面板以内容平面色透出背景（终端显式背景格仍不透明，全屏编辑器保持不透明）。根视图在材质启用时透明，材质关闭时仍是不透明 `bg`。区域之间的 **1px 分隔缝**用 `splitter_bg()`（= 内容平面色）填满，并画得比布局列宽 1px（编辑器/dock 缝两侧各 1px，侧栏缝只向右 1px）：分数缩放下 1px 元素后面会留 1 设备像素的裂缝，溢出层把裂缝盖住；分隔线本身不常驻绘制（只在悬停时出现 accent 线），所以静止时看不到一条"线"。
 - [x] 真实窗口验证（2026-11-09，120 DPI，Win11）：开 `window_alpha = 0.72` 时侧栏/dock 能透出桌面，关掉开关后恢复实心；截图 `target/glass-window.png` / `target/glass-off.png`（仅本地）。
-- [ ] Win10 自动关闭：`ACCENT_ENABLE_ACRYLICBLURBEHIND` 在 1803–21H2 掉帧明显，目前靠用户关开关，尚未按 build 号自动关。
+  - 2026-11-16 复验（Win11 25H2，Intel UHD）：日志 `cobdeck::backdrop: SystemBackdrop on`；同一窗口关掉 **毛玻璃窗口** 前后截图，侧栏平均亮度 (40,48,59) → (19,22,28)，放大可见壁纸被模糊成连续色块，确认 DWM system backdrop 生效而非半透明空窗。
+- [ ] Win10 掉帧：legacy accent policy 在 1803–21H2 掉帧明显，目前靠用户关 **毛玻璃窗口** 开关；仍没有按 build 号自动关闭（只做到"Win11 用更便宜的系统 backdrop"）。
 - [ ] 应用内浮层的 backdrop blur：GPUI 只能模糊窗口后面的桌面，命令面板仍是 95% 面板 + 顶部高光（`ui/material.rs`）。`design/glide/glass.html` 里“面板后面内容虚化”是 Chromium 能力，不是应用行为。
 
 ### P10 内容区材质（2026-11-10）
@@ -477,7 +479,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 ### 11.1 目录与生效
 
-1. 主题文件放在 state 目录下的 `themes/`：默认 `%APPDATA%\cobdeck\themes\`；设置了 `COBDECK_STATE_DIR`（便携运行）或 AppData 不可写时，就是 exe 旁的 `.cobdeck\themes\`。主题下拉右侧的文件夹按钮（**Open themes folder**）会创建并打开这个实际目录，里面已有 12 个示例 `.toml`。
+1. 主题文件放在 state 目录下的 `themes/`：默认是 **exe 旁的 `.cobdeck\themes\`**（仓库里跑就是 `target\debug\.cobdeck\themes\`），设置项、工作区、SSH 会话也都在这个目录里；程序目录不可写（例如装在 `Program Files`）时才退回 `%APPDATA%\cobdeck\themes\`，设置了 `COBDECK_STATE_DIR` 则用它。第一次切到 exe 旁的目录时，会把已有的 `%APPDATA%\cobdeck` 数据导入一次。主题下拉右侧的文件夹按钮（**Open themes folder**）会创建并打开这个实际目录，里面已有 12 个示例 `.toml`。
 2. 放一个 `my-theme.toml`，文件名（不含扩展名）就是主题 id：`my-theme`。示例文件与自定义文件没有区别，可以直接改、直接删。
 3. 打开设置页即可在主题列表里看到新主题；选择后立即生效。设置页已经打开时，直接展开主题列表也会重扫，不需要额外按钮。
 4. 改了文件后重新打开设置页或主题列表会自动重扫（名称/mtime/长度或目录 mtime 变化时）。文件监测（watch）不在本期范围。

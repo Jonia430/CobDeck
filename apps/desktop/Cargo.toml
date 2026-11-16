@@ -61,7 +61,16 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Shell",
     # SPI_GETCLIENTAREAANIMATION: the OS reduced-motion switch.
     "Win32_UI_WindowsAndMessaging",
+    # The window backdrop: DWM system backdrop on Windows 11 22H2+, and
+    # RtlGetVersion for the build number that decides which path to take.
+    "Win32_Graphics_Dwm",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Controls",
+    "Wdk_System_SystemServices",
 ] }
+# `gpui::Window` hands out its native handle through this trait, so the DWM
+# backdrop can be applied without patching GPUI.
+raw-window-handle = "0.6"
 
 # GPUI gates its windowing/render backends behind per-platform features. The
 # Windows entry above intentionally enables only the manifest; Linux needs the

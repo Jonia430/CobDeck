@@ -8,12 +8,18 @@ use std::path::{Path, PathBuf};
 
 use cob_brand::{LEGACY_SLUG, SLUG, STATE_DIR_ENV};
 
-/// Resolve `state.json`, preferring the per-user config directory and falling
-/// back to a portable directory beside the executable or in the cwd.
+/// Resolve `state.json`, preferring a portable `.cobdeck` beside the
+/// executable and falling back to the per-user config directory.
 ///
-/// Every candidate first gets the pre-rename directory copied into it, so an
-/// upgrade keeps workspaces, saved sessions and settings instead of silently
-/// starting from scratch.
+/// The portable directory wins whenever it is writable, so a repository build
+/// and a portable copy keep settings, workspaces, SSH sessions and themes in
+/// one place next to the binary. Only a directory that cannot be written (an
+/// install under `Program Files`, a read-only share) falls back to
+/// `%APPDATA%\cobdeck`.
+///
+/// A per-user installation that predates the portable layout is imported once,
+/// so switching a machine to "everything beside the exe" keeps its workspaces
+/// instead of starting from scratch.
 pub(crate) fn state_path() -> PathBuf {
     // An explicit `COBDECK_STATE_DIR` wins: portable installs and automated
     // smoke/benchmark runs keep every file the app writes in one isolated
@@ -28,29 +34,57 @@ pub(crate) fn state_path() -> PathBuf {
             dir.display()
         );
     }
-    if let Some(config) = dirs::config_dir() {
-        if let Some(path) = state_path_under(&config, SLUG, LEGACY_SLUG) {
-            return path;
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(PathBuf::from));
+    let config = dirs::config_dir();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    resolve_state_path(exe_dir.as_deref(), config.as_deref(), &cwd)
+}
+
+/// The candidate order [`state_path`] uses, with every input passed in so the
+/// resolution can be tested without touching a real executable directory or
+/// the signed-in user's profile.
+fn resolve_state_path(exe_dir: Option<&Path>, config: Option<&Path>, cwd: &Path) -> PathBuf {
+    let portable_name = format!(".{SLUG}");
+    let legacy_name = format!(".{LEGACY_SLUG}");
+    if let Some(exe_dir) = exe_dir {
+        let dir = exe_dir.join(&portable_name);
+        if writable_dir(&dir) {
+            // Import a per-user installation once. Files already beside the
+            // executable always win, so a second start never rewrites them.
+            if let Some(config) = config {
+                migrate_legacy_state(&config.join(SLUG), &dir);
+                migrate_legacy_state(&config.join(LEGACY_SLUG), &dir);
+            }
+            migrate_legacy_state(&exe_dir.join(&legacy_name), &dir);
+            return state(&dir);
         }
     }
-    let current = format!(".{SLUG}");
-    let legacy = format!(".{LEGACY_SLUG}");
-    if let Some(exe_dir) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(PathBuf::from))
-        && let Some(path) = state_path_under(&exe_dir, &current, &legacy)
+    if let Some(config) = config
+        && let Some(path) = state_path_under(config, SLUG, LEGACY_SLUG)
     {
         return path;
     }
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    state_path_under(&cwd, &current, &legacy).unwrap_or_else(|| state(&cwd.join(current)))
+    state_path_under(cwd, &portable_name, &legacy_name)
+        .unwrap_or_else(|| state(&cwd.join(portable_name)))
 }
 
-/// First writable location for a runtime file (log, panic log). Logs
-/// deliberately stay in the per-user *local* data directory rather than the
-/// roaming config directory that holds `state.json`: they are noisy,
-/// per-machine and must never be synced. `COBDECK_STATE_DIR` still wins so a
-/// portable or automated run keeps everything in one directory.
+/// `<exe dir>/.cobdeck` when it can be written to.
+fn portable_state_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.join(cob_brand::HIDDEN_DIR);
+    writable_dir(&dir).then_some(dir)
+}
+
+/// First writable location for a runtime file (log, panic log).
+///
+/// Logs follow the portable state directory when the executable can write
+/// beside itself, so one launch writes everything to one folder. An install
+/// that cannot write next to its binary keeps them in the per-user *local*
+/// data directory instead, which is per-machine and never synced.
+/// `COBDECK_STATE_DIR` still wins so a portable or automated run keeps
+/// everything in one directory.
 pub(crate) fn runtime_file(name: &str) -> Option<PathBuf> {
     if let Some(dir) = state_dir_override()
         && std::fs::create_dir_all(&dir).is_ok()
@@ -58,13 +92,11 @@ pub(crate) fn runtime_file(name: &str) -> Option<PathBuf> {
         return Some(dir.join(name));
     }
     let mut candidates = Vec::new();
+    if let Some(dir) = portable_state_dir() {
+        candidates.push(dir.join(name));
+    }
     if let Some(dir) = dirs::data_local_dir() {
         candidates.push(dir.join(SLUG).join(name));
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.join(cob_brand::HIDDEN_DIR).join(name));
     }
     if let Ok(dir) = std::env::current_dir() {
         candidates.push(dir.join(cob_brand::HIDDEN_DIR).join(name));
@@ -101,8 +133,10 @@ pub(crate) fn state_path_under(base: &Path, name: &str, legacy: &str) -> Option<
     Some(state(&dir))
 }
 
-/// Copy a pre-rename state directory once. Existing files in the new
-/// directory always win, so a partially migrated or newer install is kept.
+/// Copy a state directory into a new location once. Used for the pre-rename
+/// `hive-deck` directory and for importing a per-user installation into the
+/// portable one. Existing files in the target always win, so a partially
+/// migrated or newer install is kept.
 pub(crate) fn migrate_legacy_state(legacy: &Path, current: &Path) {
     if state(current).exists() || !legacy.is_dir() {
         return;
@@ -469,6 +503,82 @@ mod tests {
 
         assert_eq!(path, root.join(SLUG).join("state.json"));
         assert_eq!(std::fs::read(&path).unwrap(), b"state");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The portable directory is the default: a build run from `target/debug`
+    /// keeps everything in `target/debug/.cobdeck`, not in the user profile.
+    #[test]
+    fn the_executable_directory_wins_over_the_config_directory() {
+        let root = std::env::temp_dir().join(format!("cobdeck-portable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe_dir = root.join("app");
+        let config = root.join("config");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(config.join(SLUG)).unwrap();
+        std::fs::write(config.join(SLUG).join("settings.json"), b"per-user").unwrap();
+
+        let path = resolve_state_path(Some(&exe_dir), Some(&config), &root);
+
+        let portable = exe_dir.join(format!(".{SLUG}"));
+        assert_eq!(path, portable.join("state.json"));
+        // The per-user installation is imported once.
+        assert_eq!(
+            std::fs::read(portable.join("settings.json")).unwrap(),
+            b"per-user"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An install that cannot write beside its binary (Program Files, a
+    /// read-only share) keeps using the per-user config directory.
+    #[test]
+    fn a_blocked_portable_directory_falls_back_to_the_config_directory() {
+        let root =
+            std::env::temp_dir().join(format!("cobdeck-portable-blocked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe_dir = root.join("app");
+        let config = root.join("config");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(config.join(SLUG)).unwrap();
+        // A plain file where the state directory would go makes the probe fail.
+        std::fs::write(exe_dir.join(format!(".{SLUG}")), b"not a directory").unwrap();
+
+        let path = resolve_state_path(Some(&exe_dir), Some(&config), &root);
+
+        assert_eq!(path, config.join(SLUG).join("state.json"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The import never rewrites a state directory that is already in use.
+    #[test]
+    fn an_existing_portable_state_is_not_replaced_by_the_import() {
+        let root =
+            std::env::temp_dir().join(format!("cobdeck-portable-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe_dir = root.join("app");
+        let config = root.join("config");
+        std::fs::create_dir_all(exe_dir.join(format!(".{SLUG}"))).unwrap();
+        std::fs::create_dir_all(config.join(SLUG)).unwrap();
+        std::fs::write(
+            exe_dir.join(format!(".{SLUG}")).join("state.json"),
+            b"local",
+        )
+        .unwrap();
+        std::fs::write(config.join(SLUG).join("state.json"), b"per-user").unwrap();
+        std::fs::write(config.join(SLUG).join("settings.json"), b"per-user").unwrap();
+
+        let path = resolve_state_path(Some(&exe_dir), Some(&config), &root);
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"local");
+        // `migrate_legacy_state` skips the whole import once the target has a
+        // state file, so nothing else is copied either.
+        assert!(
+            !exe_dir
+                .join(format!(".{SLUG}"))
+                .join("settings.json")
+                .exists()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

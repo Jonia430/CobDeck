@@ -97,9 +97,11 @@ Optional integrations:
   - Git panel: git.exe on PATH
   - SSH: remote hosts only; SSH itself is built into CobDeck
 
-Settings, workspaces and SSH sessions are stored under %APPDATA%\cobdeck.
-Logs and crash reports are stored under %LOCALAPPDATA%\cobdeck. If AppData is
-not writable, CobDeck falls back to a .cobdeck folder beside the exe.
+Settings, workspaces, SSH sessions, themes and logs are stored in the .cobdeck
+folder beside the exe, so this package is portable: copy the whole folder and
+the data travels with it. Only when that folder is not writable (for example an
+install under Program Files) does CobDeck fall back to %APPDATA%\cobdeck for
+settings and %LOCALAPPDATA%\cobdeck for logs.
 
 The executable is unsigned. Windows SmartScreen may show a warning for a
 newly downloaded copy; use "More info -> Run anyway" or distribute a signed
