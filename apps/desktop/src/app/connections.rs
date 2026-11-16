@@ -506,7 +506,13 @@ impl CobDeckApp {
                 kit::row(
                     div().id(SharedString::from(format!("workspace-recent-{index}"))),
                     &self.theme,
-                    kit::RowProps::list(),
+                    kit::RowProps {
+                        // A recent entry is two lines (name above, full path
+                        // below). The default single-line row height clipped
+                        // the second line, so the dialog looked cut off.
+                        height: 40.0,
+                        ..kit::RowProps::list()
+                    },
                 )
                 .rounded(px(self.theme.metrics().radius_md))
                 .gap_2()
