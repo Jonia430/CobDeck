@@ -15,27 +15,38 @@ impl CobDeckApp {
             .and_then(|pane_id| self.panes.get(pane_id))
     }
 
-    /// Repaint the shell when a pane's session metadata changes.
+    /// Keep the root shell in sync with a terminal view.
     ///
     /// `SessionEvent::Meta` is drained by the terminal view, which notifies
     /// only itself; the sidebar (agent list, labels, status dots) is painted by
     /// the root view. Without this subscription an agent that starts after the
     /// pane was opened never shows up until some unrelated interaction
     /// repaints the window.
-    pub(super) fn subscribe_terminal_meta(
+    ///
+    /// `TerminalViewEvent::Activated` is a mouse press inside the terminal
+    /// area (not on the header). The view already focused itself; the shell
+    /// still has to make the pane the layout's active one, or the
+    /// FILES/SEARCH/GIT panels keep following the pane the user left.
+    pub(super) fn subscribe_terminal_events(
         &mut self,
+        pane_id: &str,
         view: &Entity<TerminalView>,
         cx: &mut Context<Self>,
     ) {
-        cx.subscribe(view, |_app, _view, _event: &TerminalViewEvent, cx| {
-            cx.notify();
-        })
+        let pane_id = pane_id.to_string();
+        cx.subscribe(
+            view,
+            move |app, _view, event: &TerminalViewEvent, cx| match event {
+                TerminalViewEvent::MetaChanged => cx.notify(),
+                TerminalViewEvent::Activated => app.activate_pane_from_view(&pane_id, cx),
+            },
+        )
         .detach();
     }
 
-    /// Whether keyboard focus currently sits in a terminal pane. A pane can be
-    /// focused without being the layout's active pane (for example after
-    /// clicking its text area), so inspect the focus handles directly.
+    /// Whether keyboard focus currently sits in a terminal pane. A click
+    /// focuses the view before its `Activated` event has updated the layout,
+    /// so the focus handles are the direct answer; the layout is not.
     pub(super) fn terminal_has_focus(&self, window: &Window, cx: &gpui::App) -> bool {
         self.panes
             .values()
@@ -360,14 +371,14 @@ impl CobDeckApp {
         // A software rasterizer cannot show 125 frames per second; slow the
         // publish cadence before the pane produces its first flood.
         handle.set_frame_interval(crate::gpu::frame_interval());
+        let pane_id = self.next_id("p");
         let view =
             cx.new(|cx| TerminalView::new(handle.clone(), history.clone(), search_placeholder, cx));
-        self.subscribe_terminal_meta(&view, cx);
+        self.subscribe_terminal_events(&pane_id, &view, cx);
         let style = self.terminal_style();
         view.update(cx, |view, cx| {
             view.apply_style(style, cx);
         });
-        let pane_id = self.next_id("p");
         self.panes.insert(
             pane_id.clone(),
             PaneRuntime {
@@ -555,35 +566,72 @@ impl CobDeckApp {
         }
     }
 
-    pub(super) fn activate_pane(
-        &mut self,
-        tab_id: &str,
-        pane_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // Focus is cheap, the workspace refresh below is not: the Git refresh
-        // alone used to run several blocking `git` subprocesses (hundreds of
-        // milliseconds on Windows), and the layout write does an fsync.
-        // Clicking the pane that is already active - its header buttons
-        // included - must not pay for either again; only a real pane/tab
-        // switch changes what the FILES/SEARCH/GIT panels show.
-        let switch_started = std::time::Instant::now();
-        let unchanged = self.layout.active_tab.as_deref() == Some(tab_id)
+    /// Whether `pane_id` already is the active pane of `tab_id`.
+    fn pane_is_active(&self, tab_id: &str, pane_id: &str) -> bool {
+        self.layout.active_tab.as_deref() == Some(tab_id)
             && self
                 .layout
                 .tab(tab_id)
                 .and_then(|tab| tab.active_pane.as_deref())
-                == Some(pane_id);
+                == Some(pane_id)
+    }
+
+    /// The pane's tab when a click inside that pane may activate it.
+    ///
+    /// Only the active tab is painted, so a click can never legitimately
+    /// target a pane of another tab; a stale event must not move that tab's
+    /// active pane and refresh the panels for the wrong shell.
+    fn clicked_pane_tab(layout: &Layout, pane_id: &str) -> Option<String> {
+        let tab = layout.pane_tab(pane_id)?;
+        (layout.active_tab.as_deref() == Some(tab.id.as_str())).then(|| tab.id.clone())
+    }
+
+    /// Adopt `pane_id` as the tab's active pane and, on a real switch, refresh
+    /// everything whose content follows the active pane.
+    ///
+    /// `focus` is the window for callers whose surface did not already focus
+    /// the terminal view (the pane header, keyboard pane cycling). A click
+    /// inside the terminal area passes `None` because the view focused itself
+    /// before the `Activated` event reached the shell.
+    ///
+    /// Focus is cheap, the workspace refresh below is not: the Git refresh
+    /// alone used to run several blocking `git` subprocesses (hundreds of
+    /// milliseconds on Windows), and the layout write does an fsync.
+    /// Clicking the pane that is already active - its header buttons
+    /// included - must not pay for either again; only a real pane/tab switch
+    /// changes what the FILES/SEARCH/GIT panels show.
+    fn adopt_active_pane(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        focus: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let switch_started = std::time::Instant::now();
+        let unchanged = self.pane_is_active(tab_id, pane_id);
         if !self.layout.set_active_pane(tab_id, pane_id) {
-            return;
+            return false;
         }
-        if let Some(pane) = self.panes.get(pane_id) {
+        if let Some(window) = focus
+            && let Some(pane) = self.panes.get(pane_id)
+        {
             pane.view.read(cx).focus(window);
         }
         if unchanged {
-            return;
+            return true;
         }
+        self.refresh_active_pane_targets(cx);
+        log::debug!(
+            "pane switch: {:.2} ms",
+            switch_started.elapsed().as_secs_f64() * 1000.0
+        );
+        true
+    }
+
+    /// Panels whose content is scoped to the active pane.
+    ///
+    /// Only a real pane switch calls this; see [`Self::adopt_active_pane`].
+    fn refresh_active_pane_targets(&mut self, cx: &mut Context<Self>) {
         self.sync_git_async(cx);
         self.sync_tree(cx);
         if self.is_remote() {
@@ -593,11 +641,31 @@ impl CobDeckApp {
             self.scan_remote_agents(cx);
         }
         self.persist_layouts(cx);
-        log::debug!(
-            "pane switch: {:.2} ms",
-            switch_started.elapsed().as_secs_f64() * 1000.0
-        );
         cx.notify();
+    }
+
+    pub(super) fn activate_pane(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.adopt_active_pane(tab_id, pane_id, Some(window), cx);
+    }
+
+    /// A mouse press inside the terminal area activates that pane.
+    ///
+    /// The view took keyboard focus before emitting
+    /// `TerminalViewEvent::Activated`; mirroring the click into the layout is
+    /// what used to require clicking the pane header. Without it, typing went
+    /// to the clicked shell while the FILES/SEARCH/GIT panels and every
+    /// shortcut that targets the active pane still named the previous one.
+    pub(super) fn activate_pane_from_view(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        let Some(tab_id) = Self::clicked_pane_tab(&self.layout, pane_id) else {
+            return;
+        };
+        self.adopt_active_pane(&tab_id, pane_id, None, cx);
     }
 
     pub(super) fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -980,6 +1048,20 @@ mod tests {
     fn a_layout_with_nothing_open_owns_no_modal_keys() {
         assert_eq!(ModalSurfaces::default().owner(), KeyboardOwner::Layout);
         assert!(!ModalSurfaces::default().owner().is_modal());
+    }
+
+    #[test]
+    fn a_terminal_click_activates_only_a_pane_of_the_active_tab() {
+        let mut layout = Layout::default();
+        layout.add_tab(TabLayout::new("t1", "1", "p1"));
+        layout.add_tab(TabLayout::new("t2", "2", "p2"));
+        assert!(layout.activate_tab("t1"));
+        // The painted pane of the active tab is the one a click can reach.
+        let clicked = CobDeckApp::clicked_pane_tab(&layout, "p1");
+        assert_eq!(clicked.as_deref(), Some("t1"));
+        // A stale click must never move the active pane of a background tab.
+        assert_eq!(CobDeckApp::clicked_pane_tab(&layout, "p2"), None);
+        assert_eq!(CobDeckApp::clicked_pane_tab(&layout, "missing"), None);
     }
 
     #[test]

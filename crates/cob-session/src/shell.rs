@@ -19,6 +19,14 @@ use std::sync::LazyLock;
 /// writable move history to the app state directory (or TEMP); a writable
 /// default keeps sharing history with standalone PowerShell.
 ///
+/// PowerShell keeps its location in the runspace, so a `cd` never reaches the
+/// process cwd that `SessionHandle::current_dir` reads (cmd.exe and POSIX
+/// shells do update theirs). The init therefore wraps the profile's prompt and
+/// emits Windows Terminal's cwd contract, `OSC 9 ; 9 ; <path> BEL`, which the
+/// actor scanner (`crate::osc`) lifts out of the output stream. The hook only
+/// reads the location and writes; it sets no .NET property, so it still works
+/// when PowerShell runs in ConstrainedLanguage.
+///
 /// Product names are placeholders here and filled from [`cob_brand`] once, so
 /// the injected script can never drift from the rest of the app.
 const PSREADLINE_EMACS_TEMPLATE: &str = "try { Import-Module PSReadLine -ErrorAction Stop; Set-PSReadLineOption -EditMode Emacs; \
@@ -34,7 +42,12 @@ if (-not $__SLUG__Writable) { \
 $__SLUG__Dir = if ($env:__STATE_ENV__) { Join-Path $env:__STATE_ENV__ 'psreadline' } else { Join-Path $env:TEMP '__SLUG__\\psreadline' }; \
 try { New-Item -ItemType Directory -Force -Path $__SLUG__Dir -ErrorAction Stop | Out-Null; \
 Set-PSReadLineOption -HistorySavePath (Join-Path $__SLUG__Dir 'ConsoleHost_history.txt') } \
-catch { try { Set-PSReadLineOption -HistorySaveStyle SaveNothing } catch {} } } } catch {};";
+catch { try { Set-PSReadLineOption -HistorySaveStyle SaveNothing } catch {} } } } catch {}; \
+try { $global:__SLUG__Prompt = $function:prompt; \
+function global:prompt { \
+if ($global:__SLUG__Prompt) { $__SLUG__Text = & $global:__SLUG__Prompt } else { $__SLUG__Text = \"PS $($ExecutionContext.SessionState.Path.CurrentLocation)$('>' * ($nestedPromptLevel + 1)) \" }; \
+try { Write-Host -NoNewline ([char]27 + ']9;9;' + (Get-Location).ProviderPath + [char]7) } catch {}; \
+return $__SLUG__Text } } catch {};";
 
 static PSREADLINE_EMACS: LazyLock<String> = LazyLock::new(|| {
     PSREADLINE_EMACS_TEMPLATE
@@ -224,6 +237,30 @@ mod tests {
         assert!(spec.args[at + 1].contains("Ctrl+RightArrow"));
         assert!(spec.args[at + 1].contains(cob_brand::STATE_DIR_ENV));
         assert!(spec.args[at + 1].contains("HistorySavePath"));
+    }
+
+    /// PowerShell keeps its location in the runspace, so the injected prompt
+    /// must report it: the actor scans `OSC 9;9;<path>` out of the output and
+    /// `SessionHandle::current_dir` prefers that report (the process cwd never
+    /// follows `cd` in PowerShell).
+    #[test]
+    fn powershell_prompt_reports_its_location_over_osc() {
+        let spec = with_readline(spec("pwsh.exe", &["-NoLogo"]));
+        let at = spec
+            .args
+            .iter()
+            .position(|arg| arg == "-Command")
+            .expect("a command");
+        let init = &spec.args[at + 1];
+        let prompt = format!("$global:{}Prompt", cob_brand::SLUG);
+        assert!(init.contains(&prompt), "the prompt hook is missing");
+        assert!(init.contains("function global:prompt"));
+        // Windows Terminal's cwd contract: ESC ] 9 ; 9 ; <path> BEL, emitted
+        // as characters so the script itself stays plain ASCII.
+        assert!(init.contains("']9;9;'"));
+        assert!(init.contains("[char]27"));
+        assert!(init.contains("[char]7"));
+        assert!(init.contains("(Get-Location).ProviderPath"));
     }
 
     #[cfg(windows)]

@@ -550,7 +550,7 @@ impl CobDeckApp {
         let history = self.command_history.clone();
         let view =
             cx.new(|cx| TerminalView::new(handle.clone(), history.clone(), search_placeholder, cx));
-        self.subscribe_terminal_meta(&view, cx);
+        self.subscribe_terminal_events(&pane_id, &view, cx);
         let style = self.terminal_style();
         view.update(cx, |view, cx| {
             view.apply_style(style, cx);

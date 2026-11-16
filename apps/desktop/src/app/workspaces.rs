@@ -342,7 +342,7 @@ impl CobDeckApp {
                     let view = cx.new(|cx| {
                         TerminalView::new(handle.clone(), history.clone(), search_placeholder, cx)
                     });
-                    self.subscribe_terminal_meta(&view, cx);
+                    self.subscribe_terminal_events(pane_id, &view, cx);
                     panes.insert(
                         pane_id.clone(),
                         PaneRuntime {
@@ -667,13 +667,19 @@ impl CobDeckApp {
         }
     }
 
-    /// Open a workspace rooted at this pane's live directory.
+    /// Open the workspace rooted at this pane's live directory, or switch to
+    /// it when it is already open.
     ///
-    /// A local shell reports its cwd from the OS, so a manual `cd` counts; an
-    /// SSH pane asks its own control channel, exactly like a split does, and
-    /// falls back to the pane's remote root when the probe fails. A workspace
-    /// that already exists for that directory is left untouched: this only
-    /// creates a workspace, it never switches to an existing one.
+    /// A local shell reports its cwd from the OS (a manual `cd` counts;
+    /// PowerShell keeps its location in the runspace and its injected prompt
+    /// reports it over OSC, so `cd` counts there too); an SSH pane asks its own
+    /// control channel, exactly like a split does, and falls back to the
+    /// pane's remote root when the probe fails.
+    ///
+    /// Clicking while the shell already sits in the active workspace is a
+    /// no-op. Any other directory becomes the active workspace: an existing
+    /// entry is switched to rather than duplicated, otherwise it is created
+    /// and then entered. That makes the button idempotent.
     pub(super) fn open_workspace_at_pane(
         &mut self,
         pane_id: &str,
@@ -715,22 +721,30 @@ impl CobDeckApp {
         let Some(cwd) = cwd else {
             return;
         };
-        if self.workspaces.find_local(&cwd).is_some() {
-            return;
-        }
-        let previous = self.workspaces.active_id().map(str::to_string);
-        match self.workspaces.add_local(cwd) {
-            Ok(workspace) => {
-                // `add_local` activates the new workspace; restore the previous
-                // one so `switch_workspace` runs its full transition.
-                if let Some(previous) = previous {
-                    self.workspaces.activate(&previous);
+        let existing = self
+            .workspaces
+            .find_local(&cwd)
+            .map(|workspace| workspace.id.clone());
+        match workspace_action(existing, self.workspaces.active_id()) {
+            WorkspaceAction::Noop => {}
+            WorkspaceAction::Switch(id) => self.switch_workspace(&id, window, cx),
+            WorkspaceAction::Create => {
+                let previous = self.workspaces.active_id().map(str::to_string);
+                match self.workspaces.add_local(cwd) {
+                    Ok(workspace) => {
+                        // `add_local` activates the new workspace; restore the
+                        // previous one so `switch_workspace` runs its full
+                        // transition.
+                        if let Some(previous) = previous {
+                            self.workspaces.activate(&previous);
+                        }
+                        self.switch_workspace(&workspace.id, window, cx);
+                    }
+                    Err(error) => {
+                        self.error = Some(error.to_string());
+                        cx.notify();
+                    }
                 }
-                self.switch_workspace(&workspace.id, window, cx);
-            }
-            Err(error) => {
-                self.error = Some(error.to_string());
-                cx.notify();
             }
         }
     }
@@ -744,22 +758,54 @@ impl CobDeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.workspaces.find_remote(&root).is_some() {
-            return;
-        }
-        let previous = self.workspaces.active_id().map(str::to_string);
-        match self.workspaces.add_remote(root) {
-            Ok(workspace) => {
-                if let Some(previous) = previous {
-                    self.workspaces.activate(&previous);
+        let existing = self
+            .workspaces
+            .find_remote(&root)
+            .map(|workspace| workspace.id.clone());
+        match workspace_action(existing, self.workspaces.active_id()) {
+            WorkspaceAction::Noop => {}
+            WorkspaceAction::Switch(id) => self.switch_workspace(&id, window, cx),
+            WorkspaceAction::Create => {
+                let previous = self.workspaces.active_id().map(str::to_string);
+                match self.workspaces.add_remote(root) {
+                    Ok(workspace) => {
+                        if let Some(previous) = previous {
+                            self.workspaces.activate(&previous);
+                        }
+                        self.switch_workspace(&workspace.id, window, cx);
+                    }
+                    Err(error) => {
+                        self.error = Some(error.to_string());
+                        cx.notify();
+                    }
                 }
-                self.switch_workspace(&workspace.id, window, cx);
-            }
-            Err(error) => {
-                self.error = Some(error.to_string());
-                cx.notify();
             }
         }
+    }
+}
+
+/// What the pane header's "open this folder as a workspace" button does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WorkspaceAction {
+    /// The folder is already the active workspace: nothing to do.
+    Noop,
+    /// An open workspace has this root: switch to it.
+    Switch(String),
+    /// No workspace has this root: add it, then switch.
+    Create,
+}
+
+/// Decide the button's action from the workspace already rooted at the
+/// shell's live directory and the workspace that is currently active.
+///
+/// Kept pure so the idempotent rule is testable: the same folder never
+/// appears twice in the workspace list, and clicking while the shell already
+/// sits at its workspace root does nothing.
+fn workspace_action(existing: Option<String>, active_id: Option<&str>) -> WorkspaceAction {
+    match existing {
+        Some(id) if Some(id.as_str()) == active_id => WorkspaceAction::Noop,
+        Some(id) => WorkspaceAction::Switch(id),
+        None => WorkspaceAction::Create,
     }
 }
 
@@ -933,6 +979,23 @@ mod tests {
             layout,
             panes: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn the_pane_quick_open_switches_to_an_open_workspace_and_never_duplicates_it() {
+        let action = |existing: Option<&str>, active: Option<&str>| {
+            workspace_action(existing.map(str::to_string), active)
+        };
+        // The shell sits at its own workspace root: idempotent no-op.
+        assert_eq!(action(Some("w1"), Some("w1")), WorkspaceAction::Noop);
+        // The directory is already open as another workspace: switch to it.
+        assert_eq!(
+            action(Some("w1"), Some("w2")),
+            WorkspaceAction::Switch("w1".to_string())
+        );
+        // A directory no workspace covers: create and enter it.
+        assert_eq!(action(None, Some("w1")), WorkspaceAction::Create);
+        assert_eq!(action(None, None), WorkspaceAction::Create);
     }
 
     #[test]

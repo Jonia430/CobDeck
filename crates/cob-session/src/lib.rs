@@ -6,6 +6,7 @@
 //! which is what keeps fast output and live resizes coherent.
 
 mod actor;
+mod osc;
 mod process;
 mod shell;
 

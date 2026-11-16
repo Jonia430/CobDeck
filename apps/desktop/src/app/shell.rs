@@ -274,12 +274,11 @@ impl CobDeckApp {
                 // rule lines up with the pane tab strip, the editor tabs and
                 // the dock's path row.
                 div()
+                    .relative()
                     .h(px(TOP_BAR_HEIGHT))
                     .px_5()
                     .flex()
                     .items_center()
-                    .border_b_1()
-                    .border_color(rgba(self.theme.border))
                     .child(
                         div()
                             .flex_1()
@@ -301,7 +300,8 @@ impl CobDeckApp {
                             this.open_workspace_modal(window, cx);
                         }))
                         .child("+"),
-                    ),
+                    )
+                    .child(self.chrome_rule(self.theme.border)),
             )
             .child(
                 div()
@@ -504,12 +504,11 @@ impl CobDeckApp {
         }
 
         div()
+            .relative()
             .h(px(TOP_BAR_HEIGHT))
             .flex()
             .items_center()
             .bg(self.chrome_bg(self.theme.panel))
-            .border_b_1()
-            .border_color(rgba(self.theme.border))
             .children(tabs)
             .child(
                 kit::icon_button(
@@ -528,6 +527,10 @@ impl CobDeckApp {
                 .child("+"),
             )
             .child(div().flex_1())
+            // The rule is a child, not a border; see `chrome_rule`. A border
+            // leaves a transparent 1px crack between the tab bar and the pane
+            // well below it at fractional scaling.
+            .child(self.chrome_rule(self.theme.border))
     }
 
     /// A splitter drag started: hold PTY size syncs in every pane of the
@@ -1036,8 +1039,9 @@ impl CobDeckApp {
             )
             .child(
                 // The pane's live directory as a workspace. The header already
-                // carries split and close; this one is about the folder, so it
-                // sits next to them and never re-opens an existing workspace.
+                // carries split and close; this one is about the folder, and
+                // switches to that workspace when it is already open instead
+                // of adding a duplicate entry.
                 kit::toolbar_button(
                     div()
                         .id(self.element_id("open-workspace", pane_id))
@@ -1050,7 +1054,10 @@ impl CobDeckApp {
                 .tooltip({
                     let theme = self.theme.clone();
                     let label = self
-                        .tr("Open this folder as a workspace", "以此目录打开工作区")
+                        .tr(
+                            "Open or switch to this folder's workspace",
+                            "打开或切换到该目录的工作区",
+                        )
                         .to_string();
                     move |_window, cx| {
                         let lines = vec![label.clone()];
@@ -1245,8 +1252,6 @@ impl CobDeckApp {
             .items_center()
             .gap_3()
             .bg(self.chrome_bg(self.theme.panel))
-            .border_t_1()
-            .border_color(rgba(self.theme.separator))
             .text_xs()
             .text_color(rgba(self.theme.muted))
             .child(
@@ -1355,6 +1360,7 @@ impl CobDeckApp {
                     .text_color(rgba(self.theme.dim))
                     .child(format!("v{} · gpui", cob_brand::VERSION)),
             )
+            .child(self.chrome_top_rule(self.theme.separator))
     }
 
     /// Back / forward buttons that float in the middle of the title bar. The
@@ -1438,14 +1444,13 @@ impl CobDeckApp {
         let left_width = ((window_width - nav_width) / 2.0).max(0.0);
 
         div()
+            .relative()
             .h(px(TITLEBAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
             .flex()
             .items_center()
             .bg(self.chrome_bg(self.theme.panel))
-            .border_b_1()
-            .border_color(rgba(self.theme.border))
             .child(
                 div()
                     .id("titlebar-drag")
@@ -1501,6 +1506,7 @@ impl CobDeckApp {
                 WindowControlArea::Close,
                 true,
             ))
+            .child(self.chrome_rule(self.theme.border))
             .into_any_element()
     }
 }

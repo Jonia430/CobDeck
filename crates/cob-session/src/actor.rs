@@ -1,6 +1,7 @@
 //! The per-session actor. All terminal mutations happen here.
 
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -144,6 +145,10 @@ pub struct SessionHandle {
     /// The current metadata snapshot. Readers clone the `Arc`, never the
     /// snapshot itself: the UI asks for it once per pane per frame.
     meta: Arc<Mutex<Arc<SessionMeta>>>,
+    /// Newest directory a shell reported over OSC 9;9, if any. PowerShell's
+    /// prompt writes it because `cd` never updates that process's cwd;
+    /// cmd.exe and POSIX shells leave it `None` and use the process cwd.
+    reported_cwd: Arc<Mutex<Option<PathBuf>>>,
     search: Arc<Mutex<SearchSnapshot>>,
     cmd: CbSender<Command>,
 }
@@ -217,10 +222,19 @@ impl SessionHandle {
         &self.events
     }
 
-    /// Directory the local shell process is currently in. This follows a
-    /// manual `cd`, unlike the spawn directory kept by the UI.
-    pub fn current_dir(&self) -> Option<std::path::PathBuf> {
-        self.shell_pid.and_then(crate::process::current_dir)
+    /// Directory the local shell is currently in.
+    ///
+    /// The shell's own report (OSC 9;9, written by the injected PowerShell
+    /// prompt) wins: PowerShell keeps a `cd` in its runspace and never updates
+    /// the process cwd. cmd.exe and POSIX shells report nothing and fall back
+    /// to the process cwd, which follows a manual `cd` for them. Stream (SSH)
+    /// sessions have no local process cwd; their live directory is probed over
+    /// the connection.
+    pub fn current_dir(&self) -> Option<PathBuf> {
+        self.reported_cwd
+            .lock()
+            .clone()
+            .or_else(|| self.shell_pid.and_then(crate::process::current_dir))
     }
 
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
@@ -673,6 +687,7 @@ fn spawn_actor(
     let tracker = StatusTracker::new(config.label.clone(), 0);
     let started = tracker.started_at();
     let meta = Arc::new(Mutex::new(Arc::new(tracker.snapshot())));
+    let reported_cwd = Arc::new(Mutex::new(None));
     let search = Arc::new(Mutex::new(SearchSnapshot::default()));
     let mut actor = Actor {
         id,
@@ -691,6 +706,8 @@ fn spawn_actor(
             lines: Vec::new(),
         },
         meta: meta.clone(),
+        reported_cwd: reported_cwd.clone(),
+        cwd_osc: crate::osc::CwdOsc::default(),
         search: search.clone(),
         started,
         last_meta: Instant::now() - Duration::from_secs(1),
@@ -721,6 +738,7 @@ fn spawn_actor(
         wake,
         events: SessionEvents(events_rx),
         meta,
+        reported_cwd,
         search,
         cmd: cmd_tx,
     })
@@ -883,6 +901,12 @@ struct Actor {
     /// actor thread every few frames and must not allocate per row each time.
     screen: Screen,
     meta: Arc<Mutex<Arc<SessionMeta>>>,
+    /// Newest cwd a shell reported over OSC 9;9; read by
+    /// [`SessionHandle::current_dir`].
+    reported_cwd: Arc<Mutex<Option<PathBuf>>>,
+    /// Incremental scanner for the cwd sequence, fed the same bytes as the
+    /// grid (PowerShell's prompt writes it; see `crate::osc`).
+    cwd_osc: crate::osc::CwdOsc,
     search: Arc<Mutex<SearchSnapshot>>,
     started: Instant,
     last_meta: Instant,
@@ -1375,6 +1399,12 @@ impl Actor {
         let output = self.terminal.feed(bytes);
         let change = self.tracker.feed(bytes, self.now_ms());
         self.sync_meta(change, false);
+        if let Some(path) = self.cwd_osc.feed(bytes) {
+            let mut reported = self.reported_cwd.lock();
+            if reported.as_ref() != Some(&path) {
+                *reported = Some(path);
+            }
+        }
         self.apply_output(output);
         self.dirty = true;
         self.publish(false);
@@ -2465,6 +2495,52 @@ mod tests {
             wait_for_text(&handle, "中文 X测试", Duration::from_secs(5)),
             "Ctrl+Left did not stop at the CJK word boundary"
         );
+    }
+
+    /// A `cd` inside the pane must reach [`SessionHandle::current_dir`].
+    ///
+    /// cmd.exe and POSIX shells update their process cwd themselves; both
+    /// PowerShell editions keep their location in the runspace instead, so the
+    /// injected prompt reports it over `OSC 9;9` and the actor scans it out of
+    /// the output stream.
+    #[cfg(windows)]
+    #[test]
+    fn the_shell_reports_the_directory_it_changed_into() {
+        let handle = spawn_local(SessionConfig {
+            cols: 100,
+            rows: 30,
+            ..SessionConfig::default()
+        })
+        .expect("spawn");
+        assert!(
+            wait_for_text(&handle, "PS ", Duration::from_secs(15)),
+            "the shell prompt did not appear"
+        );
+
+        // Use a directory the session was not started in: a stale spawn
+        // directory must not satisfy the assertion.
+        let target = std::env::temp_dir();
+        let expected = std::fs::canonicalize(&target).expect("canonical temp dir");
+        let text = target.display().to_string();
+        handle.write(format!("cd \"{text}\"\r").as_bytes());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let actual = handle.current_dir();
+            if actual
+                .as_deref()
+                .and_then(|path| std::fs::canonicalize(path).ok())
+                .as_deref()
+                == Some(expected.as_path())
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "current_dir did not follow the shell's cd to {text}: {actual:?}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[test]

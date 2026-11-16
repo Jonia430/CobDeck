@@ -1795,8 +1795,7 @@ impl CobDeckApp {
             .flex()
             .items_center()
             .overflow_hidden()
-            .border_b_1()
-            .border_color(rgba(self.theme.border))
+            .relative()
             .child(
                 div()
                     .id("editor-tabs-scroll")
@@ -1853,7 +1852,8 @@ impl CobDeckApp {
                             );
                         }),
                     )
-                    .child("▾"),
+                    .child("▾")
+                    .child(self.chrome_rule(self.theme.border)),
             );
 
         // Side-by-side Git diffs get their own header and body. The working

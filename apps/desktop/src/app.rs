@@ -2727,6 +2727,41 @@ impl CobDeckApp {
         self.glass_surface_bg(self.theme.bg)
     }
 
+    /// A 1px rule on the bottom edge of a chrome bar. The titlebar and the four
+    /// top bars (terminal tabs, WORKSPACE header, editor tabs, dock path row)
+    /// paint the same rule so it forms one continuous line across the window.
+    ///
+    /// It is a child, not `border_b_1`: with a border GPUI insets the bar's own
+    /// background by one logical pixel, and at fractional scaling (150%: 1.5
+    /// device pixels) the row next to the rule is left uncovered. The window is
+    /// composited over the desktop, so that row is a transparent 1px crack
+    /// between the bar and the plane below it — the "pane does not sit flush
+    /// under the tab strip" gap. Painting the rule as a child keeps the bar's
+    /// background covering its full height and the rule covering its own row.
+    pub(super) fn chrome_rule(&self, colour: u32) -> AnyElement {
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(px(1.0))
+            .bg(rgba(colour))
+            .into_any_element()
+    }
+
+    /// A 1px rule on the top edge (the status bar), same reasoning as
+    /// [`Self::chrome_rule`].
+    pub(super) fn chrome_top_rule(&self, colour: u32) -> AnyElement {
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top_0()
+            .h(px(1.0))
+            .bg(rgba(colour))
+            .into_any_element()
+    }
+
     /// The base colour of a 1px splitter seam (sidebar, editor, dock). The
     /// root paints no background (see `PERF-NO-GPU-2026-11-12.md`), so a
     /// seam has to fill its own layout column. It uses the content-plane

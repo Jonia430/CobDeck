@@ -2635,13 +2635,12 @@ impl CobDeckApp {
         div()
             // Matches the tab bar height: the path row's bottom rule continues
             // the same line as the sidebar, pane tabs and editor tabs.
+            .relative()
             .h(px(TOP_BAR_HEIGHT))
             .px_2()
             .flex()
             .items_center()
             .gap_2()
-            .border_b_1()
-            .border_color(rgba(self.theme.border))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -2731,6 +2730,7 @@ impl CobDeckApp {
                 }))
                 .child("↻"),
             )
+            .child(self.chrome_rule(self.theme.border))
             .into_any_element()
     }
 

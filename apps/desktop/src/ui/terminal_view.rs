@@ -41,7 +41,13 @@ use crate::ui::text_field::TextField;
 /// appears until some unrelated interaction repaints the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalViewEvent {
+    /// A visible session change; the root repaints its sidebar.
     MetaChanged,
+    /// The user pressed the mouse inside the terminal area. The view already
+    /// took keyboard focus; the shell still has to adopt the pane as the
+    /// layout's active one, or the FILES/SEARCH/GIT panels and every shortcut
+    /// that targets the active pane keep naming the pane the user left.
+    Activated,
 }
 
 impl EventEmitter<TerminalViewEvent> for TerminalView {}
@@ -1298,6 +1304,14 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A press anywhere in the pane area means "work in this pane": the
+        // shell mirrors it into the layout so the active-pane indicators and
+        // the active-pane-scoped panels follow the click, exactly like a click
+        // on the pane header. The Ctrl+F box belongs to this shell too, so it
+        // is emitted before that box takes the click. The view cannot know
+        // whether it already is the active pane (the layout owns that), so the
+        // shell does the comparison.
+        cx.emit(TerminalViewEvent::Activated);
         // A click inside the Ctrl+F box belongs to its TextField, which
         // already focused itself; the terminal must not steal focus or start
         // a selection under the overlay.
@@ -1557,6 +1571,10 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A right press is a press inside this pane too; the paste menu below
+        // belongs to the shell that was clicked, not to the one that happened
+        // to be active before. The Ctrl+F box still keeps its own click.
+        cx.emit(TerminalViewEvent::Activated);
         if self
             .search_bounds
             .lock()
