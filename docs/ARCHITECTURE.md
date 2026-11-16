@@ -175,6 +175,8 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 - `ensure_remote_workspace` 为活动 pane 建立 `RemoteFs` 并同步 FILES/GIT/Agent；窗口级 `control` 只用于远程目录选择器的 `list_remote_dirs` / `canonical_remote_dir`，避免新工作区首个 tab 尚未连上时选择器不可用；
 - 本地窗口恢复旧 `layouts.json` 时拒绝 `ssh` pane，防止重新出现本地/远程混用。
 
+> 2026-11-16 已记录连接复用与断线重连方案，**尚未落地**：见 [SSH-CONNECTION-REUSE.md](SSH-CONNECTION-REUSE.md)。上面“每个 tab/分屏各自建连接”是当前实现，方案落地后本节要一起改写。
+
 本地分屏通过 `SessionHandle::current_dir()` 读取 shell 进程的实时 cwd（Windows 读 PEB，Linux 读 `/proc/<pid>/cwd`；macOS 本地不支持，回退到创建目录），因此用户手动 `cd` 之后分屏会落在同一个目录。
 
 ### 文件传输
