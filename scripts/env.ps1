@@ -16,8 +16,25 @@ $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
 if ((Test-Path $cargoBin) -and ($env:PATH -notlike "*$cargoBin*")) {
     $env:PATH = $cargoBin + ';' + $env:PATH
 }
+
+# A machine with no system-wide Rust can keep a portable toolchain beside the
+# repository (cargo + rustup homes and a w64devkit MinGW under .tooling\, the
+# layout .tooling\cob-build.ps1 sets up). It is used only when rustc is still
+# missing, so a normal install always wins.
 if (-not (Get-Command rustc -ErrorAction SilentlyContinue)) {
-    throw "rustc not found. Install Rust and make sure %USERPROFILE%\.cargo\bin is available."
+    $portableCargo = Join-Path $root '.tooling\cargo'
+    $portableMingw = Join-Path $root '.tooling\mingw\w64devkit'
+    if (Test-Path (Join-Path $portableCargo 'bin\rustc.exe')) {
+        $env:CARGO_HOME = $portableCargo
+        $env:RUSTUP_HOME = Join-Path $root '.tooling\rustup'
+        if (-not $env:MINGW_PREFIX -and (Test-Path (Join-Path $portableMingw 'bin\gcc.exe'))) {
+            $env:MINGW_PREFIX = $portableMingw
+        }
+        $env:PATH = (Join-Path $portableCargo 'bin') + ';' + (Join-Path $portableMingw 'bin') + ';' + $env:PATH
+    }
+}
+if (-not (Get-Command rustc -ErrorAction SilentlyContinue)) {
+    throw "rustc not found. Install Rust and make sure %USERPROFILE%\.cargo\bin is available, or keep a portable toolchain in .tooling\ (see .tooling\cob-build.ps1)."
 }
 
 function Find-MinGW {
