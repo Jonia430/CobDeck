@@ -1075,6 +1075,12 @@ impl CobDeckApp {
                 let hash_for_click = hash.clone();
                 let subject = commit.subject.clone();
                 let date = commit.date.clone();
+                // A graph row is one fixed-height line: the subject is painted
+                // on a single line and elided at the row's remaining width, so
+                // a long message can never wrap over the date of the next row.
+                // The full message is the row's hover tooltip instead.
+                let tooltip_text = subject.clone();
+                let tooltip_theme = self.theme.clone();
                 graph_rows.push(
                     kit::row(
                         div().id(SharedString::from(format!("git-commit-{hash}"))),
@@ -1087,9 +1093,17 @@ impl CobDeckApp {
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.open_commit(hash_for_click.clone(), window, cx);
                     }))
+                    .tooltip(move |_window, cx| {
+                        // Built on hover only: the message is cloned once per
+                        // tooltip, not once per row per frame.
+                        let lines = vec![tooltip_text.clone()];
+                        cx.new(|_| TextTooltip::new(tooltip_theme.clone(), lines))
+                            .into()
+                    })
                     .child(
                         div()
                             .w(px(8.0))
+                            .flex_shrink_0()
                             .text_xs()
                             .text_color(rgba(self.theme.accent))
                             .child("●"),
@@ -1097,6 +1111,7 @@ impl CobDeckApp {
                     .child(
                         div()
                             .w(px(54.0))
+                            .flex_shrink_0()
                             .text_xs()
                             .text_color(rgba(self.theme.accent))
                             .child(hash),
@@ -1104,14 +1119,24 @@ impl CobDeckApp {
                     .child(
                         div()
                             .flex_1()
-                            .overflow_hidden()
+                            .min_w(px(0.0))
+                            // `truncate()` (nowrap) does not elide in GPUI
+                            // 0.2.2: a nowrap text is measured once at its
+                            // natural width, so the row would hard-clip the
+                            // last glyph. One clamped line with an explicit
+                            // ellipsis is re-shaped at the final width and
+                            // shows "…" instead.
+                            .line_clamp(1)
+                            .text_ellipsis()
                             .text_xs()
                             .text_color(rgba(self.theme.text))
                             .child(subject),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_xs()
+                            .whitespace_nowrap()
                             .text_color(rgba(self.theme.muted))
                             .child(date),
                     )
