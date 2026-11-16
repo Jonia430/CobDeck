@@ -1,0 +1,112 @@
+schema = 1
+
+# Graphite — a neutral, low-chroma dark theme for the Windows desktop.
+#
+# The palette does the work a GUI cannot: one indigo signal for "this is
+# current", four quiet surface steps for depth, and hairlines that stay one
+# step brighter than the plane they sit on. Nothing here is version-specific:
+# Windows 10 and 11 render these values identically, and `[material]` below
+# asks for a frosted chrome without saying how to paint it — the app picks the
+# DWM system backdrop on Windows 11 22H2+ and the legacy accent policy on
+# Windows 10. The Frosted window switch is the per-machine off switch.
+[meta]
+key = "graphite"
+name = "Graphite"
+scheme = "dark"
+author = "CobDeck"
+
+[foundation]
+# Window background — near-black, neutral (no blue cast) so the accent is the
+# only saturated thing on screen.
+bg = "#0a0b0e"
+# Chrome planes (titlebar, sidebar, dock, rail, status bar).
+panel = "#101318"
+# Raised chrome: active tab, hovered header, selected rail item.
+panel_alt = "#171b21"
+# Inputs and other inset wells.
+surface = "#20242c"
+# One hairline, readable but never a wireframe.
+border = "#2a303a"
+text = "#e7e9ef"
+muted = "#98a0ae"
+
+[semantic]
+# Indigo/periwinkle: selection, focus, current item, cursor. Everything else
+# stays grey so a colour on screen always means something.
+accent = "#7b8cff"
+danger = "#ff6b7a"
+warn = "#e2b23f"
+info = "#5fb8ff"
+# Stated explicitly: with an explicit [terminal] ANSI palette the derived
+# success (and therefore the diff green) would otherwise follow ANSI green.
+success = "#48c99c"
+
+[components]
+# Content plane: about 5 % lighter than bg, so the editor/terminal reads as a
+# sheet above the window rather than a hole cut into it.
+editor_bg = "#0c0e12"
+# Inputs and search fields sink below the surrounding panel.
+input_bg = "#0c0e12"
+# Tabs: the active one is raised, an inactive one recedes below the tab strip.
+tab_active_bg = "#191d24"
+tab_inactive_bg = "#0c0e12"
+# Hover is neutral luminance, selection is the accent wash. 33 RGB apart, so a
+# selected row cannot be mistaken for "a little more hovered".
+hover = "#181c22"
+selected = "#212840"
+# Text selection is deliberately stronger than row selection.
+selection_bg = "#2d3663"
+# Hairlines stay quiet; only border_strong (focus) is allowed to be visible.
+border_soft = "#1b1f26"
+separator = "#15181e"
+text_secondary = "#c6cbd6"
+# The modal scrim is darker than the window background so dialogs lift off it.
+overlay = "#07080a"
+
+[terminal]
+ansi = [
+  "#2b313b", "#ff6b7a", "#48c99c", "#e2b23f",
+  "#7b8cff", "#c49bff", "#4fc1e0", "#c9cfda",
+  "#5b6270", "#ff8d98", "#69d8b2", "#ecc465",
+  "#98a4ff", "#d4b3ff", "#7ad8e8", "#f1f3f7",
+]
+cursor = "#7b8cff"
+foreground = "#e7e9ef"
+background = "#0a0b0e"
+
+[syntax]
+# Markdown code blocks and diff text. Function/type are pulled off the accent
+# so a code block is not three shades of indigo.
+keyword = "#7b8cff"
+string = "#7fd6a3"
+comment = "#6d7480"
+number = "#e2b23f"
+function = "#8fb8ff"
+type = "#6fd6e8"
+constant = "#c49bff"
+invalid = "#ff6b7a"
+
+[metrics]
+# 6/10 rather than 5/8: at 100 % and 125 % Windows scaling the small radius
+# still reads as a deliberate shape, and 10 px cards are not pill-shaped.
+radius_sm = 6.0
+radius_md = 10.0
+border_width = 1.0
+# 10 px of terminal inset keeps text off the pane edge at 14 px font size.
+terminal_padding = 10.0
+# Windows 10 scrollbars are 17 px; 10 px is the narrowest band that is still
+# grabbable with a mouse at 100 % DPI.
+scrollbar_width = 10.0
+
+[motion]
+# Only the command palette and dropdown menus animate; the frame-budget gate
+# and the OS "reduced motion" setting can still switch this off.
+enabled = true
+duration_ms = 160
+easing = "spring"
+
+[material]
+# Chrome opacity over the system backdrop; the terminal and editor keep their
+# opaque background. Lower is more see-through: 0.72 is one layer of frost,
+# 0.60 is about the limit before a bright wallpaper fights the text.
+window_alpha = 0.72
