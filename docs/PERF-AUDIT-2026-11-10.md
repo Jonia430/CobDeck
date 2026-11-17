@@ -464,7 +464,7 @@ fn sync_meta(&mut self, change: MetaChange, force: bool) {
 2. 编辑器列重排 + 约 40 个可见行重新 shape：`StyledText` 的 `TextLayout` 缓存挂在**元素实例**上（`gpui elements/text.rs:374` 的命中条件），而 root 每帧重建元素树，所以每帧都是新实例、必然重新 shape（编辑器行是 `whitespace_nowrap()`，与宽度无关，但仍会重 shape）；
 3. 终端：一次 scrollback reflow（`Term::resize`，历史越长越贵）+ 全部可见行 re-shape + 一次约 195 KB 的 `Frame` 重建（P2-16）。
 
-**为什么 pane 分割线轻一些**：`begin_split_drag` 只按住 PTY 尺寸同步（`flush_pty_sync`），网格仍然每帧 reflow；所以它也有第 1、3 条的成本，只是没有第 2 条的编辑器那一路。
+**为什么 pane 分割线轻一些（审计时）**：`begin_split_drag` 只按住 PTY 尺寸同步（`flush_pty_sync`），网格仍然每帧 reflow；所以它也有第 1、3 条的成本，只是没有第 2 条的编辑器那一路。2026-11-17 已按下方修法候选 1 实现 `HoldResize`：拖动期间网格也冻结，松手一次性 reflow；这里保留的是审计当时的行为。
 
 **修法候选**：
 

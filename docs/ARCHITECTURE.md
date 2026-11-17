@@ -65,31 +65,31 @@ SSH task   ─►│                              │                       │
 
 这是整个设计最关键的 20 行：
 
-```rust
-Command::Resize { cols, rows } => {
-    // 1. 先把已经到达的旧尺寸输出解析完
-    while budget > 0 {
-        match feed_rx.try_recv() {
-            Ok(Feed::Bytes(bytes)) => { budget -= len; terminal.feed(&bytes); }
-            Ok(Feed::Exit(code)) => { pending_exit = Some(code); break; }
-            ...
-        }
-    }
-    // 2. 网格 reflow（alacritty_terminal）；网格至少 2×1
-    if terminal.resize(cols, rows) {
-        // 3. 再通知 PTY/SSH “终端实际采用的尺寸”，不是原始请求：
-        //    resize(0, 0) 时网格被夹到 2×1，PTY 也必须收到 2×1
-        let (cols, rows) = terminal.size();
-        backend.resize(cols, rows);
-    }
-    // 4. 立即发布一帧
-    publish_now();
-}
+```text
+UI 每帧:  Resize{cols,rows} → 命令队列（只保留最新 pending）
+
+actor tick:
+  1. 先消化已经到达的旧尺寸输出（最多 512 KiB）
+  2. 未 HoldResize 时应用最新 pending：terminal.resize(cols, rows) → 网格 reflow
+     （本地与 SSH 共用 vendored alacritty 的顶部折行锚定，见
+      vendor/alacritty_terminal/PATCHES.md）
+  3. terminal.resize 改变了尺寸 → pending_sync = true
+  4. 尺寸稳定 150ms 且未 HoldPty → backend.resize(clamp(cols,20), rows)
+     成功后 note_pty_resize()；程序 repaint 安静后 settle_post_resize_repaint()
+     再做一次顶部可见性修复
+  5. 发布帧
+
+分割线拖动:
+  App 开始: HoldResize(true) + HoldPty(true)
+  App 结束: HoldResize(false) → 应用最新网格 → HoldPty(false) → 立即 flush PTY
+  每次 Resize 刷新两个 hold 的计时；2s 无新 resize 时自动解除
 ```
 
 要点：
 
 - **先消化已到达的输出，再 resize**。旧尺寸下产生的字节按旧宽度解析，避免把半行按新宽度重新折行。
+- **Resize 合并**：一次 tick 只应用最新尺寸；拖动经过很多宽度只 reflow 一次，PTY/SSH 只在尺寸稳定后收到一次最终尺寸。
+- **分割线拖动冻结网格和 PTY**：拖动期间显示上一稳定尺寸（可裁切/留白），松手一次性 reflow。hold 每次 Resize 都会续期，不会因长拖动中途失效；没有 mouse-up 时由超时兜底。
 - **网格 resize 与 PTY resize 在同一线程、同一顺序**。不存在“客户端已经变宽、服务端还在发旧宽度字节”的第二个模拟器。
 - **不重放**。没有快照、没有 `reset()`、没有“把 ANSI 快照写给前端”。画面来自当前网格的完整帧。
 - **不丢字节**。输出队列满时 PTY/SSH 反压，而不是丢包；UI 帧可以丢，字节不可以。

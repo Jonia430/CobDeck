@@ -419,43 +419,46 @@ impl CobDeckApp {
                     break;
                 }
                 match control
-                    .probe_agent(&registry, Duration::from_secs(4), 512 * 1024)
+                    .probe_processes(&registry, Duration::from_secs(4), 512 * 1024)
                     .await
                 {
-                    ProcessProbe::Snapshot(Some(found)) => {
+                    Some(observation) => {
                         let Some(handle) = weak.upgrade() else {
                             break;
                         };
-                        if announced.as_deref() != Some(found.agent.id.as_str()) {
-                            log::debug!(
-                                "ssh pane: agent {} attributed from remote process {} (pid {})",
-                                found.agent.id,
-                                found.name,
-                                found.pid
-                            );
+                        if let Some(running_processes) = observation.running_processes {
+                            handle.observe_process_activity(ProcessActivity::observed(
+                                running_processes,
+                            ));
                         }
-                        // Re-assert every probe; the actor ignores a same-id
-                        // update, and this corrects a line editor that saw an
-                        // agent name typed into the running agent's prompt.
-                        announced = Some(found.agent.id.clone());
-                        idle_probes = 0;
-                        handle.set_agent_from_process(Some(found.agent));
-                    }
-                    ProcessProbe::Snapshot(None) => {
-                        // Publish every empty result: the actor uses it to
-                        // expire a typed command that never started. A
-                        // confirmed agent clears immediately.
-                        announced = None;
-                        idle_probes = idle_probes.saturating_add(1);
-                        let Some(handle) = weak.upgrade() else {
-                            break;
-                        };
-                        handle.set_agent_from_process(None);
+                        if let Some(found) = observation.agent {
+                            if announced.as_deref() != Some(found.agent.id.as_str()) {
+                                log::debug!(
+                                    "ssh pane: agent {} attributed from remote process {} (pid {})",
+                                    found.agent.id,
+                                    found.name,
+                                    found.pid
+                                );
+                            }
+                            // Re-assert every probe; the actor ignores a same-id
+                            // update, and this corrects a line editor that saw an
+                            // agent name typed into the running agent's prompt.
+                            announced = Some(found.agent.id.clone());
+                            idle_probes = 0;
+                            handle.set_agent_from_process(Some(found.agent));
+                        } else {
+                            // Publish every empty result: the actor uses it to
+                            // expire a typed command that never started. A
+                            // confirmed agent clears immediately.
+                            announced = None;
+                            idle_probes = idle_probes.saturating_add(1);
+                            handle.set_agent_from_process(None);
+                        }
                     }
                     // A failed or truncated probe says nothing about the
-                    // agent. Only a process can attribute one, so keep the
-                    // current badge and wait for the next probe.
-                    ProcessProbe::Unavailable => {}
+                    // agent or process activity. Keep both last observations
+                    // and wait for the next probe.
+                    None => {}
                 }
                 let interval = if idle_probes >= 30 {
                     Duration::from_secs(15)

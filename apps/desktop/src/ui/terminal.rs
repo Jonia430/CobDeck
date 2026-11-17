@@ -82,6 +82,9 @@ pub struct TerminalElement {
     /// Shaped rows shared with the view; only rows whose cells changed are
     /// re-shaped. See [`TerminalPaintCache`].
     pub cache: Rc<RefCell<TerminalPaintCache>>,
+    /// IME composition text. It is client-side state and deliberately absent
+    /// from `frame`: intermediate pinyin must never be written to the PTY.
+    pub ime_preedit: Option<String>,
 }
 
 /// Per-row shaped text kept between frames.
@@ -317,7 +320,13 @@ impl Element for TerminalElement {
             }
 
             // Cursor is painted behind the glyphs so text remains readable.
-            if frame.cursor.visible && frame.cursor.row as usize == row {
+            // While composing, the IME caret at the end of the preedit takes
+            // over so the block cursor does not sit under the first pinyin
+            // character.
+            if self.ime_preedit.as_deref().is_none_or(str::is_empty)
+                && frame.cursor.visible
+                && frame.cursor.row as usize == row
+            {
                 let col = frame.cursor.col as usize;
                 // A caret sitting on a double-width glyph covers both halves.
                 let cursor_cells = if frame.cell(row, col).is_some_and(|cell| cell.wide) {
@@ -352,6 +361,56 @@ impl Element for TerminalElement {
                     window,
                     cx,
                 );
+            }
+        }
+        if let Some(preedit) = self
+            .ime_preedit
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .filter(|_| frame.display_offset == 0)
+        {
+            let row = frame.cursor.row as usize;
+            let col = frame.cursor.col as usize;
+            if row < rows && col < cols {
+                let preedit_origin = point(
+                    origin.x + cell_w * col as f32,
+                    origin.y + line_h * row as f32,
+                );
+                let color = to_hsla(self.palette.foreground);
+                let underline = UnderlineStyle {
+                    thickness: px(1.0),
+                    color: Some(to_hsla(self.palette.cursor)),
+                    wavy: false,
+                };
+                let run = TextRun {
+                    len: preedit.len(),
+                    font: self.font.clone(),
+                    color,
+                    background_color: None,
+                    underline: Some(underline),
+                    strikethrough: None,
+                };
+                let line = window.text_system().shape_line(
+                    SharedString::from(preedit.to_string()),
+                    self.font_size,
+                    std::slice::from_ref(&run),
+                    None,
+                );
+                let available = cell_w * (cols - col) as f32;
+                let width = line.width.min(available);
+                window.paint_quad(gpui::fill(
+                    Bounds::new(preedit_origin, size(width, line_h)),
+                    to_hsla(self.palette.background),
+                ));
+                let _ = line.paint(preedit_origin, line_h, window, cx);
+
+                // The composition caret belongs after the pinyin, not at the
+                // shell cursor under its first character.
+                let caret_x = preedit_origin.x + width;
+                window.paint_quad(gpui::fill(
+                    Bounds::new(point(caret_x, preedit_origin.y), size(px(1.5), line_h)),
+                    to_hsla(self.palette.cursor),
+                ));
             }
         }
         if let Some(started) = paint_started {

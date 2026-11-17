@@ -156,10 +156,11 @@ fn diff_context_row(
     new_line: usize,
     old_text: Option<&String>,
     new_text: Option<&String>,
+    row_height: f32,
 ) -> AnyElement {
     div()
         .flex()
-        .h(px(EDITOR_LINE_HEIGHT))
+        .h(px(row_height))
         .flex_shrink_0()
         .w_full()
         .child(
@@ -1758,7 +1759,7 @@ impl CobDeckApp {
                             cx.stop_propagation();
                         },
                     ))
-                    .font_family(TERMINAL_FONT_FAMILY)
+                    .font(crate::fonts::code_font(self.terminal_font.clone()))
                     .child(
                         uniform_list("diff-rows", row_count, processor)
                             .size_full()
@@ -1792,6 +1793,7 @@ impl CobDeckApp {
                     new_line + 1,
                     borrowed.diff.old_lines.get(old_line),
                     borrowed.diff.new_lines.get(new_line),
+                    self.editor_line_height,
                 )
             }
             DiffListRow::Line {
@@ -1823,7 +1825,7 @@ impl CobDeckApp {
         };
         kit::toolbar_button(div(), &self.theme)
             .id(SharedString::from(format!("diff-gap-toggle-{gap_index}")))
-            .h(px(EDITOR_LINE_HEIGHT))
+            .h(px(self.editor_line_height))
             .flex_shrink_0()
             .w_full()
             .flex()
@@ -1962,6 +1964,7 @@ impl CobDeckApp {
                             let scroll = this.diff_scroll.0.borrow();
                             scroll.base_handle.bounds()
                         };
+                        let char_width = this.editor_char_width;
                         let Some(file) = this.active_file_mut() else {
                             return;
                         };
@@ -1971,16 +1974,15 @@ impl CobDeckApp {
                         // Keep the caret inside the visible half even when the
                         // font's real advance is a little wider than our
                         // estimate; otherwise long lines park it past the clip.
-                        let right_width = ((width - 24.0) * 0.5 - 38.0).max(EDITOR_CHAR_WIDTH);
+                        let right_width = ((width - 24.0) * 0.5 - 38.0).max(char_width);
                         let visible_columns =
-                            ((right_width - 10.0).max(0.0) / EDITOR_CHAR_WIDTH).floor() as usize;
+                            ((right_width - 10.0).max(0.0) / char_width).floor() as usize;
                         // The text is shifted left by the horizontal scroll
                         // offset, so a click maps back by adding it.
-                        let max_column =
-                            visible_columns + (h_scroll / EDITOR_CHAR_WIDTH).floor() as usize;
+                        let max_column = visible_columns + (h_scroll / char_width).floor() as usize;
                         let column = ((((f32::from(event.position.x) - text_left + h_scroll)
                             .max(0.0))
-                            / EDITOR_CHAR_WIDTH)
+                            / char_width)
                             .round() as usize)
                             .min(max_column);
                         let line_chars = file
@@ -2037,7 +2039,7 @@ impl CobDeckApp {
 
         div()
             .flex()
-            .h(px(EDITOR_LINE_HEIGHT))
+            .h(px(self.editor_line_height))
             .flex_shrink_0()
             .w_full()
             .child(left)

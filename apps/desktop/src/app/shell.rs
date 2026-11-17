@@ -533,22 +533,28 @@ impl CobDeckApp {
             .child(self.chrome_rule(self.theme.border))
     }
 
-    /// A splitter drag started: hold PTY size syncs in every pane of the
-    /// active workspace so the programs never see intermediate widths while
-    /// the divider moves. The grid still follows the pane, and the actor
-    /// releases the hold on its own after a timeout, so a drag that dies
-    /// without a mouse-up cannot leave the PTY size stale.
+    /// A splitter drag started: hold both grid reflow and PTY size syncs in
+    /// every pane of the active workspace, so the grid (and the program) never
+    /// sees intermediate widths while the divider moves. The pane may clip
+    /// the old grid until release. Each hold releases on its own after a
+    /// timeout of inactivity, so a drag that dies without a mouse-up cannot
+    /// leave the terminal size stale.
     fn begin_split_drag(&mut self, cx: &gpui::App) {
         for pane in self.panes.values() {
-            pane.view.read(cx).session.hold_pty(true);
+            let session = &pane.view.read(cx).session;
+            session.hold_resize(true);
+            session.hold_pty(true);
         }
     }
 
-    /// A splitter drag ended: release the PTY holds so each pane flushes its
-    /// settled size immediately instead of waiting for the settle window.
+    /// A splitter drag ended: apply the newest held grid size once, then
+    /// release the PTY holds so each pane flushes its settled size
+    /// immediately instead of waiting for the settle window.
     fn end_split_drag(&mut self, cx: &gpui::App) {
         for pane in self.panes.values() {
-            pane.view.read(cx).session.hold_pty(false);
+            let session = &pane.view.read(cx).session;
+            session.hold_resize(false);
+            session.hold_pty(false);
         }
     }
 

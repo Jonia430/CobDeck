@@ -45,6 +45,15 @@ impl CobDeckApp {
             return;
         }
 
+        if self.pending_terminal_close.is_some() {
+            if key == "escape" {
+                self.pending_terminal_close = None;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         // The palette is a top-level overlay and must own Escape even when a
         // dialog or an inline editor left stale state behind. Keeping this
         // before the other modal branches is what makes Esc always close it.

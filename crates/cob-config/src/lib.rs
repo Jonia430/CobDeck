@@ -18,6 +18,45 @@ pub enum Language {
     Zh,
 }
 
+/// Which family CobDeck should use for a text surface.
+///
+/// `Auto` follows the theme for code text and the platform UI font for chrome.
+/// `Bundled` explicitly selects the embedded Nerd Font, while `System` names
+/// an installed family without copying or installing it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontChoice {
+    #[default]
+    Auto,
+    Bundled,
+    System(String),
+}
+
+impl FontChoice {
+    pub fn system(family: impl Into<String>) -> Self {
+        let family = family.into().trim().to_string();
+        if family.is_empty() {
+            Self::Auto
+        } else {
+            Self::System(family)
+        }
+    }
+
+    pub fn system_name(&self) -> Option<&str> {
+        match self {
+            Self::System(family) => Some(family),
+            Self::Auto | Self::Bundled => None,
+        }
+    }
+}
+
+fn normalize_font_choice(choice: FontChoice) -> FontChoice {
+    match choice {
+        FontChoice::System(family) => FontChoice::system(family),
+        choice => choice,
+    }
+}
+
 /// Theme file ids. The palette itself lives in `cob-theme` as display data
 /// with no rendering dependency; this re-export keeps the durable identifier
 /// available to the settings layer.
@@ -359,6 +398,13 @@ pub struct AppSettings {
     pub theme: ThemeId,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
+    /// Terminal, editor and diff family. `Auto` keeps the theme's optional
+    /// family and falls back to the embedded Nerd Font.
+    #[serde(default)]
+    pub code_font: FontChoice,
+    /// Window chrome family. `Auto` uses the platform UI font.
+    #[serde(default)]
+    pub ui_font: FontChoice,
     #[serde(default)]
     pub disabled_agents: Vec<String>,
     #[serde(default)]
@@ -425,6 +471,10 @@ struct AppSettingsRaw {
     #[serde(default = "default_font_size")]
     font_size: f32,
     #[serde(default)]
+    code_font: FontChoice,
+    #[serde(default)]
+    ui_font: FontChoice,
+    #[serde(default)]
     disabled_agents: Vec<String>,
     #[serde(default)]
     agents: Vec<AgentDefinition>,
@@ -466,6 +516,8 @@ impl From<AppSettingsRaw> for AppSettings {
             language: raw.language,
             theme: raw.theme,
             font_size: raw.font_size,
+            code_font: raw.code_font,
+            ui_font: raw.ui_font,
             disabled_agents: raw.disabled_agents,
             agents: raw.agents,
             shortcuts: raw.shortcuts,
@@ -521,6 +573,8 @@ impl Default for AppSettings {
             language: Language::En,
             theme: ThemeId::default(),
             font_size: default_font_size(),
+            code_font: FontChoice::Auto,
+            ui_font: FontChoice::Auto,
             disabled_agents: Vec::new(),
             agents: Vec::new(),
             shortcuts: default_shortcuts(),
@@ -555,6 +609,8 @@ impl AppSettings {
 
     fn normalize_in_place(&mut self) {
         self.font_size = self.font_size.clamp(10.0, 22.0);
+        self.code_font = normalize_font_choice(std::mem::take(&mut self.code_font));
+        self.ui_font = normalize_font_choice(std::mem::take(&mut self.ui_font));
         self.window_width = self.window_width.map(|width| width.clamp(760.0, 3840.0));
         self.window_height = self.window_height.map(|height| height.clamp(480.0, 2160.0));
         self.sidebar_width = self.sidebar_width.clamp(200.0, 360.0);
@@ -872,6 +928,32 @@ mod tests {
         );
         let loaded: AppSettings = serde_json::from_str(&json).unwrap();
         assert!(loaded.frosted_panes);
+    }
+
+    #[test]
+    fn font_choices_round_trip_and_normalize() {
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"code_font":{"system":"  Consolas  "},"ui_font":"bundled"}"#)
+                .unwrap();
+        assert_eq!(
+            settings.code_font,
+            FontChoice::System("Consolas".to_string())
+        );
+        assert_eq!(settings.ui_font, FontChoice::Bundled);
+
+        let json = serde_json::to_string(&settings).unwrap();
+        let loaded: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.code_font, settings.code_font);
+        assert_eq!(loaded.ui_font, settings.ui_font);
+
+        let empty = AppSettings {
+            code_font: FontChoice::System("   ".to_string()),
+            ui_font: FontChoice::System(String::new()),
+            ..AppSettings::default()
+        }
+        .normalize();
+        assert_eq!(empty.code_font, FontChoice::Auto);
+        assert_eq!(empty.ui_font, FontChoice::Auto);
     }
 
     #[test]

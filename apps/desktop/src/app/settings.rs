@@ -5,34 +5,6 @@
 
 use super::*;
 
-/// Resolve a theme's `font_family` against the text system.
-///
-/// A theme may name any installed family; when it is missing the bundled Nerd
-/// Font is used and the second element carries the requested name so the
-/// settings page can say so instead of failing silently. It is a free function
-/// because the window that resolves the startup theme does not exist yet.
-pub(super) fn resolve_theme_font(
-    theme: &theme::ThemeSnapshot,
-    cx: &gpui::App,
-) -> (SharedString, Option<SharedString>) {
-    let fallback = SharedString::from(TERMINAL_FONT_FAMILY);
-    let Some(name) = theme.font_family() else {
-        return (fallback, None);
-    };
-    let installed = cx
-        .text_system()
-        .all_font_names()
-        .iter()
-        .any(|font| font == name);
-    if installed {
-        return (SharedString::from(name.to_string()), None);
-    }
-    log::warn!(
-        "theme: font family {name:?} is not installed; falling back to {TERMINAL_FONT_FAMILY}"
-    );
-    (fallback, Some(SharedString::from(name.to_string())))
-}
-
 /// Idle-timeout presets offered by the Settings row, in seconds. `0` is
 /// "never": the 30 s keepalive probe still detects a dead link, so a silent
 /// but healthy connection survives indefinitely.
@@ -79,11 +51,31 @@ impl CobDeckApp {
         }
     }
 
-    /// Resolve the theme's `font_family` against the text system and apply it.
-    fn resolve_terminal_font(&mut self, cx: &Context<Self>) {
-        let (font, missing) = resolve_theme_font(&self.theme, cx);
-        self.terminal_font = font;
-        self.theme_font_missing = missing;
+    /// Resolve the code and UI font choices against the text system.
+    fn resolve_fonts(&mut self, cx: &Context<Self>) {
+        let (code_font, code_missing) =
+            crate::fonts::resolve_code_font(&self.settings.code_font, &self.theme, cx);
+        let (ui_font, ui_missing) = crate::fonts::resolve_ui_font(&self.settings.ui_font, cx);
+        self.terminal_font = code_font;
+        self.code_font_missing = code_missing;
+        self.ui_font = ui_font;
+        self.ui_font_missing = ui_missing;
+    }
+
+    fn refresh_font_catalog(&mut self, cx: &Context<Self>) {
+        self.font_catalog = crate::fonts::available_families(cx);
+    }
+
+    fn apply_font_setting(&mut self, choice: FontChoice, ui: bool, cx: &mut Context<Self>) {
+        if ui {
+            self.settings.ui_font = choice;
+        } else {
+            self.settings.code_font = choice;
+        }
+        self.resolve_fonts(cx);
+        self.apply_terminal_style(cx);
+        self.save_settings();
+        cx.notify();
     }
 
     /// `editor.autoSave = onWindowChange`: save dirty buffers when the window
@@ -380,6 +372,21 @@ impl CobDeckApp {
         options: Vec<AnyElement>,
         cx: &Context<Self>,
     ) -> AnyElement {
+        self.settings_select_with_header(id, kind, width, content, None, options, cx)
+    }
+
+    /// A settings select with an optional control pinned above its scrolling
+    /// options. The font pickers use this for their live search field.
+    fn settings_select_with_header(
+        &self,
+        id: &'static str,
+        kind: SettingsDropdown,
+        width: f32,
+        content: AnyElement,
+        header: Option<AnyElement>,
+        options: Vec<AnyElement>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let theme = &self.theme;
         let open = self.settings_dropdown == Some(kind);
         // A narrow trigger may sit next to another control (the theme folder
@@ -390,15 +397,25 @@ impl CobDeckApp {
             .w(px(width))
             .child(
                 kit::field_trigger(div().id(id).w_full(), theme, open)
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        let opening = this.settings_dropdown != Some(kind);
                         // Opening the theme list is the reload point: a file
                         // added while Settings stayed open shows up without a
                         // separate Reload button.
-                        if kind == SettingsDropdown::Theme && this.settings_dropdown != Some(kind) {
+                        if kind == SettingsDropdown::Theme && opening {
                             this.refresh_themes(cx);
                         }
-                        this.settings_dropdown =
-                            (this.settings_dropdown != Some(kind)).then_some(kind);
+                        if opening
+                            && matches!(kind, SettingsDropdown::CodeFont | SettingsDropdown::UiFont)
+                        {
+                            this.refresh_font_catalog(cx);
+                            this.font_search_query.clear();
+                            this.font_search.update(cx, |field, cx| {
+                                field.set_value("", cx);
+                                field.focus(window);
+                            });
+                        }
+                        this.settings_dropdown = opening.then_some(kind);
                         cx.notify();
                     }))
                     .child(content)
@@ -410,18 +427,28 @@ impl CobDeckApp {
                     ),
             )
             .when(open, |this| {
-                let menu = kit::menu_surface(theme)
+                let mut menu = kit::menu_surface(theme)
                     .id(SharedString::from(format!("{id}-menu")))
                     .absolute()
                     .top(px(36.0))
                     .right_0()
                     .w(px(menu_width))
                     .max_h(px(280.0))
+                    .flex()
+                    .flex_col()
+                    .gap_1();
+                let options = div()
+                    .id(SharedString::from(format!("{id}-options")))
+                    .min_h(px(0.0))
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap_1()
                     .children(options);
+                if let Some(header) = header {
+                    menu = menu.child(header);
+                }
+                let menu = menu.child(options);
                 this.child(deferred(crate::ui::motion::fade_in(
                     menu,
                     "settings-menu-enter",
@@ -602,7 +629,7 @@ impl CobDeckApp {
             // Palette, font, inset and scrollbar width reach the panes
             // together; `TerminalView::apply_style` pushes the palette to the
             // session actor, so there is one path for a theme change.
-            self.resolve_terminal_font(cx);
+            self.resolve_fonts(cx);
             self.apply_terminal_style(cx);
         }
         cx.notify();
@@ -802,6 +829,110 @@ impl CobDeckApp {
             .child(self.settings_appearance(cx))
             .child(self.settings_editor_section(cx))
             .child(self.settings_ssh_section(cx))
+            .into_any_element()
+    }
+
+    fn font_choice_label(&self, choice: &FontChoice, ui: bool) -> String {
+        match choice {
+            FontChoice::Auto if ui => self.tr("System UI font", "系统界面字体").to_string(),
+            FontChoice::Auto => self.tr("Theme font", "跟随主题").to_string(),
+            FontChoice::Bundled => self.tr("Bundled Nerd Font", "内置 Nerd 字体").to_string(),
+            FontChoice::System(family) => family.clone(),
+        }
+    }
+
+    fn font_choice_options(
+        &self,
+        ui: bool,
+        current: &FontChoice,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut options = Vec::new();
+        let query = self.font_search_query.trim().to_lowercase();
+        let matches = |label: &str| query.is_empty() || label.to_lowercase().contains(&query);
+
+        for (choice, label, id) in [
+            (
+                FontChoice::Auto,
+                self.font_choice_label(&FontChoice::Auto, ui),
+                if ui {
+                    "ui-font-system"
+                } else {
+                    "code-font-theme"
+                },
+            ),
+            (
+                FontChoice::Bundled,
+                format!("{} ({TERMINAL_FONT_FAMILY})", self.tr("Bundled", "内置")),
+                if ui {
+                    "ui-font-bundled"
+                } else {
+                    "code-font-bundled"
+                },
+            ),
+        ] {
+            if !matches(&label) {
+                continue;
+            }
+            let selected = current == &choice;
+            options.push(
+                self.settings_menu_option(id, label, selected, cx, move |this, cx| {
+                    this.apply_font_setting(choice.clone(), ui, cx)
+                }),
+            );
+        }
+
+        let mut selected_system_added = false;
+        for family in &self.font_catalog {
+            if family.as_ref().eq_ignore_ascii_case(TERMINAL_FONT_FAMILY) {
+                continue;
+            }
+            let selected = current
+                .system_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(family));
+            if !matches(family) && !selected {
+                continue;
+            }
+            selected_system_added |= selected;
+            let choice = FontChoice::System(family.to_string());
+            options.push(self.settings_menu_option(
+                SharedString::from(format!("{}-font-{family}", if ui { "ui" } else { "code" })),
+                family.to_string(),
+                selected,
+                cx,
+                move |this, cx| this.apply_font_setting(choice.clone(), ui, cx),
+            ));
+        }
+
+        // Keep a saved family visible when it was uninstalled after the app
+        // catalog was built; selecting it again repairs a misspelled setting.
+        if !selected_system_added
+            && let Some(family) = current.system_name()
+            && matches(family)
+        {
+            let choice = current.clone();
+            options.insert(
+                0,
+                self.settings_menu_option(
+                    SharedString::from(format!(
+                        "{}-font-current-{family}",
+                        if ui { "ui" } else { "code" }
+                    )),
+                    family.to_string(),
+                    true,
+                    cx,
+                    move |this, cx| this.apply_font_setting(choice.clone(), ui, cx),
+                ),
+            );
+        }
+        options
+    }
+
+    fn font_search_header(&self) -> AnyElement {
+        div()
+            .px_1()
+            .pt_1()
+            .child(self.font_search.clone())
             .into_any_element()
     }
 
@@ -1013,49 +1144,112 @@ impl CobDeckApp {
                 .into_any_element(),
         );
 
-        // The theme decides the terminal font. When the requested family is
-        // not installed the bundled one is used, and this hint is the only
-        // place that says so.
-        let font_hint = self.theme_font_missing.as_ref().map(|requested| {
+        let code_font_hint = if let Some(requested) = self.code_font_missing.as_ref() {
+            Some((
+                SharedString::from(format!(
+                    "{} \"{}\" {} {}",
+                    self.tr("font", "字体"),
+                    requested,
+                    self.tr("is not installed; using", "未安装，已回退到"),
+                    self.terminal_font
+                )),
+                theme.warn,
+            ))
+        } else if matches!(self.settings.code_font, FontChoice::System(_)) {
+            Some((
+                SharedString::from(self.tr(
+                    "A monospaced family keeps terminal columns aligned.",
+                    "建议选择等宽字体，以保证终端列对齐。",
+                )),
+                theme.muted,
+            ))
+        } else {
+            None
+        };
+        let code_font_label = self.font_choice_label(&self.settings.code_font, false);
+        let code_font_row = settings_row(
+            theme,
+            self.tr("Code font", "代码字体"),
+            code_font_hint,
+            self.settings_select_with_header(
+                "setting-code-font",
+                SettingsDropdown::CodeFont,
+                CONTROL_WIDTH,
+                div()
+                    .flex()
+                    .min_w(px(0.0))
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font(crate::fonts::code_font(self.terminal_font.clone()))
+                            .text_size(px(font_size))
+                            .child("Aa"),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .truncate()
+                            .text_sm()
+                            .text_color(rgba(theme.text))
+                            .child(code_font_label),
+                    )
+                    .into_any_element(),
+                Some(self.font_search_header()),
+                self.font_choice_options(false, &self.settings.code_font, cx),
+                cx,
+            ),
+        );
+
+        let ui_font_hint = self.ui_font_missing.as_ref().map(|requested| {
             (
                 SharedString::from(format!(
-                    "{} \"{}\" — {} {}",
-                    self.tr("theme font", "主题字体"),
+                    "{} \"{}\" {} {}",
+                    self.tr("font", "字体"),
                     requested,
-                    self.tr("not installed, using", "未安装，已回退到"),
-                    self.terminal_font
+                    self.tr("is not installed; using", "未安装，已回退到"),
+                    self.ui_font
                 )),
                 theme.warn,
             )
         });
-        let font_row = settings_row(
+        let ui_font_label = self.font_choice_label(&self.settings.ui_font, true);
+        let ui_font_row = settings_row(
             theme,
-            self.tr("Font", "字体"),
-            font_hint,
-            div()
-                .w(px(CONTROL_WIDTH))
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font_family(self.terminal_font.clone())
-                        .text_size(px(font_size))
-                        .text_color(rgba(theme.text_secondary))
-                        .child("Aa"),
-                )
-                .child(
-                    div()
-                        .min_w(px(0.0))
-                        .overflow_hidden()
-                        .truncate()
-                        .text_xs()
-                        .text_color(rgba(theme.muted))
-                        .child(self.terminal_font.clone()),
-                )
-                .into_any_element(),
+            self.tr("Interface font", "界面字体"),
+            ui_font_hint,
+            self.settings_select_with_header(
+                "setting-ui-font",
+                SettingsDropdown::UiFont,
+                CONTROL_WIDTH,
+                div()
+                    .flex()
+                    .min_w(px(0.0))
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font(gpui::font(self.ui_font.clone()))
+                            .text_size(px(14.0))
+                            .child("Aa"),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .truncate()
+                            .text_sm()
+                            .text_color(rgba(theme.text))
+                            .child(ui_font_label),
+                    )
+                    .into_any_element(),
+                Some(self.font_search_header()),
+                self.font_choice_options(true, &self.settings.ui_font, cx),
+                cx,
+            ),
         );
 
         let window_row = self.settings_toggle_row(
@@ -1156,7 +1350,8 @@ impl CobDeckApp {
             }
         }
         rows.push(font_size_row);
-        rows.push(font_row);
+        rows.push(code_font_row);
+        rows.push(ui_font_row);
         rows.push(window_row);
         rows.push(panes_row);
 

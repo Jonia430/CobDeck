@@ -831,6 +831,7 @@ impl CobDeckApp {
 
         let items = blocks.clone();
         let theme = self.theme.clone();
+        let code_font = self.terminal_font.clone();
         let count = items.len();
         list(self.preview_list.clone(), move |index, _window, _cx| {
             // Item padding replaces the old column's `p_4` + `gap_3`: a list
@@ -854,6 +855,7 @@ impl CobDeckApp {
                     &theme,
                     &items[index],
                     offsets[index],
+                    &code_font,
                 ))
                 .into_any_element()
         })
@@ -903,7 +905,12 @@ impl CobDeckApp {
         };
         let local_x = f32::from(event.position.x - bounds.origin.x) - f32::from(offset.x);
         let local_y = f32::from(event.position.y - bounds.origin.y) - f32::from(offset.y);
-        let (line, column) = editor_line_column(local_x, local_y);
+        let (line, column) = editor_line_column(
+            local_x,
+            local_y,
+            self.editor_char_width,
+            self.editor_line_height,
+        );
         let Some(file) = self.active_file() else {
             return;
         };
@@ -968,7 +975,12 @@ impl CobDeckApp {
         };
         let local_x = f32::from(event.position.x - bounds.origin.x) - f32::from(offset.x);
         let local_y = f32::from(event.position.y - bounds.origin.y) - f32::from(offset.y);
-        let (line, column) = editor_line_column(local_x, local_y);
+        let (line, column) = editor_line_column(
+            local_x,
+            local_y,
+            self.editor_char_width,
+            self.editor_line_height,
+        );
         if let Some(file) = self.active_file_mut() {
             if file.selection_anchor.is_none() {
                 return;
@@ -1350,6 +1362,22 @@ impl CobDeckApp {
             .into_any_element()
     }
 
+    /// Measure the code font once per family and editor text size. These
+    /// metrics are shared by all editor lines, the diff hit test and the
+    /// virtual list's row width.
+    pub(super) fn refresh_editor_metrics(&mut self, window: &Window) {
+        let key = (self.terminal_font.clone(), EDITOR_FONT_SIZE.to_bits());
+        if self.editor_metrics_key.as_ref() == Some(&key) {
+            return;
+        }
+        let font = crate::fonts::code_font(self.terminal_font.clone());
+        let (char_width, line_height) =
+            crate::ui::terminal::metrics(window, &font, px(EDITOR_FONT_SIZE));
+        self.editor_char_width = f32::from(char_width).max(1.0);
+        self.editor_line_height = f32::from(line_height).max(EDITOR_LINE_HEIGHT);
+        self.editor_metrics_key = Some(key);
+    }
+
     /// Build one fixed-height row of the virtualized plain-text editor.
     /// `uniform_list` only asks for the visible slice, so this stays cheap even
     /// for a buffer at the 5000-line cap.
@@ -1464,7 +1492,7 @@ impl CobDeckApp {
             let after_highlights = crate::find::clip(&highlights, cursor_byte, line.len());
             div()
                 .flex()
-                .h(px(EDITOR_LINE_HEIGHT))
+                .h(px(self.editor_line_height))
                 .min_w(px(min_row_width))
                 .child(gutter)
                 .child(
@@ -1492,7 +1520,7 @@ impl CobDeckApp {
         } else if highlights.is_empty() {
             div()
                 .flex()
-                .h(px(EDITOR_LINE_HEIGHT))
+                .h(px(self.editor_line_height))
                 .min_w(px(min_row_width))
                 .child(gutter)
                 .child(
@@ -1518,7 +1546,7 @@ impl CobDeckApp {
         } else {
             div()
                 .flex()
-                .h(px(EDITOR_LINE_HEIGHT))
+                .h(px(self.editor_line_height))
                 .min_w(px(min_row_width))
                 .child(gutter)
                 .child(
@@ -2030,7 +2058,7 @@ impl CobDeckApp {
             let line_count = lines.len();
             let hidden_lines = lines.hidden_lines;
             let total_lines = line_count + hidden_lines;
-            let min_row_width = EDITOR_GUTTER + lines.max_columns as f32 * EDITOR_CHAR_WIDTH;
+            let min_row_width = EDITOR_GUTTER + lines.max_columns as f32 * self.editor_char_width;
             let processor = cx.processor(move |this, range: Range<usize>, _window, _cx| {
                 let mut items = Vec::with_capacity(range.len());
                 let Some(file) = this.active_file() else {
@@ -2063,7 +2091,7 @@ impl CobDeckApp {
                 .min_h(px(0.0))
                 .flex()
                 .flex_col()
-                .font_family(TERMINAL_FONT_FAMILY)
+                .font(crate::fonts::code_font(self.terminal_font.clone()))
                 .cursor(CursorStyle::IBeam)
                 .track_focus(&self.editor_focus)
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::editor_mouse_down))

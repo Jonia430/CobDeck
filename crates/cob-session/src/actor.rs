@@ -20,6 +20,7 @@ use cob_agent::{
 };
 
 use crate::SessionConfig;
+use crate::process::ProcessActivity;
 use crate::shell;
 
 pub type SessionId = u64;
@@ -150,6 +151,10 @@ pub struct SessionHandle {
     /// cmd.exe and POSIX shells leave it `None` and use the process cwd.
     reported_cwd: Arc<Mutex<Option<PathBuf>>>,
     search: Arc<Mutex<SearchSnapshot>>,
+    /// Updated by the local process watcher or the SSH process probe. Kept
+    /// separate from `SessionMeta` because activity changes every poll while
+    /// the visible metadata often does not.
+    process_activity: Arc<std::sync::Mutex<ProcessActivity>>,
     cmd: CbSender<Command>,
 }
 
@@ -255,6 +260,14 @@ impl SessionHandle {
         let _ = self.cmd.send(Command::HoldPty(held));
     }
 
+    /// Hold grid reflow while a splitter is being dragged. Resizes still enter
+    /// the ordered command queue, but only the newest size is applied when the
+    /// hold is released. Like the PTY hold, it also releases itself after a
+    /// period without a new resize.
+    pub fn hold_resize(&self, held: bool) {
+        let _ = self.cmd.send(Command::HoldResize(held));
+    }
+
     /// Tell the emulator how big one painted cell is. Programs use it for
     /// CSI 14 t / 16 t replies (text-area pixel size and cell size).
     pub fn set_cell_size(&self, width: u16, height: u16) {
@@ -305,6 +318,36 @@ impl SessionHandle {
 
     pub fn meta(&self) -> Arc<SessionMeta> {
         self.meta.lock().clone()
+    }
+
+    /// Last observed process activity for this pane.
+    pub fn process_activity(&self) -> ProcessActivity {
+        *self
+            .process_activity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Refresh a local pane's process tree. Stream sessions (SSH) have no
+    /// local process tree and return the last remote probe result.
+    pub fn refresh_process_activity(&self) -> ProcessActivity {
+        if let Some(shell_pid) = self.shell_pid
+            && let Some(activity) = crate::process::inspect_activity(shell_pid)
+        {
+            *self
+                .process_activity
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = activity;
+        }
+        self.process_activity()
+    }
+
+    /// Publish a process observation made outside the actor (the SSH probe).
+    pub fn observe_process_activity(&self, activity: ProcessActivity) {
+        *self
+            .process_activity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = activity;
     }
 
     /// Search the scrollback and the live screen on the session thread. The
@@ -360,6 +403,9 @@ enum Command {
     /// The grid keeps resizing freely; only the PTY size sync is paused
     /// (splitter drag). Releasing the hold flushes a pending settled size.
     HoldPty(bool),
+    /// Coalesce grid reflows while the splitter moves. Releasing applies only
+    /// the newest pending size.
+    HoldResize(bool),
     /// Painted cell metrics, used to answer CSI 14/16 size queries.
     SetCellSize {
         width: u16,
@@ -598,16 +644,12 @@ pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
         .agents
         .clone()
         .unwrap_or_else(|| resolve_registry(&[], &[]));
-    if let Some(shell_pid) = shell_pid {
-        crate::process::spawn_watcher(id, shell_pid, registry, feed_tx, config.process_poll);
-    }
-
     let backend: Box<dyn Backend> = Box::new(LocalBackend {
         writer,
         master,
         killer,
     });
-    spawn_actor(
+    let handle = spawn_actor(
         ActorConfig {
             cols,
             rows,
@@ -619,7 +661,18 @@ pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
         },
         backend,
         feed_rx,
-    )
+    )?;
+    if let Some(shell_pid) = shell_pid {
+        crate::process::spawn_watcher(
+            id,
+            shell_pid,
+            registry,
+            feed_tx,
+            config.process_poll,
+            handle.process_activity.clone(),
+        );
+    }
+    Ok(handle)
 }
 
 /// Start a session whose bytes come from an external transport (SSH).
@@ -719,8 +772,10 @@ fn spawn_actor(
         pending_sync: false,
         last_apply: Instant::now(),
         last_synced: (config.cols.max(2), config.rows.max(1)),
+        resize_hold: false,
+        resize_hold_since: Instant::now(),
         pty_hold: false,
-        hold_since: Instant::now(),
+        pty_hold_since: Instant::now(),
     };
     actor.publish_now();
 
@@ -740,6 +795,7 @@ fn spawn_actor(
         meta,
         reported_cwd,
         search,
+        process_activity: Arc::new(std::sync::Mutex::new(ProcessActivity::default())),
         cmd: cmd_tx,
     })
 }
@@ -858,9 +914,10 @@ const COMMAND_CAPACITY: usize = 256;
 /// backpressure to the UI through [`COMMAND_CAPACITY`].
 const STREAM_COMMAND_CAPACITY: usize = 256;
 
-/// The grid follows the pane immediately; the PTY is only told about a size
-/// after it has stayed unchanged for this long. A split drag flushes earlier
-/// via `Command::HoldPty(false)`. See docs/RESIZE.md "Grid live / PTY settled".
+/// Outside a split drag, the grid follows the pane immediately and the PTY is
+/// told about the size after it has stayed unchanged for this long. Releasing
+/// `HoldResize(false)` applies the final grid size and `HoldPty(false)` flushes
+/// it immediately. See docs/RESIZE.md "Split hold / Grid & PTY settled".
 const PTY_SYNC_SETTLE: Duration = Duration::from_millis(150);
 
 /// The PTY is never told a width below this, no matter how narrow the pane:
@@ -868,10 +925,11 @@ const PTY_SYNC_SETTLE: Duration = Duration::from_millis(150);
 /// that no reflow can join back.
 const PTY_MIN_COLS: u16 = 20;
 
-/// `HoldPty(true)` pauses settled PTY syncs during a splitter drag; the hold
-/// releases on its own after this long so a lost mouse-up cannot leave the
-/// PTY size stale forever.
-const PTY_HOLD_TIMEOUT: Duration = Duration::from_secs(2);
+/// `HoldResize(true)` and `HoldPty(true)` pause grid and transport resizes
+/// during a splitter drag. Each hold releases on its own after this long
+/// without a new resize, so a lost mouse-up cannot leave the terminal size
+/// stale forever; a drag that keeps moving refreshes the deadline.
+const HOLD_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Default gap between published frames and the initial actor tick. A
 /// software-rendered UI raises both with `Command::SetFrameInterval`; the tick
@@ -937,7 +995,11 @@ struct Actor {
     /// A splitter drag is active: keep the PTY on the previous settled size so
     /// the program never re-renders at intermediate widths.
     pty_hold: bool,
-    hold_since: Instant,
+    pty_hold_since: Instant,
+    /// A splitter drag is active: keep the rendered grid at the previous size
+    /// until the pointer is released.
+    resize_hold: bool,
+    resize_hold_since: Instant,
 }
 
 /// How long to wait for `Feed::Eof` after an exit was reported. The waiter and
@@ -987,7 +1049,8 @@ impl Actor {
                     // arrived before it. A drag through many widths costs one
                     // reflow instead of one per frame. The PTY is synced
                     // separately once the size settles (see flush_pty_sync).
-                    if let Some((cols, rows)) = self.pending_resize.take()
+                    if !self.resize_hold
+                        && let Some((cols, rows)) = self.pending_resize.take()
                         && let Some(code) = self.apply_resize(cols, rows, &feed_rx)
                     {
                         self.finish(code, false);
@@ -1002,14 +1065,28 @@ impl Actor {
                     // A hold set at drag start releases on its own after a
                     // while, so a drag that dies without a mouse-up cannot
                     // leave the PTY size stale forever.
-                    if self.pty_hold && self.hold_since.elapsed() >= PTY_HOLD_TIMEOUT {
+                    if self.pty_hold && self.pty_hold_since.elapsed() >= HOLD_TIMEOUT {
                         self.pty_hold = false;
+                    }
+                    if self.resize_hold
+                        && self.resize_hold_since.elapsed() >= HOLD_TIMEOUT
+                    {
+                        self.resize_hold = false;
                     }
                     // vte buffers DEC 2026 updates but leaves the deadline
                     // to the host; poll it so a stalled program cannot trap
                     // output in the sync buffer forever.
                     if let Some(output) = self.terminal.flush_sync_if_expired() {
                         self.apply_output(output);
+                        self.dirty = true;
+                    }
+                    // The repair moves grid rows. A splitter drag keeps the
+                    // grid frozen, so a settle armed just before the drag must
+                    // wait (and may expire) instead of shifting it mid-gesture.
+                    if !self.resize_hold
+                        && !self.pty_hold
+                        && self.terminal.settle_post_resize_repaint()
+                    {
                         self.dirty = true;
                     }
                     if self.dirty {
@@ -1089,6 +1166,16 @@ impl Actor {
                 // one is applied on the next tick after draining output that
                 // arrived before it. One reflow per tick instead of one per
                 // frame during a splitter drag.
+                //
+                // A size is also a heartbeat for an active drag hold. Without
+                // this, a drag longer than HOLD_TIMEOUT would silently resume
+                // intermediate reflows and PTY syncs mid-gesture.
+                if self.resize_hold {
+                    self.resize_hold_since = Instant::now();
+                }
+                if self.pty_hold {
+                    self.pty_hold_since = Instant::now();
+                }
                 self.pending_resize = Some((cols, rows));
                 true
             }
@@ -1099,7 +1186,7 @@ impl Actor {
                 // instead of waiting out PTY_SYNC_SETTLE.
                 self.pty_hold = held;
                 if held {
-                    self.hold_since = Instant::now();
+                    self.pty_hold_since = Instant::now();
                 } else {
                     if let Some((cols, rows)) = self.pending_resize.take()
                         && let Some(code) = self.apply_resize(cols, rows, feed_rx)
@@ -1107,6 +1194,17 @@ impl Actor {
                         return self.finish(code, false);
                     }
                     self.flush_pty_sync();
+                }
+                true
+            }
+            Command::HoldResize(held) => {
+                self.resize_hold = held;
+                if held {
+                    self.resize_hold_since = Instant::now();
+                } else if let Some((cols, rows)) = self.pending_resize.take()
+                    && let Some(code) = self.apply_resize(cols, rows, feed_rx)
+                {
+                    return self.finish(code, false);
                 }
                 true
             }
@@ -1272,6 +1370,7 @@ impl Actor {
             self.emit_error(format!("resize failed: {error}"));
         } else {
             self.last_synced = (cols, rows);
+            self.terminal.note_pty_resize();
         }
         self.pending_sync = false;
     }
@@ -1527,6 +1626,14 @@ mod tests {
             thread::sleep(Duration::from_millis(15));
         }
         false
+    }
+
+    fn first_visible_content(frame: &Frame) -> Option<String> {
+        frame
+            .visible_text()
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .map(str::to_string)
     }
 
     fn wait_for_size(handle: &SessionHandle, cols: u16, rows: u16) -> Arc<Frame> {
@@ -2124,6 +2231,85 @@ mod tests {
     }
 
     #[test]
+    fn hold_resize_applies_only_the_final_grid_size() {
+        let (handle, peer) = spawn_stream(40, 10, 1000, "hold-resize".to_string()).expect("spawn");
+        for line in 0..20 {
+            peer.output(format!("line-{line:02}\r\n").as_bytes());
+        }
+        assert!(wait_for_text(&handle, "line-19", Duration::from_secs(2)));
+
+        handle.hold_resize(true);
+        handle.resize(30, 8);
+        handle.resize(20, 6);
+        // Commands are handled in order. A scroll queued behind the resizes is
+        // only visible after those resizes were consumed, so this frame proves
+        // the assertion below cannot pass on the pre-command frame.
+        handle.scroll(1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let held = loop {
+            if let Some(frame) = handle.frames().peek()
+                && frame.display_offset > 0
+            {
+                break frame;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the actor never processed the queued scroll"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            (held.cols, held.rows),
+            (40, 10),
+            "the grid reflowed during the drag"
+        );
+
+        handle.scroll_to_bottom();
+        handle.hold_resize(false);
+        wait_for_size(&handle, 20, 6);
+    }
+
+    #[test]
+    fn hold_resize_survives_a_long_drag() {
+        let (handle, _peer) = spawn_stream(40, 10, 1000, "hold-long".to_string()).expect("spawn");
+        handle.hold_resize(true);
+
+        // Keep moving for longer than the inactivity timeout: every Resize is
+        // a heartbeat, so the hold must not expire mid-gesture.
+        let started = Instant::now();
+        let mut step = 0;
+        while started.elapsed() < HOLD_TIMEOUT + Duration::from_millis(300) {
+            handle.resize(if step % 2 == 0 { 30 } else { 20 }, 7);
+            step += 1;
+            thread::sleep(Duration::from_millis(150));
+        }
+
+        let held = handle.frames().peek().expect("held frame");
+        assert_eq!(
+            (held.cols, held.rows),
+            (40, 10),
+            "the hold expired during a moving drag"
+        );
+
+        handle.resize(20, 7);
+        handle.hold_resize(false);
+        wait_for_size(&handle, 20, 7);
+    }
+
+    #[test]
+    fn hold_resize_releases_itself_after_the_timeout() {
+        let (handle, _peer) =
+            spawn_stream(40, 10, 1000, "hold-timeout".to_string()).expect("spawn");
+        handle.hold_resize(true);
+        handle.resize(30, 8);
+
+        // No explicit release: a lost mouse-up must not freeze the pane at the
+        // pre-drag size forever.
+        thread::sleep(HOLD_TIMEOUT + Duration::from_millis(500));
+        wait_for_size(&handle, 30, 8);
+    }
+
+    #[test]
     fn settled_pty_size_is_clamped_to_a_usable_minimum_width() {
         let (handle, mut peer) = spawn_stream(40, 10, 1000, "min".to_string()).expect("spawn");
         handle.resize(5, 20);
@@ -2406,11 +2592,45 @@ mod tests {
             "PowerShell prompt did not appear"
         );
 
-        handle.resize(40, 8);
-        wait_for_size(&handle, 40, 8);
+        handle.resize(12, 8);
+        let baseline = wait_for_size(&handle, 12, 8);
+        // Let ConPTY deliver SIGWINCH and PowerShell repaint the active
+        // prompt. Wait for the frames to settle (at least 700 ms, then 200 ms
+        // without a new frame) instead of sampling once after a fixed sleep:
+        // the settle repair publishes a frame when it moves the prompt back,
+        // and a dropped repair leaves the wrapped tail stable.
+        let started = Instant::now();
+        let mut last_generation = baseline.generation;
+        let mut quiet_since = Instant::now();
+        let deadline = started + Duration::from_secs(5);
+        loop {
+            if let Some(frame) = handle.frames.peek()
+                && frame.generation != last_generation
+            {
+                last_generation = frame.generation;
+                quiet_since = Instant::now();
+            }
+            if started.elapsed() >= Duration::from_millis(700)
+                && quiet_since.elapsed() >= Duration::from_millis(200)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the ConPTY repaint never settled:\n{}",
+                handle
+                    .frames
+                    .peek()
+                    .map(|frame| frame.visible_text())
+                    .unwrap_or_default()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let frame = wait_for_size(&handle, 12, 8);
         assert!(
-            wait_for_text(&handle, "PS ", Duration::from_secs(5)),
-            "prompt disappeared after shrinking the ConPTY"
+            first_visible_content(&frame).is_some_and(|line| line.starts_with("PS ")),
+            "prompt start disappeared after the ConPTY repaint:\n{}",
+            frame.visible_text()
         );
 
         handle.resize(70, 14);
@@ -2574,6 +2794,50 @@ mod tests {
             }
         }
         assert!(arrived, "session output did not arrive");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn close_probe_sees_a_running_script_child() {
+        let handle = spawn_local(SessionConfig {
+            program: Some("cmd.exe".to_string()),
+            args: vec!["/c".to_string(), "ping -n 8 127.0.0.1 >nul".to_string()],
+            ..SessionConfig::default()
+        })
+        .expect("spawn");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let activity = handle.refresh_process_activity();
+            if activity.is_running() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the close probe never saw cmd.exe's ping child"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        handle.kill();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn close_probe_does_not_treat_an_idle_shell_as_work() {
+        let handle = spawn_local(SessionConfig {
+            program: Some("cmd.exe".to_string()),
+            ..SessionConfig::default()
+        })
+        .expect("spawn");
+        assert!(
+            wait_for_text(&handle, ">", Duration::from_secs(10)),
+            "cmd.exe prompt did not appear"
+        );
+        let activity = handle.refresh_process_activity();
+        assert!(
+            activity.observed && !activity.is_running(),
+            "an idle shell was reported as running work: {activity:?}"
+        );
+        handle.kill();
     }
 
     #[test]

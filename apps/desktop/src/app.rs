@@ -10,13 +10,13 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use cob_agent::{
-    AgentDefinition, AgentHealth, AgentView, DiscoveryOptions, ProcessProbe, RegistryAgent,
-    SessionStatus, ShellKind, discover_local, resolve_registry, searchable_bins, tokenize_args,
+    AgentDefinition, AgentHealth, AgentView, DiscoveryOptions, RegistryAgent, SessionStatus,
+    ShellKind, discover_local, resolve_registry, searchable_bins, tokenize_args,
     validate_definition,
 };
 use cob_config::{
-    AppSettings, AutoSaveMode, ExplorerSortOrder, Language, PostCommitCommand, SmartCommitChanges,
-    ThemeId, UntrackedChanges,
+    AppSettings, AutoSaveMode, ExplorerSortOrder, FontChoice, Language, PostCommitCommand,
+    SmartCommitChanges, ThemeId, UntrackedChanges,
 };
 use cob_connections::SavedSession;
 use cob_explorer::{
@@ -39,7 +39,7 @@ use cob_scm::{
     ValidationSeverity, validate_commit_message,
 };
 use cob_search::SearchOptions;
-use cob_session::{SessionConfig, SessionHandle, SessionKind, spawn_local};
+use cob_session::{ProcessActivity, SessionConfig, SessionHandle, SessionKind, spawn_local};
 use cob_ssh::{SshAuth, SshConfig, SshControl, SshSession};
 use cob_workspace::WorkspaceSet;
 use gpui::prelude::*;
@@ -138,6 +138,9 @@ const EDITOR_LINE_HEIGHT: f32 = 18.0;
 const EDITOR_PADDING: f32 = 8.0;
 const EDITOR_GUTTER: f32 = 44.0;
 const EDITOR_CHAR_WIDTH: f32 = 7.2;
+/// `text_xs()` size used by the editor and diff. Metrics are measured once per
+/// resolved code family rather than derived from the bundled font's advance.
+const EDITOR_FONT_SIZE: f32 = 12.0;
 
 // Row heights of the virtualised dock lists. A painted row and the empty
 // placeholder a `uniform_list` uses for an out-of-range index must share one
@@ -223,6 +226,7 @@ impl SpaceRuntime {
 pub(super) enum KeyboardOwner {
     Layout,
     AppCloseConfirm,
+    TerminalCloseConfirm,
     NewTabInput,
     SshDeleteConfirm,
     SshPicker,
@@ -266,6 +270,7 @@ impl KeyboardOwner {
         match self {
             Layout | ContextMenu | SettingsDropdown | BranchInput | InlineFileEdit => false,
             AppCloseConfirm
+            | TerminalCloseConfirm
             | NewTabInput
             | SshDeleteConfirm
             | SshPicker
@@ -300,6 +305,7 @@ impl KeyboardOwner {
 pub(super) struct ModalSurfaces {
     pub startup_remote: bool,
     pub app_close: bool,
+    pub terminal_close: bool,
     pub palette: bool,
     pub settings_reset: bool,
     pub shortcut_recording: bool,
@@ -336,6 +342,8 @@ impl ModalSurfaces {
             StartupRemote
         } else if self.app_close {
             AppCloseConfirm
+        } else if self.terminal_close {
+            TerminalCloseConfirm
         } else if self.palette {
             Palette
         } else if self.settings_reset {
@@ -691,6 +699,23 @@ struct PendingDiscard {
     staged: bool,
 }
 
+/// A tab or pane close waiting for the user to acknowledge that terminal
+/// processes will be terminated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingTerminalClose {
+    target: TerminalCloseTarget,
+    title: String,
+    running_panes: usize,
+    running_processes: usize,
+    agent_names: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TerminalCloseTarget {
+    Tab(String),
+    Pane(String),
+}
+
 /// The state of the editor's find/replace bar.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FindOption {
@@ -805,6 +830,8 @@ enum SettingsTab {
 enum SettingsDropdown {
     Language,
     Theme,
+    CodeFont,
+    UiFont,
     AutoSave,
     SshIdleTimeout,
 }
@@ -1709,6 +1736,8 @@ pub struct CobDeckApp {
     workspace_input: Option<Entity<TextField>>,
     workspace_error: Option<String>,
     pending_workspace_close: Option<String>,
+    /// A tab/pane close waiting because one of its terminals still has work.
+    pending_terminal_close: Option<PendingTerminalClose>,
     /// A discard click waiting for confirmation in the modal.
     pending_discard: Option<PendingDiscard>,
     pending_move_conflict: Option<PendingMoveConflict>,
@@ -1895,12 +1924,23 @@ pub struct CobDeckApp {
     /// legacy accent policy on Windows 10, vibrancy on macOS), so chrome must
     /// paint opaque planes when the platform says no.
     backdrop_active: bool,
-    /// The terminal font family in effect: the theme's `font_family` when the
-    /// text system has it, otherwise the bundled Nerd Font.
+    /// The resolved code font shared by terminal, editor, diff and Markdown.
+    /// `Auto` follows the theme, and any unavailable family falls back to the
+    /// bundled Nerd Font.
     terminal_font: SharedString,
-    /// Set when the theme asked for a family that is not installed; the
+    /// Set when code settings asked for a family that is not installed; the
     /// settings page shows it so the fallback is not silent.
-    theme_font_missing: Option<SharedString>,
+    code_font_missing: Option<SharedString>,
+    /// Resolved interface font used by the root element.
+    ui_font: SharedString,
+    /// A missing UI family is reported beside its picker.
+    ui_font_missing: Option<SharedString>,
+    /// Installed families cached for the Settings pickers. Rescanning
+    /// DirectWrite on every frame would make an open menu needlessly expensive.
+    font_catalog: Vec<SharedString>,
+    /// Search text shared by the code and interface font pickers.
+    font_search: Entity<TextField>,
+    font_search_query: String,
     settings_path: PathBuf,
     show_settings: bool,
     settings_tab: SettingsTab,
@@ -1937,6 +1977,12 @@ pub struct CobDeckApp {
     /// carries the `(tab, revision)` it was built for, so a repaint compares two
     /// integers instead of re-scanning the buffer to decide whether to reuse it.
     editor_lines_cache: RefCell<Option<(String, Rc<EditorLineIndex>)>>,
+    /// Actual advance and row height of the selected code font at the
+    /// editor's 12px text size. Click mapping, virtual-row geometry and diff
+    /// hit testing all use these instead of assuming the bundled font's width.
+    editor_char_width: f32,
+    editor_line_height: f32,
+    editor_metrics_key: Option<(SharedString, u32)>,
     /// Monotonic ticket for a user-requested editor open. An async load that
     /// completes after a newer request must not steal the active tab or
     /// revive a tab the user closed.
@@ -2102,11 +2148,15 @@ impl CobDeckApp {
             .map(PathBuf::from)
             .unwrap_or_else(|| storage::themes_dir(&global_state_path));
         theme::configure(&theme_dir, &settings.theme);
-        // The restored theme may name a font; resolve it before the first pane
-        // is created, so the startup window already uses it.
+        // Resolve code and UI fonts before the first pane is created, so the
+        // startup window already uses the saved choices.
         let theme_snapshot = theme::snapshot();
-        let (terminal_font, theme_font_missing) =
-            self::settings::resolve_theme_font(&theme_snapshot, cx);
+        let font_catalog = crate::fonts::available_families(cx);
+        let (terminal_font, code_font_missing) =
+            crate::fonts::resolve_code_font(&settings.code_font, &theme_snapshot, cx);
+        let (ui_font, ui_font_missing) = crate::fonts::resolve_ui_font(&settings.ui_font, cx);
+        let font_search =
+            cx.new(|cx| TextField::new("", "Search installed fonts", false, cx).compact());
 
         // The reveal eye's tooltip is localised, but the field is created
         // before the app exists; `sync_ssh_secret_tooltip` fills it in below
@@ -2228,6 +2278,7 @@ impl CobDeckApp {
             workspace_input: None,
             workspace_error: None,
             pending_workspace_close: None,
+            pending_terminal_close: None,
             pending_discard: None,
             pending_move_conflict: None,
             fs: None,
@@ -2296,6 +2347,9 @@ impl CobDeckApp {
             preview_list_key: std::cell::Cell::new(None),
             markdown_cache: markdown::PreviewCache::default(),
             editor_lines_cache: RefCell::new(None),
+            editor_char_width: EDITOR_CHAR_WIDTH,
+            editor_line_height: EDITOR_LINE_HEIGHT,
+            editor_metrics_key: None,
             editor_open_seq: 0,
             frame_budget: FrameBudget::default(),
             // WARP redraws the whole window on the CPU; transitions only add
@@ -2384,7 +2438,12 @@ impl CobDeckApp {
             window_material_applied: false,
             backdrop_active: false,
             terminal_font,
-            theme_font_missing,
+            code_font_missing,
+            ui_font,
+            ui_font_missing,
+            font_catalog,
+            font_search,
+            font_search_query: String::new(),
             settings_path,
             show_settings: false,
             settings_tab: SettingsTab::General,
@@ -2399,6 +2458,15 @@ impl CobDeckApp {
             last_window_size_check: Instant::now() - Duration::from_secs(1),
             last_window_active: true,
         };
+        let font_search = app.font_search.clone();
+        cx.observe(&font_search, |this, field, cx| {
+            let query = field.read(cx).value().to_string();
+            if query != this.font_search_query {
+                this.font_search_query = query;
+                cx.notify();
+            }
+        })
+        .detach();
         if let Some(warning) = app.connections.take_warnings().into_iter().next() {
             app.error = Some(match warning.backup {
                 Some(backup) => format!("{} ({})", warning.message, backup.display()),
@@ -2996,6 +3064,7 @@ impl Render for CobDeckApp {
         self.remember_window_size(window);
         self.sync_window_material(window);
         self.handle_window_autosave(window, cx);
+        self.refresh_editor_metrics(window);
         if self.startup_remote.is_some() && !self.startup_started {
             self.startup_started = true;
             self.start_remote_restore(window, cx);
@@ -3140,6 +3209,10 @@ impl Render for CobDeckApp {
             .pending_workspace_close
             .is_some()
             .then(|| self.close_workspace_modal(cx));
+        let terminal_close_modal = self
+            .pending_terminal_close
+            .is_some()
+            .then(|| self.terminal_close_modal(cx));
         let discard_modal = self
             .pending_discard
             .is_some()
@@ -3198,7 +3271,7 @@ impl Render for CobDeckApp {
             .h(px(root_height))
             .bg(root_background)
             .text_color(rgba(self.theme.text))
-            .font_family("Segoe UI")
+            .font(gpui::font(self.ui_font.clone()))
             .capture_key_down(cx.listener(Self::capture_key))
             // The editor resizer drag is tracked on the root: the pointer can
             // move past the splitter (in either direction), so a handler on
@@ -3288,6 +3361,7 @@ impl Render for CobDeckApp {
             .children(workspace_modal)
             .children(new_tab_modal)
             .children(close_workspace_modal)
+            .children(terminal_close_modal)
             .children(discard_modal)
             .children(move_conflict_modal)
             .children(file_dialog_modal)
@@ -3788,10 +3862,10 @@ fn line_column_offset(text: &str, line: usize, column: usize) -> usize {
 
 /// Map a point in editor-body coordinates (scroll offset already applied) to a
 /// zero-based line and character column.
-fn editor_line_column(x: f32, y: f32) -> (usize, usize) {
-    let line = ((y - EDITOR_PADDING).max(0.0) / EDITOR_LINE_HEIGHT).floor() as usize;
+fn editor_line_column(x: f32, y: f32, char_width: f32, line_height: f32) -> (usize, usize) {
+    let line = ((y - EDITOR_PADDING).max(0.0) / line_height).floor() as usize;
     let text_x = (x - EDITOR_PADDING - EDITOR_GUTTER).max(0.0);
-    let column = (text_x / EDITOR_CHAR_WIDTH).round() as usize;
+    let column = (text_x / char_width).round() as usize;
     (line, column)
 }
 
@@ -4035,6 +4109,7 @@ mod tests {
             KeyboardOwner::WorkspaceInput,
             KeyboardOwner::Hunks,
             KeyboardOwner::AppCloseConfirm,
+            KeyboardOwner::TerminalCloseConfirm,
         ] {
             assert!(
                 owner.covers_window(),
@@ -4444,7 +4519,12 @@ mod tests {
     fn editor_point_maps_to_the_clicked_character() {
         // First character of the first line (padding + gutter).
         assert_eq!(
-            editor_line_column(EDITOR_PADDING + EDITOR_GUTTER, EDITOR_PADDING),
+            editor_line_column(
+                EDITOR_PADDING + EDITOR_GUTTER,
+                EDITOR_PADDING,
+                EDITOR_CHAR_WIDTH,
+                EDITOR_LINE_HEIGHT,
+            ),
             (0, 0)
         );
         // Third line, fourth column.
@@ -4452,11 +4532,16 @@ mod tests {
             editor_line_column(
                 EDITOR_PADDING + EDITOR_GUTTER + EDITOR_CHAR_WIDTH * 3.0,
                 EDITOR_PADDING + EDITOR_LINE_HEIGHT * 2.4,
+                EDITOR_CHAR_WIDTH,
+                EDITOR_LINE_HEIGHT,
             ),
             (2, 3)
         );
         // Clicks in the gutter or above the text clamp to column zero.
-        assert_eq!(editor_line_column(2.0, 1.0), (0, 0));
+        assert_eq!(
+            editor_line_column(2.0, 1.0, EDITOR_CHAR_WIDTH, EDITOR_LINE_HEIGHT),
+            (0, 0)
+        );
     }
 
     #[test]
@@ -4465,6 +4550,8 @@ mod tests {
         let (line, column) = editor_line_column(
             EDITOR_PADDING + EDITOR_GUTTER + 500.0,
             EDITOR_PADDING + EDITOR_LINE_HEIGHT * 500.0,
+            EDITOR_CHAR_WIDTH,
+            EDITOR_LINE_HEIGHT,
         );
         assert_eq!(line_column_offset(text, line, column), text.len());
     }

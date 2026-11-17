@@ -75,6 +75,18 @@ pub enum ProcessProbe {
     Unavailable,
 }
 
+/// A successful remote process read used by both agent attribution and the
+/// close-tab guard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessObservation {
+    pub agent: Option<ProcessMatch>,
+    /// Processes below the pane's interactive shell. The SSH exec used to take
+    /// the snapshot is a sibling of that shell, not one of these processes.
+    /// `None` when multiple session-like children make the interactive branch
+    /// ambiguous; agent attribution still works from the same snapshot.
+    pub running_processes: Option<usize>,
+}
+
 /// One process from a platform snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessEntry {
@@ -195,6 +207,44 @@ pub fn identify_agent_from_ps(output: &str, registry: &[RegistryAgent]) -> Proce
         return ProcessProbe::Unavailable;
     };
     ProcessProbe::Snapshot(identify_agent(root, &processes, registry))
+}
+
+/// Read both the attributed agent and the interactive shell's live subtree.
+///
+/// `None` has the same meaning as [`ProcessProbe::Unavailable`]: a failed or
+/// untrustworthy snapshot must not make a running remote script look idle.
+pub fn observe_processes_from_ps(
+    output: &str,
+    registry: &[RegistryAgent],
+) -> Option<ProcessObservation> {
+    let (shell_pid, processes) = parse_probe(output)?;
+    if processes.is_empty() || !processes.iter().any(|entry| entry.pid == shell_pid) {
+        return None;
+    }
+    let (root, probe_branch) = probe_root(shell_pid, &processes)?;
+    let interactive_shell = processes
+        .iter()
+        .find(|entry| entry.parent == root && entry.pid != probe_branch && is_shell_process(entry))
+        .map(|entry| entry.pid);
+    let running_processes = if let Some(shell_pid) = interactive_shell {
+        Some(descendant_pids(shell_pid, &processes).len())
+    } else {
+        // A login program such as tmux is not a shell, but it is still the
+        // pane's interactive session. Only use it when it is the sole sibling;
+        // with multiple exec/SFTP children there is no safe process to choose.
+        let mut candidates = processes
+            .iter()
+            .filter(|entry| entry.parent == root && entry.pid != probe_branch)
+            .map(|entry| entry.pid);
+        match (candidates.next(), candidates.next()) {
+            (Some(session_pid), None) => Some(descendant_pids(session_pid, &processes).len()),
+            _ => None,
+        }
+    };
+    Some(ProcessObservation {
+        agent: identify_agent(root, &processes, registry),
+        running_processes,
+    })
 }
 
 /// PID of the pane's interactive login shell, read from the same snapshot as
@@ -779,6 +829,62 @@ mod tests {
         };
         assert_eq!(found.agent.id, "claude");
         assert_eq!(found.kind, ProcessMatchKind::Direct);
+    }
+
+    #[test]
+    fn remote_observation_counts_the_interactive_shell_descendants() {
+        let output = format!(
+            "910\n{REMOTE_HEADER}\n\
+             900 700 sshd: me@pts/1\n\
+             901 900 -zsh\n\
+             910 900 sh -c echo $$; ps\n\
+             920 910 ps -eo pid,ppid,args\n\
+             930 901 node /home/me/lib/node_modules/@anthropic-ai/claude-code/cli.js\n"
+        );
+        let observation =
+            observe_processes_from_ps(&output, &registry()).expect("trusted process snapshot");
+        assert_eq!(observation.running_processes, Some(1));
+        assert_eq!(
+            observation.agent.expect("agent").agent.id,
+            "claude",
+            "the same snapshot must feed both attribution and close guards"
+        );
+    }
+
+    #[test]
+    fn remote_observation_reports_an_idle_shell() {
+        let output = format!(
+            "910\n{REMOTE_HEADER}\n\
+             900 700 sshd: me@pts/1\n\
+             901 900 -zsh\n\
+             910 900 sh -c echo $$; ps\n\
+             920 910 ps -eo pid,ppid,args\n"
+        );
+        let observation =
+            observe_processes_from_ps(&output, &registry()).expect("trusted process snapshot");
+        assert_eq!(observation.running_processes, Some(0));
+        assert!(observation.agent.is_none());
+    }
+
+    #[test]
+    fn remote_observation_handles_a_non_shell_interactive_session() {
+        let output = format!(
+            "911\n{REMOTE_HEADER}\n\
+             900 700 sshd: me@pts/3\n\
+             901 900 tmux new -A -s main\n\
+             910 900 fish -c sh -c 'echo $$; ps'\n\
+             911 910 sh -c echo $$; ps\n\
+             920 911 ps -eo pid,ppid,args\n\
+             930 901 claude\n"
+        );
+        let observation =
+            observe_processes_from_ps(&output, &registry()).expect("trusted process snapshot");
+        assert_eq!(observation.running_processes, Some(1));
+        assert_eq!(
+            observation.agent.expect("agent").agent.id,
+            "claude",
+            "an unreadable process count must not drop agent attribution"
+        );
     }
 
     fn parse_remote(output: &str) -> Vec<ProcessEntry> {

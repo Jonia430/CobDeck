@@ -16,7 +16,6 @@ use gpui::{
 
 use cob_theme::SyntaxToken;
 
-use crate::fonts::TERMINAL_FONT_FAMILY;
 use crate::syntax::{Lang, scan_line};
 
 /// Previewing a huge file would stall the frame; the text editor truncates at
@@ -226,6 +225,7 @@ pub fn render_block(
     theme: &crate::theme::ThemeSnapshot,
     block: &Block,
     link_id: usize,
+    code_font: &SharedString,
 ) -> AnyElement {
     match block {
         Block::Heading { level, text } => heading(theme, *level, text, link_id),
@@ -236,7 +236,7 @@ pub fn render_block(
             start,
             items,
         } => list(theme, *ordered, *start, items, link_id),
-        Block::Code { lines, .. } => code(theme, lines),
+        Block::Code { lines, .. } => code(theme, lines, code_font),
         Block::Rule => div()
             .h(px(1.0))
             .w_full()
@@ -362,7 +362,11 @@ fn list(
         .into_any_element()
 }
 
-fn code(theme: &crate::theme::ThemeSnapshot, lines: &[CodeLine]) -> AnyElement {
+fn code(
+    theme: &crate::theme::ThemeSnapshot,
+    lines: &[CodeLine],
+    font_family: &SharedString,
+) -> AnyElement {
     let mut children = Vec::with_capacity(lines.len());
     for line in lines {
         children.push(code_line(theme, line));
@@ -373,7 +377,7 @@ fn code(theme: &crate::theme::ThemeSnapshot, lines: &[CodeLine]) -> AnyElement {
         .bg(rgba(theme.panel))
         .border_1()
         .border_color(rgba(theme.border_soft))
-        .font_family(TERMINAL_FONT_FAMILY)
+        .font(crate::fonts::code_font(font_family.clone()))
         .flex()
         .flex_col()
         .children(children)

@@ -23,6 +23,30 @@ use crate::actor::{Feed, SessionId};
 /// poll is enough and keeps Toolhelp/`/proc` work low.
 pub const PROCESS_POLL: Duration = Duration::from_millis(750);
 
+/// The pane's process-tree state used by close confirmations.
+///
+/// `observed == false` means the platform or remote probe could not tell us
+/// anything; callers must then fall back to agent status instead of treating
+/// the pane as idle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcessActivity {
+    pub running_processes: usize,
+    pub observed: bool,
+}
+
+impl ProcessActivity {
+    pub fn observed(running_processes: usize) -> Self {
+        Self {
+            running_processes,
+            observed: true,
+        }
+    }
+
+    pub fn is_running(self) -> bool {
+        self.running_processes > 0
+    }
+}
+
 /// How long one whole-process snapshot is shared by every watcher. Ten panes
 /// each enumerating the process table four times a second was the most
 /// expensive part of attribution on Windows; the whole table changes slowly,
@@ -140,6 +164,7 @@ pub(crate) fn spawn_watcher(
     registry: Vec<RegistryAgent>,
     feed: CbSender<Feed>,
     poll: Duration,
+    activity: Arc<Mutex<ProcessActivity>>,
 ) {
     if !platform::SUPPORTED {
         // Local process attribution has no backend on this platform (macOS
@@ -160,18 +185,27 @@ pub(crate) fn spawn_watcher(
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     if let Err(error) = thread::Builder::new()
         .name(format!("{}-proc-{id}", cob_brand::SLUG))
-        .spawn(move || watch(shell_pid, registry, feed, poll))
+        .spawn(move || watch(shell_pid, registry, feed, poll, activity))
     {
         log::warn!("process watcher for session {id} failed to start: {error}");
     }
 }
 
-fn watch(shell_pid: u32, registry: Vec<RegistryAgent>, feed: CbSender<Feed>, poll: Duration) {
+fn watch(
+    shell_pid: u32,
+    registry: Vec<RegistryAgent>,
+    feed: CbSender<Feed>,
+    poll: Duration,
+    activity: Arc<Mutex<ProcessActivity>>,
+) {
     let mut missing = 0u32;
     let mut errors = 0u32;
     loop {
         match scan(shell_pid, &registry) {
-            Ok(ScanOutcome::Agents(found)) => {
+            Ok(ScanOutcome::Agents {
+                agent,
+                running_processes,
+            }) => {
                 // The shell is alive. Re-publish every poll, not only on
                 // change: typing another agent's name inside a running agent
                 // reaches the line editor and can misattribute the pane, so
@@ -180,7 +214,11 @@ fn watch(shell_pid: u32, registry: Vec<RegistryAgent>, feed: CbSender<Feed>, pol
                 // typed command that never started.
                 missing = 0;
                 errors = 0;
-                if feed.send(Feed::Agent(found)).is_err() {
+                *activity
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    ProcessActivity::observed(running_processes);
+                if feed.send(Feed::Agent(agent)).is_err() {
                     return;
                 }
             }
@@ -189,6 +227,10 @@ fn watch(shell_pid: u32, registry: Vec<RegistryAgent>, feed: CbSender<Feed>, pol
                 // agent" must keep polling: the user typically opens the pane
                 // first and starts the agent seconds or minutes later, so a
                 // run of empty scans says nothing about the shell's health.
+                *activity
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    ProcessActivity::observed(0);
                 if feed.send(Feed::Agent(None)).is_err() {
                     return;
                 }
@@ -221,6 +263,60 @@ pub(crate) fn current_dir(pid: u32) -> Option<std::path::PathBuf> {
     platform::current_dir(pid)
 }
 
+/// Read the current descendants of a local pane shell for a close action.
+///
+/// This deliberately takes a fresh snapshot instead of waiting for the
+/// 750 ms status watcher: a script may be started and the tab closed within
+/// one polling interval. `None` means the process table is unavailable.
+pub(crate) fn inspect_activity(shell_pid: u32) -> Option<ProcessActivity> {
+    if !platform::SUPPORTED {
+        return None;
+    }
+    let processes = platform::snapshot();
+    if processes.is_empty() {
+        return None;
+    }
+    let Some(root) = processes.iter().find(|entry| entry.pid == shell_pid) else {
+        return Some(ProcessActivity::observed(0));
+    };
+    // POSIX `exec` and direct-program sessions can replace the shell process
+    // itself. In that case the root is the running program, even when it has
+    // no descendants.
+    let root_is_program = usize::from(!is_local_shell(&root.name));
+    Some(ProcessActivity::observed(
+        descendant_pids(shell_pid, &processes).len() + root_is_program,
+    ))
+}
+
+fn is_local_shell(name: &str) -> bool {
+    let mut name = name.trim_start_matches('-').to_ascii_lowercase();
+    if let Some(stem) = name.strip_suffix(".exe") {
+        name = stem.to_string();
+    }
+    matches!(
+        name.as_str(),
+        "sh" | "bash"
+            | "dash"
+            | "zsh"
+            | "ksh"
+            | "ksh93"
+            | "mksh"
+            | "ash"
+            | "hush"
+            | "csh"
+            | "tcsh"
+            | "fish"
+            | "yash"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+            | "nu"
+            | "nushell"
+            | "elvish"
+            | "xonsh"
+    )
+}
+
 /// What one scan of the pane's process tree found.
 ///
 /// The distinction between a dead shell and a live shell without an agent is
@@ -229,8 +325,12 @@ pub(crate) fn current_dir(pid: u32) -> Option<std::path::PathBuf> {
 /// chance to start any agent.
 enum ScanOutcome {
     ShellMissing,
-    /// The shell is alive; carries the agent under it, if any.
-    Agents(Option<ProcessMatch>),
+    /// The shell is alive; carries the agent under it, if any, and the number
+    /// of descendants that a close action would terminate.
+    Agents {
+        agent: Option<ProcessMatch>,
+        running_processes: usize,
+    },
 }
 
 /// `Err` means the platform could not produce a snapshot.
@@ -239,12 +339,10 @@ fn scan(shell_pid: u32, registry: &[RegistryAgent]) -> Result<ScanOutcome, ()> {
     if !snapshot.iter().any(|entry| entry.pid == shell_pid) {
         return Ok(ScanOutcome::ShellMissing);
     }
-    Ok(ScanOutcome::Agents(classify_subtree(
-        shell_pid,
-        &snapshot,
-        registry,
-        cached_command_line,
-    )))
+    Ok(ScanOutcome::Agents {
+        agent: classify_subtree(shell_pid, &snapshot, registry, cached_command_line),
+        running_processes: descendant_pids(shell_pid, &snapshot).len(),
+    })
 }
 
 /// Classify the shell's subtree, reading command lines through `command_line`.
@@ -693,6 +791,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn direct_programs_are_not_mistaken_for_idle_shells() {
+        for shell in ["powershell.exe", "pwsh.exe", "-bash", "cmd.exe", "fish"] {
+            assert!(is_local_shell(shell), "{shell} should count as a shell");
+        }
+        for program in ["python.exe", "node.exe", "cargo.exe", "claude.exe"] {
+            assert!(
+                !is_local_shell(program),
+                "{program} should keep the pane marked as running"
+            );
+        }
+    }
+
     /// A copy of `cmd.exe` under an agent name: the process tree then contains
     /// an executable that the platform sees as `claude.exe`.
     #[cfg(windows)]
@@ -734,7 +845,14 @@ mod tests {
         let root = child.id();
 
         let (feed, updates) = crossbeam_channel::unbounded();
-        spawn_watcher(0, root, resolve_registry(&[], &[]), feed, PROCESS_POLL);
+        spawn_watcher(
+            0,
+            root,
+            resolve_registry(&[], &[]),
+            feed,
+            PROCESS_POLL,
+            Arc::new(Mutex::new(ProcessActivity::default())),
+        );
 
         // The shell's own command line names the agent too, so the first
         // snapshot may classify the wrapper; the child binary must win once it
@@ -815,7 +933,14 @@ mod tests {
         let root = child.id();
 
         let (feed, updates) = crossbeam_channel::unbounded();
-        spawn_watcher(0, root, resolve_registry(&[], &[]), feed, PROCESS_POLL);
+        spawn_watcher(
+            0,
+            root,
+            resolve_registry(&[], &[]),
+            feed,
+            PROCESS_POLL,
+            Arc::new(Mutex::new(ProcessActivity::default())),
+        );
 
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         let mut empty = 0usize;

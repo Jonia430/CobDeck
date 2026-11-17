@@ -93,6 +93,7 @@ impl CobDeckApp {
         ModalSurfaces {
             startup_remote: self.startup_remote.is_some(),
             app_close: self.pending_app_close,
+            terminal_close: self.pending_terminal_close.is_some(),
             palette: self.palette_open,
             settings_reset: self.pending_settings_reset.is_some(),
             shortcut_recording: self.recording_shortcut.is_some(),
@@ -487,6 +488,29 @@ impl CobDeckApp {
     }
 
     pub(super) fn close_pane(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        let title = self
+            .layout
+            .pane_tab(pane_id)
+            .map(|tab| tab.title.clone())
+            .or_else(|| self.panes.get(pane_id).map(|pane| pane.title.clone()))
+            .unwrap_or_else(|| self.tr("pane", "窗格").to_string());
+        if let Some((running_panes, running_processes, agent_names)) =
+            self.running_terminal_work(&[pane_id.to_string()])
+        {
+            self.pending_terminal_close = Some(PendingTerminalClose {
+                target: TerminalCloseTarget::Pane(pane_id.to_string()),
+                title,
+                running_panes,
+                running_processes,
+                agent_names,
+            });
+            cx.notify();
+            return;
+        }
+        self.perform_close_pane(pane_id, cx);
+    }
+
+    fn perform_close_pane(&mut self, pane_id: &str, cx: &mut Context<Self>) {
         self.pending_panes.remove(pane_id);
         let Some(tab) = self.layout.pane_tab(pane_id).cloned() else {
             // A pane that never made it into the layout still owns a session.
@@ -513,6 +537,33 @@ impl CobDeckApp {
             .tab(tab_id)
             .map(|tab| tab.leaves().into_iter().map(str::to_string).collect())
             .unwrap_or_default();
+        let title = self
+            .layout
+            .tab(tab_id)
+            .map(|tab| tab.title.clone())
+            .unwrap_or_else(|| self.tr("tab", "标签页").to_string());
+        if let Some((running_panes, running_processes, agent_names)) =
+            self.running_terminal_work(&leaves)
+        {
+            self.pending_terminal_close = Some(PendingTerminalClose {
+                target: TerminalCloseTarget::Tab(tab_id.to_string()),
+                title,
+                running_panes,
+                running_processes,
+                agent_names,
+            });
+            cx.notify();
+            return;
+        }
+        self.perform_close_tab(tab_id, cx);
+    }
+
+    fn perform_close_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let leaves: Vec<String> = self
+            .layout
+            .tab(tab_id)
+            .map(|tab| tab.leaves().into_iter().map(str::to_string).collect())
+            .unwrap_or_default();
         for pane_id in leaves {
             self.pending_panes.remove(&pane_id);
             if let Some(pane) = self.panes.remove(&pane_id) {
@@ -523,6 +574,138 @@ impl CobDeckApp {
         self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
         self.persist_layouts(cx);
         cx.notify();
+    }
+
+    /// Summarise panes whose close would terminate live work.
+    ///
+    /// A local process snapshot is refreshed on the click so a script started
+    /// between status polls is still caught. Agent status is the fallback when
+    /// the process table (or a remote probe) is unavailable.
+    fn running_terminal_work(&self, pane_ids: &[String]) -> Option<(usize, usize, Vec<String>)> {
+        let mut running_panes = 0usize;
+        let mut running_processes = 0usize;
+        let mut agent_names = Vec::new();
+        for pane_id in pane_ids {
+            let Some(pane) = self.panes.get(pane_id) else {
+                continue;
+            };
+            let meta = pane.session.meta();
+            let activity = pane.session.refresh_process_activity();
+            let agent_working = meta.agent.is_some()
+                && matches!(
+                    meta.status,
+                    SessionStatus::Working
+                        | SessionStatus::Thinking
+                        | SessionStatus::Waiting
+                        | SessionStatus::Blocked
+                );
+            if !activity.is_running() && !agent_working {
+                continue;
+            }
+            running_panes += 1;
+            running_processes += activity.running_processes.max(usize::from(agent_working));
+            if let Some(agent) = &meta.agent
+                && !agent_names.iter().any(|name| name == &agent.name)
+            {
+                agent_names.push(agent.name.clone());
+            }
+        }
+        (running_panes > 0).then_some((running_panes, running_processes, agent_names))
+    }
+
+    pub(super) fn confirm_terminal_close(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_terminal_close.take() else {
+            return;
+        };
+        match pending.target {
+            TerminalCloseTarget::Tab(tab_id) => self.perform_close_tab(&tab_id, cx),
+            TerminalCloseTarget::Pane(pane_id) => self.perform_close_pane(&pane_id, cx),
+        }
+    }
+
+    pub(super) fn terminal_close_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(pending) = self.pending_terminal_close.as_ref() else {
+            return div().into_any_element();
+        };
+        let closing = match (&pending.target, self.settings.language) {
+            (TerminalCloseTarget::Tab(_), Language::En) => {
+                format!("Close tab \"{}\"?", pending.title)
+            }
+            (TerminalCloseTarget::Tab(_), Language::Zh) => {
+                format!("要关闭标签页“{}”吗？", pending.title)
+            }
+            (TerminalCloseTarget::Pane(_), Language::En) => {
+                format!("Close this pane in \"{}\"?", pending.title)
+            }
+            (TerminalCloseTarget::Pane(_), Language::Zh) => {
+                format!("要关闭“{}”中的这个窗格吗？", pending.title)
+            }
+        };
+        let warning = match self.settings.language {
+            Language::En => format!(
+                "{} pane{} still running {} process{}. Closing will terminate the agent, script, build or test in those panes.",
+                pending.running_panes,
+                if pending.running_panes == 1 { "" } else { "s" },
+                pending.running_processes,
+                if pending.running_processes == 1 {
+                    ""
+                } else {
+                    "es"
+                },
+            ),
+            Language::Zh => format!(
+                "{} 个窗格仍在运行 {} 个程序。关闭会终止其中正在运行的 Agent、脚本、构建或测试。",
+                pending.running_panes, pending.running_processes,
+            ),
+        };
+        let agents = (!pending.agent_names.is_empty()).then(|| {
+            format!(
+                "{}{}",
+                self.tr("Running agent: ", "运行中的 Agent："),
+                pending.agent_names.join(", ")
+            )
+        });
+        let mut content = vec![
+            div()
+                .text_lg()
+                .font_weight(gpui::FontWeight::BOLD)
+                .child(self.tr("Processes are still running", "仍有程序正在运行"))
+                .into_any_element(),
+            div()
+                .text_sm()
+                .text_color(rgba(self.theme.text_secondary))
+                .child(closing)
+                .into_any_element(),
+            div()
+                .text_xs()
+                .text_color(rgba(self.theme.muted))
+                .child(warning)
+                .into_any_element(),
+        ];
+        if let Some(agents) = agents {
+            content.push(
+                div()
+                    .text_xs()
+                    .text_color(rgba(self.theme.accent))
+                    .child(agents)
+                    .into_any_element(),
+            );
+        }
+        self.confirm_dialog(
+            cx,
+            500.0,
+            content,
+            "terminal-close-cancel",
+            self.tr("Keep running", "保持运行"),
+            |this, _event, _window, cx| {
+                this.pending_terminal_close = None;
+                cx.notify();
+            },
+            "terminal-close-confirm",
+            self.tr("Close and terminate", "关闭并终止"),
+            true,
+            |this, _event, _window, cx| this.confirm_terminal_close(cx),
+        )
     }
 
     pub(super) fn activate_tab(
@@ -844,6 +1027,7 @@ mod tests {
         vec![
             (|s| s.startup_remote = true, StartupRemote),
             (|s| s.app_close = true, AppCloseConfirm),
+            (|s| s.terminal_close = true, TerminalCloseConfirm),
             (|s| s.palette = true, Palette),
             (|s| s.settings_reset = true, SettingsResetConfirm),
             (|s| s.shortcut_recording = true, ShortcutRecording),
@@ -884,7 +1068,7 @@ mod tests {
         unique.dedup();
         assert_eq!(
             unique.len(),
-            23,
+            24,
             "every modal variant needs exactly one flag and one case"
         );
     }
@@ -909,6 +1093,13 @@ mod tests {
                     s.palette = true;
                 },
                 AppCloseConfirm,
+            ),
+            (
+                |s| {
+                    s.terminal_close = true;
+                    s.palette = true;
+                },
+                TerminalCloseConfirm,
             ),
             (
                 |s| {

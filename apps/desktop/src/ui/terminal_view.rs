@@ -216,7 +216,12 @@ pub struct TerminalView {
     /// When the last search request was sent; bounded so a streaming command
     /// cannot re-run the whole scrollback scan every frame.
     search_requested: std::time::Instant,
-    ime_composing: bool,
+    /// IME composition text that has not been committed. It is rendered at the
+    /// shell cursor but never written to the PTY: the shell must receive only
+    /// the final selected characters.
+    ime_preedit: String,
+    /// UTF-16 caret range inside `ime_preedit`, as reported by the platform.
+    ime_preedit_selection: Option<Range<usize>>,
     /// Ctrl+F search input; `Some` while the box is open. It keeps its own
     /// focus handle, so clicking the terminal returns typing to the shell
     /// without closing the box.
@@ -392,7 +397,8 @@ impl TerminalView {
             search_index: 0,
             search_generation: 0,
             search_requested: std::time::Instant::now(),
-            ime_composing: false,
+            ime_preedit: String::new(),
+            ime_preedit_selection: None,
             search_field: None,
             search_placeholder: search_placeholder.into(),
             paint_cache: Rc::new(RefCell::new(TerminalPaintCache::default())),
@@ -426,6 +432,15 @@ impl TerminalView {
             line_height,
         ));
         (cell_width, line_height)
+    }
+
+    fn ime_composing(&self) -> bool {
+        !self.ime_preedit.is_empty()
+    }
+
+    fn clear_ime_preedit(&mut self) {
+        self.ime_preedit.clear();
+        self.ime_preedit_selection = None;
     }
 
     pub fn focus(&self, window: &mut Window) {
@@ -529,7 +544,7 @@ impl TerminalView {
         if self.exit.is_some() {
             return Some("the process exited");
         }
-        if self.ime_composing {
+        if !self.ime_preedit.is_empty() {
             return Some("an IME composition is active");
         }
         let Some(frame) = self.frame.as_ref() else {
@@ -788,7 +803,7 @@ impl TerminalView {
         // arrows never reach the text input path, so dropping them would make
         // the terminal ignore key repeat entirely. Printable characters still
         // fall through to WM_CHAR below, so repeats are not inserted twice.
-        if self.ime_composing {
+        if !self.ime_preedit.is_empty() {
             return;
         }
         let keystroke = &event.keystroke;
@@ -1249,7 +1264,7 @@ impl TerminalView {
         window: &Window,
     ) -> Option<(usize, usize, bool)> {
         let bounds = self.bounds?;
-        let font = gpui::font(self.style.font_family.clone());
+        let font = crate::fonts::code_font(self.style.font_family.clone());
         let (cell_width, line_height) = self.cell_metrics(window, &font, px(self.style.font_size));
         let x = position.x - bounds.origin.x - px(self.style.padding);
         let y = position.y - bounds.origin.y - px(self.style.padding);
@@ -1525,7 +1540,7 @@ impl TerminalView {
             && !event.modifiers.shift
             && !event.modifiers.platform
             && !self.suppress_click_move
-            && !self.ime_composing
+            && self.ime_preedit.is_empty()
             && self.exit.is_none();
         self.suppress_click_move = false;
         if click_moved {
@@ -1754,12 +1769,18 @@ impl TerminalView {
 impl EntityInputHandler for TerminalView {
     fn text_for_range(
         &mut self,
-        _range_utf16: Range<usize>,
-        _adjusted_range: &mut Option<Range<usize>>,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        None
+        if self.ime_preedit.is_empty() {
+            return None;
+        }
+        let start = utf16_to_byte(&self.ime_preedit, range_utf16.start)?;
+        let end = utf16_to_byte(&self.ime_preedit, range_utf16.end)?.max(start);
+        *adjusted_range = Some(range_utf16);
+        Some(self.ime_preedit[start..end].to_string())
     }
 
     fn selected_text_range(
@@ -1768,8 +1789,13 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        let range = self
+            .ime_preedit_selection
+            .clone()
+            .filter(|_| self.ime_composing())
+            .unwrap_or(0..0);
         Some(UTF16Selection {
-            range: 0..0,
+            range,
             reversed: false,
         })
     }
@@ -1779,11 +1805,12 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        None
+        self.ime_composing()
+            .then(|| 0..self.ime_preedit.encode_utf16().count())
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.ime_composing = false;
+        self.clear_ime_preedit();
         cx.notify();
     }
 
@@ -1821,7 +1848,7 @@ impl EntityInputHandler for TerminalView {
                 self.refresh_suggestions();
             }
         }
-        self.ime_composing = false;
+        self.clear_ime_preedit();
         cx.notify();
     }
 
@@ -1829,11 +1856,32 @@ impl EntityInputHandler for TerminalView {
         &mut self,
         _range_utf16: Option<Range<usize>>,
         new_text: &str,
-        _new_selected_range: Option<Range<usize>>,
+        new_selected_range: Option<Range<usize>>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ime_composing = !new_text.is_empty();
+        if self
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.display_offset > 0)
+        {
+            self.session.scroll_to_bottom();
+        }
+        if self.ime_preedit.is_empty() {
+            // A completion list left open before the IME started would cover
+            // the new inline preedit and point at a prefix the user is about
+            // to replace.
+            self.completion = None;
+        }
+        self.ime_preedit.clear();
+        self.ime_preedit.push_str(new_text);
+        self.ime_preedit_selection =
+            new_selected_range
+                .filter(|_| !new_text.is_empty())
+                .map(|range| {
+                    let len = self.ime_preedit.encode_utf16().count();
+                    range.start.min(len)..range.end.min(len)
+                });
         cx.notify();
     }
 
@@ -1841,10 +1889,25 @@ impl EntityInputHandler for TerminalView {
         &mut self,
         _range_utf16: Range<usize>,
         element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        Some(element_bounds)
+        let frame = self.frame.as_ref()?;
+        if frame.display_offset != 0 {
+            return Some(element_bounds);
+        }
+        let font = crate::fonts::code_font(self.style.font_family.clone());
+        let (cell_width, line_height) = self.cell_metrics(window, &font, px(self.style.font_size));
+        let padding = px(self.style.padding);
+        // Chinese IMEs anchor the candidate window at the composition caret.
+        // Pinyin is ASCII, so one cell per character places the candidate
+        // immediately after the inline preedit.
+        let advance = cell_width * self.ime_preedit.chars().count() as f32;
+        let origin = gpui::point(
+            element_bounds.origin.x + padding + cell_width * frame.cursor.col as f32 + advance,
+            element_bounds.origin.y + padding + line_height * frame.cursor.row as f32,
+        );
+        Some(Bounds::new(origin, gpui::size(cell_width, line_height)))
     }
 
     fn character_index_for_point(
@@ -1861,7 +1924,7 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = crate::theme::snapshot();
         let palette = self.palette();
-        let font: Font = gpui::font(self.style.font_family.clone());
+        let font: Font = crate::fonts::code_font(self.style.font_family.clone());
         let font_size = px(self.style.font_size);
         let padding = px(self.style.padding);
         let (cell_width, line_height) = self.cell_metrics(window, &font, font_size);
@@ -1898,6 +1961,7 @@ impl Render for TerminalView {
             frosted: self.style.frosted_panes,
             behind: self.style.behind,
             cache: self.paint_cache.clone(),
+            ime_preedit: self.ime_composing().then(|| self.ime_preedit.clone()),
         };
 
         // The history completion menu hangs below the shell's caret and flips
@@ -2273,6 +2337,26 @@ fn translate_mouse_button(button: gpui::MouseButton) -> Option<cob_term::MouseBu
         MouseButton::Right => Some(cob_term::MouseButton::Right),
         _ => None,
     }
+}
+
+/// Convert a UTF-16 offset from the platform input handler to a UTF-8 byte
+/// boundary. An offset inside a surrogate pair is invalid rather than silently
+/// rounding to a nearby character.
+fn utf16_to_byte(text: &str, index: usize) -> Option<usize> {
+    if index == 0 {
+        return Some(0);
+    }
+    let mut utf16 = 0;
+    for (byte, ch) in text.char_indices() {
+        utf16 += ch.len_utf16();
+        if utf16 == index {
+            return Some(byte + ch.len_utf8());
+        }
+        if utf16 > index {
+            return None;
+        }
+    }
+    (utf16 == index).then_some(text.len())
 }
 
 fn link_at(frame: &Frame, row: usize, col: usize) -> Option<String> {
@@ -2881,6 +2965,17 @@ mod tests {
             frosted_panes: false,
             behind: None,
         }
+    }
+
+    #[test]
+    fn ime_utf16_ranges_land_on_utf8_character_boundaries() {
+        let text = "ni好🙂";
+        assert_eq!(utf16_to_byte(text, 0), Some(0));
+        assert_eq!(utf16_to_byte(text, 2), Some(2));
+        assert_eq!(utf16_to_byte(text, 3), Some(5));
+        assert_eq!(utf16_to_byte(text, 5), Some(text.len()));
+        assert_eq!(utf16_to_byte(text, 4), None, "inside a surrogate pair");
+        assert_eq!(utf16_to_byte(text, 6), None, "past the preedit");
     }
 
     /// P4-5: the style splits into "push the palette" and "invalidate the

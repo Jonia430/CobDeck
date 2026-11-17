@@ -14,7 +14,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use cob_agent::{
-    PS_COMMAND, ProcessProbe, RegistryAgent, identify_agent_from_ps, interactive_shell_pid_from_ps,
+    PS_COMMAND, ProcessObservation, ProcessProbe, RegistryAgent, interactive_shell_pid_from_ps,
+    observe_processes_from_ps,
 };
 use cob_session::{SessionHandle, spawn_stream};
 use russh::client::{self, Handle};
@@ -521,13 +522,27 @@ impl SshControl {
         timeout: Duration,
         max_output: usize,
     ) -> ProcessProbe {
+        self.probe_processes(registry, timeout, max_output)
+            .await
+            .map(|observation| ProcessProbe::Snapshot(observation.agent))
+            .unwrap_or(ProcessProbe::Unavailable)
+    }
+
+    /// Read the pane's process tree once for both agent attribution and the
+    /// close-tab guard.
+    pub async fn probe_processes(
+        &self,
+        registry: &[RegistryAgent],
+        timeout: Duration,
+        max_output: usize,
+    ) -> Option<ProcessObservation> {
         let Ok(output) = self.exec(PS_COMMAND, timeout, max_output).await else {
-            return ProcessProbe::Unavailable;
+            return None;
         };
         if output.timed_out || output.rejected || output.truncated || output.stdout.is_empty() {
-            return ProcessProbe::Unavailable;
+            return None;
         }
-        identify_agent_from_ps(&output.stdout_text(), registry)
+        observe_processes_from_ps(&output.stdout_text(), registry)
     }
 
     /// Current directory of the pane's interactive shell, used by a split so

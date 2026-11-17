@@ -75,28 +75,33 @@ actor:      feed A,B,C   →   term.resize(40,24) → pty/ssh.resize
 
 如果 resize 命令到达时输出队列里还有大量字节，actor 最多先消化 512 KiB；剩余字节仍然按队列顺序处理。这个上限保证 resize 不会饿死，同时不会丢掉任何字节。
 
-## Grid live / PTY settled（拖动分割线）
+## Split hold / Grid & PTY settled（拖动分割线）
 
-> 2026-11-05 引入，动机：无序拖动分割线时，每个中间宽度都同步给 PTY，Claude 等 TUI 会按中间宽度重排它的对话区；重排产物是硬换行，滚进 scrollback 后任何 reflow 都拼不回来，表现为“历史内容永远很窄”（Ghostty 的 resize 合并只降低频率，同样根治不了，因为它把每个合并 tick 的尺寸都给了 PTY）。
+> 2026-11-05 引入 PTY hold，动机：无序拖动分割线时，每个中间宽度都同步给 PTY，Claude 等 TUI 会按中间宽度重排它的对话区；重排产物是硬换行，滚进 scrollback 后任何 reflow 都拼不回来，表现为“历史内容永远很窄”（Ghostty 的 resize 合并只降低频率，同样根治不了，因为它把每个合并 tick 的尺寸都给了 PTY）。
+>
+> 2026-11-17 补齐 grid hold：只冻结 PTY 时，当前 prompt 仍会按每个拖动宽度 reflow，顶部可见的后缀持续变化；现在拖动开始后 grid 和 PTY 都保持上一稳定尺寸，松手只应用最新尺寸一次。
 
 新契约把网格和 PTY 解耦：
 
 ```text
-网格（grid）：实时跟随 pane 宽度，reflow 可逆，内容始终填满 pane
-PTY/程序：    只在尺寸“稳定”后才同步一次，拖动全程看到 0 个中间宽度
+普通窗口 resize：
+  网格（grid）：实时跟随 pane 宽度，reflow 可逆，内容始终填满 pane
+  PTY/程序：    只在尺寸“稳定”后才同步一次
 
-UI 每帧:   Resize{cols,rows}            → 仅合并进 pending（只留最新值）
-actor 8ms tick: 应用最新 pending       → 先消化已到输出 → 网格 reflow → 发布帧
-actor:    距最后一次应用 ≥150ms 且未 hold → backend.resize(clamp(cols,20), rows)
-App:      拖动开始 → HoldPty(true)（暂停同步；actor 2s 超时自动解除）
-App:      拖动结束 → HoldPty(false)（立即 flush 最终尺寸，不等 150ms）
+分割线拖动：
+  UI 每帧:           Resize{cols,rows} → 仅合并进 pending（只留最新值）
+  App 拖动开始:      HoldResize(true) + HoldPty(true)
+  App 拖动结束:      HoldResize(false) → 应用最新 grid → HoldPty(false) → flush PTY
+  actor 2s 无新 resize: 自动解除两种 hold，尺寸不会永久卡住
 ```
 
 - **网格 resize 与输出同队列**的不变量不变：应用时先消化已到达的输出（512 KiB 上限）。
-- **PTY 同步是纯尺寸下发**，不改变网格；输出在同步前按网格宽度解析，同步后程序一次重排。窗口尺寸拖动走同一条 150ms 稳定路径（无 hold）。
+- **PTY 同步是纯尺寸下发**，不改变网格；输出在同步前按网格宽度解析，同步后程序一次重排。普通窗口尺寸变化走同一条 150ms PTY 稳定路径。
 - **PTY 最小 20 列**：pane 比 20 列窄时，网格照常跟随（软折行、可回弹），程序保持 20 列可用宽度，避免 TUI 在 2 列下重排出的垃圾进入 scrollback。
-- 拖动瞬间程序仍按旧宽度做光标定位的重绘可能短暂错位，松手后程序一次重绘即恢复；这是换取“历史不被烧窄”的明确取舍。若实测不可接受，把网格也改为稳定后应用（裁切显示）只需改动同一处策略。
-- 实现位置：`crates/cob-session/src/actor.rs`（`pending_resize`/`pending_sync`/`PTY_SYNC_SETTLE`/`PTY_MIN_COLS`/`HoldPty`）与 `apps/desktop/src/app/shell.rs`（`begin_split_drag`/`end_split_drag`）。
+- 拖动期间 pane 可能裁切旧 grid 或暂时留白，松手后一次 reflow 到最终尺寸；这避免当前 prompt 在中间宽度上持续重排。
+- 每次 `Command::Resize` 都会刷新两种 hold 的计时，所以长拖动不会因为 2 秒无操作而中途失效；只有真的不再收到 resize 时才按超时兜底。
+- **程序 repaint 之后的一次性修复**：PTY/SSH resize 成功后 `Terminal::note_pty_resize` 武装一个 one-shot；等程序对 SIGWINCH 的 repaint 安静下来（至少 150ms、且 60ms 无新输出，2s 截止），actor 再调用 `settle_post_resize_repaint` 查看顶部折行。若程序 repaint 把 prompt 前缀推回 scrollback，就再执行一次同一套可见性修复。hold 期间不执行该修复。
+- 实现位置：`crates/cob-session/src/actor.rs`（`pending_resize`/`pending_sync`/`PTY_SYNC_SETTLE`/`PTY_MIN_COLS`/`HOLD_TIMEOUT`/`HoldResize`/`HoldPty`）、`crates/cob-term/src/terminal.rs`（`note_pty_resize`/`settle_post_resize_repaint`）与 `apps/desktop/src/app/shell.rs`（`begin_split_drag`/`end_split_drag`）。
 
 ## 测试证据
 
@@ -133,5 +138,5 @@ fn interleaved_resize_during_flood_never_duplicates() {
 ### soft-wrap reflow 与 ConPTY
 
 - 列宽 reflow 由 `alacritty_terminal` 完成。`soft_wrapped_content_survives_continuous_column_changes` 用 16 条 70 字符长行穿过 9 组宽度（8–90 列），每步断言把网格按行拼接后与原始内容完全一致：内容不丢、不重复。
-- 缩窄列时，如果光标停在满行行尾，alacritty 会保持该逻辑行末尾所在的屏幕行不变，把前半段推进 scrollback（`display_offset = 0` 时不在视口）。内容仍在 scrollback 中，但视口看到的不是该行的开头；这是 alacritty 的光标锚定行为，当前不做补偿。
-- 高度增加时 `alacritty_terminal 0.26` 的 `Grid::grow_lines` 总是 `from_history = min(history_size, lines_added)`，即从 scrollback 回拉；`Config` 没有 `resize_pull_scrollback` 开关。因此本地 ConPTY 与 SSH 共用同一行为，无法在不 patch/vendor 依赖的前提下实现 Ghostty 的 ConPTY no-pull 语义。`stream_resize_keeps_output_ordered_and_updates_dimensions` 固定了 actor 侧 resize 与输出同队列、尺寸和内容正确的契约。
+- 已修正 vendored `alacritty_terminal 0.26` 的顶部锚定（`vendor/alacritty_terminal/PATCHES.md`）：缩窄列时，如果当前逻辑行会跨入 scrollback，而屏幕底部存在可回收的空白行，就把可见窗口向前移动相应行数，并把窗口长度同步缩短——被揭示的历史行进入视口，底部空白行被消费；不会把空白行旋进最旧的 scrollback，也没有旧内容被丢弃。如果这样会把光标挤到另一行（光标正停在底部空白行），则放弃本次修复，避免后续输入覆盖正文。这样 prompt 的逻辑行开头仍在实时视口，普通 scrollback 的内容顺序不变。`shrinking_keeps_the_current_prompt_start_visible` 覆盖连续 `40 → 20 → 12 → 9 → 12 → 20` 列变化，每一步都断言 prompt 开头可见、光标跟随内容、`display_offset == 0` 且内容恰好一次；`reveal_does_not_insert_blank_scrollback_lines` 与 `reveal_refuses_to_clamp_the_cursor_onto_text` 固定上述两个边界。注意 `reveal_wrapped_top_line` 修的是“跨视口顶部的逻辑行”，不额外判断它是否属于光标行。
+- 高度增加时 `alacritty_terminal 0.26` 的 `Grid::grow_lines` 总是 `from_history = min(history_size, lines_added)`，即从 scrollback 回拉；`Config` 没有 `resize_pull_scrollback` 开关。本次 vendor 的补丁只修顶部锚定，不改变 no-pull；因此本地 ConPTY 与 SSH 仍共用回拉行为，Ghostty 的 ConPTY no-pull 语义仍未实现。`stream_resize_keeps_output_ordered_and_updates_dimensions` 固定了 actor 侧 resize 与输出同队列、尺寸和内容正确的契约。

@@ -6,7 +6,7 @@
 //! output, race a resize, or duplicate a line.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
@@ -90,6 +90,17 @@ pub struct Terminal {
     cell_height: u16,
     generation: u64,
     effects: Arc<Mutex<Effects>>,
+    /// Last PTY/SSH output. A program repaint after a transport resize must
+    /// settle before the wrapped top line is restored.
+    last_output: Instant,
+    /// Set after the PTY has been told its new size. Programs such as
+    /// PowerShell repaint in response, which can undo the grid-level fix.
+    post_resize_repaint: Option<PostResizeRepaint>,
+}
+
+struct PostResizeRepaint {
+    started: Instant,
+    saw_output: bool,
 }
 
 impl Terminal {
@@ -117,6 +128,8 @@ impl Terminal {
             cell_height: 0,
             generation: 0,
             effects,
+            last_output: Instant::now(),
+            post_resize_repaint: None,
         }
     }
 
@@ -145,8 +158,16 @@ impl Terminal {
             return TerminalOutput::default();
         }
         self.parser.advance(&mut self.term, bytes);
+        self.note_output();
         self.generation += 1;
         self.drain_effects()
+    }
+
+    fn note_output(&mut self) {
+        self.last_output = Instant::now();
+        if let Some(repaint) = self.post_resize_repaint.as_mut() {
+            repaint.saw_output = true;
+        }
     }
 
     fn drain_effects(&mut self) -> TerminalOutput {
@@ -202,6 +223,50 @@ impl Terminal {
         true
     }
 
+    /// Arm the one-shot visibility repair after the PTY/SSH resize succeeds.
+    /// Its repaint arrives asynchronously through [`Self::feed`].
+    pub fn note_pty_resize(&mut self) {
+        self.post_resize_repaint = Some(PostResizeRepaint {
+            started: Instant::now(),
+            saw_output: false,
+        });
+    }
+
+    /// Once the resize-triggered repaint is quiet, keep the current logical
+    /// top line in the live viewport. Returns whether the grid changed.
+    pub fn settle_post_resize_repaint(&mut self) -> bool {
+        self.settle_post_resize_repaint_at(Instant::now())
+    }
+
+    /// Clock-injected form for tests.
+    fn settle_post_resize_repaint_at(&mut self, now: Instant) -> bool {
+        const MIN_WAIT: Duration = Duration::from_millis(150);
+        const QUIET: Duration = Duration::from_millis(60);
+        const DEADLINE: Duration = Duration::from_secs(2);
+
+        let Some(repaint) = self.post_resize_repaint.as_ref() else {
+            return false;
+        };
+        if now.saturating_duration_since(repaint.started) >= DEADLINE {
+            self.post_resize_repaint = None;
+            return false;
+        }
+        if !repaint.saw_output
+            || now.saturating_duration_since(repaint.started) < MIN_WAIT
+            || now.saturating_duration_since(self.last_output) < QUIET
+        {
+            return false;
+        }
+
+        self.post_resize_repaint = None;
+        if self.term.grid_mut().reveal_wrapped_top_line() {
+            self.generation += 1;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn size(&self) -> (u16, u16) {
         (self.cols, self.rows)
     }
@@ -249,6 +314,7 @@ impl Terminal {
 
     fn stop_sync(&mut self) -> TerminalOutput {
         self.parser.stop_sync(&mut self.term);
+        self.note_output();
         self.generation += 1;
         self.drain_effects()
     }
@@ -600,7 +666,7 @@ impl Dimensions for GridSize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn basic_output() {
@@ -919,6 +985,156 @@ mod tests {
                 "soft-wrapped content changed at width {cols}"
             );
         }
+    }
+
+    #[test]
+    fn shrinking_keeps_the_current_prompt_start_visible() {
+        let mut term = Terminal::new(40, 8, 4000);
+        term.feed(b"PS D:\\workspace\\cob-deck> ");
+
+        for cols in [20, 12, 9, 12, 20] {
+            assert!(term.resize(cols, 8));
+            let frame = term.frame();
+            let visible = frame.visible_text();
+            let first_content = visible.lines().find(|line| !line.trim().is_empty());
+            assert!(
+                first_content.is_some_and(|line| line.starts_with("PS D:")),
+                "the current prompt start moved out of the live viewport at {cols} columns:\n{visible}"
+            );
+            let first_row = visible
+                .lines()
+                .position(|line| !line.trim().is_empty())
+                .expect("a non-empty prompt row");
+            assert_eq!(
+                (frame.cursor.row as usize, frame.cursor.col as usize),
+                (first_row + 26 / cols as usize, 26 % cols as usize),
+                "the cursor did not follow the prompt at {cols} columns:\n{visible}"
+            );
+            assert_eq!(
+                frame.display_offset, 0,
+                "the reveal left the viewport scrolled at {cols} columns"
+            );
+            assert_eq!(
+                term.dump()
+                    .replace('\n', "")
+                    .matches("PS D:\\workspace\\cob-deck>")
+                    .count(),
+                1,
+                "the prompt was duplicated or lost at {cols} columns"
+            );
+        }
+    }
+
+    #[test]
+    fn reveal_does_not_insert_blank_scrollback_lines() {
+        let mut term = Terminal::new(40, 8, 1000);
+        term.feed(b"PS D:\\workspace\\cob-deck> ");
+        assert!(term.resize(9, 8));
+        // The repair consumes the prefix rows it reveals, so history may be
+        // empty here. Without the length reduction the recycled blank row
+        // stays as the oldest history line and `history` is one larger.
+        let history = term.frame().history_size;
+
+        // Scrolling to the oldest scrollback must not show a recycled blank row
+        // ahead of the content.
+        term.scroll(history as i32);
+        let frame = term.frame();
+        let first = frame
+            .visible_text()
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            !first.trim().is_empty(),
+            "reveal left a blank line at the oldest scrollback:\n{}",
+            frame.visible_text()
+        );
+    }
+
+    #[test]
+    fn reveal_does_not_consume_a_styled_blank_tail() {
+        let mut term = Terminal::new(40, 8, 1000);
+        term.feed(b"PS D:\\workspace\\cob-deck> ");
+        // A background-coloured row is not reclaimable whitespace; it must not
+        // be rotated out of the viewport just to reveal the prefix.
+        term.feed(b"\x1b[8;1H\x1b[44m                                        \x1b[0m");
+        assert!(term.resize(9, 8));
+        assert!(
+            !term.term.grid_mut().reveal_wrapped_top_line(),
+            "reveal consumed a styled blank row"
+        );
+        assert_eq!(
+            term.dump()
+                .replace('\n', "")
+                .matches("PS D:\\workspace\\cob-deck>")
+                .count(),
+            1,
+            "the styled blank row displaced the prompt"
+        );
+    }
+
+    #[test]
+    fn reveal_refuses_to_clamp_the_cursor_onto_text() {
+        let mut term = Terminal::new(40, 8, 1000);
+        term.feed(b"PS D:\\workspace\\cob-deck> ");
+        assert!(term.resize(9, 8));
+        // Move the prefix back into history and park the cursor on the bottom
+        // blank row: revealing one row would clamp the cursor onto text.
+        term.feed(b"\r\n\r\n\r\n\r\n\r\n\r\n");
+        let before = term.dump();
+        assert!(
+            !term.term.grid_mut().reveal_wrapped_top_line(),
+            "reveal clamped the cursor onto a different row"
+        );
+        assert_eq!(term.dump(), before, "the grid changed despite the refusal");
+        let frame = term.frame();
+        assert_eq!(
+            frame.cursor.row as usize,
+            frame.rows as usize - 1,
+            "the cursor moved off its row"
+        );
+    }
+
+    #[test]
+    fn settle_repairs_after_the_repaint_quiet_window() {
+        let mut term = Terminal::new(40, 8, 4000);
+        term.feed(b"PS D:\\workspace\\cob-deck> ");
+        assert!(term.resize(9, 8));
+
+        term.note_pty_resize();
+        let started = Instant::now();
+        // Simulate the program's SIGWINCH repaint: the prompt prefix moves back
+        // into history and the cursor is parked above the blank tail.
+        term.feed(b"\r\n\r\n\r\n\r\n\r\n\r\n");
+        term.feed(b"\x1b[4;1H");
+
+        assert!(
+            !term.settle_post_resize_repaint_at(started + Duration::from_millis(100)),
+            "the repair ran before the minimum wait"
+        );
+        assert!(
+            term.settle_post_resize_repaint_at(started + Duration::from_millis(300)),
+            "the repair never ran after the repaint went quiet"
+        );
+        let visible = term.frame().visible_text();
+        let first = visible.lines().find(|line| !line.trim().is_empty());
+        assert!(
+            first.is_some_and(|line| line.starts_with("PS D:")),
+            "the repair did not reveal the prompt start:\n{visible}"
+        );
+        assert_eq!(
+            term.dump()
+                .replace('\n', "")
+                .matches("PS D:\\workspace\\cob-deck>")
+                .count(),
+            1,
+            "the repair duplicated or lost the prompt"
+        );
+        assert!(
+            !term.settle_post_resize_repaint_at(started + Duration::from_millis(400)),
+            "the repair was not one-shot"
+        );
     }
 
     #[test]

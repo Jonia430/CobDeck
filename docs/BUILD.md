@@ -113,6 +113,11 @@ cargo test --workspace
 - `reflow_keeps_content_exactly_once`：300 行编号内容，连续 80→31→120→72 列 resize，每个编号恰好出现一次；
 - `interleaved_resize_during_flood_never_duplicates`：8 个不同宽度，每轮 80 行输出后立即 resize，640 个编号全部恰好一次。
 
+`Cargo.toml` 通过 `[patch.crates-io]` 使用 `vendor/alacritty_terminal`（0.26.0
+的窄补丁，见该目录的 `PATCHES.md`）。它不是 workspace 成员，因此它的行为由
+`cob-term` 的 resize/reveal 测试覆盖；升级 `alacritty_terminal` 时必须重新应用
+补丁并按 `PATCHES.md` 的验证命令跑一遍。
+
 ### 真实窗口冒烟与帧预算
 
 `scripts\smoke.ps1` 启动真实窗口、模拟鼠标键盘并截图，同时收集 `FrameBudget`

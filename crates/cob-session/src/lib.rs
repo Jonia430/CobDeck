@@ -18,7 +18,7 @@ pub use actor::{
     SessionId, SessionKind, StreamCommand, StreamPeer, spawn_local, spawn_stream,
 };
 /// Default interval between local process-tree probes.
-pub use process::PROCESS_POLL;
+pub use process::{PROCESS_POLL, ProcessActivity};
 /// The single POSIX quoting rule shared by shell integration scripts and the
 /// remote command lines the UI builds.
 pub use shell::posix_quote;
