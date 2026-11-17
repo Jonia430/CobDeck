@@ -213,7 +213,11 @@ impl CobDeckApp {
             )
             .child(
                 div()
-                    .text_xs()
+                    // The rail is 46 px wide with a 38 px button: "Search" at
+                    // 12 px wraps its last letter onto a second line. Every
+                    // rail label uses 9 px and never wraps.
+                    .whitespace_nowrap()
+                    .text_size(px(9.0))
                     .text_color(rgba(if active {
                         self.theme.text
                     } else {
