@@ -599,11 +599,20 @@ impl CobDeckApp {
                         | SessionStatus::Waiting
                         | SessionStatus::Blocked
                 );
-            if !activity.is_running() && !agent_working {
+            // A shell-local loop can emit output without spawning a child.
+            // Recent output is therefore live work too; the short window
+            // avoids treating the output of a finished one-shot command as a
+            // permanently running program.
+            let streaming = meta
+                .last_output_ms
+                .is_some_and(|last| meta.elapsed_ms().saturating_sub(last) < 1_000);
+            if !activity.is_running() && !agent_working && !streaming {
                 continue;
             }
             running_panes += 1;
-            running_processes += activity.running_processes.max(usize::from(agent_working));
+            running_processes += activity
+                .running_processes
+                .max(usize::from(agent_working || streaming));
             if let Some(agent) = &meta.agent
                 && !agent_names.iter().any(|name| name == &agent.name)
             {
