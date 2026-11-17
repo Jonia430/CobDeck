@@ -450,9 +450,6 @@ impl CobDeckApp {
         // Choosing an existing workspace instead of the folder picker means
         // the connection that opened the window is no longer needed.
         self.discard_pending_remote_session();
-        // Selecting a workspace always reveals its sessions; the chevron is
-        // the one place that folds them back up.
-        self.collapsed_workspaces.remove(&id);
         if self.workspaces.active_id() == Some(id.as_str()) {
             if self.layout.tabs.is_empty() && !self.load_workspace_runtime(&id, window, cx) {
                 self.spawn_local_tab(window, cx);
@@ -515,6 +512,38 @@ impl CobDeckApp {
         self.persist_layouts(cx);
         self.scan_agents(cx);
         cx.notify();
+    }
+
+    /// The sidebar's attention counter only switches workspaces: a workspace
+    /// can hold several waiting sessions, and jumping into one of them would
+    /// be arbitrary. Cycles through the workspaces that need attention.
+    pub(super) fn switch_to_next_attention_workspace(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let summaries = self.workspace_summaries();
+        if summaries.is_empty() {
+            return;
+        }
+        let active = self.workspaces.active_id().map(str::to_string);
+        let start = active
+            .as_deref()
+            .and_then(|id| summaries.iter().position(|summary| summary.id == id))
+            .unwrap_or(0);
+        let len = summaries.len();
+        for offset in 1..=len {
+            let index = (start + offset) % len;
+            let summary = &summaries[index];
+            if summary.attention == 0 {
+                continue;
+            }
+            if active.as_deref() != Some(summary.id.as_str()) {
+                let id = summary.id.clone();
+                self.switch_workspace(&id, window, cx);
+            }
+            return;
+        }
     }
 
     pub(super) fn load_space(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -580,7 +609,6 @@ impl CobDeckApp {
         }
         // Its buffers are gone with it; the plaintext backup must go too.
         let _ = std::fs::remove_file(self.hot_exit_path(id));
-        self.collapsed_workspaces.remove(id);
         self.stored_layouts.spaces.remove(id);
         self.workspace_states.workspaces.remove(id);
         if was_active {

@@ -243,7 +243,7 @@ window_alpha = 0.78            # 0.2–1.0；只影响 chrome，编辑器/终端
 | 组件 | 收编的现有重复实现 |
 |---|---|
 | `Row`（列表行） | FILES 树行、GIT 用户/文件夹行、SEARCH 结果/分组/文件/上下文行、连接列表行、设置项行 |
-| `Button` / `IconButton` | 工具栏、对话框、状态栏、dock rail 的按钮（各自写 hover/按下） |
+| `Button` / `IconButton` | 工具栏、对话框、侧栏、dock rail 的按钮（各自写 hover/按下） |
 | `Toggle` / `Checkbox` | 设置页各开关 |
 | `Overlay` | 对话框、右键菜单、命令面板、SSH 表单（遮罩、Esc、点击外部、焦点） |
 | `Tabs` | 编辑器标签栏、设置页标签 |
@@ -420,7 +420,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] Windows 走 GPUI 的 `WindowBackgroundAppearance::Blurred`（内部 `ACCENT_ENABLE_ACRYLICBLURBEHIND`），macOS 走 `NSVisualEffectView`；窗口外观只在 `render` 的 `sync_window_material` 里按状态推送，切换不重启。
   - 2026-11-16 改：实现从 GPUI 挪到 `apps/desktop/src/backdrop.rs`，按系统自适应——**Win11 22H2+（build ≥ 22621）**用 DWM system backdrop（`DWMWA_SYSTEMBACKDROP_TYPE` + 沉浸式深色 + `DwmExtendFrameIntoClientArea(-1)`，WinUI/Tauri 同款），**Win10 1809+**用 legacy accent policy（GPUI 原实现），DWM 调用被拒时自动退回 legacy；`backdrop_active` 记录实际生效结果，没生效时 chrome 画实心。主题里 `[material]` 只表达意图，不再需要为某个 Windows 版本单独做主题。
 - [x] 只有 chrome（titlebar / sidebar / dock / rail / statusbar / 工作区 tab 条）默认半透明；终端默认保持不透明，**毛玻璃终端** 开启时 pane well 与文件编辑器面板以内容平面色透出背景（终端显式背景格仍不透明，全屏编辑器保持不透明）。根视图在材质启用时透明，材质关闭时仍是不透明 `bg`。区域之间的 **1px 分隔缝**用 `splitter_bg()`（= 内容平面色）填满，并画得比布局列宽 1px（编辑器/dock 缝两侧各 1px，侧栏缝只向右 1px）：分数缩放下 1px 元素后面会留 1 设备像素的裂缝，溢出层把裂缝盖住；分隔线本身不常驻绘制（只在悬停时出现 accent 线），所以静止时看不到一条"线"。
-- [x] chrome 的 1px 横线（标题栏底边、四条 top bar 的底边、状态栏顶边）一律用子元素画（`CobDeckApp::chrome_rule` / `chrome_top_rule`），不用 `border_b_1` / `border_t_1`：border 会让该元素自己的背景内缩 1 逻辑 px，150% 缩放下 1.5 设备 px 的边只落 1 设备 px，旁边那 1 设备 px 没人画 —— 窗口是透明合成，于是 tab 与 pane 之间出现 1px 的透明缝隙；子元素画法不内缩背景，线只占自己那一行，四条 top bar 的线仍然连成一条。
+- [x] chrome 的 1px 横线（标题栏底边、各 top bar 的底边）一律用子元素画（`CobDeckApp::chrome_rule`），不用 `border_b_1` / `border_t_1`：border 会让该元素自己的背景内缩 1 逻辑 px，150% 缩放下 1.5 设备 px 的边只落 1 设备 px，旁边那 1 设备 px 没人画 —— 窗口是透明合成，于是 tab 与 pane 之间出现 1px 的透明缝隙；子元素画法不内缩背景，线只占自己那一行，四条 top bar 的线仍然连成一条。
 - [x] 真实窗口验证（2026-11-09，120 DPI，Win11）：开 `window_alpha = 0.72` 时侧栏/dock 能透出桌面，关掉开关后恢复实心；截图 `target/glass-window.png` / `target/glass-off.png`（仅本地）。
   - 2026-11-16 复验（Win11 25H2，Intel UHD）：日志 `cobdeck::backdrop: SystemBackdrop on`；同一窗口关掉 **毛玻璃窗口** 前后截图，侧栏平均亮度 (40,48,59) → (19,22,28)，放大可见壁纸被模糊成连续色块，确认 DWM system backdrop 生效而非半透明空窗。
 - [ ] Win10 掉帧：legacy accent policy 在 1803–21H2 掉帧明显，目前靠用户关 **毛玻璃窗口** 开关；仍没有按 build 号自动关闭（只做到"Win11 用更便宜的系统 backdrop"）。

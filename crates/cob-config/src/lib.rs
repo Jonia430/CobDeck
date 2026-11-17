@@ -422,6 +422,11 @@ pub struct AppSettings {
     pub window_size_seeded: bool,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
+    /// Height of the sidebar's workspace list (the sessions below take the
+    /// rest). Split by a vertical drag handle; `sidebar_width` only controls
+    /// the column width.
+    #[serde(default = "default_sidebar_workspaces_height")]
+    pub sidebar_workspaces_height: f32,
     #[serde(default = "default_editor_width")]
     pub editor_width: f32,
     #[serde(default = "default_dock_width")]
@@ -488,6 +493,8 @@ struct AppSettingsRaw {
     window_size_seeded: bool,
     #[serde(default = "default_sidebar_width")]
     sidebar_width: f32,
+    #[serde(default = "default_sidebar_workspaces_height")]
+    sidebar_workspaces_height: f32,
     #[serde(default = "default_editor_width")]
     editor_width: f32,
     #[serde(default = "default_dock_width")]
@@ -525,6 +532,7 @@ impl From<AppSettingsRaw> for AppSettings {
             window_height: raw.window_height,
             window_size_seeded: raw.window_size_seeded,
             sidebar_width: raw.sidebar_width,
+            sidebar_workspaces_height: raw.sidebar_workspaces_height,
             editor_width: raw.editor_width,
             dock_width: raw.dock_width,
             remember_ssh_sessions: raw.remember_ssh_sessions,
@@ -546,6 +554,14 @@ fn default_font_size() -> f32 {
 
 fn default_sidebar_width() -> f32 {
     248.0
+}
+
+/// Height of the sidebar's workspace list when the user has not dragged the
+/// section splitter. Also the value a double-click on the splitter restores.
+pub const DEFAULT_SIDEBAR_WORKSPACES_HEIGHT: f32 = 160.0;
+
+fn default_sidebar_workspaces_height() -> f32 {
+    DEFAULT_SIDEBAR_WORKSPACES_HEIGHT
 }
 
 fn default_editor_width() -> f32 {
@@ -582,6 +598,7 @@ impl Default for AppSettings {
             window_height: None,
             window_size_seeded: false,
             sidebar_width: default_sidebar_width(),
+            sidebar_workspaces_height: default_sidebar_workspaces_height(),
             editor_width: default_editor_width(),
             dock_width: default_dock_width(),
             remember_ssh_sessions: default_remember_ssh(),
@@ -614,6 +631,9 @@ impl AppSettings {
         self.window_width = self.window_width.map(|width| width.clamp(760.0, 3840.0));
         self.window_height = self.window_height.map(|height| height.clamp(480.0, 2160.0));
         self.sidebar_width = self.sidebar_width.clamp(200.0, 360.0);
+        // The renderer further clamps this against the window height so the
+        // session list always keeps its minimum; this is the stored bound.
+        self.sidebar_workspaces_height = self.sidebar_workspaces_height.clamp(96.0, 520.0);
         self.editor_width = self.editor_width.clamp(320.0, 1200.0);
         self.dock_width = self.dock_width.clamp(240.0, 560.0);
         self.agents = normalize_list(std::mem::take(&mut self.agents));
@@ -818,6 +838,7 @@ mod tests {
         assert_eq!(settings.theme, ThemeId::default());
         assert_eq!(settings.font_size, 14.0);
         assert_eq!(settings.sidebar_width, 248.0);
+        assert_eq!(settings.sidebar_workspaces_height, 160.0);
         assert_eq!(settings.editor_width, 580.0);
         assert_eq!(settings.dock_width, 288.0);
         assert!(!settings.shortcuts.is_empty());
@@ -836,14 +857,23 @@ mod tests {
 
         let clamped = AppSettings {
             sidebar_width: 10.0,
+            sidebar_workspaces_height: 10.0,
             editor_width: 5000.0,
             dock_width: 10.0,
             ..AppSettings::default()
         }
         .normalize();
         assert_eq!(clamped.sidebar_width, 200.0);
+        assert_eq!(clamped.sidebar_workspaces_height, 96.0);
         assert_eq!(clamped.editor_width, 1200.0);
         assert_eq!(clamped.dock_width, 240.0);
+
+        let clamped = AppSettings {
+            sidebar_workspaces_height: 900.0,
+            ..AppSettings::default()
+        }
+        .normalize();
+        assert_eq!(clamped.sidebar_workspaces_height, 520.0);
     }
 
     #[test]
@@ -879,6 +909,7 @@ mod tests {
             serde_json::from_str(r#"{"language":"zh","font_size":15.0}"#).unwrap();
         assert_eq!(settings.theme, ThemeId::default());
         assert_eq!(settings.sidebar_width, 248.0);
+        assert_eq!(settings.sidebar_workspaces_height, 160.0);
         assert_eq!(settings.editor_width, 580.0);
         assert_eq!(settings.dock_width, 288.0);
         assert!(settings.remember_ssh_sessions);
@@ -910,6 +941,24 @@ mod tests {
         let settings: AppSettings =
             serde_json::from_str(r#"{"ssh_inactivity_timeout_secs":0}"#).unwrap();
         assert_eq!(settings.ssh_inactivity_timeout_secs, 0);
+    }
+
+    #[test]
+    fn sidebar_workspaces_height_round_trips() {
+        let settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.sidebar_workspaces_height, 160.0);
+
+        let settings = AppSettings {
+            sidebar_workspaces_height: 232.0,
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let loaded: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.sidebar_workspaces_height, 232.0);
+
+        let loaded: AppSettings =
+            serde_json::from_str(r#"{"sidebar_workspaces_height":40}"#).unwrap();
+        assert_eq!(loaded.sidebar_workspaces_height, 96.0);
     }
 
     #[test]

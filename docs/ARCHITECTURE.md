@@ -130,17 +130,15 @@ UI 不做增量 patch，也不假设两帧之间的差异。这样即使 UI 掉�
 
 ```text
 ┌──────────────────────────────────────────────────────────────┐
-│ sidebar │ tab bar + terminal panes │ editor │ FILES/GIT │ rail │
-│         │                          │ (独立) │ (可收起)   │      │
-├──────────────────────────────────────────────────────────────┤
-│ status bar：SSH 入口 · 终端尺寸/状态 · 标题                     │
+│ sidebar  │ tab bar + terminal panes │ editor │ FILES/GIT │ rail │
+│ (workspaces / sessions) │             │ (独立) │ (可收起) │ ⚙⇄  │
 └──────────────────────────────────────────────────────────────┘
 ```
 
 - 左侧栏、编辑器、右侧 FILES/GIT 面板左侧各有 1px 分隔线（约 9px 透明拖动热区），宽度分别持久化到 `settings.json`；
-- 侧栏只有 WORKSPACES / SESSIONS；会话按 workspace 分组，切换分组会切换 workspace；
+- 侧栏分上下两区：工作区列表（状态点 + 待处理数字胶囊）与会话列表（只显示当前工作区的会话），中间的分隔条只改侧栏内部比例，不触发终端 resize；
 - 点击文件只在终端和右侧栏之间展开编辑器，不会替换 FILES/GIT；编辑器停止输入约 350ms 自动保存，关闭文件前先落盘；全屏按钮把编辑器覆盖到整个内容区域；
-- 最右侧 rail 始终存在，点击 FILES/GIT 切换面板，点击已激活项收起；SSH 连接入口在底部状态栏左侧；
+- 最右侧 rail 始终存在，点击 FILES/GIT 切换面板，点击已激活项收起；底部固定为 ⚙ 设置与 ⇄ SSH（远程窗口图标带一个强调色小点）；
 - 终端 pane 内部仍是递归 split，拖动分隔条修改 ratio；
 - Windows 高 DPI：入口先调用 `SetProcessDpiAwarenessContext(PerMonitorV2)`，使 `Window::viewport_size()` 返回逻辑像素；布局直接使用逻辑尺寸，不再除以 `scale_factor()`，避免窗口内出现一半空白/不可交互区域。
 

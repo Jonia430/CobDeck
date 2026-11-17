@@ -1743,6 +1743,19 @@ impl CobDeckApp {
                 None,
                 value("Rust 2024 · GPUI · alacritty_terminal · russh".to_string()),
             ),
+            // The old status bar carried a "software rendering" marker. It
+            // moves here so the answer to "why is it slow" stays findable
+            // without a permanent line of text on screen.
+            settings_row(
+                theme,
+                self.tr("Renderer", "渲染后端"),
+                None,
+                value(if crate::gpu::is_software() {
+                    self.tr("Software (WARP)", "软件渲染 (WARP)").to_string()
+                } else {
+                    "GPU".to_string()
+                }),
+            ),
             settings_row(
                 theme,
                 self.tr("Theme", "主题"),

@@ -121,6 +121,17 @@ const DOCK_RAIL_WIDTH: f32 = 46.0;
 /// share this height so their bottom rules form one continuous line across
 /// the window.
 const TOP_BAR_HEIGHT: f32 = 34.0;
+/// Header of the sidebar's session section. It is one line of small text, not
+/// a kit row, so it is shorter than the workspace header.
+const SIDEBAR_SESSION_HEADER: f32 = 28.0;
+/// Grab area of the vertical splitter between the workspace and session
+/// sections. The visible seam is 1 px; the rest is a transparent hit area.
+const SIDEBAR_SECTION_SPLITTER: f32 = 8.0;
+/// The workspace list never shrinks below three rows while the session list
+/// always keeps this much room, whatever the saved height says.
+const MIN_WORKSPACE_LIST: f32 = 96.0;
+const MIN_SESSION_PANEL: f32 = 120.0;
+
 /// Visible width of every splitter (sidebar, editor, dock). The drag handle is
 /// a wider transparent overlay so a 1px line stays easy to grab.
 const SPLITTER_WIDTH: f32 = 1.0;
@@ -898,18 +909,6 @@ struct LayoutStore {
     spaces: HashMap<String, StoredSpace>,
 }
 
-/// Fold or unfold one workspace's sessions. Other workspaces keep their own
-/// state, so the sidebar behaves like a tree instead of a single accordion.
-/// Returns whether the workspace is expanded after the toggle.
-fn toggle_workspace_fold(collapsed: &mut HashSet<String>, id: &str) -> bool {
-    if collapsed.remove(id) {
-        true
-    } else {
-        collapsed.insert(id.to_string());
-        false
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PaletteCommand {
     NewLocalWindow,
@@ -1108,6 +1107,9 @@ struct SidebarSession {
     tab_id: String,
     pane_id: String,
     title: String,
+    /// 1-based position of the session's tab in the workspace. Split panes of
+    /// one tab share it; the sidebar uses it to distinguish their rows.
+    tab_index: usize,
     status: SessionStatus,
     active: bool,
     /// Agent name and brand colour, shown as a badge when `title` is the
@@ -1115,6 +1117,69 @@ struct SidebarSession {
     /// the `cob-agent` catalogue, not the theme, so it is deliberately carried
     /// as RGB instead of a `Tone`.
     agent_tag: Option<(String, u32)>,
+}
+
+/// What the workspace list needs from one workspace, aggregated over its
+/// sessions. The list paints a status dot and either an attention capsule or
+/// the total; the session section never affects another workspace's row.
+#[derive(Clone, Debug)]
+struct WorkspaceSummary {
+    id: String,
+    /// Waiting + blocked + error sessions. Only these raise a capsule.
+    attention: usize,
+    waiting: usize,
+    blocked: usize,
+    total: usize,
+    /// Aggregate colour: Danger > Warn > Accent (working) > Info (thinking)
+    /// > Muted. Selection is a row background, never this colour.
+    tone: theme::Tone,
+    /// False when the workspace exists only in `layouts.json`: it has no live
+    /// session state in this window, so the row must not pretend to know it.
+    known: bool,
+}
+
+/// Per-status counters used to aggregate a workspace row. Kept separate from
+/// `SessionStatus` so the precedence rule has one testable home.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StatusTally {
+    total: usize,
+    waiting: usize,
+    blocked: usize,
+    working: bool,
+    thinking: bool,
+}
+
+impl StatusTally {
+    fn add(&mut self, status: SessionStatus) {
+        self.total += 1;
+        match status {
+            SessionStatus::Waiting => self.waiting += 1,
+            // An error needs the same attention as a blocked agent and is the
+            // most severe thing a workspace row can show.
+            SessionStatus::Blocked | SessionStatus::Error => self.blocked += 1,
+            SessionStatus::Working => self.working = true,
+            SessionStatus::Thinking => self.thinking = true,
+            SessionStatus::Starting | SessionStatus::Idle | SessionStatus::Exited => {}
+        }
+    }
+
+    fn attention(self) -> usize {
+        self.waiting + self.blocked
+    }
+
+    fn tone(self) -> theme::Tone {
+        if self.blocked > 0 {
+            theme::Tone::Danger
+        } else if self.waiting > 0 {
+            theme::Tone::Warn
+        } else if self.working {
+            theme::Tone::Accent
+        } else if self.thinking {
+            theme::Tone::Info
+        } else {
+            theme::Tone::Muted
+        }
+    }
 }
 
 /// A decoration painted before the file name: a one-letter badge with its
@@ -1430,6 +1495,10 @@ impl Render for PaneDragGhost {
 #[derive(Clone, Debug)]
 struct SidebarResizeDrag;
 
+/// Vertical splitter between the sidebar's workspace and session sections.
+#[derive(Clone, Debug)]
+struct SidebarSectionDrag;
+
 #[derive(Clone, Debug)]
 struct EditorResizeDrag;
 
@@ -1498,6 +1567,17 @@ impl Render for FileDragGhost {
 impl Render for DragGhost {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div().w(px(2.0)).h(px(28.0)).bg(rgba(self.theme.accent))
+    }
+}
+
+/// The same accent line turned horizontal, for the sidebar's section splitter.
+struct HorizontalDragGhost {
+    theme: Arc<theme::ThemeSnapshot>,
+}
+
+impl Render for HorizontalDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().w(px(28.0)).h(px(2.0)).bg(rgba(self.theme.accent))
     }
 }
 
@@ -1599,7 +1679,7 @@ fn collect_sidebar_sessions(
     show_terminals: bool,
 ) -> Vec<SidebarSession> {
     let mut sessions = Vec::new();
-    for tab in &layout.tabs {
+    for (tab_position, tab) in layout.tabs.iter().enumerate() {
         for pane_id in tab.leaves() {
             let (title, status, has_agent, agent_tag) =
                 if let Some(pane) = panes.and_then(|panes| panes.get(pane_id)) {
@@ -1633,6 +1713,7 @@ fn collect_sidebar_sessions(
                 tab_id: tab.id.clone(),
                 pane_id: pane_id.to_string(),
                 title,
+                tab_index: tab_position + 1,
                 status,
                 active: active_workspace
                     && layout.active_tab.as_deref() == Some(tab.id.as_str())
@@ -1716,11 +1797,11 @@ pub struct CobDeckApp {
     /// Workspace list as this window last loaded or wrote it. `persist_state`
     /// diffs against it so a second window's changes are not overwritten.
     workspaces_baseline: WorkspaceSet,
+    /// Last string handed to the operating system. A remote window puts its
+    /// host in the caption; the platform call only runs when this changes.
+    os_title: Option<String>,
     /// Recent workspaces and saved SSH sessions.
     connections: Connections,
-    /// Workspaces whose session list is folded in the sidebar. Absent means
-    /// expanded, so a fresh launch keeps every workspace's sessions visible.
-    collapsed_workspaces: HashSet<String>,
     spaces: HashMap<String, SpaceRuntime>,
     state_path: PathBuf,
     /// Shell command history shared by every pane in every window.
@@ -2026,8 +2107,8 @@ const FRAME_BUDGET_WINDOW: usize = 300;
 const MAX_ACTIVE_FRAME_GAP: Duration = Duration::from_secs(1);
 
 /// Debug builds always collect frame counters; a release build needs
-/// `COBDECK_FRAME_BUDGET=1`. The status bar shows the live frame interval only
-/// when this is on, so a normal release run pays nothing.
+/// `COBDECK_FRAME_BUDGET=1`. The counters feed the motion budget gate and the
+/// optional per-frame trace, so a normal release run pays nothing.
 fn frame_stats_enabled() -> bool {
     static ENABLED: LazyLock<bool> = LazyLock::new(|| {
         cfg!(debug_assertions) || std::env::var_os(cob_brand::FRAME_BUDGET_ENV).is_some()
@@ -2088,6 +2169,90 @@ impl CobDeckApp {
         session: SshSession,
     ) -> Self {
         Self::build(window, cx, Some(remote), Some(session), None)
+    }
+
+    /// Aggregate every workspace's sessions for the sidebar's workspace rows.
+    ///
+    /// The active workspace and the spaces stashed in this window hold live
+    /// `SessionHandle`s, so their statuses are current. A workspace that only
+    /// exists in `layouts.json` is reported with `known: false`: its stored
+    /// pane count is all we can say, and the row must not invent a status.
+    fn workspace_summaries(&self) -> Vec<WorkspaceSummary> {
+        self.workspaces
+            .workspaces()
+            .iter()
+            .map(|workspace| {
+                let is_active = self.workspaces.active_id() == Some(workspace.id.as_str());
+                let (layout, panes) = if is_active {
+                    (&self.layout, Some(&self.panes))
+                } else if let Some(space) = self.spaces.get(&workspace.id) {
+                    (&space.layout, Some(&space.panes))
+                } else if let Some(stored) = self.stored_layouts.spaces.get(&workspace.id) {
+                    // No live handle: count the panes the layout remembers.
+                    let total = stored
+                        .layout
+                        .tabs
+                        .iter()
+                        .flat_map(|tab| tab.leaves())
+                        .filter(|pane_id| stored.panes.contains_key(*pane_id))
+                        .count();
+                    return WorkspaceSummary {
+                        id: workspace.id.clone(),
+                        attention: 0,
+                        waiting: 0,
+                        blocked: 0,
+                        total,
+                        tone: theme::Tone::Muted,
+                        known: false,
+                    };
+                } else {
+                    return WorkspaceSummary {
+                        id: workspace.id.clone(),
+                        attention: 0,
+                        waiting: 0,
+                        blocked: 0,
+                        total: 0,
+                        tone: theme::Tone::Muted,
+                        known: false,
+                    };
+                };
+
+                let mut tally = StatusTally::default();
+                for tab in &layout.tabs {
+                    for pane_id in tab.leaves() {
+                        let Some(pane) = panes.and_then(|panes| panes.get(pane_id)) else {
+                            continue;
+                        };
+                        let meta = pane.session.meta();
+                        if sidebar_session_visible(workspace.show_terminals, meta.agent.is_some()) {
+                            tally.add(meta.status);
+                        } else {
+                            // Hidden terminal panes are still sessions of the
+                            // workspace, so they count in the total; they just
+                            // cannot raise an attention capsule.
+                            tally.total += 1;
+                        }
+                    }
+                }
+                WorkspaceSummary {
+                    id: workspace.id.clone(),
+                    attention: tally.attention(),
+                    waiting: tally.waiting,
+                    blocked: tally.blocked,
+                    total: tally.total,
+                    tone: tally.tone(),
+                    known: true,
+                }
+            })
+            .collect()
+    }
+
+    /// `· user@host[:port]` for a remote window, `None` locally. A window is
+    /// bound to one host, so this is window identity, not pane identity.
+    pub(super) fn window_host_label(&self) -> Option<String> {
+        self.remote
+            .as_ref()
+            .map(|remote| format!("· {}", remote.config.label()))
     }
 
     fn build(
@@ -2268,8 +2433,8 @@ impl CobDeckApp {
             remote_agents_signature: 0,
             workspaces_baseline: workspaces.clone(),
             workspaces,
+            os_title: None,
             connections,
-            collapsed_workspaces: HashSet::new(),
             spaces: HashMap::new(),
             state_path,
             command_history,
@@ -2696,12 +2861,6 @@ impl CobDeckApp {
         true
     }
 
-    /// P95 of recent active-frame gaps, for the status bar. `None` until a
-    /// second frame has been rendered.
-    fn frame_interval_p95(&self) -> Option<Duration> {
-        (!self.frame_budget.intervals.is_empty()).then(|| frame_p95(&self.frame_budget.intervals))
-    }
-
     /// The theme's enter animation, or `None` when the theme, the operating
     /// system or the frame gate turned motion off.
     pub(super) fn enter_animation(&self) -> Option<gpui::Animation> {
@@ -2812,19 +2971,6 @@ impl CobDeckApp {
             .left_0()
             .right_0()
             .bottom_0()
-            .h(px(1.0))
-            .bg(rgba(colour))
-            .into_any_element()
-    }
-
-    /// A 1px rule on the top edge (the status bar), same reasoning as
-    /// [`Self::chrome_rule`].
-    pub(super) fn chrome_top_rule(&self, colour: u32) -> AnyElement {
-        div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .top_0()
             .h(px(1.0))
             .bg(rgba(colour))
             .into_any_element()
@@ -3062,6 +3208,17 @@ impl Render for CobDeckApp {
             .then(crate::perf::thread_cpu_time)
             .flatten();
         self.remember_window_size(window);
+        // A window belongs to one host, so the caption is window identity:
+        // remote windows name the host, local windows stay the bare brand.
+        // The platform call runs only when the text changes.
+        let os_title = match &self.remote {
+            Some(remote) => format!("{} — {}", cob_brand::NAME, remote.config.label()),
+            None => cob_brand::NAME.to_string(),
+        };
+        if self.os_title.as_deref() != Some(os_title.as_str()) {
+            window.set_window_title(&os_title);
+            self.os_title = Some(os_title);
+        }
         self.sync_window_material(window);
         self.handle_window_autosave(window, cx);
         self.refresh_editor_metrics(window);
@@ -3108,8 +3265,8 @@ impl Render for CobDeckApp {
         });
         // A software renderer pays per rasterized pixel, so a scrim-backed
         // dialog that hides the shell should also stop building it. Chrome
-        // (titlebar, tab bar, status) stays: it is cheap, and keeping it means
-        // closing the dialog does not make the window jump.
+        // (titlebar, tab bar, dock rail) stays: it is cheap, and keeping it
+        // means closing the dialog does not make the window jump.
         let covering_modal = crate::gpu::is_software() && self.keyboard_owner().covers_window();
         let content = if covering_modal {
             // A scrim-backed dialog covers the shell at 80% opacity; behind it
@@ -3168,18 +3325,13 @@ impl Render for CobDeckApp {
         let sidebar = (!covering_modal && self.sidebar_open)
             .then(|| self.sidebar(window, cx).into_any_element());
         let sidebar_gutter = self.sidebar_gutter(cx);
-        // The tab bar and status bar are chrome, but they are also per-frame
-        // element and string work, and the scrim covers them. The titlebar
-        // stays so the window controls do not move.
+        // The tab bar is chrome, but it is also per-frame element and string
+        // work, and the scrim covers it. The titlebar stays so the window
+        // controls do not move.
         let tab_bar = if covering_modal {
             div().into_any_element()
         } else {
             self.tab_bar(window, cx).into_any_element()
-        };
-        let status = if covering_modal {
-            div().into_any_element()
-        } else {
-            self.status_bar(cx).into_any_element()
         };
         let editor_panel = (!covering_modal && !self.editors.is_empty() && !self.editor_fullscreen)
             .then(|| self.render_editor_panel(window, cx).into_any_element());
@@ -3250,7 +3402,7 @@ impl Render for CobDeckApp {
         let app_close_modal = self.pending_app_close.then(|| self.app_close_modal(cx));
 
         // The root itself paints nothing. Every top-level region (titlebar,
-        // sidebar, content well, editor, dock, status bar) fills its own area
+        // sidebar, content well, editor, dock) fills its own area
         // opaquely, and the well owns the base colour the pane gutters show, so
         // a full-window fill underneath all of them would be pure overdraw: on a
         // software rasterizer one blended full-window layer is ~23 ms of the
@@ -3352,7 +3504,6 @@ impl Render for CobDeckApp {
                     .children(editor_panel)
                     .child(dock),
             )
-            .child(status)
             .children(editor_overlay)
             .children(ssh_modal)
             .children(ssh_picker_modal)
@@ -4784,22 +4935,38 @@ mod tests {
     }
 
     #[test]
-    fn workspace_folds_are_independent_and_start_expanded() {
-        let mut collapsed = HashSet::new();
-        // Fold "one"; "two" stays expanded.
-        assert!(!toggle_workspace_fold(&mut collapsed, "one"));
-        assert!(collapsed.contains("one"));
-        assert!(!collapsed.contains("two"));
+    fn workspace_status_aggregation_prefers_the_worst_status() {
+        let mut tally = StatusTally::default();
+        tally.add(SessionStatus::Working);
+        tally.add(SessionStatus::Thinking);
+        assert_eq!(tally.tone(), theme::Tone::Accent);
+        assert_eq!(tally.attention(), 0);
 
-        // Folding another workspace does not change the first.
-        assert!(!toggle_workspace_fold(&mut collapsed, "two"));
-        assert!(collapsed.contains("one"));
-        assert!(collapsed.contains("two"));
+        tally.add(SessionStatus::Waiting);
+        assert_eq!(tally.tone(), theme::Tone::Warn);
+        assert_eq!(tally.attention(), 1);
 
-        // Unfolding returns to the expanded state.
-        assert!(toggle_workspace_fold(&mut collapsed, "one"));
-        assert!(!collapsed.contains("one"));
-        assert!(collapsed.contains("two"));
+        // A blocked agent outranks waiting, and error outranks both.
+        tally.add(SessionStatus::Blocked);
+        assert_eq!(tally.tone(), theme::Tone::Danger);
+        assert_eq!(tally.attention(), 2);
+        tally.add(SessionStatus::Error);
+        assert_eq!(tally.tone(), theme::Tone::Danger);
+        assert_eq!(tally.attention(), 3);
+        assert_eq!(tally.total, 5);
+
+        // Starting, idle and exited are counted but never raise attention.
+        let mut quiet = StatusTally::default();
+        quiet.add(SessionStatus::Starting);
+        quiet.add(SessionStatus::Idle);
+        quiet.add(SessionStatus::Exited);
+        assert_eq!(quiet.total, 3);
+        assert_eq!(quiet.attention(), 0);
+        assert_eq!(quiet.tone(), theme::Tone::Muted);
+
+        let mut thinking = StatusTally::default();
+        thinking.add(SessionStatus::Thinking);
+        assert_eq!(thinking.tone(), theme::Tone::Info);
     }
 
     #[test]

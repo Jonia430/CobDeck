@@ -1,4 +1,4 @@
-//! Application shell rendering: sidebar, tab bar, panes, status bar and title bar.
+//! Application shell rendering: sidebar, tab bar, panes and title bar.
 //!
 //! Child module of `app`. Methods were moved out of `app.rs` mechanically and
 //! still take `CobDeckApp`; they share the state defined in the parent module.
@@ -9,246 +9,614 @@ use super::pane_icons::{
 use super::*;
 
 impl CobDeckApp {
-    pub(super) fn sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_workspace_id = self.workspaces.active_id().map(str::to_string);
+        let active_workspace_name = self
+            .workspaces
+            .active()
+            .map(|workspace| workspace.name.clone());
+        let show_terminals = self
+            .workspaces
+            .active()
+            .map(|workspace| workspace.show_terminals)
+            .unwrap_or(false);
         let workspaces_empty = self.workspaces.workspaces().is_empty();
-        let mut workspace_groups = Vec::new();
-        for workspace in self.workspaces.workspaces() {
-            let is_active = active_workspace_id.as_deref() == Some(workspace.id.as_str());
-            let show_terminals = workspace.show_terminals;
-            let sessions = if is_active {
-                collect_sidebar_sessions(
-                    &self.theme,
-                    &workspace.id,
-                    &self.layout,
-                    Some(&self.panes),
-                    None,
-                    true,
-                    show_terminals,
-                )
-            } else if let Some(space) = self.spaces.get(&workspace.id) {
-                collect_sidebar_sessions(
-                    &self.theme,
-                    &workspace.id,
-                    &space.layout,
-                    Some(&space.panes),
-                    None,
-                    false,
-                    show_terminals,
-                )
-            } else if let Some(stored) = self.stored_layouts.spaces.get(&workspace.id) {
-                collect_sidebar_sessions(
-                    &self.theme,
-                    &workspace.id,
-                    &stored.layout,
-                    None,
-                    Some(stored),
-                    false,
-                    show_terminals,
-                )
-            } else {
-                Vec::new()
-            };
-            let session_count = sessions.len();
-            let expanded = !self.collapsed_workspaces.contains(&workspace.id);
-            let workspace_id = workspace.id.clone();
-            let menu_id = workspace.id.clone();
-            let toggle_id = workspace.id.clone();
-            let remove_id = workspace.id.clone();
-            let workspace_name = workspace.name.clone();
+        let summaries = self.workspace_summaries();
+        let attention_total: usize = summaries.iter().map(|summary| summary.attention).sum();
+        let attention_tone = if summaries
+            .iter()
+            .any(|summary| summary.attention > 0 && summary.tone == theme::Tone::Danger)
+        {
+            theme::Tone::Danger
+        } else {
+            theme::Tone::Warn
+        };
 
-            let header = kit::row(
-                div().id(self.element_id("workspace", &workspace.id)),
+        // The workspace section keeps a fixed height; the session section takes
+        // whatever is left. Clamp against the live window so a short window
+        // still shows at least a few workspace rows and a usable session list.
+        let sidebar_height = (logical_window_size(window).1 - TITLEBAR_HEIGHT).max(0.0);
+        let workspace_max = (sidebar_height
+            - TOP_BAR_HEIGHT
+            - SIDEBAR_SECTION_SPLITTER
+            - SIDEBAR_SESSION_HEADER
+            - MIN_SESSION_PANEL)
+            .max(MIN_WORKSPACE_LIST);
+        let workspace_height = self
+            .settings
+            .sidebar_workspaces_height
+            .clamp(MIN_WORKSPACE_LIST, workspace_max);
+
+        // Only the active workspace has a session list. Other workspaces keep
+        // their sessions alive in `spaces`; their state is summarised in the
+        // workspace row above instead of being listed here.
+        let sessions = match active_workspace_id.as_deref() {
+            Some(id) => collect_sidebar_sessions(
                 &self.theme,
-                kit::RowProps {
-                    padding_left: 4.0,
-                    padding_right: 4.0,
-                    ..kit::RowProps::list().selected(is_active)
-                },
-            )
-            .mx_2()
-            .rounded(px(self.theme.metrics().radius_md))
-            .on_click(cx.listener(move |this, _event, window, cx| {
-                this.switch_workspace(&workspace_id, window, cx);
-            }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.open_context_menu(
-                        ContextMenuTarget::Workspace(menu_id.clone()),
-                        f32::from(event.position.x),
-                        f32::from(event.position.y),
-                        window,
-                        cx,
+                id,
+                &self.layout,
+                Some(&self.panes),
+                None,
+                true,
+                show_terminals,
+            ),
+            None => Vec::new(),
+        };
+
+        let mut workspace_rows = Vec::new();
+        for summary in &summaries {
+            let Some(workspace) = self.workspaces.get(&summary.id) else {
+                continue;
+            };
+            let is_active = active_workspace_id.as_deref() == Some(summary.id.as_str());
+            let workspace_id = summary.id.clone();
+            let menu_id = summary.id.clone();
+            let remove_id = summary.id.clone();
+            let workspace_name = workspace.name.clone();
+            let status_colour = self.theme.tone(summary.tone);
+
+            let badge = if summary.attention > 0 {
+                div()
+                    .h(px(16.0))
+                    .min_w(px(17.0))
+                    .px_1()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(rgba(status_colour))
+                    .text_size(px(10.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgba(self.theme.bg))
+                    .child(summary.attention.to_string())
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.0))
+                    .text_color(rgba(self.theme.dim))
+                    .child(summary.total.to_string())
+                    .into_any_element()
+            };
+
+            let mut tooltip_lines = vec![workspace_name.clone()];
+            tooltip_lines.push(if summary.total == 1 {
+                format!("1 {}", self.tr("session", "个会话"))
+            } else {
+                format!("{} {}", summary.total, self.tr("sessions", "个会话"))
+            });
+            if summary.known {
+                if summary.attention > 0 {
+                    tooltip_lines.push(format!(
+                        "{}: {} {}, {} {}",
+                        self.tr("Needs attention", "需要处理"),
+                        summary.waiting,
+                        self.tr("waiting", "等待输入"),
+                        summary.blocked,
+                        self.tr("blocked", "被阻塞"),
+                    ));
+                } else {
+                    tooltip_lines.push(
+                        self.tr("No session needs attention", "没有会话需要处理")
+                            .to_string(),
                     );
+                }
+            } else {
+                tooltip_lines.push(
+                    self.tr(
+                        "State unknown (not opened in this window)",
+                        "状态未知（尚未在本窗口打开）",
+                    )
+                    .to_string(),
+                );
+            }
+
+            workspace_rows.push(
+                kit::row(
+                    div().id(self.element_id("workspace", &summary.id)),
+                    &self.theme,
+                    kit::RowProps {
+                        padding_left: 10.0,
+                        padding_right: 4.0,
+                        ..kit::RowProps::list().selected(is_active)
+                    },
+                )
+                .mx_2()
+                .rounded(px(self.theme.metrics().radius_md))
+                .gap_2()
+                .tooltip({
+                    let theme = self.theme.clone();
+                    move |_window, cx| {
+                        cx.new(|_| TextTooltip::new(theme.clone(), tooltip_lines.clone()))
+                            .into()
+                    }
+                })
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.switch_workspace(&workspace_id, window, cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_context_menu(
+                            ContextMenuTarget::Workspace(menu_id.clone()),
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+                .child(
+                    div()
+                        .size(px(6.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgba(status_colour)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .truncate()
+                        .text_sm()
+                        .text_color(if is_active {
+                            rgba(self.theme.text)
+                        } else {
+                            rgba(self.theme.text_secondary)
+                        })
+                        .child(workspace_name),
+                )
+                .child(badge)
+                .child(
+                    kit::row_action(
+                        div()
+                            .id(self.element_id("remove-workspace", &remove_id))
+                            .rounded(px(self.theme.metrics().radius_sm)),
+                        &self.theme,
+                        kit::ActionTone::Danger,
+                    )
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.request_remove_workspace(&remove_id, cx);
+                    }))
+                    .child("×"),
+                )
+                .into_any_element(),
+            );
+        }
+
+        let attention_summary = (attention_total > 0).then(|| {
+            let tone = self.theme.tone(attention_tone);
+            let lines = vec![
+                format!(
+                    "{} {}",
+                    attention_total,
+                    self.tr("sessions need attention", "个会话需要处理")
+                ),
+                self.tr(
+                    "Click to switch to the next workspace that needs attention",
+                    "点击切换到下一个需要处理的工作区",
+                )
+                .to_string(),
+            ];
+            kit::text_action(
+                div()
+                    .id("workspace-attention")
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .px_1()
+                    .rounded(px(self.theme.metrics().radius_sm)),
+                &self.theme,
+                kit::ActionTone::Inherit,
+            )
+            .tooltip({
+                let theme = self.theme.clone();
+                move |_window, cx| {
+                    cx.new(|_| TextTooltip::new(theme.clone(), lines.clone()))
+                        .into()
+                }
+            })
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.switch_to_next_attention_workspace(window, cx);
+            }))
+            .child(div().size(px(6.0)).rounded_full().bg(rgba(tone)))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgba(tone))
+                    .child(attention_total.to_string()),
+            )
+            .into_any_element()
+        });
+
+        let workspace_header = div()
+            .relative()
+            .h(px(TOP_BAR_HEIGHT))
+            .px_4()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(11.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgba(self.theme.faint))
+                    .child(self.tr("WORKSPACE", "工作区")),
+            )
+            .children(attention_summary)
+            .child(
+                kit::icon_button(
+                    div()
+                        .id("add-workspace")
+                        .px_1()
+                        .rounded(px(self.theme.metrics().radius_sm))
+                        .text_xs()
+                        .text_color(rgba(self.theme.muted)),
+                    &self.theme,
+                )
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.open_workspace_modal(window, cx);
+                }))
+                .child("+"),
+            )
+            .child(self.chrome_rule(self.theme.border));
+
+        let workspace_empty = workspaces_empty.then(|| {
+            div()
+                .px_4()
+                .py_3()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(self.theme.dim))
+                        .child(self.tr("no workspace", "没有工作区")),
+                )
+                .child(
+                    kit::button(
+                        div().id("open-workspace-empty"),
+                        &self.theme,
+                        kit::ButtonKind::Ghost,
+                        kit::ButtonSize::Compact,
+                    )
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.open_workspace_modal(window, cx);
+                    }))
+                    .child(self.tr("Open Folder…", "打开目录…")),
+                )
+                .into_any_element()
+        });
+
+        // Vertical splitter between the two sections. It only changes the
+        // sidebar's internal proportion: pane sizes and PTY sizes do not move,
+        // so this deliberately does not touch `HoldResize`/`HoldPty`.
+        let section_group = SharedString::from("sidebar-section-splitter");
+        let section_drag_theme = self.theme.clone();
+        let section_splitter = div()
+            .id("sidebar-section-splitter")
+            .relative()
+            .h(px(SIDEBAR_SECTION_SPLITTER))
+            .flex_shrink_0()
+            .group(section_group.clone())
+            .cursor(CursorStyle::ResizeUpDown)
+            .on_drag(SidebarSectionDrag, move |_, _, _, cx| {
+                cx.new(|_| HorizontalDragGhost {
+                    theme: section_drag_theme.clone(),
+                })
+            })
+            .on_click(cx.listener(|this, event: &ClickEvent, _window, cx| {
+                let is_double = matches!(
+                    event,
+                    ClickEvent::Mouse(MouseClickEvent { down, .. }) if down.click_count >= 2
+                );
+                if is_double {
+                    this.settings.sidebar_workspaces_height =
+                        cob_config::DEFAULT_SIDEBAR_WORKSPACES_HEIGHT;
+                    this.save_settings();
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.save_settings();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.save_settings();
+                    cx.notify();
                 }),
             )
             .child(
-                kit::disclosure(
-                    div()
-                        .id(self.element_id("toggle-workspace", &toggle_id))
-                        .w(px(16.0))
-                        .flex()
-                        .items_center()
-                        .justify_center(),
-                    &self.theme,
-                )
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    cx.stop_propagation();
-                    toggle_workspace_fold(&mut this.collapsed_workspaces, &toggle_id);
-                    cx.notify();
-                }))
-                .child(if expanded { "▾" } else { "▸" }),
+                div()
+                    .absolute()
+                    .top(px(3.0))
+                    .left_0()
+                    .right_0()
+                    .h(px(1.0))
+                    .bg(rgba(self.theme.separator))
+                    .group_hover(section_group.clone(), |style| {
+                        style.bg(rgba(self.theme.accent_border))
+                    }),
             )
-            .child(div().size(px(5.0)).rounded_full().bg(if is_active {
-                rgba(self.theme.accent)
-            } else {
-                rgba(self.theme.disabled)
-            }))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(28.0))
+                            .h(px(3.0))
+                            .rounded_full()
+                            .bg(rgba(self.theme.border))
+                            .group_hover(section_group, |style| {
+                                style.bg(rgba(self.theme.accent_border))
+                            }),
+                    ),
+            );
+
+        let session_header = div()
+            .h(px(SIDEBAR_SESSION_HEADER))
+            .px_4()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2()
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .overflow_hidden()
-                    .truncate()
-                    .text_sm()
-                    .text_color(if is_active {
-                        rgba(self.theme.text)
-                    } else {
-                        rgba(self.theme.text_secondary)
-                    })
-                    .child(workspace_name),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgba(self.theme.faint))
+                            .child(self.tr("SESSIONS", "会话")),
+                    )
+                    .when_some(active_workspace_name.clone(), |this, name| {
+                        this.child(
+                            div()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(rgba(self.theme.dim))
+                                .child(format!("· {name}")),
+                        )
+                    }),
             )
             .child(
+                kit::icon_button(
+                    div()
+                        .id("new-session")
+                        .px_1()
+                        .rounded(px(self.theme.metrics().radius_sm))
+                        .text_xs()
+                        .text_color(rgba(self.theme.muted)),
+                    &self.theme,
+                )
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.open_new_tab_dialog(window, cx);
+                }))
+                .tooltip({
+                    let theme = self.theme.clone();
+                    let label = self.tr("New session", "新建会话").to_string();
+                    move |_window, cx| {
+                        let lines = vec![label.clone()];
+                        cx.new(|_| TextTooltip::new(theme.clone(), lines)).into()
+                    }
+                })
+                .child("+"),
+            );
+
+        let mut session_rows = Vec::new();
+        for session in &sessions {
+            let workspace_id = session.workspace_id.clone();
+            let tab_id = session.tab_id.clone();
+            let pane_id = session.pane_id.clone();
+            let active = session.active;
+            let status = session.status;
+            let tab_index = session.tab_index;
+            let needs_attention = matches!(
+                status,
+                SessionStatus::Waiting | SessionStatus::Blocked | SessionStatus::Error
+            );
+            let tone = self.theme.tone(status_tone(status));
+            let agent_badge = session.agent_tag.clone().map(|(name, color)| {
                 div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .px_1()
                     .rounded_sm()
                     .text_xs()
-                    .text_color(rgba(self.theme.dim))
-                    .child(session_count.to_string()),
-            )
-            .child(
-                kit::row_action(
-                    div()
-                        .id(self.element_id("remove-workspace", &remove_id))
-                        .rounded(px(self.theme.metrics().radius_sm)),
+                    .text_color(rgba(color))
+                    .child(name)
+            });
+
+            session_rows.push(
+                kit::row(
+                    div().id(self.element_id("session", &session.pane_id)),
                     &self.theme,
-                    kit::ActionTone::Danger,
+                    kit::RowProps {
+                        padding_left: 6.0,
+                        ..kit::RowProps::list().selected(active)
+                    },
                 )
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    cx.stop_propagation();
-                    this.request_remove_workspace(&remove_id, cx);
+                .mx_1()
+                .rounded(px(self.theme.metrics().radius_md))
+                .gap_2()
+                .tooltip({
+                    let status_label = self.tr_status(status).to_string();
+                    let tooltip_theme = self.theme.clone();
+                    move |_window, cx| {
+                        cx.new(|_| {
+                            TextTooltip::new(tooltip_theme.clone(), vec![status_label.clone()])
+                        })
+                        .into()
+                    }
+                })
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    if this.workspaces.active_id() != Some(workspace_id.as_str()) {
+                        this.switch_workspace(&workspace_id, window, cx);
+                    }
+                    if this.layout.activate_tab(&tab_id) {
+                        this.activate_pane(&tab_id, &pane_id, window, cx);
+                    }
                 }))
-                .child("×"),
-            );
-
-            let mut group = div()
-                .id(self.element_id("workspace-group", &workspace.id))
-                .flex()
-                .flex_col()
-                .child(header);
-
-            if expanded {
-                let mut session_column = div()
-                    .ml(px(18.0))
-                    .mr_2()
-                    .pl(px(4.0))
-                    .border_l_1()
-                    .border_color(rgba(self.theme.border))
-                    .flex()
-                    .flex_col();
-
-                if sessions.is_empty() {
-                    let empty_label = if show_terminals {
-                        self.tr("no sessions", "没有会话")
-                    } else {
-                        self.tr("no agents", "没有 Agent")
-                    };
-                    session_column = session_column.child(
+                .when(needs_attention, |this| {
+                    this.child(
                         div()
-                            .px_2()
-                            .py_1()
+                            .w(px(2.0))
+                            .h(px(18.0))
+                            .flex_shrink_0()
+                            .rounded(px(1.0))
+                            .bg(rgba(tone)),
+                    )
+                })
+                .child(
+                    div()
+                        .size(px(6.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgba(tone)),
+                )
+                .child(
+                    div()
+                        .w(px(10.0))
+                        .flex_shrink_0()
+                        .text_size(px(10.0))
+                        .text_color(rgba(self.theme.dim))
+                        .child(tab_index.to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_sm()
+                        .text_color(if active {
+                            rgba(self.theme.text)
+                        } else {
+                            rgba(self.theme.text_secondary)
+                        })
+                        .child(session.title.clone()),
+                )
+                .children(agent_badge)
+                .into_any_element(),
+            );
+        }
+
+        let has_panes = self.layout.tabs.iter().any(|tab| !tab.leaves().is_empty());
+        let session_empty = if active_workspace_id.is_none() {
+            Some(
+                div()
+                    .px_4()
+                    .py_3()
+                    .text_xs()
+                    .text_color(rgba(self.theme.dim))
+                    .child(self.tr("no workspace", "没有工作区"))
+                    .into_any_element(),
+            )
+        } else if sessions.is_empty() && !show_terminals && has_panes {
+            Some(
+                div()
+                    .px_4()
+                    .py_3()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
                             .text_xs()
                             .text_color(rgba(self.theme.dim))
-                            .child(empty_label),
-                    );
-                } else {
-                    for session in sessions {
-                        let workspace_id = session.workspace_id.clone();
-                        let tab_id = session.tab_id.clone();
-                        let pane_id = session.pane_id.clone();
-                        let active = session.active;
-                        let status = session.status;
-                        let agent_badge = session.agent_tag.clone().map(|(name, color)| {
-                            div()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .px_1()
-                                .rounded_sm()
-                                .text_xs()
-                                .text_color(rgba(color))
-                                .child(name)
-                        });
-                        session_column = session_column.child(
-                            kit::row(
-                                div().id(self.element_id("session", &session.pane_id)),
-                                &self.theme,
-                                kit::RowProps::list().selected(active),
-                            )
-                            .mx_1()
-                            .rounded(px(self.theme.metrics().radius_md))
-                            .gap_2()
-                            .tooltip({
-                                let status_label = self.tr_status(status).to_string();
-                                let tooltip_theme = self.theme.clone();
-                                move |_window, cx| {
-                                    cx.new(|_| {
-                                        TextTooltip::new(
-                                            tooltip_theme.clone(),
-                                            vec![status_label.clone()],
-                                        )
-                                    })
-                                    .into()
-                                }
-                            })
-                            .on_click(cx.listener(move |this, _event, window, cx| {
-                                if this.workspaces.active_id() != Some(workspace_id.as_str()) {
-                                    this.switch_workspace(&workspace_id, window, cx);
-                                }
-                                if this.layout.activate_tab(&tab_id) {
-                                    this.activate_pane(&tab_id, &pane_id, window, cx);
-                                }
-                            }))
-                            .child(
-                                div()
-                                    .size(px(6.0))
-                                    .rounded_full()
-                                    .bg(rgba(self.theme.tone(status_tone(status)))),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(if active {
-                                        rgba(self.theme.text)
-                                    } else {
-                                        rgba(self.theme.text_secondary)
-                                    })
-                                    .child(session.title),
-                            )
-                            .children(agent_badge),
-                        );
-                    }
-                }
-
-                group = group.child(session_column);
-            }
-
-            workspace_groups.push(group.into_any_element());
-        }
+                            .child(self.tr("no Agent sessions", "没有 Agent 会话")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(self.theme.faint))
+                            .child(self.tr(
+                                "Right-click the workspace to show plain terminals.",
+                                "右键工作区可显示普通终端。",
+                            )),
+                    )
+                    .into_any_element(),
+            )
+        } else if sessions.is_empty() {
+            Some(
+                div()
+                    .px_4()
+                    .py_3()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(self.theme.dim))
+                            .child(self.tr(
+                                "This workspace has no sessions yet.",
+                                "这个工作区还没有会话。",
+                            )),
+                    )
+                    .child(
+                        kit::button(
+                            div().id("new-session-empty"),
+                            &self.theme,
+                            kit::ButtonKind::Ghost,
+                            kit::ButtonSize::Compact,
+                        )
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.open_new_tab_dialog(window, cx);
+                        }))
+                        .child(self.tr("+ New session", "+ 新建会话")),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
         div()
             .id("sidebar")
@@ -269,60 +637,53 @@ impl CobDeckApp {
                     }
                 },
             ))
-            .child(
-                // The header row shares the tab bar's height so its bottom
-                // rule lines up with the pane tab strip, the editor tabs and
-                // the dock's path row.
-                div()
-                    .relative()
-                    .h(px(TOP_BAR_HEIGHT))
-                    .px_5()
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(rgba(self.theme.faint))
-                            .child(self.tr("WORKSPACE", "工作区")),
-                    )
-                    .child(
-                        kit::icon_button(
-                            div()
-                                .id("add-workspace")
-                                .px_1()
-                                .rounded(px(self.theme.metrics().radius_sm))
-                                .text_xs()
-                                .text_color(rgba(self.theme.muted)),
-                            &self.theme,
-                        )
-                        .on_click(cx.listener(|this, _event, window, cx| {
-                            this.open_workspace_modal(window, cx);
-                        }))
-                        .child("+"),
-                    )
-                    .child(self.chrome_rule(self.theme.border)),
-            )
+            .on_drag_move::<SidebarSectionDrag>(cx.listener(
+                |this, event: &gpui::DragMoveEvent<SidebarSectionDrag>, window, cx| {
+                    let available = (logical_window_size(window).1 - TITLEBAR_HEIGHT).max(0.0);
+                    let max = (available
+                        - TOP_BAR_HEIGHT
+                        - SIDEBAR_SECTION_SPLITTER
+                        - SIDEBAR_SESSION_HEADER
+                        - MIN_SESSION_PANEL)
+                        .max(MIN_WORKSPACE_LIST);
+                    let height = (f32::from(event.event.position.y - event.bounds.origin.y)
+                        - TOP_BAR_HEIGHT)
+                        .clamp(MIN_WORKSPACE_LIST, max);
+                    // Clamped moves change nothing; do not repaint for them.
+                    if height != this.settings.sidebar_workspaces_height {
+                        this.settings.sidebar_workspaces_height = height;
+                        cx.notify();
+                    }
+                },
+            ))
+            .child(workspace_header)
             .child(
                 div()
                     .id("workspace-scroll")
+                    .h(px(workspace_height))
+                    .flex_shrink_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .py_1()
+                    .children(workspace_rows)
+                    .children(workspace_empty),
+            )
+            .child(section_splitter)
+            .child(session_header)
+            .child(
+                div()
+                    .id("session-scroll")
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .children(workspace_groups)
-                    .when(workspaces_empty, |this| {
-                        this.child(
-                            div()
-                                .px_5()
-                                .py_1()
-                                .text_xs()
-                                .text_color(rgba(self.theme.dim))
-                                .child(self.tr("no workspace", "没有工作区")),
-                        )
-                    }),
+                    .py_1()
+                    .children(session_rows)
+                    .children(session_empty),
             )
             .when(self.error.is_some(), |this| {
                 this.child(
@@ -351,7 +712,6 @@ impl CobDeckApp {
                 )
             })
     }
-
     pub(super) fn sidebar_gutter(&self, cx: &mut Context<Self>) -> AnyElement {
         let group = SharedString::from("sidebar-splitter");
         let drag_theme = self.theme.clone();
@@ -836,10 +1196,10 @@ impl CobDeckApp {
             self.theme.border_strong
         };
         // The header stays a shell label: agent names/status live in the
-        // sidebar, and the host is already in the status bar. A user rename
-        // still wins so double-click rename remains visible. Rename starts
-        // from the label that is on screen (`bash`), not from the generated
-        // `user@host` title behind it.
+        // sidebar, and the host is already in the title bar and the OS
+        // caption. A user rename still wins so double-click rename remains
+        // visible. Rename starts from the label that is on screen (`bash`),
+        // not from the generated `user@host` title behind it.
         let title_for_label = self.pane_header_label(pane);
         let title_for_rename = title_for_label.clone();
         let view = pane.view.clone();
@@ -928,6 +1288,22 @@ impl CobDeckApp {
                     }))
                     .child(title_for_label),
             )
+            .when(active && self.prefix_active, |this| {
+                // The prefix is keyboard mode, not window state: it belongs to
+                // the pane that will receive the next key, so it is painted
+                // here instead of in a status bar.
+                this.child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px_1()
+                        .rounded_sm()
+                        .bg(rgba(self.theme.accent_bg))
+                        .text_size(px(10.0))
+                        .text_color(rgba(self.theme.accent))
+                        .child("PREFIX  % · \" · x · c"),
+                )
+            })
             .child(
                 // Pressing the empty part of the title row and moving swaps
                 // this pane with the pane it is dropped on. It is a separate
@@ -1204,171 +1580,6 @@ impl CobDeckApp {
         }
     }
 
-    pub(super) fn status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let size = self
-            .layout
-            .active()
-            .and_then(|tab| tab.active_pane.as_deref())
-            .and_then(|pane_id| self.panes.get(pane_id))
-            .and_then(|pane| {
-                pane.view
-                    .read(cx)
-                    .frame
-                    .as_ref()
-                    .map(|frame| format!("{}×{}", frame.cols, frame.rows))
-            })
-            .unwrap_or_else(|| "—".to_string());
-        let ssh_label = self
-            .layout
-            .active()
-            .and_then(|tab| tab.active_pane.as_deref())
-            .and_then(|pane_id| self.panes.get(pane_id))
-            .and_then(|pane| pane.ssh_control.as_ref())
-            .map(|control| control.config().label())
-            .or_else(|| {
-                self.remote
-                    .as_ref()
-                    .map(|remote| format!("{}@{}", remote.user, remote.host))
-            });
-        let encoding_label = self
-            .active_file()
-            .filter(|file| !file.binary && file.diff.is_none())
-            .map(|file| {
-                format!(
-                    "{} · {}",
-                    file.encoding.label(),
-                    match file.eol {
-                        LineEnding::Lf => "LF",
-                        LineEnding::Crlf => "CRLF",
-                        LineEnding::Cr => "CR",
-                    }
-                )
-            });
-        let settings_tooltip = vec![
-            self.tr("Settings", "设置").to_string(),
-            "Ctrl+,".to_string(),
-        ];
-
-        div()
-            .h(px(26.0))
-            .flex_shrink_0()
-            .relative()
-            .px_3()
-            .flex()
-            .items_center()
-            .gap_3()
-            .bg(self.chrome_bg(self.theme.panel))
-            .text_xs()
-            .text_color(rgba(self.theme.muted))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        kit::icon_button(
-                            div()
-                                .id("status-settings")
-                                .w(px(22.0))
-                                .h(px(18.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(self.theme.metrics().radius_sm))
-                                .text_color(rgba(self.theme.muted)),
-                            &self.theme,
-                        )
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.open_settings(cx);
-                        }))
-                        .tooltip({
-                            let theme = self.theme.clone();
-                            move |_window, cx| {
-                                let lines = settings_tooltip.clone();
-                                cx.new(|_| TextTooltip::new(theme.clone(), lines)).into()
-                            }
-                        })
-                        .child("⚙"),
-                    )
-                    .child(
-                        div()
-                            .w(px(1.0))
-                            .h(px(13.0))
-                            .mx_1()
-                            .bg(rgba(self.theme.separator)),
-                    )
-                    .child(
-                        kit::icon_button(
-                            div()
-                                .id("status-ssh")
-                                .px_2()
-                                .py_1()
-                                .rounded(px(self.theme.metrics().radius_sm))
-                                .flex()
-                                .items_center()
-                                .gap_1(),
-                            &self.theme,
-                        )
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.open_ssh_picker(cx);
-                        }))
-                        .child(
-                            div()
-                                .text_color(rgba(if ssh_label.is_some() {
-                                    self.theme.accent
-                                } else {
-                                    self.theme.muted
-                                }))
-                                .child("⇄"),
-                        )
-                        .child(
-                            div()
-                                .max_w(px(190.0))
-                                .overflow_hidden()
-                                .text_color(rgba(if ssh_label.is_some() {
-                                    self.theme.text
-                                } else {
-                                    self.theme.muted
-                                }))
-                                .child(ssh_label.unwrap_or_else(|| "SSH".to_string())),
-                        ),
-                    ),
-            )
-            .child(div().child(size))
-            .child(div().flex_1())
-            .when_some(encoding_label, |this, label| this.child(div().child(label)))
-            .when(crate::gpu::is_software(), |this| {
-                this.child(
-                    div()
-                        .text_color(rgba(self.theme.tone(theme::Tone::Warn)))
-                        .child(self.tr("software rendering", "软件渲染")),
-                )
-            })
-            .when(frame_stats_enabled(), |this| {
-                this.when_some(self.frame_interval_p95(), |this, interval| {
-                    let fps = (1000.0 / interval.as_secs_f64().max(0.001)).min(999.0);
-                    this.child(
-                        div()
-                            .text_color(rgba(self.theme.dim))
-                            .child(format!("{fps:.0} fps")),
-                    )
-                })
-            })
-            .when(self.prefix_active, |this| {
-                this.child(
-                    div()
-                        .text_color(rgba(self.theme.accent))
-                        .child("PREFIX  % split · \" split down · x close · c tab"),
-                )
-            })
-            .child(
-                div()
-                    .text_color(rgba(self.theme.dim))
-                    .child(format!("v{} · gpui", cob_brand::VERSION)),
-            )
-            .child(self.chrome_top_rule(self.theme.separator))
-    }
-
     /// Back / forward buttons that float in the middle of the title bar. The
     /// mouse equivalent of Alt+Left / Alt+Right: greyed out and inert until the
     /// jump history has somewhere to go.
@@ -1475,7 +1686,21 @@ impl CobDeckApp {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgba(self.theme.text))
                             .child(cob_brand::NAME),
-                    ),
+                    )
+                    // Host identity belongs to the window, not to a pane: the
+                    // caption text sits in the drag region but is not
+                    // interactive, so dragging and double-click still work.
+                    .when_some(self.window_host_label(), |this, host| {
+                        this.child(
+                            div()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgba(self.theme.muted))
+                                .child(host),
+                        )
+                    }),
             )
             .child(
                 div()

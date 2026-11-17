@@ -243,7 +243,7 @@
           "minimum": 0.2,
           "maximum": 1,
           "default": 0.78,
-          "description": "Opacity of the chrome planes (titlebar, sidebar, dock, rail, status bar). The terminal and editor keep their own opaque backgrounds, so text contrast does not depend on the wallpaper."
+          "description": "Opacity of the chrome planes (titlebar, sidebar, dock, rail). The terminal and editor keep their own opaque backgrounds, so text contrast does not depend on the wallpaper."
         }
       },
       "additionalProperties": true

@@ -1942,9 +1942,15 @@ impl CobDeckApp {
                     .text_xs()
                     .text_color(rgba(self.theme.muted))
                     .child(format!(
-                        "{} · {} B · {}",
+                        "{} · {} B · {} · {} · {}",
                         file.language,
                         file.size,
+                        file.encoding.label(),
+                        match file.eol {
+                            LineEnding::Lf => "LF",
+                            LineEnding::Crlf => "CRLF",
+                            LineEnding::Cr => "CR",
+                        },
                         if file.read_only {
                             self.tr("read-only", "只读")
                         } else if file.conflict.is_some() {

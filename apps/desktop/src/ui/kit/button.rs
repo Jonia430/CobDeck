@@ -1,8 +1,8 @@
 //! Buttons, icon buttons and toggles.
 //!
-//! Every clickable pill in the app (dialog footers, toolbars, the status bar,
-//! the dock rail, the settings page) shares these chrome variants, so hover and
-//! pressed feedback cannot drift between panels.
+//! Every clickable pill in the app (dialog footers, toolbars, the dock rail,
+//! the sidebar and the settings page) shares these chrome variants, so hover
+//! and pressed feedback cannot drift between panels.
 
 use gpui::prelude::FluentBuilder;
 use gpui::{FontWeight, InteractiveElement, ParentElement, Styled, px, rgb};

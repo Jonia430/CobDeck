@@ -237,7 +237,7 @@ pub struct ThemeData {
 /// the editor always keeps its opaque background.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Material {
-    /// Opacity of the chrome planes (titlebar, sidebar, dock, rail, status bar).
+    /// Opacity of the chrome planes (titlebar, sidebar, dock, rail).
     pub window_alpha: f32,
 }
 
