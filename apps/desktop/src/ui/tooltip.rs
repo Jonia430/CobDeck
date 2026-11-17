@@ -33,6 +33,13 @@ impl Render for TextTooltip {
             .border_color(gpui::rgb(self.theme.border_strong))
             .text_xs()
             .text_color(gpui::rgb(self.theme.text_secondary))
-            .children(self.lines.iter().cloned().map(|line| div().child(line)))
+            // A long line (for example a full agent session topic) wraps at
+            // the tooltip's max width instead of running off the screen.
+            .children(
+                self.lines
+                    .iter()
+                    .cloned()
+                    .map(|line| div().whitespace_normal().child(line)),
+            )
     }
 }

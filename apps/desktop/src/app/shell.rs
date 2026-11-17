@@ -424,29 +424,6 @@ impl CobDeckApp {
                                 .child(format!("· {name}")),
                         )
                     }),
-            )
-            .child(
-                kit::icon_button(
-                    div()
-                        .id("new-session")
-                        .px_1()
-                        .rounded(px(self.theme.metrics().radius_sm))
-                        .text_xs()
-                        .text_color(rgba(self.theme.muted)),
-                    &self.theme,
-                )
-                .on_click(cx.listener(|this, _event, window, cx| {
-                    this.open_new_tab_dialog(window, cx);
-                }))
-                .tooltip({
-                    let theme = self.theme.clone();
-                    let label = self.tr("New session", "新建会话").to_string();
-                    move |_window, cx| {
-                        let lines = vec![label.clone()];
-                        cx.new(|_| TextTooltip::new(theme.clone(), lines)).into()
-                    }
-                })
-                .child("+"),
             );
 
         let mut session_rows = Vec::new();
@@ -486,13 +463,22 @@ impl CobDeckApp {
                 .rounded(px(self.theme.metrics().radius_md))
                 .gap_2()
                 .tooltip({
-                    let status_label = self.tr_status(status).to_string();
+                    // The row truncates a long agent topic; the tooltip carries
+                    // the full title so nothing is lost. Scrolling the title
+                    // would animate a list row, which this app deliberately
+                    // does not do.
+                    let title = session.title.clone();
+                    let detail = format!(
+                        "{} {} · {}",
+                        self.tr("Tab", "标签"),
+                        tab_index,
+                        self.tr_status(status)
+                    );
                     let tooltip_theme = self.theme.clone();
                     move |_window, cx| {
-                        cx.new(|_| {
-                            TextTooltip::new(tooltip_theme.clone(), vec![status_label.clone()])
-                        })
-                        .into()
+                        let lines = vec![title.clone(), detail.clone()];
+                        cx.new(|_| TextTooltip::new(tooltip_theme.clone(), lines))
+                            .into()
                     }
                 })
                 .on_click(cx.listener(move |this, _event, window, cx| {
@@ -610,7 +596,7 @@ impl CobDeckApp {
                         .on_click(cx.listener(|this, _event, window, cx| {
                             this.open_new_tab_dialog(window, cx);
                         }))
-                        .child(self.tr("+ New session", "+ 新建会话")),
+                        .child(self.tr("New session", "新建会话")),
                     )
                     .into_any_element(),
             )
