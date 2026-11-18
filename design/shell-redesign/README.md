@@ -319,9 +319,10 @@ sidebar_workspaces_height = 160.0   # 96..=520，渲染时再按窗口高度夹�
 
 1. **应用内标题栏**：品牌后面跟一段 muted 文本 `· ubuntu@10.0.0.24`（12px，非交互）。
    它落在 `titlebar-drag` 里没有关系——纯文本不可点，拖动和双击最大化照旧；本地窗口不显示。
-2. **OS 窗口标题**：`CobDeck — ubuntu@10.0.0.24`（GPUI `Window::set_window_title`，0.2.2 有
-   这个 API，当前代码没调用过）。一个窗口只属于一个 host，这正是窗口标题该干的事；
-   在 host / 窗口类型变化时调一次，不要在 `render` 里每帧调。
+2. **OS 窗口标题**：`CobDeck — ubuntu@10.0.0.24`。**窗口创建时已经这么设了**
+   （`open_remote_window` 把 `CobDeck — user@host` 写进 `WindowOptions.titlebar.title`，
+   `remote.rs:140`）；只有切换主机时才需要用 `Window::set_window_title` 更新
+   （GPUI 0.2.2 有这个 API，当前代码没有调用过），不要在 `render` 里每帧调。
 3. **rail 的 `⇄` 按钮**：tooltip 带 host；远程窗口里图标右上角加一个 4px accent 点，
    一眼看出「这个窗口是远程的」。
 
