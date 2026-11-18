@@ -402,7 +402,8 @@ def dock(b, x, y, w, h):
         ry += 26
 
 
-def rail(b, x, y, w, h, host=None):
+def rail(b, x, y, w, h, host=None, app=("设置", "SSH")):
+    """app: which app buttons sit at the bottom (SSH was deleted 2026-11-18)."""
     """Right icon rail: workspace tools on top, app actions pinned to the bottom.
 
     The rail is always painted (the dock body is optional), which is exactly why
@@ -421,16 +422,17 @@ def rail(b, x, y, w, h, host=None):
         b.mid(x + w / 2, by + 33, label, 10, TEXT if active else MUTED, 400, "middle")
         by += 46
 
-    # app actions: separator + ⚙ 设置 + ⇄ SSH, 8px above the bottom
-    ay = y + h - 8 - 92
+    # app actions: separator + one or two buttons, 8px above the bottom
+    glyphs = {"设置": "⚙", "SSH": "⇄"}
+    rows = [(label, glyphs[label]) for label in app]
+    ay = y + h - 8 - 46 * len(rows)
     b.rect(x + w / 2 - 10, ay - 12, 20, 1, SEP)
-    for i, (label, glyph) in enumerate((("设置", "⚙"), ("SSH", "⇄"))):
+    for i, (label, glyph) in enumerate(rows):
         yy = ay + i * 46
         b.mid(x + w / 2, yy + 18, glyph, 13, MUTED, 400, "middle")
         b.mid(x + w / 2, yy + 34, label, 10, MUTED, 400, "middle")
-    if host:
-        # remote window: a 4px accent dot on the SSH icon (second app row)
-        b.circle(x + w / 2 + 9, ay + 46 + 11, 2.2, ACCENT)
+    if host and "SSH" in app:
+        b.circle(x + w / 2 + 9, ay + 46 * app.index("SSH") + 11, 2.2, ACCENT)
 
 
 # --- fig 1: the whole window ------------------------------------------------
@@ -485,7 +487,7 @@ def fig1():
     editor(b, 805, TITLE_H, EDITOR_W, H - TITLE_H)
     b.rect(1385, TITLE_H, 1, H - TITLE_H, BORDER)
     dock(b, 1386, TITLE_H, DOCK_W, H - TITLE_H)
-    rail(b, 1674, TITLE_H, RAIL_W, H - TITLE_H)
+    rail(b, 1674, TITLE_H, RAIL_W, H - TITLE_H, app=("设置",))
 
     b.save("fig1-main.svg")
 
