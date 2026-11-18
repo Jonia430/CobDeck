@@ -330,6 +330,9 @@ impl CobDeckApp {
         focus_hunk: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        if focus_hunk.is_none() {
+            self.reveal_editor_drawer();
+        }
         let ticket = focus_hunk.is_none().then(|| self.begin_editor_open());
         self.load_diff_inner(path, orig_path, staged, focus_hunk, ticket, cx);
     }

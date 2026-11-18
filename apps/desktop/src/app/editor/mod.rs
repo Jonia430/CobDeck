@@ -372,6 +372,7 @@ impl CobDeckApp {
             }
             self.active_editor = index;
             self.focus_editor_pending = true;
+            self.reveal_editor_drawer();
             if let Some(line) = line
                 && let Some(file) = self.active_file_mut()
             {
@@ -1897,6 +1898,30 @@ impl CobDeckApp {
                     )
                     .child("▾")
                     .child(self.chrome_rule(self.theme.border)),
+            )
+            .when(
+                self.settings.editor_mode == EditorMode::Drawer
+                    && self.editor_drawer_open
+                    && !self.editor_fullscreen,
+                |this| {
+                    this.child(
+                        kit::icon_button(div().id("editor-drawer-collapse"), &self.theme)
+                            .h_full()
+                            .px_2()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .border_l_1()
+                            .border_color(rgba(self.theme.border))
+                            .text_xs()
+                            .text_color(rgba(self.theme.muted))
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                cx.stop_propagation();
+                                this.collapse_editor_drawer(window, cx);
+                            }))
+                            .child("»"),
+                    )
+                },
             );
 
         // Side-by-side Git diffs get their own header and body. The working
@@ -2361,6 +2386,7 @@ impl CobDeckApp {
         preview: bool,
         cx: &mut Context<Self>,
     ) {
+        self.reveal_editor_drawer();
         self.set_active_file_inner(file, preview, false, cx);
     }
 
@@ -2449,6 +2475,7 @@ impl CobDeckApp {
         }
         self.active_editor = index;
         self.focus_editor_pending = true;
+        self.reveal_editor_drawer();
         self.reveal_editor_tab(index);
         cx.notify();
     }
@@ -2678,6 +2705,7 @@ impl CobDeckApp {
         };
         if self.editors.is_empty() {
             self.editor_fullscreen = false;
+            self.reset_editor_drawer();
             // Closing the last file returns the keyboard to the terminal, the
             // way a normal IDE does, instead of leaving focus on a dead handle.
             self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());

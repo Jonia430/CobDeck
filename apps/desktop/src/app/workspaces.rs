@@ -463,6 +463,7 @@ impl CobDeckApp {
             }
             return;
         }
+        self.reset_editor_drawer();
         let Some(current) = self.workspaces.active_id().map(str::to_string) else {
             if self.workspaces.activate(&id) {
                 self.layout = Layout::new();

@@ -59,7 +59,7 @@ SSH task   ─►│                              │                       │
 - 会话标题同样只有 `SessionMeta::title` 一个来源，由 `cob-agent::StatusTracker` 解析 OSC 0/2；`Frame` 与 `Terminal` 都不再保存标题副本。
 - 主题切换通过 `SessionHandle::set_palette`（即 `Command::SetPalette`）进入 actor：颜色在 `cob-term` 构建 Frame 时解析并写进 cell，UI 只画 Frame，不会自己改单元格颜色。显示层把一次主题变更打包成 `TerminalStyle`（palette + font_family + font_size + padding + scrollbar_width），由 `TerminalView::apply_style` 一次性应用：它负责推 palette 给 actor 并在度量变化时让下一帧重测网格；`apply_style` 是唯一调用 `set_palette` 的地方。主题是纯显示数据：内核只认 `Palette`，不得依赖 `cob-theme`；扩展方案与边界见 [THEMING.md](THEMING.md)。渲染层每个窗口持有 `CobDeckApp.theme: Arc<ThemeSnapshot>`（调色板 + 度量 + 语法色的不可变快照，带 `revision`），`apply_theme` 是唯一替换入口；组件函数接收 `&ThemeSnapshot`，因此一帧不会混用两套主题。需要跨帧保存的装饰（FILES 行徽标、Git 状态、会话状态点）只存语义 `Tone` 或 `(tone, inherited)`，绘制时才解析成颜色，所以换主题只重绘、不重建行模型；Markdown 代码块与 diff 文本的 `[syntax]` token 同样在绘制时从快照取色。
 - 交互组件只有一份实现，集中在 `apps/desktop/src/ui/kit/`：`row`（列表行的缩进/高度/选中/hover）、`button`（所有对话框、工具栏、dock rail、设置页按钮与开关）、`overlay`（遮罩、居中、Esc 键语义）、`tabs`（窗口/编辑器/设置页标签与关闭按钮）、`surface`（对话框卡片、浮动菜单）。feature 模块只传语义（状态、`Tone`、标签、回调），不写 hover/cursor/选中样式；`interaction_styling_lives_in_kit` 会扫描 `app/` 并拒绝回归。列表键盘语义由 `kit::RowKey`/`classify_key`/`RowNav` 定义一次，FILES、GIT、SEARCH 与 SSH 选择列表都调用同一个状态机（Enter/Space 激活、方向键/Home/End 移动、Menu 打开右键菜单），列表焦点由 `files_focus`/`git_focus`/`search_focus`/`ssh_picker_focus` 持有。
-- 动效与材质只在显示层：`ui/motion.rs` 把主题的 `[motion]`（`MotionSpec`）映射为 GPUI 的入场动画（`fade_in`/`rise_in`），并汇总两条关闭条件——系统 `SPI_GETCLIENTAREAANIMATION`/`COBDECK_REDUCE_MOTION` 与 `FrameBudget` 的 P95 闸门（构造 P95 > 8 ms 时进程内粘滞关闭）；`ui/material.rs` 用 `BoxShadow` 表达两级 elevation（阴影色由 `ThemeSnapshot::shadow` 从主题背景推导）、输入框聚焦光圈，以及浮动表面的渐变 + 顶部高光。终端、编辑器、diff 与所有列表不参与动效。主题目录的自动重载只在打开设置页时做一次目录指纹比较（`theme::reload_if_changed`），`COBDECK_THEME_DIR` 可覆盖目录。
+- 动效与材质只在显示层：`ui/motion.rs` 把主题的 `[motion]`（`MotionSpec`）映射为 GPUI 的入场/退场动画（`fade_in`/`rise_in`/抽屉滑入滑出），并汇总两条关闭条件——系统 `SPI_GETCLIENTAREAANIMATION`/`COBDECK_REDUCE_MOTION` 与 `FrameBudget` 的 P95 闸门（构造 P95 > 8 ms 时进程内粘滞关闭）；`ui/material.rs` 用 `BoxShadow` 表达两级 elevation（阴影色由 `ThemeSnapshot::shadow` 从主题背景推导）、输入框聚焦光圈、抽屉左投影，以及浮动表面的渐变 + 顶部高光。终端、编辑器/diff 正文与所有列表不参与动效，抽屉只动外层容器。主题目录的自动重载只在打开设置页时做一次目录指纹比较（`theme::reload_if_changed`），`COBDECK_THEME_DIR` 可覆盖目录。
 
 ## resize 的顺序契约
 
@@ -135,10 +135,11 @@ UI 不做增量 patch，也不假设两帧之间的差异。这样即使 UI 掉�
 └──────────────────────────────────────────────────────────────┘
 ```
 
-- 左侧栏、编辑器、右侧 FILES/GIT 面板左侧各有 1px 分隔线（约 9px 透明拖动热区），宽度分别持久化到 `settings.json`；
+- 默认的 `classic` 模式使用上面的分栏；`Settings → General → Editor → Use editor drawer` 可切到 `drawer` 模式（`settings.json` 的 `editor_mode`）。抽屉是 root 级浮层，不参与 flex 布局：pane 布局宽度和 PTY 列数保持不变，编辑器从标题栏下沿展开，右侧停在 FILES 左缘，左侧 sidebar/终端条由主题 overlay 压暗并作为“只收起”的命中层；
+- 经典模式下左侧栏、编辑器、右侧 FILES/GIT 面板左侧各有 1px 分隔线（约 9px 透明拖动热区），宽度分别持久化到 `settings.json`；抽屉宽度固定为窗口约 25%，窄窗口保留最小编辑区，rail 顶部的 **编辑** 按钮负责打开/收起；
 - 侧栏分上下两区：工作区列表（状态点 + 待处理数字胶囊）与会话列表（只显示当前工作区的会话），中间的分隔条只改侧栏内部比例，不触发终端 resize；
 - 点击文件只在终端和右侧栏之间展开编辑器，不会替换 FILES/GIT；编辑器停止输入约 350ms 自动保存，关闭文件前先落盘；全屏按钮把编辑器覆盖到整个内容区域；
-- 最右侧 rail 始终存在，点击 FILES/GIT 切换面板，点击已激活项收起；底部只有 ⚙ 设置（SSH 入口已移到工作区 `+` 菜单、空白处右键和命令面板，见 `design/ssh-entry/`）；
+- 最右侧 rail 始终存在，点击 FILES/GIT 切换面板，点击已激活项收起；抽屉模式下它还会显示编辑器入口与未保存红点；底部只有 ⚙ 设置（SSH 入口已移到工作区 `+` 菜单、空白处右键和命令面板，见 `design/ssh-entry/`）；
 - 终端 pane 内部仍是递归 split，拖动分隔条修改 ratio；
 - Windows 高 DPI：入口先调用 `SetProcessDpiAwarenessContext(PerMonitorV2)`，使 `Window::viewport_size()` 返回逻辑像素；布局直接使用逻辑尺寸，不再除以 `scale_factor()`，避免窗口内出现一半空白/不可交互区域。
 

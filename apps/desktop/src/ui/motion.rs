@@ -92,6 +92,64 @@ where
     }
 }
 
+/// Fade an element out over the theme's motion spec.
+pub fn fade_out<E>(el: E, id: impl Into<ElementId>, animation: Option<Animation>) -> AnyElement
+where
+    E: Styled + IntoElement + 'static,
+{
+    match animation {
+        Some(animation) => el
+            .with_animation(id, animation, |el, delta| el.opacity(1.0 - delta))
+            .into_any_element(),
+        None => el.into_any_element(),
+    }
+}
+
+/// Slide a right-side drawer in from beyond its right edge. The caller clips
+/// the moving container so the off-screen portion is never painted elsewhere.
+pub fn slide_in_right<E>(
+    el: E,
+    id: impl Into<ElementId>,
+    animation: Option<Animation>,
+    distance: f32,
+) -> AnyElement
+where
+    E: Styled + IntoElement + 'static,
+{
+    match animation {
+        Some(animation) => el
+            .with_animation(id, animation, move |el, delta| {
+                el.relative()
+                    .left(px(distance * (1.0 - delta)))
+                    .opacity(delta)
+            })
+            .into_any_element(),
+        None => el.into_any_element(),
+    }
+}
+
+/// Reverse [`slide_in_right`] while the caller keeps the element mounted.
+pub fn slide_out_right<E>(
+    el: E,
+    id: impl Into<ElementId>,
+    animation: Option<Animation>,
+    distance: f32,
+) -> AnyElement
+where
+    E: Styled + IntoElement + 'static,
+{
+    match animation {
+        Some(animation) => el
+            .with_animation(id, animation, move |el, delta| {
+                el.relative()
+                    .left(px(distance * delta))
+                    .opacity(1.0 - delta)
+            })
+            .into_any_element(),
+        None => el.into_any_element(),
+    }
+}
+
 /// Fade in and lift 6 px into place. Used by the command palette and dropdown
 /// menus; the offset is visual only (`position: relative`), so no sibling
 /// moves.

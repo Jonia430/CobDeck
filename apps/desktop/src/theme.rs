@@ -110,9 +110,14 @@ impl ThemeSnapshot {
         self.data.font_family.as_deref()
     }
 
+    /// A theme-owned overlay colour at an explicit opacity.
+    pub fn overlay_at(&self, alpha: u8) -> Rgba {
+        with_alpha(self.data.palette.overlay, alpha)
+    }
+
     /// The modal scrim: the window background at 80% opacity.
     pub fn overlay(&self) -> Rgba {
-        with_alpha(self.data.palette.overlay, 0xcc)
+        self.overlay_at(0xcc)
     }
 
     /// Translucent window background used by the "process exited" badge.

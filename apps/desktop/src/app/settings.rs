@@ -283,7 +283,7 @@ impl CobDeckApp {
         } else {
             0.0
         };
-        let editor = if self.editors.is_empty() {
+        let editor = if self.editors.is_empty() || self.settings.editor_mode == EditorMode::Drawer {
             0.0
         } else {
             self.settings.editor_width.clamp(320.0, 1200.0)
@@ -544,6 +544,17 @@ impl CobDeckApp {
             }
             SettingsToggle::MultiHostWindow => {
                 self.settings.multi_host_window = !self.settings.multi_host_window;
+            }
+            SettingsToggle::EditorDrawer => {
+                self.settings.editor_mode = match self.settings.editor_mode {
+                    EditorMode::Classic => EditorMode::Drawer,
+                    EditorMode::Drawer => EditorMode::Classic,
+                };
+                self.reset_editor_drawer();
+                if self.settings.editor_mode == EditorMode::Drawer && !self.editors.is_empty() {
+                    self.reveal_editor_drawer();
+                    self.focus_editor_pending = true;
+                }
             }
         }
         self.save_settings();
@@ -1485,7 +1496,26 @@ impl CobDeckApp {
                 cx,
             ),
         );
-        let rows = vec![auto_save_row];
+        let drawer_row = self.settings_toggle_row(
+            "setting-editor-drawer",
+            self.tr("Use editor drawer", "使用编辑器抽屉"),
+            false,
+            self.settings.editor_mode == EditorMode::Drawer,
+            SettingsToggle::EditorDrawer,
+            cx,
+        );
+        let drawer_hint = div()
+            .px_3()
+            .pb_2()
+            .whitespace_normal()
+            .text_xs()
+            .text_color(rgba(theme.muted))
+            .child(self.tr(
+                "On floats the editor over the pane without resizing the terminal. Off keeps the classic resizable editor column.",
+                "开启后编辑器浮在终端上方，打开或收起都不会改变终端宽度；关闭则保留经典的可拖宽编辑栏。",
+            ))
+            .into_any_element();
+        let rows = vec![drawer_row, drawer_hint, auto_save_row];
         let restore = kit::text_action(
             div().id("restore-editor-scm").text_xs(),
             theme,

@@ -18,6 +18,17 @@ pub enum Language {
     Zh,
 }
 
+/// How the editor and diff surface occupies the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EditorMode {
+    /// Keep the editor as a resizable column between the pane well and dock.
+    #[default]
+    Classic,
+    /// Float the editor over the pane without changing the pane's layout width.
+    Drawer,
+}
+
 /// Which family CobDeck should use for a text surface.
 ///
 /// `Auto` follows the theme for code text and the platform UI font for chrome.
@@ -440,6 +451,10 @@ pub struct AppSettings {
     pub sidebar_workspaces_height: f32,
     #[serde(default = "default_editor_width")]
     pub editor_width: f32,
+    /// Classic keeps the editor in the horizontal layout; drawer floats it over
+    /// the pane so opening or closing it never resizes the terminal.
+    #[serde(default)]
+    pub editor_mode: EditorMode,
     #[serde(default = "default_dock_width")]
     pub dock_width: f32,
     /// Save SSH profiles after a successful connection. Passwords and key
@@ -515,6 +530,8 @@ struct AppSettingsRaw {
     sidebar_workspaces_height: f32,
     #[serde(default = "default_editor_width")]
     editor_width: f32,
+    #[serde(default)]
+    editor_mode: EditorMode,
     #[serde(default = "default_dock_width")]
     dock_width: f32,
     #[serde(default = "default_remember_ssh")]
@@ -555,6 +572,7 @@ impl From<AppSettingsRaw> for AppSettings {
             sidebar_width: raw.sidebar_width,
             sidebar_workspaces_height: raw.sidebar_workspaces_height,
             editor_width: raw.editor_width,
+            editor_mode: raw.editor_mode,
             dock_width: raw.dock_width,
             remember_ssh_sessions: raw.remember_ssh_sessions,
             multi_host_window: raw.multi_host_window,
@@ -637,6 +655,7 @@ impl Default for AppSettings {
             sidebar_width: default_sidebar_width(),
             sidebar_workspaces_height: default_sidebar_workspaces_height(),
             editor_width: default_editor_width(),
+            editor_mode: EditorMode::Classic,
             dock_width: default_dock_width(),
             remember_ssh_sessions: default_remember_ssh(),
             multi_host_window: false,
@@ -897,6 +916,7 @@ mod tests {
         assert_eq!(settings.sidebar_width, 248.0);
         assert_eq!(settings.sidebar_workspaces_height, 160.0);
         assert_eq!(settings.editor_width, 580.0);
+        assert_eq!(settings.editor_mode, EditorMode::Classic);
         assert_eq!(settings.dock_width, 288.0);
         assert!(!settings.shortcuts.is_empty());
         assert!(
@@ -948,9 +968,21 @@ mod tests {
     fn language_defaults_to_chinese_but_keeps_an_explicit_english_choice() {
         let missing: AppSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(missing.language, Language::Zh);
+        assert_eq!(missing.editor_mode, EditorMode::Classic);
 
         let english: AppSettings = serde_json::from_str(r#"{"language":"en"}"#).unwrap();
         assert_eq!(english.language, Language::En);
+    }
+
+    #[test]
+    fn editor_mode_round_trips_and_defaults_to_classic() {
+        let missing: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.editor_mode, EditorMode::Classic);
+
+        let drawer: AppSettings = serde_json::from_str(r#"{"editor_mode":"drawer"}"#).unwrap();
+        assert_eq!(drawer.editor_mode, EditorMode::Drawer);
+        let json = serde_json::to_string(&drawer).unwrap();
+        assert!(json.contains(r#""editor_mode":"drawer""#));
     }
 
     #[test]
