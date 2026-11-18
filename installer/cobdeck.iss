@@ -8,12 +8,14 @@
 ; system DLL and fonts, icons and the GPUI shader bytecode are embedded in the
 ; exe (see scripts/build.ps1 -Package and scripts/verify-portable.ps1).
 ;
-; Pass /DAppVersion=x.y.z to override the version taken from Cargo.toml;
-; scripts/installer.ps1 does that automatically. /DAppNumericVersion overrides
-; just the version resource, which rejects a pre-release suffix.
+; The version has one source: [workspace.package] version in Cargo.toml.
+; scripts/installer.ps1 reads it and passes /DAppVersion; this script has no
+; fallback literal, so a stale copy cannot drift from the crates. Pass
+; /DAppNumericVersion to override just the version resource (which rejects a
+; pre-release suffix); it defaults to AppVersion.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #error AppVersion is not defined. Build the installer with scripts\installer.ps1, which reads the version from Cargo.toml and passes /DAppVersion.
 #endif
 
 ; VersionInfoVersion must be numeric (x.y.z[.w]), unlike AppVersion.
