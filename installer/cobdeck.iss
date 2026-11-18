@@ -70,6 +70,9 @@ SetupLogging=yes
 CloseApplications=yes
 RestartApplications=no
 
+; These entries choose the language of Inno Setup's wizard, buttons and
+; installer messages only. CobDeck reads its own language from settings.json;
+; this selection neither seeds nor overrides the app's language.
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"

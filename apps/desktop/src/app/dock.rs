@@ -215,7 +215,9 @@ impl CobDeckApp {
                 div()
                     // The rail is 46 px wide with a 38 px button: "Search" at
                     // 12 px wraps its last letter onto a second line. Every
-                    // rail label uses 9 px and never wraps.
+                    // rail label uses 9 px and never wraps. The rail geometry
+                    // is fixed, so these labels deliberately ignore the
+                    // interface font scale (`ui_font_size`).
                     .whitespace_nowrap()
                     .text_size(px(9.0))
                     .text_color(rgba(if active {
@@ -248,12 +250,13 @@ impl CobDeckApp {
         // Application actions sit below the workspace tools, separated by a
         // hairline. The rail is the only chrome that is always on screen
         // (`Ctrl+Shift+B` hides the sidebar and the dock panel can close), so
-        // Settings and SSH live here instead of in a status bar.
+        // Settings lives here instead of in a status bar. SSH moved to the
+        // workspace header's `+` menu, the workspace list's blank-area menu and
+        // the command palette (design/ssh-entry).
         let app_rail_button = |id: &'static str,
                                glyph: &'static str,
                                label: &'static str,
-                               tooltip_lines: Vec<String>,
-                               remote_dot: bool| {
+                               tooltip_lines: Vec<String>| {
             kit::rail_button(
                 div()
                     .id(id)
@@ -277,33 +280,17 @@ impl CobDeckApp {
             })
             .child(
                 div()
-                    .relative()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgba(self.theme.muted))
-                            .child(glyph),
-                    )
-                    .when(remote_dot, |this| {
-                        // A remote window is a safety boundary (do not type
-                        // into production by accident), so the SSH entry marks
-                        // it even when the cursor is elsewhere.
-                        this.child(
-                            div()
-                                .absolute()
-                                .top(px(-1.0))
-                                .right(px(-3.0))
-                                .size(px(4.0))
-                                .rounded_full()
-                                .bg(rgba(self.theme.accent)),
-                        )
-                    }),
+                    .text_sm()
+                    .text_color(rgba(self.theme.muted))
+                    .child(glyph),
             )
             .child(
                 div()
                     // The rail is 46 px wide and the button 38: "Settings" at
                     // 10 px wraps onto two lines, so the application labels use
-                    // 9 px and never wrap.
+                    // 9 px and never wrap. Like the tab labels above, the rail
+                    // geometry is fixed and does not follow the interface
+                    // font scale.
                     .whitespace_nowrap()
                     .text_size(px(9.0))
                     .text_color(rgba(self.theme.muted))
@@ -319,23 +306,10 @@ impl CobDeckApp {
                 self.tr("Settings", "设置").to_string(),
                 "Ctrl+,".to_string(),
             ],
-            false,
         )
         .on_click(cx.listener(|this, _event, _window, cx| {
             this.open_settings(cx);
         }));
-        let ssh_host = self.remote.as_ref().map(|remote| remote.config.label());
-        let ssh_tooltip = match &ssh_host {
-            Some(host) => vec![
-                host.clone(),
-                self.tr("Open local window…", "打开本地窗口…").to_string(),
-            ],
-            None => vec![self.tr("Connect to a host…", "连接远程主机…").to_string()],
-        };
-        let ssh_button = app_rail_button("rail-ssh", "⇄", "SSH", ssh_tooltip, ssh_host.is_some())
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.open_ssh_picker(cx);
-            }));
 
         div()
             .relative()
@@ -376,8 +350,7 @@ impl CobDeckApp {
                             .mb(px(8.0))
                             .bg(rgba(self.theme.separator)),
                     )
-                    .child(settings_button)
-                    .child(ssh_button),
+                    .child(settings_button),
             )
             .children(resizer_handle)
             .into_any_element()

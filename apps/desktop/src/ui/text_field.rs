@@ -23,7 +23,6 @@ use super::tooltip::TextTooltip;
 
 const MULTILINE_PADDING_X: f32 = 8.0;
 const MULTILINE_PADDING_Y: f32 = 6.0;
-const MULTILINE_LINE_HEIGHT: f32 = 20.0;
 /// Single-line fields use `px_2`; text hit-testing needs the same inset.
 const SINGLE_LINE_PADDING_X: f32 = 8.0;
 /// Width a secret field reserves at its trailing edge for the reveal eye.
@@ -459,9 +458,17 @@ impl TextField {
     }
 
     /// Font and size used to shape both wrapped lines and the click hit test.
+    /// `text_sm` is 0.875 rem, so the field follows the window's interface
+    /// scale instead of pinning 14 px.
     fn text_metrics(window: &Window) -> (gpui::Font, Pixels) {
         let style = window.text_style();
-        (style.font(), px(14.0))
+        (style.font(), window.rem_size() * 0.875)
+    }
+
+    /// Height of one wrapped line at the current interface scale. 1.25 rem is
+    /// the historical 20 px line box at the default UI font size.
+    fn line_height(window: &Window) -> f32 {
+        f32::from(window.rem_size()) * 1.25
     }
 
     fn run_for(text: &str, font: gpui::Font, color: Hsla) -> TextRun {
@@ -538,8 +545,8 @@ impl TextField {
             return 0;
         }
         let relative_y = f32::from(position.y - bounds.origin.y) - MULTILINE_PADDING_Y;
-        let index =
-            ((relative_y / MULTILINE_LINE_HEIGHT).floor().max(0.0) as usize).min(lines.len() - 1);
+        let line_height = Self::line_height(window);
+        let index = ((relative_y / line_height).floor().max(0.0) as usize).min(lines.len() - 1);
         let line = &lines[index];
         let (start, end) = (line.start, line.end);
         let text = &value[start..end];
@@ -557,8 +564,8 @@ impl TextField {
         start + shaped.closest_index_for_x(px(x.max(0.0))).min(text.len())
     }
 
-    fn lines_height(count: usize) -> f32 {
-        (count as f32 * MULTILINE_LINE_HEIGHT + 2.0 * MULTILINE_PADDING_Y).max(31.0)
+    fn lines_height(count: usize, line_height: f32) -> f32 {
+        (count as f32 * line_height + 2.0 * MULTILINE_PADDING_Y).max(31.0)
     }
 
     /// Wrapped, shaped lines for the current value, plus the height they need.
@@ -574,6 +581,7 @@ impl TextField {
     ) -> (SharedString, Rc<Vec<VisualLine>>, f32) {
         let theme = crate::theme::snapshot();
         let width = (self.effective_wrap_width() - 2.0 * MULTILINE_PADDING_X).max(40.0);
+        let line_height = Self::line_height(window);
         let (font, font_size) = Self::text_metrics(window);
         let color = if self.value.is_empty() && !focused {
             theme.faint
@@ -593,7 +601,7 @@ impl TextField {
             return (
                 cache.text.clone(),
                 cache.lines.clone(),
-                Self::lines_height(cache.lines.len()),
+                Self::lines_height(cache.lines.len(), line_height),
             );
         }
         let text: SharedString = self.value.clone().into();
@@ -605,7 +613,7 @@ impl TextField {
             width,
             window,
         ));
-        let height = Self::lines_height(lines.len());
+        let height = Self::lines_height(lines.len(), line_height);
         self.line_cache = Some(LineCache {
             key,
             text: text.clone(),
@@ -936,6 +944,8 @@ impl TextField {
         let focus = self.focus.clone();
         let entity = cx.entity();
         let (font, font_size) = Self::text_metrics(window);
+        let line_height = Self::line_height(window);
+        let caret_height = px(line_height * 0.8);
         let text_color = Hsla::from(gpui::rgb(if empty && !focused {
             theme.faint
         } else {
@@ -1054,19 +1064,15 @@ impl TextField {
                                     window.paint_quad(fill(
                                         Bounds::new(
                                             point(origin.x + x0, y + px(2.0)),
-                                            size(x1 - x0, px(16.0)),
+                                            size(x1 - x0, caret_height),
                                         ),
                                         selection_color,
                                     ));
                                 }
                             }
                             if let Some(shaped) = shaped {
-                                let _ = shaped.paint(
-                                    point(origin.x, y),
-                                    px(MULTILINE_LINE_HEIGHT),
-                                    window,
-                                    cx,
-                                );
+                                let _ =
+                                    shaped.paint(point(origin.x, y), px(line_height), window, cx);
                             }
                             let ends_at_line_break =
                                 end == value.len() || value[end..].starts_with('\n');
@@ -1081,13 +1087,13 @@ impl TextField {
                                 window.paint_quad(fill(
                                     Bounds::new(
                                         point(origin.x + x, y + px(2.0)),
-                                        size(px(2.0), px(16.0)),
+                                        size(px(2.0), caret_height),
                                     ),
                                     caret_color,
                                 ));
                                 caret_drawn = true;
                             }
-                            y += px(MULTILINE_LINE_HEIGHT);
+                            y += px(line_height);
                         }
                         if empty && !focused {
                             let shaped = window.text_system().shape_line(
@@ -1102,7 +1108,7 @@ impl TextField {
                             );
                             let _ = shaped.paint(
                                 point(origin.x, origin.y),
-                                px(MULTILINE_LINE_HEIGHT),
+                                px(line_height),
                                 window,
                                 cx,
                             );

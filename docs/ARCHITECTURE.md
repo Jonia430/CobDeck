@@ -131,14 +131,14 @@ UI 不做增量 patch，也不假设两帧之间的差异。这样即使 UI 掉�
 ```text
 ┌──────────────────────────────────────────────────────────────┐
 │ sidebar  │ tab bar + terminal panes │ editor │ FILES/GIT │ rail │
-│ (workspaces / sessions) │             │ (独立) │ (可收起) │ ⚙⇄  │
+│ (workspaces / sessions) │             │ (独立) │ (可收起) │  ⚙  │
 └──────────────────────────────────────────────────────────────┘
 ```
 
 - 左侧栏、编辑器、右侧 FILES/GIT 面板左侧各有 1px 分隔线（约 9px 透明拖动热区），宽度分别持久化到 `settings.json`；
 - 侧栏分上下两区：工作区列表（状态点 + 待处理数字胶囊）与会话列表（只显示当前工作区的会话），中间的分隔条只改侧栏内部比例，不触发终端 resize；
 - 点击文件只在终端和右侧栏之间展开编辑器，不会替换 FILES/GIT；编辑器停止输入约 350ms 自动保存，关闭文件前先落盘；全屏按钮把编辑器覆盖到整个内容区域；
-- 最右侧 rail 始终存在，点击 FILES/GIT 切换面板，点击已激活项收起；底部固定为 ⚙ 设置与 ⇄ SSH（远程窗口图标带一个强调色小点）；
+- 最右侧 rail 始终存在，点击 FILES/GIT 切换面板，点击已激活项收起；底部只有 ⚙ 设置（SSH 入口已移到工作区 `+` 菜单、空白处右键和命令面板，见 `design/ssh-entry/`）；
 - 终端 pane 内部仍是递归 split，拖动分隔条修改 ratio；
 - Windows 高 DPI：入口先调用 `SetProcessDpiAwarenessContext(PerMonitorV2)`，使 `Window::viewport_size()` 返回逻辑像素；布局直接使用逻辑尺寸，不再除以 `scale_factor()`，避免窗口内出现一半空白/不可交互区域。
 
@@ -173,6 +173,15 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 - `ensure_remote_workspace` 为活动 pane 建立 `RemoteFs` 并同步 FILES/GIT/Agent；窗口级 `control` 只用于远程目录选择器的 `list_remote_dirs` / `canonical_remote_dir`，避免新工作区首个 tab 尚未连上时选择器不可用；
 - 本地窗口恢复旧 `layouts.json` 时拒绝 `ssh` pane，防止重新出现本地/远程混用。
 
+**多主机窗口**（2026-11-18，`app/hosts.rs`）：
+
+- 一个远程窗口持有 `active_host: HostIdentity` 和 `hosts: HashMap<HostId, HostSlot>`；`HostId` 是 `user@host:port`（同一地址的不同端口/用户是不同主机）。`remote` 只表示当前主机的连接，`remote_window` 由构造决定：所有主机离线时窗口仍是远程窗口，不会退化成本地 shell/文件规则。
+- 非活动主机的 `RemoteWindow`、工作区列表、布局、`spaces`、`workspace-state`、shell 历史与远端 Agent 缓存都在 `HostState` 里。切换主机时整体 `take_active` / `install`，所以既有代码仍读写 `self.workspaces` / `self.spaces` / `self.state_path`。不变量：活动主机的活动工作区在扁平字段（`layout`/`panes`/`editors`/`nav`）里，其他主机的活动工作区在该主机 `spaces` 里；活动主机永远不在 `hosts` 里，`host_order` 列出全部主机。
+- 每个主机的工作区/布局仍存到各自的 `remote/<user>@<host>-<port>/`，没有数据迁移。`last-session.json` 的 remote 记录新增 `hosts` 列表（v1 文件缺省为空），启动只重连 active 主机，其余注册为「未连接」行。`multi_host_window` 只决定从远程窗口再连一台新主机时并入还是新开窗口；从本地窗口连接始终新开远程窗口。
+- 异步连接、分屏探测、SFTP 初始化与 `~` 工作区探测都带主机身份（`finish_remote_connection` 的 `host_id`、`ensure_remote_workspace` 的入口检查、`remote_home_generation`），切换主机后迟到的结果被丢弃；切换还会 kill `pending_remote_session`，避免 A 主机的 pane/文件后端装进 B 主机。
+- 「移到新窗口」不重连：`pop_out_host` 把整个 `HostSlot`（含 `SpaceRuntime`、`Entity<TerminalView>`、`SessionHandle`、编辑器缓冲和 undo）交给 `CobDeckApp::new_handover`。`PaneRuntime.subscription` 保存根实体对视图的订阅；交接时先 drop 旧订阅，新窗口对活动与后台工作区的每个 pane 重新 `subscribe_terminal_events`，再 `sync_pane_visibility` 并把 `next_id` 推到已搬走的 pane/tab/split id 之后。
+- 后台主机在窗口关闭时由 `write_stashed_host_backups` / `flush_stashed_hosts` 各自落盘，主题/字体变化通过 `apply_terminal_style` 同样推到后台主机的 pane。
+
 > 2026-11-16 已记录连接复用与断线重连方案，**尚未落地**：见 [SSH-CONNECTION-REUSE.md](SSH-CONNECTION-REUSE.md)。上面“每个 tab/分屏各自建连接”是当前实现，方案落地后本节要一起改写。
 
 本地分屏通过 `SessionHandle::current_dir()` 读取 shell 进程的实时 cwd（Windows 读 PEB，Linux 读 `/proc/<pid>/cwd`；macOS 本地不支持，回退到创建目录），因此用户手动 `cd` 之后分屏会落在同一个目录。
@@ -187,11 +196,11 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 
 ### 启动恢复
 
-`last-session.json` 记录最后激活的窗口模式（`local` 或 `remote{user,host,port}`）。窗口在构造时和每次重新获得激活时写入；`Drop` 之外的激活事件保证多窗口时以最后聚焦的窗口为准。
+`last-session.json` 记录最后激活的窗口模式（`local` 或 `remote{user,host,port,hosts}`）。窗口在构造时、切换主机和工作区时写入；`Drop` 之外的激活事件保证多窗口时以最后聚焦的窗口为准。`hosts` 是这个窗口的全部主机（含 active）；v1 文件没有该字段时按单主机恢复。
 
 启动时 `main` 读取该文件。remote 模式先打开一个本地加载窗口（不初始化本地 session），从 `ssh-sessions.json` 取回该主机的 profile 并解密 `cob-secret` 凭据，在 Tokio runtime 中连接并读取 `pwd`：
 
-- 成功：打开远程窗口，跳过文件夹选择器，用 `remote/<user>@<host>-<port>/state.json` 的 active workspace 作为目标；初始连接成为该 workspace 的第一个 tab（必要时 `cd` 到 workspace 根），随后移除本地加载窗口；
+- 成功：打开远程窗口，跳过文件夹选择器，用 `remote/<user>@<host>-<port>/state.json` 的 active workspace 作为目标；初始连接成为该 workspace 的第一个 tab（必要时 `cd` 到 workspace 根），随后移除本地加载窗口。保存的 `hosts` 里其余主机只注册为「未连接」行，不发起连接（恢复一个 3 主机窗口只做 1 次握手、最多 1 次密码提示）；
 - 取消或失败：加载窗口转为普通本地窗口（恢复本地布局/编辑器），SSH 表单预填主机信息；没有保存密码时直接要求补密码。
 
 加载窗口的 `Drop` 在恢复未完成时跳过本地状态写入，避免空 editor 列表覆盖真实的本地状态。

@@ -160,6 +160,15 @@ impl CobDeckApp {
             return;
         }
 
+        if self.pending_host_action.is_some() {
+            if key == "escape" {
+                self.pending_host_action = None;
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+
         if self.new_tab_input.is_some() {
             if key == "escape" {
                 self.new_tab_input = None;
@@ -206,7 +215,7 @@ impl CobDeckApp {
                 cx.stop_propagation();
                 cx.notify();
             } else if key == "enter" && !self.ssh.busy {
-                self.connect_ssh(cx);
+                self.connect_ssh(window, cx);
                 cx.stop_propagation();
             }
             return;
@@ -275,6 +284,23 @@ impl CobDeckApp {
                 self.commit_file_dialog(cx);
                 cx.stop_propagation();
             }
+            return;
+        }
+
+        // The sidebar workspace tree owns arrows/Enter while it has focus.
+        if self.workspace_focus.is_focused(window)
+            && !self.modal_is_open()
+            && let Some(row_key) = kit::classify_key(
+                &key,
+                kit::RowModifiers {
+                    ctrl,
+                    alt: keystroke.modifiers.alt,
+                    shift,
+                },
+            )
+        {
+            self.handle_workspace_tree_key(row_key, window, cx);
+            cx.stop_propagation();
             return;
         }
 
@@ -811,14 +837,17 @@ impl CobDeckApp {
                 | "markdown_preview"
                 | "find"
                 | "replace"
+                | "connect_ssh"
         )
     }
 
     pub(super) fn single_shortcut_action(&self, keystroke: &gpui::Keystroke) -> Option<String> {
         for (action, chord) in &self.settings.shortcuts {
             // Chords with a space are prefix sequences ("Ctrl+B c") handled by
-            // the prefix state machine, not single keystrokes.
-            if chord.contains(' ') || !Self::is_shortcut_action(action) {
+            // the prefix state machine, not single keystrokes. An empty chord
+            // is an action the profile left unbound (a new default whose key
+            // was already taken).
+            if chord.is_empty() || chord.contains(' ') || !Self::is_shortcut_action(action) {
                 continue;
             }
             if chord_matches(chord, keystroke) {
@@ -878,6 +907,7 @@ impl CobDeckApp {
             "markdown_preview" => self.toggle_markdown_preview(cx),
             "find" => self.open_find(false, window, cx),
             "replace" => self.open_find(true, window, cx),
+            "connect_ssh" => self.open_ssh_picker(cx),
             _ => {}
         }
         cx.notify();

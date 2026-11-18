@@ -325,7 +325,7 @@ impl CobDeckApp {
                     .as_ref()
                     .is_some_and(|saved| saved.is_key() || saved.is_agent() || saved.has_secret());
                 if can_reconnect {
-                    self.connect_ssh(cx);
+                    self.connect_ssh(window, cx);
                 } else {
                     self.focus_ssh_secret(window, cx);
                 }
@@ -397,6 +397,16 @@ impl CobDeckApp {
     }
 
     pub(crate) fn close_ssh(&mut self, cx: &mut Context<Self>) {
+        // A host row that was waiting on this form must not keep a stale
+        // "connecting" dot after the user dismisses it.
+        let host = self.ssh.host.read(cx).value().trim().to_string();
+        let user = self.ssh.user.read(cx).value().trim().to_string();
+        if let Ok(port) = self.ssh.port.read(cx).value().trim().parse::<u16>() {
+            let id = HostIdentity::new(&user, &host, port).id();
+            if self.host_connection(&id) == Some(HostConnection::Connecting) {
+                self.set_host_connection(&id, HostConnection::Disconnected, None);
+            }
+        }
         self.show_ssh = false;
         self.editing_saved_ssh = None;
         self.ssh.error = None;

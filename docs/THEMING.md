@@ -208,7 +208,7 @@ window_alpha = 0.78            # 0.2–1.0；只影响 chrome，编辑器/终端
 
 - 保持内核接口不变：**actor 只接收 `Palette`**（`Command::SetPalette`）。
 - 显示层新增 `TerminalStyle { palette, font_family, font_size, padding, scrollbar_width, frosted_panes }`，由 `TerminalView::apply_style` 一次性应用：`palette` 变了才推给 `SessionHandle`，字体/字号/内缩/滚动条变了才让缓存失效并重测网格；`frosted_panes` 只触发重绘（默认背景格透明），不推 palette、不重测网格。光标色本来就在 `Palette` 里，所以“文字变色、光标还是旧色”的中间帧不存在。
-- 优先级：`settings.font_size`（显式用户选择）> 主题 `font_size`（若将来加入）> 内置默认。现有设置页字号仍是唯一字号入口。
+- 优先级：`settings.font_size`（显式用户选择，只作用于终端）> 主题 `font_size`（若将来加入）> 内置默认。设置页的“终端字号”是终端字号的唯一入口；“界面字号”是另一个设置（`settings.ui_font_size`），只改窗口的 rem 基准，缩放侧栏、列表、编辑器和 diff，不影响终端。对话框和弹出层用 `ui::rem_scope::dialog` 固定在参考字号绘制（卡片是固定像素几何，放大会拥挤，设置页也会在调字号时抖动）。
 - 主题的 `font_family` 由应用解析（要查 text system），`TerminalStyle` 只接收解析后的 family；未安装时的回退与提示只在设置页出现一次。
 
 ### 5.4 度量与命中测试的硬约束

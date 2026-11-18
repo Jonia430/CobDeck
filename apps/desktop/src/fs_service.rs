@@ -479,14 +479,19 @@ impl FilesService {
         }
     }
 
-    pub(super) fn list(&self, path: &str, show_hidden: bool) -> FsReply<Listing> {
+    pub(super) fn list(
+        &self,
+        path: &str,
+        show_hidden: bool,
+        show_ignored: bool,
+    ) -> FsReply<Listing> {
         match self {
-            Self::Local(fs) => FsReply::Ready(fs.list(path, show_hidden)),
+            Self::Local(fs) => FsReply::Ready(fs.list(path, show_hidden, show_ignored)),
             Self::Remote(fs) => {
                 let fs = fs.clone();
                 let path = path.to_string();
                 pending(async move {
-                    fs.list(&path, show_hidden)
+                    fs.list(&path, show_hidden, show_ignored)
                         .await
                         .map(|listing| listing_from_remote(fs.root(), listing))
                 })

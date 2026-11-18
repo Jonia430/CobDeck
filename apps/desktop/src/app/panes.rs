@@ -28,11 +28,11 @@ impl CobDeckApp {
     /// still has to make the pane the layout's active one, or the
     /// FILES/SEARCH/GIT panels keep following the pane the user left.
     pub(super) fn subscribe_terminal_events(
-        &mut self,
+        &self,
         pane_id: &str,
         view: &Entity<TerminalView>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> gpui::Subscription {
         let pane_id = pane_id.to_string();
         cx.subscribe(
             view,
@@ -41,7 +41,6 @@ impl CobDeckApp {
                 TerminalViewEvent::Activated => app.activate_pane_from_view(&pane_id, cx),
             },
         )
-        .detach();
     }
 
     /// Whether keyboard focus currently sits in a terminal pane. A click
@@ -101,6 +100,7 @@ impl CobDeckApp {
             discard: self.pending_discard.is_some(),
             move_conflict: self.pending_move_conflict.is_some(),
             workspace_close: self.pending_workspace_close.is_some(),
+            host_action: self.pending_host_action.is_some(),
             new_tab_input: self.new_tab_input.is_some(),
             ssh_delete: self.pending_ssh_delete.is_some(),
             ssh_picker: self.show_ssh_picker,
@@ -181,6 +181,15 @@ impl CobDeckApp {
             for pane in space.panes.values_mut() {
                 if let Some(fs) = pane.remote_fs.as_mut() {
                     fs.set_excludes(excludes.clone());
+                }
+            }
+        }
+        for slot in self.hosts.values_mut() {
+            for space in slot.state.spaces.values_mut() {
+                for pane in space.panes.values_mut() {
+                    if let Some(fs) = pane.remote_fs.as_mut() {
+                        fs.set_excludes(excludes.clone());
+                    }
                 }
             }
         }
@@ -375,7 +384,7 @@ impl CobDeckApp {
         let pane_id = self.next_id("p");
         let view =
             cx.new(|cx| TerminalView::new(handle.clone(), history.clone(), search_placeholder, cx));
-        self.subscribe_terminal_events(&pane_id, &view, cx);
+        let subscription = self.subscribe_terminal_events(&pane_id, &view, cx);
         let style = self.terminal_style();
         view.update(cx, |view, cx| {
             view.apply_style(style, cx);
@@ -385,6 +394,7 @@ impl CobDeckApp {
             PaneRuntime {
                 session: handle,
                 view,
+                subscription: Some(subscription),
                 title,
                 kind,
                 cwd,
@@ -494,17 +504,8 @@ impl CobDeckApp {
             .map(|tab| tab.title.clone())
             .or_else(|| self.panes.get(pane_id).map(|pane| pane.title.clone()))
             .unwrap_or_else(|| self.tr("pane", "窗格").to_string());
-        if let Some((running_panes, running_processes, agent_names)) =
-            self.running_terminal_work(&[pane_id.to_string()])
-        {
-            self.pending_terminal_close = Some(PendingTerminalClose {
-                target: TerminalCloseTarget::Pane(pane_id.to_string()),
-                title,
-                running_panes,
-                running_processes,
-                agent_names,
-            });
-            cx.notify();
+        let target = TerminalCloseTarget::Pane(pane_id.to_string());
+        if self.request_terminal_close(target, title, &[pane_id.to_string()], cx) {
             return;
         }
         self.perform_close_pane(pane_id, cx);
@@ -542,17 +543,8 @@ impl CobDeckApp {
             .tab(tab_id)
             .map(|tab| tab.title.clone())
             .unwrap_or_else(|| self.tr("tab", "标签页").to_string());
-        if let Some((running_panes, running_processes, agent_names)) =
-            self.running_terminal_work(&leaves)
-        {
-            self.pending_terminal_close = Some(PendingTerminalClose {
-                target: TerminalCloseTarget::Tab(tab_id.to_string()),
-                title,
-                running_panes,
-                running_processes,
-                agent_names,
-            });
-            cx.notify();
+        let target = TerminalCloseTarget::Tab(tab_id.to_string());
+        if self.request_terminal_close(target, title, &leaves, cx) {
             return;
         }
         self.perform_close_tab(tab_id, cx);
@@ -574,6 +566,33 @@ impl CobDeckApp {
         self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
         self.persist_layouts(cx);
         cx.notify();
+    }
+
+    /// Route every tab/pane close through the same live-work guard.
+    ///
+    /// Returns `true` when confirmation is pending, so the caller must not
+    /// remove any layout nodes or sessions yet.
+    fn request_terminal_close(
+        &mut self,
+        target: TerminalCloseTarget,
+        title: String,
+        pane_ids: &[String],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((running_panes, running_processes, agent_names)) =
+            self.running_terminal_work(pane_ids)
+        else {
+            return false;
+        };
+        self.pending_terminal_close = Some(PendingTerminalClose {
+            target,
+            title,
+            running_panes,
+            running_processes,
+            agent_names,
+        });
+        cx.notify();
+        true
     }
 
     /// Summarise panes whose close would terminate live work.

@@ -143,6 +143,23 @@ impl CobDeckApp {
         explorer.set_badges(badges);
     }
 
+    /// Whether FILES keeps entries `.gitignore` covers. The setting is stored
+    /// as its inverse (`explorer.exclude_gitignore`, off by default) so a
+    /// locally ignored screenshot or log stays browsable.
+    fn show_ignored_entries(&self) -> bool {
+        !self.settings.explorer.exclude_gitignore
+    }
+
+    pub(super) fn toggle_exclude_gitignore(&mut self, cx: &mut Context<Self>) {
+        self.settings.explorer.exclude_gitignore = !self.settings.explorer.exclude_gitignore;
+        self.save_settings();
+        // Ignored entries can sit anywhere in the tree, so drop the loaded
+        // nodes instead of only refreshing the root.
+        self.tree.explorer.set_nodes(Vec::new());
+        self.reload_tree(cx);
+        cx.notify();
+    }
+
     pub(super) fn cycle_explorer_sort(&mut self, cx: &mut Context<Self>) {
         let all = ExplorerSortOrder::ALL;
         let index = all
@@ -232,12 +249,13 @@ impl CobDeckApp {
             return;
         };
         let show_hidden = self.tree.explorer.show_hidden();
+        let show_ignored = self.show_ignored_entries();
         self.tree.generation += 1;
         let generation = self.tree.generation;
         self.tree.loading = true;
         self.tree.error = None;
         self.tree.truncated_dirs.clear();
-        match service.list("", show_hidden) {
+        match service.list("", show_hidden, show_ignored) {
             FsReply::Ready(result) => self.apply_root_listing(result, generation, cx),
             FsReply::Pending(rx) => {
                 cx.spawn(async move |this, cx| {
@@ -306,9 +324,10 @@ impl CobDeckApp {
             return;
         };
         let show_hidden = self.tree.explorer.show_hidden();
+        let show_ignored = self.show_ignored_entries();
         let generation = self.tree.generation;
         let path_for_update = path.to_string();
-        match service.list(path, show_hidden) {
+        match service.list(path, show_hidden, show_ignored) {
             FsReply::Ready(result) => {
                 self.apply_directory_listing(result, &path_for_update, generation, cx);
             }
@@ -363,6 +382,7 @@ impl CobDeckApp {
             return;
         };
         let show_hidden = self.tree.explorer.show_hidden();
+        let show_ignored = self.show_ignored_entries();
         let parts: Vec<&str> = path.split('/').collect();
         let mut parent = String::new();
         for part in parts.iter().take(parts.len().saturating_sub(1)) {
@@ -377,7 +397,11 @@ impl CobDeckApp {
                 .is_some_and(|node| node.loaded);
             // The local backend answers synchronously; a pending reply here
             // would mean this ran against the remote backend.
-            if !loaded && let Some(Ok(listing)) = service.list(&parent, show_hidden).into_ready() {
+            if !loaded
+                && let Some(Ok(listing)) = service
+                    .list(&parent, show_hidden, show_ignored)
+                    .into_ready()
+            {
                 let children = listing.entries.into_iter().map(explorer_node).collect();
                 self.tree.explorer.set_children(&parent, children);
             }
@@ -402,6 +426,7 @@ impl CobDeckApp {
             return;
         };
         let show_hidden = self.tree.explorer.show_hidden();
+        let show_ignored = self.show_ignored_entries();
         let generation = self.tree.generation;
         let parts: Vec<&str> = path.split('/').collect();
         let mut missing: Vec<String> = Vec::new();
@@ -430,7 +455,7 @@ impl CobDeckApp {
         let target = path.to_string();
         cx.spawn(async move |this, cx| {
             for dir in missing {
-                let result = match service.list(&dir, show_hidden) {
+                let result = match service.list(&dir, show_hidden, show_ignored) {
                     FsReply::Ready(result) => result,
                     FsReply::Pending(rx) => {
                         let Ok(result) = rx.recv().await else {
@@ -850,9 +875,10 @@ impl CobDeckApp {
             return;
         };
         let show_hidden = self.tree.explorer.show_hidden();
+        let show_ignored = self.show_ignored_entries();
         let generation = self.tree.generation;
         let dir = dir.to_string();
-        match service.list(&dir, show_hidden) {
+        match service.list(&dir, show_hidden, show_ignored) {
             FsReply::Ready(result) => self.apply_dir_refresh(result, &dir, generation, cx),
             FsReply::Pending(rx) => {
                 cx.spawn(async move |this, cx| {
@@ -1919,6 +1945,30 @@ impl CobDeckApp {
         cx.notify();
     }
 
+    /// Copy the FILES selection as absolute or workspace-relative paths, one
+    /// per line, like Explorer's "Copy Path" / "Copy Relative Path".
+    pub(super) fn copy_selected_paths(&mut self, relative: bool, cx: &mut Context<Self>) {
+        let Some(service) = self.files_service_ref() else {
+            return;
+        };
+        let paths = self.tree.explorer.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let root = service.root_display();
+        let text = paths_text(root.as_ref(), service.is_remote(), &paths, relative);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    /// Copy the workspace root shown in the FILES header.
+    pub(super) fn copy_workspace_path(&mut self, cx: &mut Context<Self>) {
+        let Some(service) = self.files_service_ref() else {
+            return;
+        };
+        let root = service.root_display().into_owned();
+        cx.write_to_clipboard(ClipboardItem::new_string(root));
+    }
+
     /// Drop file paths into a pane's shell input.
     ///
     /// Dropping from FILES/GIT onto a terminal is a path hand-off to the
@@ -2631,6 +2681,7 @@ impl CobDeckApp {
         let budget = path_char_budget(width).saturating_sub(prefix.chars().count());
         let label = format!("{prefix}{}", elide_path(root, budget));
         let tooltip_text = root.to_string();
+        let copy_hint = self.tr("Right-click to copy", "右键复制").to_string();
         let refresh_label = self.tr("Refresh", "刷新").to_string();
         div()
             // Matches the tab bar height: the path row's bottom rule continues
@@ -2685,7 +2736,7 @@ impl CobDeckApp {
                     .tooltip({
                         let theme = self.theme.clone();
                         move |_window, cx| {
-                            let lines = vec![tooltip_text.clone()];
+                            let lines = vec![tooltip_text.clone(), copy_hint.clone()];
                             cx.new(|_| TextTooltip::new(theme.clone(), lines)).into()
                         }
                     })
@@ -2956,6 +3007,26 @@ impl CobDeckApp {
     }
 }
 
+/// Absolute (or workspace-relative) text for the FILES selection, one path per
+/// line. A remote root is POSIX, so it is joined with `/`; a local root is a
+/// platform path and joins with [`Path::join`].
+fn paths_text(root: &str, remote: bool, paths: &[String], relative: bool) -> String {
+    paths
+        .iter()
+        .map(|path| {
+            let relative_path = path.trim_start_matches('/');
+            if relative {
+                relative_path.to_string()
+            } else if remote {
+                format!("{}/{}", root.trim_end_matches('/'), relative_path)
+            } else {
+                Path::new(root).join(relative_path).display().to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Rough character budget for the FILES header path at `width` logical px.
 /// `text_xs` averages about 6.5 px per glyph; the header element also
 /// truncates, so an overestimate only costs one more visible segment.
@@ -3032,6 +3103,30 @@ mod tests {
 
     fn watch_batch(root: &Path, entries: &[PathBuf]) -> WatchBatch {
         prepare_watch_batch(root, entries.to_vec())
+    }
+
+    #[test]
+    fn copied_paths_are_absolute_relative_or_remote() {
+        let paths = vec!["src/main.rs".to_string(), "docs/guide.md".to_string()];
+        assert_eq!(
+            paths_text("/home/me/ws", true, &paths, false),
+            "/home/me/ws/src/main.rs\n/home/me/ws/docs/guide.md"
+        );
+        assert_eq!(
+            paths_text("/home/me/ws", true, &paths, true),
+            "src/main.rs\ndocs/guide.md"
+        );
+        let local_root = if cfg!(windows) { "C:\\ws" } else { "/ws" };
+        let expected = Path::new(local_root)
+            .join("src/main.rs")
+            .display()
+            .to_string();
+        assert_eq!(paths_text(local_root, false, &paths[..1], false), expected);
+        // A remote root's trailing slash must not double up.
+        assert_eq!(
+            paths_text("/ws/", true, &paths[..1], false),
+            "/ws/src/main.rs"
+        );
     }
 
     #[test]

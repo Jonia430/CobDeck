@@ -25,7 +25,7 @@
 | 独立纵向编辑器（不替换 FILES/GIT） | ✅ | `app.rs` editor panel |
 | 编辑器自动保存 / 关闭前落盘 | ✅ | 350ms debounce + close flush |
 | Tab/Pane 右键菜单重命名 | ✅ | `ContextMenuState` + `begin_rename` |
-| SSH 入口位于右侧图标栏底部 | ✅ | `render_dock` rail + SSH form |
+| SSH 入口（工作区 `+` 菜单 / 空白处右键 / `Ctrl+Shift+S` / 命令面板） | ✅ | `shell.rs` + `context_menu.rs` + SSH form |
 | SSH pane 布局恢复（公钥） | ✅ | `StoredSsh` + reconnect |
 | 密码 SSH / 加密私钥自动恢复 | ⏳ | 需要凭据提示 |
 | 文件树（基础浏览/打开） | ✅ | `cob-fs` + right dock |

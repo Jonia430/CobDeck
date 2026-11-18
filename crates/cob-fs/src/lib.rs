@@ -311,18 +311,23 @@ impl LocalFs {
             .collect();
     }
 
-    /// Direct children of `abs` that survive `.gitignore` and settings
-    /// exclusions. `None` means no ignore source exists, so callers keep the
-    /// full listing without paying for a walk.
-    fn allowed_entries(&self, abs: &Path) -> Option<HashSet<PathBuf>> {
-        let mut has_rules = !self.excludes.is_empty()
-            || self
+    /// Direct children of `abs` that survive `.gitignore`, `.git/info/exclude`
+    /// and settings exclusions. `show_ignored` skips the git ignore sources
+    /// (settings exclusions still apply). `None` means no ignore source
+    /// applies, so callers keep the full listing without paying for a walk.
+    fn allowed_entries(&self, abs: &Path, show_ignored: bool) -> Option<HashSet<PathBuf>> {
+        let mut has_rules = !self.excludes.is_empty();
+        if !show_ignored
+            && self
                 .root
                 .join(".git")
                 .join("info")
                 .join("exclude")
-                .is_file();
-        if !has_rules {
+                .is_file()
+        {
+            has_rules = true;
+        }
+        if !has_rules && !show_ignored {
             let mut current = Some(abs);
             while let Some(dir) = current {
                 if dir.join(".gitignore").is_file() {
@@ -342,7 +347,7 @@ impl LocalFs {
         let relative = abs.strip_prefix(&self.root).ok()?;
         let depth = relative.components().count();
         let target = abs.to_path_buf();
-        let mut builder = self.walk_builder(false);
+        let mut builder = self.walk_builder(false, !show_ignored);
         builder.max_depth(Some(depth + 1));
         builder.filter_entry(move |entry| {
             let path = entry.path();
@@ -358,14 +363,14 @@ impl LocalFs {
         Some(allowed)
     }
 
-    fn walk_builder(&self, hidden: bool) -> ignore::WalkBuilder {
+    fn walk_builder(&self, hidden: bool, gitignore: bool) -> ignore::WalkBuilder {
         let mut builder = ignore::WalkBuilder::new(&self.root);
         builder
             .hidden(hidden)
             .ignore(false)
-            .git_ignore(true)
+            .git_ignore(gitignore)
             .git_global(false)
-            .git_exclude(true)
+            .git_exclude(gitignore)
             .parents(false)
             .require_git(false)
             .ignore_case_insensitive(cfg!(windows))
@@ -382,12 +387,21 @@ impl LocalFs {
         builder
     }
 
-    pub fn list(&self, relative: &str, show_hidden: bool) -> Result<Listing, FsError> {
+    /// List one directory. `show_ignored` keeps entries `.gitignore` and
+    /// `.git/info/exclude` cover (the FILES tree's "exclude git-ignored files"
+    /// toggle is its inverse). Search walks are unaffected and always apply
+    /// the ignore files.
+    pub fn list(
+        &self,
+        relative: &str,
+        show_hidden: bool,
+        show_ignored: bool,
+    ) -> Result<Listing, FsError> {
         let (path, abs) = self.resolve_read(relative)?;
         if !abs.is_dir() {
             return Err(FsError::BadPath(path));
         }
-        let allowed = self.allowed_entries(&abs);
+        let allowed = self.allowed_entries(&abs, show_ignored);
         let mut entries = Vec::new();
         let mut truncated = false;
         let read = fs::read_dir(&abs)?;
@@ -995,7 +1009,7 @@ impl LocalFs {
         let limit = limit.clamp(1, 200);
         let started = Instant::now();
         let mut hits = Vec::new();
-        let mut builder = self.walk_builder(true);
+        let mut builder = self.walk_builder(true, true);
         builder.filter_entry(|entry| {
             if entry.depth() == 0 {
                 return true;
@@ -1828,7 +1842,7 @@ mod tests {
         fs::write(root.join("a.txt"), "a").unwrap();
         fs::write(root.join(".hidden"), "h").unwrap();
         let fs = LocalFs::new(&root).unwrap();
-        let listing = fs.list("", false).unwrap();
+        let listing = fs.list("", false, false).unwrap();
         assert_eq!(listing.entries[0].name, "src");
         assert!(
             listing
@@ -1886,7 +1900,7 @@ mod tests {
         assert!(fs.read_file("docs/b.txt").is_ok());
         assert!(fs.rename("docs", "docs/sub").is_err());
         fs.delete("docs", true).unwrap();
-        assert!(fs.list("", false).unwrap().entries.is_empty());
+        assert!(fs.list("", false, false).unwrap().entries.is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2000,27 +2014,31 @@ mod tests {
         fs::write(root.join("src/.gitignore"), "secret.txt\n").unwrap();
 
         let fs = LocalFs::new(&root).unwrap();
-        let root_names: Vec<_> = fs
-            .list("", true)
-            .unwrap()
-            .entries
-            .into_iter()
-            .map(|entry| entry.name)
-            .collect();
+        let names_of = |listing: Listing| -> Vec<String> {
+            listing
+                .entries
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect()
+        };
+        let root_names = names_of(fs.list("", true, false).unwrap());
         assert!(root_names.iter().any(|name| name == "keep.txt"));
         assert!(!root_names.iter().any(|name| name == "debug.log"));
         assert!(!root_names.iter().any(|name| name == "ignored_dir"));
 
-        let src_names: Vec<_> = fs
-            .list("src", true)
-            .unwrap()
-            .entries
-            .into_iter()
-            .map(|entry| entry.name)
-            .collect();
+        let src_names = names_of(fs.list("src", true, false).unwrap());
         assert!(src_names.iter().any(|name| name == "keep.rs"));
         assert!(!src_names.iter().any(|name| name == "debug.log"));
         assert!(!src_names.iter().any(|name| name == "secret.txt"));
+
+        // `show_ignored` keeps what `.gitignore` covers, which is what the
+        // FILES tree does while "exclude git-ignored files" is off.
+        let root_names = names_of(fs.list("", true, true).unwrap());
+        assert!(root_names.iter().any(|name| name == "debug.log"));
+        assert!(root_names.iter().any(|name| name == "ignored_dir"));
+        let src_names = names_of(fs.list("src", true, true).unwrap());
+        assert!(src_names.iter().any(|name| name == "debug.log"));
+        assert!(src_names.iter().any(|name| name == "secret.txt"));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -2035,7 +2053,7 @@ mod tests {
         fs.set_excludes(vec!["*.tmp".to_string(), "cache/".to_string()]);
 
         let names: Vec<_> = fs
-            .list("", true)
+            .list("", true, false)
             .unwrap()
             .entries
             .into_iter()
@@ -2044,6 +2062,13 @@ mod tests {
         assert!(names.iter().any(|name| name == "keep.txt"));
         assert!(!names.iter().any(|name| name == "a.tmp"));
         assert!(!names.iter().any(|name| name == "cache"));
+        // Settings exclusions are not git ignore rules: they still apply when
+        // ignored entries are shown.
+        let shown = fs.list("", true, true).unwrap();
+        let shown_names: Vec<_> = shown.entries.into_iter().map(|entry| entry.name).collect();
+        assert!(shown_names.iter().any(|name| name == "keep.txt"));
+        assert!(!shown_names.iter().any(|name| name == "a.tmp"));
+        assert!(!shown_names.iter().any(|name| name == "cache"));
         assert!(fs.find("inside", 10).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(root);
     }

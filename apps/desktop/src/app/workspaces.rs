@@ -342,12 +342,13 @@ impl CobDeckApp {
                     let view = cx.new(|cx| {
                         TerminalView::new(handle.clone(), history.clone(), search_placeholder, cx)
                     });
-                    self.subscribe_terminal_events(pane_id, &view, cx);
+                    let subscription = self.subscribe_terminal_events(pane_id, &view, cx);
                     panes.insert(
                         pane_id.clone(),
                         PaneRuntime {
                             session: handle,
                             view,
+                            subscription: Some(subscription),
                             title: pane.title.clone(),
                             kind: SessionKind::Local,
                             cwd,
@@ -522,28 +523,38 @@ impl CobDeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let summaries = self.workspace_summaries();
-        if summaries.is_empty() {
+        // The header total is cross-host, so the click walks every host's
+        // workspaces in sidebar order and opens the next one that needs
+        // attention, switching hosts when necessary.
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        for host in self.host_summaries() {
+            let host_id = host.identity.id();
+            for summary in &host.workspaces {
+                if summary.attention > 0 {
+                    candidates.push((host_id.clone(), summary.id.clone()));
+                }
+            }
+        }
+        if candidates.is_empty() {
             return;
         }
-        let active = self.workspaces.active_id().map(str::to_string);
-        let start = active
-            .as_deref()
-            .and_then(|id| summaries.iter().position(|summary| summary.id == id))
-            .unwrap_or(0);
-        let len = summaries.len();
-        for offset in 1..=len {
-            let index = (start + offset) % len;
-            let summary = &summaries[index];
-            if summary.attention == 0 {
-                continue;
-            }
-            if active.as_deref() != Some(summary.id.as_str()) {
-                let id = summary.id.clone();
-                self.switch_workspace(&id, window, cx);
-            }
+        let active_host = self.active_host_id();
+        let active_workspace = self.workspaces.active_id().map(str::to_string);
+        let current = candidates.iter().position(|(host, workspace)| {
+            Some(host.as_str()) == active_host.as_deref()
+                && Some(workspace.as_str()) == active_workspace.as_deref()
+        });
+        let next = match current {
+            Some(index) => (index + 1) % candidates.len(),
+            None => 0,
+        };
+        let (host, workspace) = candidates[next].clone();
+        if Some(host.as_str()) == active_host.as_deref()
+            && Some(workspace.as_str()) == active_workspace.as_deref()
+        {
             return;
         }
+        self.open_workspace_on_host(&host, &workspace, window, cx);
     }
 
     pub(super) fn load_space(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -566,16 +577,113 @@ impl CobDeckApp {
         self.restore_workspace_editors(id);
     }
 
-    pub(super) fn request_remove_workspace(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.pending_workspace_close = Some(id.to_string());
+    /// Ask before closing a workspace. `host` names the owning host in a
+    /// multi-host window; `None` is a local window or the active host.
+    pub(super) fn request_remove_workspace(
+        &mut self,
+        host: Option<String>,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_workspace_close = Some(PendingWorkspaceClose {
+            host,
+            id: id.to_string(),
+        });
         cx.notify();
     }
 
     pub(super) fn confirm_remove_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.pending_workspace_close.take() else {
+        let Some(pending) = self.pending_workspace_close.take() else {
             return;
         };
-        self.remove_workspace(&id, window, cx);
+        if let Some(host) = pending.host
+            && self.active_host_id().as_deref() != Some(host.as_str())
+        {
+            self.remove_background_workspace(&host, &pending.id, cx);
+            return;
+        }
+        self.remove_workspace(&pending.id, window, cx);
+    }
+
+    /// Close a workspace that belongs to a host that is not active. Its live
+    /// runtime is in that host's `spaces`; the three stores are written
+    /// directly so the background host keeps its own debounce state.
+    fn remove_background_workspace(&mut self, host_id: &str, id: &str, cx: &mut Context<Self>) {
+        let Some(slot) = self.hosts.get_mut(host_id) else {
+            return;
+        };
+        let dirty = slot
+            .state
+            .spaces
+            .get(id)
+            .map(|space| space.editors.iter().any(|editor| editor.dirty()))
+            .unwrap_or(false);
+        if dirty {
+            self.error = Some(
+                self.tr(
+                    "Save or close the workspace's unsaved files before closing it.",
+                    "关闭该工作区前，请先保存或关闭其中未保存的文件。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        if let Some(space) = slot.state.spaces.remove(id) {
+            for pane in space.panes.values() {
+                pane.session.kill();
+            }
+        }
+        let _ = std::fs::remove_file(storage::backup(&slot.state.state_path, id));
+        slot.state.stored_layouts.spaces.remove(id);
+        slot.state.workspace_states.workspaces.remove(id);
+        let _ = slot.state.workspaces.remove(id);
+        let _ = slot
+            .state
+            .workspaces
+            .save_merging(&slot.state.state_path, &slot.state.workspaces_baseline);
+        slot.state.workspaces_baseline = slot.state.workspaces.clone();
+        let _ = save_layout_store(&slot.state.state_path, &slot.state.stored_layouts);
+        slot.state.layouts_flushed = slot.state.stored_layouts.clone();
+        let _ = save_workspace_states(
+            &slot.state.workspace_state_path,
+            &slot.state.workspace_states,
+        );
+        slot.state.workspace_states_saved = slot.state.workspace_states.clone();
+        self.record_last_session();
+        cx.notify();
+    }
+
+    /// Toggle the plain-terminal rows of a workspace on any host.
+    pub(super) fn toggle_workspace_terminals_on(
+        &mut self,
+        host_id: Option<&str>,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let background = host_id
+            .filter(|host| self.active_host_id().as_deref() != Some(*host))
+            .and_then(|host| self.hosts.get_mut(host));
+        if let Some(slot) = background {
+            let Some(show) = slot
+                .state
+                .workspaces
+                .get(id)
+                .map(|workspace| workspace.show_terminals)
+            else {
+                return;
+            };
+            if slot.state.workspaces.set_show_terminals(id, !show) {
+                let _ = slot
+                    .state
+                    .workspaces
+                    .save_merging(&slot.state.state_path, &slot.state.workspaces_baseline);
+                slot.state.workspaces_baseline = slot.state.workspaces.clone();
+                cx.notify();
+            }
+            return;
+        }
+        self.toggle_workspace_terminals(id, cx);
     }
 
     pub(super) fn remove_workspace(
@@ -722,21 +830,39 @@ impl CobDeckApp {
                 return;
             };
             let fallback = pane.remote_root.clone();
-            // The probe is a remote exec channel: run it off the frame thread
-            // and cap it, like the split path. A folder the remote shell cannot
-            // report is not worth blocking the click.
-            cx.spawn_in(window, async move |this, cx| {
+            let host_id = self.active_host_id();
+            // The probe is a remote exec channel, so it runs on the SSH
+            // runtime, never on GPUI's foreground executor: `tokio::time`
+            // panics there ("no reactor running"), and that panic aborts the
+            // whole app. The answer comes back through a channel, like the
+            // split path. It is two exec round trips (`ps`, then `readlink`),
+            // and a click is deliberate, so it gets 3 s: the split path's 1 s
+            // cap timed out on an ordinary link and made this button a silent
+            // no-op.
+            let (probe_tx, probe_rx) = async_channel::bounded(1);
+            runtime::runtime().spawn(async move {
                 let probed = tokio::time::timeout(
-                    Duration::from_secs(1),
+                    Duration::from_secs(3),
                     control.probe_shell_cwd(Duration::from_secs(4), 512 * 1024),
                 )
                 .await
                 .ok()
                 .flatten();
-                let Some(root) = probed.or(fallback) else {
+                let _ = probe_tx.send(probed.or(fallback)).await;
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(root) = probe_rx.recv().await else {
+                    return;
+                };
+                let Some(root) = root else {
                     return;
                 };
                 let _ = this.update_in(cx, |this, window, cx| {
+                    // A host switch while the probe ran must not add this
+                    // folder to another host's workspace list.
+                    if this.active_host_id() != host_id {
+                        return;
+                    }
                     this.open_remote_workspace_at(root, window, cx);
                 });
             })
@@ -842,7 +968,7 @@ fn workspace_action(existing: Option<String>, active_id: Option<&str>) -> Worksp
 /// The file is written to a sibling temp file, flushed to disk and then
 /// renamed, so a crash mid-write keeps the previous backup instead of
 /// truncating it. An empty editor set removes the file: nothing to restore.
-fn write_backup_file(path: &Path, editors: &[OpenFile]) {
+pub(super) fn write_backup_file(path: &Path, editors: &[OpenFile]) {
     let entries = backup_entries(editors);
     if entries.is_empty() {
         let _ = std::fs::remove_file(path);
@@ -974,7 +1100,7 @@ fn orphan_from_backup(entry: BackupEntry, root: Option<&Path>) -> OpenFile {
 /// was just read from disk. Entries this window did not touch are left alone,
 /// so another window's workspaces survive the write; entries this window
 /// dropped are removed only when the previous snapshot had them.
-fn merge_layout_changes(
+pub(super) fn merge_layout_changes(
     mut merged: LayoutStore,
     previous: &LayoutStore,
     current: &LayoutStore,

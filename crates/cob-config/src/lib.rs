@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
-    #[default]
     En,
+    #[default]
     Zh,
 }
 
@@ -247,6 +247,11 @@ pub struct ExplorerSettings {
     /// User-defined file badges, painted before the Git status letter.
     pub badges: Vec<ExplorerBadgeRule>,
     pub show_hidden: bool,
+    /// Hide entries matched by `.gitignore`/`.git/info/exclude` from the FILES
+    /// tree (VS Code `explorer.excludeGitIgnore`). Off by default, so a local
+    /// screenshot or log that `.gitignore` covers is still browsable; search
+    /// and Quick Open always honor `.gitignore`.
+    pub exclude_gitignore: bool,
 }
 
 impl Default for ExplorerSettings {
@@ -262,6 +267,7 @@ impl Default for ExplorerSettings {
             file_nesting_patterns: default_file_nesting_patterns(),
             badges: Vec::new(),
             show_hidden: false,
+            exclude_gitignore: false,
         }
     }
 }
@@ -398,6 +404,11 @@ pub struct AppSettings {
     pub theme: ThemeId,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
+    /// Window chrome, lists, editor and diff text scale with this size. It is
+    /// the logical pixel size of `text_sm` (0.875 rem), so the default 14 is
+    /// the app's existing UI density; the terminal keeps its own `font_size`.
+    #[serde(default = "default_ui_font_size")]
+    pub ui_font_size: f32,
     /// Terminal, editor and diff family. `Auto` keeps the theme's optional
     /// family and falls back to the embedded Nerd Font.
     #[serde(default)]
@@ -435,6 +446,11 @@ pub struct AppSettings {
     /// passphrases are encrypted by the platform before they reach disk.
     #[serde(default = "default_remember_ssh")]
     pub remember_ssh_sessions: bool,
+    /// Connect another SSH host into the current remote window instead of
+    /// opening a second window. Off keeps the one-window-one-host behaviour;
+    /// connecting from a local window always opens a new remote window.
+    #[serde(default)]
+    pub multi_host_window: bool,
     /// Give up an SSH session after this much total silence from the server.
     /// `0` never disconnects for inactivity: the keepalive probe (every 30 s,
     /// three unanswered) still detects a dead link, so a healthy idle session
@@ -475,6 +491,8 @@ struct AppSettingsRaw {
     theme: ThemeId,
     #[serde(default = "default_font_size")]
     font_size: f32,
+    #[serde(default = "default_ui_font_size")]
+    ui_font_size: f32,
     #[serde(default)]
     code_font: FontChoice,
     #[serde(default)]
@@ -502,6 +520,8 @@ struct AppSettingsRaw {
     #[serde(default = "default_remember_ssh")]
     remember_ssh_sessions: bool,
     #[serde(default)]
+    multi_host_window: bool,
+    #[serde(default)]
     ssh_inactivity_timeout_secs: u64,
     #[serde(default = "default_window_material")]
     window_material: bool,
@@ -523,6 +543,7 @@ impl From<AppSettingsRaw> for AppSettings {
             language: raw.language,
             theme: raw.theme,
             font_size: raw.font_size,
+            ui_font_size: raw.ui_font_size,
             code_font: raw.code_font,
             ui_font: raw.ui_font,
             disabled_agents: raw.disabled_agents,
@@ -536,6 +557,7 @@ impl From<AppSettingsRaw> for AppSettings {
             editor_width: raw.editor_width,
             dock_width: raw.dock_width,
             remember_ssh_sessions: raw.remember_ssh_sessions,
+            multi_host_window: raw.multi_host_window,
             ssh_inactivity_timeout_secs: raw.ssh_inactivity_timeout_secs,
             window_material: raw.window_material,
             frosted_panes: raw.frosted_panes,
@@ -550,6 +572,20 @@ impl From<AppSettingsRaw> for AppSettings {
 
 fn default_font_size() -> f32 {
     14.0
+}
+
+/// Reference UI font size. Relative UI sizes are written in rem units with a
+/// 16 px base, and `text_sm` is 0.875 rem, so the window's scale factor is
+/// `ui_font_size / DEFAULT_UI_FONT_SIZE`.
+pub const DEFAULT_UI_FONT_SIZE: f32 = 14.0;
+pub const MIN_UI_FONT_SIZE: f32 = 10.0;
+pub const MAX_UI_FONT_SIZE: f32 = 20.0;
+/// Size of one rem at the default UI font size. `text_sm` (0.875 rem) equals
+/// [`DEFAULT_UI_FONT_SIZE`], which keeps the existing density untouched.
+pub const UI_REM_BASE: f32 = 16.0;
+
+fn default_ui_font_size() -> f32 {
+    DEFAULT_UI_FONT_SIZE
 }
 
 fn default_sidebar_width() -> f32 {
@@ -586,9 +622,10 @@ fn default_window_material() -> bool {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            language: Language::En,
+            language: Language::Zh,
             theme: ThemeId::default(),
             font_size: default_font_size(),
+            ui_font_size: default_ui_font_size(),
             code_font: FontChoice::Auto,
             ui_font: FontChoice::Auto,
             disabled_agents: Vec::new(),
@@ -602,6 +639,7 @@ impl Default for AppSettings {
             editor_width: default_editor_width(),
             dock_width: default_dock_width(),
             remember_ssh_sessions: default_remember_ssh(),
+            multi_host_window: false,
             // Never drop an idle SSH connection by default; the user picks a
             // timeout in Settings if they want the old one-hour safety net.
             ssh_inactivity_timeout_secs: 0,
@@ -626,6 +664,7 @@ impl AppSettings {
 
     fn normalize_in_place(&mut self) {
         self.font_size = self.font_size.clamp(10.0, 22.0);
+        self.ui_font_size = self.ui_font_size.clamp(MIN_UI_FONT_SIZE, MAX_UI_FONT_SIZE);
         self.code_font = normalize_font_choice(std::mem::take(&mut self.code_font));
         self.ui_font = normalize_font_choice(std::mem::take(&mut self.ui_font));
         self.window_width = self.window_width.map(|width| width.clamp(760.0, 3840.0));
@@ -643,9 +682,21 @@ impl AppSettings {
             self.shortcuts = default_shortcuts();
         } else {
             // Actions added in later versions get their default chord without
-            // touching chords the user has customised.
+            // touching chords the user has customised. If the default chord is
+            // already used by another action, add the action unbound: silently
+            // binding two actions to one chord would make the dispatcher pick
+            // whichever sorts first, and dropping the action would hide it
+            // from the shortcut list.
             for (action, chord) in default_shortcuts() {
-                self.shortcuts.entry(action).or_insert(chord);
+                if self.shortcuts.contains_key(&action) {
+                    continue;
+                }
+                let chord = if self.shortcuts.values().any(|used| used == &chord) {
+                    String::new()
+                } else {
+                    chord
+                };
+                self.shortcuts.insert(action, chord);
             }
         }
         self.editor.auto_save_delay_ms = self.editor.auto_save_delay_ms.clamp(50, 60_000);
@@ -814,6 +865,10 @@ pub fn default_shortcuts() -> BTreeMap<String, String> {
         ("find", "Ctrl+F"),
         ("replace", "Ctrl+H"),
         ("new_window", "Ctrl+Shift+N"),
+        // The rail's SSH button is gone; this is the one-key fallback while
+        // the sidebar is collapsed. A user chord already on this key wins (see
+        // `normalize_in_place`), so an old custom binding is never ambiguous.
+        ("connect_ssh", "Ctrl+Shift+S"),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -835,8 +890,10 @@ mod tests {
     #[test]
     fn defaults_are_normalized() {
         let settings = AppSettings::default().normalize();
+        assert_eq!(settings.language, Language::Zh);
         assert_eq!(settings.theme, ThemeId::default());
         assert_eq!(settings.font_size, 14.0);
+        assert_eq!(settings.ui_font_size, DEFAULT_UI_FONT_SIZE);
         assert_eq!(settings.sidebar_width, 248.0);
         assert_eq!(settings.sidebar_workspaces_height, 160.0);
         assert_eq!(settings.editor_width, 580.0);
@@ -860,9 +917,20 @@ mod tests {
             sidebar_workspaces_height: 10.0,
             editor_width: 5000.0,
             dock_width: 10.0,
+            ui_font_size: 4.0,
             ..AppSettings::default()
         }
         .normalize();
+        assert_eq!(clamped.ui_font_size, MIN_UI_FONT_SIZE);
+        assert_eq!(
+            AppSettings {
+                ui_font_size: 99.0,
+                ..AppSettings::default()
+            }
+            .normalize()
+            .ui_font_size,
+            MAX_UI_FONT_SIZE
+        );
         assert_eq!(clamped.sidebar_width, 200.0);
         assert_eq!(clamped.sidebar_workspaces_height, 96.0);
         assert_eq!(clamped.editor_width, 1200.0);
@@ -877,13 +945,23 @@ mod tests {
     }
 
     #[test]
+    fn language_defaults_to_chinese_but_keeps_an_explicit_english_choice() {
+        let missing: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.language, Language::Zh);
+
+        let english: AppSettings = serde_json::from_str(r#"{"language":"en"}"#).unwrap();
+        assert_eq!(english.language, Language::En);
+    }
+
+    #[test]
     fn settings_with_old_shortcut_map_get_new_actions() {
         // A settings.json written before go_back/go_forward existed must still
         // gain them, without changing the chords the user already has.
         let mut shortcuts = default_shortcuts();
         shortcuts.remove("go_back");
         shortcuts.remove("go_forward");
-        shortcuts.insert("save".to_string(), "Ctrl+Shift+S".to_string());
+        shortcuts.remove("connect_ssh");
+        shortcuts.insert("save".to_string(), "Ctrl+Alt+S".to_string());
         let settings = AppSettings {
             shortcuts,
             ..AppSettings::default()
@@ -899,7 +977,33 @@ mod tests {
         );
         assert_eq!(
             settings.shortcuts.get("save"),
+            Some(&"Ctrl+Alt+S".to_string())
+        );
+        assert_eq!(
+            settings.shortcuts.get("connect_ssh"),
             Some(&"Ctrl+Shift+S".to_string())
+        );
+    }
+
+    #[test]
+    fn a_new_default_shortcut_never_steals_a_custom_chord() {
+        let mut shortcuts = default_shortcuts();
+        shortcuts.remove("connect_ssh");
+        // An older profile may already use the new default for something else.
+        shortcuts.insert("save".to_string(), "Ctrl+Shift+S".to_string());
+        let settings = AppSettings {
+            shortcuts,
+            ..AppSettings::default()
+        }
+        .normalize();
+        assert_eq!(
+            settings.shortcuts.get("save"),
+            Some(&"Ctrl+Shift+S".to_string())
+        );
+        assert_eq!(
+            settings.shortcuts.get("connect_ssh"),
+            Some(&String::new()),
+            "a colliding default must add the action unbound"
         );
     }
 
@@ -1046,6 +1150,7 @@ mod tests {
             language: Language::Zh,
             theme: ThemeId::parse("dracula"),
             font_size: 16.0,
+            ui_font_size: 17.0,
             ..AppSettings::default()
         };
         settings
@@ -1057,6 +1162,7 @@ mod tests {
         assert_eq!(loaded.language, Language::Zh);
         assert_eq!(loaded.theme, ThemeId::parse("dracula"));
         assert_eq!(loaded.font_size, 16.0);
+        assert_eq!(loaded.ui_font_size, 17.0);
         assert_eq!(loaded.agents.len(), 1);
         assert!(loaded.disabled("codex"));
         let _ = fs::remove_dir_all(dir);
@@ -1083,6 +1189,7 @@ mod tests {
     fn old_settings_gain_option_groups() {
         let settings: AppSettings =
             serde_json::from_str(r#"{"language":"zh","font_size":15.0}"#).unwrap();
+        assert_eq!(settings.ui_font_size, DEFAULT_UI_FONT_SIZE);
         assert_eq!(settings.editor.auto_save_delay_ms, 350);
         assert_eq!(settings.scm.untracked_changes, UntrackedChanges::Mixed);
         assert!(settings.search.include.is_empty());

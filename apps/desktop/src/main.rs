@@ -185,15 +185,19 @@ fn main() {
             },
             move |window, cx| {
                 cx.new(|cx| match &last_session {
-                    Some(app::LastSession::Remote { user, host, port }) => {
-                        app::CobDeckApp::new_restoring_remote(
-                            window,
-                            cx,
-                            user.clone(),
-                            host.clone(),
-                            *port,
-                        )
-                    }
+                    Some(app::LastSession::Remote {
+                        user,
+                        host,
+                        port,
+                        hosts,
+                    }) => app::CobDeckApp::new_restoring_remote(
+                        window,
+                        cx,
+                        user.clone(),
+                        host.clone(),
+                        *port,
+                        hosts.clone(),
+                    ),
                     _ => app::CobDeckApp::new(window, cx),
                 })
             },

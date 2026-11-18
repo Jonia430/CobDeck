@@ -48,6 +48,18 @@ pub(super) async fn probe_remote_shell(control: &SshControl) -> String {
     shell_basename(path)
 }
 
+/// Whether a new authenticated connection should join the window it was made
+/// from. A local window never merges (local and SSH panes are never mixed); a
+/// remote window merges when the setting asks for it, or when the host is
+/// already one of its rows (a sidebar reconnect must not open a third window).
+pub(super) fn joins_current_remote_window(
+    is_remote_window: bool,
+    multi_host_window: bool,
+    host_is_registered: bool,
+) -> bool {
+    is_remote_window && (multi_host_window || host_is_registered)
+}
+
 /// `bash` from `/bin/bash`, `fish` from `/usr/bin/fish`, `sh` from a missing
 /// or unhelpful value. Login shells are sometimes reported as `-bash`.
 fn shell_basename(path: &str) -> String {
@@ -64,19 +76,41 @@ fn shell_basename(path: &str) -> String {
 }
 
 impl CobDeckApp {
+    /// A remote window stays remote while its host is disconnected: `remote`
+    /// is then `None`, but the local shell/file rules must not take over.
     pub(super) fn is_remote(&self) -> bool {
-        self.remote.is_some()
+        self.remote_window
     }
 
     /// Remember which mode this window had, so the next launch can reopen the
     /// remote host instead of falling back to a local window.
     pub(super) fn record_last_session(&self) {
-        let session = match &self.remote {
-            Some(remote) => LastSession::Remote {
-                user: remote.user.clone(),
-                host: remote.host.clone(),
-                port: remote.port,
-            },
+        // A remote window between hosts (one was popped out, another is being
+        // installed) must not overwrite the moved window's record with
+        // `Local`.
+        if self.remote_window && self.active_host.is_none() {
+            return;
+        }
+        let session = match &self.active_host {
+            Some(active) => {
+                // The other hosts are registered as disconnected rows on the
+                // next launch; only the active one is reconnected.
+                let mut hosts: Vec<HostRef> = self
+                    .host_order
+                    .iter()
+                    .filter_map(|id| self.hosts.get(id))
+                    .map(|slot| slot.identity.ref_json())
+                    .collect();
+                if !hosts.iter().any(|host| host.identity() == *active) {
+                    hosts.push(active.ref_json());
+                }
+                LastSession::Remote {
+                    user: active.user.clone(),
+                    host: active.host.clone(),
+                    port: active.port,
+                    hosts,
+                }
+            }
             None => LastSession::Local,
         };
         save_last_session(&self.settings_path, &session);
@@ -108,7 +142,7 @@ impl CobDeckApp {
 
     /// Clear the picker but keep its generation monotonic, so a late SFTP
     /// reply from a closed dialog cannot repopulate a reopened one.
-    fn reset_remote_picker(&mut self) {
+    pub(super) fn reset_remote_picker(&mut self) {
         let generation = self.remote_picker.generation.wrapping_add(1);
         self.remote_picker = RemotePickerState {
             generation,
@@ -129,14 +163,32 @@ impl CobDeckApp {
 
     /// Open the window that owns this SSH connection. Called after the shell
     /// is authenticated and its `pwd` is known.
+    ///
+    /// A connection made *from* another remote window joins that window when
+    /// `multi_host_window` is on, or when the host is already one of its rows
+    /// (a reconnect from the sidebar). It never joins a local window: local
+    /// and SSH panes are never mixed.
     pub(super) fn open_remote_window(
         &mut self,
+        window: &mut Window,
         cx: &mut Context<Self>,
         session: SshSession,
         config: SshConfig,
         home: String,
         shell: String,
+        extra_hosts: Vec<HostIdentity>,
     ) -> Result<(), String> {
+        let identity = HostIdentity::new(&config.user, &config.host, config.port);
+        let registered =
+            self.active_host.as_ref() == Some(&identity) || self.hosts.contains_key(&identity.id());
+        if joins_current_remote_window(
+            self.is_remote(),
+            self.settings.multi_host_window,
+            registered,
+        ) {
+            self.attach_remote_host(window, cx, session, config, home, shell);
+            return Ok(());
+        }
         let title = format!("{} — {}@{}", cob_brand::NAME, config.user, config.host);
         let remote = RemoteWindow {
             host: config.host.clone(),
@@ -150,13 +202,131 @@ impl CobDeckApp {
         let options = self.window_options(title, cx);
         let handle = cx
             .open_window(options, move |window, cx| {
-                cx.new(|cx| CobDeckApp::new_remote(window, cx, remote, session))
+                cx.new(|cx| CobDeckApp::new_remote(window, cx, remote, session, extra_hosts))
             })
             .map_err(|error| format!("cannot open the SSH window: {error}"))?;
         // Connecting should feel like VS Code: the new remote window comes to
         // the front instead of leaving focus on the local window.
         let _ = handle.update(cx, |_, window, _| window.activate_window());
         Ok(())
+    }
+
+    /// Join one more host to this remote window. The outgoing host's live
+    /// state is stashed, the incoming host's workspace/layout state is loaded
+    /// (or reused when reconnecting), and the connection becomes that host's
+    /// first tab. Sessions of the outgoing host keep running.
+    pub(super) fn attach_remote_host(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        session: SshSession,
+        config: SshConfig,
+        home: String,
+        shell: String,
+    ) {
+        let identity = HostIdentity::new(&config.user, &config.host, config.port);
+        let host_id = identity.id();
+        // A pending session or an in-flight home adoption belongs to the
+        // host this window had; neither may spill into the joined host.
+        self.remote_home_generation = self.remote_home_generation.wrapping_add(1);
+        self.discard_pending_remote_session();
+        self.reset_remote_picker();
+        self.remote_fs_error = None;
+        // Connecting again to a host that is already live adds a tab instead
+        // of replacing its state.
+        if self.host_is_connected(&host_id) {
+            if self.active_host_id().as_deref() != Some(host_id.as_str()) {
+                self.switch_host(&host_id, window, cx);
+            }
+            if let Some(workspace_id) = self.workspaces.active_id().map(str::to_string) {
+                let root = self.remote_root_string();
+                self.finish_remote_connection(
+                    &host_id,
+                    &workspace_id,
+                    root.clone(),
+                    root,
+                    session,
+                    RemoteInsert::Tab { name: None },
+                    cx,
+                );
+            } else {
+                session.terminal.kill();
+            }
+            self.resume_pending_host_request(&host_id, window, cx);
+            return;
+        }
+        let target_was_active = self.active_host_id().as_deref() == Some(host_id.as_str());
+        let mut target_state = if target_was_active {
+            // Reconnecting the active host reuses its in-memory workspaces,
+            // layouts and editor state; only the connection is new.
+            HostState::take_active(self)
+        } else {
+            match self.hosts.remove(&host_id) {
+                Some(slot) => slot.state,
+                None => HostState::load(&self.global_state_path, &identity),
+            }
+        };
+        // Stash the outgoing active host. Its panes keep running.
+        if !target_was_active && let Some(current) = self.active_host.clone() {
+            self.persist_layouts(cx);
+            self.persist_workspace_state();
+            let was_connected = self.remote.is_some();
+            let current_id = current.id();
+            let state = HostState::take_active(self);
+            self.hosts.insert(
+                current_id,
+                HostSlot {
+                    identity: current,
+                    connection: if was_connected {
+                        HostConnection::Connected
+                    } else {
+                        HostConnection::Disconnected
+                    },
+                    error: self.active_connection_error.take(),
+                    ever_connected: true,
+                    state,
+                },
+            );
+        } else if self.active_host.is_none() {
+            self.layout = Layout::new();
+            self.panes.clear();
+            self.editors.clear();
+            self.active_editor = 0;
+            self.nav = NavigationHistory::default();
+        }
+        let remote = RemoteWindow {
+            host: config.host.clone(),
+            port: config.port,
+            user: config.user.clone(),
+            home,
+            shell,
+            control: session.control.clone(),
+            config,
+        };
+        target_state.remote = Some(remote);
+        self.active_host = Some(identity);
+        self.active_connection = HostConnection::Connected;
+        self.active_connection_error = None;
+        target_state.install(self);
+        self.install_active_space();
+        if !self.host_order.iter().any(|id| id == &host_id) {
+            self.host_order.push(host_id.clone());
+        }
+        self.remote_fs_pending = None;
+        self.remote_fs_retry_pane = None;
+        self.remote_agents_scanning = false;
+        self.error = None;
+        self.apply_font_size(cx);
+        self.pending_remote_session = Some(session);
+        // Reuse this host's last workspace (the pending session becomes its
+        // first tab) or open `~` when it has none.
+        self.open_remote_start_workspace(window, cx);
+        self.record_last_session();
+        self.persist_state();
+        self.persist_layouts(cx);
+        self.scan_agents(cx);
+        self.resume_pending_host_request(&host_id, window, cx);
+        cx.notify();
     }
 
     /// Open a separate local window. A remote window never hosts local panes,
@@ -215,6 +385,9 @@ impl CobDeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.remote.is_none() {
+            return;
+        }
         let active = self.workspaces.active_id().map(str::to_string);
         let root = self.workspaces.active_remote_root().map(str::to_string);
         if let (Some(id), Some(root)) = (active, root) {
@@ -306,6 +479,7 @@ impl CobDeckApp {
 
         self.startup_generation = self.startup_generation.wrapping_add(1);
         let generation = self.startup_generation;
+        let extra_hosts = startup.hosts.clone();
         let (tx, rx) = async_channel::bounded(1);
         let mut connect_config = config.clone();
         connect_config.resolve_alias();
@@ -356,7 +530,15 @@ impl CobDeckApp {
                             session.terminal.kill();
                             return;
                         }
-                        match this.open_remote_window(cx, session, config, pwd, shell) {
+                        match this.open_remote_window(
+                            window,
+                            cx,
+                            session,
+                            config,
+                            pwd,
+                            shell,
+                            extra_hosts.clone(),
+                        ) {
                             Ok(()) => {
                                 // The remote window is already open; removing
                                 // this loading window cannot quit the app.
@@ -550,7 +732,7 @@ impl CobDeckApp {
         let history = self.command_history.clone();
         let view =
             cx.new(|cx| TerminalView::new(handle.clone(), history.clone(), search_placeholder, cx));
-        self.subscribe_terminal_events(&pane_id, &view, cx);
+        let subscription = self.subscribe_terminal_events(&pane_id, &view, cx);
         let style = self.terminal_style();
         view.update(cx, |view, cx| {
             view.apply_style(style, cx);
@@ -560,6 +742,7 @@ impl CobDeckApp {
         let pane = PaneRuntime {
             session: handle,
             view,
+            subscription: Some(subscription),
             title,
             kind,
             cwd: None,
@@ -589,8 +772,12 @@ impl CobDeckApp {
             cx.notify();
             return false;
         };
+        let Some(host_id) = self.active_host_id() else {
+            return false;
+        };
         let root = self.remote_root_string();
         self.start_remote_connection(
+            host_id,
             workspace_id,
             root.clone(),
             root,
@@ -608,6 +795,9 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         let Some(workspace_id) = self.workspaces.active_id().map(str::to_string) else {
+            return;
+        };
+        let Some(host_id) = self.active_host_id() else {
             return;
         };
         let root = self.remote_root_string();
@@ -641,11 +831,11 @@ impl CobDeckApp {
             new_pane_id: new_pane_id.clone(),
         };
         let Some(control) = control else {
-            self.start_remote_connection(workspace_id, root.clone(), root, target, cx);
+            self.start_remote_connection(host_id, workspace_id, root.clone(), root, target, cx);
             return;
         };
         let Some(config) = self.remote_config() else {
-            self.cancel_pending_split(&workspace_id, &new_pane_id, cx);
+            self.cancel_pending_split(&host_id, &workspace_id, &new_pane_id, cx);
             self.error = Some(
                 self.tr(
                     "This window is not connected to SSH.",
@@ -696,14 +886,24 @@ impl CobDeckApp {
             let _ = this.update(cx, |this, cx| match result {
                 Ok((session, probed)) => {
                     let start = probed.or_else(|| root.clone());
-                    this.finish_remote_connection(&workspace_id, root, start, session, target, cx);
+                    this.finish_remote_connection(
+                        &host_id,
+                        &workspace_id,
+                        root,
+                        start,
+                        session,
+                        target,
+                        cx,
+                    );
                     log::info!("remote split: ready in {:?}", split_started.elapsed());
                 }
                 Err(error) => {
                     if let RemoteInsert::Split { new_pane_id, .. } = &target {
-                        this.cancel_pending_split(&workspace_id, new_pane_id, cx);
+                        this.cancel_pending_split(&host_id, &workspace_id, new_pane_id, cx);
                     }
-                    if this.workspaces.active_id() == Some(workspace_id.as_str()) {
+                    if this.active_host_id().as_deref() == Some(host_id.as_str())
+                        && this.workspaces.active_id() == Some(workspace_id.as_str())
+                    {
                         this.error = Some(error);
                     }
                     cx.notify();
@@ -715,8 +915,18 @@ impl CobDeckApp {
 
     /// Remove the half of a split that was reserved before connecting, when
     /// the connection or authentication fails or the target disappears.
-    fn cancel_pending_split(&mut self, workspace_id: &str, pane_id: &str, cx: &mut Context<Self>) {
+    fn cancel_pending_split(
+        &mut self,
+        host_id: &str,
+        workspace_id: &str,
+        pane_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         self.pending_panes.remove(pane_id);
+        if self.active_host_id().as_deref() != Some(host_id) {
+            cx.notify();
+            return;
+        }
         if self.workspaces.active_id() == Some(workspace_id) {
             self.close_pane(pane_id, cx);
             return;
@@ -734,6 +944,7 @@ impl CobDeckApp {
 
     fn start_remote_connection(
         &mut self,
+        host_id: String,
         workspace_id: String,
         root: Option<String>,
         start_dir: Option<String>,
@@ -742,7 +953,7 @@ impl CobDeckApp {
     ) {
         let Some(config) = self.remote_config() else {
             if let RemoteInsert::Split { new_pane_id, .. } = &target {
-                self.cancel_pending_split(&workspace_id, new_pane_id, cx);
+                self.cancel_pending_split(&host_id, &workspace_id, new_pane_id, cx);
             }
             self.error = Some(
                 self.tr(
@@ -762,6 +973,7 @@ impl CobDeckApp {
             let _ = this.update(cx, |this, cx| match result {
                 Ok(session) => {
                     this.finish_remote_connection(
+                        &host_id,
                         &workspace_id,
                         root,
                         start_dir,
@@ -772,9 +984,11 @@ impl CobDeckApp {
                 }
                 Err(error) => {
                     if let RemoteInsert::Split { new_pane_id, .. } = &target {
-                        this.cancel_pending_split(&workspace_id, new_pane_id, cx);
+                        this.cancel_pending_split(&host_id, &workspace_id, new_pane_id, cx);
                     }
-                    if this.workspaces.active_id() == Some(workspace_id.as_str()) {
+                    if this.active_host_id().as_deref() == Some(host_id.as_str())
+                        && this.workspaces.active_id() == Some(workspace_id.as_str())
+                    {
                         this.error = Some(error);
                     }
                     cx.notify();
@@ -786,6 +1000,7 @@ impl CobDeckApp {
 
     fn finish_remote_connection(
         &mut self,
+        host_id: &str,
         workspace_id: &str,
         root: Option<String>,
         start_dir: Option<String>,
@@ -793,6 +1008,17 @@ impl CobDeckApp {
         target: RemoteInsert,
         cx: &mut Context<Self>,
     ) {
+        // The connection was started for another host and the user switched
+        // away while it opened. Pane ids and workspace ids are only unique
+        // inside one host; inserting the session now could hand it to the
+        // wrong host's layout.
+        if self.active_host_id().as_deref() != Some(host_id) {
+            session.terminal.kill();
+            if let RemoteInsert::Split { new_pane_id, .. } = &target {
+                self.pending_panes.remove(new_pane_id);
+            }
+            return;
+        }
         let active = self.workspaces.active_id() == Some(workspace_id);
         if !active && !self.spaces.contains_key(workspace_id) {
             // The workspace was closed while the connection was opening.
@@ -907,6 +1133,9 @@ impl CobDeckApp {
         if !self.is_remote() {
             return;
         }
+        let Some(host_id) = self.active_host_id() else {
+            return;
+        };
         let Some(pane_id) = self.layout.active().and_then(|tab| tab.active_pane.clone()) else {
             return;
         };
@@ -978,6 +1207,12 @@ impl CobDeckApp {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                // The workspace/host changed while SFTP was opening. Applying
+                // the old host's backend to this host's panes would point
+                // FILES at the wrong machine.
+                if this.active_host_id().as_deref() != Some(host_id.as_str()) {
+                    return;
+                }
                 if this.remote_fs_pending.as_deref() == Some(pane_id.as_str()) {
                     this.remote_fs_pending = None;
                 }
@@ -1142,6 +1377,17 @@ impl CobDeckApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.remote.is_none() {
+            self.error = Some(
+                self.tr(
+                    "Reconnect this host before adding a workspace.",
+                    "请先重新连接该主机，再添加工作区。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
         let home = self
             .remote
             .as_ref()
@@ -1744,5 +1990,18 @@ mod tests {
         assert_eq!(shell_basename("-zsh"), "zsh");
         assert_eq!(shell_basename("bash"), "bash");
         assert_eq!(shell_basename(""), "sh");
+    }
+
+    #[test]
+    fn only_a_remote_window_can_take_another_host() {
+        // A local window always opens a new remote window, even with the
+        // setting on.
+        assert!(!joins_current_remote_window(false, true, true));
+        assert!(!joins_current_remote_window(false, false, false));
+        // In a remote window the setting decides, except that reconnecting a
+        // host the window already lists always joins it.
+        assert!(joins_current_remote_window(true, true, false));
+        assert!(joins_current_remote_window(true, false, true));
+        assert!(!joins_current_remote_window(true, false, false));
     }
 }

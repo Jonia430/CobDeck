@@ -9,6 +9,294 @@ use super::pane_icons::{
 use super::*;
 
 impl CobDeckApp {
+    fn attention_badge(&self, count: usize, tone: theme::Tone) -> AnyElement {
+        let colour = self.theme.tone(tone);
+        div()
+            .h(px(16.0))
+            .min_w(px(17.0))
+            .px_1()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(rgba(colour))
+            .text_size(crate::ui::ui_size(10.5))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(rgba(self.theme.bg))
+            .child(count.to_string())
+            .into_any_element()
+    }
+
+    /// One workspace row, optionally nested under a host row. The workspace
+    /// name and its terminal toggle are read from the row's own host, so a
+    /// background host's rows are accurate without installing it.
+    fn workspace_row(
+        &self,
+        host: Option<&HostSummary>,
+        summary: &WorkspaceSummary,
+        is_active: bool,
+        enabled: bool,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let background_host = host
+            .filter(|host| !host.active)
+            .map(|host| host.identity.id());
+        let workspace = match background_host.as_deref() {
+            Some(host_id) => self
+                .hosts
+                .get(host_id)
+                .and_then(|slot| slot.state.workspaces.get(&summary.id)),
+            None => self.workspaces.get(&summary.id),
+        };
+        let Some(workspace) = workspace else {
+            return div().into_any_element();
+        };
+        let workspace_id = summary.id.clone();
+        let workspace_id_for_click = workspace_id.clone();
+        let workspace_id_for_menu = workspace_id.clone();
+        let host_id = host.map(|host| host.identity.id());
+        let host_id_for_click = host_id.clone();
+        let host_id_for_menu = host_id.clone();
+        let id_key = match &host_id {
+            Some(host_id) => format!("{host_id}:{}", summary.id),
+            None => summary.id.clone(),
+        };
+        let workspace_name = workspace.name.clone();
+        let status_colour = self.theme.tone(summary.tone);
+
+        let badge = if summary.attention > 0 {
+            self.attention_badge(summary.attention, summary.tone)
+        } else {
+            div()
+                .flex_shrink_0()
+                .text_size(crate::ui::ui_size(11.0))
+                .text_color(rgba(self.theme.dim))
+                .child(summary.total.to_string())
+                .into_any_element()
+        };
+
+        let name_colour = if !enabled {
+            self.theme.disabled
+        } else if is_active {
+            self.theme.text
+        } else {
+            self.theme.text_secondary
+        };
+        let row = kit::row(
+            div().id(self.element_id("workspace", &id_key)),
+            &self.theme,
+            kit::RowProps {
+                padding_left: 10.0,
+                padding_right: 8.0,
+                clickable: enabled,
+                ..kit::RowProps::list().selected(is_active || focused)
+            },
+        )
+        .mx_2()
+        .rounded(px(self.theme.metrics().radius_md))
+        .gap_2()
+        .child(
+            div()
+                .size(px(6.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(rgba(if enabled {
+                    status_colour
+                } else {
+                    self.theme.faint
+                })),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .truncate()
+                .text_sm()
+                .text_color(rgba(name_colour))
+                .child(workspace_name),
+        )
+        .child(badge);
+        if !enabled {
+            // A disconnected host keeps its rows visible but inert; it has no
+            // sessions to switch to until it reconnects.
+            return row.into_any_element();
+        }
+        row.on_click(
+            cx.listener(move |this, _event, window, cx| match &host_id_for_click {
+                Some(host_id) => {
+                    this.open_workspace_on_host(host_id, &workspace_id_for_click, window, cx)
+                }
+                None => this.switch_workspace(&workspace_id_for_click, window, cx),
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.open_context_menu(
+                    ContextMenuTarget::Workspace {
+                        host: host_id_for_menu.clone(),
+                        id: workspace_id_for_menu.clone(),
+                    },
+                    f32::from(event.position.x),
+                    f32::from(event.position.y),
+                    window,
+                    cx,
+                );
+            }),
+        )
+        .into_any_element()
+    }
+
+    /// One host row: disclosure, address, pending-count capsule. It only
+    /// appears in a window with more than one host.
+    fn host_row(&self, host: &HostSummary, focused: bool, cx: &mut Context<Self>) -> AnyElement {
+        let host_id = host.identity.id();
+        let connected = host.connection.is_connected();
+        let address = host.identity.address();
+        let name_colour = match host.connection {
+            HostConnection::Connected if host.active => self.theme.text,
+            HostConnection::Connected | HostConnection::Connecting => self.theme.text_secondary,
+            _ => self.theme.muted,
+        };
+        // Connecting is a hollow Info ring; a failure or a host the user
+        // disconnected is the solid Danger dot. A host that was never
+        // connected shows no dot at all (`offline · N workspaces` says it).
+        let dot = match host.connection {
+            HostConnection::Connecting => Some((self.theme.info, true)),
+            HostConnection::Failed => Some((self.theme.danger, false)),
+            HostConnection::Disconnected if host.ever_connected => Some((self.theme.danger, false)),
+            _ => None,
+        };
+        let collapsed = host.collapsed;
+        let workspace_count = host.workspaces.len();
+        let right = match host.connection {
+            HostConnection::Connecting => div()
+                .flex_shrink_0()
+                .text_size(crate::ui::ui_size(11.0))
+                .text_color(rgba(self.theme.info))
+                .child(self.tr("connecting…", "连接中…"))
+                .into_any_element(),
+            HostConnection::Failed => div()
+                .flex_shrink_0()
+                .text_size(crate::ui::ui_size(11.0))
+                .text_color(rgba(self.theme.danger))
+                .child(self.tr("connection failed", "连接失败"))
+                .into_any_element(),
+            HostConnection::Disconnected => div()
+                .flex_shrink_0()
+                .text_size(crate::ui::ui_size(11.0))
+                .text_color(rgba(self.theme.muted))
+                .child(match self.settings.language {
+                    Language::En => format!(
+                        "offline · {} workspace{}",
+                        workspace_count,
+                        if workspace_count == 1 { "" } else { "s" }
+                    ),
+                    Language::Zh => {
+                        format!("未连接 · {} 个工作区", workspace_count)
+                    }
+                })
+                .into_any_element(),
+            HostConnection::Connected if collapsed => div()
+                .flex_shrink_0()
+                .text_size(crate::ui::ui_size(11.0))
+                .text_color(rgba(self.theme.dim))
+                .child(match self.settings.language {
+                    Language::En => format!(
+                        "{} workspace{}",
+                        workspace_count,
+                        if workspace_count == 1 { "" } else { "s" }
+                    ),
+                    Language::Zh => format!("{} 个工作区", workspace_count),
+                })
+                .into_any_element(),
+            HostConnection::Connected if workspace_count == 0 => div()
+                .flex_shrink_0()
+                .text_size(crate::ui::ui_size(11.0))
+                .text_color(rgba(self.theme.dim))
+                .child(self.tr("empty", "空"))
+                .into_any_element(),
+            HostConnection::Connected => div().flex_shrink_0().into_any_element(),
+        };
+        let badge = (host.attention > 0).then(|| self.attention_badge(host.attention, host.tone));
+
+        let disclosure_host = host_id.clone();
+        let click_host = host_id.clone();
+        let menu_host = host_id.clone();
+        let arrow = if connected {
+            kit::disclosure(
+                div().id(self.element_id("host-arrow", &host_id)),
+                &self.theme,
+            )
+            .child(if collapsed { "▸" } else { "▾" })
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                cx.stop_propagation();
+                this.toggle_host_collapsed(&disclosure_host, cx);
+            }))
+            .into_any_element()
+        } else {
+            div().w(px(12.0)).flex_shrink_0().into_any_element()
+        };
+
+        kit::row(
+            div().id(self.element_id("host", &host_id)),
+            &self.theme,
+            kit::RowProps {
+                padding_left: 8.0,
+                padding_right: 8.0,
+                ..kit::RowProps::list().selected(focused)
+            },
+        )
+        .mx_2()
+        .rounded(px(self.theme.metrics().radius_md))
+        .gap_2()
+        .on_click(cx.listener(move |this, _event, window, cx| {
+            this.open_host(&click_host, window, cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.open_context_menu(
+                    ContextMenuTarget::Host(menu_host.clone()),
+                    f32::from(event.position.x),
+                    f32::from(event.position.y),
+                    window,
+                    cx,
+                );
+            }),
+        )
+        .child(arrow)
+        .when_some(dot, |this, (colour, hollow)| {
+            this.child(
+                div()
+                    .size(px(6.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .when(hollow, |this| this.border_1().border_color(rgba(colour)))
+                    .when(!hollow, |this| this.bg(rgba(colour))),
+            )
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .truncate()
+                .font(gpui::font(self.terminal_font.clone()))
+                .text_size(crate::ui::ui_size(11.5))
+                .text_color(rgba(name_colour))
+                .child(address),
+        )
+        .children(badge)
+        .child(right)
+        .into_any_element()
+    }
+
     pub(super) fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_workspace_id = self.workspaces.active_id().map(str::to_string);
         let active_workspace_name = self
@@ -20,12 +308,34 @@ impl CobDeckApp {
             .active()
             .map(|workspace| workspace.show_terminals)
             .unwrap_or(false);
-        let workspaces_empty = self.workspaces.workspaces().is_empty();
-        let summaries = self.workspace_summaries();
-        let attention_total: usize = summaries.iter().map(|summary| summary.attention).sum();
-        let attention_tone = if summaries
+        // A multi-host window grows one host level over the same workspace
+        // rows. A single-host window (local or remote) keeps the flat list:
+        // the host row only exists once there is a second host to tell apart.
+        let hosts = self.host_summaries();
+        let multi_host = hosts.len() > 1;
+        let summaries_flat: Vec<WorkspaceSummary> = if multi_host {
+            Vec::new()
+        } else if let Some(host) = hosts.first() {
+            host.workspaces.clone()
+        } else {
+            self.workspace_summaries()
+        };
+        let workspaces_empty = if hosts.is_empty() {
+            self.workspaces.workspaces().is_empty()
+        } else {
+            hosts.iter().all(|host| host.workspaces.is_empty())
+        };
+        let attention_total: usize = if hosts.is_empty() {
+            summaries_flat.iter().map(|summary| summary.attention).sum()
+        } else {
+            hosts.iter().map(|host| host.attention).sum()
+        };
+        let attention_tone = if hosts
             .iter()
-            .any(|summary| summary.attention > 0 && summary.tone == theme::Tone::Danger)
+            .any(|host| host.attention > 0 && host.tone == theme::Tone::Danger)
+            || summaries_flat
+                .iter()
+                .any(|summary| summary.attention > 0 && summary.tone == theme::Tone::Danger)
         {
             theme::Tone::Danger
         } else {
@@ -63,150 +373,66 @@ impl CobDeckApp {
             None => Vec::new(),
         };
 
-        let mut workspace_rows = Vec::new();
-        for summary in &summaries {
-            let Some(workspace) = self.workspaces.get(&summary.id) else {
-                continue;
-            };
-            let is_active = active_workspace_id.as_deref() == Some(summary.id.as_str());
-            let workspace_id = summary.id.clone();
-            let menu_id = summary.id.clone();
-            let remove_id = summary.id.clone();
-            let workspace_name = workspace.name.clone();
-            let status_colour = self.theme.tone(summary.tone);
-
-            let badge = if summary.attention > 0 {
-                div()
-                    .h(px(16.0))
-                    .min_w(px(17.0))
-                    .px_1()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(rgba(status_colour))
-                    .text_size(px(10.5))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(rgba(self.theme.bg))
-                    .child(summary.attention.to_string())
-                    .into_any_element()
-            } else {
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(11.0))
-                    .text_color(rgba(self.theme.dim))
-                    .child(summary.total.to_string())
-                    .into_any_element()
-            };
-
-            let mut tooltip_lines = vec![workspace_name.clone()];
-            tooltip_lines.push(if summary.total == 1 {
-                format!("1 {}", self.tr("session", "个会话"))
-            } else {
-                format!("{} {}", summary.total, self.tr("sessions", "个会话"))
-            });
-            if summary.known {
-                if summary.attention > 0 {
-                    tooltip_lines.push(format!(
-                        "{}: {} {}, {} {}",
-                        self.tr("Needs attention", "需要处理"),
-                        summary.waiting,
-                        self.tr("waiting", "等待输入"),
-                        summary.blocked,
-                        self.tr("blocked", "被阻塞"),
-                    ));
-                } else {
-                    tooltip_lines.push(
-                        self.tr("No session needs attention", "没有会话需要处理")
-                            .to_string(),
-                    );
+        // The cursor indexes `sidebar_rows()`; both walk the hosts and their
+        // workspaces in this exact order.
+        // The cursor is only visible while the list owns the keyboard.
+        let cursor = if self.workspace_focus.is_focused(window) {
+            self.workspace_nav.cursor()
+        } else {
+            None
+        };
+        let mut row_index = 0usize;
+        let mut workspace_rows: Vec<AnyElement> = Vec::new();
+        if multi_host {
+            for host in &hosts {
+                let focused = cursor == Some(row_index);
+                row_index += 1;
+                workspace_rows.push(self.host_row(host, focused, cx));
+                if host.collapsed || !(host.connection.is_connected() || host.ever_connected) {
+                    continue;
                 }
-            } else {
-                tooltip_lines.push(
-                    self.tr(
-                        "State unknown (not opened in this window)",
-                        "状态未知（尚未在本窗口打开）",
-                    )
-                    .to_string(),
+                let enabled = host.connection.is_connected();
+                let mut children = Vec::new();
+                for summary in &host.workspaces {
+                    let focused = cursor == Some(row_index);
+                    row_index += 1;
+                    let is_active =
+                        host.active && active_workspace_id.as_deref() == Some(summary.id.as_str());
+                    children.push(self.workspace_row(
+                        Some(host),
+                        summary,
+                        is_active,
+                        enabled,
+                        focused,
+                        cx,
+                    ));
+                }
+                workspace_rows.push(
+                    div()
+                        .ml(px(16.0))
+                        .border_l_1()
+                        .border_color(rgba(self.theme.border))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(children)
+                        .into_any_element(),
                 );
             }
-
-            workspace_rows.push(
-                kit::row(
-                    div().id(self.element_id("workspace", &summary.id)),
-                    &self.theme,
-                    kit::RowProps {
-                        padding_left: 10.0,
-                        padding_right: 4.0,
-                        ..kit::RowProps::list().selected(is_active)
-                    },
-                )
-                .mx_2()
-                .rounded(px(self.theme.metrics().radius_md))
-                .gap_2()
-                .tooltip({
-                    let theme = self.theme.clone();
-                    move |_window, cx| {
-                        cx.new(|_| TextTooltip::new(theme.clone(), tooltip_lines.clone()))
-                            .into()
-                    }
-                })
-                .on_click(cx.listener(move |this, _event, window, cx| {
-                    this.switch_workspace(&workspace_id, window, cx);
-                }))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        this.open_context_menu(
-                            ContextMenuTarget::Workspace(menu_id.clone()),
-                            f32::from(event.position.x),
-                            f32::from(event.position.y),
-                            window,
-                            cx,
-                        );
-                    }),
-                )
-                .child(
-                    div()
-                        .size(px(6.0))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(rgba(status_colour)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .overflow_hidden()
-                        .truncate()
-                        .text_sm()
-                        .text_color(if is_active {
-                            rgba(self.theme.text)
-                        } else {
-                            rgba(self.theme.text_secondary)
-                        })
-                        .child(workspace_name),
-                )
-                .child(badge)
-                .child(
-                    kit::row_action(
-                        div()
-                            .id(self.element_id("remove-workspace", &remove_id))
-                            .rounded(px(self.theme.metrics().radius_sm)),
-                        &self.theme,
-                        kit::ActionTone::Danger,
-                    )
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        cx.stop_propagation();
-                        this.request_remove_workspace(&remove_id, cx);
-                    }))
-                    .child("×"),
-                )
-                .into_any_element(),
-            );
+        } else {
+            let host = hosts.first();
+            let enabled = host
+                .map(|host| host.connection.is_connected())
+                .unwrap_or(true);
+            for summary in &summaries_flat {
+                let focused = cursor == Some(row_index);
+                row_index += 1;
+                let is_active = active_workspace_id.as_deref() == Some(summary.id.as_str());
+                workspace_rows
+                    .push(self.workspace_row(host, summary, is_active, enabled, focused, cx));
+            }
         }
+        let _ = row_index;
 
         let attention_summary = (attention_total > 0).then(|| {
             let tone = self.theme.tone(attention_tone);
@@ -247,7 +473,7 @@ impl CobDeckApp {
             .child(div().size(px(6.0)).rounded_full().bg(rgba(tone)))
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(crate::ui::ui_size(11.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgba(tone))
                     .child(attention_total.to_string()),
@@ -265,7 +491,7 @@ impl CobDeckApp {
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(11.0))
+                    .text_size(crate::ui::ui_size(11.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgba(self.theme.faint))
                     .child(self.tr("WORKSPACE", "工作区")),
@@ -281,9 +507,19 @@ impl CobDeckApp {
                         .text_color(rgba(self.theme.muted)),
                     &self.theme,
                 )
-                .on_click(cx.listener(|this, _event, window, cx| {
-                    this.open_workspace_modal(window, cx);
-                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_context_menu(
+                            ContextMenuTarget::WorkspaceArea,
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            window,
+                            cx,
+                        );
+                    }),
+                )
                 .child("+"),
             )
             .child(self.chrome_rule(self.theme.border));
@@ -408,7 +644,7 @@ impl CobDeckApp {
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(crate::ui::ui_size(11.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgba(self.theme.faint))
                             .child(self.tr("SESSIONS", "会话")),
@@ -419,7 +655,7 @@ impl CobDeckApp {
                                 .min_w(px(0.0))
                                 .overflow_hidden()
                                 .truncate()
-                                .text_size(px(11.0))
+                                .text_size(crate::ui::ui_size(11.0))
                                 .text_color(rgba(self.theme.dim))
                                 .child(format!("· {name}")),
                         )
@@ -510,7 +746,7 @@ impl CobDeckApp {
                     div()
                         .w(px(10.0))
                         .flex_shrink_0()
-                        .text_size(px(10.0))
+                        .text_size(crate::ui::ui_size(10.0))
                         .text_color(rgba(self.theme.dim))
                         .child(tab_index.to_string()),
                 )
@@ -653,6 +889,33 @@ impl CobDeckApp {
                     .flex_col()
                     .gap_1()
                     .py_1()
+                    .track_focus(&self.workspace_focus)
+                    // Clicking the list gives it the keyboard so arrows and
+                    // Enter drive the tree; activating a workspace still moves
+                    // focus to its terminal.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, window, cx| {
+                            this.workspace_focus.focus(window);
+                            cx.notify();
+                        }),
+                    )
+                    // The blank part of the list (and the empty state) offers
+                    // the same "new workspace / SSH" menu as the header `+`.
+                    // Rows stop propagation, so their own menu still wins.
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_context_menu(
+                                ContextMenuTarget::WorkspaceArea,
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .children(workspace_rows)
                     .children(workspace_empty),
             )
@@ -1285,7 +1548,7 @@ impl CobDeckApp {
                         .px_1()
                         .rounded_sm()
                         .bg(rgba(self.theme.accent_bg))
-                        .text_size(px(10.0))
+                        .text_size(crate::ui::ui_size(10.0))
                         .text_color(rgba(self.theme.accent))
                         .child("PREFIX  % · \" · x · c"),
                 )
@@ -1454,6 +1717,9 @@ impl CobDeckApp {
                     &self.theme,
                 )
                 .on_click(cx.listener(move |this, _event, _window, cx| {
+                    // The close request owns this click. Do not also activate
+                    // or begin renaming the pane through its header handler.
+                    cx.stop_propagation();
                     this.close_pane(&pane_id_close, cx);
                 }))
                 .child("×"),

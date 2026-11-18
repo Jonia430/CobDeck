@@ -40,11 +40,11 @@ fn diff_span_text(
         .child(
             div()
                 .flex_shrink_0()
-                .h(px(16.0))
+                .h(crate::ui::ui_size(16.0))
                 .flex()
                 .items_center()
                 .bg(rgba(color))
-                .when(whitespace, |this| this.min_w(px(8.0)))
+                .when(whitespace, |this| this.min_w(crate::ui::ui_size(8.0)))
                 .child(styled(start, end)),
         )
         .when(end < text.len(), |this| this.child(styled(end, text.len())))
@@ -105,7 +105,7 @@ fn diff_cursor_text(
         .child(
             div()
                 .w(px(2.0))
-                .h(px(15.0))
+                .h(crate::ui::ui_size(15.0))
                 .flex_shrink_0()
                 .bg(rgba(theme.accent)),
         )
@@ -115,7 +115,7 @@ fn diff_cursor_text(
 
 fn diff_gutter(theme: &theme::ThemeSnapshot, line: Option<usize>, changed: bool) -> AnyElement {
     div()
-        .w(px(38.0))
+        .w(crate::ui::ui_size(38.0))
         .flex_shrink_0()
         .pr_1()
         .text_right()
@@ -175,7 +175,7 @@ fn diff_context_row(
         )
         .child(
             div()
-                .w(px(24.0))
+                .w(crate::ui::ui_size(24.0))
                 .h_full()
                 .flex_shrink_0()
                 .flex()
@@ -1633,7 +1633,7 @@ impl CobDeckApp {
                     .text_color(rgba(self.theme.muted))
                     .child(old_label),
             )
-            .child(div().w(px(24.0)).flex_shrink_0())
+            .child(div().w(crate::ui::ui_size(24.0)).flex_shrink_0())
             .child(
                 div()
                     .flex_1()
@@ -1965,16 +1965,22 @@ impl CobDeckApp {
                             scroll.base_handle.bounds()
                         };
                         let char_width = this.editor_char_width;
+                        // The split column and both gutters scale with the
+                        // interface font; keep the click geometry in step with
+                        // what the row actually paints.
+                        let scale = this.ui_scale();
                         let Some(file) = this.active_file_mut() else {
                             return;
                         };
                         let width = f32::from(bounds.size.width);
+                        let split = 24.0 * scale;
+                        let gutter = 38.0 * scale;
                         let text_left =
-                            f32::from(bounds.origin.x) + (width - 24.0) * 0.5 + 24.0 + 38.0;
+                            f32::from(bounds.origin.x) + (width - split) * 0.5 + split + gutter;
                         // Keep the caret inside the visible half even when the
                         // font's real advance is a little wider than our
                         // estimate; otherwise long lines park it past the clip.
-                        let right_width = ((width - 24.0) * 0.5 - 38.0).max(char_width);
+                        let right_width = ((width - split) * 0.5 - gutter).max(char_width);
                         let visible_columns =
                             ((right_width - 10.0).max(0.0) / char_width).floor() as usize;
                         // The text is shifted left by the horizontal scroll
@@ -2011,7 +2017,7 @@ impl CobDeckApp {
                         "diff-revert-{:p}-{hunk_index}",
                         Rc::as_ptr(view)
                     )))
-                    .w(px(24.0))
+                    .w(crate::ui::ui_size(24.0))
                     .h_full()
                     .flex_shrink_0()
                     .flex()
@@ -2027,7 +2033,7 @@ impl CobDeckApp {
                     .into_any_element()
             }
             None => div()
-                .w(px(24.0))
+                .w(crate::ui::ui_size(24.0))
                 .h_full()
                 .flex_shrink_0()
                 .flex()

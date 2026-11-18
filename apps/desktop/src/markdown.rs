@@ -260,7 +260,7 @@ fn heading(
         _ => (14.0, FontWeight::SEMIBOLD),
     };
     div()
-        .text_size(px(size))
+        .text_size(crate::ui::ui_size(size))
         .font_weight(weight)
         .text_color(rgba(theme.text))
         .when(level <= 2, |this| {

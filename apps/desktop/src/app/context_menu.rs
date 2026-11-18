@@ -9,12 +9,17 @@ use super::*;
 /// anchor inside the window and to size the panel itself.
 fn context_menu_size(target: &ContextMenuTarget, editor_count: usize) -> (f32, f32) {
     match target {
-        ContextMenuTarget::Files { remote, .. } => (210.0, if *remote { 424.0 } else { 360.0 }),
+        // The Files menu now grows past the panel cap (copy-path entries plus
+        // the explorer toggles), so clamp against the tallest it can be.
+        ContextMenuTarget::Files { .. } => (220.0, 420.0),
         ContextMenuTarget::EditorTabList => {
             let rows = editor_count as f32;
             (250.0, (rows * 28.0 + 16.0).clamp(60.0, 420.0))
         }
         ContextMenuTarget::EditorTab(_) => (210.0, 360.0),
+        ContextMenuTarget::Workspace { .. } => (198.0, 182.0),
+        ContextMenuTarget::WorkspaceArea => (198.0, 80.0),
+        ContextMenuTarget::Host(_) => (210.0, 200.0),
         _ => (198.0, 154.0),
     }
 }
@@ -166,12 +171,23 @@ impl CobDeckApp {
         };
         let mut items = Vec::new();
         match &menu.target {
-            ContextMenuTarget::Workspace(workspace_id) => {
-                let Some(workspace) = self.workspaces.get(workspace_id) else {
+            ContextMenuTarget::Workspace { host, id } => {
+                let show_terminals = match host {
+                    Some(host) if self.active_host_id().as_deref() != Some(host.as_str()) => self
+                        .hosts
+                        .get(host)
+                        .and_then(|slot| slot.state.workspaces.get(id))
+                        .map(|workspace| workspace.show_terminals),
+                    _ => self
+                        .workspaces
+                        .get(id)
+                        .map(|workspace| workspace.show_terminals),
+                };
+                let Some(show_terminals) = show_terminals else {
                     return div().into_any_element();
                 };
-                let show_terminals = workspace.show_terminals;
-                let id = workspace_id.clone();
+                let host_for_toggle = host.clone();
+                let id_for_toggle = id.clone();
                 let label = if show_terminals {
                     format!("✓ {}", self.tr("Show terminals", "显示终端"))
                 } else {
@@ -182,7 +198,118 @@ impl CobDeckApp {
                     label,
                     false,
                     move |this, _window, cx| {
-                        this.toggle_workspace_terminals(&id, cx);
+                        this.toggle_workspace_terminals_on(
+                            host_for_toggle.as_deref(),
+                            &id_for_toggle,
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+                items.push(
+                    div()
+                        .mx_2()
+                        .my_1()
+                        .h(px(1.0))
+                        .bg(rgba(self.theme.separator))
+                        .into_any_element(),
+                );
+                let host_for_close = host.clone();
+                let id_for_close = id.clone();
+                items.push(self.context_item(
+                    "ctx-workspace-close",
+                    self.tr("Close workspace…", "关闭工作区…"),
+                    true,
+                    move |this, _window, cx| {
+                        this.request_remove_workspace(host_for_close.clone(), &id_for_close, cx);
+                    },
+                    cx,
+                ));
+            }
+            ContextMenuTarget::WorkspaceArea => {
+                let active_host = self.active_host_id();
+                items.push(self.context_item(
+                    "ctx-workspace-new",
+                    self.tr("New workspace…", "新建工作区…"),
+                    false,
+                    move |this, window, cx| match &active_host {
+                        Some(host) => this.request_new_workspace_on_host(host, window, cx),
+                        None => this.open_workspace_modal(window, cx),
+                    },
+                    cx,
+                ));
+                items.push(self.context_item(
+                    "ctx-workspace-ssh",
+                    self.tr("SSH connection…", "SSH 连接…"),
+                    false,
+                    |this, _window, cx| {
+                        this.open_ssh_picker(cx);
+                    },
+                    cx,
+                ));
+            }
+            ContextMenuTarget::Host(host_id) => {
+                if self.identity_for(host_id).is_none() {
+                    return div().into_any_element();
+                }
+                let connected = self.host_is_connected(host_id);
+                let host_for_new = host_id.clone();
+                items.push(self.context_item(
+                    "ctx-host-new",
+                    self.tr("New workspace…", "新建工作区…"),
+                    false,
+                    move |this, window, cx| {
+                        this.request_new_workspace_on_host(&host_for_new, window, cx);
+                    },
+                    cx,
+                ));
+                let host_for_disconnect = host_id.clone();
+                items.push(self.context_item_enabled(
+                    "ctx-host-disconnect",
+                    self.tr("Disconnect", "断开连接"),
+                    true,
+                    connected,
+                    move |this, _window, cx| {
+                        this.request_host_action(
+                            PendingHostAction::Disconnect(host_for_disconnect.clone()),
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+                let host_for_close = host_id.clone();
+                items.push(self.context_item_enabled(
+                    "ctx-host-close-all",
+                    self.tr("Close all workspaces…", "关闭全部…"),
+                    true,
+                    connected,
+                    move |this, _window, cx| {
+                        this.request_host_action(
+                            PendingHostAction::CloseAll(host_for_close.clone()),
+                            cx,
+                        );
+                    },
+                    cx,
+                ));
+                items.push(
+                    div()
+                        .mx_2()
+                        .my_1()
+                        .h(px(1.0))
+                        .bg(rgba(self.theme.separator))
+                        .into_any_element(),
+                );
+                let host_for_popout = host_id.clone();
+                items.push(self.context_item_enabled(
+                    "ctx-host-pop-out",
+                    self.tr("Move to new window…", "移到新窗口…"),
+                    true,
+                    connected,
+                    move |this, _window, cx| {
+                        this.request_host_action(
+                            PendingHostAction::PopOut(host_for_popout.clone()),
+                            cx,
+                        );
                     },
                     cx,
                 ));
@@ -571,6 +698,39 @@ impl CobDeckApp {
                     cx,
                 ));
                 items.push(separator());
+                if target.is_some() {
+                    // The row menu copies the selection; the header/blank menu
+                    // copies the workspace root shown above the tree.
+                    items.push(self.context_item_enabled(
+                        "ctx-files-copy-path",
+                        self.tr("Copy path", "复制路径"),
+                        false,
+                        has_selection,
+                        move |this, _window, cx| {
+                            this.copy_selected_paths(false, cx);
+                        },
+                        cx,
+                    ));
+                    items.push(self.context_item_enabled(
+                        "ctx-files-copy-relative-path",
+                        self.tr("Copy relative path", "复制相对路径"),
+                        false,
+                        has_selection,
+                        move |this, _window, cx| {
+                            this.copy_selected_paths(true, cx);
+                        },
+                        cx,
+                    ));
+                } else {
+                    items.push(self.context_item(
+                        "ctx-files-copy-root-path",
+                        self.tr("Copy workspace path", "复制工作区路径"),
+                        false,
+                        |this, _window, cx| this.copy_workspace_path(cx),
+                        cx,
+                    ));
+                }
+                items.push(separator());
                 items.push(self.context_item(
                     "ctx-files-refresh",
                     self.tr("Refresh", "刷新"),
@@ -613,6 +773,20 @@ impl CobDeckApp {
                     false,
                     move |this, _window, cx| {
                         this.toggle_show_hidden(cx);
+                    },
+                    cx,
+                ));
+                let exclude_gitignore = self.settings.explorer.exclude_gitignore;
+                items.push(self.context_item(
+                    "ctx-files-exclude-gitignore",
+                    format!(
+                        "{}{}",
+                        if exclude_gitignore { "✓ " } else { "   " },
+                        self.tr("Exclude git-ignored files", "排除 Git 忽略的文件")
+                    ),
+                    false,
+                    move |this, _window, cx| {
+                        this.toggle_exclude_gitignore(cx);
                     },
                     cx,
                 ));

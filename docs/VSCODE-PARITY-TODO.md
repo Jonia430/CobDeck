@@ -87,7 +87,7 @@
   - `crates/cob-ssh/tests/remote_probe_e2e.rs` 全通过：空基线为 `Snapshot(None)`，临时改名的 `claude` 进程被 `Direct` 归属（pid 与名称正确），退出后徽标清除，临时文件由测试自己删除。
   - 新增 opt-in 的 `cobdeck::fs_service::remote_e2e`：在真实主机 `/tmp` 下建临时工作区，依次跑 create/write/read、Quick Open 名称搜索、`grep -n` 内容搜索、Replace All、上传、下载、复制、移动、递归删除，全部通过（本机与远端两边都清理）。命令与环境变量见 `CLAUDE.md` 的 Tests 段。
   - 验证中发现并修复一个真实缺陷：远程窗口的 **`Ctrl+P` 文件名搜索永远为空**——`FilesService::find_names` 的远程分支直接返回空表（注释也写着“只服务本地”），而命令面板不加 `?` 时只走这条路。现在远程复用 Matches 计划的 `find` 列表并返回按相关度排序的名字，回归由 `remote_e2e` 的 `find_names` 断言覆盖。
-  - **待测**：远程窗口的 GUI 冒烟（点 ⇄ SSH → 登录表单 → 远程窗口 → FILES 粘贴/上传、SEARCH 替换、编辑器保存）尚未做；本次只验证到 SSH/探测层与服务层。窗口自动化在本机受中文 IME 干扰（`scripts\ui.ps1 -Action type` 的 ASCII 会被候选字替换），且表单还需要真实点击与“Trust a new host key”复选框，建议人工跑一遍或先关 IME 再扩 `smoke.ps1`。
+  - **待测**：远程窗口的 GUI 冒烟（点工作区 `+` 菜单的 SSH 连接 → 登录表单 → 远程窗口 → FILES 粘贴/上传、SEARCH 替换、编辑器保存）尚未做；本次只验证到 SSH/探测层与服务层。窗口自动化在本机受中文 IME 干扰（`scripts\ui.ps1 -Action type` 的 ASCII 会被候选字替换），且表单还需要真实点击与“Trust a new host key”复选框，建议人工跑一遍或先关 IME 再扩 `smoke.ps1`。
 - 修复 Windows 本地 pane 的 Agent 归属与状态显示（用户报告“设置显示 claude 已安装，但 pane 不显示 Agent”）：
   - `cob-session` 的监听线程此前把 `scan` 的 `Ok(None)` 同时当作“shell 消失”和“没有 agent”，pane 打开约 2.25 秒内没有 agent 就停止轮询，之后启动的 `claude` 永远不会被发现。现在 `ScanOutcome::{ShellMissing, Agents}` 只允许 shell 真正消失时结束监听；新增 `watcher_keeps_polling_until_an_agent_starts_later`（shell 空转超过 3 个轮询周期后再启动 agent）。
   - `TerminalView` 只通知自身，根视图不会因 `SessionEvent::Meta` 重绘，侧栏 Agent 列表/徽标会停留在旧状态（Agent 退出后仍显示）。现在可见字段（agent / 状态 / 标题）变化时发出 `TerminalViewEvent::MetaChanged`，应用订阅后 `cx.notify()`；本地、恢复、远程三种 pane 共用同一订阅。

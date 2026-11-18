@@ -60,6 +60,7 @@ mod dock;
 mod editor;
 mod editor_model;
 mod files;
+mod hosts;
 mod image_info;
 mod image_model;
 mod keys;
@@ -89,6 +90,7 @@ use crate::runtime;
 use crate::storage;
 use crate::theme;
 use crate::ui::kit;
+use crate::ui::rem_scope::dialog as dialog_scope;
 use crate::ui::terminal_view::{TerminalStyle, TerminalView, TerminalViewEvent};
 use crate::ui::text_field::TextField;
 use crate::ui::tooltip::TextTooltip;
@@ -149,9 +151,6 @@ const EDITOR_LINE_HEIGHT: f32 = 18.0;
 const EDITOR_PADDING: f32 = 8.0;
 const EDITOR_GUTTER: f32 = 44.0;
 const EDITOR_CHAR_WIDTH: f32 = 7.2;
-/// `text_xs()` size used by the editor and diff. Metrics are measured once per
-/// resolved code family rather than derived from the bundled font's advance.
-const EDITOR_FONT_SIZE: f32 = 12.0;
 
 // Row heights of the virtualised dock lists. A painted row and the empty
 // placeholder a `uniform_list` uses for an out-of-range index must share one
@@ -164,6 +163,11 @@ const LIST_ROW_HEIGHT: f32 = kit::ROW_HEIGHT;
 struct PaneRuntime {
     session: Arc<SessionHandle>,
     view: Entity<TerminalView>,
+    /// The root shell's subscription to this view. It is held rather than
+    /// detached because "move host to a new window" hands the pane to another
+    /// `CobDeckApp`: the old root must drop its subscription before the new
+    /// root subscribes, or the moved pane would notify a dead window.
+    subscription: Option<gpui::Subscription>,
     title: String,
     kind: SessionKind,
     cwd: Option<PathBuf>,
@@ -246,6 +250,7 @@ pub(super) enum KeyboardOwner {
     InlineFileEdit,
     FileDialog,
     WorkspaceCloseConfirm,
+    HostActionConfirm,
     DiscardConfirm,
     SettingsResetConfirm,
     MoveConflictConfirm,
@@ -289,6 +294,7 @@ impl KeyboardOwner {
             | WorkspaceInput
             | FileDialog
             | WorkspaceCloseConfirm
+            | HostActionConfirm
             | DiscardConfirm
             | SettingsResetConfirm
             | MoveConflictConfirm
@@ -324,6 +330,7 @@ pub(super) struct ModalSurfaces {
     pub discard: bool,
     pub move_conflict: bool,
     pub workspace_close: bool,
+    pub host_action: bool,
     pub new_tab_input: bool,
     pub ssh_delete: bool,
     pub ssh_picker: bool,
@@ -369,6 +376,8 @@ impl ModalSurfaces {
             MoveConflictConfirm
         } else if self.workspace_close {
             WorkspaceCloseConfirm
+        } else if self.host_action {
+            HostActionConfirm
         } else if self.new_tab_input {
             NewTabInput
         } else if self.ssh_delete {
@@ -851,6 +860,7 @@ enum SettingsDropdown {
 enum SettingsToggle {
     WindowMaterial,
     FrostedPanes,
+    MultiHostWindow,
 }
 
 /// Restore-default actions that ask for confirmation first.
@@ -1000,6 +1010,171 @@ pub(super) struct RemoteWindow {
     pub(super) config: SshConfig,
 }
 
+impl RemoteWindow {
+    pub(super) fn identity(&self) -> HostIdentity {
+        HostIdentity::new(&self.user, &self.host, self.port)
+    }
+}
+
+/// Stable identity of one SSH host inside a (possibly multi-host) window.
+///
+/// The registry key always includes the port: `me@10.0.0.1:22` and
+/// `me@10.0.0.1:2222` are different machines. Two hosts with the same address
+/// and different users are different hosts too, because credentials and the
+/// login shell differ.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct HostIdentity {
+    pub(super) user: String,
+    pub(super) host: String,
+    pub(super) port: u16,
+}
+
+impl HostIdentity {
+    pub(super) fn new(user: impl Into<String>, host: impl Into<String>, port: u16) -> Self {
+        Self {
+            user: user.into(),
+            host: host.into(),
+            port,
+        }
+    }
+
+    pub(super) fn id(&self) -> String {
+        format!("{}@{}:{}", self.user, self.host, self.port)
+    }
+
+    /// `user@host:port`, used in tooltips and confirmations.
+    pub(super) fn label(&self) -> String {
+        format!("{}@{}", self.user, self.host)
+    }
+
+    /// The address the host row paints: `10.0.0.24`, or `10.0.0.24:2222`
+    /// when the port is not the default.
+    pub(super) fn address(&self) -> String {
+        if self.port == 22 {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    pub(super) fn ref_json(&self) -> HostRef {
+        HostRef {
+            user: self.user.clone(),
+            host: self.host.clone(),
+            port: self.port,
+        }
+    }
+}
+
+/// One host in `last-session.json`. Serialized without the registry key so a
+/// reader can rebuild the identity from its parts.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct HostRef {
+    pub user: String,
+    pub host: String,
+    pub port: u16,
+}
+
+impl HostRef {
+    pub(super) fn identity(&self) -> HostIdentity {
+        HostIdentity::new(&self.user, &self.host, self.port)
+    }
+}
+
+/// Connection lifecycle of one host in a remote window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HostConnection {
+    Connected,
+    Disconnected,
+    Connecting,
+    Failed,
+}
+
+impl HostConnection {
+    pub(super) fn is_connected(self) -> bool {
+        matches!(self, Self::Connected)
+    }
+}
+
+/// Everything a window remembers for one host that is not the active host.
+///
+/// The active host's copies live in the flat `CobDeckApp` fields, exactly as
+/// they did in a single-host window. Switching hosts takes this whole struct
+/// out and installs the next host's, so every existing code path keeps reading
+/// `self.workspaces`, `self.spaces`, `self.state_path`, … unchanged.
+struct HostState {
+    /// Connection material. `None` while the host is disconnected: the control
+    /// channel is dropped, but the workspaces and layouts stay in memory.
+    remote: Option<RemoteWindow>,
+    state_path: PathBuf,
+    workspaces: WorkspaceSet,
+    workspaces_baseline: WorkspaceSet,
+    stored_layouts: LayoutStore,
+    layouts_flushed: LayoutStore,
+    spaces: HashMap<String, SpaceRuntime>,
+    workspace_states: WorkspaceStateStore,
+    workspace_states_saved: WorkspaceStateStore,
+    workspace_state_path: PathBuf,
+    command_history: Arc<CommandHistoryStore>,
+    remote_history_imported: bool,
+    remote_agents: Vec<AgentView>,
+    remote_agents_root: Option<String>,
+    remote_agents_signature: u64,
+}
+
+/// A host in the window's registry while another host is active.
+pub(crate) struct HostSlot {
+    identity: HostIdentity,
+    connection: HostConnection,
+    /// Last connection failure, shown in the row's tooltip until a retry.
+    error: Option<String>,
+    /// Whether this window ever had live panes for the host. A never-connected
+    /// row shows only `offline · N workspaces`; a host that disconnected after
+    /// being used keeps its greyed-out workspace rows.
+    ever_connected: bool,
+    state: HostState,
+}
+
+/// What the sidebar asked to happen once a host finishes connecting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HostRequest {
+    /// Only reconnect/activate; the connection opens the host's workspace.
+    Activate,
+    /// Open the remote folder picker on the connected host.
+    NewWorkspace,
+    /// Activate this workspace after the connection lands.
+    OpenWorkspace(String),
+}
+
+/// A per-workspace action whose target host is not necessarily the active one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingWorkspaceClose {
+    /// `None` for a local window; the active host's id otherwise.
+    host: Option<String>,
+    id: String,
+}
+
+/// A host menu action that must be confirmed first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingHostAction {
+    Disconnect(String),
+    CloseAll(String),
+    PopOut(String),
+}
+
+/// One host row of the workspace tree, with its workspaces aggregated.
+struct HostSummary {
+    identity: HostIdentity,
+    connection: HostConnection,
+    active: bool,
+    collapsed: bool,
+    ever_connected: bool,
+    attention: usize,
+    /// Aggregate colour: Danger > Warn > Muted, exactly like a workspace row.
+    tone: theme::Tone,
+    workspaces: Vec<WorkspaceSummary>,
+}
+
 /// State of the remote folder picker shown by the add-workspace dialog.
 #[derive(Default)]
 struct RemotePickerState {
@@ -1023,6 +1198,11 @@ pub(crate) enum LastSession {
         user: String,
         host: String,
         port: u16,
+        /// Every host this window had, including the active one. Written by
+        /// multi-host windows only; a v1 file omits it and restores the single
+        /// host in `user`/`host`/`port`.
+        #[serde(default)]
+        hosts: Vec<HostRef>,
     },
 }
 
@@ -1033,6 +1213,9 @@ struct StartupRemote {
     user: String,
     host: String,
     port: u16,
+    /// The other hosts the saved window had. They are registered as
+    /// disconnected rows and connect only when the user picks them.
+    hosts: Vec<HostIdentity>,
 }
 
 #[derive(Clone, Debug)]
@@ -1049,8 +1232,17 @@ struct RenameState {
 #[derive(Clone, Debug)]
 enum ContextMenuTarget {
     Tab(String),
-    /// Right click on a workspace header in the sidebar.
-    Workspace(String),
+    /// Right click on a workspace row. `host` is `None` in a local window and
+    /// `Some` when the row belongs to a host in a multi-host window.
+    Workspace {
+        host: Option<String>,
+        id: String,
+    },
+    /// Right click on the empty part of the workspace list (or its header
+    /// `+`): new workspace / SSH entry.
+    WorkspaceArea,
+    /// Right click on a host row.
+    Host(String),
     /// Right click on an editor tab. The path identifies the tab because its
     /// index shifts when other tabs close.
     EditorTab(String),
@@ -1102,6 +1294,18 @@ struct PendingMoveConflict {
     remote: bool,
 }
 
+/// One navigable row of the workspace tree. The order must match what the
+/// sidebar paints, because `kit::RowNav` indexes this list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SidebarRow {
+    Host(String),
+    Workspace {
+        /// `None` in a local window.
+        host: Option<String>,
+        id: String,
+    },
+}
+
 struct SidebarSession {
     workspace_id: String,
     tab_id: String,
@@ -1127,15 +1331,10 @@ struct WorkspaceSummary {
     id: String,
     /// Waiting + blocked + error sessions. Only these raise a capsule.
     attention: usize,
-    waiting: usize,
-    blocked: usize,
     total: usize,
     /// Aggregate colour: Danger > Warn > Accent (working) > Info (thinking)
     /// > Muted. Selection is a row background, never this colour.
     tone: theme::Tone,
-    /// False when the workspace exists only in `layouts.json`: it has no live
-    /// session state in this window, so the row must not pretend to know it.
-    known: bool,
 }
 
 /// Per-status counters used to aggregate a workspace row. Kept separate from
@@ -1746,9 +1945,38 @@ pub struct CobDeckApp {
     /// connection updates that profile in place (and moves it if the host,
     /// user or port changed) instead of creating a duplicate.
     editing_saved_ssh: Option<String>,
-    /// `Some` when this window is bound to one SSH host. All panes in the
-    /// window are remote and the workspace roots are POSIX paths.
+    /// `Some` when the window's *active* host has a live control channel. All
+    /// panes in the window are remote and the workspace roots are POSIX paths.
     remote: Option<RemoteWindow>,
+    /// Identity of the active host. Unlike `remote` this survives a
+    /// disconnect, so a remote window whose host is offline still behaves as a
+    /// remote window (no local shells, remote file/cwd rules) until it is
+    /// closed.
+    active_host: Option<HostIdentity>,
+    /// Whether this window was opened as a remote (SSH) window. Derived from
+    /// the constructor, not from the live connection: a remote window with
+    /// every host offline must not fall back to local-shell behaviour.
+    remote_window: bool,
+    /// Lifecycle of the active host. `remote.is_some()` means `Connected`;
+    /// the other states (disconnected, connecting, failed) keep their entry.
+    active_connection: HostConnection,
+    active_connection_error: Option<String>,
+    /// Other hosts of this remote window, keyed by [`HostIdentity::id`]. The
+    /// active host is never in this map; its state lives in the flat fields.
+    hosts: HashMap<String, HostSlot>,
+    /// Display order of every host in the window, active included. Stable for
+    /// the window's lifetime so a switch does not reshuffle the sidebar.
+    host_order: Vec<String>,
+    /// Hosts folded in the sidebar. Session-only, like a file tree.
+    collapsed_hosts: HashSet<String>,
+    /// A host action waiting for the shared confirmation dialog.
+    pending_host_action: Option<PendingHostAction>,
+    /// What to do once a host finishes connecting from a sidebar action.
+    pending_host_request: Option<(String, HostRequest)>,
+    /// Root state directory (settings, recents, `history/`). Remote workspace
+    /// state lives under a per-host subtree; this field lets a host be loaded
+    /// lazily when it joins the window.
+    global_state_path: PathBuf,
     /// Startup-only: the local window is a loading screen while this remote
     /// host is reconnected and its last workspace restored.
     startup_remote: Option<StartupRemote>,
@@ -1816,7 +2044,7 @@ pub struct CobDeckApp {
     known_hosts_fallback: PathBuf,
     workspace_input: Option<Entity<TextField>>,
     workspace_error: Option<String>,
-    pending_workspace_close: Option<String>,
+    pending_workspace_close: Option<PendingWorkspaceClose>,
     /// A tab/pane close waiting because one of its terminals still has work.
     pending_terminal_close: Option<PendingTerminalClose>,
     /// A discard click waiting for confirmation in the modal.
@@ -1825,6 +2053,9 @@ pub struct CobDeckApp {
     fs: Option<LocalFs>,
     files_watcher: Option<RecommendedWatcher>,
     files_focus: gpui::FocusHandle,
+    /// Focus target and keyboard cursor of the sidebar's workspace tree.
+    workspace_focus: gpui::FocusHandle,
+    workspace_nav: kit::RowNav,
     /// Focus target of the GIT / SEARCH / SSH-picker lists, so the shared
     /// `kit::Row` key semantics can drive selection without per-row focus.
     git_focus: gpui::FocusHandle,
@@ -2137,38 +2368,86 @@ fn frame_p95(samples: &VecDeque<Duration>) -> Duration {
 }
 
 impl CobDeckApp {
+    /// Interface scale relative to [`cob_config::DEFAULT_UI_FONT_SIZE`]. Every
+    /// relative UI size is rem-based, so setting the window's rem base to
+    /// `16 * ui_scale()` makes `text_sm` (0.875 rem) equal `ui_font_size` and
+    /// scales the chrome, lists, editor and diff together. The terminal keeps
+    /// its own `font_size`, which is pushed through `TerminalStyle`.
+    pub(super) fn ui_scale(&self) -> f32 {
+        (self.settings.ui_font_size / cob_config::DEFAULT_UI_FONT_SIZE).clamp(
+            cob_config::MIN_UI_FONT_SIZE / cob_config::DEFAULT_UI_FONT_SIZE,
+            cob_config::MAX_UI_FONT_SIZE / cob_config::DEFAULT_UI_FONT_SIZE,
+        )
+    }
+
+    /// A fixed UI size written for the default rem base, scaled with the
+    /// interface font. Used where a `Pixels` value is needed (hit testing,
+    /// virtual-list geometry) rather than a cascading text style.
+    pub(super) fn ui_px(&self, base: f32) -> Pixels {
+        px(base * self.ui_scale())
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build(window, cx, None, None, None)
+        Self::build(window, cx, None, None, None, Vec::new(), None)
     }
 
     /// Startup root view: the window is local until the saved SSH host is
-    /// reconnected, then it is replaced by the remote window.
+    /// reconnected, then it is replaced by the remote window. `hosts` carries
+    /// the rest of the saved window's hosts, which come back as disconnected
+    /// rows instead of extra reconnects.
     pub(crate) fn new_restoring_remote(
         window: &mut Window,
         cx: &mut Context<Self>,
         user: String,
         host: String,
         port: u16,
+        hosts: Vec<HostRef>,
     ) -> Self {
+        let active = HostIdentity::new(&user, &host, port);
+        let hosts = hosts
+            .into_iter()
+            .map(|host| host.identity())
+            .filter(|identity| *identity != active)
+            .collect();
         Self::build(
             window,
             cx,
             None,
             None,
-            Some(StartupRemote { user, host, port }),
+            Some(StartupRemote {
+                user,
+                host,
+                port,
+                hosts,
+            }),
+            Vec::new(),
+            None,
         )
     }
 
     /// Root view of a remote window. The connection is already authenticated;
     /// `install_pending_remote_session` puts its shell into the first tab of
     /// the host's last workspace, or into `~` when the host has none yet.
+    /// `hosts` registers the window's other saved hosts as disconnected rows.
     pub(super) fn new_remote(
         window: &mut Window,
         cx: &mut Context<Self>,
         remote: RemoteWindow,
         session: SshSession,
+        hosts: Vec<HostIdentity>,
     ) -> Self {
-        Self::build(window, cx, Some(remote), Some(session), None)
+        Self::build(window, cx, Some(remote), Some(session), None, hosts, None)
+    }
+
+    /// Root view of a window that takes over a whole host from another
+    /// window ("move host to a new window"). Every `SpaceRuntime` in the slot
+    /// is live: the sessions, views and editor buffers move, not reconnects.
+    pub(super) fn new_handover(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        slot: HostSlot,
+    ) -> Self {
+        Self::build(window, cx, None, None, None, Vec::new(), Some(slot))
     }
 
     /// Aggregate every workspace's sessions for the sidebar's workspace rows.
@@ -2178,81 +2457,27 @@ impl CobDeckApp {
     /// exists in `layouts.json` is reported with `known: false`: its stored
     /// pane count is all we can say, and the row must not invent a status.
     fn workspace_summaries(&self) -> Vec<WorkspaceSummary> {
-        self.workspaces
-            .workspaces()
-            .iter()
-            .map(|workspace| {
-                let is_active = self.workspaces.active_id() == Some(workspace.id.as_str());
-                let (layout, panes) = if is_active {
-                    (&self.layout, Some(&self.panes))
-                } else if let Some(space) = self.spaces.get(&workspace.id) {
-                    (&space.layout, Some(&space.panes))
-                } else if let Some(stored) = self.stored_layouts.spaces.get(&workspace.id) {
-                    // No live handle: count the panes the layout remembers.
-                    let total = stored
-                        .layout
-                        .tabs
-                        .iter()
-                        .flat_map(|tab| tab.leaves())
-                        .filter(|pane_id| stored.panes.contains_key(*pane_id))
-                        .count();
-                    return WorkspaceSummary {
-                        id: workspace.id.clone(),
-                        attention: 0,
-                        waiting: 0,
-                        blocked: 0,
-                        total,
-                        tone: theme::Tone::Muted,
-                        known: false,
-                    };
-                } else {
-                    return WorkspaceSummary {
-                        id: workspace.id.clone(),
-                        attention: 0,
-                        waiting: 0,
-                        blocked: 0,
-                        total: 0,
-                        tone: theme::Tone::Muted,
-                        known: false,
-                    };
-                };
-
-                let mut tally = StatusTally::default();
-                for tab in &layout.tabs {
-                    for pane_id in tab.leaves() {
-                        let Some(pane) = panes.and_then(|panes| panes.get(pane_id)) else {
-                            continue;
-                        };
-                        let meta = pane.session.meta();
-                        if sidebar_session_visible(workspace.show_terminals, meta.agent.is_some()) {
-                            tally.add(meta.status);
-                        } else {
-                            // Hidden terminal panes are still sessions of the
-                            // workspace, so they count in the total; they just
-                            // cannot raise an attention capsule.
-                            tally.total += 1;
-                        }
-                    }
-                }
-                WorkspaceSummary {
-                    id: workspace.id.clone(),
-                    attention: tally.attention(),
-                    waiting: tally.waiting,
-                    blocked: tally.blocked,
-                    total: tally.total,
-                    tone: tally.tone(),
-                    known: true,
-                }
-            })
-            .collect()
+        hosts::summaries_for(
+            &self.workspaces,
+            self.workspaces.active_id(),
+            Some((&self.layout, &self.panes)),
+            &self.spaces,
+            &self.stored_layouts,
+        )
     }
 
-    /// `· user@host[:port]` for a remote window, `None` locally. A window is
-    /// bound to one host, so this is window identity, not pane identity.
+    /// `· user@host[:port]` for the active host of a remote window, `None`
+    /// locally. Host identity is the window's, not a pane's; a multi-host
+    /// window shows the host it is currently displaying.
     pub(super) fn window_host_label(&self) -> Option<String> {
         self.remote
             .as_ref()
             .map(|remote| format!("· {}", remote.config.label()))
+            .or_else(|| {
+                self.active_host
+                    .as_ref()
+                    .map(|host| format!("· {}@{}:{}", host.user, host.host, host.port))
+            })
     }
 
     fn build(
@@ -2261,47 +2486,71 @@ impl CobDeckApp {
         remote: Option<RemoteWindow>,
         session: Option<SshSession>,
         startup_remote: Option<StartupRemote>,
+        startup_hosts: Vec<HostIdentity>,
+        handover: Option<HostSlot>,
     ) -> Self {
         // Settings, recents and saved sessions stay global. Only workspace and
         // layout state is scoped to the remote connection.
         let global_state_path = app_state_path();
-        let state_path = match &remote {
-            Some(remote) => storage::remote_state_path(
+        let active_identity = remote
+            .as_ref()
+            .map(RemoteWindow::identity)
+            .or_else(|| handover.as_ref().map(|slot| slot.identity.clone()));
+        let state_path = match (&remote, &handover) {
+            (Some(remote), _) => storage::remote_state_path(
                 &global_state_path,
                 &remote.config.user,
                 &remote.config.host,
                 remote.config.port,
             ),
-            None => global_state_path.clone(),
+            (None, Some(slot)) => slot.state.state_path.clone(),
+            (None, None) => global_state_path.clone(),
         };
         let fallback_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let workspaces = match &remote {
-            // A remote window starts with no open folder: the folder picker
-            // fills it, seeded by the last workspace for this host or `pwd`.
-            Some(_) => WorkspaceSet::load_remote(&state_path).unwrap_or_default(),
-            None => WorkspaceSet::load_or_default(&state_path, fallback_root),
+        let is_remote_window = active_identity.is_some();
+        let workspaces = if let Some(slot) = &handover {
+            slot.state.workspaces.clone()
+        } else {
+            match &remote {
+                // A remote window starts with no open folder: the folder picker
+                // fills it, seeded by the last workspace for this host or `pwd`.
+                Some(_) => WorkspaceSet::load_remote(&state_path).unwrap_or_default(),
+                None => WorkspaceSet::load_or_default(&state_path, fallback_root),
+            }
         };
         let connections = Connections::load(&global_state_path);
-        let stored_layouts = load_layout_store(&state_path);
-        let workspace_state_path = storage::workspace_state(&state_path);
-        let workspace_states = load_workspace_states(&workspace_state_path);
+        let stored_layouts = handover
+            .as_ref()
+            .map(|slot| slot.state.stored_layouts.clone())
+            .unwrap_or_else(|| load_layout_store(&state_path));
+        let workspace_state_path = handover
+            .as_ref()
+            .map(|slot| slot.state.workspace_state_path.clone())
+            .unwrap_or_else(|| storage::workspace_state(&state_path));
+        let workspace_states = handover
+            .as_ref()
+            .map(|slot| slot.state.workspace_states.clone())
+            .unwrap_or_else(|| load_workspace_states(&workspace_state_path));
         let settings_path = cob_config::settings_path(&global_state_path);
         let known_hosts_fallback = storage::known_hosts(&global_state_path);
         // Shell history is scoped to what it belongs to: one list for this
         // machine and one per SSH host. Both live in the app's own state
         // directory (`history/`), never in the shell's own configuration.
         storage::migrate_command_history(&global_state_path);
-        let history_path = match &remote {
-            Some(remote) => storage::history_file(
+        let history_path = match &active_identity {
+            Some(identity) => storage::history_file(
                 &global_state_path,
-                &remote.config.user,
-                &remote.config.host,
-                remote.config.port,
+                &identity.user,
+                &identity.host,
+                identity.port,
             ),
             None => storage::local_history_file(&global_state_path),
         };
-        let command_history = CommandHistoryStore::load(history_path);
-        if remote.is_none() {
+        let command_history = match &handover {
+            Some(slot) => Arc::clone(&slot.state.command_history),
+            None => CommandHistoryStore::load(history_path),
+        };
+        if !is_remote_window {
             // Tab is useful from the first prompt: seed it with the commands
             // the user already typed in PowerShell, not just this session's.
             crate::command_history::seed_local_history(&command_history, &global_state_path);
@@ -2341,6 +2590,7 @@ impl CobDeckApp {
             generation: 0,
         };
         let files_focus = cx.focus_handle();
+        let workspace_focus = cx.focus_handle();
         let git_focus = cx.focus_handle();
         let search_focus = cx.focus_handle();
         let ssh_picker_focus = cx.focus_handle();
@@ -2394,6 +2644,11 @@ impl CobDeckApp {
                 crate::gpu::name().unwrap_or("WARP")
             );
         }
+        let active_connection = if remote.is_some() {
+            HostConnection::Connected
+        } else {
+            HostConnection::Disconnected
+        };
         let mut app = Self {
             layout: Layout::new(),
             panes: HashMap::new(),
@@ -2406,6 +2661,16 @@ impl CobDeckApp {
             pending_ssh_delete: None,
             editing_saved_ssh: None,
             remote,
+            active_host: active_identity.clone(),
+            remote_window: active_identity.is_some(),
+            active_connection,
+            active_connection_error: None,
+            hosts: HashMap::new(),
+            host_order: Vec::new(),
+            collapsed_hosts: HashSet::new(),
+            pending_host_action: None,
+            pending_host_request: None,
+            global_state_path: global_state_path.clone(),
             startup_remote,
             startup_generation: 0,
             startup_started: false,
@@ -2449,6 +2714,8 @@ impl CobDeckApp {
             fs: None,
             files_watcher: None,
             files_focus,
+            workspace_focus,
+            workspace_nav: kit::RowNav::new(),
             git_focus,
             search_focus,
             ssh_picker_focus,
@@ -2623,6 +2890,11 @@ impl CobDeckApp {
             last_window_size_check: Instant::now() - Duration::from_secs(1),
             last_window_active: true,
         };
+        // The active host is part of the display order even though its state
+        // lives in the flat fields, so a host switch does not move rows.
+        if let Some(identity) = &app.active_host {
+            app.host_order.push(identity.id());
+        }
         let font_search = app.font_search.clone();
         cx.observe(&font_search, |this, field, cx| {
             let query = field.read(cx).value().to_string();
@@ -2638,7 +2910,12 @@ impl CobDeckApp {
                 None => warning.message,
             });
         }
-        if app.is_remote() {
+        if let Some(slot) = handover {
+            app.install_handover(slot, window, cx);
+        } else if app.is_remote() {
+            // Other saved hosts come back as disconnected rows; only the
+            // active host reconnects at startup.
+            app.register_startup_hosts(startup_hosts);
             // A host key that could not be persisted is reported even while
             // the folder picker is open; the session itself is usable. Keep a
             // connection-store warning when the host itself has none.
@@ -3052,7 +3329,10 @@ impl Drop for CobDeckApp {
         // Hot exit: keep dirty buffers in `backups/` for the next launch.
         if self.settings.editor.hot_exit {
             self.write_hot_exit_backups();
+            self.write_stashed_host_backups();
         }
+        // Background hosts have no debounce timer; land their snapshots now.
+        self.flush_stashed_hosts();
         // Delta write: another local window may have flushed its own
         // workspaces to the shared file in the meantime.
         self.capture_active_editor_state();
@@ -3203,6 +3483,10 @@ impl EntityInputHandler for CobDeckApp {
 
 impl Render for CobDeckApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The interface font size is a window-wide rem scale: every relative
+        // text size in the app follows it, while the terminal keeps its own
+        // style font. Set it before anything is measured this frame.
+        window.set_rem_size(px(cob_config::UI_REM_BASE * self.ui_scale()));
         let frame_started = Instant::now();
         let cpu_started = frame_stats_enabled()
             .then(crate::perf::thread_cpu_time)
@@ -3213,7 +3497,16 @@ impl Render for CobDeckApp {
         // The platform call runs only when the text changes.
         let os_title = match &self.remote {
             Some(remote) => format!("{} — {}", cob_brand::NAME, remote.config.label()),
-            None => cob_brand::NAME.to_string(),
+            None => match &self.active_host {
+                Some(host) => format!(
+                    "{} — {}@{}:{}",
+                    cob_brand::NAME,
+                    host.user,
+                    host.host,
+                    host.port
+                ),
+                None => cob_brand::NAME.to_string(),
+            },
         };
         if self.os_title.as_deref() != Some(os_title.as_str()) {
             window.set_window_title(&os_title);
@@ -3361,6 +3654,10 @@ impl Render for CobDeckApp {
             .pending_workspace_close
             .is_some()
             .then(|| self.close_workspace_modal(cx));
+        let host_action_modal = self
+            .pending_host_action
+            .is_some()
+            .then(|| self.host_action_modal(cx));
         let terminal_close_modal = self
             .pending_terminal_close
             .is_some()
@@ -3505,26 +3802,31 @@ impl Render for CobDeckApp {
                     .child(dock),
             )
             .children(editor_overlay)
-            .children(ssh_modal)
-            .children(ssh_picker_modal)
-            .children(ssh_delete_modal)
-            .children(rename_modal)
-            .children(workspace_modal)
-            .children(new_tab_modal)
-            .children(close_workspace_modal)
-            .children(terminal_close_modal)
-            .children(discard_modal)
-            .children(move_conflict_modal)
-            .children(file_dialog_modal)
-            .children(hunk_modal)
-            .children(settings_modal)
-            .children(reset_settings_modal)
-            .children(explain_modal)
-            .children(custom_agent_modal)
-            .children(palette_modal)
-            .children(context_menu)
-            .children(startup_overlay)
-            .children(app_close_modal);
+            // Dialogs and popups keep the reference interface size: their
+            // cards have fixed pixel geometry, and the Settings dialog must
+            // not reflow while the user is changing that very size. Only the
+            // shell (sidebar, tabs, dock, editor, terminal) scales.
+            .children(ssh_modal.map(dialog_scope))
+            .children(ssh_picker_modal.map(dialog_scope))
+            .children(ssh_delete_modal.map(dialog_scope))
+            .children(rename_modal.map(dialog_scope))
+            .children(workspace_modal.map(dialog_scope))
+            .children(new_tab_modal.map(dialog_scope))
+            .children(close_workspace_modal.map(dialog_scope))
+            .children(host_action_modal.map(dialog_scope))
+            .children(terminal_close_modal.map(dialog_scope))
+            .children(discard_modal.map(dialog_scope))
+            .children(move_conflict_modal.map(dialog_scope))
+            .children(file_dialog_modal.map(dialog_scope))
+            .children(hunk_modal.map(dialog_scope))
+            .children(settings_modal.map(dialog_scope))
+            .children(reset_settings_modal.map(dialog_scope))
+            .children(explain_modal.map(dialog_scope))
+            .children(custom_agent_modal.map(dialog_scope))
+            .children(palette_modal.map(dialog_scope))
+            .children(context_menu.map(dialog_scope))
+            .children(startup_overlay.map(dialog_scope))
+            .children(app_close_modal.map(dialog_scope));
         if self.record_frame_time(frame_started, cpu_started, frame_started.elapsed()) {
             // Motion was degraded; repaint once so the frame without
             // transitions is what the user sees next.
@@ -4012,10 +4314,17 @@ fn line_column_offset(text: &str, line: usize, column: usize) -> usize {
 }
 
 /// Map a point in editor-body coordinates (scroll offset already applied) to a
-/// zero-based line and character column.
-fn editor_line_column(x: f32, y: f32, char_width: f32, line_height: f32) -> (usize, usize) {
+/// zero-based line and character column. `gutter` is the painted gutter width
+/// after the interface scale, so hit testing stays aligned with the rows.
+fn editor_line_column(
+    x: f32,
+    y: f32,
+    char_width: f32,
+    line_height: f32,
+    gutter: f32,
+) -> (usize, usize) {
     let line = ((y - EDITOR_PADDING).max(0.0) / line_height).floor() as usize;
-    let text_x = (x - EDITOR_PADDING - EDITOR_GUTTER).max(0.0);
+    let text_x = (x - EDITOR_PADDING - gutter).max(0.0);
     let column = (text_x / char_width).round() as usize;
     (line, column)
 }
@@ -4423,9 +4732,30 @@ mod tests {
             user: "root".into(),
             host: "example.com".into(),
             port: 2222,
+            hosts: vec![HostRef {
+                user: "root".into(),
+                host: "example.com".into(),
+                port: 2222,
+            }],
         };
         save_last_session(&state_path, &remote);
         assert_eq!(load_last_session(&state_path), Some(remote));
+
+        // A v1 file has no `hosts` list; it still restores its single host.
+        std::fs::write(
+            state_path.with_file_name("last-session.json"),
+            br#"{"kind":"remote","user":"root","host":"example.com","port":22}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_last_session(&state_path),
+            Some(LastSession::Remote {
+                user: "root".into(),
+                host: "example.com".into(),
+                port: 22,
+                hosts: Vec::new(),
+            })
+        );
 
         std::fs::write(state_path.with_file_name("last-session.json"), b"{not json").unwrap();
         assert_eq!(load_last_session(&state_path), None);
@@ -4675,6 +5005,7 @@ mod tests {
                 EDITOR_PADDING,
                 EDITOR_CHAR_WIDTH,
                 EDITOR_LINE_HEIGHT,
+                EDITOR_GUTTER,
             ),
             (0, 0)
         );
@@ -4685,12 +5016,19 @@ mod tests {
                 EDITOR_PADDING + EDITOR_LINE_HEIGHT * 2.4,
                 EDITOR_CHAR_WIDTH,
                 EDITOR_LINE_HEIGHT,
+                EDITOR_GUTTER,
             ),
             (2, 3)
         );
         // Clicks in the gutter or above the text clamp to column zero.
         assert_eq!(
-            editor_line_column(2.0, 1.0, EDITOR_CHAR_WIDTH, EDITOR_LINE_HEIGHT),
+            editor_line_column(
+                2.0,
+                1.0,
+                EDITOR_CHAR_WIDTH,
+                EDITOR_LINE_HEIGHT,
+                EDITOR_GUTTER,
+            ),
             (0, 0)
         );
     }
@@ -4703,6 +5041,7 @@ mod tests {
             EDITOR_PADDING + EDITOR_LINE_HEIGHT * 500.0,
             EDITOR_CHAR_WIDTH,
             EDITOR_LINE_HEIGHT,
+            EDITOR_GUTTER,
         );
         assert_eq!(line_column_offset(text, line, column), text.len());
     }

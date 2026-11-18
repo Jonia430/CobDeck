@@ -6,9 +6,10 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use cob_session::{SessionEvent, SessionHandle};
+use cob_session::{ProcessActivity, SessionEvent, SessionHandle};
 use cob_term::{
-    Frame, Key, Modifiers, MouseKind, Palette, SearchMatch, encode_key, encode_mouse, encode_paste,
+    Frame, Key, Modes, Modifiers, MouseKind, Palette, SearchMatch, encode_key, encode_mouse,
+    encode_paste,
 };
 use gpui::prelude::*;
 use gpui::{
@@ -559,6 +560,14 @@ impl TerminalView {
         if agent_owns_screen(&self.session.meta()) {
             return Some("the agent UI is on screen");
         }
+        // A normal-screen interactive program such as `npx`, `npm init`, a
+        // REPL, or an installer prompt still owns the terminal even though it
+        // has no alternate screen or mouse mode. Its descendants run below the
+        // shell, so process activity is the terminal-neutral signal that the
+        // shell's line editor is not the input owner.
+        if child_process_owns_terminal(self.session.process_activity()) {
+            return Some("a child process is using the terminal");
+        }
         None
     }
 
@@ -580,6 +589,11 @@ impl TerminalView {
         if self.input.active {
             return;
         }
+        // The first key of a line is the point where an interactive program
+        // can appear before the background watcher's next poll. Refresh once
+        // here so suggestions do not briefly mistake that program for the
+        // shell; later keys use the watcher's cached snapshot.
+        self.session.refresh_process_activity();
         let idle = self.last_frame_at.elapsed() >= std::time::Duration::from_millis(40);
         let frame = if idle { self.frame.as_ref() } else { None };
         let anchor = frame
@@ -675,6 +689,10 @@ impl TerminalView {
         if self.completion.is_some() {
             return false;
         }
+        // Tab is infrequent and must never be stolen from an interactive
+        // program during the watcher's polling gap. Local sessions take a fresh
+        // process snapshot here; stream sessions reuse the newest remote probe.
+        self.session.refresh_process_activity();
         if let Some(reason) = self.shell_input_blocker() {
             let meta = self.session.meta();
             self.log_completion_failure(format!(
@@ -1676,39 +1694,37 @@ impl TerminalView {
             .as_ref()
             .map(|frame| frame.modes)
             .unwrap_or_default();
-        if modes.mouse_reporting() {
-            if let Some((row, col)) = self.cell_at(event.position, window) {
-                let button = match event.delta {
-                    ScrollDelta::Lines(delta) if delta.y > 0.0 => {
-                        Some(cob_term::MouseButton::WheelUp)
-                    }
-                    ScrollDelta::Pixels(delta) if f32::from(delta.y) > 0.0 => {
-                        Some(cob_term::MouseButton::WheelUp)
-                    }
-                    _ => Some(cob_term::MouseButton::WheelDown),
-                };
-                if let Some(button) = button {
-                    if let Some(bytes) = encode_mouse(
+        match wheel_action(event.delta, modes) {
+            WheelAction::Mouse(button) => {
+                if let Some((row, col)) = self.cell_at(event.position, window)
+                    && let Some(bytes) = encode_mouse(
                         button,
                         MouseKind::Press,
                         col as u16,
                         row as u16,
                         translate_modifiers(event.modifiers),
                         modes,
-                    ) {
-                        self.session.write(bytes);
-                    }
+                    )
+                {
+                    self.session.write(bytes);
                 }
             }
-            return;
-        }
-        // GPUI reports wheel-up as a positive y delta, and `cob_term` scrolls
-        // into the scrollback for a positive delta, so the sign is passed
-        // through unchanged. (The mouse-reporting branch above uses the same
-        // convention for WheelUp.)
-        let lines = wheel_scroll_lines(event.delta).round() as i32;
-        if lines != 0 {
-            self.session.scroll(lines * 3);
+            WheelAction::AlternateScroll { up, lines } => {
+                // Send the same sequence a real Up/Down key produces, so an
+                // application-cursor-key program (vim, less) sees what it
+                // expects. One wheel notch reports ~3 lines, matching the
+                // scrollback speed below.
+                let key = if up { Key::Up } else { Key::Down };
+                if let Some(sequence) = encode_key(key, Modifiers::NONE, modes) {
+                    let mut bytes = Vec::with_capacity(sequence.len() * lines as usize);
+                    for _ in 0..lines {
+                        bytes.extend_from_slice(&sequence);
+                    }
+                    self.session.write(bytes);
+                }
+            }
+            WheelAction::Scrollback(lines) => self.session.scroll(lines),
+            WheelAction::Nothing => {}
         }
     }
 
@@ -2629,6 +2645,51 @@ fn wheel_scroll_lines(delta: ScrollDelta) -> f32 {
     }
 }
 
+/// What one wheel event means for the pane, decided from the terminal modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WheelAction {
+    /// The program asked for mouse reporting: report the notch as a button.
+    Mouse(cob_term::MouseButton),
+    /// A full-screen program without mouse reporting. The alternate screen
+    /// has no scrollback to move, so the wheel becomes cursor keys, matching
+    /// xterm's `alternateScroll` and every mainstream terminal.
+    AlternateScroll {
+        up: bool,
+        lines: i32,
+    },
+    /// The normal screen: move this pane's scrollback viewport.
+    Scrollback(i32),
+    Nothing,
+}
+
+fn wheel_action(delta: ScrollDelta, modes: Modes) -> WheelAction {
+    let lines = wheel_scroll_lines(delta).round() as i32;
+    if lines == 0 {
+        // A horizontal-only or sub-line event must not become wheel-down:
+        // some platforms send `y == 0` for a sideways gesture.
+        return WheelAction::Nothing;
+    }
+    if modes.mouse_reporting() {
+        // One notch is one button event whatever line distance the platform
+        // reports; only the direction matters.
+        let button = if lines > 0 {
+            cob_term::MouseButton::WheelUp
+        } else {
+            cob_term::MouseButton::WheelDown
+        };
+        return WheelAction::Mouse(button);
+    }
+    if modes.alternate_screen {
+        // Cap a single event so a fast trackpad flick cannot flood the
+        // session with hundreds of key sequences.
+        return WheelAction::AlternateScroll {
+            up: lines > 0,
+            lines: lines.abs().min(10),
+        };
+    }
+    WheelAction::Scrollback(lines * 3)
+}
+
 /// Shortest thumb, as a fraction of the terminal height, so a very long
 /// scrollback still leaves something to grab.
 const MIN_SCROLLBAR_THUMB: f32 = 0.06;
@@ -2696,6 +2757,14 @@ fn agent_owns_screen(meta: &SessionMeta) -> bool {
         || evidence.visible_blocker
         || evidence.visible_working
         || evidence.integration.is_some()
+}
+
+/// Whether a command below the shell is consuming terminal input.
+///
+/// An unobserved process table must not disable completion: platforms without
+/// a local process backend still rely on the screen-mode checks above.
+fn child_process_owns_terminal(activity: ProcessActivity) -> bool {
+    activity.observed && activity.is_running()
 }
 
 /// Navigation a key means while the completion menu is open.
@@ -3272,6 +3341,81 @@ mod tests {
         );
     }
 
+    /// One wheel notch, as Windows reports it.
+    fn notch(up: bool) -> ScrollDelta {
+        ScrollDelta::Lines(Point {
+            x: 0.0,
+            y: if up { 3.0 } else { -3.0 },
+        })
+    }
+
+    #[test]
+    fn the_wheel_follows_the_program_and_the_screen() {
+        // Normal screen, no mouse: scroll this pane's history.
+        assert_eq!(
+            wheel_action(notch(true), Modes::default()),
+            WheelAction::Scrollback(9)
+        );
+        // A zero vertical delta is not a wheel-down.
+        assert_eq!(
+            wheel_action(
+                ScrollDelta::Lines(Point { x: 3.0, y: 0.0 }),
+                Modes::default()
+            ),
+            WheelAction::Nothing
+        );
+        // Mouse-reporting program: one button event per notch.
+        let mouse = Modes {
+            mouse_mode: cob_term::MouseMode::Click,
+            ..Modes::default()
+        };
+        assert_eq!(
+            wheel_action(notch(true), mouse),
+            WheelAction::Mouse(cob_term::MouseButton::WheelUp)
+        );
+        assert_eq!(
+            wheel_action(notch(false), mouse),
+            WheelAction::Mouse(cob_term::MouseButton::WheelDown)
+        );
+        // Full-screen program without mouse (vim's default, less, htop):
+        // there is no scrollback to move, so the wheel becomes cursor keys.
+        let alt = Modes {
+            alternate_screen: true,
+            ..Modes::default()
+        };
+        assert_eq!(
+            wheel_action(notch(true), alt),
+            WheelAction::AlternateScroll { up: true, lines: 3 }
+        );
+        assert_eq!(
+            wheel_action(notch(false), alt),
+            WheelAction::AlternateScroll {
+                up: false,
+                lines: 3
+            }
+        );
+        // Mouse reporting wins over the alternate screen: vim with
+        // `set mouse=a` gets mouse events, not arrows.
+        let alt_mouse = Modes {
+            alternate_screen: true,
+            mouse_mode: cob_term::MouseMode::Click,
+            ..Modes::default()
+        };
+        assert_eq!(
+            wheel_action(notch(true), alt_mouse),
+            WheelAction::Mouse(cob_term::MouseButton::WheelUp)
+        );
+        // A fast trackpad flick is capped so one event cannot flood the PTY.
+        let flick = ScrollDelta::Lines(Point { x: 0.0, y: 80.0 });
+        assert_eq!(
+            wheel_action(flick, alt),
+            WheelAction::AlternateScroll {
+                up: true,
+                lines: 10
+            }
+        );
+    }
+
     #[test]
     fn scrollbar_thumb_tracks_history_and_viewport() {
         assert_eq!(scrollbar_thumb(0, 0, 24), None);
@@ -3513,6 +3657,17 @@ mod tests {
         assert!(
             !agent_owns_screen(&meta),
             "a background agent must not own the shell prompt"
+        );
+    }
+
+    #[test]
+    fn a_running_child_process_blocks_shell_history_input() {
+        assert!(child_process_owns_terminal(ProcessActivity::observed(1)));
+        assert!(child_process_owns_terminal(ProcessActivity::observed(4)));
+        assert!(!child_process_owns_terminal(ProcessActivity::observed(0)));
+        assert!(
+            !child_process_owns_terminal(ProcessActivity::default()),
+            "an unavailable process probe must fall back to the screen checks"
         );
     }
 

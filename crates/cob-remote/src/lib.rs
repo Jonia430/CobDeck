@@ -419,6 +419,10 @@ impl RemoteFs {
 
     /// List one directory for the FILES tree.
     ///
+    /// `show_ignored` keeps entries the remote `.gitignore` chain and
+    /// `.git/info/exclude` cover; when it is set those files are not fetched
+    /// at all, which also saves an SFTP round trip per listing.
+    ///
     /// The 2,000-entry cap is applied while consuming the listing.
     /// `russh-sftp` has already read the whole directory into memory before
     /// `read_dir` returns (the crate has no incremental `READDIR` API), so the
@@ -429,6 +433,7 @@ impl RemoteFs {
         &self,
         relative: &str,
         show_hidden: bool,
+        show_ignored: bool,
     ) -> Result<RemoteListing, RemoteFsError> {
         let (path, abs) = self.resolve_read(relative).await?;
         let sftp = self.sftp().await?;
@@ -438,7 +443,11 @@ impl RemoteFs {
         }
         let mut entries = Vec::new();
         let mut truncated = false;
-        let ignore_rules = self.gitignore_rules(&path, &sftp).await;
+        let ignore_rules = if show_ignored {
+            Vec::new()
+        } else {
+            self.gitignore_rules(&path, &sftp).await
+        };
         let matcher = if self.excludes.is_empty() {
             None
         } else {

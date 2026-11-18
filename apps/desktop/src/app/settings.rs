@@ -49,6 +49,16 @@ impl CobDeckApp {
                     .update(cx, |view, cx| view.apply_style(style.clone(), cx));
             }
         }
+        // Background hosts keep live sessions; their panes must follow a
+        // theme/font change too, not only when they are switched back in.
+        for slot in self.hosts.values() {
+            for space in slot.state.spaces.values() {
+                for pane in space.panes.values() {
+                    pane.view
+                        .update(cx, |view, cx| view.apply_style(style.clone(), cx));
+                }
+            }
+        }
     }
 
     /// Resolve the code and UI font choices against the text system.
@@ -449,10 +459,11 @@ impl CobDeckApp {
                     menu = menu.child(header);
                 }
                 let menu = menu.child(options);
-                this.child(deferred(crate::ui::motion::fade_in(
-                    menu,
-                    "settings-menu-enter",
-                    self.enter_animation(),
+                // The scope goes inside `deferred`: a deferred child is
+                // prepainted in a later pass, after the dialog's own scope
+                // has returned, so it has to pin the size itself.
+                this.child(deferred(crate::ui::rem_scope::dialog(
+                    crate::ui::motion::fade_in(menu, "settings-menu-enter", self.enter_animation()),
                 )))
             })
             .into_any_element()
@@ -530,6 +541,9 @@ impl CobDeckApp {
                     self.settings.frosted_panes = !self.settings.frosted_panes;
                     self.apply_terminal_style(cx);
                 }
+            }
+            SettingsToggle::MultiHostWindow => {
+                self.settings.multi_host_window = !self.settings.multi_host_window;
             }
         }
         self.save_settings();
@@ -1101,7 +1115,7 @@ impl CobDeckApp {
 
         let font_size_row = settings_row(
             theme,
-            self.tr("Font size", "字号"),
+            self.tr("Terminal font size", "终端字号"),
             None,
             div()
                 .w(px(CONTROL_WIDTH))
@@ -1233,7 +1247,7 @@ impl CobDeckApp {
                         div()
                             .flex_shrink_0()
                             .font(gpui::font(self.ui_font.clone()))
-                            .text_size(px(14.0))
+                            .text_size(crate::ui::ui_size(14.0))
                             .child("Aa"),
                     )
                     .child(
@@ -1250,6 +1264,60 @@ impl CobDeckApp {
                 self.font_choice_options(true, &self.settings.ui_font, cx),
                 cx,
             ),
+        );
+
+        // Interface font size: a window-wide rem scale for the chrome, lists,
+        // editor and diff. The terminal has its own size row above.
+        let ui_font_size = self.settings.ui_font_size;
+        let ui_font_size_row = settings_row(
+            theme,
+            self.tr("Interface font size", "界面字号"),
+            Some((
+                SharedString::from(self.tr(
+                    "Scales the sidebar, lists, editor and diff. The terminal keeps its own size.",
+                    "缩放侧栏、列表、编辑器和差异视图；终端字号单独设置。",
+                )),
+                theme.muted,
+            )),
+            div()
+                .w(px(CONTROL_WIDTH))
+                .flex()
+                .items_center()
+                .rounded(px(theme.metrics().radius_sm))
+                .border(px(theme.metrics().border_width))
+                .border_color(rgba(theme.border_strong))
+                .bg(rgba(theme.input_bg))
+                .child(stepper_button(
+                    theme,
+                    "ui-font-smaller",
+                    "−",
+                    cx.listener(|this, _event, _window, cx| {
+                        this.settings.ui_font_size =
+                            (this.settings.ui_font_size - 1.0).max(cob_config::MIN_UI_FONT_SIZE);
+                        this.save_settings();
+                        cx.notify();
+                    }),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_center()
+                        .text_sm()
+                        .text_color(rgba(theme.text))
+                        .child(format!("{ui_font_size:.0} px")),
+                )
+                .child(stepper_button(
+                    theme,
+                    "ui-font-larger",
+                    "+",
+                    cx.listener(|this, _event, _window, cx| {
+                        this.settings.ui_font_size =
+                            (this.settings.ui_font_size + 1.0).min(cob_config::MAX_UI_FONT_SIZE);
+                        this.save_settings();
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element(),
         );
 
         let window_row = self.settings_toggle_row(
@@ -1351,6 +1419,7 @@ impl CobDeckApp {
         }
         rows.push(font_size_row);
         rows.push(code_font_row);
+        rows.push(ui_font_size_row);
         rows.push(ui_font_row);
         rows.push(window_row);
         rows.push(panes_row);
@@ -1474,7 +1543,34 @@ impl CobDeckApp {
                 cx,
             ),
         );
-        settings_section(theme, self.tr("SSH", "SSH"), None, vec![row])
+        let multi_host_row = self.settings_toggle_row(
+            "setting-multi-host-window",
+            self.tr(
+                "Multiple hosts in one remote window",
+                "远程窗口内使用多台主机",
+            ),
+            false,
+            self.settings.multi_host_window,
+            SettingsToggle::MultiHostWindow,
+            cx,
+        );
+        let multi_host_hint = div()
+            .px_3()
+            .pb_2()
+            .whitespace_normal()
+            .text_xs()
+            .text_color(rgba(theme.muted))
+            .child(self.tr(
+                "Applies when connecting from a remote window. A local window always opens a new remote window.",
+                "只对“从远程窗口再连一台主机”生效；从本地窗口连接仍会新开远程窗口。",
+            ))
+            .into_any_element();
+        settings_section(
+            theme,
+            self.tr("SSH", "SSH"),
+            None,
+            vec![row, multi_host_row, multi_host_hint],
+        )
     }
 
     fn settings_agents(&self, cx: &Context<Self>) -> AnyElement {
@@ -1635,6 +1731,7 @@ impl CobDeckApp {
             // with a single keystroke; two single chords that are equal would
             // silently shadow each other.
             let conflict = !recording
+                && !value.is_empty()
                 && !value.contains(' ')
                 && shortcuts
                     .values()
@@ -1800,6 +1897,7 @@ impl CobDeckApp {
             "find" => self.tr("Find", "查找"),
             "replace" => self.tr("Replace", "替换"),
             "new_window" => self.tr("New window", "新建窗口"),
+            "connect_ssh" => self.tr("SSH connection", "SSH 连接"),
             other => other,
         }
         .to_string()
@@ -1905,6 +2003,7 @@ fn shortcut_rank(action: &str) -> u8 {
         "split_right" | "split_down" | "close_pane" | "focus_pane" => 5,
         "toggle_sidebar" | "toggle_dock" => 6,
         "new_window" => 7,
+        "connect_ssh" => 8,
         _ => 9,
     }
 }

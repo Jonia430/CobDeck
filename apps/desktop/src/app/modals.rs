@@ -801,13 +801,21 @@ impl CobDeckApp {
     }
 
     pub(super) fn close_workspace_modal(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(id) = self.pending_workspace_close.clone() else {
+        let Some(pending) = self.pending_workspace_close.clone() else {
             return div().into_any_element();
         };
         let name = self
             .workspaces
-            .get(&id)
+            .get(&pending.id)
             .map(|workspace| workspace.name.clone())
+            .or_else(|| {
+                pending.host.as_deref().and_then(|host| {
+                    self.hosts
+                        .get(host)
+                        .and_then(|slot| slot.state.workspaces.get(&pending.id))
+                        .map(|workspace| workspace.name.clone())
+                })
+            })
             .unwrap_or_else(|| self.tr("this workspace", "此工作区").to_string());
         self.confirm_dialog(
             cx,
@@ -845,6 +853,81 @@ impl CobDeckApp {
             self.tr("Close", "关闭"),
             true,
             |this, _event, window, cx| this.confirm_remove_workspace(window, cx),
+        )
+    }
+
+    /// Confirmation for one of the host menu's destructive actions. The copy
+    /// and the button follow the design: disconnect keeps the workspaces,
+    /// close-all removes them from the sidebar, pop-out moves the live host to
+    /// another window without reconnecting.
+    pub(super) fn host_action_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(action) = self.pending_host_action.as_ref() else {
+            return div().into_any_element();
+        };
+        let (host_id, kind) = match action {
+            PendingHostAction::Disconnect(host) => (host.clone(), 0),
+            PendingHostAction::CloseAll(host) => (host.clone(), 1),
+            PendingHostAction::PopOut(host) => (host.clone(), 2),
+        };
+        let Some((identity, workspaces, sessions)) = self.host_stats(&host_id) else {
+            return div().into_any_element();
+        };
+        let address = identity.address();
+        let zh = matches!(self.settings.language, Language::Zh);
+        let title = match kind {
+            0 if zh => format!("断开 {address}？"),
+            0 => format!("Disconnect {address}?"),
+            1 if zh => format!("关闭 {address} 的全部 {workspaces} 个工作区？"),
+            1 => format!("Close all {workspaces} workspaces on {address}?"),
+            _ if zh => format!("把 {address} 移到新窗口？"),
+            _ => format!("Move {address} to a new window?"),
+        };
+        let body = match kind {
+            0 if zh => {
+                "这台主机上的全部会话会被结束（包括正在运行的 Agent）。工作区会保留在侧栏，点主机行可以重新连接。".to_string()
+            }
+            0 => "All sessions on this host will end (including running agents). Its workspaces stay in the sidebar; click the host row to reconnect.".to_string(),
+            1 if zh => {
+                "这些工作区里的会话会被结束，工作区从侧栏移除；远端目录不会被删除。".to_string()
+            }
+            1 => "Sessions in these workspaces will end and the workspaces are removed from the sidebar; the remote directories are not deleted.".to_string(),
+            _ if zh => format!(
+                "它的 {workspaces} 个工作区、{sessions} 个会话会整体移到新窗口，会话不会中断（不重连）；当前窗口不再显示这台主机。"
+            ),
+            _ => format!(
+                "Its {workspaces} workspaces and {sessions} sessions move to the new window without reconnecting. The current window no longer shows this host."
+            ),
+        };
+        let confirm_cancel = match kind {
+            0 if zh => "断开连接",
+            0 => "Disconnect",
+            1 if zh => "关闭全部",
+            1 => "Close all",
+            _ if zh => "移到新窗口",
+            _ => "Move to new window",
+        };
+        self.confirm_dialog(
+            cx,
+            480.0,
+            vec![
+                div()
+                    .text_lg()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(title)
+                    .into_any_element(),
+                div()
+                    .text_sm()
+                    .text_color(rgba(self.theme.text_secondary))
+                    .child(body)
+                    .into_any_element(),
+            ],
+            "host-action-cancel",
+            self.tr("Cancel", "取消"),
+            |this, _event, _window, cx| this.cancel_host_action(cx),
+            "host-action-confirm",
+            confirm_cancel,
+            true,
+            |this, _event, window, cx| this.confirm_host_action(window, cx),
         )
     }
 

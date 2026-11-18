@@ -103,6 +103,80 @@ actor:      feed A,B,C   →   term.resize(40,24) → pty/ssh.resize
 - **程序 repaint 之后的一次性修复**：PTY/SSH resize 成功后 `Terminal::note_pty_resize` 武装一个 one-shot；等程序对 SIGWINCH 的 repaint 安静下来（至少 150ms、且 60ms 无新输出，2s 截止），actor 再调用 `settle_post_resize_repaint` 查看顶部折行。若程序 repaint 把 prompt 前缀推回 scrollback，就再执行一次同一套可见性修复。hold 期间不执行该修复。
 - 实现位置：`crates/cob-session/src/actor.rs`（`pending_resize`/`pending_sync`/`PTY_SYNC_SETTLE`/`PTY_MIN_COLS`/`HOLD_TIMEOUT`/`HoldResize`/`HoldPty`）、`crates/cob-term/src/terminal.rs`（`note_pty_resize`/`settle_post_resize_repaint`）与 `apps/desktop/src/app/shell.rs`（`begin_split_drag`/`end_split_drag`）。
 
+## 待办：过渡期窄宽度与 Agent 历史（2026-11-18）
+
+### 现象
+
+在宽 pane 里运行 Claude Code 时，工具调用的历史输出被排成约 10–20 列宽的碎片
+（`$settings = Get` / `-Content 'D:\wo` / `-rkspace\cob-dec` …），而同屏的 prompt
+是正常宽度；pane 变宽后这段历史仍然保持窄。
+
+### 原因：硬换行不可逆
+
+Agent TUI（Claude Code 的 Ink）在收到 `SIGWINCH` 后按**当前 PTY 宽度**重排对话区，
+换行是它自己写进终端的普通字节。终端无法区分“TUI 自己折的行”和“程序真的换了一行”，
+因此：
+
+- **软折行**（终端按屏幕宽度自动折出来的行）可以在变宽后 reflow 回来；
+- **TUI 写入的硬换行**无法在变宽后重新拼接。
+
+这不是 CobDeck 独有的缺陷：Windows Terminal / WezTerm / Ghostty 同样无法恢复已经
+按窄宽度写入的硬换行。Ghostty 的 resize 合并只降低发生频率，不能根治。`PTY_MIN_COLS
+= 20` 还会让“pane 比 20 列窄”时程序仍按 20 列排版，从而把 20 列的硬换行写进历史。
+
+### 技术结论
+
+1. **不可能**做到“任意历史内容在任意宽度变化后都完美重排”。终端层没有足够信息
+   区分硬换行和软折行，任何终端都做不到。
+2. **可以做到**并且能根治“AI 输出变窄混乱”的，是**不让 PTY 收到过渡期的窄或退化
+   宽度**：程序只在真实的最终宽度上排版一次；当前可见区域随 `SIGWINCH` 重排，历史
+   至少是在某个“真实使用过的宽度”上写下的，而不是 2/20 列垃圾。
+3. 变宽后，旧历史行仍保持旧宽度，这是所有终端的正常语义；本待办不承诺重排它。
+
+### 已评估并否决：固定 PTY 宽度
+
+一个自然的想法是：PTY 永远固定为最大宽度（例如 120/200 列），程序总按这个宽度
+输出；pane 变窄时终端软折行，变宽时右侧留空，这样历史就不会被写窄。
+
+- 对**纯文本 / 日志输出**成立：普通程序不查询终端宽度，长行由终端按网格软折，
+  回到宽 pane 时可以 reflow。
+- 对 **TUI 不成立**：TUI 把 PTY 的 `cols`/`rows` 当作坐标系统，使用绝对光标定位、
+  全屏布局、输入框和状态栏。PTY 说 120 列、网格只有 100 列时，第 100 列后的字符
+  会被终端折到下一行，但 TUI 仍按 120 列发 `CSI r;c H` 定位光标，输入框、状态栏
+  和框线都会错位；pane 比 PTY 宽时右侧留空，又违背“自适应 pane 宽度”。
+  `rows` 同理：固定行数会让底部 UI 被裁切或留空。
+- 结论：固定 PTY 只能用于非交互输出，不能作为通用策略。终端无法在不破坏 TUI
+  坐标语义的前提下“自行决定是否换行”。
+
+正确策略仍是：**PTY 始终等于稳定后的 pane 尺寸，绝不下发中间或退化尺寸**。
+
+### 待办
+
+- 审计所有会改变 pane 宽度的过渡：启动首帧、恢复布局、zoom/unzoom、split、编辑器 /
+  dock / 侧栏开关、工作区 / tab 切换、窗口 restore、**窗口最小化 / 隐藏 / 尺寸为 0**。
+  记录每次 `Command::Resize`（grid）与 `backend.resize`（PTY）的 cols，找出除最终
+  稳定尺寸外仍有中间值到达 PTY 的路径。
+- 把 `HoldResize` / `HoldPty` 从“仅拖动分割线”推广到这些过渡：新 pane / 恢复的 pane
+  在**连续两次测量一致**前不同步 PTY；退化首帧（`grid_size` 最小 2 列）与 0 尺寸
+  窗口永不下发。
+- 复用现有 `pending_resize` / `PTY_SYNC_SETTLE` / hold 超时逻辑，不新增第二条 resize
+  路径。
+- 评估是否对 agent pane 提高 `PTY_MIN_COLS`（例如 40/60）。代价：真正很窄的 pane
+  会让程序按更宽宽度排版，出现水平裁切；这是产品取舍，不是纯 bug 修复。
+- 回归测试：上述过渡期间 PTY 只收到最终稳定尺寸；`cob-term` 的 reflow/flood 用例
+  保持绿色。
+- 验收：pane 任意尺寸变化后，Agent 新输出按当前宽度排版；历史不再出现 10–20 列碎片。
+
+### 代码位置
+
+- `apps/desktop/src/ui/terminal.rs:47-58`：`grid_size`，空尺寸返回 `(2,1)`。
+- `apps/desktop/src/ui/terminal_view.rs:453-481`：`apply_bounds` 每次测量都发
+  `session.resize`。
+- `crates/cob-session/src/actor.rs:926`、`:1356-1375`：`PTY_MIN_COLS = 20`，PTY 在
+  150ms 稳定后同步。
+- `apps/desktop/src/app/panes.rs:316-317`：本地会话初始 100×28。
+- 安装版 `cobdeck.exe` 若早于 2026-11-17 的 grid hold，复现概率更高。
+
 ## 测试证据
 
 `crates/cob-term/src/terminal.rs`：

@@ -905,11 +905,13 @@ impl CobDeckApp {
         };
         let local_x = f32::from(event.position.x - bounds.origin.x) - f32::from(offset.x);
         let local_y = f32::from(event.position.y - bounds.origin.y) - f32::from(offset.y);
+        let gutter = EDITOR_GUTTER * self.ui_scale();
         let (line, column) = editor_line_column(
             local_x,
             local_y,
             self.editor_char_width,
             self.editor_line_height,
+            gutter,
         );
         let Some(file) = self.active_file() else {
             return;
@@ -919,7 +921,7 @@ impl CobDeckApp {
         }
         // Clicking a Quick Diff marker in the gutter opens the file's diff.
         let path = file.path.clone();
-        let in_gutter = local_x < EDITOR_PADDING + EDITOR_GUTTER;
+        let in_gutter = local_x < EDITOR_PADDING + gutter;
         let marked = self
             .quick_diff_marks
             .get(&path)
@@ -980,6 +982,7 @@ impl CobDeckApp {
             local_y,
             self.editor_char_width,
             self.editor_line_height,
+            EDITOR_GUTTER * self.ui_scale(),
         );
         if let Some(file) = self.active_file_mut() {
             if file.selection_anchor.is_none() {
@@ -1366,15 +1369,21 @@ impl CobDeckApp {
     /// metrics are shared by all editor lines, the diff hit test and the
     /// virtual list's row width.
     pub(super) fn refresh_editor_metrics(&mut self, window: &Window) {
-        let key = (self.terminal_font.clone(), EDITOR_FONT_SIZE.to_bits());
+        // Editor rows render at `text_xs` (0.75 rem), so the measured cell
+        // follows the window's interface scale instead of a fixed 12 px.
+        let font_size = window.rem_size() * 0.75;
+        let key = (self.terminal_font.clone(), f32::from(font_size).to_bits());
         if self.editor_metrics_key.as_ref() == Some(&key) {
             return;
         }
         let font = crate::fonts::code_font(self.terminal_font.clone());
-        let (char_width, line_height) =
-            crate::ui::terminal::metrics(window, &font, px(EDITOR_FONT_SIZE));
+        let (char_width, line_height) = crate::ui::terminal::metrics(window, &font, font_size);
         self.editor_char_width = f32::from(char_width).max(1.0);
-        self.editor_line_height = f32::from(line_height).max(EDITOR_LINE_HEIGHT);
+        // Never let a short font metric collapse the row below the historical
+        // minimum, which also scales with the interface font.
+        let min_line_height =
+            f32::from(window.rem_size()) * (EDITOR_LINE_HEIGHT / cob_config::UI_REM_BASE);
+        self.editor_line_height = f32::from(line_height).max(min_line_height);
         self.editor_metrics_key = Some(key);
     }
 
@@ -1454,7 +1463,7 @@ impl CobDeckApp {
                 .map(|mark| mark.kind)
         });
         let gutter = div()
-            .w(px(EDITOR_GUTTER))
+            .w(self.ui_px(EDITOR_GUTTER))
             .flex_shrink_0()
             .pr_2()
             .text_right()
@@ -1467,7 +1476,8 @@ impl CobDeckApp {
                     .justify_end()
                     .gap_1()
                     .child({
-                        let mut marker = div().w(px(3.0)).h(px(14.0)).flex_shrink_0();
+                        let mut marker =
+                            div().w(px(3.0)).h(crate::ui::ui_size(14.0)).flex_shrink_0();
                         if let Some(kind) = quick_diff {
                             marker = marker.bg(rgba(match kind {
                                 QuickDiffKind::Added => self.theme.info,
@@ -1502,7 +1512,12 @@ impl CobDeckApp {
                         .text_color(rgba(self.theme.text))
                         .whitespace_nowrap()
                         .child(StyledText::new(before).with_highlights(before_highlights))
-                        .child(div().w(px(2.0)).h(px(15.0)).bg(rgba(self.theme.accent)))
+                        .child(
+                            div()
+                                .w(px(2.0))
+                                .h(crate::ui::ui_size(15.0))
+                                .bg(rgba(self.theme.accent)),
+                        )
                         .child(StyledText::new(after).with_highlights(after_highlights))
                         .when(clipped, |this| {
                             this.child(div().text_color(rgba(self.theme.dim)).child("…"))
@@ -1511,7 +1526,7 @@ impl CobDeckApp {
                             this.child(
                                 div()
                                     .w(px(6.0))
-                                    .h(px(15.0))
+                                    .h(crate::ui::ui_size(15.0))
                                     .bg(rgba(self.theme.selection_bg)),
                             )
                         }),
@@ -1537,7 +1552,7 @@ impl CobDeckApp {
                             this.child(
                                 div()
                                     .w(px(6.0))
-                                    .h(px(15.0))
+                                    .h(crate::ui::ui_size(15.0))
                                     .bg(rgba(self.theme.selection_bg)),
                             )
                         }),
@@ -1562,7 +1577,7 @@ impl CobDeckApp {
                             this.child(
                                 div()
                                     .w(px(6.0))
-                                    .h(px(15.0))
+                                    .h(crate::ui::ui_size(15.0))
                                     .bg(rgba(self.theme.selection_bg)),
                             )
                         }),
@@ -2064,7 +2079,8 @@ impl CobDeckApp {
             let line_count = lines.len();
             let hidden_lines = lines.hidden_lines;
             let total_lines = line_count + hidden_lines;
-            let min_row_width = EDITOR_GUTTER + lines.max_columns as f32 * self.editor_char_width;
+            let min_row_width =
+                EDITOR_GUTTER * self.ui_scale() + lines.max_columns as f32 * self.editor_char_width;
             let processor = cx.processor(move |this, range: Range<usize>, _window, _cx| {
                 let mut items = Vec::with_capacity(range.len());
                 let Some(file) = this.active_file() else {
