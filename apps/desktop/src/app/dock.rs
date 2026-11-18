@@ -246,62 +246,6 @@ impl CobDeckApp {
             cx,
         );
         let git_button = rail_button("rail-git", "⑂", "Git", git_active, DockTab::Git, cx);
-        let editor_drawer_dirty = self.editors.iter().any(|file| file.dirty());
-        let editor_button = (self.settings.editor_mode == EditorMode::Drawer
-            && !self.editors.is_empty())
-        .then(|| {
-            kit::rail_button(
-                div()
-                    .id("rail-editor")
-                    .relative()
-                    .w(px(38.0))
-                    .h(px(42.0))
-                    .rounded(px(self.theme.metrics().radius_md))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_0p5(),
-                &self.theme,
-                self.editor_drawer_open,
-            )
-            .on_click(cx.listener(|this, _event, window, cx| {
-                this.toggle_editor_drawer(window, cx);
-            }))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgba(if self.editor_drawer_open {
-                        self.theme.accent
-                    } else {
-                        self.theme.muted
-                    }))
-                    .child("✎"),
-            )
-            .child(
-                div()
-                    .whitespace_nowrap()
-                    .text_size(px(9.0))
-                    .text_color(rgba(if self.editor_drawer_open {
-                        self.theme.text
-                    } else {
-                        self.theme.muted
-                    }))
-                    .child(self.tr("Edit", "编辑")),
-            )
-            .when(editor_drawer_dirty, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .top(px(4.0))
-                        .right(px(4.0))
-                        .w(px(5.0))
-                        .h(px(5.0))
-                        .rounded(px(2.5))
-                        .bg(rgba(self.theme.danger)),
-                )
-            })
-        });
 
         // Application actions sit below the workspace tools, separated by a
         // hairline. The rail is the only chrome that is always on screen
@@ -394,7 +338,6 @@ impl CobDeckApp {
                     .bg(self.chrome_bg(self.theme.panel))
                     .border_l_1()
                     .border_color(rgba(self.theme.border))
-                    .children(editor_button)
                     .child(files_button)
                     .child(search_button)
                     .child(git_button)

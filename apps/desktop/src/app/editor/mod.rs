@@ -1907,10 +1907,11 @@ impl CobDeckApp {
                     this.child(
                         kit::icon_button(div().id("editor-drawer-collapse"), &self.theme)
                             .h_full()
-                            .px_2()
+                            .w(px(super::editor_drawer::EDITOR_DRAWER_TOGGLE_WIDTH))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
+                            .justify_center()
                             .border_l_1()
                             .border_color(rgba(self.theme.border))
                             .text_xs()

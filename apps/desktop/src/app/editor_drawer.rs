@@ -11,6 +11,7 @@ const DRAWER_LEFT_RATIO: f32 = 0.25;
 const DRAWER_MIN_WIDTH: f32 = 160.0;
 const DRAWER_OVERLAY_ALPHA: u8 = 0x4d;
 const DRAWER_RADIUS: f32 = 12.0;
+pub(super) const EDITOR_DRAWER_TOGGLE_WIDTH: f32 = 32.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct EditorDrawerBounds {
@@ -55,12 +56,6 @@ fn editor_drawer_bounds(
 }
 
 impl CobDeckApp {
-    pub(super) fn editor_drawer_visible(&self) -> bool {
-        self.settings.editor_mode == EditorMode::Drawer
-            && !self.editors.is_empty()
-            && (self.editor_drawer_open || self.editor_drawer_closing)
-    }
-
     pub(super) fn reveal_editor_drawer(&mut self) {
         if self.settings.editor_mode != EditorMode::Drawer || self.editors.is_empty() {
             return;
@@ -135,6 +130,34 @@ impl CobDeckApp {
             self.sidebar_open.then_some(self.settings.sidebar_width),
             dock_panel_width,
         );
+        if !self.editor_drawer_open && !self.editor_drawer_closing {
+            return kit::icon_button(
+                div()
+                    .id("editor-drawer-expand")
+                    .absolute()
+                    .occlude()
+                    .top(px(bounds.top))
+                    .right(px(bounds.dock_inset))
+                    .w(px(EDITOR_DRAWER_TOGGLE_WIDTH))
+                    .h(px(TOP_BAR_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(self.chrome_bg(self.theme.panel))
+                    .border_l_1()
+                    .border_b_1()
+                    .border_color(rgba(self.theme.border))
+                    .text_xs()
+                    .text_color(rgba(self.theme.muted)),
+                &self.theme,
+            )
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.toggle_editor_drawer(window, cx);
+            }))
+            .child("«")
+            .into_any_element();
+        }
+
         let animation = self.enter_animation();
         let overlay = div()
             .id("editor-drawer-left-overlay")

@@ -3646,7 +3646,7 @@ impl Render for CobDeckApp {
             .then(|| self.render_editor_panel(window, cx).into_any_element());
         let editor_drawer = (!covering_modal
             && self.settings.editor_mode == EditorMode::Drawer
-            && self.editor_drawer_visible()
+            && !self.editors.is_empty()
             && !self.editor_fullscreen)
             .then(|| self.render_editor_drawer(window, cx));
         let editor_overlay =
