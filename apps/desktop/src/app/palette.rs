@@ -221,6 +221,11 @@ impl CobDeckApp {
                         self.error = Some(error);
                     }
                 }
+                PaletteCommand::NewWorkspace => {
+                    // Same dialog as the sidebar's `+` menu: local windows list
+                    // recent folders, remote windows pick a remote directory.
+                    self.open_workspace_modal(window, cx);
+                }
                 PaletteCommand::NewShell => {
                     self.spawn_local_tab(window, cx);
                 }

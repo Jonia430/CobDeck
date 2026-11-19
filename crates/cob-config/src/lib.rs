@@ -472,13 +472,17 @@ pub struct AppSettings {
     /// section.
     #[serde(default = "default_window_material")]
     pub window_material: bool,
-    /// Also let the terminal panes and the file editor tint over the system
-    /// backdrop. Effective only while `window_material` is on and the theme
-    /// declares `[material]`; the fullscreen editor keeps an opaque background
-    /// because it covers live content GPUI cannot blur. Off by default because
-    /// terminal and editor text sit directly on the surface.
+    /// Also let the terminal panes tint over the system backdrop. Effective
+    /// only while `window_material` is on and the theme declares `[material]`.
+    /// Off by default because terminal text sits directly on the surface.
     #[serde(default)]
     pub frosted_panes: bool,
+    /// Let the file editor tint over the system backdrop independently of the
+    /// terminal panes. Effective only while `window_material` is on and the
+    /// theme declares `[material]`; the fullscreen editor keeps an opaque
+    /// background because it covers live content GPUI cannot blur.
+    #[serde(default)]
+    pub frosted_editor: bool,
     #[serde(default)]
     pub explorer: ExplorerSettings,
     #[serde(default)]
@@ -539,6 +543,8 @@ struct AppSettingsRaw {
     #[serde(default)]
     frosted_panes: bool,
     #[serde(default)]
+    frosted_editor: bool,
+    #[serde(default)]
     explorer: ExplorerSettings,
     #[serde(default)]
     editor: EditorSettings,
@@ -573,6 +579,7 @@ impl From<AppSettingsRaw> for AppSettings {
             ssh_inactivity_timeout_secs: raw.ssh_inactivity_timeout_secs,
             window_material: raw.window_material,
             frosted_panes: raw.frosted_panes,
+            frosted_editor: raw.frosted_editor,
             explorer: raw.explorer,
             editor: raw.editor,
             search: raw.search,
@@ -658,6 +665,7 @@ impl Default for AppSettings {
             ssh_inactivity_timeout_secs: 0,
             window_material: default_window_material(),
             frosted_panes: false,
+            frosted_editor: false,
             explorer: ExplorerSettings::default(),
             editor: EditorSettings::default(),
             search: SearchSettings::default(),
@@ -921,6 +929,10 @@ mod tests {
             !settings.frosted_panes,
             "terminal panes stay solid until the user opts in"
         );
+        assert!(
+            !settings.frosted_editor,
+            "the editor stays solid until the user opts in"
+        );
         assert_eq!(
             settings.ssh_inactivity_timeout_secs, 0,
             "an idle SSH session is never dropped by default"
@@ -1047,6 +1059,10 @@ mod tests {
             !settings.frosted_panes,
             "an old settings.json must keep terminal panes solid"
         );
+        assert!(
+            !settings.frosted_editor,
+            "an old settings.json must keep the editor solid"
+        );
         assert_eq!(
             settings.ssh_inactivity_timeout_secs, 0,
             "a settings.json written before the key existed must never time an SSH session out"
@@ -1107,6 +1123,24 @@ mod tests {
         );
         let loaded: AppSettings = serde_json::from_str(&json).unwrap();
         assert!(loaded.frosted_panes);
+    }
+
+    #[test]
+    fn frosted_editor_round_trips() {
+        let settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!settings.frosted_editor, "the default is a solid editor");
+
+        let settings = AppSettings {
+            frosted_editor: true,
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(
+            json.contains("\"frosted_editor\":true"),
+            "the editor material must survive a save/load round trip: {json}"
+        );
+        let loaded: AppSettings = serde_json::from_str(&json).unwrap();
+        assert!(loaded.frosted_editor);
     }
 
     #[test]

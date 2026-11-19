@@ -130,6 +130,8 @@ const SIDEBAR_SESSION_HEADER: f32 = 28.0;
 /// Grab area of the vertical splitter between the workspace and session
 /// sections. The visible seam is 1 px; the rest is a transparent hit area.
 const SIDEBAR_SECTION_SPLITTER: f32 = 8.0;
+/// Bottom control that switches between the full sidebar and its status rail.
+const SIDEBAR_TOGGLE_HEIGHT: f32 = 32.0;
 /// The workspace list never shrinks below three rows while the session list
 /// always keeps this much room, whatever the saved height says.
 const MIN_WORKSPACE_LIST: f32 = 96.0;
@@ -861,6 +863,7 @@ enum SettingsDropdown {
 enum SettingsToggle {
     WindowMaterial,
     FrostedPanes,
+    FrostedEditor,
     MultiHostWindow,
     EditorDrawer,
 }
@@ -924,6 +927,7 @@ struct LayoutStore {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PaletteCommand {
     NewLocalWindow,
+    NewWorkspace,
     NewShell,
     SplitRight,
     SplitDown,
@@ -2087,6 +2091,14 @@ pub struct CobDeckApp {
     /// Horizontal scroll of the editor tab strip. Tabs past the right edge are
     /// hidden until the wheel or the overflow list brings them into view.
     editor_tabs_scroll: ScrollHandle,
+    /// Horizontal scroll of the pane tab strip. Tabs past the right edge stay
+    /// hidden until the wheel scrolls them in; the active tab is always
+    /// scrolled into view.
+    pane_tabs_scroll: ScrollHandle,
+    /// Active tab the pane strip last revealed. Compared in `tab_bar`, so
+    /// every activation source (click, shortcut, sidebar, new tab, restore)
+    /// funnels through one reveal instead of patching each caller.
+    pane_tabs_active_seen: RefCell<Option<String>>,
     /// Scroll state of the context menu panel, for long menus such as the
     /// open-editors list.
     context_menu_scroll: ScrollHandle,
@@ -2777,6 +2789,8 @@ impl CobDeckApp {
             nav: NavigationHistory::default(),
             editor_focus,
             editor_tabs_scroll: ScrollHandle::new(),
+            pane_tabs_scroll: ScrollHandle::new(),
+            pane_tabs_active_seen: RefCell::new(None),
             context_menu_scroll: ScrollHandle::new(),
             diff_scroll,
             diff_revert_undo: None,
@@ -3009,18 +3023,7 @@ impl CobDeckApp {
     }
 
     fn tr_command(&self, command: PaletteCommand) -> &'static str {
-        let (en, zh) = match command {
-            PaletteCommand::NewLocalWindow => ("New local window", "新建本地窗口"),
-            PaletteCommand::NewShell => ("New shell", "新建终端"),
-            PaletteCommand::SplitRight => ("Split right", "向右分屏"),
-            PaletteCommand::SplitDown => ("Split down", "向下分屏"),
-            PaletteCommand::ToggleFiles => ("Toggle files", "显示/隐藏文件栏"),
-            PaletteCommand::Git => ("Git", "Git 面板"),
-            PaletteCommand::ConnectSsh => ("Connect SSH", "连接 SSH"),
-            PaletteCommand::RefreshAgents => ("Refresh agents", "刷新 Agent"),
-            PaletteCommand::ExplainAgent => ("Explain agent state", "解释 Agent 状态"),
-            PaletteCommand::Settings => ("Settings", "设置"),
-        };
+        let (en, zh) = palette_command_labels(command);
         self.tr(en, zh)
     }
 
@@ -3176,8 +3179,8 @@ impl CobDeckApp {
     }
 
     /// Chrome background: the theme colour, made translucent while the window
-    /// material is active. The editor keeps its own opaque background; the
-    /// terminal follows only through [`Self::pane_surface`].
+    /// material is active. Terminal and editor content follow independently
+    /// through [`Self::pane_surface`] and [`Self::editor_surface`].
     pub(super) fn chrome_bg(&self, colour: u32) -> Rgba {
         match self.theme.window_alpha() {
             Some(alpha) if self.glass_active() => self.theme.translucent(colour, alpha),
@@ -3185,9 +3188,9 @@ impl CobDeckApp {
         }
     }
 
-    /// Whether terminal panes and the editor follow the frosted window.
-    /// Separate from `glass_active`: the user may want frosted chrome while
-    /// the content stays solid.
+    /// Whether terminal panes follow the frosted window. Separate from
+    /// `glass_active`: the user may want frosted chrome while the content stays
+    /// solid.
     pub(super) fn pane_glass_active(&self) -> bool {
         self.settings.frosted_panes && self.glass_active()
     }
@@ -3198,6 +3201,20 @@ impl CobDeckApp {
     /// becoming as light as the sidebar.
     pub(super) fn pane_surface(&self) -> Option<(u32, u8)> {
         if !self.pane_glass_active() {
+            return None;
+        }
+        Some((self.theme.editor_bg, self.theme.pane_alpha()?))
+    }
+
+    /// Whether the file editor follows the frosted window independently of
+    /// the terminal panes.
+    pub(super) fn editor_glass_active(&self) -> bool {
+        self.settings.frosted_editor && self.glass_active()
+    }
+
+    /// The editor tint and its opacity, or `None` for the opaque editor plane.
+    pub(super) fn editor_surface(&self) -> Option<(u32, u8)> {
+        if !self.editor_glass_active() {
             return None;
         }
         Some((self.theme.editor_bg, self.theme.pane_alpha()?))
@@ -3226,20 +3243,26 @@ impl CobDeckApp {
         }
     }
 
-    /// The glass surface for a content area, or `opaque` when frosted panes
-    /// are off. The pane well and the editor panel share it so the content
-    /// side reads as one sheet rather than two different planes.
-    pub(super) fn glass_surface_bg(&self, opaque: u32) -> Rgba {
+    /// The terminal pane surface, or `opaque` when frosted panes are off.
+    pub(super) fn pane_surface_bg(&self, opaque: u32) -> Rgba {
         match self.pane_surface() {
             Some((tint, alpha)) => self.theme.translucent(tint, alpha),
             None => rgba(opaque),
         }
     }
 
-    /// The pane well behind every terminal pane. It matches the editor panel
-    /// so the p_2 gutter cannot show a darker seam around a translucent pane.
+    /// The editor surface, or `opaque` when the frosted editor is off.
+    pub(super) fn editor_surface_bg(&self, opaque: u32) -> Rgba {
+        match self.editor_surface() {
+            Some((tint, alpha)) => self.theme.translucent(tint, alpha),
+            None => rgba(opaque),
+        }
+    }
+
+    /// The pane well behind every terminal pane. It matches the translucent
+    /// pane surface so the p_2 gutter cannot show a darker seam around it.
     pub(super) fn pane_well_bg(&self) -> Rgba {
-        self.glass_surface_bg(self.theme.bg)
+        self.pane_surface_bg(self.theme.bg)
     }
 
     /// A 1px rule on the bottom edge of a chrome bar. The titlebar and the four
@@ -3642,11 +3665,18 @@ impl Render for CobDeckApp {
                 .into_any_element()
         };
 
-        // Only build the sidebar's session list when it is on screen: it walks
-        // every workspace, tab and pane and allocates per session.
-        let sidebar = (!covering_modal && self.sidebar_open)
-            .then(|| self.sidebar(window, cx).into_any_element());
-        let sidebar_gutter = self.sidebar_gutter(cx);
+        // The collapsed sidebar is a status rail, so it stays on screen at the
+        // right dock rail's width. Only the expanded version walks every
+        // workspace, tab and pane to build its lists.
+        let sidebar = (!covering_modal).then(|| {
+            if self.sidebar_open {
+                self.sidebar(window, cx).into_any_element()
+            } else {
+                self.collapsed_sidebar(window, cx)
+            }
+        });
+        let sidebar_gutter =
+            (!covering_modal && self.sidebar_open).then(|| self.sidebar_gutter(cx));
         // The tab bar is chrome, but it is also per-frame element and string
         // work, and the scrim covers it. The titlebar stays so the window
         // controls do not move.
@@ -3804,7 +3834,7 @@ impl Render for CobDeckApp {
                     .flex_row()
                     .overflow_hidden()
                     .when_some(sidebar, |this, sidebar| {
-                        this.child(sidebar).child(sidebar_gutter)
+                        this.child(sidebar).children(sidebar_gutter)
                     })
                     .child(
                         div()
@@ -4403,67 +4433,66 @@ fn move_cursor_line(file: &mut OpenFile, down: bool) {
     file.cursor = offset + within;
 }
 
+/// One source for a command's two labels. The palette paints the localized
+/// label (through `tr_command`) and filters on both languages, so the lists
+/// cannot drift apart.
+fn palette_command_labels(command: PaletteCommand) -> (&'static str, &'static str) {
+    match command {
+        PaletteCommand::NewLocalWindow => ("New local window", "新建本地窗口"),
+        PaletteCommand::NewWorkspace => ("New workspace", "新建工作区"),
+        PaletteCommand::NewShell => ("New shell", "新建终端"),
+        PaletteCommand::SplitRight => ("Split right", "向右分屏"),
+        PaletteCommand::SplitDown => ("Split down", "向下分屏"),
+        PaletteCommand::ToggleFiles => ("Toggle files", "显示/隐藏文件栏"),
+        PaletteCommand::Git => ("Git", "Git 面板"),
+        PaletteCommand::ConnectSsh => ("Connect SSH", "连接 SSH"),
+        PaletteCommand::RefreshAgents => ("Refresh agents", "刷新 Agent"),
+        PaletteCommand::ExplainAgent => ("Explain agent state", "解释 Agent 状态"),
+        PaletteCommand::Settings => ("Settings", "设置"),
+    }
+}
+
 fn palette_commands(query: &str) -> Vec<PaletteItem> {
     let query = query.to_ascii_lowercase();
     let commands = [
         (
             PaletteCommand::NewLocalWindow,
-            "New local window",
             "open a separate local window",
         ),
-        (
-            PaletteCommand::NewShell,
-            "New shell",
-            "open a local shell tab",
-        ),
-        (
-            PaletteCommand::SplitRight,
-            "Split right",
-            "split the active pane",
-        ),
-        (
-            PaletteCommand::SplitDown,
-            "Split down",
-            "split the active pane",
-        ),
-        (
-            PaletteCommand::ToggleFiles,
-            "Toggle files",
-            "show or hide the right dock",
-        ),
-        (PaletteCommand::Git, "Git", "open the git panel"),
-        (
-            PaletteCommand::ConnectSsh,
-            "Connect SSH",
-            "open the SSH form",
-        ),
-        (
-            PaletteCommand::RefreshAgents,
-            "Refresh agents",
-            "rescan PATH",
-        ),
+        (PaletteCommand::NewWorkspace, "open a folder as a workspace"),
+        (PaletteCommand::NewShell, "open a local shell tab"),
+        (PaletteCommand::SplitRight, "split the active pane"),
+        (PaletteCommand::SplitDown, "split the active pane"),
+        (PaletteCommand::ToggleFiles, "show or hide the right dock"),
+        (PaletteCommand::Git, "open the git panel"),
+        (PaletteCommand::ConnectSsh, "open the SSH form"),
+        (PaletteCommand::RefreshAgents, "rescan PATH"),
         (
             PaletteCommand::ExplainAgent,
-            "Explain agent state",
             "why the active pane has its status",
         ),
-        (
-            PaletteCommand::Settings,
-            "Settings",
-            "language, agents, shortcuts",
-        ),
+        (PaletteCommand::Settings, "language, agents, shortcuts"),
     ];
     commands
         .into_iter()
-        .filter(|(_, label, detail)| {
-            query.is_empty()
-                || label.to_ascii_lowercase().contains(&query)
+        .filter(|(command, detail)| {
+            if query.is_empty() {
+                return true;
+            }
+            // The row paints the localized label, so a query in either
+            // language must find it; the detail is matched as painted.
+            let (en, zh) = palette_command_labels(*command);
+            en.to_ascii_lowercase().contains(&query)
+                || zh.contains(&query)
                 || detail.to_ascii_lowercase().contains(&query)
         })
-        .map(|(command, label, detail)| PaletteItem::Command {
-            command,
-            label: label.to_string(),
-            detail: detail.to_string(),
+        .map(|(command, detail)| {
+            let (en, _) = palette_command_labels(command);
+            PaletteItem::Command {
+                command,
+                label: en.to_string(),
+                detail: detail.to_string(),
+            }
         })
         .collect()
 }
@@ -4633,6 +4662,28 @@ mod tests {
                 "{owner:?} paints a full-window scrim"
             );
         }
+    }
+
+    /// The palette row is painted with the localized label, so a Chinese query
+    /// must find the commands just like an English one.
+    #[test]
+    fn new_workspace_command_is_searchable_in_both_languages() {
+        let finds = |query: &str| {
+            palette_commands(query).into_iter().any(|item| {
+                matches!(
+                    item,
+                    PaletteItem::Command {
+                        command: PaletteCommand::NewWorkspace,
+                        ..
+                    }
+                )
+            })
+        };
+        assert!(finds(""), "commands are listed before anything is typed");
+        assert!(finds("workspace"), "the English label matches");
+        assert!(finds("工作区"), "the Chinese label matches");
+        assert!(finds("新建工作区"));
+        assert!(!finds("ssh"), "an unrelated query filters it out");
     }
 
     /// Element ids must be unique per interactive element: two rows (or two

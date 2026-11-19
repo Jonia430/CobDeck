@@ -255,19 +255,24 @@ impl CobDeckApp {
     }
 
     pub(super) fn editor_width_max(&self, viewport_width: f32) -> f32 {
-        let sidebar = if self.sidebar_open {
-            self.settings.sidebar_width
-        } else {
-            0.0
-        };
+        let sidebar = self.sidebar_layout_width();
         let dock = DOCK_RAIL_WIDTH
             + if self.show_dock {
                 self.settings.dock_width + SPLITTER_WIDTH
             } else {
                 0.0
             };
-        (viewport_width - sidebar - SPLITTER_WIDTH - dock - SPLITTER_WIDTH - MIN_TERMINAL_WIDTH)
-            .clamp(320.0, 1200.0)
+        (viewport_width - sidebar - dock - SPLITTER_WIDTH - MIN_TERMINAL_WIDTH).clamp(320.0, 1200.0)
+    }
+
+    /// Sidebar footprint including its resize seam when expanded. A collapsed
+    /// sidebar keeps the same width as the right FILES/SEARCH/GIT rail.
+    pub(super) fn sidebar_layout_width(&self) -> f32 {
+        if self.sidebar_open {
+            self.settings.sidebar_width + SPLITTER_WIDTH
+        } else {
+            DOCK_RAIL_WIDTH
+        }
     }
 
     pub(super) fn editor_panel_width(&self, viewport_width: f32) -> f32 {
@@ -277,11 +282,7 @@ impl CobDeckApp {
     }
 
     pub(super) fn dock_width_max(&self, viewport_width: f32) -> f32 {
-        let sidebar = if self.sidebar_open {
-            self.settings.sidebar_width
-        } else {
-            0.0
-        };
+        let sidebar = self.sidebar_layout_width();
         let editor = if self.editors.is_empty() || self.settings.editor_mode == EditorMode::Drawer {
             0.0
         } else {
@@ -289,7 +290,6 @@ impl CobDeckApp {
         };
         (viewport_width
             - sidebar
-            - SPLITTER_WIDTH
             - editor
             - SPLITTER_WIDTH
             - DOCK_RAIL_WIDTH
@@ -539,6 +539,13 @@ impl CobDeckApp {
                 if self.settings.window_material {
                     self.settings.frosted_panes = !self.settings.frosted_panes;
                     self.apply_terminal_style(cx);
+                }
+            }
+            SettingsToggle::FrostedEditor => {
+                // The editor surface reads this independently of terminal
+                // panes and repaints on the settings notification.
+                if self.settings.window_material {
+                    self.settings.frosted_editor = !self.settings.frosted_editor;
                 }
             }
             SettingsToggle::MultiHostWindow => {
@@ -1346,6 +1353,14 @@ impl CobDeckApp {
             SettingsToggle::FrostedPanes,
             cx,
         );
+        let editor_row = self.settings_toggle_row(
+            "frosted-editor",
+            self.tr("Frosted editor", "毛玻璃编辑器"),
+            !self.settings.window_material,
+            self.settings.frosted_editor,
+            SettingsToggle::FrostedEditor,
+            cx,
+        );
 
         let mut rows = vec![language_row, theme_row];
         if let Some(problem) = theme_problem {
@@ -1433,6 +1448,7 @@ impl CobDeckApp {
         rows.push(ui_font_row);
         rows.push(window_row);
         rows.push(panes_row);
+        rows.push(editor_row);
 
         settings_section(theme, self.tr("APPEARANCE", "外观"), None, rows)
     }

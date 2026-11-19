@@ -11,7 +11,6 @@ const DRAWER_LEFT_RATIO: f32 = 0.25;
 const DRAWER_MIN_WIDTH: f32 = 160.0;
 const DRAWER_OVERLAY_ALPHA: u8 = 0x4d;
 const DRAWER_RADIUS: f32 = 12.0;
-pub(super) const EDITOR_DRAWER_TOGGLE_WIDTH: f32 = 32.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct EditorDrawerBounds {
@@ -30,7 +29,7 @@ fn editor_drawer_bounds(
     sidebar_width: Option<f32>,
     dock_panel_width: Option<f32>,
 ) -> EditorDrawerBounds {
-    let sidebar_total = sidebar_width.map_or(0.0, |width| width + SPLITTER_WIDTH);
+    let sidebar_total = sidebar_width.unwrap_or(0.0);
     let dock_inset = DOCK_RAIL_WIDTH + dock_panel_width.map_or(0.0, |width| width + SPLITTER_WIDTH);
     let right = (viewport_width - dock_inset).max(0.0);
     // Keep a minimal editor at the smallest supported window size. On wider
@@ -127,35 +126,11 @@ impl CobDeckApp {
         let bounds = editor_drawer_bounds(
             viewport_width,
             viewport_height,
-            self.sidebar_open.then_some(self.settings.sidebar_width),
+            Some(self.sidebar_layout_width()),
             dock_panel_width,
         );
         if !self.editor_drawer_open && !self.editor_drawer_closing {
-            return kit::icon_button(
-                div()
-                    .id("editor-drawer-expand")
-                    .absolute()
-                    .occlude()
-                    .top(px(bounds.top))
-                    .right(px(bounds.dock_inset))
-                    .w(px(EDITOR_DRAWER_TOGGLE_WIDTH))
-                    .h(px(TOP_BAR_HEIGHT))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(self.chrome_bg(self.theme.panel))
-                    .border_l_1()
-                    .border_b_1()
-                    .border_color(rgba(self.theme.border))
-                    .text_xs()
-                    .text_color(rgba(self.theme.muted)),
-                &self.theme,
-            )
-            .on_click(cx.listener(|this, _event, window, cx| {
-                this.toggle_editor_drawer(window, cx);
-            }))
-            .child("«")
-            .into_any_element();
+            return div().into_any_element();
         }
 
         let animation = self.enter_animation();
@@ -193,7 +168,7 @@ impl CobDeckApp {
             .rounded_l(px(DRAWER_RADIUS))
             .border_l_1()
             .border_color(rgba(self.theme.border))
-            .bg(self.glass_surface_bg(self.theme.editor_bg))
+            .bg(self.editor_surface_bg(self.theme.editor_bg))
             .shadow(material::drawer_shadow(&self.theme))
             .occlude()
             .on_mouse_down(
@@ -249,7 +224,7 @@ mod tests {
 
     #[test]
     fn drawer_bounds_match_the_reference_window() {
-        let bounds = editor_drawer_bounds(1720.0, 1000.0, Some(248.0), Some(288.0));
+        let bounds = editor_drawer_bounds(1720.0, 1000.0, Some(249.0), Some(288.0));
         assert_eq!(
             bounds,
             EditorDrawerBounds {
@@ -266,7 +241,7 @@ mod tests {
 
     #[test]
     fn drawer_bounds_keep_a_usable_editor_at_the_minimum_window_width() {
-        let bounds = editor_drawer_bounds(760.0, 600.0, Some(248.0), Some(288.0));
+        let bounds = editor_drawer_bounds(760.0, 600.0, Some(249.0), Some(288.0));
         assert_eq!(bounds.width, DRAWER_MIN_WIDTH);
         assert_eq!(bounds.left, 265.0);
         assert_eq!(bounds.strip, 16.0);
@@ -275,19 +250,25 @@ mod tests {
 
     #[test]
     fn drawer_bounds_track_closed_sidebar_and_dock() {
+        let collapsed_sidebar =
+            editor_drawer_bounds(1720.0, 1000.0, Some(DOCK_RAIL_WIDTH), Some(288.0));
+        assert_eq!(collapsed_sidebar.left, 430.0);
+        assert_eq!(collapsed_sidebar.strip, 384.0);
+        assert_eq!(collapsed_sidebar.width, 955.0);
+
         let no_sidebar = editor_drawer_bounds(1720.0, 1000.0, None, Some(288.0));
         assert_eq!(no_sidebar.left, 430.0);
         assert_eq!(no_sidebar.strip, 430.0);
         assert_eq!(no_sidebar.width, 955.0);
 
-        let no_dock = editor_drawer_bounds(1720.0, 1000.0, Some(248.0), None);
+        let no_dock = editor_drawer_bounds(1720.0, 1000.0, Some(249.0), None);
         assert_eq!(no_dock.right, 1674.0);
         assert_eq!(no_dock.width, 1244.0);
     }
 
     #[test]
     fn a_wide_sidebar_grows_the_terminal_strip() {
-        let bounds = editor_drawer_bounds(1720.0, 1000.0, Some(360.0), Some(288.0));
+        let bounds = editor_drawer_bounds(1720.0, 1000.0, Some(361.0), Some(288.0));
         assert_eq!(bounds.left, 521.0);
         assert_eq!(bounds.strip, 160.0);
         assert_eq!(bounds.width, 864.0);

@@ -4,12 +4,23 @@
 //! still take `CobDeckApp`; they share the state defined in the parent module.
 
 use super::pane_icons::{
-    SPLIT_COLUMN_ICON, SPLIT_ROW_ICON, WORKSPACE_ICON, ZOOM_IN_ICON, ZOOM_OUT_ICON, pane_icon,
+    NEW_WORKSPACE_ICON, SIDEBAR_COLLAPSE_ICON, SIDEBAR_EXPAND_ICON, SPLIT_COLUMN_ICON,
+    SPLIT_ROW_ICON, TIP_ICON, WORKSPACE_ICON, ZOOM_IN_ICON, ZOOM_OUT_ICON, pane_icon,
+    svg_path_icon,
 };
 use super::*;
 use gpui::AnimationExt;
 
 impl CobDeckApp {
+    fn workspace_status_indicator(&self, tone: theme::Tone) -> AnyElement {
+        div()
+            .size(px(8.0))
+            .flex_shrink_0()
+            .rounded(px(2.0))
+            .bg(rgba(self.theme.tone(tone)))
+            .into_any_element()
+    }
+
     fn session_status_indicator(&self, status: SessionStatus, pane_id: &str) -> AnyElement {
         let dot = div()
             .size(px(6.0))
@@ -119,7 +130,15 @@ impl CobDeckApp {
                 .text_color(rgba(name_colour))
                 .child(workspace_name),
         )
-        .child(badge);
+        .child(
+            div()
+                .w(px(18.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(badge),
+        );
         if !enabled {
             // A disconnected host keeps its rows visible but inert; it has no
             // sessions to switch to until it reconnects.
@@ -298,6 +317,401 @@ impl CobDeckApp {
         .into_any_element()
     }
 
+    /// The collapsed sidebar keeps the right dock rail's width. Workspace and
+    /// session rows lose their labels entirely; their status dots remain as
+    /// the only navigation and monitoring signal.
+    pub(super) fn collapsed_sidebar(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active_workspace_id = self.workspaces.active_id().map(str::to_string);
+        let active_host_id = self.active_host_id();
+        let sidebar_height = (logical_window_size(window).1 - TITLEBAR_HEIGHT).max(0.0);
+        let workspace_max = (sidebar_height
+            - TOP_BAR_HEIGHT
+            - SIDEBAR_SECTION_SPLITTER
+            - SIDEBAR_SESSION_HEADER
+            - SIDEBAR_TOGGLE_HEIGHT
+            - MIN_SESSION_PANEL)
+            .max(MIN_WORKSPACE_LIST);
+        let workspace_height = self
+            .settings
+            .sidebar_workspaces_height
+            .clamp(MIN_WORKSPACE_LIST, workspace_max);
+        let hosts = self.host_summaries();
+        let multi_host = hosts.len() > 1;
+        let mut workspace_signals = Vec::new();
+
+        if hosts.is_empty() {
+            for summary in self.workspace_summaries() {
+                let workspace_id = summary.id.clone();
+                let workspace_id_for_click = workspace_id.clone();
+                let is_active = active_workspace_id.as_deref() == Some(workspace_id.as_str());
+                let name = self
+                    .workspaces
+                    .get(&workspace_id)
+                    .map(|workspace| workspace.name.clone())
+                    .unwrap_or_else(|| workspace_id.clone());
+                let theme = self.theme.clone();
+                workspace_signals.push(
+                    kit::rail_button(
+                        div()
+                            .id(self.element_id("collapsed-workspace", &workspace_id))
+                            .w(px(38.0))
+                            .h(px(26.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(self.theme.metrics().radius_sm)),
+                        &self.theme,
+                        is_active,
+                    )
+                    .tooltip(move |_window, cx| {
+                        cx.new(|_| TextTooltip::new(theme.clone(), vec![name.clone()]))
+                            .into()
+                    })
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.switch_workspace(&workspace_id_for_click, window, cx);
+                    }))
+                    .child(self.workspace_status_indicator(summary.tone))
+                    .into_any_element(),
+                );
+            }
+        } else {
+            for host in &hosts {
+                let host_id = host.identity.id();
+                let enabled = host.connection.is_connected();
+                for summary in &host.workspaces {
+                    let workspace_id = summary.id.clone();
+                    let host_id_for_click = host_id.clone();
+                    let workspace_id_for_click = workspace_id.clone();
+                    let is_active = host.active
+                        && active_workspace_id.as_deref() == Some(workspace_id.as_str());
+                    let key = if multi_host {
+                        format!("{host_id}:{workspace_id}")
+                    } else {
+                        workspace_id.clone()
+                    };
+                    let name = if active_host_id.as_deref() == Some(host_id.as_str()) {
+                        self.workspaces.get(&workspace_id).map(|workspace| {
+                            format!("{} · {}", host.identity.address(), workspace.name)
+                        })
+                    } else {
+                        self.hosts.get(&host_id).and_then(|slot| {
+                            slot.state.workspaces.get(&workspace_id).map(|workspace| {
+                                format!("{} · {}", host.identity.address(), workspace.name)
+                            })
+                        })
+                    }
+                    .unwrap_or_else(|| host.identity.address());
+                    let theme = self.theme.clone();
+                    let dot_colour = if enabled {
+                        self.theme.tone(summary.tone)
+                    } else {
+                        self.theme.faint
+                    };
+                    workspace_signals.push(
+                        kit::rail_button(
+                            div()
+                                .id(self.element_id("collapsed-workspace", &key))
+                                .w(px(38.0))
+                                .h(px(26.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(self.theme.metrics().radius_sm)),
+                            &self.theme,
+                            is_active,
+                        )
+                        .tooltip(move |_window, cx| {
+                            cx.new(|_| TextTooltip::new(theme.clone(), vec![name.clone()]))
+                                .into()
+                        })
+                        .when(enabled, |button| {
+                            button.on_click(cx.listener(move |this, _event, window, cx| {
+                                this.open_workspace_on_host(
+                                    &host_id_for_click,
+                                    &workspace_id_for_click,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                        })
+                        .child(if enabled {
+                            self.workspace_status_indicator(summary.tone)
+                        } else {
+                            div()
+                                .size(px(8.0))
+                                .flex_shrink_0()
+                                .rounded(px(2.0))
+                                .bg(rgba(dot_colour))
+                                .into_any_element()
+                        })
+                        .into_any_element(),
+                    );
+                }
+            }
+        }
+
+        let show_terminals = self
+            .workspaces
+            .active()
+            .map(|workspace| workspace.show_terminals)
+            .unwrap_or(false);
+        let sessions = match active_workspace_id.as_deref() {
+            Some(id) => collect_sidebar_sessions(
+                &self.theme,
+                id,
+                &self.layout,
+                Some(&self.panes),
+                None,
+                true,
+                show_terminals,
+            ),
+            None => Vec::new(),
+        };
+        let mut session_signals = Vec::new();
+        for session in &sessions {
+            let workspace_id = session.workspace_id.clone();
+            let tab_id = session.tab_id.clone();
+            let pane_id = session.pane_id.clone();
+            let pane_id_for_click = pane_id.clone();
+            let status = session.status;
+            let title = session.title.clone();
+            let detail = self.tr_status(status).to_string();
+            let theme = self.theme.clone();
+            session_signals.push(
+                kit::rail_button(
+                    div()
+                        .id(self.element_id("collapsed-session", &pane_id))
+                        .w(px(38.0))
+                        .h(px(26.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(self.theme.metrics().radius_sm)),
+                    &self.theme,
+                    session.active,
+                )
+                .tooltip(move |_window, cx| {
+                    cx.new(|_| TextTooltip::new(theme.clone(), vec![title.clone(), detail.clone()]))
+                        .into()
+                })
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    if this.workspaces.active_id() != Some(workspace_id.as_str()) {
+                        this.switch_workspace(&workspace_id, window, cx);
+                    }
+                    if this.layout.activate_tab(&tab_id) {
+                        this.activate_pane(&tab_id, &pane_id_for_click, window, cx);
+                    }
+                }))
+                .child(self.session_status_indicator(status, &pane_id))
+                .into_any_element(),
+            );
+        }
+
+        let section_group = SharedString::from("collapsed-sidebar-section-splitter");
+        let section_drag_theme = self.theme.clone();
+        div()
+            .id("collapsed-sidebar")
+            .w(px(DOCK_RAIL_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .bg(self.chrome_bg(self.theme.panel))
+            .border_r_1()
+            .border_color(rgba(self.theme.border))
+            .on_drag_move::<SidebarSectionDrag>(cx.listener(
+                |this, event: &gpui::DragMoveEvent<SidebarSectionDrag>, window, cx| {
+                    let available = (logical_window_size(window).1 - TITLEBAR_HEIGHT).max(0.0);
+                    let max = (available
+                        - TOP_BAR_HEIGHT
+                        - SIDEBAR_SECTION_SPLITTER
+                        - SIDEBAR_SESSION_HEADER
+                        - SIDEBAR_TOGGLE_HEIGHT
+                        - MIN_SESSION_PANEL)
+                        .max(MIN_WORKSPACE_LIST);
+                    let height = (f32::from(event.event.position.y - event.bounds.origin.y)
+                        - TOP_BAR_HEIGHT)
+                        .clamp(MIN_WORKSPACE_LIST, max);
+                    if height != this.settings.sidebar_workspaces_height {
+                        this.settings.sidebar_workspaces_height = height;
+                        cx.notify();
+                    }
+                },
+            ))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(TOP_BAR_HEIGHT))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        kit::rail_button(
+                            div()
+                                .id("collapsed-add-workspace")
+                                .w(px(28.0))
+                                .h(px(24.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(self.theme.metrics().radius_sm)),
+                            &self.theme,
+                            false,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.open_context_menu(
+                                    ContextMenuTarget::WorkspaceArea,
+                                    f32::from(event.position.x),
+                                    f32::from(event.position.y),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(svg_path_icon(
+                            NEW_WORKSPACE_ICON,
+                            self.theme.muted,
+                            16.0,
+                        )),
+                    )
+                    .child(self.chrome_rule(self.theme.border)),
+            )
+            .child(
+                div()
+                    .id("collapsed-workspace-scroll")
+                    .h(px(workspace_height))
+                    .w_full()
+                    .flex_shrink_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .py_1()
+                    .children(workspace_signals),
+            )
+            .child(
+                div()
+                    .id("collapsed-sidebar-section-splitter")
+                    .relative()
+                    .h(px(SIDEBAR_SECTION_SPLITTER))
+                    .w_full()
+                    .flex_shrink_0()
+                    .group(section_group.clone())
+                    .cursor(CursorStyle::ResizeUpDown)
+                    .on_drag(SidebarSectionDrag, move |_, _, _, cx| {
+                        cx.new(|_| HorizontalDragGhost {
+                            theme: section_drag_theme.clone(),
+                        })
+                    })
+                    .on_click(cx.listener(|this, event: &ClickEvent, _window, cx| {
+                        let is_double = matches!(
+                            event,
+                            ClickEvent::Mouse(MouseClickEvent { down, .. }) if down.click_count >= 2
+                        );
+                        if is_double {
+                            this.settings.sidebar_workspaces_height =
+                                cob_config::DEFAULT_SIDEBAR_WORKSPACES_HEIGHT;
+                            this.save_settings();
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.save_settings();
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            this.save_settings();
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(3.0))
+                            .left_0()
+                            .right_0()
+                            .h(px(1.0))
+                            .bg(rgba(self.theme.separator))
+                            .group_hover(section_group.clone(), |style| {
+                                style.bg(rgba(self.theme.accent_border))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(2.0))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w(px(24.0))
+                                    .h(px(3.0))
+                                    .rounded_full()
+                                    .bg(rgba(self.theme.border))
+                                    .group_hover(section_group, |style| {
+                                        style.bg(rgba(self.theme.accent_border))
+                                    }),
+                            ),
+                    ),
+            )
+            .child(div().h(px(SIDEBAR_SESSION_HEADER)).w_full().flex_shrink_0())
+            .child(
+                div()
+                    .id("collapsed-session-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_1()
+                    .py_1()
+                    .children(session_signals),
+            )
+            .child(
+                kit::rail_button(
+                    div()
+                        .id("expand-sidebar-bottom")
+                        .w_full()
+                        .h(px(SIDEBAR_TOGGLE_HEIGHT))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .border_t_1()
+                        .border_color(rgba(self.theme.border))
+                        .text_color(rgba(self.theme.muted)),
+                    &self.theme,
+                    false,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.sidebar_open = true;
+                    cx.notify();
+                }))
+                .child(svg_path_icon(SIDEBAR_EXPAND_ICON, self.theme.muted, 16.0)),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_workspace_id = self.workspaces.active_id().map(str::to_string);
         let active_workspace_name = self
@@ -351,6 +765,7 @@ impl CobDeckApp {
             - TOP_BAR_HEIGHT
             - SIDEBAR_SECTION_SPLITTER
             - SIDEBAR_SESSION_HEADER
+            - SIDEBAR_TOGGLE_HEIGHT
             - MIN_SESSION_PANEL)
             .max(MIN_WORKSPACE_LIST);
         let workspace_height = self
@@ -498,14 +913,18 @@ impl CobDeckApp {
             )
             .children(attention_summary)
             .child(
-                kit::icon_button(
+                kit::rail_button(
                     div()
                         .id("add-workspace")
-                        .px_1()
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .rounded(px(self.theme.metrics().radius_sm))
-                        .text_xs()
                         .text_color(rgba(self.theme.muted)),
                     &self.theme,
+                    false,
                 )
                 .on_mouse_down(
                     MouseButton::Left,
@@ -520,7 +939,7 @@ impl CobDeckApp {
                         );
                     }),
                 )
-                .child("+"),
+                .child(svg_path_icon(NEW_WORKSPACE_ICON, self.theme.muted, 16.0)),
             )
             .child(self.chrome_rule(self.theme.border));
 
@@ -691,7 +1110,7 @@ impl CobDeckApp {
                         cx,
                     );
                 }))
-                .child("?"),
+                .child(svg_path_icon(TIP_ICON, self.theme.muted, 14.0)),
             );
 
         let mut session_rows = Vec::new();
@@ -877,6 +1296,7 @@ impl CobDeckApp {
                         - TOP_BAR_HEIGHT
                         - SIDEBAR_SECTION_SPLITTER
                         - SIDEBAR_SESSION_HEADER
+                        - SIDEBAR_TOGGLE_HEIGHT
                         - MIN_SESSION_PANEL)
                         .max(MIN_WORKSPACE_LIST);
                     let height = (f32::from(event.event.position.y - event.bounds.origin.y)
@@ -972,6 +1392,44 @@ impl CobDeckApp {
                         .child(div().child("×")),
                 )
             })
+            .child(
+                kit::rail_button(
+                    div()
+                        .id("collapse-sidebar-bottom")
+                        .w_full()
+                        .h(px(SIDEBAR_TOGGLE_HEIGHT))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .border_t_1()
+                        .border_color(rgba(self.theme.border))
+                        .text_size(crate::ui::ui_size(11.0))
+                        .text_color(rgba(self.theme.muted)),
+                    &self.theme,
+                    false,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.sidebar_open = false;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .w(px(DOCK_RAIL_WIDTH))
+                        .h_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(svg_path_icon(SIDEBAR_COLLAPSE_ICON, self.theme.muted, 16.0)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .child(self.tr("Collapse workspace sidebar", "折叠工作区侧栏")),
+                ),
+            )
     }
     pub(super) fn sidebar_gutter(&self, cx: &mut Context<Self>) -> AnyElement {
         let group = SharedString::from("sidebar-splitter");
@@ -1048,6 +1506,20 @@ impl CobDeckApp {
     pub(super) fn tab_bar(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut tabs = Vec::new();
         let active = self.layout.active_tab.clone();
+        // The strip scrolls sideways once the tabs outgrow the window, so the
+        // active tab must be brought back into view. Every activation source
+        // (click, shortcut, sidebar, a new tab, a restored layout) ends up in
+        // `Layout::active_tab`, so comparing it here covers all of them.
+        let active_changed = self.pane_tabs_active_seen.borrow().as_deref() != active.as_deref();
+        if active_changed {
+            if let Some(index) = active
+                .as_deref()
+                .and_then(|id| self.layout.tabs.iter().position(|tab| tab.id == id))
+            {
+                self.pane_tabs_scroll.scroll_to_item(index);
+            }
+            *self.pane_tabs_active_seen.borrow_mut() = active.clone();
+        }
         for tab in &self.layout.tabs {
             let is_active = active.as_deref() == Some(tab.id.as_str());
             let title = tab.title.clone();
@@ -1072,6 +1544,9 @@ impl CobDeckApp {
                     &self.theme,
                     is_active,
                 )
+                // The strip scrolls instead of shrinking the tabs: keep the
+                // natural width so the overflow has somewhere to go.
+                .flex_shrink_0()
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -1130,7 +1605,40 @@ impl CobDeckApp {
             .flex()
             .items_center()
             .bg(self.chrome_bg(self.theme.panel))
-            .children(tabs)
+            .child(
+                // The tabs live in their own horizontal scroll container. It
+                // sizes to its content and shrinks to the available width, so
+                // the `+` button stays reachable no matter how many tabs are
+                // open, and a vertical wheel over the row scrolls it sideways.
+                div()
+                    .id("pane-tabs-scroll")
+                    .min_w(px(0.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.pane_tabs_scroll)
+                    .on_scroll_wheel(cx.listener(
+                        |this, event: &gpui::ScrollWheelEvent, _window, cx| {
+                            let delta = event.delta.pixel_delta(px(20.0));
+                            let handle = &this.pane_tabs_scroll;
+                            let offset = handle.offset();
+                            let max_x = f32::from(handle.max_offset().width);
+                            let next =
+                                (f32::from(offset.x) + f32::from(delta.x) + f32::from(delta.y))
+                                    .clamp(-max_x, 0.0);
+                            if px(next) != offset.x {
+                                handle.set_offset(Point {
+                                    x: px(next),
+                                    y: px(0.0),
+                                });
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .children(tabs),
+            )
             .child(
                 kit::icon_button(
                     div()
@@ -1139,6 +1647,7 @@ impl CobDeckApp {
                         .h_full()
                         .flex()
                         .items_center()
+                        .flex_shrink_0()
                         .text_color(rgba(self.theme.muted)),
                     &self.theme,
                 )

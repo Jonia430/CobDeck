@@ -938,7 +938,11 @@ impl TerminalView {
                 .completion
                 .as_ref()
                 .is_some_and(|state| state.selected().is_some());
-            if let Some(action) = completion_action(&keystroke.key, mods, selected) {
+            let solo = self
+                .completion
+                .as_ref()
+                .is_some_and(|state| state.candidates().len() == 1);
+            if let Some(action) = completion_action(&keystroke.key, mods, selected, solo) {
                 match action {
                     CompletionAction::Next | CompletionAction::Previous => {
                         let change = self.completion.as_mut().and_then(|state| {
@@ -2785,13 +2789,23 @@ enum CompletionAction {
 /// highlighted row, and Escape dismisses it. Enter is never a menu key: the
 /// highlighted row is already on the line, so Enter always runs the line.
 ///
+/// `solo` says the menu holds a single candidate, so there is no list to choose
+/// from: Tab then accepts that row exactly like Right, instead of staying open
+/// with nothing to move to.
+///
 /// Menu keys are bare: with Ctrl, Alt or Cmd the chord belongs to the shell or
 /// to an app shortcut.
-fn completion_action(key: &str, mods: Modifiers, selected: bool) -> Option<CompletionAction> {
+fn completion_action(
+    key: &str,
+    mods: Modifiers,
+    selected: bool,
+    solo: bool,
+) -> Option<CompletionAction> {
     if mods.ctrl || mods.alt || mods.meta {
         return None;
     }
     match key {
+        "tab" if selected && solo => Some(CompletionAction::Accept),
         "tab" if mods.shift => Some(CompletionAction::Previous),
         "tab" => Some(CompletionAction::Next),
         "down" => selected.then_some(CompletionAction::Next),
@@ -3696,35 +3710,41 @@ mod tests {
     fn completion_keys_are_bare_and_ordered() {
         let none = Modifiers::NONE;
         assert_eq!(
-            completion_action("tab", none, true),
+            completion_action("tab", none, true, false),
             Some(CompletionAction::Next)
         );
         assert_eq!(
-            completion_action("tab", Modifiers::shift(), true),
+            completion_action("tab", Modifiers::shift(), true, false),
             Some(CompletionAction::Previous)
         );
         assert_eq!(
-            completion_action("down", none, true),
+            completion_action("down", none, true, false),
             Some(CompletionAction::Next)
         );
         assert_eq!(
-            completion_action("up", none, true),
+            completion_action("up", none, true, false),
             Some(CompletionAction::Previous)
         );
         assert_eq!(
-            completion_action("right", none, true),
+            completion_action("right", none, true, false),
             Some(CompletionAction::Accept)
         );
         // Enter is never a menu key: it always runs the line on the screen.
-        assert_eq!(completion_action("enter", none, true), None);
+        assert_eq!(completion_action("enter", none, true, false), None);
         assert_eq!(
-            completion_action("escape", none, true),
+            completion_action("escape", none, true, false),
             Some(CompletionAction::Cancel)
         );
         // Modified chords belong to the shell or to an app shortcut.
-        assert_eq!(completion_action("tab", Modifiers::ctrl(), true), None);
-        assert_eq!(completion_action("enter", Modifiers::ctrl(), true), None);
-        assert_eq!(completion_action("a", none, true), None);
+        assert_eq!(
+            completion_action("tab", Modifiers::ctrl(), true, false),
+            None
+        );
+        assert_eq!(
+            completion_action("enter", Modifiers::ctrl(), true, false),
+            None
+        );
+        assert_eq!(completion_action("a", none, true, false), None);
     }
 
     #[test]
@@ -3732,35 +3752,35 @@ mod tests {
         let none = Modifiers::NONE;
         // Nothing is selected, so Up/Down recall the shell's own history and
         // Enter still runs the typed line.
-        assert_eq!(completion_action("up", none, false), None);
-        assert_eq!(completion_action("down", none, false), None);
-        assert_eq!(completion_action("enter", none, false), None);
-        assert_eq!(completion_action("right", none, false), None);
+        assert_eq!(completion_action("up", none, false, false), None);
+        assert_eq!(completion_action("down", none, false, false), None);
+        assert_eq!(completion_action("enter", none, false, false), None);
+        assert_eq!(completion_action("right", none, false, false), None);
         // Tab enters the list; Escape dismisses it.
         assert_eq!(
-            completion_action("tab", none, false),
+            completion_action("tab", none, false, false),
             Some(CompletionAction::Next)
         );
         assert_eq!(
-            completion_action("tab", Modifiers::shift(), false),
+            completion_action("tab", Modifiers::shift(), false, false),
             Some(CompletionAction::Previous)
         );
         assert_eq!(
-            completion_action("escape", none, false),
+            completion_action("escape", none, false, false),
             Some(CompletionAction::Cancel)
         );
         // Arrows are menu keys only once Tab (or an earlier arrow) selected a
         // row; the step itself is covered by `cob-history`.
         assert_eq!(
-            completion_action("up", none, true),
+            completion_action("up", none, true, false),
             Some(CompletionAction::Previous)
         );
         assert_eq!(
-            completion_action("down", none, true),
+            completion_action("down", none, true, false),
             Some(CompletionAction::Next)
         );
         assert_eq!(
-            completion_action("right", none, true),
+            completion_action("right", none, true, false),
             Some(CompletionAction::Accept)
         );
     }
@@ -3770,15 +3790,40 @@ mod tests {
         let none = Modifiers::NONE;
         // A highlighted candidate is already on the shell's line, so Enter must
         // fall through and execute it instead of being consumed by the menu.
-        assert_eq!(completion_action("enter", none, true), None);
+        assert_eq!(completion_action("enter", none, true, false), None);
         // Right accepts it: the menu closes and the line stays as it is.
         assert_eq!(
-            completion_action("right", none, true),
+            completion_action("right", none, true, false),
             Some(CompletionAction::Accept)
         );
         // Without a highlighted row Right belongs to the shell (inline
         // prediction, caret motion), not to the menu.
-        assert_eq!(completion_action("right", none, false), None);
+        assert_eq!(completion_action("right", none, false, false), None);
+    }
+
+    #[test]
+    fn tab_accepts_a_one_row_menu_exactly_like_right() {
+        let none = Modifiers::NONE;
+        // A single candidate is a highlighted row, not a list to choose from:
+        // Tab closes it instead of sitting there with nothing to move to.
+        assert_eq!(
+            completion_action("tab", none, true, true),
+            Some(CompletionAction::Accept)
+        );
+        assert_eq!(
+            completion_action("tab", Modifiers::shift(), true, true),
+            Some(CompletionAction::Accept)
+        );
+        // A real list still navigates with Tab.
+        assert_eq!(
+            completion_action("tab", none, true, false),
+            Some(CompletionAction::Next)
+        );
+        // With nothing highlighted yet, Tab inserts the only candidate.
+        assert_eq!(
+            completion_action("tab", none, false, true),
+            Some(CompletionAction::Next)
+        );
     }
 
     #[test]

@@ -10,6 +10,178 @@
 use gpui::prelude::*;
 use gpui::{IntoElement, canvas, px, rgb};
 
+#[derive(Clone, Copy)]
+pub(super) enum SvgPathCommand {
+    Move(f32, f32),
+    Line(f32, f32),
+    Quad(f32, f32, f32, f32),
+    Cubic(f32, f32, f32, f32, f32, f32),
+    Arc(f32, f32, f32, bool, bool, f32, f32),
+    Close,
+}
+
+pub(super) const NEW_WORKSPACE_ICON: &[SvgPathCommand] = &[
+    SvgPathCommand::Move(0.497436, 0.124465),
+    SvgPathCommand::Cubic(0.290142, 0.124465, 0.122099, 0.292509, 0.122099, 0.499803),
+    SvgPathCommand::Cubic(0.122099, 0.707094, 0.290142, 0.875137, 0.497436, 0.875137),
+    SvgPathCommand::Cubic(0.704729, 0.875137, 0.872772, 0.707094, 0.872772, 0.499803),
+    SvgPathCommand::Cubic(0.872772, 0.292509, 0.704729, 0.124465, 0.497436, 0.124465),
+    SvgPathCommand::Close,
+    SvgPathCommand::Move(0.685104, 0.54672),
+    SvgPathCommand::Line(0.544353, 0.54672),
+    SvgPathCommand::Line(0.544353, 0.687472),
+    SvgPathCommand::Cubic(0.544353, 0.713379, 0.523348, 0.734384, 0.497436, 0.734384),
+    SvgPathCommand::Cubic(0.471523, 0.734384, 0.450519, 0.713379, 0.450519, 0.687472),
+    SvgPathCommand::Line(0.450519, 0.54672),
+    SvgPathCommand::Line(0.309768, 0.54672),
+    SvgPathCommand::Cubic(0.283861, 0.54672, 0.262851, 0.525711, 0.262851, 0.499803),
+    SvgPathCommand::Cubic(0.262851, 0.473891, 0.283861, 0.452881, 0.309768, 0.452881),
+    SvgPathCommand::Line(0.450519, 0.452881),
+    SvgPathCommand::Line(0.450519, 0.312129),
+    SvgPathCommand::Cubic(0.450519, 0.286217, 0.471523, 0.265217, 0.497436, 0.265217),
+    SvgPathCommand::Cubic(0.523348, 0.265217, 0.544353, 0.286217, 0.544353, 0.312129),
+    SvgPathCommand::Line(0.544353, 0.452881),
+    SvgPathCommand::Line(0.685104, 0.452881),
+    SvgPathCommand::Cubic(0.711016, 0.452881, 0.732021, 0.473891, 0.732021, 0.499803),
+    SvgPathCommand::Cubic(0.732022, 0.525711, 0.711017, 0.54672, 0.685104, 0.54672),
+    SvgPathCommand::Close,
+];
+
+pub(super) const TIP_ICON: &[SvgPathCommand] = &[
+    SvgPathCommand::Move(0.5, 0.0),
+    SvgPathCommand::Arc(0.5, 0.5, 0.0, false, false, 0.0, 0.5),
+    SvgPathCommand::Arc(0.5, 0.5, 0.0, false, false, 0.5, 1.0),
+    SvgPathCommand::Arc(0.5, 0.5, 0.0, false, false, 1.0, 0.5),
+    SvgPathCommand::Arc(0.5, 0.5, 0.0, false, false, 0.5, 0.0),
+    SvgPathCommand::Close,
+    SvgPathCommand::Move(0.5, 0.888889),
+    SvgPathCommand::Arc(0.388889, 0.388889, 0.0, true, true, 0.5, 0.111111),
+    SvgPathCommand::Arc(0.388889, 0.388889, 0.0, false, true, 0.5, 0.888889),
+    SvgPathCommand::Close,
+    SvgPathCommand::Move(0.527778, 0.444444),
+    SvgPathCommand::Line(0.472222, 0.444444),
+    SvgPathCommand::Arc(0.0277778, 0.0277778, 0.0, false, false, 0.444444, 0.472222),
+    SvgPathCommand::Line(0.444444, 0.694444),
+    SvgPathCommand::Arc(0.0277778, 0.0277778, 0.0, false, false, 0.472222, 0.722222),
+    SvgPathCommand::Line(0.527778, 0.722222),
+    SvgPathCommand::Arc(0.0277778, 0.0277778, 0.0, false, false, 0.555556, 0.694444),
+    SvgPathCommand::Line(0.555556, 0.472222),
+    SvgPathCommand::Arc(0.0277778, 0.0277778, 0.0, false, false, 0.527778, 0.444444),
+    SvgPathCommand::Close,
+    SvgPathCommand::Move(0.527778, 0.277778),
+    SvgPathCommand::Line(0.472222, 0.277778),
+    SvgPathCommand::Arc(0.0277778, 0.0277778, 0.0, false, false, 0.444444, 0.305556),
+    SvgPathCommand::Line(0.444444, 0.361111),
+    SvgPathCommand::Arc(0.0277778, 0.0277778, 0.0, false, false, 0.472222, 0.388889),
+    SvgPathCommand::Line(0.527778, 0.388889),
+    SvgPathCommand::Arc(0.0277778, 0.0277778, 0.0, false, false, 0.555556, 0.361111),
+    SvgPathCommand::Line(0.555556, 0.305556),
+    SvgPathCommand::Arc(0.0277778, 0.0277778, 0.0, false, false, 0.527778, 0.277778),
+    SvgPathCommand::Close,
+];
+
+pub(super) const SIDEBAR_COLLAPSE_ICON: &[SvgPathCommand] = &[
+    SvgPathCommand::Move(0.0, 0.05),
+    SvgPathCommand::Move(0.0375, 0.05),
+    SvgPathCommand::Line(0.9625, 0.05),
+    SvgPathCommand::Quad(1.0, 0.05, 1.0, 0.0875),
+    SvgPathCommand::Line(1.0, 0.0875),
+    SvgPathCommand::Quad(1.0, 0.125, 0.9625, 0.125),
+    SvgPathCommand::Line(0.0375, 0.125),
+    SvgPathCommand::Quad(0.0, 0.125, 0.0, 0.0875),
+    SvgPathCommand::Line(0.0, 0.0875),
+    SvgPathCommand::Quad(0.0, 0.05, 0.0375, 0.05),
+    SvgPathCommand::Close,
+    SvgPathCommand::Move(0.45, 0.325),
+    SvgPathCommand::Move(0.4875, 0.325),
+    SvgPathCommand::Line(0.9625, 0.325),
+    SvgPathCommand::Quad(1.0, 0.325, 1.0, 0.3625),
+    SvgPathCommand::Line(1.0, 0.3625),
+    SvgPathCommand::Quad(1.0, 0.4, 0.9625, 0.4),
+    SvgPathCommand::Line(0.4875, 0.4),
+    SvgPathCommand::Quad(0.45, 0.4, 0.45, 0.3625),
+    SvgPathCommand::Line(0.45, 0.3625),
+    SvgPathCommand::Quad(0.45, 0.325, 0.4875, 0.325),
+    SvgPathCommand::Close,
+    SvgPathCommand::Move(0.45, 0.6),
+    SvgPathCommand::Move(0.4875, 0.6),
+    SvgPathCommand::Line(0.9625, 0.6),
+    SvgPathCommand::Quad(1.0, 0.6, 1.0, 0.6375),
+    SvgPathCommand::Line(1.0, 0.6375),
+    SvgPathCommand::Quad(1.0, 0.675, 0.9625, 0.675),
+    SvgPathCommand::Line(0.4875, 0.675),
+    SvgPathCommand::Quad(0.45, 0.675, 0.45, 0.6375),
+    SvgPathCommand::Line(0.45, 0.6375),
+    SvgPathCommand::Quad(0.45, 0.6, 0.4875, 0.6),
+    SvgPathCommand::Close,
+    SvgPathCommand::Move(0.0, 0.875),
+    SvgPathCommand::Move(0.0375, 0.875),
+    SvgPathCommand::Line(0.9625, 0.875),
+    SvgPathCommand::Quad(1.0, 0.875, 1.0, 0.9125),
+    SvgPathCommand::Line(1.0, 0.9125),
+    SvgPathCommand::Quad(1.0, 0.95, 0.9625, 0.95),
+    SvgPathCommand::Line(0.0375, 0.95),
+    SvgPathCommand::Quad(0.0, 0.95, 0.0, 0.9125),
+    SvgPathCommand::Line(0.0, 0.9125),
+    SvgPathCommand::Quad(0.0, 0.875, 0.0375, 0.875),
+    SvgPathCommand::Close,
+    SvgPathCommand::Move(0.019725, 0.47765),
+    SvgPathCommand::Line(0.288825, 0.3431),
+    SvgPathCommand::Arc(0.025, 0.025, 0.0, false, true, 0.325, 0.36545),
+    SvgPathCommand::Line(0.325, 0.63455),
+    SvgPathCommand::Arc(0.025, 0.025, 0.0, false, true, 0.288825, 0.6569),
+    SvgPathCommand::Line(0.019725, 0.52235),
+    SvgPathCommand::Arc(0.025, 0.025, 0.0, false, true, 0.019725, 0.47765),
+    SvgPathCommand::Close,
+];
+
+pub(super) const SIDEBAR_EXPAND_ICON: &[SvgPathCommand] = &[
+    SvgPathCommand::Move(0.9625, 0.05),
+    SvgPathCommand::Line(0.0375, 0.05),
+    SvgPathCommand::Arc(0.0375, 0.0375, 0.0, false, false, 0.0375, 0.125),
+    SvgPathCommand::Line(0.9625, 0.125),
+    SvgPathCommand::Arc(0.0375, 0.0375, 0.0, false, false, 0.9625, 0.05),
+    SvgPathCommand::Close,
+    SvgPathCommand::Move(0.5125, 0.325),
+    SvgPathCommand::Line(0.0375, 0.325),
+    SvgPathCommand::Arc(0.0375, 0.0375, 0.0, false, false, 0.0375, 0.4),
+    SvgPathCommand::Line(0.5125, 0.4),
+    SvgPathCommand::Arc(0.0375, 0.0375, 0.0, false, false, 0.5125, 0.325),
+    SvgPathCommand::Close,
+    SvgPathCommand::Move(0.5125, 0.6),
+    SvgPathCommand::Line(0.0375, 0.6),
+    SvgPathCommand::Arc(0.0375, 0.0375, 0.0, false, false, 0.0375, 0.675),
+    SvgPathCommand::Line(0.5125, 0.675),
+    SvgPathCommand::Arc(0.0375, 0.0375, 0.0, false, false, 0.5125, 0.6),
+    SvgPathCommand::Close,
+    SvgPathCommand::Move(0.9625, 0.875),
+    SvgPathCommand::Line(0.0375, 0.875),
+    SvgPathCommand::Arc(0.0375, 0.0375, 0.0, false, false, 0.0375, 0.95),
+    SvgPathCommand::Line(0.9625, 0.95),
+    SvgPathCommand::Arc(0.0375, 0.0375, 0.0, false, false, 0.9625, 0.875),
+    SvgPathCommand::Close,
+    SvgPathCommand::Move(0.980275, 0.47765),
+    SvgPathCommand::Line(0.711175, 0.3431),
+    SvgPathCommand::Arc(0.025, 0.025, 0.0, false, false, 0.675, 0.36545),
+    SvgPathCommand::Line(0.675, 0.63455),
+    SvgPathCommand::Arc(0.025, 0.025, 0.0, false, false, 0.711175, 0.6569),
+    SvgPathCommand::Line(0.980275, 0.52235),
+    SvgPathCommand::Arc(0.025, 0.025, 0.0, false, false, 0.980275, 0.47765),
+    SvgPathCommand::Close,
+];
+
+/// The editor-drawer entry in the rail: a pencil with its tip at the lower
+/// left, the direction every standard edit icon points. Drawn as a path
+/// because the Dingbat pencils (`✎` / `✏`) are mirrored by some UI fonts.
+pub(super) const EDIT_PENCIL_ICON: &[SvgPathCommand] = &[
+    SvgPathCommand::Move(0.10, 0.90),
+    SvgPathCommand::Line(0.171, 0.688),
+    SvgPathCommand::Line(0.680, 0.179),
+    SvgPathCommand::Line(0.821, 0.320),
+    SvgPathCommand::Line(0.312, 0.829),
+    SvgPathCommand::Close,
+];
+
 pub(super) const WORKSPACE_ICON: &[&[(f32, f32)]] = &[&[
     (0.8499, 0.4167),
     (0.8576, 0.4187),
@@ -362,4 +534,48 @@ pub(super) fn pane_icon(
         },
     )
     .size(px(14.0))
+}
+
+pub(super) fn svg_path_icon(
+    commands: &'static [SvgPathCommand],
+    color: u32,
+    size: f32,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let origin = bounds.origin;
+            let width: f32 = bounds.size.width.into();
+            let height: f32 = bounds.size.height.into();
+            let at =
+                |x: f32, y: f32| gpui::point(origin.x + px(x * width), origin.y + px(y * height));
+            let mut path = gpui::PathBuilder::fill();
+            for command in commands {
+                match *command {
+                    SvgPathCommand::Move(x, y) => path.move_to(at(x, y)),
+                    SvgPathCommand::Line(x, y) => path.line_to(at(x, y)),
+                    SvgPathCommand::Quad(cx, cy, x, y) => {
+                        path.curve_to(at(x, y), at(cx, cy));
+                    }
+                    SvgPathCommand::Cubic(c1x, c1y, c2x, c2y, x, y) => {
+                        path.cubic_bezier_to(at(x, y), at(c1x, c1y), at(c2x, c2y));
+                    }
+                    SvgPathCommand::Arc(radius_x, radius_y, rotation, large_arc, sweep, x, y) => {
+                        path.arc_to(
+                            gpui::point(px(radius_x * width), px(radius_y * height)),
+                            px(rotation),
+                            large_arc,
+                            sweep,
+                            at(x, y),
+                        )
+                    }
+                    SvgPathCommand::Close => path.close(),
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgb(color));
+            }
+        },
+    )
+    .size(px(size))
 }

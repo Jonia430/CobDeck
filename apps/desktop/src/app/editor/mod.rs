@@ -1594,10 +1594,10 @@ impl CobDeckApp {
     ) -> AnyElement {
         // A fullscreen editor covers the live panes, and GPUI can only blur
         // the desktop behind the window, not the app content. It therefore
-        // stays opaque even when the pane/editor surface is frosted; matching
-        // the content-plane colour keeps the switch from looking like a jump
-        // to a different theme.
-        let fullscreen_bg = if self.pane_surface().is_some() {
+        // stays opaque even when the editor surface is frosted; matching the
+        // content-plane colour keeps the switch from looking like a jump to a
+        // different theme.
+        let fullscreen_bg = if self.editor_surface().is_some() {
             rgba(self.theme.editor_bg)
         } else {
             rgba(self.theme.bg)
@@ -1672,7 +1672,7 @@ impl CobDeckApp {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .bg(self.glass_surface_bg(self.theme.editor_bg))
+                    .bg(self.editor_surface_bg(self.theme.editor_bg))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _event, window, _cx| {
@@ -1769,6 +1769,9 @@ impl CobDeckApp {
                 )
                 .px_2()
                 .gap_1()
+                // Keep the natural width so a full strip overflows (and
+                // scrolls) instead of squeezing every tab down.
+                .flex_shrink_0()
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -1898,31 +1901,6 @@ impl CobDeckApp {
                     )
                     .child("▾")
                     .child(self.chrome_rule(self.theme.border)),
-            )
-            .when(
-                self.settings.editor_mode == EditorMode::Drawer
-                    && self.editor_drawer_open
-                    && !self.editor_fullscreen,
-                |this| {
-                    this.child(
-                        kit::icon_button(div().id("editor-drawer-collapse"), &self.theme)
-                            .h_full()
-                            .w(px(super::editor_drawer::EDITOR_DRAWER_TOGGLE_WIDTH))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .border_l_1()
-                            .border_color(rgba(self.theme.border))
-                            .text_xs()
-                            .text_color(rgba(self.theme.muted))
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                cx.stop_propagation();
-                                this.collapse_editor_drawer(window, cx);
-                            }))
-                            .child("»"),
-                    )
-                },
             );
 
         // Side-by-side Git diffs get their own header and body. The working

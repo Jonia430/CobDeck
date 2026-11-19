@@ -3,6 +3,7 @@
 //! Child module of `app`. The dock body lives here; each tab renders from its
 //! own module (`files`, `search`, `scm`).
 
+use super::pane_icons::{EDIT_PENCIL_ICON, svg_path_icon};
 use super::*;
 
 impl CobDeckApp {
@@ -229,6 +230,77 @@ impl CobDeckApp {
             )
         };
 
+        // The drawer's entry point sits above FILES. It toggles the drawer
+        // open and closed (the pane strip's right edge stays free for the
+        // tab `+`); the red dot marks unsaved buffers.
+        let editor_drawer_dirty = self.editors.iter().any(|file| file.dirty());
+        let editor_button = (self.settings.editor_mode == EditorMode::Drawer
+            && !self.editors.is_empty())
+        .then(|| {
+            kit::rail_button(
+                div()
+                    .id("rail-editor")
+                    .relative()
+                    .w(px(38.0))
+                    .h(px(42.0))
+                    .rounded(px(self.theme.metrics().radius_md))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_0p5(),
+                &self.theme,
+                self.editor_drawer_open,
+            )
+            .tooltip({
+                let theme = self.theme.clone();
+                let lines = vec![
+                    self.tr("Editor", "编辑器").to_string(),
+                    self.tr("Show or hide the drawer", "展开 / 收起抽屉")
+                        .to_string(),
+                ];
+                move |_window, cx| {
+                    cx.new(|_| TextTooltip::new(theme.clone(), lines.clone()))
+                        .into()
+                }
+            })
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.toggle_editor_drawer(window, cx);
+            }))
+            .child(svg_path_icon(
+                EDIT_PENCIL_ICON,
+                if self.editor_drawer_open {
+                    self.theme.accent
+                } else {
+                    self.theme.muted
+                },
+                14.0,
+            ))
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .text_size(px(9.0))
+                    .text_color(rgba(if self.editor_drawer_open {
+                        self.theme.text
+                    } else {
+                        self.theme.muted
+                    }))
+                    .child(self.tr("Edit", "编辑")),
+            )
+            .when(editor_drawer_dirty, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top(px(4.0))
+                        .right(px(4.0))
+                        .w(px(5.0))
+                        .h(px(5.0))
+                        .rounded(px(2.5))
+                        .bg(rgba(self.theme.danger)),
+                )
+            })
+        });
+
         let files_button = rail_button(
             "rail-files",
             "▤",
@@ -338,6 +410,7 @@ impl CobDeckApp {
                     .bg(self.chrome_bg(self.theme.panel))
                     .border_l_1()
                     .border_color(rgba(self.theme.border))
+                    .children(editor_button)
                     .child(files_button)
                     .child(search_button)
                     .child(git_button)
