@@ -7,23 +7,36 @@ use super::pane_icons::{
     SPLIT_COLUMN_ICON, SPLIT_ROW_ICON, WORKSPACE_ICON, ZOOM_IN_ICON, ZOOM_OUT_ICON, pane_icon,
 };
 use super::*;
+use gpui::AnimationExt;
 
 impl CobDeckApp {
+    fn session_status_indicator(&self, status: SessionStatus, pane_id: &str) -> AnyElement {
+        let dot = div()
+            .size(px(6.0))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(rgba(self.theme.tone(status_tone(status))));
+        if status_blinks(status) && self.enter_animation().is_some() {
+            dot.with_animation(
+                self.element_id("session-status", pane_id),
+                gpui::Animation::new(Duration::from_millis(900))
+                    .repeat()
+                    .with_easing(gpui::ease_in_out),
+                |dot, delta| dot.opacity(0.28 + 0.72 * delta),
+            )
+            .into_any_element()
+        } else {
+            dot.into_any_element()
+        }
+    }
+
     fn attention_badge(&self, count: usize, tone: theme::Tone) -> AnyElement {
         let colour = self.theme.tone(tone);
         div()
-            .h(px(16.0))
-            .min_w(px(17.0))
-            .px_1()
             .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .bg(rgba(colour))
-            .text_size(crate::ui::ui_size(10.5))
+            .text_size(crate::ui::ui_size(11.0))
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(rgba(self.theme.bg))
+            .text_color(rgba(colour))
             .child(count.to_string())
             .into_any_element()
     }
@@ -64,7 +77,6 @@ impl CobDeckApp {
             None => summary.id.clone(),
         };
         let workspace_name = workspace.name.clone();
-        let status_colour = self.theme.tone(summary.tone);
 
         let badge = if summary.attention > 0 {
             self.attention_badge(summary.attention, summary.tone)
@@ -97,17 +109,6 @@ impl CobDeckApp {
         .mx_2()
         .rounded(px(self.theme.metrics().radius_md))
         .gap_2()
-        .child(
-            div()
-                .size(px(6.0))
-                .flex_shrink_0()
-                .rounded_full()
-                .bg(rgba(if enabled {
-                    status_colour
-                } else {
-                    self.theme.faint
-                })),
-        )
         .child(
             div()
                 .flex_1()
@@ -470,7 +471,6 @@ impl CobDeckApp {
             .on_click(cx.listener(|this, _event, window, cx| {
                 this.switch_to_next_attention_workspace(window, cx);
             }))
-            .child(div().size(px(6.0)).rounded_full().bg(rgba(tone)))
             .child(
                 div()
                     .text_size(crate::ui::ui_size(11.0))
@@ -660,6 +660,38 @@ impl CobDeckApp {
                                 .child(format!("· {name}")),
                         )
                     }),
+            )
+            .child(
+                kit::text_action(
+                    div()
+                        .id("agent-status-help")
+                        .w(px(18.0))
+                        .h(px(18.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(self.theme.metrics().radius_sm)),
+                    &self.theme,
+                    kit::ActionTone::Inherit,
+                )
+                .tooltip({
+                    let theme = self.theme.clone();
+                    let line = self.tr("Status colours", "指示灯颜色").to_string();
+                    move |_window, cx| {
+                        cx.new(|_| TextTooltip::new(theme.clone(), vec![line.clone()]))
+                            .into()
+                    }
+                })
+                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                    this.open_context_menu(
+                        ContextMenuTarget::AgentStatusLegend,
+                        f32::from(event.position().x),
+                        f32::from(event.position().y) + 4.0,
+                        window,
+                        cx,
+                    );
+                }))
+                .child("?"),
             );
 
         let mut session_rows = Vec::new();
@@ -670,11 +702,6 @@ impl CobDeckApp {
             let active = session.active;
             let status = session.status;
             let tab_index = session.tab_index;
-            let needs_attention = matches!(
-                status,
-                SessionStatus::Waiting | SessionStatus::Blocked | SessionStatus::Error
-            );
-            let tone = self.theme.tone(status_tone(status));
             let agent_badge = session.agent_tag.clone().map(|(name, color)| {
                 div()
                     .flex_shrink_0()
@@ -725,23 +752,7 @@ impl CobDeckApp {
                         this.activate_pane(&tab_id, &pane_id, window, cx);
                     }
                 }))
-                .when(needs_attention, |this| {
-                    this.child(
-                        div()
-                            .w(px(2.0))
-                            .h(px(18.0))
-                            .flex_shrink_0()
-                            .rounded(px(1.0))
-                            .bg(rgba(tone)),
-                    )
-                })
-                .child(
-                    div()
-                        .size(px(6.0))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(rgba(tone)),
-                )
+                .child(self.session_status_indicator(status, &session.pane_id))
                 .child(
                     div()
                         .w(px(10.0))

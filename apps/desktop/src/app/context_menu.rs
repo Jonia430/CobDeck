@@ -20,6 +20,7 @@ fn context_menu_size(target: &ContextMenuTarget, editor_count: usize) -> (f32, f
         ContextMenuTarget::Workspace { .. } => (198.0, 182.0),
         ContextMenuTarget::WorkspaceArea => (198.0, 108.0),
         ContextMenuTarget::Host(_) => (210.0, 200.0),
+        ContextMenuTarget::AgentStatusLegend => (210.0, 160.0),
         _ => (198.0, 154.0),
     }
 }
@@ -75,7 +76,9 @@ impl CobDeckApp {
         // shove it far to the left.
         let x = if matches!(
             &target,
-            ContextMenuTarget::GitCommit | ContextMenuTarget::GitActions
+            ContextMenuTarget::GitCommit
+                | ContextMenuTarget::GitActions
+                | ContextMenuTarget::AgentStatusLegend
         ) {
             (x - menu_width).max(8.0)
         } else {
@@ -324,6 +327,55 @@ impl CobDeckApp {
                     },
                     cx,
                 ));
+            }
+            ContextMenuTarget::AgentStatusLegend => {
+                items.push(
+                    div()
+                        .px_3()
+                        .pt_1()
+                        .pb_2()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgba(self.theme.muted))
+                        .child(self.tr("STATUS COLOURS", "指示灯颜色"))
+                        .into_any_element(),
+                );
+                for (tone, label) in [
+                    (
+                        theme::Tone::Warn,
+                        self.tr("Working (blinking)", "工作中（闪烁）"),
+                    ),
+                    (theme::Tone::Warn, self.tr("Thinking", "思考中")),
+                    (
+                        theme::Tone::Danger,
+                        self.tr("Waiting / Blocked / Error", "等待输入 / 被阻塞 / 错误"),
+                    ),
+                    (theme::Tone::Success, self.tr("Idle", "空闲")),
+                    (
+                        theme::Tone::Muted,
+                        self.tr("Starting / Exited", "启动中 / 已退出"),
+                    ),
+                ] {
+                    items.push(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(rgba(self.theme.text_secondary))
+                            .child(
+                                div()
+                                    .size(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgba(self.theme.tone(tone))),
+                            )
+                            .child(label)
+                            .into_any_element(),
+                    );
+                }
             }
             ContextMenuTarget::Tab(tab_id) => {
                 let tab_id_for_rename = tab_id.clone();

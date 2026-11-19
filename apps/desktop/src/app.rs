@@ -1245,6 +1245,8 @@ enum ContextMenuTarget {
     WorkspaceArea,
     /// Right click on a host row.
     Host(String),
+    /// The `?` button in the session header explains the status dot colours.
+    AgentStatusLegend,
     /// Right click on an editor tab. The path identifies the tab because its
     /// index shifts when other tabs close.
     EditorTab(String),
@@ -1334,8 +1336,8 @@ struct WorkspaceSummary {
     /// Waiting + blocked + error sessions. Only these raise a capsule.
     attention: usize,
     total: usize,
-    /// Aggregate colour: Danger > Warn > Accent (working) > Info (thinking)
-    /// > Muted. Selection is a row background, never this colour.
+    /// Aggregate colour: Danger (needs input/blocked) > Warn (working or
+    /// thinking) > Muted. Selection is a row background, never this colour.
     tone: theme::Tone,
 }
 
@@ -1369,14 +1371,10 @@ impl StatusTally {
     }
 
     fn tone(self) -> theme::Tone {
-        if self.blocked > 0 {
+        if self.blocked > 0 || self.waiting > 0 {
             theme::Tone::Danger
-        } else if self.waiting > 0 {
+        } else if self.working || self.thinking {
             theme::Tone::Warn
-        } else if self.working {
-            theme::Tone::Accent
-        } else if self.thinking {
-            theme::Tone::Info
         } else {
             theme::Tone::Muted
         }
@@ -3946,14 +3944,18 @@ fn rgba(hex: u32) -> Rgba {
 fn status_tone(status: SessionStatus) -> theme::Tone {
     match status {
         SessionStatus::Starting => theme::Tone::Muted,
-        SessionStatus::Working => theme::Tone::Accent,
-        SessionStatus::Thinking => theme::Tone::Info,
-        SessionStatus::Waiting => theme::Tone::Warn,
+        SessionStatus::Working => theme::Tone::Warn,
+        SessionStatus::Thinking => theme::Tone::Warn,
+        SessionStatus::Waiting => theme::Tone::Danger,
         SessionStatus::Blocked => theme::Tone::Danger,
-        SessionStatus::Idle => theme::Tone::Muted,
-        SessionStatus::Exited => theme::Tone::Faint,
+        SessionStatus::Idle => theme::Tone::Success,
+        SessionStatus::Exited => theme::Tone::Muted,
         SessionStatus::Error => theme::Tone::Danger,
     }
+}
+
+fn status_blinks(status: SessionStatus) -> bool {
+    matches!(status, SessionStatus::Working)
 }
 
 /// True when the side of a file that a generated Git view represents no
@@ -5333,11 +5335,11 @@ mod tests {
         let mut tally = StatusTally::default();
         tally.add(SessionStatus::Working);
         tally.add(SessionStatus::Thinking);
-        assert_eq!(tally.tone(), theme::Tone::Accent);
+        assert_eq!(tally.tone(), theme::Tone::Warn);
         assert_eq!(tally.attention(), 0);
 
         tally.add(SessionStatus::Waiting);
-        assert_eq!(tally.tone(), theme::Tone::Warn);
+        assert_eq!(tally.tone(), theme::Tone::Danger);
         assert_eq!(tally.attention(), 1);
 
         // A blocked agent outranks waiting, and error outranks both.
@@ -5360,7 +5362,35 @@ mod tests {
 
         let mut thinking = StatusTally::default();
         thinking.add(SessionStatus::Thinking);
-        assert_eq!(thinking.tone(), theme::Tone::Info);
+        assert_eq!(thinking.tone(), theme::Tone::Warn);
+    }
+
+    #[test]
+    fn session_status_colours_follow_herdr_semantics() {
+        assert_eq!(status_tone(SessionStatus::Working), theme::Tone::Warn);
+        assert_eq!(status_tone(SessionStatus::Thinking), theme::Tone::Warn);
+        assert_eq!(status_tone(SessionStatus::Waiting), theme::Tone::Danger);
+        assert_eq!(status_tone(SessionStatus::Blocked), theme::Tone::Danger);
+        assert_eq!(status_tone(SessionStatus::Error), theme::Tone::Danger);
+        assert_eq!(status_tone(SessionStatus::Idle), theme::Tone::Success);
+        assert_eq!(status_tone(SessionStatus::Starting), theme::Tone::Muted);
+        assert_eq!(status_tone(SessionStatus::Exited), theme::Tone::Muted);
+    }
+
+    #[test]
+    fn only_the_working_indicator_blinks() {
+        assert!(status_blinks(SessionStatus::Working));
+        for status in [
+            SessionStatus::Starting,
+            SessionStatus::Thinking,
+            SessionStatus::Waiting,
+            SessionStatus::Blocked,
+            SessionStatus::Idle,
+            SessionStatus::Exited,
+            SessionStatus::Error,
+        ] {
+            assert!(!status_blinks(status), "{status:?} must stay static");
+        }
     }
 
     #[test]
