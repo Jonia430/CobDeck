@@ -143,23 +143,6 @@ impl CobDeckApp {
         explorer.set_badges(badges);
     }
 
-    /// Whether FILES keeps entries `.gitignore` covers. The setting is stored
-    /// as its inverse (`explorer.exclude_gitignore`, off by default) so a
-    /// locally ignored screenshot or log stays browsable.
-    fn show_ignored_entries(&self) -> bool {
-        !self.settings.explorer.exclude_gitignore
-    }
-
-    pub(super) fn toggle_exclude_gitignore(&mut self, cx: &mut Context<Self>) {
-        self.settings.explorer.exclude_gitignore = !self.settings.explorer.exclude_gitignore;
-        self.save_settings();
-        // Ignored entries can sit anywhere in the tree, so drop the loaded
-        // nodes instead of only refreshing the root.
-        self.tree.explorer.set_nodes(Vec::new());
-        self.reload_tree(cx);
-        cx.notify();
-    }
-
     pub(super) fn cycle_explorer_sort(&mut self, cx: &mut Context<Self>) {
         let all = ExplorerSortOrder::ALL;
         let index = all
@@ -249,13 +232,12 @@ impl CobDeckApp {
             return;
         };
         let show_hidden = self.tree.explorer.show_hidden();
-        let show_ignored = self.show_ignored_entries();
         self.tree.generation += 1;
         let generation = self.tree.generation;
         self.tree.loading = true;
         self.tree.error = None;
         self.tree.truncated_dirs.clear();
-        match service.list("", show_hidden, show_ignored) {
+        match service.list("", show_hidden) {
             FsReply::Ready(result) => self.apply_root_listing(result, generation, cx),
             FsReply::Pending(rx) => {
                 cx.spawn(async move |this, cx| {
@@ -324,10 +306,9 @@ impl CobDeckApp {
             return;
         };
         let show_hidden = self.tree.explorer.show_hidden();
-        let show_ignored = self.show_ignored_entries();
         let generation = self.tree.generation;
         let path_for_update = path.to_string();
-        match service.list(path, show_hidden, show_ignored) {
+        match service.list(path, show_hidden) {
             FsReply::Ready(result) => {
                 self.apply_directory_listing(result, &path_for_update, generation, cx);
             }
@@ -382,7 +363,6 @@ impl CobDeckApp {
             return;
         };
         let show_hidden = self.tree.explorer.show_hidden();
-        let show_ignored = self.show_ignored_entries();
         let parts: Vec<&str> = path.split('/').collect();
         let mut parent = String::new();
         for part in parts.iter().take(parts.len().saturating_sub(1)) {
@@ -397,11 +377,7 @@ impl CobDeckApp {
                 .is_some_and(|node| node.loaded);
             // The local backend answers synchronously; a pending reply here
             // would mean this ran against the remote backend.
-            if !loaded
-                && let Some(Ok(listing)) = service
-                    .list(&parent, show_hidden, show_ignored)
-                    .into_ready()
-            {
+            if !loaded && let Some(Ok(listing)) = service.list(&parent, show_hidden).into_ready() {
                 let children = listing.entries.into_iter().map(explorer_node).collect();
                 self.tree.explorer.set_children(&parent, children);
             }
@@ -426,7 +402,6 @@ impl CobDeckApp {
             return;
         };
         let show_hidden = self.tree.explorer.show_hidden();
-        let show_ignored = self.show_ignored_entries();
         let generation = self.tree.generation;
         let parts: Vec<&str> = path.split('/').collect();
         let mut missing: Vec<String> = Vec::new();
@@ -455,7 +430,7 @@ impl CobDeckApp {
         let target = path.to_string();
         cx.spawn(async move |this, cx| {
             for dir in missing {
-                let result = match service.list(&dir, show_hidden, show_ignored) {
+                let result = match service.list(&dir, show_hidden) {
                     FsReply::Ready(result) => result,
                     FsReply::Pending(rx) => {
                         let Ok(result) = rx.recv().await else {
@@ -875,10 +850,9 @@ impl CobDeckApp {
             return;
         };
         let show_hidden = self.tree.explorer.show_hidden();
-        let show_ignored = self.show_ignored_entries();
         let generation = self.tree.generation;
         let dir = dir.to_string();
-        match service.list(&dir, show_hidden, show_ignored) {
+        match service.list(&dir, show_hidden) {
             FsReply::Ready(result) => self.apply_dir_refresh(result, &dir, generation, cx),
             FsReply::Pending(rx) => {
                 cx.spawn(async move |this, cx| {
@@ -1915,7 +1889,7 @@ impl CobDeckApp {
                 if let Some((_, pane_id)) = self.active_ids() {
                     if let Some(pane) = self.panes.get(&pane_id) {
                         if pane.kind == SessionKind::Ssh {
-                            pane.session.write(format!("{quoted} "));
+                            pane.session.write_text(format!("{quoted} "));
                         }
                     }
                 }
@@ -1938,7 +1912,7 @@ impl CobDeckApp {
         if let Some((_, pane_id)) = self.active_ids() {
             if let Some(pane) = self.panes.get(&pane_id) {
                 if pane.kind == SessionKind::Local {
-                    pane.session.write(format!("{quoted} "));
+                    pane.session.write_text(format!("{quoted} "));
                 }
             }
         }
@@ -2024,7 +1998,7 @@ impl CobDeckApp {
         if let Some(pane) = self.panes.get(pane_id) {
             pane.view.read(cx).focus(window);
         }
-        session.write(line);
+        session.write_text(line);
         cx.notify();
     }
 

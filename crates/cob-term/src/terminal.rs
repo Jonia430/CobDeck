@@ -794,6 +794,19 @@ mod tests {
     }
 
     #[test]
+    fn win32_input_mode_is_tracked() {
+        let mut term = Terminal::new(20, 5, 100);
+        assert!(!term.frame().modes.win32_input, "off by default");
+        term.feed(b"\x1b[?9001h");
+        assert!(
+            term.frame().modes.win32_input,
+            "DECSET 9001 asks for Win32 input records"
+        );
+        term.feed(b"\x1b[?9001l");
+        assert!(!term.frame().modes.win32_input);
+    }
+
+    #[test]
     fn terminal_reports_cursor_position() {
         let mut term = Terminal::new(20, 5, 100);
         let output = term.feed(b"\x1b[6n");

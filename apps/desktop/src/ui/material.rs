@@ -30,6 +30,37 @@ pub fn elevation(theme: &ThemeSnapshot, level: Elevation) -> Vec<BoxShadow> {
     elevation_for(theme, level, crate::gpu::is_software())
 }
 
+/// A side shadow for the editor drawer. The elevation routine casts downward,
+/// while this surface needs to read as floating above the dimmed pane strip.
+pub fn drawer_shadow(theme: &ThemeSnapshot) -> Vec<BoxShadow> {
+    drawer_shadow_for(theme, crate::gpu::is_software())
+}
+
+fn drawer_shadow_for(theme: &ThemeSnapshot, software: bool) -> Vec<BoxShadow> {
+    if software {
+        return vec![BoxShadow {
+            color: theme.shadow(0x24).into(),
+            offset: point(px(-4.0), px(0.0)),
+            blur_radius: px(8.0),
+            spread_radius: px(0.0),
+        }];
+    }
+    vec![
+        BoxShadow {
+            color: theme.shadow(0x46).into(),
+            offset: point(px(-10.0), px(0.0)),
+            blur_radius: px(28.0),
+            spread_radius: px(0.0),
+        },
+        BoxShadow {
+            color: theme.shadow(0x30).into(),
+            offset: point(px(-1.0), px(0.0)),
+            blur_radius: px(6.0),
+            spread_radius: px(0.0),
+        },
+    ]
+}
+
 fn elevation_for(theme: &ThemeSnapshot, level: Elevation, software: bool) -> Vec<BoxShadow> {
     let (offset, ambient, contact, alpha) = match level {
         Elevation::Raised => (6.0, 20.0, 3.0, 0x38),
@@ -107,7 +138,7 @@ fn focus_ring_for(theme: &ThemeSnapshot, software: bool) -> Vec<BoxShadow> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Elevation, elevation_for, focus_ring};
+    use super::{Elevation, drawer_shadow_for, elevation_for, focus_ring};
     use crate::theme;
     use gpui::px;
 
@@ -141,6 +172,19 @@ mod tests {
         assert_eq!(floating[0].blur_radius, px(8.0));
         assert!(floating[0].blur_radius > raised[0].blur_radius);
         assert!(raised[0].color.a > 0.0, "elevation must stay visible");
+    }
+
+    #[test]
+    fn the_editor_drawer_shadow_falls_on_its_left_side() {
+        let snapshot = theme::snapshot();
+        let full = drawer_shadow_for(&snapshot, false);
+        assert_eq!(full.len(), 2);
+        assert!(full.iter().all(|shadow| shadow.offset.x < px(0.0)));
+
+        let software = drawer_shadow_for(&snapshot, true);
+        assert_eq!(software.len(), 1);
+        assert!(software[0].offset.x < px(0.0));
+        assert!(software[0].blur_radius <= px(8.0));
     }
 
     /// The focus halo is a spread-only shadow from the accent; a border would

@@ -534,6 +534,7 @@ impl CobDeckApp {
         if self.active_host_id().as_deref() == Some(host_id) {
             return;
         }
+        self.reset_editor_drawer();
         let Some(mut target) = self.hosts.remove(host_id) else {
             return;
         };

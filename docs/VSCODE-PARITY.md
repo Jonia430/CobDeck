@@ -35,7 +35,7 @@
 
 | 区域 | 本设计覆盖 | 暂不覆盖 |
 | --- | --- | --- |
-| Explorer | 懒加载树、多选、排序/过滤、文件嵌套、内联新建/重命名、删除到回收站、复制/剪切/粘贴、树内拖放、undo、Reveal、Open Editors、Git 装饰、watcher、`.gitignore`/exclude、远程轮询 | 多根 workspace、跨窗口拖放、系统文件剪贴板（CF_HDROP）的完整兼容 |
+| Explorer | 懒加载树、多选、排序/过滤、文件嵌套、内联新建/重命名、删除到回收站、复制/剪切/粘贴、树内拖放、undo、Reveal、Open Editors、Git 装饰、watcher、远程轮询（文件树不按 `.gitignore` 过滤，与 IDE Explorer 一致；搜索/快速打开仍遵守） | 多根 workspace、跨窗口拖放、系统文件剪贴板（CF_HDROP）的完整兼容 |
 | 编辑器 | 打开/关闭/恢复、dirty/version、保存冲突、自动保存、hot exit、外部修改、find/replace（含 regex/preserve case）、编码/EOL、preview/pinned tab、导航历史、diff 集成 | 语法高亮、LSP、补全、多光标、snippet、folding、minimap、代码动作 |
 | 搜索 | 内容搜索、大小写/整词/正则、include/exclude、`.gitignore`、context lines、按文件分组、替换单个/文件/全部、历史、远程搜索、取消/限额 | 语义搜索、AI 搜索、search editor、notebook 搜索、扩展搜索 provider |
 | SCM/Git | Merge/Staged/Changes/Untracked 分组、计数、多选、stage/unstage/discard（文件/文件夹/整组/全部）、提交输入、Action Button、branch/sync、quick diff、错误/空状态、远程 Git | 多仓库/工作集、merge editor、stash/worktree/tag/timeline、其他 VCS provider、扩展 API |
@@ -993,7 +993,7 @@ pub struct SearchMatch {
 - [x] 远程增量刷新：新建/重命名/删除/上传/粘贴/拖入后只刷新受影响的父目录，不再清空并重载根树；远程仍没有 watcher。
 - [x] FILES 树内拖放：拖动选中行（多选时整组）到目录/文件/根标题；默认移动，Ctrl/Cmd 复制；文件拖到文件时目标是其父目录；拖到文件夹自动展开；复用粘贴管线，因此本地拖放也进入 undo。同名移动报错，复制自动生成 `name copy`。
 - [x] FILES 虚拟化：本地/远程树改为 GPUI `uniform_list`，只渲染可见行，固定 24px 行高；Open Editors、内联新建行和树的滚动位置由 `UniformListScrollHandle` 保持。内联错误改在列表下方状态行显示。
-- [x] `.gitignore` 与 exclude：FILES 列表默认显示被忽略的条目，只有右键菜单勾选「排除 Git 忽略的文件」（`explorer.exclude_gitignore`，对齐 VS Code `explorer.excludeGitIgnore`）时才用 `ignore` crate 的 gitignore/`.git/info/exclude` 规则过滤（本地与远程列表一致）；`LocalFs::find` 和 `cob-search` 始终读取忽略文件；设置新增 `exclude`（gitignore 语法，逗号分隔），Settings → 通用 → FILES EXCLUDE 可应用，修改后重载树并清空搜索。
+- [x] `.gitignore` 与 exclude：FILES 列表**完全不读取** `.gitignore` / `.git/info/exclude`（也不按内置依赖目录过滤），只反映磁盘内容 + 「显示隐藏文件」开关——与 IDE 的 Explorer 一致；`LocalFs::find`（快速打开）和 `cob-search` 仍读取忽略文件。设置新增 `exclude`（gitignore 语法，逗号分隔），Settings → 通用 → FILES EXCLUDE 可应用，修改后重载树并清空搜索。
 - [x] 内容搜索选项：大小写、整词、正则；本地、远程 grep 命令都会带上对应 flag。改动选项会重新发起搜索。
 - [x] 内容搜索替换：Replace（按选中命中，校验绝对 byte range 防过期）与 Replace All（本地遍历，尊重 gitignore/exclude）；写入后重载非 dirty 编辑器、刷新目录、触发 Git 刷新并重新搜索。远程替换明确降级为提示。
 - [x] 编辑器 find 增加正则模式（`.*` 按钮）；无效正则视为无匹配。

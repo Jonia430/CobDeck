@@ -15,8 +15,8 @@ use cob_agent::{
     validate_definition,
 };
 use cob_config::{
-    AppSettings, AutoSaveMode, ExplorerSortOrder, FontChoice, Language, PostCommitCommand,
-    SmartCommitChanges, ThemeId, UntrackedChanges,
+    AppSettings, AutoSaveMode, EditorMode, ExplorerSortOrder, FontChoice, Language,
+    PostCommitCommand, SmartCommitChanges, ThemeId, UntrackedChanges,
 };
 use cob_connections::SavedSession;
 use cob_explorer::{
@@ -58,6 +58,7 @@ mod connections;
 mod context_menu;
 mod dock;
 mod editor;
+mod editor_drawer;
 mod editor_model;
 mod files;
 mod hosts;
@@ -861,6 +862,7 @@ enum SettingsToggle {
     WindowMaterial,
     FrostedPanes,
     MultiHostWindow,
+    EditorDrawer,
 }
 
 /// Restore-default actions that ask for confirmation first.
@@ -2120,6 +2122,14 @@ pub struct CobDeckApp {
     find: FindState,
     editor_ime_marked: Option<Range<usize>>,
     editor_fullscreen: bool,
+    /// The drawer is a runtime surface. Its open state is intentionally not
+    /// persisted, so startup restores tabs without covering the terminal.
+    editor_drawer_open: bool,
+    /// Keeps the drawer mounted for its exit transition.
+    editor_drawer_closing: bool,
+    /// Invalidates a closing timer when the drawer reopens or the workspace
+    /// changes before that timer fires.
+    editor_drawer_close_generation: u64,
     /// Mouse position and image pan when the current image pan drag started.
     image_drag_origin: Option<(Point<Pixels>, Point<Pixels>)>,
     image_animation: Rc<RefCell<ImageAnimation>>,
@@ -2805,6 +2815,9 @@ impl CobDeckApp {
             },
             editor_ime_marked: None,
             editor_fullscreen: false,
+            editor_drawer_open: false,
+            editor_drawer_closing: false,
+            editor_drawer_close_generation: 0,
             image_drag_origin: None,
             image_animation: Rc::new(RefCell::new(ImageAnimation::default())),
             autosave_generation: 0,
@@ -3644,8 +3657,16 @@ impl Render for CobDeckApp {
         } else {
             self.tab_bar(window, cx).into_any_element()
         };
-        let editor_panel = (!covering_modal && !self.editors.is_empty() && !self.editor_fullscreen)
+        let editor_panel = (!covering_modal
+            && self.settings.editor_mode == EditorMode::Classic
+            && !self.editors.is_empty()
+            && !self.editor_fullscreen)
             .then(|| self.render_editor_panel(window, cx).into_any_element());
+        let editor_drawer = (!covering_modal
+            && self.settings.editor_mode == EditorMode::Drawer
+            && !self.editors.is_empty()
+            && !self.editor_fullscreen)
+            .then(|| self.render_editor_drawer(window, cx));
         let editor_overlay =
             (!covering_modal && self.editor_fullscreen && !self.editors.is_empty())
                 .then(|| self.render_editor_fullscreen(window, cx));
@@ -3834,6 +3855,7 @@ impl Render for CobDeckApp {
                     .children(editor_panel)
                     .child(dock),
             )
+            .children(editor_drawer)
             .children(editor_overlay)
             // Dialogs and popups keep the reference interface size: their
             // cards have fixed pixel geometry, and the Settings dialog must

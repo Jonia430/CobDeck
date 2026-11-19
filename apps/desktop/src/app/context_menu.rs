@@ -776,20 +776,6 @@ impl CobDeckApp {
                     },
                     cx,
                 ));
-                let exclude_gitignore = self.settings.explorer.exclude_gitignore;
-                items.push(self.context_item(
-                    "ctx-files-exclude-gitignore",
-                    format!(
-                        "{}{}",
-                        if exclude_gitignore { "✓ " } else { "   " },
-                        self.tr("Exclude git-ignored files", "排除 Git 忽略的文件")
-                    ),
-                    false,
-                    move |this, _window, cx| {
-                        this.toggle_exclude_gitignore(cx);
-                    },
-                    cx,
-                ));
             }
             ContextMenuTarget::GitCommit => {
                 items.push(self.context_item(
