@@ -3253,6 +3253,24 @@ impl CobDeckApp {
             .into_any_element()
     }
 
+    /// The same 1px rule, on the **top** edge of the plane under a chrome bar.
+    ///
+    /// The plane below a bar is pulled up one logical pixel so that its own
+    /// background owns the fractional row the bar leaves uncovered (see the
+    /// pane well in `render`). It paints after the bar, so it covers the bar's
+    /// rule; it repaints that rule here, at the same place, on top of its own
+    /// background.
+    pub(super) fn chrome_rule_top(&self, colour: u32) -> AnyElement {
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top_0()
+            .h(px(1.0))
+            .bg(rgba(colour))
+            .into_any_element()
+    }
+
     /// The base colour of a 1px splitter seam (sidebar, editor, dock). The
     /// root paints no background (see `PERF-NO-GPU-2026-11-12.md`), so a
     /// seam has to fill its own layout column. It uses the content-plane
@@ -3792,9 +3810,24 @@ impl Render for CobDeckApp {
                                     .flex_shrink()
                                     .flex_basis(px(0.0))
                                     .min_h(px(0.0))
+                                    .relative()
+                                    // Pulled up one logical pixel under the tab
+                                    // bar. At 125%/150% scaling the bar's bottom
+                                    // edge and this plane's top edge land on the
+                                    // same fractional device pixel, and the row
+                                    // between them is painted by neither — the
+                                    // window is composited over the desktop, so
+                                    // that row is a 1px crack revealing the
+                                    // wallpaper (see `chrome_rule`). The overlap
+                                    // makes this plane's own background own that
+                                    // row. This plane paints after the bar, so it
+                                    // also covers the bar's rule and repaints it
+                                    // on its top edge.
+                                    .mt(px(-1.0))
                                     .overflow_hidden()
                                     .p_2()
                                     .bg(well_bg)
+                                    .child(self.chrome_rule_top(self.theme.border))
                                     .child(content),
                             ),
                     )
