@@ -9,7 +9,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 use cob_session::{ProcessActivity, SessionEvent, SessionHandle};
 use cob_term::{
     Frame, Key, Modes, Modifiers, MouseKind, Palette, SearchMatch, encode_key, encode_mouse,
-    encode_paste,
 };
 use gpui::prelude::*;
 use gpui::{
@@ -740,12 +739,14 @@ impl TerminalView {
         let Some(backspace) = encode_key(Key::Backspace, Modifiers::NONE, modes) else {
             return;
         };
-        let mut bytes = Vec::with_capacity(backspace.len() * current.chars().count() + new.len());
+        let mut bytes = Vec::with_capacity(backspace.len() * current.chars().count());
         for _ in 0..current.chars().count() {
             bytes.extend_from_slice(&backspace);
         }
-        bytes.extend_from_slice(new.as_bytes());
         self.session.write(bytes);
+        // The replacement is typed text: the actor encodes it for the current
+        // input mode (a Win32 input-mode program needs records, not raw UTF-8).
+        self.session.write_text(new);
         self.input.set(new);
         self.input.active = true;
     }
@@ -933,8 +934,11 @@ impl TerminalView {
         // The completion menu owns its navigation keys. Any other key closes
         // it; the edit that follows re-opens it for the new prefix.
         if self.completion.is_some() {
-            let mut handled = true;
-            if let Some(action) = completion_action(&keystroke.key, mods) {
+            let selected = self
+                .completion
+                .as_ref()
+                .is_some_and(|state| state.selected().is_some());
+            if let Some(action) = completion_action(&keystroke.key, mods, selected) {
                 match action {
                     CompletionAction::Next | CompletionAction::Previous => {
                         let change = self.completion.as_mut().and_then(|state| {
@@ -947,17 +951,9 @@ impl TerminalView {
                             self.replace_line(&previous, &next);
                         }
                     }
-                    // Only an explicitly selected row turns Enter into
-                    // "accept". A list that merely appeared while typing must
-                    // not swallow the key: Enter still runs the typed line.
-                    CompletionAction::Accept => {
-                        let selected = self
-                            .completion
-                            .as_ref()
-                            .is_some_and(|state| state.selected().is_some());
-                        self.completion = None;
-                        handled = selected;
-                    }
+                    // The highlighted row is already on the line; Right closes
+                    // the menu and leaves it there to be run by Enter.
+                    CompletionAction::Accept => self.completion = None,
                     CompletionAction::Cancel => {
                         let restore = self.completion.as_ref().map(|state| {
                             (state.inserted().to_string(), state.original().to_string())
@@ -968,14 +964,15 @@ impl TerminalView {
                         }
                     }
                 }
-                if handled {
-                    cx.stop_propagation();
-                    cx.notify();
-                    return;
-                }
-            } else {
-                self.completion = None;
+                cx.stop_propagation();
+                cx.notify();
+                return;
             }
+            // A list that only appeared while typing has no highlighted row and
+            // must not own Up/Down: the key falls through to the shell, which
+            // recalls its own history line by line. Close the popup so it does
+            // not follow the recalled line.
+            self.completion = None;
         }
 
         // Printable text is delivered through WM_CHAR and the input handler so
@@ -1053,9 +1050,13 @@ impl TerminalView {
             self.track_input_edit(key, mods);
             self.session.write(bytes);
             self.selection = None;
-            if key != Key::Enter {
-                // An edit may have changed the prefix; keep the suggestion
-                // list in step with it.
+            // An edit may have changed the prefix; keep the suggestion list in
+            // step with it. Up/Down hand the line back to the shell's own
+            // history recall, and the frame still shows the text from before
+            // that recall, so rebuilding the list now would describe a line the
+            // shell no longer has. The next typed character builds it again
+            // from the recalled line.
+            if key != Key::Enter && !recalls_shell_history(key, mods) {
                 self.refresh_suggestions();
             }
             cx.notify();
@@ -1107,11 +1108,6 @@ impl TerminalView {
     }
 
     fn write_paste(&mut self, text: &str) {
-        let modes = self
-            .frame
-            .as_ref()
-            .map(|frame| frame.modes)
-            .unwrap_or_default();
         if self
             .frame
             .as_ref()
@@ -1127,7 +1123,9 @@ impl TerminalView {
         if !multiline {
             self.input.insert(text);
         }
-        self.session.write(encode_paste(text, modes));
+        // The actor wraps this for the bracketed-paste and input modes that
+        // are current when the command is handled, not when the frame painted.
+        self.session.paste(text.to_string());
         if multiline {
             self.input.reset();
             self.completion = None;
@@ -1856,7 +1854,10 @@ impl EntityInputHandler for TerminalView {
             if !multiline {
                 self.input.insert(text);
             }
-            self.session.write(text.as_bytes());
+            // A typed string (an IME commit, a WM_CHAR run). The actor encodes
+            // it for the current terminal mode: Win32 input mode (DECSET 9001)
+            // makes ConPTY drop some non-ASCII characters from raw UTF-8.
+            self.session.write_text(text.to_string());
             if multiline {
                 self.input.reset();
                 self.completion = None;
@@ -2767,7 +2768,7 @@ fn child_process_owns_terminal(activity: ProcessActivity) -> bool {
     activity.observed && activity.is_running()
 }
 
-/// Navigation a key means while the completion menu is open.
+/// What `completion_action` returns for a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CompletionAction {
     Next,
@@ -2776,20 +2777,40 @@ enum CompletionAction {
     Cancel,
 }
 
+/// Navigation a key means inside the completion menu.
+///
+/// `selected` says whether a row is already highlighted. A list that only
+/// appeared while typing has none: it never takes Up/Down (those recall the
+/// shell's own history). Tab starts navigating a list, Right accepts the
+/// highlighted row, and Escape dismisses it. Enter is never a menu key: the
+/// highlighted row is already on the line, so Enter always runs the line.
+///
 /// Menu keys are bare: with Ctrl, Alt or Cmd the chord belongs to the shell or
 /// to an app shortcut.
-fn completion_action(key: &str, mods: Modifiers) -> Option<CompletionAction> {
+fn completion_action(key: &str, mods: Modifiers, selected: bool) -> Option<CompletionAction> {
     if mods.ctrl || mods.alt || mods.meta {
         return None;
     }
     match key {
         "tab" if mods.shift => Some(CompletionAction::Previous),
         "tab" => Some(CompletionAction::Next),
-        "down" => Some(CompletionAction::Next),
-        "up" => Some(CompletionAction::Previous),
-        "enter" => Some(CompletionAction::Accept),
+        "down" => selected.then_some(CompletionAction::Next),
+        "up" => selected.then_some(CompletionAction::Previous),
+        "right" => selected.then_some(CompletionAction::Accept),
         "escape" => Some(CompletionAction::Cancel),
         _ => None,
+    }
+}
+
+/// Whether the key asks the shell to recall a history entry. The mirror cannot
+/// replay that edit, and the grid still shows the line from before the recall,
+/// so the suggestion list must not be rebuilt from it right away.
+fn recalls_shell_history(key: Key, mods: Modifiers) -> bool {
+    match key {
+        Key::Up | Key::Down => !mods.ctrl && !mods.alt && !mods.meta,
+        // PSReadLine runs in Emacs mode: C-p/C-n walk the shell's history.
+        Key::Char('p') | Key::Char('n') => mods.ctrl && !mods.alt && !mods.meta,
+        _ => false,
     }
 }
 
@@ -3674,30 +3695,103 @@ mod tests {
     #[test]
     fn completion_keys_are_bare_and_ordered() {
         let none = Modifiers::NONE;
-        assert_eq!(completion_action("tab", none), Some(CompletionAction::Next));
         assert_eq!(
-            completion_action("tab", Modifiers::shift()),
-            Some(CompletionAction::Previous)
-        );
-        assert_eq!(
-            completion_action("down", none),
+            completion_action("tab", none, true),
             Some(CompletionAction::Next)
         );
         assert_eq!(
-            completion_action("up", none),
+            completion_action("tab", Modifiers::shift(), true),
             Some(CompletionAction::Previous)
         );
         assert_eq!(
-            completion_action("enter", none),
-            Some(CompletionAction::Accept)
+            completion_action("down", none, true),
+            Some(CompletionAction::Next)
         );
         assert_eq!(
-            completion_action("escape", none),
+            completion_action("up", none, true),
+            Some(CompletionAction::Previous)
+        );
+        assert_eq!(
+            completion_action("right", none, true),
+            Some(CompletionAction::Accept)
+        );
+        // Enter is never a menu key: it always runs the line on the screen.
+        assert_eq!(completion_action("enter", none, true), None);
+        assert_eq!(
+            completion_action("escape", none, true),
             Some(CompletionAction::Cancel)
         );
         // Modified chords belong to the shell or to an app shortcut.
-        assert_eq!(completion_action("tab", Modifiers::ctrl()), None);
-        assert_eq!(completion_action("enter", Modifiers::ctrl()), None);
-        assert_eq!(completion_action("a", none), None);
+        assert_eq!(completion_action("tab", Modifiers::ctrl(), true), None);
+        assert_eq!(completion_action("enter", Modifiers::ctrl(), true), None);
+        assert_eq!(completion_action("a", none, true), None);
+    }
+
+    #[test]
+    fn a_list_that_only_appeared_while_typing_leaves_the_arrows_to_the_shell() {
+        let none = Modifiers::NONE;
+        // Nothing is selected, so Up/Down recall the shell's own history and
+        // Enter still runs the typed line.
+        assert_eq!(completion_action("up", none, false), None);
+        assert_eq!(completion_action("down", none, false), None);
+        assert_eq!(completion_action("enter", none, false), None);
+        assert_eq!(completion_action("right", none, false), None);
+        // Tab enters the list; Escape dismisses it.
+        assert_eq!(
+            completion_action("tab", none, false),
+            Some(CompletionAction::Next)
+        );
+        assert_eq!(
+            completion_action("tab", Modifiers::shift(), false),
+            Some(CompletionAction::Previous)
+        );
+        assert_eq!(
+            completion_action("escape", none, false),
+            Some(CompletionAction::Cancel)
+        );
+        // Arrows are menu keys only once Tab (or an earlier arrow) selected a
+        // row; the step itself is covered by `cob-history`.
+        assert_eq!(
+            completion_action("up", none, true),
+            Some(CompletionAction::Previous)
+        );
+        assert_eq!(
+            completion_action("down", none, true),
+            Some(CompletionAction::Next)
+        );
+        assert_eq!(
+            completion_action("right", none, true),
+            Some(CompletionAction::Accept)
+        );
+    }
+
+    #[test]
+    fn enter_runs_the_line_and_right_accepts_a_highlighted_row() {
+        let none = Modifiers::NONE;
+        // A highlighted candidate is already on the shell's line, so Enter must
+        // fall through and execute it instead of being consumed by the menu.
+        assert_eq!(completion_action("enter", none, true), None);
+        // Right accepts it: the menu closes and the line stays as it is.
+        assert_eq!(
+            completion_action("right", none, true),
+            Some(CompletionAction::Accept)
+        );
+        // Without a highlighted row Right belongs to the shell (inline
+        // prediction, caret motion), not to the menu.
+        assert_eq!(completion_action("right", none, false), None);
+    }
+
+    #[test]
+    fn history_recall_keys_are_recognised_for_the_suggestion_refresh() {
+        let none = Modifiers::NONE;
+        assert!(recalls_shell_history(Key::Up, none));
+        assert!(recalls_shell_history(Key::Down, none));
+        assert!(recalls_shell_history(Key::Char('p'), Modifiers::ctrl()));
+        assert!(recalls_shell_history(Key::Char('n'), Modifiers::ctrl()));
+        // Typing and modelled edits still refresh the list.
+        assert!(!recalls_shell_history(Key::Char('g'), none));
+        assert!(!recalls_shell_history(Key::Backspace, none));
+        // Ctrl+Up is not history recall; the chord belongs to the shell.
+        assert!(!recalls_shell_history(Key::Up, Modifiers::ctrl()));
     }
 }

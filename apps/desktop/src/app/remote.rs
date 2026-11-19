@@ -662,7 +662,7 @@ impl CobDeckApp {
         {
             return;
         }
-        pane.session.write(format!("cd -- {}\r", shq(dir)));
+        pane.session.write_text(format!("cd -- {}\r", shq(dir)));
     }
 
     /// Import the host's own shell history once per window, so Tab completes
@@ -1155,8 +1155,7 @@ impl CobDeckApp {
         // The file backend is workspace-scoped, not pane-scoped: every tab and
         // split shares the first pane's `RemoteFs` (same `SshControl` and its
         // cached SFTP subsystem) instead of opening one SFTP channel per shell.
-        if let Some(mut fs) = self.panes.values().find_map(|pane| pane.remote_fs.clone()) {
-            fs.set_excludes(self.settings.search.exclude.clone());
+        if let Some(fs) = self.panes.values().find_map(|pane| pane.remote_fs.clone()) {
             self.attach_remote_fs(&pane_id, &fs);
             self.clear_remote_fs_error();
             cx.notify();
@@ -1217,10 +1216,9 @@ impl CobDeckApp {
                     this.remote_fs_pending = None;
                 }
                 match result {
-                    Ok((_, Ok(mut fs))) => {
+                    Ok((_, Ok(fs))) => {
                         this.remote_fs_retries = 0;
                         this.clear_remote_fs_error();
-                        fs.set_excludes(this.settings.search.exclude.clone());
                         // Store the server's canonical root so Git, search and
                         // drag-to-terminal paths agree with SFTP even when the
                         // workspace was a symlink.
@@ -1230,10 +1228,8 @@ impl CobDeckApp {
                         // or the pane that resolved it).
                         for pane in this.panes.values_mut() {
                             if pane.remote_fs.is_none() {
-                                let mut copy = fs.clone();
-                                copy.set_excludes(this.settings.search.exclude.clone());
                                 pane.remote_root = Some(root.clone());
-                                pane.remote_fs = Some(copy);
+                                pane.remote_fs = Some(fs.clone());
                             }
                         }
                         if this.panes.contains_key(&pane_id) {

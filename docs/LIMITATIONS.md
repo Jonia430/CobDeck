@@ -15,7 +15,7 @@
 - 终端响铃是可视的（面板边框短暂闪烁），不发声；像素尺寸查询只支持 CSI 14 t（文本区），CSI 16 t（单元格）底层 alacritty_terminal 不解析；
 - 分屏目录：Windows / Linux 本地读取 shell 进程的实时 cwd，跟随手动 `cd`；macOS 本地无法读取进程 cwd，回退到 pane 创建目录。远程分屏需要在服务器上找到交互 shell 并读取其 cwd（Linux `readlink /proc/<pid>/cwd`，或 `lsof` / `pwdx`），探测失败时回退到 workspace 根；
 - 终端高度增大时会从 scrollback 回拉行；本地 ConPTY 与 SSH 行为一致，尚未实现 Ghostty 的 ConPTY no-pull（`alacritty_terminal` 未暴露该策略，见 `RESIZE.md`）；
-- FILES 默认不按 `.gitignore` 过滤（被忽略的文件/目录照常显示，`explorer.exclude_gitignore` 打开后才隐藏）。开启排除时，远程 FILES 会读取工作区根目录到当前目录链上的 `.gitignore` 与 `.git/info/exclude` 并应用到列表（每次列目录都通过 SFTP 取，不缓存；关闭排除时连读取都跳过），设置里的搜索排除项始终应用到远程列表；远程**搜索**仍不读取 `.gitignore`，只使用内置依赖目录与设置排除项。远程搜索的 context lines 已通过 `grep -C` 返回并解析（`./path-line-text`），与本地使用同一套结果渲染；
+- FILES 列表如实显示磁盘内容：不读取 `.gitignore` / `.git/info/exclude`，也不按 `target`/`node_modules` 等依赖构建目录过滤（唯一过滤是「显示隐藏文件」开关、`.git`/`.hg`/`.svn` 元数据目录和每目录 2,000 项上限；搜索、快速打开和文件 watcher 仍跳过依赖目录）。远程 FILES 因此不再为列表读取 ignore 文件、也不再应用设置里的搜索排除项（省掉每次列目录的 SFTP 往返）；远程**搜索**仍不读取 `.gitignore`，只使用内置依赖目录与设置排除项。远程搜索的 context lines 已通过 `grep -C` 返回并解析（`./path-line-text`），与本地使用同一套结果渲染；
 - 系统文件剪贴板：本地 FILES 的**复制**（`Ctrl+C` 或右键 Copy）会同时写入 Windows `CF_HDROP`，可直接粘贴到资源管理器/其他应用；**剪切**（`Ctrl+X`）额外写入 `Preferred DropEffect = DROPEFFECT_MOVE`，从资源管理器/桌面粘贴时移动文件；SSH 远程文件只在本应用内部生效（远程路径在本机不存在）；
 - 远程删除（FILES 删除、剪切/移动覆盖、GIT 丢弃未跟踪文件）是永久的：SFTP 没有回收站，也没有可用的撤销记录。GIT 面板在“丢弃未跟踪文件到回收站”开启时会拒绝远程 `git clean` 并提示改用 FILES 删除（该对话框会明确说明不可恢复）。SSH 窗口的储藏（stash）界面暂不可用，菜单会标记并在操作时给出提示；
 - Markdown 预览中的链接点击后用系统浏览器打开；GIF/APNG/动画 WebP 预览上限为 500 帧且总解码像素不超过 3200 万，超出时拒绝预览而不是交给解码器；

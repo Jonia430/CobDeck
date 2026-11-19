@@ -12,7 +12,7 @@ use crossbeam_channel::{Receiver as CbReceiver, Sender as CbSender, select};
 use parking_lot::Mutex;
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use cob_term::{Frame, Palette, SearchMatch, Terminal, TerminalOutput, encode_paste};
+use cob_term::{Frame, Palette, SearchMatch, Terminal, TerminalOutput, encode_paste, encode_text};
 
 use cob_agent::{
     AgentRef, AgentSource, MetaChange, ProcessMatch, Screen, SessionMeta, StatusTracker,
@@ -250,6 +250,13 @@ impl SessionHandle {
         let _ = self.cmd.send(Command::Paste(text.into()));
     }
 
+    /// Write text as if it had been typed (an IME commit, WM_CHAR input or a
+    /// path inserted into the line). The actor encodes it for the terminal
+    /// mode in force at that moment; press keys go through `write` instead.
+    pub fn write_text(&self, text: impl Into<String>) {
+        let _ = self.cmd.send(Command::WriteText(text.into()));
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) {
         let _ = self.cmd.send(Command::Resize { cols, rows });
     }
@@ -395,6 +402,9 @@ impl Drop for SessionHandle {
 
 enum Command {
     Write(Vec<u8>),
+    /// Typed text, encoded by the actor for the current terminal modes
+    /// (Win32 input mode changes how non-ASCII characters must be sent).
+    WriteText(String),
     Paste(String),
     Resize {
         cols: u16,
@@ -1145,6 +1155,19 @@ impl Actor {
             Command::Write(bytes) => {
                 let change = self.tracker.input(self.now_ms());
                 self.sync_meta(change, false);
+                self.write_pty(&bytes);
+                true
+            }
+            Command::WriteText(text) => {
+                // The program may have enabled Win32 input mode in output
+                // that is already queued behind this command; parse it first
+                // so non-ASCII text is encoded for the mode actually in force.
+                if let Some(code) = self.drain_before_command(feed_rx, 64 * 1024) {
+                    return self.finish(code, false);
+                }
+                let change = self.tracker.input(self.now_ms());
+                self.sync_meta(change, false);
+                let bytes = encode_text(&text, self.terminal.modes());
                 self.write_pty(&bytes);
                 true
             }

@@ -150,7 +150,7 @@ impl CobDeckApp {
     ///
     /// `files_service()` owns (and therefore clones) a `RemoteFs`; the FILES
     /// panel only needs the backend identity and the root display, so painting
-    /// it must not allocate a copy of the root and excludes list every frame.
+    /// it must not allocate a copy of the root every frame.
     pub(super) fn files_service_ref(&self) -> Option<FilesServiceRef<'_>> {
         match self.active_remote_ref() {
             Some(remote) => Some(FilesServiceRef::Remote(remote)),
@@ -164,34 +164,6 @@ impl CobDeckApp {
         match remote {
             Some(remote) => Some(FilesService::Remote(remote)),
             None => self.fs.clone().map(FilesService::Local),
-        }
-    }
-
-    /// Push the current settings excludes into every live remote file system.
-    /// `RemoteFs` is cloned into a `FilesService` on demand, so the stored
-    /// pane copy is the one that must be updated.
-    pub(super) fn apply_remote_excludes(&mut self) {
-        let excludes = self.settings.search.exclude.clone();
-        for pane in self.panes.values_mut() {
-            if let Some(fs) = pane.remote_fs.as_mut() {
-                fs.set_excludes(excludes.clone());
-            }
-        }
-        for space in self.spaces.values_mut() {
-            for pane in space.panes.values_mut() {
-                if let Some(fs) = pane.remote_fs.as_mut() {
-                    fs.set_excludes(excludes.clone());
-                }
-            }
-        }
-        for slot in self.hosts.values_mut() {
-            for space in slot.state.spaces.values_mut() {
-                for pane in space.panes.values_mut() {
-                    if let Some(fs) = pane.remote_fs.as_mut() {
-                        fs.set_excludes(excludes.clone());
-                    }
-                }
-            }
         }
     }
 

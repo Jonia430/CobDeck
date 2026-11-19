@@ -445,7 +445,7 @@ async fn sftp_list_read_write_rename_delete() {
     let fs = RemoteFs::connect(session.control.clone(), REMOTE_ROOT)
         .await
         .expect("sftp connect");
-    let listing = fs.list("", false, false).await.expect("list");
+    let listing = fs.list("", false).await.expect("list");
     let entry = |name: &str| {
         listing
             .entries
@@ -466,64 +466,36 @@ async fn sftp_list_read_write_rename_delete() {
     assert_eq!(mystery.kind, cob_remote::RemoteKind::File);
     assert_eq!(mystery.size, Some("mystery bytes\n".len() as u64));
 
-    // Settings excludes filter the FILES listing only.
-    fs.write_file("debug.log", b"ignored\n").await.unwrap();
-    let mut filtered_fs = fs.clone();
-    filtered_fs.set_excludes(vec!["*.log".to_string()]);
-    let filtered = filtered_fs
-        .list("", false, false)
-        .await
-        .expect("filtered list");
+    // The FILES listing mirrors the remote disk: `.gitignore` does not remove
+    // entries from it (search keeps its own exclusions).
+    fs.write_file(".gitignore", b"*.secret\n").await.unwrap();
+    fs.write_file("hidden.secret", b"secret\n").await.unwrap();
+    let listed = fs.list("", true).await.expect("listing");
     assert!(
-        !filtered
+        listed
             .entries
             .iter()
-            .any(|entry| entry.name == "debug.log"),
-        "set_excludes must filter the listing"
+            .any(|entry| entry.name == "hidden.secret"),
+        "FILES must not apply `.gitignore`"
     );
     assert!(
         fs.list_all("")
             .await
             .expect("unfiltered")
             .iter()
-            .any(|entry| entry.name == "debug.log"),
-        "transfers must still see excluded entries"
-    );
-    fs.delete_file("debug.log").await.unwrap();
-
-    // `.gitignore` hides entries unless the caller asks to show them, and
-    // showing them skips fetching the ignore files entirely.
-    fs.write_file(".gitignore", b"*.secret\n").await.unwrap();
-    fs.write_file("hidden.secret", b"secret\n").await.unwrap();
-    let gitignored = fs.list("", true, false).await.expect("gitignored listing");
-    assert!(
-        !gitignored
-            .entries
-            .iter()
             .any(|entry| entry.name == "hidden.secret"),
-        "a `.gitignore` match must not be listed"
-    );
-    let shown = fs.list("", true, true).await.expect("show ignored listing");
-    assert!(
-        shown
-            .entries
-            .iter()
-            .any(|entry| entry.name == "hidden.secret"),
-        "show_ignored must keep a `.gitignore` match"
+        "transfers must see every entry"
     );
     fs.delete_file("hidden.secret").await.unwrap();
     fs.delete_file(".gitignore").await.unwrap();
 
     // Listing a file is refused; only directories are listed.
     assert!(matches!(
-        fs.list("hello.txt", false, false).await,
+        fs.list("hello.txt", false).await,
         Err(cob_remote::RemoteFsError::BadPath(_))
     ));
     // The relative path is normalized before it reaches the server.
-    let nested = fs
-        .list("./src//", false, false)
-        .await
-        .expect("normalized listing");
+    let nested = fs.list("./src//", false).await.expect("normalized listing");
     assert_eq!(nested.path, "src");
     assert_eq!(nested.abs_path, format!("{REMOTE_ROOT}/src"));
     assert_eq!(nested.entries.len(), 1);
@@ -573,14 +545,14 @@ async fn sftp_list_read_write_rename_delete() {
 
     fs.delete_file("docs/new.txt").await.expect("delete file");
     fs.delete_dir("docs").await.expect("delete dir");
-    assert!(fs.list("docs", false, false).await.is_err());
+    assert!(fs.list("docs", false).await.is_err());
 
     // A directory cannot be copied inside itself; nothing may be created.
     assert!(matches!(
         fs.copy("src", "src/inner").await,
         Err(cob_remote::RemoteFsError::BadPath(_))
     ));
-    assert!(fs.list("src/inner", false, false).await.is_err());
+    assert!(fs.list("src/inner", false).await.is_err());
 
     // Directory copy recurses on the remote side; recursive delete removes
     // the whole tree, including a non-empty directory.
@@ -593,7 +565,7 @@ async fn sftp_list_read_write_rename_delete() {
         "fn main() {}\n"
     );
     fs.delete("src copy", true).await.expect("recursive delete");
-    assert!(fs.list("src copy", false, false).await.is_err());
+    assert!(fs.list("src copy", false).await.is_err());
 
     // The server reports `*.link` entries as symlinks. A link inside a copied
     // directory is skipped rather than followed, and a link cannot be a copy
@@ -780,11 +752,11 @@ async fn sftp_list_read_write_rename_delete() {
     );
 
     // `list_all` is the transfer listing: unlike the FILES listing it keeps
-    // dotfiles and dependency directories, so moving a directory is lossless.
+    // dotfiles too, so moving a directory is lossless.
     fs.write_file(".hidden.txt", b"hidden\n").await.unwrap();
     let all = fs.list_all("").await.expect("unfiltered listing");
     assert!(all.iter().any(|entry| entry.name == ".hidden.txt"));
-    let filtered = fs.list("", false, false).await.expect("filtered listing");
+    let filtered = fs.list("", false).await.expect("filtered listing");
     assert!(
         !filtered
             .entries

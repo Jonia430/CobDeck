@@ -5,6 +5,13 @@
 //! cursor keys and bracketed paste). Kitty's keyboard protocol is not
 //! implemented: the emulator's `kitty_keyboard` option is off, so the
 //! sequences are consumed but never reported.
+//!
+//! Win32 input mode (DECSET 9001) is only used for text. ConPTY requests it
+//! when the console program reads raw input records (codex's TUI does), and in
+//! that state its raw-UTF-8 input path drops some multi-byte characters such as
+//! the Chinese curly quotes; those characters are sent as `CSI ... _` records
+//! instead. Keys keep the xterm encodings below, which ConPTY understands in
+//! either mode.
 
 use crate::frame::{Modes, MouseMode};
 
@@ -229,20 +236,60 @@ fn control_byte(ch: char) -> Option<u8> {
     }
 }
 
+/// Encode text the user typed or committed through an IME.
+///
+/// Ordinary terminal input is raw UTF-8. With Win32 input mode on, ConPTY only
+/// delivers ASCII reliably from that path (a Chinese curly quote, for example,
+/// silently disappears), so every non-ASCII character becomes a Win32 key
+/// record `CSI Vk;Sc;Uc;Kd;Cs;Rc _` with an empty virtual key code, carrying the
+/// character in the UTF-16 field. ASCII stays raw: it is lossless and keeps the
+/// virtual key codes ConPTY derives for console programs that read records.
+pub fn encode_text(text: &str, modes: Modes) -> Vec<u8> {
+    if !modes.win32_input {
+        return text.as_bytes().to_vec();
+    }
+    let mut out = Vec::with_capacity(text.len() + 16);
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            out.push(ch as u8);
+        } else {
+            push_win32_text(&mut out, ch);
+        }
+    }
+    out
+}
+
+/// One character as a key-down/key-up pair; a supplementary character takes one
+/// pair per UTF-16 code unit, the same way Windows reports its surrogate halves.
+fn push_win32_text(out: &mut Vec<u8>, ch: char) {
+    let mut units = [0u16; 2];
+    for unit in ch.encode_utf16(&mut units) {
+        out.extend_from_slice(format!("\x1b[0;0;{unit};1;0;1_").as_bytes());
+        out.extend_from_slice(format!("\x1b[0;0;{unit};0;0;1_").as_bytes());
+    }
+}
+
 /// Wrap pasted text for bracketed-paste aware programs.
 ///
 /// ESC is stripped from the payload: a pasted `ESC[201~` would otherwise end
-/// the bracket early and turn the rest of the clipboard into keystrokes.
+/// the bracket early and turn the rest of the clipboard into keystrokes. The
+/// Win32 records generated for non-ASCII text are added after that filter, so
+/// their own ESC bytes survive.
 pub fn encode_paste(text: &str, modes: Modes) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() + 12);
     if modes.bracketed_paste {
-        let mut out = Vec::with_capacity(text.len() + 12);
         out.extend_from_slice(b"\x1b[200~");
-        out.extend(text.bytes().filter(|byte| *byte != 0x1b));
-        out.extend_from_slice(b"\x1b[201~");
-        out
-    } else {
-        text.as_bytes().to_vec()
     }
+    if modes.win32_input {
+        let sanitized: String = text.chars().filter(|ch| *ch != '\x1b').collect();
+        out.extend_from_slice(&encode_text(&sanitized, modes));
+    } else {
+        out.extend(text.bytes().filter(|byte| *byte != 0x1b));
+    }
+    if modes.bracketed_paste {
+        out.extend_from_slice(b"\x1b[201~");
+    }
+    out
 }
 
 /// Mouse button as encoded by the xterm protocol.
@@ -422,6 +469,67 @@ mod tests {
         };
         assert_eq!(encode_paste("hi", plain), b"hi");
         assert_eq!(encode_paste("hi", bracketed), b"\x1b[200~hi\x1b[201~");
+    }
+
+    #[test]
+    fn text_is_raw_utf8_until_win32_input_mode_is_on() {
+        let plain = Modes::default();
+        assert_eq!(encode_text("a中“", plain), "a中“".as_bytes());
+
+        let win32 = Modes {
+            win32_input: true,
+            ..Modes::default()
+        };
+        // ASCII keeps the raw path and the virtual key codes ConPTY derives.
+        assert_eq!(encode_text("ab", win32), b"ab");
+        assert_eq!(
+            encode_text("中", win32),
+            b"\x1b[0;0;20013;1;0;1_\x1b[0;0;20013;0;0;1_"
+        );
+        // The Chinese curly quotes are the characters ConPTY's raw UTF-8 input
+        // path drops; they must travel in the record's UTF-16 field.
+        assert_eq!(
+            encode_text("“”", win32),
+            concat!(
+                "\x1b[0;0;8220;1;0;1_\x1b[0;0;8220;0;0;1_",
+                "\x1b[0;0;8221;1;0;1_\x1b[0;0;8221;0;0;1_"
+            )
+            .as_bytes()
+        );
+    }
+
+    #[test]
+    fn win32_input_mode_splits_a_supplementary_character_into_surrogates() {
+        let win32 = Modes {
+            win32_input: true,
+            ..Modes::default()
+        };
+        // U+1F600 = D83D DE00.
+        assert_eq!(
+            encode_text("\u{1F600}", win32),
+            concat!(
+                "\x1b[0;0;55357;1;0;1_\x1b[0;0;55357;0;0;1_",
+                "\x1b[0;0;56832;1;0;1_\x1b[0;0;56832;0;0;1_"
+            )
+            .as_bytes()
+        );
+    }
+
+    #[test]
+    fn a_win32_record_cannot_end_a_bracketed_paste_early() {
+        let modes = Modes {
+            win32_input: true,
+            bracketed_paste: true,
+            ..Modes::default()
+        };
+        let encoded = encode_paste("a\x1b[201~中", modes);
+        assert!(encoded.starts_with(b"\x1b[200~a"));
+        assert!(encoded.ends_with(b"\x1b[201~"));
+        // The pasted terminator is removed, while the encoder's own records
+        // (which also start with ESC) survive.
+        assert_eq!(encoded.windows(6).filter(|w| *w == b"\x1b[201~").count(), 1);
+        let record = b"\x1b[0;0;20013;1;0;1_";
+        assert!(encoded.windows(record.len()).any(|w| w == record));
     }
 
     #[test]

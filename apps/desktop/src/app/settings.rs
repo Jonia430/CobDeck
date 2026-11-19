@@ -242,7 +242,6 @@ impl CobDeckApp {
             self.settings
                 .merge_foreign_changes(&disk, &self.settings_baseline);
         }
-        self.apply_remote_excludes();
         let settings_path = self.settings_path.clone();
         match self.settings.save(&settings_path) {
             Ok(()) => self.settings_baseline = self.settings.clone(),

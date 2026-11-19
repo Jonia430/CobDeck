@@ -258,11 +258,6 @@ pub struct ExplorerSettings {
     /// User-defined file badges, painted before the Git status letter.
     pub badges: Vec<ExplorerBadgeRule>,
     pub show_hidden: bool,
-    /// Hide entries matched by `.gitignore`/`.git/info/exclude` from the FILES
-    /// tree (VS Code `explorer.excludeGitIgnore`). Off by default, so a local
-    /// screenshot or log that `.gitignore` covers is still browsable; search
-    /// and Quick Open always honor `.gitignore`.
-    pub exclude_gitignore: bool,
 }
 
 impl Default for ExplorerSettings {
@@ -278,7 +273,6 @@ impl Default for ExplorerSettings {
             file_nesting_patterns: default_file_nesting_patterns(),
             badges: Vec::new(),
             show_hidden: false,
-            exclude_gitignore: false,
         }
     }
 }
