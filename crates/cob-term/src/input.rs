@@ -89,6 +89,18 @@ impl Modifiers {
 pub fn encode_key(key: Key, mods: Modifiers, modes: Modes) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(8);
 
+    // In Win32 input mode the host parses a record stream: a byte is only a
+    // key once it can be delimited. Every encoding below already is (single
+    // control bytes, complete CSI/SS3 sequences, text), except a bare ESC --
+    // the start of an escape sequence, which the host then waits on forever.
+    // ESC, Alt+ESC and Ctrl+[ all encode to that one byte, so they travel as
+    // the Win32 key record Windows Terminal sends for them.
+    if modes.win32_input
+        && let Some(record) = win32_escape_record(key, mods)
+    {
+        return Some(record);
+    }
+
     if mods.ctrl {
         if let Key::Char(ch) = key {
             if let Some(byte) = control_byte(ch) {
@@ -267,6 +279,56 @@ fn push_win32_text(out: &mut Vec<u8>, ch: char) {
         out.extend_from_slice(format!("\x1b[0;0;{unit};1;0;1_").as_bytes());
         out.extend_from_slice(format!("\x1b[0;0;{unit};0;0;1_").as_bytes());
     }
+}
+
+/// Virtual-key and scan code of Escape in the Win32 input record protocol.
+const WIN32_VK_ESCAPE: u16 = 27;
+const WIN32_SC_ESCAPE: u16 = 1;
+
+/// The fallback for keys whose xterm encoding is a single ESC byte.
+///
+/// ESC, Alt+ESC and Ctrl+[ all end up as that one byte. In Win32 input mode
+/// the host cannot delimit it (it is the prefix of an escape sequence), so the
+/// key is sent as the `CSI Vk;Sc;Uc;Kd;Cs;Rc _` pair Windows Terminal sends.
+fn win32_escape_record(key: Key, mods: Modifiers) -> Option<Vec<u8>> {
+    let bare_escape = match key {
+        Key::Escape => true,
+        Key::Char(ch) if mods.ctrl => control_byte(ch) == Some(0x1b),
+        _ => false,
+    };
+    if !bare_escape {
+        return None;
+    }
+    let mut out = Vec::with_capacity(32);
+    push_win32_key(&mut out, WIN32_VK_ESCAPE, WIN32_SC_ESCAPE, 27, mods);
+    Some(out)
+}
+
+/// One key press as the record pair Windows Terminal sends in Win32 input
+/// mode: `CSI Vk;Sc;Uc;Kd;Cs;Rc _`, key down then key up.
+fn push_win32_key(out: &mut Vec<u8>, vk: u16, sc: u16, uc: u16, mods: Modifiers) {
+    let cs = win32_control_state(mods);
+    for down in [1, 0] {
+        out.extend_from_slice(format!("\x1b[{vk};{sc};{uc};{down};{cs};1_").as_bytes());
+    }
+}
+
+/// The record's `Cs` field: Windows' `dwControlKeyState` bits.
+fn win32_control_state(mods: Modifiers) -> u16 {
+    // RIGHT_ALT_PRESSED 0x1, LEFT_ALT_PRESSED 0x2, RIGHT_CTRL_PRESSED 0x4,
+    // LEFT_CTRL_PRESSED 0x8, SHIFT_PRESSED 0x10. The console has no bit for the
+    // Windows key, so `meta` has no representation here.
+    let mut state = 0;
+    if mods.alt {
+        state |= 0x2;
+    }
+    if mods.ctrl {
+        state |= 0x8;
+    }
+    if mods.shift {
+        state |= 0x10;
+    }
+    state
 }
 
 /// Wrap pasted text for bracketed-paste aware programs.
@@ -496,6 +558,99 @@ mod tests {
             )
             .as_bytes()
         );
+    }
+
+    #[test]
+    fn escape_is_a_win32_record_in_win32_input_mode() {
+        let plain = Modes::default();
+        // Without record mode the classic xterm byte stays byte-identical.
+        assert_eq!(
+            encode_key(Key::Escape, Modifiers::NONE, plain).unwrap(),
+            [0x1b]
+        );
+        let win32 = Modes {
+            win32_input: true,
+            ..Modes::default()
+        };
+        // A lone ESC byte is never delivered once the session has sent a Win32
+        // text record; the key travels as the record Windows Terminal sends,
+        // key down then key up.
+        assert_eq!(
+            encode_key(Key::Escape, Modifiers::NONE, win32).unwrap(),
+            b"\x1b[27;1;27;1;0;1_\x1b[27;1;27;0;0;1_"
+        );
+        // Shift travels in the Cs field (SHIFT_PRESSED = 0x10).
+        assert_eq!(
+            encode_key(Key::Escape, Modifiers::shift(), win32).unwrap(),
+            b"\x1b[27;1;27;1;16;1_\x1b[27;1;27;0;16;1_"
+        );
+        // Ctrl+[ encodes to the same bare ESC, so it follows the same rule;
+        // the Ctrl state goes in the record's Cs field (0x8).
+        assert_eq!(
+            encode_key(Key::Char('['), Modifiers::ctrl(), win32).unwrap(),
+            b"\x1b[27;1;27;1;8;1_\x1b[27;1;27;0;8;1_"
+        );
+        // Without record mode Ctrl+[ stays the single ESC byte.
+        assert_eq!(
+            encode_key(Key::Char('['), Modifiers::ctrl(), plain).unwrap(),
+            [0x1b]
+        );
+    }
+
+    /// The Win32 input mode invariant this fix rests on.
+    ///
+    /// Every key CobDeck can encode must produce a *self-delimiting* message
+    /// once the host is parsing records: a single control byte, a complete
+    /// CSI/SS3 sequence or text. A lone ESC is the one encoding that cannot be
+    /// delimited, so no key x modifiers combination may produce it.
+    #[test]
+    fn no_key_encodes_to_a_lone_escape_in_win32_input_mode() {
+        let win32 = Modes {
+            win32_input: true,
+            ..Modes::default()
+        };
+        let mut modifiers = Vec::new();
+        for bits in 0..16u8 {
+            modifiers.push(Modifiers {
+                shift: bits & 1 != 0,
+                ctrl: bits & 2 != 0,
+                alt: bits & 4 != 0,
+                meta: bits & 8 != 0,
+            });
+        }
+        let mut keys = vec![
+            Key::Enter,
+            Key::Tab,
+            Key::Backspace,
+            Key::Escape,
+            Key::Up,
+            Key::Down,
+            Key::Left,
+            Key::Right,
+            Key::Home,
+            Key::End,
+            Key::PageUp,
+            Key::PageDown,
+            Key::Insert,
+            Key::Delete,
+            Key::Char(' '),
+            Key::Char('['),
+            Key::Char('a'),
+            Key::Char('~'),
+        ];
+        for number in 1..=12 {
+            keys.push(Key::F(number));
+        }
+        for key in keys {
+            for mods in &modifiers {
+                if let Some(bytes) = encode_key(key, *mods, win32) {
+                    assert!(
+                        bytes.as_slice() != [0x1b],
+                        "{key:?} with {mods:?} must not be a bare ESC in Win32 input mode"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
