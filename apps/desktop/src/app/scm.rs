@@ -164,15 +164,29 @@ impl CobDeckApp {
             ScmSectionKind::Changes => ("CHANGES", "更改"),
             ScmSectionKind::Untracked => ("UNTRACKED CHANGES", "未跟踪的更改"),
         };
-        let (action_en, action_zh) = if kind == ScmSectionKind::Staged {
-            ("unstage all", "全部取消暂存")
+        let staged = kind == ScmSectionKind::Staged;
+        let (action_en, action_zh) = if staged {
+            ("Unstage all", "全部取消暂存")
         } else {
-            ("stage all", "全部暂存")
+            ("Stage all", "全部暂存")
         };
+        // VS Code's SCM groups: the title is the left column, the count is a
+        // badge at the far right and the bulk action is one glyph there too
+        // (`+` stage all, `−` unstage all) instead of a text link squeezed
+        // between the title and the count. The Staged/Changes groups stay
+        // stacked vertically, staged first.
         let id = kind.id();
+        let action_theme = self.theme.clone();
+        let action_lines = vec![self.tr(action_en, action_zh).to_string()];
         kit::row(
             div()
                 .id(SharedString::from(format!("git-section-{id}")))
+                // Rows inside `uniform_list` are laid out at their content
+                // width unless they ask for the full one, so without this the
+                // count badge and the bulk action would sit next to the title
+                // instead of at the right edge of the row (VS Code's group
+                // header).
+                .w_full()
                 .text_color(rgba(self.theme.muted)),
             &self.theme,
             kit::RowProps::list(),
@@ -183,10 +197,17 @@ impl CobDeckApp {
             cx.notify();
         }))
         .child(div().w(px(12.0)).child(if open { "▾" } else { "▸" }))
+        .child(div().child(self.tr(label_en, label_zh)))
+        .child(div().flex_1())
         .child(
             div()
-                .flex_1()
-                .child(format!("{} · {}", self.tr(label_en, label_zh), count)),
+                .flex_shrink_0()
+                .px_1()
+                .rounded_sm()
+                .bg(rgba(self.theme.accent_bg))
+                .text_size(crate::ui::ui_size(10.0))
+                .text_color(rgba(self.theme.accent))
+                .child(count.to_string()),
         )
         .when(!empty, |this| {
             this.child(
@@ -202,7 +223,11 @@ impl CobDeckApp {
                         _ => this.git_stage_section(kind, cx),
                     }
                 }))
-                .child(self.tr(action_en, action_zh)),
+                .tooltip(move |_window, cx| {
+                    cx.new(|_| TextTooltip::new(action_theme.clone(), action_lines.clone()))
+                        .into()
+                })
+                .child(if staged { "−" } else { "+" }),
             )
         })
         .into_any_element()
@@ -235,7 +260,11 @@ impl CobDeckApp {
         let drag_theme = self.theme.clone();
         let selected = self.scm.is_selected(kind, &ids.path);
         let row = kit::row(
-            div().id(ids.row.clone()),
+            // `uniform_list` lays an item out at its content width unless it
+            // asks for the full one, so the fixed action slot (and the
+            // hover/selection band) would hug the file name instead of
+            // sitting at the row's right edge.
+            div().id(ids.row.clone()).w_full(),
             &self.theme,
             kit::RowProps {
                 depth,
@@ -469,7 +498,9 @@ impl CobDeckApp {
         let key_for_click = key.to_string();
         let display = name.to_string();
         kit::row(
-            div().id(SharedString::from(format!("git-tree-{key}"))),
+            div()
+                .id(SharedString::from(format!("git-tree-{key}")))
+                .w_full(),
             &self.theme,
             kit::RowProps {
                 depth,
@@ -662,6 +693,13 @@ impl CobDeckApp {
         let tree_view = self.git_tree_view;
         let graph_open = self.git_graph_open;
         let git_list_bounds = self.git_list_bounds.clone();
+        // The branch list is a picker, not a pinned section: while it is open
+        // it owns the panel's flexible height, so the graph and stash sections
+        // step aside instead of squeezing it into a partial row.
+        let picking_branch = self.show_branches;
+        // The graph and stash sections are pinned; the picker replaces them
+        // while it is open.
+        let pinned = !picking_branch;
 
         let top = div()
             .px_2()
@@ -747,8 +785,12 @@ impl CobDeckApp {
                     .child("↻"),
             );
 
-        let mut branches: Vec<AnyElement> = Vec::new();
-        if self.show_branches {
+        // Branch rows scroll; the new-branch action and its name form are a
+        // pinned footer so a long branch list can never push them out of the
+        // picker (the same reason the list itself is not height-capped).
+        let mut branch_rows: Vec<AnyElement> = Vec::new();
+        let mut branch_footer: Vec<AnyElement> = Vec::new();
+        if picking_branch {
             let details: Vec<GitBranch> = if self.git_branch_details.is_empty() {
                 self.git_branches
                     .iter()
@@ -770,7 +812,7 @@ impl CobDeckApp {
                 let upstream = candidate.upstream.clone();
                 let ahead = candidate.ahead;
                 let behind = candidate.behind;
-                branches.push(
+                branch_rows.push(
                     kit::row(
                         div().id(SharedString::from(format!("git-branch-{}", candidate.name))),
                         &self.theme,
@@ -839,7 +881,7 @@ impl CobDeckApp {
                     .into_any_element(),
                 );
             }
-            branches.push(
+            branch_footer.push(
                 kit::row(
                     div()
                         .id("git-new-branch")
@@ -858,10 +900,11 @@ impl CobDeckApp {
                 .into_any_element(),
             );
             if let Some(input) = self.branch_input.clone() {
-                branches.push(
+                branch_footer.push(
                     div()
                         .px_3()
                         .py_1()
+                        .flex_shrink_0()
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -1395,16 +1438,35 @@ impl CobDeckApp {
                             ),
                     ),
             )
-            .when(self.show_branches && !branches.is_empty(), |this| {
+            .when(picking_branch && !branch_rows.is_empty(), |this| {
                 this.child(
                     div()
                         .id("git-branches")
-                        .flex_shrink_0()
-                        .max_h(px(220.0))
+                        // The picker is sized by its branches, not by a
+                        // constant: `flex_initial` takes the content height
+                        // and the change list below receives whatever is
+                        // left, so a short list leaves no dead gap and a long
+                        // one fills the panel and scrolls instead of being
+                        // clipped at a fixed height. `min_h(0)` lets the
+                        // container shrink (to scroll) when the panel is
+                        // shorter than the branch list, and the rows keep
+                        // their 26 px height through `kit::row`.
+                        .flex_initial()
+                        .min_h(px(0.0))
                         .overflow_y_scroll()
                         .flex()
                         .flex_col()
-                        .children(branches),
+                        .children(branch_rows),
+                )
+            })
+            .when(picking_branch, |this| {
+                this.child(
+                    div()
+                        .id("git-branch-footer")
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .children(branch_footer),
                 )
             })
             .child(
@@ -1426,8 +1488,8 @@ impl CobDeckApp {
                             .track_scroll(self.git_scroll.clone()),
                     ),
             )
-            .child(graph_header)
-            .when(graph_open, |this| {
+            .when(pinned, |this| this.child(graph_header))
+            .when(pinned && graph_open, |this| {
                 this.child(
                     div()
                         .id("git-graph-scroll")
@@ -1439,7 +1501,7 @@ impl CobDeckApp {
                         .children(graph_rows),
                 )
             })
-            .when(stash_count > 0 || stashes_open, |this| {
+            .when(pinned && (stash_count > 0 || stashes_open), |this| {
                 this.child(
                     div()
                         .id("git-stash-header")

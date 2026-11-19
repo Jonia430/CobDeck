@@ -136,6 +136,11 @@ where
     let interaction = Interaction::from_state(props.state);
     let clickable = props.clickable && !interaction.disabled;
     el.h(px(props.height))
+        // A list row keeps its height. Without this a row inside a
+        // height-constrained scroll container is squeezed down to its text
+        // min-content height, which is what made the GIT branch/stash lists
+        // look cramped instead of scrolling (scm.rs `git-branches`).
+        .flex_shrink_0()
         .mx(px(ROW_INSET))
         .pl(px(
             props.padding_left + props.depth as f32 * props.indent_step
