@@ -18,7 +18,7 @@ fn context_menu_size(target: &ContextMenuTarget, editor_count: usize) -> (f32, f
         }
         ContextMenuTarget::EditorTab(_) => (210.0, 360.0),
         ContextMenuTarget::Workspace { .. } => (198.0, 182.0),
-        ContextMenuTarget::WorkspaceArea => (198.0, 80.0),
+        ContextMenuTarget::WorkspaceArea => (198.0, 108.0),
         ContextMenuTarget::Host(_) => (210.0, 200.0),
         _ => (198.0, 154.0),
     }
@@ -235,6 +235,17 @@ impl CobDeckApp {
                     move |this, window, cx| match &active_host {
                         Some(host) => this.request_new_workspace_on_host(host, window, cx),
                         None => this.open_workspace_modal(window, cx),
+                    },
+                    cx,
+                ));
+                items.push(self.context_item(
+                    "ctx-workspace-new-window",
+                    self.tr("New Window", "新建窗口"),
+                    false,
+                    |this, _window, cx| {
+                        if let Err(error) = this.open_local_window(cx) {
+                            this.error = Some(error);
+                        }
                     },
                     cx,
                 ));

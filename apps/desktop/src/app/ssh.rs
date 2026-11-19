@@ -906,51 +906,12 @@ impl CobDeckApp {
     }
 
     /// VS Code's remote host picker: saved hosts first, then "Connect to
-    /// Host…". In a remote window it also offers a separate local window.
+    /// Host…".
     pub(super) fn ssh_picker_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         // Sorted and cached by `Connections`; this modal repaints every frame.
         let sessions = self.connections.sorted_sessions();
 
         let mut rows = Vec::new();
-        if self.is_remote() {
-            rows.push(
-                kit::row(
-                    div().id("ssh-picker-local-window"),
-                    &self.theme,
-                    kit::RowProps {
-                        height: 36.0,
-                        ..kit::RowProps::list()
-                    },
-                )
-                .mx_1()
-                .rounded(px(self.theme.metrics().radius_md))
-                .gap_3()
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.close_ssh_picker(cx);
-                    if let Err(error) = this.open_local_window(cx) {
-                        this.error = Some(error);
-                    }
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .w(px(18.0))
-                        .flex_shrink_0()
-                        .text_color(rgba(self.theme.accent))
-                        .child("▣"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_sm()
-                        .text_color(rgba(self.theme.text))
-                        .child(self.tr("Open Local Window…", "打开本地窗口…")),
-                )
-                .into_any_element(),
-            );
-        }
         rows.push(
             kit::row(
                 div().id("ssh-picker-new"),

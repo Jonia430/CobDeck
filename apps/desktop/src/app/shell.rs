@@ -901,7 +901,8 @@ impl CobDeckApp {
                         }),
                     )
                     // The blank part of the list (and the empty state) offers
-                    // the same "new workspace / SSH" menu as the header `+`.
+                    // the same "new window / workspace / SSH" menu as the
+                    // header `+`.
                     // Rows stop propagation, so their own menu still wins.
                     .on_mouse_down(
                         MouseButton::Right,

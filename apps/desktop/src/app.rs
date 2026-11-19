@@ -1241,7 +1241,7 @@ enum ContextMenuTarget {
         id: String,
     },
     /// Right click on the empty part of the workspace list (or its header
-    /// `+`): new workspace / SSH entry.
+    /// `+`): new window, workspace and SSH entries.
     WorkspaceArea,
     /// Right click on a host row.
     Host(String),
