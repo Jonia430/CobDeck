@@ -1071,11 +1071,6 @@ impl CobDeckApp {
         }
         let keystroke = &event.keystroke;
         let ctrl = keystroke.modifiers.control || keystroke.modifiers.platform;
-        if ctrl && !event.is_held && keystroke.key.eq_ignore_ascii_case("s") {
-            self.save_open_file(false, cx);
-            cx.stop_propagation();
-            return;
-        }
         if self.active_file().is_some_and(|file| file.diff.is_some()) {
             let key = keystroke.key.to_ascii_lowercase();
             if key == "f7" {

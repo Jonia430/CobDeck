@@ -2637,7 +2637,7 @@ impl CobDeckApp {
                         .bg(rgba(self.theme.accent_bg))
                         .text_size(crate::ui::ui_size(10.0))
                         .text_color(rgba(self.theme.accent))
-                        .child("PREFIX  % · \" · x · c"),
+                        .child(self.prefix_hint()),
                 )
             })
             .child(

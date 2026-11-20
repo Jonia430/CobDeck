@@ -13,17 +13,18 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         if event.is_held {
+            if self.recording_shortcut.is_none()
+                && !self.modal_is_open()
+                && self.single_shortcut_action(&event.keystroke).is_some()
+            {
+                cx.stop_propagation();
+            }
             return;
         }
         let keystroke = &event.keystroke;
         let ctrl = keystroke.modifiers.control || keystroke.modifiers.platform;
         let shift = keystroke.modifiers.shift;
         let key = keystroke.key.to_ascii_lowercase();
-        let typed = keystroke
-            .key_char
-            .as_deref()
-            .and_then(|text| text.chars().next())
-            .or_else(|| keystroke.key.chars().next());
 
         if self.startup_remote.is_some() {
             if key == "escape" {
@@ -58,6 +59,14 @@ impl CobDeckApp {
         // dialog or an inline editor left stale state behind. Keeping this
         // before the other modal branches is what makes Esc always close it.
         if self.palette_open {
+            let toggles_palette = self
+                .single_shortcut_action(keystroke)
+                .is_some_and(|action| matches!(action.as_str(), "palette" | "quick_open"));
+            if toggles_palette {
+                self.close_palette(window, cx);
+                cx.stop_propagation();
+                return;
+            }
             let handled = match key.as_str() {
                 "escape" => {
                     self.close_palette(window, cx);
@@ -77,10 +86,6 @@ impl CobDeckApp {
                 }
                 "enter" => {
                     self.palette_execute(self.palette_index, window, cx);
-                    true
-                }
-                "k" | "p" if ctrl => {
-                    self.close_palette(window, cx);
                     true
                 }
                 _ => false,
@@ -433,43 +438,69 @@ impl CobDeckApp {
 
         // A focused terminal owns bare Ctrl+letter chords: readline-style
         // shells bind them to editing commands (Ctrl+A/E/K/U/W, history
-        // navigation, ...). App shortcuts keep working with Shift or Alt, and
-        // Ctrl+Shift+P still opens the palette.
+        // navigation, ...). App shortcuts keep working with Shift or Alt; the
+        // configured chords remain the only source for their actions.
         let terminal_focused = self.terminal_has_focus(window, cx);
         let terminal_shell_focused = self
             .panes
             .values()
             .any(|pane| pane.view.read(cx).focus_handle.is_focused(window));
+        let shortcut_action = self.single_shortcut_action(keystroke);
         // Terminal actions are the one exception: a focused pane must execute
         // the configured Ctrl+letter action even though the same chord would
         // otherwise be passed straight to readline.
         if terminal_shell_focused
             && !self.prefix_active
             && !self.modal_is_open()
-            && let Some(action) = self.single_shortcut_action(keystroke)
-            && TerminalCommand::from_shortcut(&action).is_some()
-            && terminal_shortcut_applies(&action, keystroke)
+            && let Some(action) = shortcut_action.as_deref()
+            && TerminalCommand::from_shortcut(action).is_some()
+            && terminal_shortcut_applies(action, keystroke)
         {
-            self.execute_shortcut(&action, keystroke, window, cx);
+            self.execute_shortcut(action, keystroke, window, cx);
             cx.stop_propagation();
             return;
         }
         if terminal_focused
-            && keystroke.modifiers.control
-            && keystroke.modifiers.alt
-            && !shift
-            && !keystroke.modifiers.platform
-            && key == "b"
+            && !self.prefix_active
+            && !self.modal_is_open()
+            && shortcut_action.as_deref() == Some("find")
         {
-            // Ctrl+B belongs to the shell (backward-char), so the pane prefix
-            // moves to Ctrl+Alt+B while a terminal has focus.
+            self.execute_shortcut("find", keystroke, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        // An explicit custom binding takes precedence over readline. Defaults
+        // such as quick_open Ctrl+P and save Ctrl+S still leave bare Ctrl+letter
+        // chords to the shell, while a user who deliberately assigns such a
+        // chord to an app action gets that action instead.
+        if terminal_shell_focused
+            && !self.prefix_active
+            && !self.modal_is_open()
+            && let Some(action) = shortcut_action.as_deref()
+            && !editor_only_shortcut(action)
+            && shortcut_is_customized(&self.settings.shortcuts, action)
+            && terminal_shortcut_applies(action, keystroke)
+            && is_readline_control_key(&key)
+        {
+            self.execute_shortcut(action, keystroke, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if terminal_focused
+            && !self.prefix_active
+            && !self.modal_is_open()
+            && let Some(prefix) =
+                configured_prefix_start(&self.settings.shortcuts, keystroke, terminal_focused)
+        {
             self.prefix_active = true;
+            self.prefix_chord = Some(prefix);
             self.prefix_since = Instant::now();
             cx.stop_propagation();
             cx.notify();
             return;
         }
         if terminal_focused
+            && !self.prefix_active
             && keystroke.modifiers.control
             && !shift
             && !keystroke.modifiers.alt
@@ -482,20 +513,16 @@ impl CobDeckApp {
         // An open dialog or popup owns the keyboard: no shortcut may reach the
         // surface underneath it.
         if !self.prefix_active && !self.modal_is_open() {
-            if let Some(action) = self.single_shortcut_action(keystroke) {
-                // A focused terminal owns Alt+Arrow (word-wise movement in a
-                // shell), Ctrl+Shift+V (paste) and Ctrl+F/H (its own search and
-                // backspace).
-                let editor_only = matches!(
-                    action.as_str(),
-                    "go_back" | "go_forward" | "markdown_preview" | "find" | "replace"
-                );
-                let terminal_action = TerminalCommand::from_shortcut(&action).is_some();
-                if !(editor_only && terminal_focused)
+            if let Some(action) = shortcut_action.as_deref() {
+                // A focused terminal keeps editor history/preview actions out,
+                // sends replace to the shell, and routes find to its own search
+                // box through the configured chord.
+                let terminal_action = TerminalCommand::from_shortcut(action).is_some();
+                if !(editor_only_shortcut(action) && terminal_focused)
                     && (!terminal_action || terminal_shell_focused)
-                    && terminal_shortcut_applies(&action, keystroke)
+                    && terminal_shortcut_applies(action, keystroke)
                 {
-                    self.execute_shortcut(&action, keystroke, window, cx);
+                    self.execute_shortcut(action, keystroke, window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -725,22 +752,16 @@ impl CobDeckApp {
             }
         }
 
-        if ctrl && (key == "k" || key == "p") {
-            self.open_palette(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-        if ctrl && key == "," {
-            if self.show_settings {
-                self.close_settings(cx);
-            } else {
-                self.open_settings(cx);
-            }
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
         if self.show_settings {
+            let closes_settings = self
+                .single_shortcut_action(keystroke)
+                .is_some_and(|action| action == "settings");
+            if closes_settings {
+                self.close_settings(cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             if key == "escape" {
                 if self.settings_dropdown.is_some() {
                     self.settings_dropdown = None;
@@ -765,71 +786,34 @@ impl CobDeckApp {
         }
 
         if self.prefix_active {
+            let prefix = self.prefix_chord.clone();
+            self.prefix_active = false;
+            self.prefix_chord = None;
             if self.prefix_since.elapsed() > Duration::from_millis(1800) {
-                self.prefix_active = false;
                 cx.notify();
                 return;
             }
-            let handled = if keystroke.key == "down" {
-                self.focus_next_pane(true, window, cx);
-                true
-            } else if keystroke.key == "up" {
-                self.focus_next_pane(false, window, cx);
-                true
-            } else {
-                match typed {
-                    Some('%') => {
-                        self.split_active(SplitDirection::Row, window, cx);
-                        true
-                    }
-                    Some('"') => {
-                        self.split_active(SplitDirection::Column, window, cx);
-                        true
-                    }
-                    Some('x') => {
-                        if let Some((_, pane_id)) = self.active_ids() {
-                            self.close_pane(&pane_id, cx);
-                        }
-                        true
-                    }
-                    Some('c') => {
-                        self.spawn_local_tab(window, cx);
-                        true
-                    }
-                    Some('n') => {
-                        self.next_tab(true, window, cx);
-                        true
-                    }
-                    Some('p') => {
-                        self.next_tab(false, window, cx);
-                        true
-                    }
-                    _ => false,
+            if let Some(action) = prefix.as_deref().and_then(|prefix| {
+                configured_prefix_action(&self.settings.shortcuts, prefix, keystroke)
+            }) {
+                if action == "focus_pane" {
+                    self.focus_next_pane(!matches!(key.as_str(), "up" | "left"), window, cx);
+                } else {
+                    self.execute_shortcut(&action, keystroke, window, cx);
                 }
-            };
-            self.prefix_active = false;
-            if handled {
                 cx.stop_propagation();
             }
             cx.notify();
             return;
         }
 
-        if ctrl && !shift && key == "b" {
+        if !self.modal_is_open()
+            && let Some(prefix) =
+                configured_prefix_start(&self.settings.shortcuts, keystroke, terminal_focused)
+        {
             self.prefix_active = true;
+            self.prefix_chord = Some(prefix);
             self.prefix_since = Instant::now();
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        if ctrl && shift && key == "b" {
-            self.sidebar_open = !self.sidebar_open;
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        if ctrl && shift && key == "e" {
-            self.show_dock = !self.show_dock;
             cx.stop_propagation();
             cx.notify();
         }
@@ -869,35 +853,32 @@ impl CobDeckApp {
                 | "terminal_reverse_search"
                 | "terminal_clear_screen"
                 | "terminal_yank"
-                | "connect_ssh"
+                | "settings"
         )
     }
 
     pub(super) fn single_shortcut_action(&self, keystroke: &gpui::Keystroke) -> Option<String> {
-        for (action, chord) in &self.settings.shortcuts {
-            // Chords with a space are prefix sequences ("Ctrl+B c") handled by
-            // the prefix state machine, not single keystrokes. An empty chord
-            // is an action the profile left unbound (a new default whose key
-            // was already taken).
-            if chord.is_empty() || chord.contains(' ') || !Self::is_shortcut_action(action) {
-                continue;
-            }
-            if chord_matches(chord, keystroke) {
-                return Some(action.clone());
-            }
-        }
-        // A focused terminal treats every bare Ctrl+letter (including the old
-        // Ctrl+K palette default) as a readline chord, which made the command
-        // palette unreachable from the place it is most used. Ctrl+Shift+P is
-        // the documented chord and always reaches the palette.
-        if keystroke.modifiers.control
-            && keystroke.modifiers.shift
-            && !keystroke.modifiers.alt
-            && keystroke.key.eq_ignore_ascii_case("p")
-        {
-            return Some("palette".to_string());
-        }
-        None
+        configured_single_shortcut(&self.settings.shortcuts, keystroke)
+    }
+
+    pub(super) fn prefix_hint(&self) -> String {
+        let Some(active_prefix) = self.prefix_chord.as_deref() else {
+            return String::new();
+        };
+        let suffixes = self
+            .settings
+            .shortcuts
+            .iter()
+            .filter_map(|(action, chord)| {
+                if !Self::is_shortcut_action(action) {
+                    return None;
+                }
+                let (prefix, suffix) = shortcut_prefix(chord)?;
+                prefix.eq_ignore_ascii_case(active_prefix).then_some(suffix)
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        format!("PREFIX {suffixes}")
     }
 
     pub(super) fn execute_shortcut(
@@ -908,6 +889,7 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         if matches!(action, "find" | "replace")
+            && !self.terminal_has_focus(window, cx)
             && self.active_file().is_some_and(|file| file.diff.is_some())
         {
             return;
@@ -949,11 +931,273 @@ impl CobDeckApp {
             "go_back" => self.navigate_back(cx),
             "go_forward" => self.navigate_forward(cx),
             "markdown_preview" => self.toggle_markdown_preview(cx),
-            "find" => self.open_find(false, window, cx),
+            "find" => {
+                if self.terminal_has_focus(window, cx) {
+                    if let Some((_, pane_id)) = self.active_ids()
+                        && let Some(pane) = self.panes.get(&pane_id)
+                    {
+                        pane.view
+                            .update(cx, |view, cx| view.show_search(window, cx));
+                    }
+                } else {
+                    self.open_find(false, window, cx);
+                }
+            }
             "replace" => self.open_find(true, window, cx),
-            "connect_ssh" => self.open_ssh_picker(cx),
+            "settings" => self.open_settings(cx),
             _ => {}
         }
         cx.notify();
+    }
+}
+
+fn configured_single_shortcut(
+    shortcuts: &BTreeMap<String, String>,
+    keystroke: &gpui::Keystroke,
+) -> Option<String> {
+    for (action, chord) in shortcuts {
+        // Chords with a space are prefix sequences handled by the prefix state
+        // machine. An empty chord means the action is deliberately unbound.
+        if chord.is_empty() || chord.contains(' ') || !CobDeckApp::is_shortcut_action(action) {
+            continue;
+        }
+        if chord_matches(chord, keystroke) {
+            return Some(action.clone());
+        }
+    }
+    None
+}
+
+fn editor_only_shortcut(action: &str) -> bool {
+    matches!(
+        action,
+        "go_back" | "go_forward" | "markdown_preview" | "find" | "replace"
+    )
+}
+
+fn shortcut_is_customized(shortcuts: &BTreeMap<String, String>, action: &str) -> bool {
+    shortcuts
+        .get(action)
+        .is_some_and(|chord| !cob_config::shortcut_is_default(action, chord))
+}
+
+fn configured_prefix_start(
+    shortcuts: &BTreeMap<String, String>,
+    keystroke: &gpui::Keystroke,
+    terminal_focused: bool,
+) -> Option<String> {
+    for (action, chord) in shortcuts {
+        if !CobDeckApp::is_shortcut_action(action) {
+            continue;
+        }
+        let Some((prefix, _)) = shortcut_prefix(chord) else {
+            continue;
+        };
+        let terminal_uses_readline = terminal_focused
+            && keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.shift
+            && !keystroke.modifiers.platform
+            && is_readline_control_key(&keystroke.key);
+        let matches = if terminal_uses_readline {
+            terminal_prefix_matches(prefix, keystroke)
+        } else {
+            chord_matches(prefix, keystroke) || terminal_prefix_matches(prefix, keystroke)
+        };
+        if matches {
+            return Some(prefix.to_string());
+        }
+    }
+    None
+}
+
+fn configured_prefix_action(
+    shortcuts: &BTreeMap<String, String>,
+    active_prefix: &str,
+    keystroke: &gpui::Keystroke,
+) -> Option<String> {
+    for (action, chord) in shortcuts {
+        if !CobDeckApp::is_shortcut_action(action) {
+            continue;
+        }
+        let Some((prefix, suffix)) = shortcut_prefix(chord) else {
+            continue;
+        };
+        if prefix.eq_ignore_ascii_case(active_prefix) && shortcut_suffix_matches(suffix, keystroke)
+        {
+            return Some(action.clone());
+        }
+    }
+    None
+}
+
+fn shortcut_prefix(chord: &str) -> Option<(&str, &str)> {
+    let (prefix, suffix) = chord.trim().split_once(' ')?;
+    let prefix = prefix.trim();
+    let suffix = suffix.trim();
+    (!prefix.is_empty() && !suffix.is_empty()).then_some((prefix, suffix))
+}
+
+/// A terminal owns bare Ctrl+letter chords. For a configured prefix such as
+/// Ctrl+B, the terminal form is Ctrl+Alt+B, matching the pane mode that existed
+/// before prefixes became profile data.
+fn terminal_prefix_matches(prefix: &str, keystroke: &gpui::Keystroke) -> bool {
+    let key = keystroke.key.to_ascii_lowercase();
+    if !keystroke.modifiers.control
+        || !keystroke.modifiers.alt
+        || keystroke.modifiers.shift
+        || keystroke.modifiers.platform
+        || !is_readline_control_key(&key)
+    {
+        return false;
+    }
+    let mut without_alt = keystroke.clone();
+    without_alt.modifiers.alt = false;
+    chord_matches(prefix, &without_alt)
+}
+
+fn shortcut_suffix_matches(suffix: &str, keystroke: &gpui::Keystroke) -> bool {
+    let key = keystroke.key.to_ascii_lowercase();
+    let typed = keystroke
+        .key_char
+        .as_deref()
+        .and_then(|text| text.chars().next())
+        .map(|character| character.to_string())
+        .unwrap_or_default();
+
+    suffix.split('/').any(|candidate| {
+        let candidate = candidate.trim();
+        let candidate_key = match candidate {
+            "↑" => "up",
+            "↓" => "down",
+            "←" => "left",
+            "→" => "right",
+            _ => candidate,
+        };
+        candidate_key.eq_ignore_ascii_case(&key) || candidate.eq_ignore_ascii_case(&typed)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keystroke(control: bool, alt: bool, shift: bool, key: &str) -> gpui::Keystroke {
+        gpui::Keystroke {
+            modifiers: gpui::Modifiers {
+                control,
+                alt,
+                shift,
+                ..Default::default()
+            },
+            key: key.to_string(),
+            key_char: None,
+        }
+    }
+
+    #[test]
+    fn single_shortcuts_come_only_from_the_profile() {
+        let mut shortcuts = cob_config::default_shortcuts();
+        shortcuts.insert("palette".to_string(), "Ctrl+Alt+P".to_string());
+
+        assert_eq!(
+            configured_single_shortcut(&shortcuts, &keystroke(true, false, true, "p")),
+            None,
+            "an old default must not remain active after the profile changes"
+        );
+        assert_eq!(
+            configured_single_shortcut(&shortcuts, &keystroke(true, true, false, "p")).as_deref(),
+            Some("palette")
+        );
+    }
+
+    #[test]
+    fn editor_and_terminal_actions_drop_their_old_defaults() {
+        let mut shortcuts = cob_config::default_shortcuts();
+        shortcuts.insert("save".to_string(), "Ctrl+Alt+S".to_string());
+        shortcuts.insert("terminal_copy".to_string(), "Ctrl+Alt+C".to_string());
+        shortcuts.insert("terminal_paste".to_string(), "Ctrl+Alt+V".to_string());
+
+        assert_eq!(
+            configured_single_shortcut(&shortcuts, &keystroke(true, false, false, "s")),
+            None
+        );
+        assert_eq!(
+            configured_single_shortcut(&shortcuts, &keystroke(true, false, true, "c")),
+            None
+        );
+        assert_eq!(
+            configured_single_shortcut(&shortcuts, &keystroke(true, false, false, "v")),
+            None
+        );
+        assert_eq!(
+            configured_single_shortcut(&shortcuts, &keystroke(true, true, false, "s")).as_deref(),
+            Some("save")
+        );
+        assert_eq!(
+            configured_single_shortcut(&shortcuts, &keystroke(true, true, false, "c")).as_deref(),
+            Some("terminal_copy")
+        );
+        assert_eq!(
+            configured_single_shortcut(&shortcuts, &keystroke(true, true, false, "v")).as_deref(),
+            Some("terminal_paste")
+        );
+    }
+
+    #[test]
+    fn a_custom_bare_ctrl_binding_can_override_readline() {
+        let mut shortcuts = cob_config::default_shortcuts();
+        shortcuts.insert("palette".to_string(), "Ctrl+K".to_string());
+        shortcuts.insert("terminal_delete_to_end".to_string(), String::new());
+
+        let ctrl_k = keystroke(true, false, false, "k");
+        assert_eq!(
+            configured_single_shortcut(&shortcuts, &ctrl_k).as_deref(),
+            Some("palette")
+        );
+        assert!(shortcut_is_customized(&shortcuts, "palette"));
+        assert!(
+            !shortcut_is_customized(&shortcuts, "quick_open"),
+            "an unchanged default must still leave readline chords to the shell"
+        );
+    }
+
+    #[test]
+    fn prefix_shortcuts_come_only_from_the_profile() {
+        let mut shortcuts = cob_config::default_shortcuts();
+        shortcuts.insert("split_right".to_string(), "Ctrl+Alt+R %".to_string());
+
+        let new_prefix = keystroke(true, true, false, "r");
+        assert_eq!(
+            configured_prefix_start(&shortcuts, &new_prefix, false).as_deref(),
+            Some("Ctrl+Alt+R")
+        );
+
+        let mut percent = keystroke(false, false, false, "5");
+        percent.key_char = Some("%".to_string());
+        assert_eq!(
+            configured_prefix_action(&shortcuts, "Ctrl+B", &percent),
+            None,
+            "the old Ctrl+B suffix must stop working when rebinding split_right"
+        );
+        assert_eq!(
+            configured_prefix_action(&shortcuts, "Ctrl+Alt+R", &percent).as_deref(),
+            Some("split_right")
+        );
+    }
+
+    #[test]
+    fn terminal_prefix_uses_the_configured_prefix_with_alt() {
+        let shortcuts = cob_config::default_shortcuts();
+        assert_eq!(
+            configured_prefix_start(&shortcuts, &keystroke(true, false, false, "b"), true),
+            None,
+            "a terminal keeps bare Ctrl+B for the shell"
+        );
+        assert_eq!(
+            configured_prefix_start(&shortcuts, &keystroke(true, true, false, "b"), true)
+                .as_deref(),
+            Some("Ctrl+B")
+        );
     }
 }

@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cob_agent::{AgentDefinition, normalize_list};
@@ -788,6 +789,9 @@ impl AppSettings {
                 self.shortcuts.insert(action, chord);
             }
         }
+        // SSH is opened from the workspace menu and command palette. It no
+        // longer has an application shortcut, so drop stale profiles too.
+        self.shortcuts.remove("connect_ssh");
         self.editor.auto_save_delay_ms = self.editor.auto_save_delay_ms.clamp(50, 60_000);
         self.search.context_lines = self.search.context_lines.min(20);
         self.search.max_results = self.search.max_results.min(200_000);
@@ -932,11 +936,12 @@ pub fn settings_path(state_path: &Path) -> PathBuf {
     state_path.with_file_name("settings.json")
 }
 
-pub fn default_shortcuts() -> BTreeMap<String, String> {
+static DEFAULT_SHORTCUTS: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
     [
         // Not Ctrl+K: a focused terminal owns bare Ctrl+letter chords for
         // readline, so the palette could not be opened from a shell.
         ("palette", "Ctrl+Shift+P"),
+        ("settings", "Ctrl+,"),
         ("quick_open", "Ctrl+P"),
         ("toggle_sidebar", "Ctrl+Shift+B"),
         ("toggle_dock", "Ctrl+Shift+E"),
@@ -964,14 +969,20 @@ pub fn default_shortcuts() -> BTreeMap<String, String> {
         ("find", "Ctrl+F"),
         ("replace", "Ctrl+H"),
         ("new_window", "Ctrl+Shift+N"),
-        // The rail's SSH button is gone; this is the one-key fallback while
-        // the sidebar is collapsed. A user chord already on this key wins (see
-        // `normalize_in_place`), so an old custom binding is never ambiguous.
-        ("connect_ssh", "Ctrl+Shift+S"),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_string(), value.to_string()))
     .collect()
+});
+
+pub fn default_shortcuts() -> BTreeMap<String, String> {
+    DEFAULT_SHORTCUTS.clone()
+}
+
+pub fn shortcut_is_default(action: &str, chord: &str) -> bool {
+    DEFAULT_SHORTCUTS
+        .get(action)
+        .is_some_and(|default| default.eq_ignore_ascii_case(chord))
 }
 
 fn now_secs() -> u64 {
@@ -1119,7 +1130,7 @@ mod tests {
         let mut shortcuts = default_shortcuts();
         shortcuts.remove("go_back");
         shortcuts.remove("go_forward");
-        shortcuts.remove("connect_ssh");
+        shortcuts.remove("settings");
         shortcuts.insert("save".to_string(), "Ctrl+Alt+S".to_string());
         let settings = AppSettings {
             shortcuts,
@@ -1139,17 +1150,17 @@ mod tests {
             Some(&"Ctrl+Alt+S".to_string())
         );
         assert_eq!(
-            settings.shortcuts.get("connect_ssh"),
-            Some(&"Ctrl+Shift+S".to_string())
+            settings.shortcuts.get("settings"),
+            Some(&"Ctrl+,".to_string())
         );
     }
 
     #[test]
     fn a_new_default_shortcut_never_steals_a_custom_chord() {
         let mut shortcuts = default_shortcuts();
-        shortcuts.remove("connect_ssh");
+        shortcuts.remove("new_window");
         // An older profile may already use the new default for something else.
-        shortcuts.insert("save".to_string(), "Ctrl+Shift+S".to_string());
+        shortcuts.insert("save".to_string(), "Ctrl+Shift+N".to_string());
         let settings = AppSettings {
             shortcuts,
             ..AppSettings::default()
@@ -1157,13 +1168,25 @@ mod tests {
         .normalize();
         assert_eq!(
             settings.shortcuts.get("save"),
-            Some(&"Ctrl+Shift+S".to_string())
+            Some(&"Ctrl+Shift+N".to_string())
         );
         assert_eq!(
-            settings.shortcuts.get("connect_ssh"),
+            settings.shortcuts.get("new_window"),
             Some(&String::new()),
             "a colliding default must add the action unbound"
         );
+    }
+
+    #[test]
+    fn the_removed_ssh_shortcut_is_dropped_from_old_profiles() {
+        let mut shortcuts = default_shortcuts();
+        shortcuts.insert("connect_ssh".to_string(), "Ctrl+Alt+S".to_string());
+        let settings = AppSettings {
+            shortcuts,
+            ..AppSettings::default()
+        }
+        .normalize();
+        assert!(!settings.shortcuts.contains_key("connect_ssh"));
     }
 
     #[test]

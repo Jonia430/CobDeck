@@ -2120,6 +2120,7 @@ impl CobDeckApp {
     fn shortcut_label(&self, action: &str) -> String {
         match action {
             "palette" => self.tr("Command palette", "命令面板"),
+            "settings" => self.tr("Settings", "设置"),
             "quick_open" => self.tr("Quick open", "快速打开"),
             "toggle_sidebar" => self.tr("Toggle sidebar", "切换侧边栏"),
             "toggle_dock" => self.tr("Toggle dock", "切换右侧面板"),
@@ -2153,7 +2154,6 @@ impl CobDeckApp {
             "terminal_clear_screen" => self.tr("Terminal: clear screen", "终端：清屏"),
             "terminal_yank" => self.tr("Terminal: yank", "终端：粘贴已删除文本"),
             "new_window" => self.tr("New window", "新建窗口"),
-            "connect_ssh" => self.tr("SSH connection", "SSH 连接"),
             other => other,
         }
         .to_string()
@@ -2252,7 +2252,7 @@ fn settings_section(
 /// layout and windows. Unknown actions sort last.
 fn shortcut_rank(action: &str) -> u8 {
     match action {
-        "palette" | "quick_open" => 0,
+        "palette" | "settings" | "quick_open" => 0,
         "save" => 1,
         "find" | "replace" | "markdown_preview" => 2,
         "terminal_copy"
@@ -2270,7 +2270,6 @@ fn shortcut_rank(action: &str) -> u8 {
         "split_right" | "split_down" | "close_pane" | "focus_pane" => 6,
         "toggle_sidebar" | "toggle_dock" => 7,
         "new_window" => 8,
-        "connect_ssh" => 9,
         _ => 10,
     }
 }

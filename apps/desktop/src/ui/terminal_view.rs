@@ -582,8 +582,8 @@ impl TerminalView {
 
     /// Whether this pane owns the keyboard. The terminal search box is a real
     /// text field, so while it is focused the terminal's own handle no longer
-    /// is; app-level shortcut guards must still count the pane as focused or
-    /// `Ctrl+F`/`Ctrl+Shift+V` inside the box would fire editor shortcuts.
+    /// is; app-level shortcut guards must still count the pane as focused so
+    /// configured terminal actions and find stay scoped to this pane.
     pub fn owns_keyboard(&self, window: &Window, cx: &gpui::App) -> bool {
         self.focus_handle.is_focused(window)
             || self
@@ -936,43 +936,6 @@ impl TerminalView {
             meta: keystroke.modifiers.platform,
         };
 
-        // App-level shortcuts fire once per press: repeats of a held chord must
-        // not toggle search or paste again, nor fall through to the shell as
-        // control characters.
-        let copy_chord = (mods.ctrl && mods.shift) || (cfg!(target_os = "macos") && mods.meta);
-        let paste_chord = is_paste_chord(&keystroke.key, mods, cfg!(target_os = "macos"));
-        // Bare `Ctrl+V` is conservative: a full-screen program (vim, less,
-        // emacs, ...) keeps its own `^V` binding, and only a shell prompt or an
-        // inline agent UI turns it into paste.
-        let ctrl_v_to_program = keystroke.key == "v"
-            && cfg!(not(target_os = "macos"))
-            && mods.ctrl
-            && !mods.shift
-            && !mods.alt
-            && !mods.meta
-            && !self.ctrl_v_pastes();
-        if event.is_held {
-            let shortcut = (mods.ctrl && !mods.shift && keystroke.key == "f")
-                || (copy_chord && keystroke.key == "c")
-                || (paste_chord && !ctrl_v_to_program)
-                || (mods.shift && keystroke.key == "insert");
-            if shortcut {
-                cx.stop_propagation();
-                return;
-            }
-        }
-
-        // Search is app-level, not terminal input. Ctrl+F opens it, or moves
-        // focus back to the box when it is already open.
-        if mods.ctrl && !mods.shift && keystroke.key == "f" {
-            if self.search_open {
-                self.focus_search(window, cx);
-            } else {
-                self.open_search(window, cx);
-            }
-            cx.stop_propagation();
-            return;
-        }
         // While the search field has focus it owns editing keys (arrows,
         // Backspace, clipboard) and text input. Only the keys it leaves
         // unhandled reach this point; none of them go to the shell.
@@ -1011,25 +974,6 @@ impl TerminalView {
             if matches!((chars.next(), chars.next()), (Some(ch), None) if !ch.is_control()) {
                 return;
             }
-            cx.stop_propagation();
-            return;
-        }
-
-        if copy_chord && keystroke.key == "c" {
-            self.copy_visible(cx);
-            cx.stop_propagation();
-            return;
-        }
-        // `Ctrl+Shift+V`, `Shift+Insert` and macOS `Cmd+V` always paste; a
-        // bare `Ctrl+V` that the running program owns falls through below and
-        // is encoded as `^V` for that program.
-        if paste_chord && !ctrl_v_to_program {
-            self.paste_clipboard(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if mods.shift && keystroke.key == "insert" {
-            self.paste_clipboard(cx);
             cx.stop_propagation();
             return;
         }
@@ -1303,6 +1247,14 @@ impl TerminalView {
             self.completion = None;
         } else {
             self.refresh_suggestions();
+        }
+    }
+
+    pub fn show_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_open {
+            self.focus_search(window, cx);
+        } else {
+            self.open_search(window, cx);
         }
     }
 
@@ -2809,20 +2761,6 @@ fn char_index(frame: &Frame, row: usize, boundary: usize) -> usize {
         .count()
 }
 
-/// Whether this chord pastes into the shell.
-///
-/// `Ctrl+V` pastes on Windows and Linux, matching Windows Terminal and the
-/// VS Code integrated terminal; on macOS `Ctrl+V` stays with the shell
-/// (quoted-insert) and `Cmd+V` pastes. `Ctrl+Shift+V` and `Shift+Insert` paste
-/// on every platform.
-fn is_paste_chord(key: &str, mods: Modifiers, macos: bool) -> bool {
-    if key != "v" {
-        return false;
-    }
-    let copy_chord = (mods.ctrl && mods.shift) || (macos && mods.meta);
-    copy_chord || (!macos && mods.ctrl && !mods.shift && !mods.alt && !mods.meta)
-}
-
 /// Whether a bare `Ctrl+V` pastes instead of being sent as `^V`.
 ///
 /// The conservative rule: a program that switched the pane to the alternate
@@ -3829,38 +3767,6 @@ mod tests {
         // Without history, or with a thumb filling the track, nothing moves.
         assert_eq!(scrollbar_offset(40.0, 0.0, 100.0, 10.0, 5.0, 0), 0);
         assert_eq!(scrollbar_offset(40.0, 0.0, 100.0, 100.0, 5.0, 10), 0);
-    }
-
-    #[test]
-    fn paste_chords_match_the_platform() {
-        let ctrl = Modifiers::ctrl();
-        let ctrl_shift = Modifiers {
-            shift: true,
-            ..Modifiers::ctrl()
-        };
-        let ctrl_alt = Modifiers {
-            alt: true,
-            ..Modifiers::ctrl()
-        };
-        let meta = Modifiers {
-            meta: true,
-            ..Modifiers::NONE
-        };
-
-        // Windows and Linux: Ctrl+V pastes, like Windows Terminal and VS Code.
-        assert!(is_paste_chord("v", ctrl, false));
-        assert!(is_paste_chord("v", ctrl_shift, false));
-        // AltGr and the Win key are not paste chords.
-        assert!(!is_paste_chord("v", ctrl_alt, false));
-        assert!(!is_paste_chord("v", Modifiers::NONE, false));
-
-        // macOS keeps Ctrl+V for the shell; Cmd+V pastes.
-        assert!(!is_paste_chord("v", ctrl, true));
-        assert!(is_paste_chord("v", meta, true));
-
-        // Copy stays on Ctrl+Shift+C: plain Ctrl+C must reach the shell as
-        // SIGINT.
-        assert!(!is_paste_chord("c", ctrl, false));
     }
 
     #[test]
