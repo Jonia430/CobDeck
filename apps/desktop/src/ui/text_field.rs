@@ -1230,7 +1230,7 @@ impl EntityInputHandler for TextField {
             self.history.record(self.snapshot(), false);
         }
         let end = self.replace_range(range.clone(), new_text);
-        self.marked_range = Some(range.start..end);
+        self.marked_range = marked_range_after_composition(new_text, range.start..end);
         self.typing = false;
         cx.notify();
     }
@@ -1460,6 +1460,13 @@ impl Render for TextField {
     }
 }
 
+/// Windows can clear or cancel an IME composition by sending an empty marked
+/// replacement. Treat that as the end of composition; otherwise every later
+/// key-down is routed back to the IME and never reaches the editor.
+fn marked_range_after_composition(new_text: &str, range: Range<usize>) -> Option<Range<usize>> {
+    (!new_text.is_empty()).then_some(range)
+}
+
 impl TextField {
     /// The reveal eye of a secret field, painted inside the trailing edge.
     ///
@@ -1580,6 +1587,16 @@ mod tests {
         assert_eq!(utf16_to_byte(text, 1), 1);
         assert_eq!(utf16_to_byte(text, 2), 4);
         assert_eq!(byte_to_utf16(text, 4), 2);
+    }
+
+    #[test]
+    fn an_empty_composition_clears_the_marked_range() {
+        let range = 4..7;
+        assert_eq!(
+            marked_range_after_composition("x", range.clone()),
+            Some(range.clone())
+        );
+        assert_eq!(marked_range_after_composition("", range), None);
     }
 
     fn snapshot(value: &str, caret: usize) -> EditSnapshot {
