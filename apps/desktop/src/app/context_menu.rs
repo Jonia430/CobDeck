@@ -362,7 +362,14 @@ impl CobDeckApp {
                         theme::Tone::Danger,
                         self.tr("Waiting / Blocked / Error", "等待输入 / 被阻塞 / 错误"),
                     ),
-                    (theme::Tone::Success, self.tr("Idle", "空闲")),
+                    (
+                        theme::Tone::Success,
+                        self.tr("Finished, unviewed", "已完成，未查看"),
+                    ),
+                    (
+                        theme::Tone::Muted,
+                        self.tr("Idle (viewed)", "空闲（已查看）"),
+                    ),
                     (
                         theme::Tone::Muted,
                         self.tr("Starting / Exited", "启动中 / 已退出"),

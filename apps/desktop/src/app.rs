@@ -1327,6 +1327,9 @@ struct SidebarSession {
     /// one tab share it; the sidebar uses it to distinguish their rows.
     tab_index: usize,
     status: SessionStatus,
+    /// The agent finished while this pane was not on screen. Green is reserved
+    /// for this unread result; ordinary idle sessions use a neutral dot.
+    finished_unread: bool,
     active: bool,
     /// Agent name and brand colour, shown as a badge when `title` is the
     /// session topic rather than the agent name itself. The colour comes from
@@ -1915,7 +1918,7 @@ fn collect_sidebar_sessions(
     let mut sessions = Vec::new();
     for (tab_position, tab) in layout.tabs.iter().enumerate() {
         for pane_id in tab.leaves() {
-            let (title, status, has_agent, agent_tag) =
+            let (title, status, finished_unread, has_agent, agent_tag) =
                 if let Some(pane) = panes.and_then(|panes| panes.get(pane_id)) {
                     let meta = pane.session.meta();
                     let agent = meta.agent.as_ref();
@@ -1933,9 +1936,15 @@ fn collect_sidebar_sessions(
                             )
                         })
                     });
-                    (title, meta.status, agent.is_some(), agent_tag)
+                    (
+                        title,
+                        meta.status,
+                        meta.finished_unread,
+                        agent.is_some(),
+                        agent_tag,
+                    )
                 } else if let Some(pane) = stored.and_then(|space| space.panes.get(pane_id)) {
-                    (pane.title.clone(), SessionStatus::Idle, false, None)
+                    (pane.title.clone(), SessionStatus::Idle, false, false, None)
                 } else {
                     continue;
                 };
@@ -1949,6 +1958,7 @@ fn collect_sidebar_sessions(
                 title,
                 tab_index: tab_position + 1,
                 status,
+                finished_unread,
                 active: active_workspace
                     && layout.active_tab.as_deref() == Some(tab.id.as_str())
                     && tab.active_pane.as_deref() == Some(pane_id),
@@ -4004,16 +4014,18 @@ fn rgba(hex: u32) -> Rgba {
     rgb(hex)
 }
 
-/// The semantic colour of a session status. Resolved against the snapshot by
-/// the caller, so the sidebar row model holds no colour.
-fn status_tone(status: SessionStatus) -> theme::Tone {
+/// The semantic colour of a session row. Idle is green only while it carries
+/// an unread finished result; after the result has been seen, idle returns to
+/// the neutral tone. Resolved by the caller, so the row model holds no colour.
+fn session_status_tone(status: SessionStatus, finished_unread: bool) -> theme::Tone {
     match status {
         SessionStatus::Starting => theme::Tone::Muted,
         SessionStatus::Working => theme::Tone::Warn,
         SessionStatus::Thinking => theme::Tone::Warn,
         SessionStatus::Waiting => theme::Tone::Danger,
         SessionStatus::Blocked => theme::Tone::Danger,
-        SessionStatus::Idle => theme::Tone::Success,
+        SessionStatus::Idle if finished_unread => theme::Tone::Success,
+        SessionStatus::Idle => theme::Tone::Muted,
         SessionStatus::Exited => theme::Tone::Muted,
         SessionStatus::Error => theme::Tone::Danger,
     }
@@ -4021,6 +4033,13 @@ fn status_tone(status: SessionStatus) -> theme::Tone {
 
 fn status_blinks(status: SessionStatus) -> bool {
     matches!(status, SessionStatus::Working)
+}
+
+/// A tab aggregates several panes. Red attention outranks yellow working, so
+/// a mixed tab is red and must stay steady; only an otherwise working tab
+/// pulses.
+fn tab_indicator_blinks(attention: bool, working: bool) -> bool {
+    working && !attention
 }
 
 /// True when the side of a file that a generated Git view represents no
@@ -5568,14 +5587,42 @@ mod tests {
 
     #[test]
     fn session_status_colours_follow_herdr_semantics() {
-        assert_eq!(status_tone(SessionStatus::Working), theme::Tone::Warn);
-        assert_eq!(status_tone(SessionStatus::Thinking), theme::Tone::Warn);
-        assert_eq!(status_tone(SessionStatus::Waiting), theme::Tone::Danger);
-        assert_eq!(status_tone(SessionStatus::Blocked), theme::Tone::Danger);
-        assert_eq!(status_tone(SessionStatus::Error), theme::Tone::Danger);
-        assert_eq!(status_tone(SessionStatus::Idle), theme::Tone::Success);
-        assert_eq!(status_tone(SessionStatus::Starting), theme::Tone::Muted);
-        assert_eq!(status_tone(SessionStatus::Exited), theme::Tone::Muted);
+        assert_eq!(
+            session_status_tone(SessionStatus::Working, false),
+            theme::Tone::Warn
+        );
+        assert_eq!(
+            session_status_tone(SessionStatus::Thinking, false),
+            theme::Tone::Warn
+        );
+        assert_eq!(
+            session_status_tone(SessionStatus::Waiting, false),
+            theme::Tone::Danger
+        );
+        assert_eq!(
+            session_status_tone(SessionStatus::Blocked, false),
+            theme::Tone::Danger
+        );
+        assert_eq!(
+            session_status_tone(SessionStatus::Error, false),
+            theme::Tone::Danger
+        );
+        assert_eq!(
+            session_status_tone(SessionStatus::Idle, false),
+            theme::Tone::Muted
+        );
+        assert_eq!(
+            session_status_tone(SessionStatus::Idle, true),
+            theme::Tone::Success
+        );
+        assert_eq!(
+            session_status_tone(SessionStatus::Starting, false),
+            theme::Tone::Muted
+        );
+        assert_eq!(
+            session_status_tone(SessionStatus::Exited, false),
+            theme::Tone::Muted
+        );
     }
 
     #[test]
@@ -5592,6 +5639,14 @@ mod tests {
         ] {
             assert!(!status_blinks(status), "{status:?} must stay static");
         }
+    }
+
+    #[test]
+    fn red_attention_suppresses_a_mixed_tab_blink() {
+        assert!(!tab_indicator_blinks(true, true));
+        assert!(!tab_indicator_blinks(true, false));
+        assert!(tab_indicator_blinks(false, true));
+        assert!(!tab_indicator_blinks(false, false));
     }
 
     #[test]

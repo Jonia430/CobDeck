@@ -32,7 +32,7 @@ SSH exec 探测 2s（软渲染 5s；空闲 15s）───┘
 - 屏幕采样：actor 每 `SCREEN_POLL = 100ms` 读取一次可见屏幕；`tracks_screen()` 为 false 的会话（普通 shell、无清单 agent）不读屏。
 - 不复制网格、不解析 ANSI 重放；`visible_lines` 只读**当前可见**的行，忽略 scrollback 视口偏移。
 - 屏幕清单是 UI 语义检测，不改变终端字节流，也不影响 resize/DEC 2026 契约。
-- 完成锁存（2026-11-20）：Agent 从 `Working/Thinking/Waiting/Blocked` 回到 `Idle` 时，`StatusTracker` 置 `SessionMeta.finished_unread`，工作区行据此显示绿色的“已结束”数量；只有 agent 已归属且确实工作过才置位（`Starting → Idle` 不算）。pane 在屏幕上可见时 `sync_pane_visibility` 发送 `Command::MarkSeen`（`SessionHandle::mark_seen`）清除锁存；新的一轮工作、切换/退出 agent 或 pane 退出也会清除。锁存只存在于内存，随 `MetaChange.finished` 唤醒界面。
+- 完成锁存（2026-11-20）：Agent 从 `Working/Thinking/Waiting/Blocked` 回到 `Idle` 时，`StatusTracker` 置 `SessionMeta.finished_unread`，工作区行据此显示绿色的“已结束”数量，会话行也只在锁存有效时显示绿灯；只有 agent 已归属且确实工作过才置位（`Starting → Idle` 不算）。pane 在屏幕上可见时 `sync_pane_visibility` 发送 `Command::MarkSeen`（`SessionHandle::mark_seen`）清除锁存；新的一轮工作、切换/退出 agent 或 pane 退出也会清除。清除后会话行回到中性灰，闪烁黄色始终只表示当前确实在 `Working`。锁存只存在于内存，随 `MetaChange.finished` 唤醒界面。
 
 ## Agent 归属（进程树，P1 已完成）
 

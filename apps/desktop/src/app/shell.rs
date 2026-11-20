@@ -27,12 +27,16 @@ impl CobDeckApp {
         Self::status_dot(self.theme.tone(tone))
     }
 
-    fn session_status_indicator(&self, status: SessionStatus, pane_id: &str) -> AnyElement {
-        let dot = div()
-            .size(px(6.0))
-            .flex_shrink_0()
-            .rounded_full()
-            .bg(rgba(self.theme.tone(status_tone(status))));
+    fn session_status_indicator(
+        &self,
+        status: SessionStatus,
+        finished_unread: bool,
+        pane_id: &str,
+    ) -> AnyElement {
+        let dot = div().size(px(6.0)).flex_shrink_0().rounded_full().bg(rgba(
+            self.theme
+                .tone(session_status_tone(status, finished_unread)),
+        ));
         if status_blinks(status) && self.enter_animation().is_some() {
             dot.with_animation(
                 self.element_id("session-status", pane_id),
@@ -65,7 +69,6 @@ impl CobDeckApp {
     fn tab_status_indicator(&self, tab: &TabLayout, cx: &gpui::App) -> AnyElement {
         let mut attention = false;
         let mut working = false;
-        let mut blinking = false;
         let mut finished = false;
         let mut panes = 0usize;
         let mut exited = 0usize;
@@ -87,7 +90,6 @@ impl CobDeckApp {
                 }
                 SessionStatus::Working => {
                     working = true;
-                    blinking = true;
                 }
                 SessionStatus::Thinking => working = true,
                 _ => {}
@@ -110,6 +112,7 @@ impl CobDeckApp {
         } else {
             self.theme.accent
         };
+        let blinking = tab_indicator_blinks(attention, working);
         let dot = div()
             .size(px(6.0))
             .flex_shrink_0()
@@ -558,6 +561,7 @@ impl CobDeckApp {
             let pane_id = session.pane_id.clone();
             let pane_id_for_click = pane_id.clone();
             let status = session.status;
+            let finished_unread = session.finished_unread;
             let title = session.title.clone();
             let detail = self.tr_status(status).to_string();
             let theme = self.theme.clone();
@@ -586,7 +590,7 @@ impl CobDeckApp {
                         this.activate_pane(&tab_id, &pane_id_for_click, window, cx);
                     }
                 }))
-                .child(self.session_status_indicator(status, &pane_id))
+                .child(self.session_status_indicator(status, finished_unread, &pane_id))
                 .into_any_element(),
             );
         }
@@ -1200,6 +1204,7 @@ impl CobDeckApp {
             let pane_id = session.pane_id.clone();
             let active = session.active;
             let status = session.status;
+            let finished_unread = session.finished_unread;
             let tab_index = session.tab_index;
             let agent_badge = session.agent_tag.clone().map(|(name, color)| {
                 div()
@@ -1251,7 +1256,7 @@ impl CobDeckApp {
                         this.activate_pane(&tab_id, &pane_id, window, cx);
                     }
                 }))
-                .child(self.session_status_indicator(status, &session.pane_id))
+                .child(self.session_status_indicator(status, finished_unread, &session.pane_id))
                 .child(
                     div()
                         .w(px(10.0))
