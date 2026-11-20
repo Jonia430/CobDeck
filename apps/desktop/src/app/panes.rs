@@ -39,6 +39,27 @@ impl CobDeckApp {
             move |app, _view, event: &TerminalViewEvent, cx| match event {
                 TerminalViewEvent::MetaChanged => cx.notify(),
                 TerminalViewEvent::Activated => app.activate_pane_from_view(&pane_id, cx),
+                TerminalViewEvent::ShowContextMenu {
+                    x,
+                    y,
+                    viewport_width,
+                    viewport_height,
+                } => {
+                    app.activate_pane_from_view(&pane_id, cx);
+                    if let Some(tab_id) = Self::clicked_pane_tab(&app.layout, &pane_id) {
+                        app.open_context_menu_at_viewport(
+                            ContextMenuTarget::Pane {
+                                tab_id,
+                                pane_id: pane_id.clone(),
+                            },
+                            *x,
+                            *y,
+                            *viewport_width,
+                            *viewport_height,
+                            cx,
+                        );
+                    }
+                }
             },
         )
     }

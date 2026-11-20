@@ -30,6 +30,9 @@ impl CobDeckApp {
         // Without the frosted surface the pane well is the opaque window
         // background, so the terminal knows exactly what is behind it.
         style.behind = (!style.frosted_panes).then_some(self.theme.bg);
+        style.selection_action = self.settings.terminal_selection;
+        style.right_click_action = self.settings.terminal_right_click;
+        style.middle_click_action = self.settings.terminal_middle_click;
         style
     }
 
@@ -885,7 +888,7 @@ impl CobDeckApp {
         }
     }
 
-    /// General settings, grouped into three sections in one column: labels are
+    /// General settings, grouped into sections in one column: labels are
     /// left-aligned and every control sits on the same right edge.
     fn settings_general(&self, cx: &Context<Self>) -> AnyElement {
         div()
@@ -893,9 +896,229 @@ impl CobDeckApp {
             .flex_col()
             .gap_5()
             .child(self.settings_appearance(cx))
+            .child(self.settings_terminal_section(cx))
             .child(self.settings_editor_section(cx))
             .child(self.settings_ssh_section(cx))
             .into_any_element()
+    }
+
+    fn settings_terminal_section(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = &self.theme;
+        let selection = self.settings.terminal_selection;
+        let selection_options = [
+            (
+                TerminalSelectionAction::CopyAndClear,
+                "terminal-selection-clear",
+                "Copy and clear selection",
+                "复制并取消选中",
+            ),
+            (
+                TerminalSelectionAction::CopyAndKeep,
+                "terminal-selection-keep",
+                "Copy and keep selection",
+                "复制并保留选中",
+            ),
+            (
+                TerminalSelectionAction::KeepOnly,
+                "terminal-selection-manual",
+                "No automatic action",
+                "无操作（保留选中）",
+            ),
+        ]
+        .into_iter()
+        .map(|(mode, id, en, zh)| {
+            self.settings_menu_option(
+                id,
+                self.tr(en, zh),
+                selection == mode,
+                cx,
+                move |this, cx| {
+                    this.settings.terminal_selection = mode;
+                    this.apply_terminal_style(cx);
+                    this.save_settings();
+                    cx.notify();
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+        let selection_row = settings_row(
+            theme,
+            self.tr("On selection", "选中内容时"),
+            None,
+            self.settings_select(
+                "setting-terminal-selection",
+                SettingsDropdown::TerminalSelection,
+                CONTROL_WIDTH,
+                self.terminal_selection_label(selection),
+                selection_options,
+                cx,
+            ),
+        );
+
+        let right_click = self.settings.terminal_right_click;
+        let right_click_options = [
+            (
+                TerminalRightClickAction::Paste,
+                "terminal-right-click-paste",
+                "Paste",
+                "粘贴",
+            ),
+            (
+                TerminalRightClickAction::CopyOrPaste,
+                "terminal-right-click-copy",
+                "Copy selection, otherwise paste",
+                "有选中内容时复制，否则粘贴",
+            ),
+            (
+                TerminalRightClickAction::ShowMenu,
+                "terminal-right-click-menu",
+                "Show menu",
+                "显示菜单",
+            ),
+            (
+                TerminalRightClickAction::None,
+                "terminal-right-click-none",
+                "No action",
+                "无操作",
+            ),
+        ]
+        .into_iter()
+        .map(|(mode, id, en, zh)| {
+            self.settings_menu_option(
+                id,
+                self.tr(en, zh),
+                right_click == mode,
+                cx,
+                move |this, cx| {
+                    this.settings.terminal_right_click = mode;
+                    this.apply_terminal_style(cx);
+                    this.save_settings();
+                    cx.notify();
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+        let right_click_row = settings_row(
+            theme,
+            self.tr("Right click", "右键"),
+            None,
+            self.settings_select(
+                "setting-terminal-right-click",
+                SettingsDropdown::TerminalRightClick,
+                CONTROL_WIDTH,
+                self.terminal_right_click_label(right_click),
+                right_click_options,
+                cx,
+            ),
+        );
+
+        let middle_click = self.settings.terminal_middle_click;
+        let middle_click_options = [
+            (
+                TerminalMiddleClickAction::None,
+                "terminal-middle-click-none",
+                "No action",
+                "无操作",
+            ),
+            (
+                TerminalMiddleClickAction::Paste,
+                "terminal-middle-click-paste",
+                "Paste",
+                "粘贴",
+            ),
+            (
+                TerminalMiddleClickAction::CopyOrPaste,
+                "terminal-middle-click-copy",
+                "Copy selection, otherwise paste",
+                "有选中内容时复制，否则粘贴",
+            ),
+        ]
+        .into_iter()
+        .map(|(mode, id, en, zh)| {
+            self.settings_menu_option(
+                id,
+                self.tr(en, zh),
+                middle_click == mode,
+                cx,
+                move |this, cx| {
+                    this.settings.terminal_middle_click = mode;
+                    this.apply_terminal_style(cx);
+                    this.save_settings();
+                    cx.notify();
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+        let middle_click_row = settings_row(
+            theme,
+            self.tr("Middle click", "中键"),
+            None,
+            self.settings_select(
+                "setting-terminal-middle-click",
+                SettingsDropdown::TerminalMiddleClick,
+                CONTROL_WIDTH,
+                self.terminal_middle_click_label(middle_click),
+                middle_click_options,
+                cx,
+            ),
+        );
+        let hint = div()
+            .px_3()
+            .pb_2()
+            .whitespace_normal()
+            .text_xs()
+            .text_color(rgba(theme.muted))
+            .child(self.tr(
+                "Copy-or-paste can see a selection only when the selection is kept after release. Show menu opens the pane-title menu from the terminal body. Mouse-aware programs receive the original button event instead.",
+                "只有选中后保留高亮，右键/中键才能识别选中内容并执行复制；“显示菜单”会从终端正文打开与窗格标题相同的菜单；程序启用鼠标上报时仍接收原始鼠标事件。",
+            ))
+            .into_any_element();
+        settings_section(
+            theme,
+            self.tr("TERMINAL", "终端"),
+            None,
+            vec![selection_row, right_click_row, middle_click_row, hint],
+        )
+    }
+
+    fn terminal_selection_label(&self, action: TerminalSelectionAction) -> String {
+        match action {
+            TerminalSelectionAction::CopyAndClear => {
+                self.tr("Copy and clear selection", "复制并取消选中")
+            }
+            TerminalSelectionAction::CopyAndKeep => {
+                self.tr("Copy and keep selection", "复制并保留选中")
+            }
+            TerminalSelectionAction::KeepOnly => {
+                self.tr("No automatic action", "无操作（保留选中）")
+            }
+        }
+        .to_string()
+    }
+
+    fn terminal_right_click_label(&self, action: TerminalRightClickAction) -> String {
+        match action {
+            TerminalRightClickAction::Paste => self.tr("Paste", "粘贴"),
+            TerminalRightClickAction::CopyOrPaste => self.tr(
+                "Copy selection, otherwise paste",
+                "有选中内容时复制，否则粘贴",
+            ),
+            TerminalRightClickAction::ShowMenu => self.tr("Show menu", "显示菜单"),
+            TerminalRightClickAction::None => self.tr("No action", "无操作"),
+        }
+        .to_string()
+    }
+
+    fn terminal_middle_click_label(&self, action: TerminalMiddleClickAction) -> String {
+        match action {
+            TerminalMiddleClickAction::None => self.tr("No action", "无操作"),
+            TerminalMiddleClickAction::Paste => self.tr("Paste", "粘贴"),
+            TerminalMiddleClickAction::CopyOrPaste => self.tr(
+                "Copy selection, otherwise paste",
+                "有选中内容时复制，否则粘贴",
+            ),
+        }
+        .to_string()
     }
 
     fn font_choice_label(&self, choice: &FontChoice, ui: bool) -> String {
@@ -1927,6 +2150,22 @@ impl CobDeckApp {
             "markdown_preview" => self.tr("Markdown preview", "Markdown 预览"),
             "find" => self.tr("Find", "查找"),
             "replace" => self.tr("Replace", "替换"),
+            "terminal_copy" => self.tr("Terminal: copy", "终端：复制"),
+            "terminal_paste" => self.tr("Terminal: paste", "终端：粘贴"),
+            "terminal_beginning_of_line" => {
+                self.tr("Terminal: beginning of line", "终端：移到行首")
+            }
+            "terminal_end_of_line" => self.tr("Terminal: end of line", "终端：移到行尾"),
+            "terminal_delete_to_start" => {
+                self.tr("Terminal: delete to line start", "终端：删除到行首")
+            }
+            "terminal_delete_to_end" => self.tr("Terminal: delete to line end", "终端：删除到行尾"),
+            "terminal_delete_word" => {
+                self.tr("Terminal: delete previous word", "终端：删除前一个词")
+            }
+            "terminal_reverse_search" => self.tr("Terminal: reverse search", "终端：反向搜索历史"),
+            "terminal_clear_screen" => self.tr("Terminal: clear screen", "终端：清屏"),
+            "terminal_yank" => self.tr("Terminal: yank", "终端：粘贴已删除文本"),
             "new_window" => self.tr("New window", "新建窗口"),
             "connect_ssh" => self.tr("SSH connection", "SSH 连接"),
             other => other,
@@ -2022,20 +2261,31 @@ fn settings_section(
         .into_any_element()
 }
 
-/// Group order for the shortcut list: navigation, editing, tabs, panes,
+/// Group order for the shortcut list: navigation, editing, terminal, tabs,
+/// panes,
 /// layout and windows. Unknown actions sort last.
 fn shortcut_rank(action: &str) -> u8 {
     match action {
         "palette" | "quick_open" => 0,
         "save" => 1,
         "find" | "replace" | "markdown_preview" => 2,
-        "go_back" | "go_forward" => 3,
-        "new_tab" | "next_tab" | "prev_tab" => 4,
-        "split_right" | "split_down" | "close_pane" | "focus_pane" => 5,
-        "toggle_sidebar" | "toggle_dock" => 6,
-        "new_window" => 7,
-        "connect_ssh" => 8,
-        _ => 9,
+        "terminal_copy"
+        | "terminal_paste"
+        | "terminal_beginning_of_line"
+        | "terminal_end_of_line"
+        | "terminal_delete_to_start"
+        | "terminal_delete_to_end"
+        | "terminal_delete_word"
+        | "terminal_reverse_search"
+        | "terminal_clear_screen"
+        | "terminal_yank" => 3,
+        "go_back" | "go_forward" => 4,
+        "new_tab" | "next_tab" | "prev_tab" => 5,
+        "split_right" | "split_down" | "close_pane" | "focus_pane" => 6,
+        "toggle_sidebar" | "toggle_dock" => 7,
+        "new_window" => 8,
+        "connect_ssh" => 9,
+        _ => 10,
     }
 }
 

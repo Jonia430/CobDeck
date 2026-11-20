@@ -436,6 +436,24 @@ impl CobDeckApp {
         // navigation, ...). App shortcuts keep working with Shift or Alt, and
         // Ctrl+Shift+P still opens the palette.
         let terminal_focused = self.terminal_has_focus(window, cx);
+        let terminal_shell_focused = self
+            .panes
+            .values()
+            .any(|pane| pane.view.read(cx).focus_handle.is_focused(window));
+        // Terminal actions are the one exception: a focused pane must execute
+        // the configured Ctrl+letter action even though the same chord would
+        // otherwise be passed straight to readline.
+        if terminal_shell_focused
+            && !self.prefix_active
+            && !self.modal_is_open()
+            && let Some(action) = self.single_shortcut_action(keystroke)
+            && TerminalCommand::from_shortcut(&action).is_some()
+            && terminal_shortcut_applies(&action, keystroke)
+        {
+            self.execute_shortcut(&action, keystroke, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if terminal_focused
             && keystroke.modifiers.control
             && keystroke.modifiers.alt
@@ -472,8 +490,12 @@ impl CobDeckApp {
                     action.as_str(),
                     "go_back" | "go_forward" | "markdown_preview" | "find" | "replace"
                 );
-                if !(editor_only && terminal_focused) {
-                    self.execute_shortcut(&action, window, cx);
+                let terminal_action = TerminalCommand::from_shortcut(&action).is_some();
+                if !(editor_only && terminal_focused)
+                    && (!terminal_action || terminal_shell_focused)
+                    && terminal_shortcut_applies(&action, keystroke)
+                {
+                    self.execute_shortcut(&action, keystroke, window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -837,6 +859,16 @@ impl CobDeckApp {
                 | "markdown_preview"
                 | "find"
                 | "replace"
+                | "terminal_copy"
+                | "terminal_paste"
+                | "terminal_beginning_of_line"
+                | "terminal_end_of_line"
+                | "terminal_delete_to_start"
+                | "terminal_delete_to_end"
+                | "terminal_delete_word"
+                | "terminal_reverse_search"
+                | "terminal_clear_screen"
+                | "terminal_yank"
                 | "connect_ssh"
         )
     }
@@ -871,12 +903,24 @@ impl CobDeckApp {
     pub(super) fn execute_shortcut(
         &mut self,
         action: &str,
+        keystroke: &gpui::Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if matches!(action, "find" | "replace")
             && self.active_file().is_some_and(|file| file.diff.is_some())
         {
+            return;
+        }
+        if let Some(command) = TerminalCommand::from_shortcut(action) {
+            if let Some((_, pane_id)) = self.active_ids()
+                && let Some(pane) = self.panes.get(&pane_id)
+            {
+                pane.view.update(cx, |view, cx| {
+                    view.execute_command(command, keystroke, cx);
+                });
+            }
+            cx.notify();
             return;
         }
         match action {

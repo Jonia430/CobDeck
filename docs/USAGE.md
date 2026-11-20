@@ -6,6 +6,8 @@
 
 ![CobDeck SSH 连接](ssh.png)
 
+- 终端交互可在 **Settings → General → Terminal** 调整：选中内容可选择“复制并取消选中 / 复制并保留选中 / 无操作（保留选中）”，右键和中键可选择“粘贴 / 有选中内容时复制，否则粘贴 / 无操作”，右键还可选择“显示菜单”；该菜单与右键窗格标题完全相同。中键默认无操作，不会因升级意外改变原有习惯；快捷键页也列出终端复制/粘贴、`Ctrl+A/E/U/K/W/R/L/Y` 等真实可执行的窗格动作，并允许重新绑定。
+
 - 启动后先恢复上次的窗口/工作区；首次使用或没有恢复的会话时，点击标签栏 **+**（或 `Ctrl+B c` / 命令面板）新建本地 shell。终端直接使用系统 shell（PowerShell / cmd.exe / `$SHELL`）及其原本的提示符：系统里已安装并配置好的 Starship、oh-my-posh 等照常加载，CobDeck 不再内置或注入 Starship；终端字体仍内置 CaskaydiaMono Nerd Font Mono，无需系统安装字体即可显示 Nerd Font 图标；
 - 新建 tab 用标签栏的 **+**、`Ctrl+B c` 或命令面板：默认标题按 Herdr 的编号规则取当前工作区里最小的空闲正整数（`1`、`2`、`3`…），本地与 SSH tab 都如此；双击标签可重命名；标签总宽超出窗口时标签行改为横向滚动（鼠标在该行上下滚动即左右移动标签，横向滚动也可），`+` 按钮始终可见，切换到被滚出视野的标签时自动滚动回可见位置。窗格标题栏只显示当前 shell 类型（如 `bash` / `fish` / `zsh` / `PowerShell 7`，手动重命名时显示新名称），右侧依次是 zoom（四个角括号图标）、左右/上下分屏、**以此目录打开工作区**（⊞）和关闭按钮。⊞ 取当前 shell 的实时目录（本地读进程 cwd；PowerShell 的 `cd` 不更新进程 cwd，由注入的提示符通过 OSC 9;9 上报当前位置，因此 `cd` 之后按钮跟随的是新目录；SSH 通过该 pane 的 exec 通道探测，失败时回退到该 pane 的 workspace 根）：目录就是当前工作区时按钮不做任何事（幂等）；目录已经是另一个已打开的工作区时直接切换过去（不重复添加）；否则新建并切换过去；
 - 编辑器有两种布局，在 **Settings → General → Editor → Use editor drawer** 切换（`settings.json` 的 `editor_mode`，默认 `drawer`）：经典模式在终端与 FILES/SEARCH/GIT 栏之间展开独立编辑列；抽屉模式把编辑器浮在 pane 右侧，左侧保留终端条并压暗，打开/收起不改变 pane 布局宽度或 PTY 列数。抽屉从 pane tab 下沿展开，点击左侧任意处或 rail 顶部的 **编辑** 按钮只收起，点击 FILES/GIT/SEARCH 中的文件仍是一步打开；

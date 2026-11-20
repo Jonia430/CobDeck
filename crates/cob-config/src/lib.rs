@@ -29,6 +29,47 @@ pub enum EditorMode {
     Drawer,
 }
 
+/// What happens when a mouse drag finishes selecting terminal text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TerminalSelectionAction {
+    /// Copy the selection and clear the highlight, matching native terminals.
+    #[default]
+    CopyAndClear,
+    /// Copy the selection but keep it available for a later right-click action.
+    CopyAndKeep,
+    /// Leave the selection highlighted and wait for an explicit copy action.
+    KeepOnly,
+}
+
+/// What a right-click does when it is not owned by a mouse-aware program.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TerminalRightClickAction {
+    /// Paste the clipboard, matching CobDeck's historical behavior.
+    #[default]
+    Paste,
+    /// Copy a non-empty selection, or paste when nothing useful is selected.
+    CopyOrPaste,
+    /// Open the same context menu as a right-click on the pane title.
+    ShowMenu,
+    /// Focus the terminal but do not copy or paste.
+    None,
+}
+
+/// What a middle click does when it is not owned by a mouse-aware program.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TerminalMiddleClickAction {
+    /// Do not paste or copy. This preserves the behavior before the setting.
+    #[default]
+    None,
+    /// Paste the clipboard.
+    Paste,
+    /// Copy a non-empty selection, or paste when nothing useful is selected.
+    CopyOrPaste,
+}
+
 /// Which family CobDeck should use for a text surface.
 ///
 /// `Auto` follows the theme for code text and the platform UI font for chrome.
@@ -483,6 +524,17 @@ pub struct AppSettings {
     /// background because it covers live content GPUI cannot blur.
     #[serde(default)]
     pub frosted_editor: bool,
+    /// Copy behavior after a terminal mouse selection. Keeping the highlight
+    /// lets the right-click action distinguish copy from paste.
+    #[serde(default)]
+    pub terminal_selection: TerminalSelectionAction,
+    /// Right-click behavior when the running program has not requested mouse
+    /// reporting.
+    #[serde(default)]
+    pub terminal_right_click: TerminalRightClickAction,
+    /// Middle-click behavior when mouse reporting is off.
+    #[serde(default)]
+    pub terminal_middle_click: TerminalMiddleClickAction,
     #[serde(default)]
     pub explorer: ExplorerSettings,
     #[serde(default)]
@@ -545,6 +597,12 @@ struct AppSettingsRaw {
     #[serde(default)]
     frosted_editor: bool,
     #[serde(default)]
+    terminal_selection: TerminalSelectionAction,
+    #[serde(default)]
+    terminal_right_click: TerminalRightClickAction,
+    #[serde(default)]
+    terminal_middle_click: TerminalMiddleClickAction,
+    #[serde(default)]
     explorer: ExplorerSettings,
     #[serde(default)]
     editor: EditorSettings,
@@ -580,6 +638,9 @@ impl From<AppSettingsRaw> for AppSettings {
             window_material: raw.window_material,
             frosted_panes: raw.frosted_panes,
             frosted_editor: raw.frosted_editor,
+            terminal_selection: raw.terminal_selection,
+            terminal_right_click: raw.terminal_right_click,
+            terminal_middle_click: raw.terminal_middle_click,
             explorer: raw.explorer,
             editor: raw.editor,
             search: raw.search,
@@ -670,6 +731,9 @@ impl Default for AppSettings {
             window_material: default_window_material(),
             frosted_panes: false,
             frosted_editor: false,
+            terminal_selection: TerminalSelectionAction::default(),
+            terminal_right_click: TerminalRightClickAction::default(),
+            terminal_middle_click: TerminalMiddleClickAction::default(),
             explorer: ExplorerSettings::default(),
             editor: EditorSettings::default(),
             search: SearchSettings::default(),
@@ -884,6 +948,16 @@ pub fn default_shortcuts() -> BTreeMap<String, String> {
         ("next_tab", "Ctrl+B n"),
         ("prev_tab", "Ctrl+B p"),
         ("focus_pane", "Ctrl+B ↑/↓"),
+        ("terminal_copy", "Ctrl+Shift+C"),
+        ("terminal_paste", "Ctrl+V"),
+        ("terminal_beginning_of_line", "Ctrl+A"),
+        ("terminal_end_of_line", "Ctrl+E"),
+        ("terminal_delete_to_start", "Ctrl+U"),
+        ("terminal_delete_to_end", "Ctrl+K"),
+        ("terminal_delete_word", "Ctrl+W"),
+        ("terminal_reverse_search", "Ctrl+R"),
+        ("terminal_clear_screen", "Ctrl+L"),
+        ("terminal_yank", "Ctrl+Y"),
         ("go_back", "Alt+Left"),
         ("go_forward", "Alt+Right"),
         ("markdown_preview", "Ctrl+Shift+V"),
@@ -940,6 +1014,40 @@ mod tests {
         assert!(
             !settings.frosted_editor,
             "the editor stays solid until the user opts in"
+        );
+        assert_eq!(
+            settings.terminal_selection,
+            TerminalSelectionAction::CopyAndClear
+        );
+        assert_eq!(
+            settings.terminal_right_click,
+            TerminalRightClickAction::Paste
+        );
+        assert_eq!(
+            settings.terminal_middle_click,
+            TerminalMiddleClickAction::None
+        );
+        assert_eq!(
+            settings
+                .shortcuts
+                .get("terminal_delete_to_start")
+                .map(String::as_str),
+            Some("Ctrl+U")
+        );
+        assert_eq!(
+            settings
+                .shortcuts
+                .get("terminal_delete_to_end")
+                .map(String::as_str),
+            Some("Ctrl+K")
+        );
+        assert_eq!(
+            settings.shortcuts.get("terminal_copy").map(String::as_str),
+            Some("Ctrl+Shift+C")
+        );
+        assert_eq!(
+            settings.shortcuts.get("terminal_paste").map(String::as_str),
+            Some("Ctrl+V")
         );
         assert_eq!(
             settings.ssh_inactivity_timeout_secs, 0,
@@ -1080,8 +1188,60 @@ mod tests {
             settings.ssh_inactivity_timeout_secs, 0,
             "a settings.json written before the key existed must never time an SSH session out"
         );
+        assert_eq!(
+            settings.terminal_selection,
+            TerminalSelectionAction::CopyAndClear
+        );
+        assert_eq!(
+            settings.terminal_right_click,
+            TerminalRightClickAction::Paste
+        );
+        assert_eq!(
+            settings.terminal_middle_click,
+            TerminalMiddleClickAction::None
+        );
         let normalized = settings.normalize();
         assert!(!normalized.shortcuts.is_empty());
+    }
+
+    #[test]
+    fn terminal_mouse_actions_round_trip() {
+        let settings = AppSettings {
+            terminal_selection: TerminalSelectionAction::CopyAndKeep,
+            terminal_right_click: TerminalRightClickAction::ShowMenu,
+            terminal_middle_click: TerminalMiddleClickAction::Paste,
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let loaded: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            loaded.terminal_selection,
+            TerminalSelectionAction::CopyAndKeep
+        );
+        assert_eq!(
+            loaded.terminal_right_click,
+            TerminalRightClickAction::ShowMenu
+        );
+        assert_eq!(
+            loaded.terminal_middle_click,
+            TerminalMiddleClickAction::Paste
+        );
+        assert!(json.contains("\"terminal_selection\":\"copy-and-keep\""));
+        assert!(json.contains("\"terminal_right_click\":\"show-menu\""));
+        assert!(json.contains("\"terminal_middle_click\":\"paste\""));
+    }
+
+    #[test]
+    fn default_single_key_shortcuts_are_unique() {
+        let mut seen = BTreeMap::new();
+        for (action, chord) in default_shortcuts() {
+            if chord.is_empty() || chord.contains(' ') {
+                continue;
+            }
+            if let Some(previous) = seen.insert(chord.clone(), action.clone()) {
+                panic!("{previous} and {action} both default to {chord}");
+            }
+        }
     }
 
     #[test]

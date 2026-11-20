@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex};
 
+use cob_config::{TerminalMiddleClickAction, TerminalRightClickAction, TerminalSelectionAction};
 use cob_session::{ProcessActivity, SessionEvent, SessionHandle};
 use cob_term::{
     Frame, Key, Modes, Modifiers, MouseKind, Palette, SearchMatch, encode_key, encode_mouse,
@@ -41,7 +42,7 @@ use crate::ui::text_field::TextField;
 /// dots and labels) lives in the root view, so the root must be told to
 /// repaint. Without this, an agent that starts after the pane was opened never
 /// appears until some unrelated interaction repaints the window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TerminalViewEvent {
     /// A visible session change; the root repaints its sidebar.
     MetaChanged,
@@ -50,9 +51,73 @@ pub enum TerminalViewEvent {
     /// layout's active one, or the FILES/SEARCH/GIT panels and every shortcut
     /// that targets the active pane keep naming the pane the user left.
     Activated,
+    /// Open the pane context menu at a terminal-body click. The viewport is
+    /// captured here because the parent subscribes without a `Window`.
+    ShowContextMenu {
+        x: f32,
+        y: f32,
+        viewport_width: f32,
+        viewport_height: f32,
+    },
 }
 
 impl EventEmitter<TerminalViewEvent> for TerminalView {}
+
+/// Configurable terminal actions exposed by Settings. These mirror the
+/// readline chords a focused pane already forwards, plus copy and paste.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalCommand {
+    Copy,
+    Paste,
+    BeginningOfLine,
+    EndOfLine,
+    DeleteToStart,
+    DeleteToEnd,
+    DeleteWord,
+    ReverseSearch,
+    ClearScreen,
+    Yank,
+}
+
+impl TerminalCommand {
+    pub fn from_shortcut(action: &str) -> Option<Self> {
+        match action {
+            "terminal_copy" => Some(Self::Copy),
+            "terminal_paste" => Some(Self::Paste),
+            "terminal_beginning_of_line" => Some(Self::BeginningOfLine),
+            "terminal_end_of_line" => Some(Self::EndOfLine),
+            "terminal_delete_to_start" => Some(Self::DeleteToStart),
+            "terminal_delete_to_end" => Some(Self::DeleteToEnd),
+            "terminal_delete_word" => Some(Self::DeleteWord),
+            "terminal_reverse_search" => Some(Self::ReverseSearch),
+            "terminal_clear_screen" => Some(Self::ClearScreen),
+            "terminal_yank" => Some(Self::Yank),
+            _ => None,
+        }
+    }
+
+    fn control_key(self) -> Option<char> {
+        match self {
+            Self::Copy | Self::Paste => None,
+            Self::BeginningOfLine => Some('a'),
+            Self::EndOfLine => Some('e'),
+            Self::DeleteToStart => Some('u'),
+            Self::DeleteToEnd => Some('k'),
+            Self::DeleteWord => Some('w'),
+            Self::ReverseSearch => Some('r'),
+            Self::ClearScreen => Some('l'),
+            Self::Yank => Some('y'),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuxClickAction {
+    None,
+    Copy,
+    Paste,
+    ShowMenu,
+}
 
 /// The subset of `SessionMeta` the shell renders. `SessionMeta` also carries
 /// byte/activity counters that change with every output chunk; comparing the
@@ -103,6 +168,12 @@ pub struct TerminalStyle {
     /// element skips that fill. `None` means the surface behind is translucent
     /// and the pane must paint itself.
     pub behind: Option<u32>,
+    /// Whether a drag copies immediately and whether the highlight survives.
+    pub selection_action: TerminalSelectionAction,
+    /// The action for a right-click not claimed by mouse reporting.
+    pub right_click_action: TerminalRightClickAction,
+    /// The action for a middle click not claimed by mouse reporting.
+    pub middle_click_action: TerminalMiddleClickAction,
 }
 
 impl TerminalStyle {
@@ -124,6 +195,9 @@ impl TerminalStyle {
             // a theme on its own never changes how the pane is composited.
             frosted_panes: false,
             behind: None,
+            selection_action: TerminalSelectionAction::default(),
+            right_click_action: TerminalRightClickAction::default(),
+            middle_click_action: TerminalMiddleClickAction::default(),
         }
     }
 
@@ -150,6 +224,9 @@ impl TerminalStyle {
                 || self.scrollbar_width != old.scrollbar_width,
             material: self.frosted_panes != old.frosted_panes,
             behind: self.behind != old.behind,
+            interaction: self.selection_action != old.selection_action
+                || self.right_click_action != old.right_click_action
+                || self.middle_click_action != old.middle_click_action,
         }
     }
 }
@@ -164,11 +241,14 @@ struct StyleChange {
     /// The colour behind the pane changed, so a pane fill that was elided may
     /// have to come back (or the other way round). Paint-only.
     behind: bool,
+    /// Selection and right-click policy changed. No session or paint update is
+    /// needed, but the view still owns the new values.
+    interaction: bool,
 }
 
 impl StyleChange {
     fn is_none(self) -> bool {
-        !self.palette && !self.metrics && !self.material && !self.behind
+        !self.palette && !self.metrics && !self.material && !self.behind && !self.interaction
     }
 }
 
@@ -541,6 +621,11 @@ impl TerminalView {
             // Belt and braces: `apply_bounds` compares against these, so the
             // next paint always re-issues the resize.
             self.last_size = (0, 0);
+        }
+        if change.interaction
+            && self.style.selection_action == TerminalSelectionAction::CopyAndClear
+        {
+            self.selection = None;
         }
         cx.notify();
         true
@@ -1086,6 +1171,69 @@ impl TerminalView {
         cx.stop_propagation();
     }
 
+    /// Run a terminal action configured in Settings. Default readline chords
+    /// are intercepted by the app's shortcut dispatcher, so their PTY bytes and
+    /// input-line mirror must be updated here exactly as in `on_key_down`.
+    pub fn execute_command(
+        &mut self,
+        command: TerminalCommand,
+        keystroke: &gpui::Keystroke,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            TerminalCommand::Copy => self.copy_visible(cx),
+            TerminalCommand::Paste => {
+                // Keep Ctrl+V conservative in full-screen programs. A distinct
+                // user-assigned paste chord remains an explicit paste.
+                let primary_ctrl_v = !cfg!(target_os = "macos")
+                    && keystroke.key.eq_ignore_ascii_case("v")
+                    && keystroke.modifiers.control
+                    && !keystroke.modifiers.shift
+                    && !keystroke.modifiers.alt
+                    && !keystroke.modifiers.platform;
+                if primary_ctrl_v && !self.ctrl_v_pastes() {
+                    self.write_control_key('v', cx);
+                } else {
+                    self.paste_clipboard(cx);
+                }
+            }
+            command => {
+                if let Some(key) = command.control_key() {
+                    self.write_control_key(key, cx);
+                }
+            }
+        }
+    }
+
+    fn write_control_key(&mut self, key: char, cx: &mut Context<Self>) {
+        let key = Key::Char(key);
+        let mods = Modifiers::ctrl();
+        let modes = self
+            .frame
+            .as_ref()
+            .map(|frame| frame.modes)
+            .unwrap_or_default();
+        let Some(bytes) = encode_key(key, mods, modes) else {
+            return;
+        };
+        if self
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.display_offset > 0)
+        {
+            self.session.scroll_to_bottom();
+        }
+        self.completion = None;
+        self.note_input_start();
+        self.track_input_edit(key, mods);
+        self.session.write(bytes);
+        self.selection = None;
+        if !recalls_shell_history(key, mods) {
+            self.refresh_suggestions();
+        }
+        cx.notify();
+    }
+
     fn copy_visible(&mut self, cx: &mut Context<Self>) {
         if let Some(frame) = &self.frame {
             let text = self
@@ -1094,7 +1242,9 @@ impl TerminalView {
                 .unwrap_or_else(|| frame.visible_text());
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
-        if self.selection.take().is_some() {
+        if self.style.selection_action == TerminalSelectionAction::CopyAndClear
+            && self.selection.take().is_some()
+        {
             cx.notify();
         }
     }
@@ -1565,7 +1715,12 @@ impl TerminalView {
             return;
         }
         self.selecting = false;
-        if was_selecting {
+        let selection_has_text = self
+            .frame
+            .as_deref()
+            .and_then(|frame| copyable_selection_text(frame, self.selection))
+            .is_some();
+        if was_selecting && selection_copies_on_release(self.style.selection_action) {
             self.copy_selection(cx);
         }
         // A plain click inside the input line places the shell caret where the
@@ -1586,8 +1741,11 @@ impl TerminalView {
                 self.move_caret_to(row, col, right_half);
             }
         }
-        // The copy is done; drop the highlight so the terminal looks clean.
-        if self.selection.take().is_some() {
+        // Keep a useful selection when the user asked for it. A single-cell
+        // selection is only the left-click caret gesture and is always cleared.
+        let keep_selection =
+            selection_keeps_after_release(self.style.selection_action, selection_has_text);
+        if !keep_selection && self.selection.take().is_some() {
             cx.notify();
         }
     }
@@ -1611,22 +1769,62 @@ impl TerminalView {
             return;
         }
         self.selecting = false;
-        self.copy_selection(cx);
-        self.selection = None;
+        let selection_has_text = self
+            .frame
+            .as_deref()
+            .and_then(|frame| copyable_selection_text(frame, self.selection))
+            .is_some();
+        if selection_copies_on_release(self.style.selection_action) {
+            self.copy_selection(cx);
+        }
+        if !selection_keeps_after_release(self.style.selection_action, selection_has_text) {
+            self.selection = None;
+        }
         cx.notify();
     }
 
-    /// SSH terminals paste on right-click. When the shell reports mouse
-    /// events, the click belongs to the program instead.
     fn on_right_mouse_down(
         &mut self,
         event: &gpui::MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A right press is a press inside this pane too; the paste menu below
-        // belongs to the shell that was clicked, not to the one that happened
-        // to be active before. The Ctrl+F box still keeps its own click.
+        let selection_has_text = self
+            .frame
+            .as_deref()
+            .and_then(|frame| copyable_selection_text(frame, self.selection))
+            .is_some();
+        let action = right_click_action(self.style.right_click_action, selection_has_text);
+        self.on_aux_mouse_down(cob_term::MouseButton::Right, action, event, window, cx);
+    }
+
+    fn on_middle_mouse_down(
+        &mut self,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selection_has_text = self
+            .frame
+            .as_deref()
+            .and_then(|frame| copyable_selection_text(frame, self.selection))
+            .is_some();
+        let action = middle_click_action(self.style.middle_click_action, selection_has_text);
+        self.on_aux_mouse_down(cob_term::MouseButton::Middle, action, event, window, cx);
+    }
+
+    /// Right and middle clicks share focus, mouse-reporting and paste logic.
+    /// Only the configured non-reporting action and encoded button differ.
+    fn on_aux_mouse_down(
+        &mut self,
+        button: cob_term::MouseButton,
+        action: AuxClickAction,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // An auxiliary press activates the pane even when its configured
+        // action is None. The Ctrl+F box still keeps its own click.
         cx.emit(TerminalViewEvent::Activated);
         if self
             .search_bounds
@@ -1647,7 +1845,7 @@ impl TerminalView {
         if modes.mouse_reporting() {
             if let Some((row, col)) = self.cell_at(event.position, window) {
                 if let Some(bytes) = encode_mouse(
-                    cob_term::MouseButton::Right,
+                    button,
                     MouseKind::Press,
                     col as u16,
                     row as u16,
@@ -1660,24 +1858,55 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            cx.stop_propagation();
-            return;
-        };
-        if text.is_empty() {
-            cx.stop_propagation();
-            return;
+        match action {
+            AuxClickAction::None => {}
+            AuxClickAction::Copy => {
+                self.copy_selection(cx);
+                cx.notify();
+            }
+            AuxClickAction::Paste => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                    && !text.is_empty()
+                {
+                    self.selection = None;
+                    self.write_paste(&text);
+                    cx.notify();
+                }
+            }
+            AuxClickAction::ShowMenu => {
+                let viewport = window.viewport_size();
+                cx.emit(TerminalViewEvent::ShowContextMenu {
+                    x: f32::from(event.position.x),
+                    y: f32::from(event.position.y),
+                    viewport_width: f32::from(viewport.width),
+                    viewport_height: f32::from(viewport.height),
+                });
+            }
         }
-        self.selection = None;
-        // The search field pastes into its own value; a right-click on the
-        // terminal always means the shell, even when the box is visible.
-        self.write_paste(&text);
-        cx.notify();
         cx.stop_propagation();
     }
 
     fn on_right_mouse_up(
         &mut self,
+        event: &gpui::MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_aux_mouse_up(cob_term::MouseButton::Right, event, window, cx);
+    }
+
+    fn on_middle_mouse_up(
+        &mut self,
+        event: &gpui::MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_aux_mouse_up(cob_term::MouseButton::Middle, event, window, cx);
+    }
+
+    fn on_aux_mouse_up(
+        &mut self,
+        button: cob_term::MouseButton,
         event: &gpui::MouseUpEvent,
         window: &mut Window,
         _cx: &mut Context<Self>,
@@ -1690,7 +1919,7 @@ impl TerminalView {
         if modes.mouse_reporting() {
             if let Some((row, col)) = self.cell_at(event.position, window) {
                 if let Some(bytes) = encode_mouse(
-                    cob_term::MouseButton::Right,
+                    button,
                     MouseKind::Release,
                     col as u16,
                     row as u16,
@@ -2143,6 +2372,8 @@ impl Render for TerminalView {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_out))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_right_mouse_up))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_middle_mouse_down))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_middle_mouse_up))
             .on_scroll_wheel(cx.listener(Self::on_wheel))
             .child(element)
             .children(bell.then(|| {
@@ -2438,6 +2669,42 @@ fn copyable_selection_text(frame: &Frame, selection: Option<Selection>) -> Optio
     }
     let text = selected_text(frame, selection)?;
     (!text.is_empty()).then_some(text)
+}
+
+fn selection_copies_on_release(action: TerminalSelectionAction) -> bool {
+    action != TerminalSelectionAction::KeepOnly
+}
+
+fn selection_keeps_after_release(
+    action: TerminalSelectionAction,
+    selection_has_text: bool,
+) -> bool {
+    selection_has_text && action != TerminalSelectionAction::CopyAndClear
+}
+
+fn right_click_action(
+    action: TerminalRightClickAction,
+    selection_has_text: bool,
+) -> AuxClickAction {
+    match action {
+        TerminalRightClickAction::Paste => AuxClickAction::Paste,
+        TerminalRightClickAction::CopyOrPaste if selection_has_text => AuxClickAction::Copy,
+        TerminalRightClickAction::CopyOrPaste => AuxClickAction::Paste,
+        TerminalRightClickAction::ShowMenu => AuxClickAction::ShowMenu,
+        TerminalRightClickAction::None => AuxClickAction::None,
+    }
+}
+
+fn middle_click_action(
+    action: TerminalMiddleClickAction,
+    selection_has_text: bool,
+) -> AuxClickAction {
+    match action {
+        TerminalMiddleClickAction::None => AuxClickAction::None,
+        TerminalMiddleClickAction::Paste => AuxClickAction::Paste,
+        TerminalMiddleClickAction::CopyOrPaste if selection_has_text => AuxClickAction::Copy,
+        TerminalMiddleClickAction::CopyOrPaste => AuxClickAction::Paste,
+    }
 }
 
 /// Viewport coordinates of a scrollback match for the given display offset,
@@ -3086,6 +3353,9 @@ mod tests {
             scrollbar_width: 8.0,
             frosted_panes: false,
             behind: None,
+            selection_action: TerminalSelectionAction::CopyAndClear,
+            right_click_action: TerminalRightClickAction::Paste,
+            middle_click_action: TerminalMiddleClickAction::None,
         }
     }
 
@@ -3143,6 +3413,14 @@ mod tests {
         let change = frosted.change_from(&base);
         assert!(change.material, "a frosted surface must repaint");
         assert!(!change.palette && !change.metrics);
+
+        let mut interaction = base.clone();
+        interaction.selection_action = TerminalSelectionAction::CopyAndKeep;
+        interaction.right_click_action = TerminalRightClickAction::CopyOrPaste;
+        interaction.middle_click_action = TerminalMiddleClickAction::Paste;
+        let change = interaction.change_from(&base);
+        assert!(change.interaction, "terminal mouse policy changed");
+        assert!(!change.palette && !change.metrics && !change.material && !change.behind);
     }
 
     #[test]
@@ -3277,6 +3555,48 @@ mod tests {
             )
             .as_deref(),
             Some("ell")
+        );
+    }
+
+    #[test]
+    fn selection_and_auxiliary_click_policies_are_explicit() {
+        use TerminalMiddleClickAction::{
+            CopyOrPaste as MiddleCopyOrPaste, None as MiddleNone, Paste as MiddlePaste,
+        };
+        use TerminalRightClickAction::{CopyOrPaste, None as RightNone, Paste, ShowMenu};
+        use TerminalSelectionAction::{CopyAndClear, CopyAndKeep, KeepOnly};
+
+        assert!(selection_copies_on_release(CopyAndClear));
+        assert!(selection_copies_on_release(CopyAndKeep));
+        assert!(!selection_copies_on_release(KeepOnly));
+
+        assert!(!selection_keeps_after_release(CopyAndClear, true));
+        assert!(selection_keeps_after_release(CopyAndKeep, true));
+        assert!(selection_keeps_after_release(KeepOnly, true));
+        assert!(!selection_keeps_after_release(CopyAndKeep, false));
+        assert!(!selection_keeps_after_release(KeepOnly, false));
+
+        assert_eq!(right_click_action(Paste, true), AuxClickAction::Paste);
+        assert_eq!(right_click_action(CopyOrPaste, true), AuxClickAction::Copy);
+        assert_eq!(
+            right_click_action(CopyOrPaste, false),
+            AuxClickAction::Paste
+        );
+        assert_eq!(right_click_action(ShowMenu, true), AuxClickAction::ShowMenu);
+        assert_eq!(right_click_action(RightNone, true), AuxClickAction::None);
+
+        assert_eq!(middle_click_action(MiddleNone, true), AuxClickAction::None);
+        assert_eq!(
+            middle_click_action(MiddlePaste, false),
+            AuxClickAction::Paste
+        );
+        assert_eq!(
+            middle_click_action(MiddleCopyOrPaste, true),
+            AuxClickAction::Copy
+        );
+        assert_eq!(
+            middle_click_action(MiddleCopyOrPaste, false),
+            AuxClickAction::Paste
         );
     }
 
@@ -3541,6 +3861,31 @@ mod tests {
         // Copy stays on Ctrl+Shift+C: plain Ctrl+C must reach the shell as
         // SIGINT.
         assert!(!is_paste_chord("c", ctrl, false));
+    }
+
+    #[test]
+    fn settings_terminal_actions_map_to_pane_commands() {
+        for (action, command) in [
+            ("terminal_copy", TerminalCommand::Copy),
+            ("terminal_paste", TerminalCommand::Paste),
+            (
+                "terminal_beginning_of_line",
+                TerminalCommand::BeginningOfLine,
+            ),
+            ("terminal_end_of_line", TerminalCommand::EndOfLine),
+            ("terminal_delete_to_start", TerminalCommand::DeleteToStart),
+            ("terminal_delete_to_end", TerminalCommand::DeleteToEnd),
+            ("terminal_delete_word", TerminalCommand::DeleteWord),
+            ("terminal_reverse_search", TerminalCommand::ReverseSearch),
+            ("terminal_clear_screen", TerminalCommand::ClearScreen),
+            ("terminal_yank", TerminalCommand::Yank),
+        ] {
+            assert_eq!(TerminalCommand::from_shortcut(action), Some(command));
+        }
+        assert_eq!(TerminalCommand::from_shortcut("save"), None);
+        assert_eq!(TerminalCommand::DeleteToStart.control_key(), Some('u'));
+        assert_eq!(TerminalCommand::DeleteToEnd.control_key(), Some('k'));
+        assert_eq!(TerminalCommand::Paste.control_key(), None);
     }
 
     #[test]

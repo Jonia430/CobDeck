@@ -68,6 +68,18 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) {
         let (viewport_width, viewport_height) = logical_window_size(window);
+        self.open_context_menu_at_viewport(target, x, y, viewport_width, viewport_height, cx);
+    }
+
+    pub(super) fn open_context_menu_at_viewport(
+        &mut self,
+        target: ContextMenuTarget,
+        x: f32,
+        y: f32,
+        viewport_width: f32,
+        viewport_height: f32,
+        cx: &mut Context<Self>,
+    ) {
         let (menu_width, menu_height) = context_menu_size(&target, self.editors.len());
         let max_x = (viewport_width - menu_width).max(8.0);
         let max_y = (viewport_height - menu_height).max(8.0);

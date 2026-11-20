@@ -16,7 +16,8 @@ use cob_agent::{
 };
 use cob_config::{
     AppSettings, AutoSaveMode, EditorMode, ExplorerSortOrder, FontChoice, Language,
-    PostCommitCommand, SmartCommitChanges, ThemeId, UntrackedChanges,
+    PostCommitCommand, SmartCommitChanges, TerminalMiddleClickAction, TerminalRightClickAction,
+    TerminalSelectionAction, ThemeId, UntrackedChanges,
 };
 use cob_connections::SavedSession;
 use cob_explorer::{
@@ -92,7 +93,7 @@ use crate::storage;
 use crate::theme;
 use crate::ui::kit;
 use crate::ui::rem_scope::dialog as dialog_scope;
-use crate::ui::terminal_view::{TerminalStyle, TerminalView, TerminalViewEvent};
+use crate::ui::terminal_view::{TerminalCommand, TerminalStyle, TerminalView, TerminalViewEvent};
 use crate::ui::text_field::TextField;
 use crate::ui::tooltip::TextTooltip;
 
@@ -857,6 +858,9 @@ enum SettingsDropdown {
     UiFont,
     AutoSave,
     SshIdleTimeout,
+    TerminalSelection,
+    TerminalRightClick,
+    TerminalMiddleClick,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4230,6 +4234,18 @@ fn format_shortcut(keystroke: &gpui::Keystroke) -> String {
 /// the mark; Ctrl+A..Z cover beginning/end of line, kill/yank and history.
 fn is_readline_control_key(key: &str) -> bool {
     key == "space" || (key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic())
+}
+
+/// `Ctrl+V` in Settings represents Cmd+V on macOS for the default paste
+/// action. The physical Control chord remains quoted-insert in the shell.
+fn terminal_shortcut_applies(action: &str, keystroke: &gpui::Keystroke) -> bool {
+    if action != "terminal_paste" || !cfg!(target_os = "macos") {
+        return true;
+    }
+    !(keystroke.modifiers.control
+        && !keystroke.modifiers.platform
+        && !keystroke.modifiers.shift
+        && !keystroke.modifiers.alt)
 }
 
 /// Where a fresh local shell starts: the active workspace, then the directory
