@@ -1332,19 +1332,15 @@ struct SidebarSession {
 }
 
 /// What the workspace list needs from one workspace, aggregated over its
-/// sessions. The expanded row paints one coloured count per bucket (blocked,
-/// working, finished) and falls back to the session total when the workspace
-/// has no agent activity; the collapsed rail paints one dot by priority. The
-/// session section never affects another workspace's row.
+/// sessions. Both sidebar forms paint one dot by priority (Danger > Warn >
+/// Success > Muted); the expanded row also shows the attention count, or the
+/// session total when nothing needs attention. The session section never
+/// affects another workspace's row.
 #[derive(Clone, Debug)]
 struct WorkspaceSummary {
     id: String,
     /// Waiting + blocked + error sessions. Only these raise a capsule.
     attention: usize,
-    /// Agents actively working or thinking.
-    working: usize,
-    /// Agents whose last turn finished and whose result has not been seen.
-    finished: usize,
     total: usize,
     /// Aggregate colour: Danger (needs input/blocked) > Warn (working or
     /// thinking) > Success (finished, results ready) > Muted. Selection is a

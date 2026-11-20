@@ -1143,8 +1143,6 @@ pub(super) fn summaries_for(
                 return WorkspaceSummary {
                     id: workspace.id.clone(),
                     attention: 0,
-                    working: 0,
-                    finished: 0,
                     total,
                     tone: theme::Tone::Muted,
                 };
@@ -1175,8 +1173,6 @@ pub(super) fn summaries_for(
             WorkspaceSummary {
                 id: workspace.id.clone(),
                 attention: tally.attention(),
-                working: tally.working,
-                finished: tally.finished,
                 total: tally.total,
                 tone: tally.tone(),
             }

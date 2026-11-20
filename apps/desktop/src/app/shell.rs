@@ -58,59 +58,6 @@ impl CobDeckApp {
             .into_any_element()
     }
 
-    /// Expanded workspace row: one coloured count per agent bucket, worst
-    /// first (blocked, working, finished). Zero buckets are omitted; a
-    /// workspace with no agent activity keeps the dim session total so the
-    /// right edge is never blank.
-    fn workspace_status_counts(&self, summary: &WorkspaceSummary) -> AnyElement {
-        let mut parts: Vec<AnyElement> = Vec::new();
-        for (count, tone) in [
-            (summary.attention, theme::Tone::Danger),
-            (summary.working, theme::Tone::Warn),
-            (summary.finished, theme::Tone::Success),
-        ] {
-            if count == 0 {
-                continue;
-            }
-            let colour = self.theme.tone(tone);
-            parts.push(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(3.0))
-                    .child(
-                        div()
-                            .size(px(5.0))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(rgba(colour)),
-                    )
-                    .child(
-                        div()
-                            .text_size(crate::ui::ui_size(10.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgba(colour))
-                            .child(count.to_string()),
-                    )
-                    .into_any_element(),
-            );
-        }
-        if parts.is_empty() {
-            return div()
-                .text_size(crate::ui::ui_size(11.0))
-                .text_color(rgba(self.theme.dim))
-                .child(summary.total.to_string())
-                .into_any_element();
-        }
-        div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(6.0))
-            .children(parts)
-            .into_any_element()
-    }
-
     /// The dot before a tab label. It folds the tab's Agent panes into the
     /// same priority as a workspace row — blocked (red) > working (yellow,
     /// blinking) > finished and unread (green) — and keeps the accent marker,
@@ -219,7 +166,23 @@ impl CobDeckApp {
         };
         let workspace_name = workspace.name.clone();
 
-        let badge = self.workspace_status_counts(summary);
+        // The same single signal as the collapsed rail: the worst live agent
+        // state, or a faint dot on a disconnected host.
+        let status_colour = if enabled {
+            self.theme.tone(summary.tone)
+        } else {
+            self.theme.faint
+        };
+        let badge = if summary.attention > 0 {
+            self.attention_badge(summary.attention, summary.tone)
+        } else {
+            div()
+                .flex_shrink_0()
+                .text_size(crate::ui::ui_size(11.0))
+                .text_color(rgba(self.theme.dim))
+                .child(summary.total.to_string())
+                .into_any_element()
+        };
 
         let name_colour = if !enabled {
             self.theme.disabled
@@ -241,6 +204,7 @@ impl CobDeckApp {
         .mx_2()
         .rounded(px(self.theme.metrics().radius_md))
         .gap_2()
+        .child(Self::status_dot(status_colour))
         .child(
             div()
                 .flex_1()
@@ -253,10 +217,11 @@ impl CobDeckApp {
         )
         .child(
             div()
+                .w(px(18.0))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .justify_end()
+                .justify_center()
                 .child(badge),
         );
         if !enabled {
