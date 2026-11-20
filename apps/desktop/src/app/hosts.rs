@@ -135,6 +135,106 @@ impl CobDeckApp {
         self.active_host.as_ref().map(HostIdentity::id)
     }
 
+    /// Move a host row and persist the new order with the rest of the window's
+    /// last-session record.
+    pub(super) fn move_host_order(
+        &mut self,
+        host_id: &str,
+        target_host_id: &str,
+        after_target: bool,
+    ) -> bool {
+        if !move_id_order(&mut self.host_order, host_id, target_host_id, after_target) {
+            return false;
+        }
+        self.record_last_session();
+        true
+    }
+
+    /// Move a workspace within one host. Workspaces are deliberately kept
+    /// under their host; a drop on another host's rows is rejected.
+    pub(super) fn move_workspace_on_host(
+        &mut self,
+        host_id: Option<&str>,
+        workspace_id: &str,
+        target_workspace_id: &str,
+        after_target: bool,
+    ) -> bool {
+        let Some(host_id) = host_id else {
+            if !self
+                .workspaces
+                .move_workspace(workspace_id, target_workspace_id, after_target)
+            {
+                return false;
+            }
+            self.persist_state();
+            return true;
+        };
+
+        if self.active_host_id().as_deref() == Some(host_id) {
+            if !self
+                .workspaces
+                .move_workspace(workspace_id, target_workspace_id, after_target)
+            {
+                return false;
+            }
+            self.persist_state();
+            return true;
+        }
+
+        let Some(slot) = self.hosts.get_mut(host_id) else {
+            return false;
+        };
+        if !slot
+            .state
+            .workspaces
+            .move_workspace(workspace_id, target_workspace_id, after_target)
+        {
+            return false;
+        }
+        match slot
+            .state
+            .workspaces
+            .save_merging(&slot.state.state_path, &slot.state.workspaces_baseline)
+        {
+            Ok(()) => slot.state.workspaces_baseline = slot.state.workspaces.clone(),
+            Err(error) => {
+                self.error = Some(format!(
+                    "{}: {error}",
+                    self.tr("cannot save workspace order", "无法保存工作区顺序")
+                ));
+            }
+        }
+        true
+    }
+
+    /// Move a session row without touching the terminal split tree. The order
+    /// is stored by pane id on the active workspace and therefore survives
+    /// workspace switches and app restarts.
+    pub(super) fn move_sidebar_session(
+        &mut self,
+        workspace_id: &str,
+        pane_id: &str,
+        target_pane_id: &str,
+        after_target: bool,
+    ) -> bool {
+        if self.workspaces.active_id() != Some(workspace_id) {
+            return false;
+        }
+        let mut ids: Vec<String> = self
+            .active_workspace_sessions()
+            .into_iter()
+            .map(|session| session.pane_id)
+            .collect();
+        if !move_id_order(&mut ids, pane_id, target_pane_id, after_target) {
+            return false;
+        }
+        if !self.workspaces.set_session_order(workspace_id, ids) {
+            return false;
+        }
+        self.persist_state();
+        true
+    }
+
     pub(super) fn identity_for(&self, host_id: &str) -> Option<HostIdentity> {
         if self.active_host_id().as_deref() == Some(host_id) {
             return self.active_host.clone();
@@ -189,7 +289,9 @@ impl CobDeckApp {
                 continue;
             }
             let state = HostState::load(&self.global_state_path, &identity);
-            self.host_order.push(id.clone());
+            if !self.host_order.contains(&id) {
+                self.host_order.push(id.clone());
+            }
             self.hosts.insert(
                 id,
                 HostSlot {
@@ -1216,6 +1318,28 @@ fn summaries_in_state(state: &HostState) -> Vec<WorkspaceSummary> {
     )
 }
 
+/// Move an id immediately before or after a target id. Keeping this pure makes
+/// host and session ordering use the same insertion semantics.
+fn move_id_order(ids: &mut Vec<String>, id: &str, target_id: &str, after_target: bool) -> bool {
+    let Some(source_index) = ids.iter().position(|candidate| candidate == id) else {
+        return false;
+    };
+    let Some(target_index) = ids.iter().position(|candidate| candidate == target_id) else {
+        return false;
+    };
+    if source_index == target_index {
+        return false;
+    }
+    let mut insertion_index = target_index + usize::from(after_target);
+    if source_index < insertion_index {
+        insertion_index -= 1;
+    }
+    let unchanged = insertion_index == source_index;
+    let moved = ids.remove(source_index);
+    ids.insert(insertion_index.min(ids.len()), moved);
+    !unchanged
+}
+
 /// Largest numeric pane/tab/split id in the host's live layouts. Used after a
 /// handover so new ids cannot collide with the moved ones.
 fn max_layout_id(app: &CobDeckApp) -> u64 {
@@ -1263,6 +1387,19 @@ mod tests {
         assert_eq!(default_port.address(), "10.0.0.1");
         assert_eq!(other_port.address(), "10.0.0.1:2222");
         assert_eq!(default_port.label(), "root@10.0.0.1");
+    }
+
+    #[test]
+    fn host_order_moves_use_before_and_after_edges() {
+        let mut order = vec!["a".into(), "b".into(), "c".into()];
+        assert!(move_id_order(&mut order, "a", "c", true));
+        assert_eq!(order, ["b", "c", "a"]);
+        assert!(move_id_order(&mut order, "a", "b", true));
+        assert_eq!(order, ["b", "a", "c"]);
+        assert!(move_id_order(&mut order, "a", "b", false));
+        assert_eq!(order, ["a", "b", "c"]);
+        assert!(!move_id_order(&mut order, "a", "b", false));
+        assert!(!move_id_order(&mut order, "missing", "b", false));
     }
 
     #[test]

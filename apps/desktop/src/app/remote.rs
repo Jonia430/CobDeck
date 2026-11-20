@@ -94,12 +94,13 @@ impl CobDeckApp {
         let session = match &self.active_host {
             Some(active) => {
                 // The other hosts are registered as disconnected rows on the
-                // next launch; only the active one is reconnected.
+                // next launch; only the active one is reconnected. Keeping the
+                // active host in this list preserves its sidebar position too.
                 let mut hosts: Vec<HostRef> = self
                     .host_order
                     .iter()
-                    .filter_map(|id| self.hosts.get(id))
-                    .map(|slot| slot.identity.ref_json())
+                    .filter_map(|id| self.identity_for(id))
+                    .map(|identity| identity.ref_json())
                     .collect();
                 if !hosts.iter().any(|host| host.identity() == *active) {
                     hosts.push(active.ref_json());

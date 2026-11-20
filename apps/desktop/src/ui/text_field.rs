@@ -155,6 +155,12 @@ pub struct TextField {
     /// Last painted width. Wrapping follows the real layout width instead of a
     /// fixed constant, so resizing a window or a dock re-flows the value.
     width_hint: Rc<Cell<f32>>,
+    /// Initial inline edits can select only the stem. Keep the suffix visible
+    /// until the user edits or moves the caret, as VS Code does.
+    reveal_trailing_text: bool,
+    /// Inline edits scroll horizontally so the caret stays visible. Ordinary
+    /// form fields keep their existing single-line layout.
+    scroll_caret_into_view: bool,
     /// Last painted bounds, used to map a click back to a character.
     bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Bumped on every value change, invalidating `line_cache`.
@@ -190,6 +196,8 @@ impl TextField {
             wrap: true,
             wrap_width: 320.0,
             width_hint: Rc::new(Cell::new(0.0)),
+            reveal_trailing_text: false,
+            scroll_caret_into_view: false,
             bounds: Rc::new(Cell::new(Bounds::new(
                 point(px(0.0), px(0.0)),
                 size(px(0.0), px(0.0)),
@@ -204,6 +212,18 @@ impl TextField {
     pub fn select_all_on_type(mut self) -> Self {
         self.anchor = Some(0);
         self.caret = self.value.len();
+        self
+    }
+
+    /// Select `range` on first typing. When the selection leaves a suffix,
+    /// start with the field scrolled to keep that suffix visible.
+    pub fn select_range_on_type(mut self, range: Range<usize>) -> Self {
+        let start = floor_char_boundary(&self.value, range.start);
+        let end = floor_char_boundary(&self.value, range.end).max(start);
+        self.anchor = (start < end).then_some(start);
+        self.caret = end;
+        self.reveal_trailing_text = end < self.value.len();
+        self.scroll_caret_into_view = true;
         self
     }
 
@@ -277,6 +297,7 @@ impl TextField {
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.anchor = Some(0);
         self.caret = self.value.len();
+        self.reveal_trailing_text = false;
         self.typing = false;
         cx.notify();
     }
@@ -288,6 +309,7 @@ impl TextField {
             return;
         }
         self.masked = masked;
+        self.reveal_trailing_text = false;
         self.touch();
         cx.notify();
     }
@@ -343,6 +365,7 @@ impl TextField {
         self.caret = snapshot.caret.min(self.value.len());
         self.anchor = snapshot.anchor.map(|anchor| anchor.min(self.value.len()));
         self.marked_range = None;
+        self.reveal_trailing_text = false;
         self.typing = false;
     }
 
@@ -385,6 +408,7 @@ impl TextField {
             self.anchor = None;
         }
         self.caret = caret;
+        self.reveal_trailing_text = false;
         self.typing = false;
     }
 
@@ -413,12 +437,14 @@ impl TextField {
         self.touch();
         self.anchor = None;
         self.caret = start + text.len();
+        self.reveal_trailing_text = false;
         self.caret
     }
 
     /// Invalidate the wrapped-line cache after a value change.
     fn touch(&mut self) {
         self.value_revision = self.value_revision.wrapping_add(1);
+        self.reveal_trailing_text = false;
     }
 
     /// Insert text over the selection. `typed` marks a single typed character,
@@ -516,7 +542,8 @@ impl TextField {
             &[Self::run_for(&display, font, color)],
             None,
         );
-        let x = f32::from(position.x - bounds.origin.x) - SINGLE_LINE_PADDING_X;
+        let offset = self.single_line_scroll_offset(bounds, window);
+        let x = f32::from(position.x - bounds.origin.x) - SINGLE_LINE_PADDING_X + offset;
         let index = shaped
             .closest_index_for_x(px(x.max(0.0)))
             .min(display.len());
@@ -530,6 +557,46 @@ impl TextField {
         } else {
             index
         }
+    }
+
+    /// Horizontal scroll needed to keep the caret visible. Inline rename can
+    /// additionally scroll to the end so the unselected extension remains in
+    /// view while the stem is selected.
+    fn single_line_scroll_offset(&self, bounds: Bounds<Pixels>, window: &Window) -> f32 {
+        if !self.scroll_caret_into_view
+            || self.masked
+            || bounds.size.width <= px(0.0)
+            || self.value.is_empty()
+        {
+            return 0.0;
+        }
+        let trailing_padding = if self.secret.is_some() {
+            SECRET_EYE_INSET
+        } else {
+            SINGLE_LINE_PADDING_X
+        };
+        let viewport_width =
+            (f32::from(bounds.size.width) - SINGLE_LINE_PADDING_X - trailing_padding).max(0.0);
+        if viewport_width <= 0.0 {
+            return 0.0;
+        }
+        let theme = crate::theme::snapshot();
+        let (font, font_size) = Self::text_metrics(window);
+        let shaped = shape_segment(
+            &self.value,
+            &font,
+            font_size,
+            Hsla::from(gpui::rgb(theme.text)),
+            window,
+        );
+        let text_width = f32::from(shaped.x_for_index(self.value.len()));
+        let caret_x = f32::from(shaped.x_for_index(floor_char_boundary(&self.value, self.caret)));
+        single_line_horizontal_offset(
+            text_width,
+            caret_x,
+            viewport_width,
+            self.reveal_trailing_text,
+        )
     }
 
     /// Map a pointer position inside the multi-line field to a byte offset.
@@ -891,6 +958,23 @@ fn shape_segment(
         &[TextField::run_for(text, font.clone(), color)],
         None,
     )
+}
+
+fn single_line_horizontal_offset(
+    text_width: f32,
+    caret_x: f32,
+    viewport_width: f32,
+    reveal_trailing_text: bool,
+) -> f32 {
+    if viewport_width <= 0.0 {
+        return 0.0;
+    }
+    let caret_offset = (caret_x - viewport_width).max(0.0);
+    if reveal_trailing_text {
+        (text_width - viewport_width).max(caret_offset)
+    } else {
+        caret_offset
+    }
 }
 
 fn utf16_len(text: &str) -> usize {
@@ -1355,10 +1439,17 @@ impl Render for TextField {
         if composing {
             content = content.underline();
         }
+        let scroll_offset = self.single_line_scroll_offset(self.bounds.get(), window);
+        content = content
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .relative()
+            .left(px(-scroll_offset));
         let empty_value = self.value.is_empty() && !focused;
         let focus = self.focus.clone();
         let entity = cx.entity();
         let bounds_cell = self.bounds.clone();
+        let width_hint = self.width_hint.clone();
         let revealing = self.secret.is_some();
         let eye = if revealing {
             Some(self.secret_eye(cx))
@@ -1443,6 +1534,14 @@ impl Render for TextField {
                 canvas(
                     move |bounds, _, _| bounds_cell.set(bounds),
                     move |bounds, (), window, cx| {
+                        let width = f32::from(bounds.size.width);
+                        if width > 0.0 && (width_hint.get() - width).abs() > 0.5 {
+                            width_hint.set(width);
+                            let entity = entity.clone();
+                            window.on_next_frame(move |_, cx| {
+                                let _ = entity.update(cx, |_, cx| cx.notify());
+                            });
+                        }
                         window.handle_input(
                             &focus,
                             ElementInputHandler::new(bounds, entity.clone()),
@@ -1597,6 +1696,22 @@ mod tests {
             Some(range.clone())
         );
         assert_eq!(marked_range_after_composition("", range), None);
+    }
+
+    #[test]
+    fn trailing_context_scrolls_the_selected_stem_into_view() {
+        assert_eq!(
+            single_line_horizontal_offset(140.0, 90.0, 100.0, true),
+            40.0
+        );
+        assert_eq!(
+            single_line_horizontal_offset(140.0, 90.0, 100.0, false),
+            0.0
+        );
+        assert_eq!(
+            single_line_horizontal_offset(140.0, 130.0, 100.0, false),
+            30.0
+        );
     }
 
     fn snapshot(value: &str, caret: usize) -> EditSnapshot {

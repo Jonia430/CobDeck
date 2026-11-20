@@ -11,7 +11,221 @@ use super::pane_icons::{
 use super::*;
 use gpui::AnimationExt;
 
+fn sidebar_targets_match(left: &SidebarDropTarget, right: &SidebarDropTarget) -> bool {
+    match (left, right) {
+        (SidebarDropTarget::Host { id: left, .. }, SidebarDropTarget::Host { id: right, .. }) => {
+            left == right
+        }
+        (
+            SidebarDropTarget::Workspace {
+                host: left_host,
+                id: left,
+                ..
+            },
+            SidebarDropTarget::Workspace {
+                host: right_host,
+                id: right,
+                ..
+            },
+        ) => left_host == right_host && left == right,
+        (
+            SidebarDropTarget::Session {
+                workspace_id: left_workspace,
+                pane_id: left,
+                ..
+            },
+            SidebarDropTarget::Session {
+                workspace_id: right_workspace,
+                pane_id: right,
+                ..
+            },
+        ) => left_workspace == right_workspace && left == right,
+        _ => false,
+    }
+}
+
+fn sidebar_target_with_after(target: SidebarDropTarget, after_target: bool) -> SidebarDropTarget {
+    match target {
+        SidebarDropTarget::Host { id, .. } => SidebarDropTarget::Host { id, after_target },
+        SidebarDropTarget::Workspace { host, id, .. } => SidebarDropTarget::Workspace {
+            host,
+            id,
+            after_target,
+        },
+        SidebarDropTarget::Session {
+            workspace_id,
+            pane_id,
+            ..
+        } => SidebarDropTarget::Session {
+            workspace_id,
+            pane_id,
+            after_target,
+        },
+    }
+}
+
 impl CobDeckApp {
+    pub(super) fn set_sidebar_drop_target(
+        &mut self,
+        target: Option<SidebarDropTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sidebar_drop_target != target {
+            self.sidebar_drop_target = target;
+            cx.notify();
+        }
+    }
+
+    fn clear_sidebar_drop_target_for(
+        &mut self,
+        target: &SidebarDropTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .sidebar_drop_target
+            .as_ref()
+            .is_some_and(|current| sidebar_targets_match(current, target))
+        {
+            self.set_sidebar_drop_target(None, cx);
+        }
+    }
+
+    fn drop_sidebar_drag_on(
+        &mut self,
+        drag: &SidebarDragItem,
+        target: SidebarDropTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .sidebar_drop_target
+            .take()
+            .filter(|preview| sidebar_targets_match(preview, &target))
+            .unwrap_or_else(|| {
+                let after_target = self.fallback_sidebar_drop_after(drag, &target);
+                sidebar_target_with_after(target, after_target)
+            });
+        match (drag, &target) {
+            (
+                SidebarDragItem::Host { id, .. },
+                SidebarDropTarget::Host {
+                    id: target_id,
+                    after_target,
+                },
+            ) => {
+                self.move_host_order(id, target_id, *after_target);
+            }
+            (
+                SidebarDragItem::Workspace { host, id, .. },
+                SidebarDropTarget::Workspace {
+                    host: target_host,
+                    id: target_id,
+                    after_target,
+                },
+            ) if host == target_host => {
+                self.move_workspace_on_host(host.as_deref(), id, target_id, *after_target);
+            }
+            (
+                SidebarDragItem::Session {
+                    workspace_id,
+                    pane_id,
+                    ..
+                },
+                SidebarDropTarget::Session {
+                    workspace_id: target_workspace,
+                    pane_id: target_pane,
+                    after_target,
+                },
+            ) if workspace_id == target_workspace => {
+                self.move_sidebar_session(workspace_id, pane_id, target_pane, *after_target);
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// A row remains a complete drop target even when GPUI sends the release
+    /// before a drag-move frame has painted the insertion preview. In that
+    /// case, use drag direction: moving down inserts after the target row,
+    /// moving up inserts before it.
+    fn fallback_sidebar_drop_after(
+        &self,
+        drag: &SidebarDragItem,
+        target: &SidebarDropTarget,
+    ) -> bool {
+        match (drag, target) {
+            (SidebarDragItem::Host { id, .. }, SidebarDropTarget::Host { id: target_id, .. }) => {
+                let source = self.host_order.iter().position(|candidate| candidate == id);
+                let target = self
+                    .host_order
+                    .iter()
+                    .position(|candidate| candidate == target_id);
+                drag_prefers_after(source, target)
+            }
+            (
+                SidebarDragItem::Workspace { host, id, .. },
+                SidebarDropTarget::Workspace {
+                    host: target_host,
+                    id: target_id,
+                    ..
+                },
+            ) if host == target_host => {
+                let workspaces = match host.as_deref() {
+                    None => Some(&self.workspaces),
+                    Some(host_id) if self.active_host_id().as_deref() == Some(host_id) => {
+                        Some(&self.workspaces)
+                    }
+                    Some(host_id) => self.hosts.get(host_id).map(|slot| &slot.state.workspaces),
+                };
+                workspaces.is_some_and(|workspaces| {
+                    let source = workspaces
+                        .workspaces()
+                        .iter()
+                        .position(|candidate| &candidate.id == id);
+                    let target = workspaces
+                        .workspaces()
+                        .iter()
+                        .position(|candidate| &candidate.id == target_id);
+                    drag_prefers_after(source, target)
+                })
+            }
+            (
+                SidebarDragItem::Session {
+                    workspace_id,
+                    pane_id,
+                    ..
+                },
+                SidebarDropTarget::Session {
+                    workspace_id: target_workspace,
+                    pane_id: target_pane,
+                    ..
+                },
+            ) if workspace_id == target_workspace => {
+                let sessions = self.active_workspace_sessions();
+                let source = sessions
+                    .iter()
+                    .position(|session| &session.pane_id == pane_id);
+                let target = sessions
+                    .iter()
+                    .position(|session| &session.pane_id == target_pane);
+                drag_prefers_after(source, target)
+            }
+            _ => false,
+        }
+    }
+
+    fn sidebar_insertion_line(&self, after_target: bool) -> AnyElement {
+        div()
+            .absolute()
+            .left(px(6.0))
+            .right(px(6.0))
+            .h(px(2.0))
+            .rounded_full()
+            .bg(rgba(self.theme.accent))
+            .when(after_target, |this| this.bottom_0())
+            .when(!after_target, |this| this.top_0())
+            .into_any_element()
+    }
+
     /// The round signal shared by the collapsed rail's workspace and session
     /// rows; it matches the tab and session status dots.
     fn status_dot(colour: u32) -> AnyElement {
@@ -168,6 +382,37 @@ impl CobDeckApp {
             None => summary.id.clone(),
         };
         let workspace_name = workspace.name.clone();
+        let drop_target = self
+            .sidebar_drop_target
+            .as_ref()
+            .filter(|_| cx.has_active_drag())
+            .and_then(|target| match target {
+                SidebarDropTarget::Workspace {
+                    host: target_host,
+                    id,
+                    after_target,
+                } if target_host == &host_id && id == &summary.id => Some(*after_target),
+                _ => None,
+            });
+        let is_drop_target = drop_target.is_some();
+        let drop_after = drop_target;
+        let drag = SidebarDragItem::Workspace {
+            host: host_id.clone(),
+            id: workspace_id.clone(),
+            label: SharedString::from(workspace_name.clone()),
+        };
+        let drag_theme = self.theme.clone();
+        let drag_entity = cx.entity().downgrade();
+        let drop_entity = cx.entity().downgrade();
+        let target_host = host_id.clone();
+        let target_workspace = workspace_id.clone();
+        let row_target = SidebarDropTarget::Workspace {
+            host: target_host.clone(),
+            id: target_workspace.clone(),
+            after_target: false,
+        };
+        let drop_target_host = host_id.clone();
+        let drop_target_workspace = workspace_id.clone();
 
         // The same single signal as the collapsed rail: the worst live agent
         // state, or a faint dot on a disconnected host.
@@ -206,7 +451,52 @@ impl CobDeckApp {
         )
         .mx_2()
         .rounded(px(self.theme.metrics().radius_md))
+        .relative()
         .gap_2()
+        .when(is_drop_target, |this| {
+            this.bg(rgba(self.theme.accent_bg_dim))
+        })
+        .on_drag(drag, move |drag, _offset, _window, cx| {
+            let _ = drag_entity.update(cx, |this, cx| {
+                this.set_sidebar_drop_target(None, cx);
+            });
+            cx.new(|_| SidebarDragGhost {
+                label: drag.label().clone(),
+                theme: drag_theme.clone(),
+            })
+        })
+        .on_drag_move::<SidebarDragItem>(move |event, _window, cx| {
+            let over_target = event.bounds.contains(&event.event.position);
+            let target = match event.drag(cx) {
+                SidebarDragItem::Workspace { host, id, .. }
+                    if over_target && host == &target_host && id != &target_workspace =>
+                {
+                    Some(SidebarDropTarget::Workspace {
+                        host: target_host.clone(),
+                        id: target_workspace.clone(),
+                        after_target: event.event.position.y >= event.bounds.center().y,
+                    })
+                }
+                _ => None,
+            };
+            let _ = drop_entity.update(cx, |this, cx| match target {
+                Some(target) => this.set_sidebar_drop_target(Some(target), cx),
+                None => this.clear_sidebar_drop_target_for(&row_target, cx),
+            });
+        })
+        .on_drop(
+            cx.listener(move |this, drag: &SidebarDragItem, _window, cx| {
+                this.drop_sidebar_drag_on(
+                    drag,
+                    SidebarDropTarget::Workspace {
+                        host: drop_target_host.clone(),
+                        id: drop_target_workspace.clone(),
+                        after_target: false,
+                    },
+                    cx,
+                );
+            }),
+        )
         .child(Self::status_dot(status_colour))
         .child(
             div()
@@ -226,7 +516,10 @@ impl CobDeckApp {
                 .items_center()
                 .justify_center()
                 .child(badge),
-        );
+        )
+        .when_some(drop_after, |this, after_target| {
+            this.child(self.sidebar_insertion_line(after_target))
+        });
         if !enabled {
             // A disconnected host keeps its rows visible but inert; it has no
             // sessions to switch to until it reconnects.
@@ -331,6 +624,31 @@ impl CobDeckApp {
             HostConnection::Connected => div().flex_shrink_0().into_any_element(),
         };
         let badge = (host.attention > 0).then(|| self.attention_badge(host.attention, host.tone));
+        let drop_target = self
+            .sidebar_drop_target
+            .as_ref()
+            .filter(|_| cx.has_active_drag())
+            .and_then(|target| match target {
+                SidebarDropTarget::Host { id, after_target } if id == &host_id => {
+                    Some(*after_target)
+                }
+                _ => None,
+            });
+        let is_drop_target = drop_target.is_some();
+        let drop_after = drop_target;
+        let drag = SidebarDragItem::Host {
+            id: host_id.clone(),
+            label: SharedString::from(address.clone()),
+        };
+        let drag_theme = self.theme.clone();
+        let drag_entity = cx.entity().downgrade();
+        let drop_entity = cx.entity().downgrade();
+        let target_host = host_id.clone();
+        let row_target = SidebarDropTarget::Host {
+            id: target_host.clone(),
+            after_target: false,
+        };
+        let drop_target_host = host_id.clone();
 
         let disclosure_host = host_id.clone();
         let click_host = host_id.clone();
@@ -361,7 +679,48 @@ impl CobDeckApp {
         )
         .mx_2()
         .rounded(px(self.theme.metrics().radius_md))
+        .relative()
         .gap_2()
+        .when(is_drop_target, |this| {
+            this.bg(rgba(self.theme.accent_bg_dim))
+        })
+        .on_drag(drag, move |drag, _offset, _window, cx| {
+            let _ = drag_entity.update(cx, |this, cx| {
+                this.set_sidebar_drop_target(None, cx);
+            });
+            cx.new(|_| SidebarDragGhost {
+                label: drag.label().clone(),
+                theme: drag_theme.clone(),
+            })
+        })
+        .on_drag_move::<SidebarDragItem>(move |event, _window, cx| {
+            let over_target = event.bounds.contains(&event.event.position);
+            let target = match event.drag(cx) {
+                SidebarDragItem::Host { id, .. } if over_target && id != &target_host => {
+                    Some(SidebarDropTarget::Host {
+                        id: target_host.clone(),
+                        after_target: event.event.position.y >= event.bounds.center().y,
+                    })
+                }
+                _ => None,
+            };
+            let _ = drop_entity.update(cx, |this, cx| match target {
+                Some(target) => this.set_sidebar_drop_target(Some(target), cx),
+                None => this.clear_sidebar_drop_target_for(&row_target, cx),
+            });
+        })
+        .on_drop(
+            cx.listener(move |this, drag: &SidebarDragItem, _window, cx| {
+                this.drop_sidebar_drag_on(
+                    drag,
+                    SidebarDropTarget::Host {
+                        id: drop_target_host.clone(),
+                        after_target: false,
+                    },
+                    cx,
+                );
+            }),
+        )
         .on_click(cx.listener(move |this, _event, window, cx| {
             this.open_host(&click_host, window, cx);
         }))
@@ -402,6 +761,9 @@ impl CobDeckApp {
         )
         .children(badge)
         .child(right)
+        .when_some(drop_after, |this, after_target| {
+            this.child(self.sidebar_insertion_line(after_target))
+        })
         .into_any_element()
     }
 
@@ -537,23 +899,7 @@ impl CobDeckApp {
             }
         }
 
-        let show_terminals = self
-            .workspaces
-            .active()
-            .map(|workspace| workspace.show_terminals)
-            .unwrap_or(false);
-        let sessions = match active_workspace_id.as_deref() {
-            Some(id) => collect_sidebar_sessions(
-                &self.theme,
-                id,
-                &self.layout,
-                Some(&self.panes),
-                None,
-                true,
-                show_terminals,
-            ),
-            None => Vec::new(),
-        };
+        let sessions = self.active_workspace_sessions();
         let mut session_signals = Vec::new();
         for session in &sessions {
             let workspace_id = session.workspace_id.clone();
@@ -860,18 +1206,7 @@ impl CobDeckApp {
         // Only the active workspace has a session list. Other workspaces keep
         // their sessions alive in `spaces`; their state is summarised in the
         // workspace row above instead of being listed here.
-        let sessions = match active_workspace_id.as_deref() {
-            Some(id) => collect_sidebar_sessions(
-                &self.theme,
-                id,
-                &self.layout,
-                Some(&self.panes),
-                None,
-                true,
-                show_terminals,
-            ),
-            None => Vec::new(),
-        };
+        let sessions = self.active_workspace_sessions();
 
         // The cursor indexes `sidebar_rows()`; both walk the hosts and their
         // workspaces in this exact order.
@@ -1206,6 +1541,39 @@ impl CobDeckApp {
             let status = session.status;
             let finished_unread = session.finished_unread;
             let tab_index = session.tab_index;
+            let drop_target = self
+                .sidebar_drop_target
+                .as_ref()
+                .filter(|_| cx.has_active_drag())
+                .and_then(|target| match target {
+                    SidebarDropTarget::Session {
+                        workspace_id,
+                        pane_id,
+                        after_target,
+                    } if workspace_id == &session.workspace_id && pane_id == &session.pane_id => {
+                        Some(*after_target)
+                    }
+                    _ => None,
+                });
+            let is_drop_target = drop_target.is_some();
+            let drop_after = drop_target;
+            let drag = SidebarDragItem::Session {
+                workspace_id: workspace_id.clone(),
+                pane_id: pane_id.clone(),
+                label: SharedString::from(session.title.clone()),
+            };
+            let drag_theme = self.theme.clone();
+            let drag_entity = cx.entity().downgrade();
+            let drop_entity = cx.entity().downgrade();
+            let target_workspace = workspace_id.clone();
+            let target_pane = pane_id.clone();
+            let row_target = SidebarDropTarget::Session {
+                workspace_id: target_workspace.clone(),
+                pane_id: target_pane.clone(),
+                after_target: false,
+            };
+            let drop_target_workspace = workspace_id.clone();
+            let drop_target_pane = pane_id.clone();
             let agent_badge = session.agent_tag.clone().map(|(name, color)| {
                 div()
                     .flex_shrink_0()
@@ -1228,7 +1596,57 @@ impl CobDeckApp {
                 )
                 .mx_1()
                 .rounded(px(self.theme.metrics().radius_md))
+                .relative()
                 .gap_2()
+                .when(is_drop_target, |this| {
+                    this.bg(rgba(self.theme.accent_bg_dim))
+                })
+                .on_drag(drag, move |drag, _offset, _window, cx| {
+                    let _ = drag_entity.update(cx, |this, cx| {
+                        this.set_sidebar_drop_target(None, cx);
+                    });
+                    cx.new(|_| SidebarDragGhost {
+                        label: drag.label().clone(),
+                        theme: drag_theme.clone(),
+                    })
+                })
+                .on_drag_move::<SidebarDragItem>(move |event, _window, cx| {
+                    let over_target = event.bounds.contains(&event.event.position);
+                    let target = match event.drag(cx) {
+                        SidebarDragItem::Session {
+                            workspace_id,
+                            pane_id,
+                            ..
+                        } if over_target
+                            && workspace_id == &target_workspace
+                            && pane_id != &target_pane =>
+                        {
+                            Some(SidebarDropTarget::Session {
+                                workspace_id: target_workspace.clone(),
+                                pane_id: target_pane.clone(),
+                                after_target: event.event.position.y >= event.bounds.center().y,
+                            })
+                        }
+                        _ => None,
+                    };
+                    let _ = drop_entity.update(cx, |this, cx| match target {
+                        Some(target) => this.set_sidebar_drop_target(Some(target), cx),
+                        None => this.clear_sidebar_drop_target_for(&row_target, cx),
+                    });
+                })
+                .on_drop(
+                    cx.listener(move |this, drag: &SidebarDragItem, _window, cx| {
+                        this.drop_sidebar_drag_on(
+                            drag,
+                            SidebarDropTarget::Session {
+                                workspace_id: drop_target_workspace.clone(),
+                                pane_id: drop_target_pane.clone(),
+                                after_target: false,
+                            },
+                            cx,
+                        );
+                    }),
+                )
                 .tooltip({
                     // The row truncates a long agent topic; the tooltip carries
                     // the full title so nothing is lost. Scrolling the title
@@ -1279,6 +1697,9 @@ impl CobDeckApp {
                         .child(session.title.clone()),
                 )
                 .children(agent_badge)
+                .when_some(drop_after, |this, after_target| {
+                    this.child(self.sidebar_insertion_line(after_target))
+                })
                 .into_any_element(),
             );
         }
@@ -1605,6 +2026,10 @@ impl CobDeckApp {
             }
             *self.pane_tabs_active_seen.borrow_mut() = active.clone();
         }
+        let tab_drag_target = self
+            .tab_drag_target
+            .clone()
+            .filter(|_| cx.has_active_drag());
         for tab in &self.layout.tabs {
             let is_active = active.as_deref() == Some(tab.id.as_str());
             let title = tab.title.clone();
@@ -1617,6 +2042,20 @@ impl CobDeckApp {
             let tab_id_for_close = tab.id.clone();
             let tab_id_for_rename = tab.id.clone();
             let tab_id_for_menu = tab.id.clone();
+            let tab_id_for_drag_target = tab.id.clone();
+            let tab_id_for_drag_drop = tab.id.clone();
+            let tab_drag = TabDrag {
+                tab_id: tab.id.clone(),
+                label: SharedString::from(title.clone()),
+            };
+            let tab_drag_theme = self.theme.clone();
+            let tab_drag_entity = cx.entity().downgrade();
+            let drop_target_entity = cx.entity().downgrade();
+            let drop_after = tab_drag_target
+                .as_ref()
+                .filter(|target| target.tab_id == tab.id)
+                .map(|target| target.after_target);
+            let is_drop_target = drop_after.is_some();
             let tab_status = self.tab_status_indicator(tab, cx);
             tabs.push(
                 kit::editor_tab(
@@ -1627,6 +2066,34 @@ impl CobDeckApp {
                 // The strip scrolls instead of shrinking the tabs: keep the
                 // natural width so the overflow has somewhere to go.
                 .flex_shrink_0()
+                .relative()
+                .when(is_drop_target, |this| {
+                    this.bg(rgba(self.theme.accent_bg_dim))
+                })
+                .on_drag(tab_drag, move |drag, _offset, _window, cx| {
+                    let _ = tab_drag_entity.update(cx, |this, cx| {
+                        this.set_tab_drag_target(None, cx);
+                    });
+                    cx.new(|_| TabDragGhost {
+                        label: drag.label.clone(),
+                        theme: tab_drag_theme.clone(),
+                    })
+                })
+                .on_drag_move::<TabDrag>(move |event, _window, cx| {
+                    let over_target = event.bounds.contains(&event.event.position)
+                        && event.drag(cx).tab_id != tab_id_for_drag_target;
+                    let target = over_target.then(|| TabDropTarget {
+                        tab_id: tab_id_for_drag_target.clone(),
+                        after_target: event.event.position.x >= event.bounds.center().x,
+                    });
+                    let _ = drop_target_entity.update(cx, |this, cx| match target {
+                        Some(target) => this.set_tab_drag_target(Some(target), cx),
+                        None => this.clear_tab_drag_target_for(&tab_id_for_drag_target, cx),
+                    });
+                })
+                .on_drop(cx.listener(move |this, drag: &TabDrag, _window, cx| {
+                    this.drop_tab_drag(drag, &tab_id_for_drag_drop, cx);
+                }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -1667,11 +2134,34 @@ impl CobDeckApp {
                         div().id(self.element_id("close-tab", &tab_id_for_close)),
                         &self.theme,
                     )
+                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.close_tab(&tab_id_for_close, cx);
                     }))
                     .child("×"),
-                ),
+                )
+                .when_some(drop_after, |this, after_target| {
+                    let edge = if after_target {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right_0()
+                            .w(px(2.0))
+                            .bg(rgba(self.theme.accent))
+                    } else {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .w(px(2.0))
+                            .bg(rgba(self.theme.accent))
+                    };
+                    this.child(edge)
+                }),
             );
         }
 

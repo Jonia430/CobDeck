@@ -17,6 +17,7 @@ fn context_menu_size(target: &ContextMenuTarget, editor_count: usize) -> (f32, f
             (250.0, (rows * 28.0 + 16.0).clamp(60.0, 420.0))
         }
         ContextMenuTarget::EditorTab(_) => (210.0, 360.0),
+        ContextMenuTarget::Tab(_) => (210.0, 210.0),
         ContextMenuTarget::Workspace { .. } => (198.0, 182.0),
         ContextMenuTarget::WorkspaceArea => (198.0, 108.0),
         ContextMenuTarget::Host(_) => (210.0, 200.0),
@@ -397,8 +398,11 @@ impl CobDeckApp {
                 }
             }
             ContextMenuTarget::Tab(tab_id) => {
+                let Some(index) = self.layout.tabs.iter().position(|tab| &tab.id == tab_id) else {
+                    return div().into_any_element();
+                };
+                let count = self.layout.tabs.len();
                 let tab_id_for_rename = tab_id.clone();
-                let tab_id_for_close = tab_id.clone();
                 let title = self
                     .layout
                     .tab(tab_id)
@@ -418,15 +422,50 @@ impl CobDeckApp {
                     },
                     cx,
                 ));
-                items.push(self.context_item(
-                    "ctx-close-tab",
-                    self.tr("Close tab", "关闭标签"),
-                    true,
-                    move |this, _window, cx| {
-                        this.close_tab(&tab_id_for_close, cx);
-                    },
-                    cx,
-                ));
+                for (id, label, scope, enabled) in [
+                    (
+                        "ctx-close-tab",
+                        self.tr("Close tab", "关闭标签"),
+                        TabCloseScope::This,
+                        true,
+                    ),
+                    (
+                        "ctx-close-other-tabs",
+                        self.tr("Close others", "关闭其他"),
+                        TabCloseScope::Others,
+                        count > 1,
+                    ),
+                    (
+                        "ctx-close-tabs-right",
+                        self.tr("Close to the right", "关闭右侧"),
+                        TabCloseScope::Right,
+                        index + 1 < count,
+                    ),
+                    (
+                        "ctx-close-tabs-left",
+                        self.tr("Close to the left", "关闭左侧"),
+                        TabCloseScope::Left,
+                        index > 0,
+                    ),
+                    (
+                        "ctx-close-all-tabs",
+                        self.tr("Close all", "全部关闭"),
+                        TabCloseScope::All,
+                        true,
+                    ),
+                ] {
+                    let tab_id = tab_id.clone();
+                    items.push(self.context_item_enabled(
+                        id,
+                        label,
+                        true,
+                        enabled,
+                        move |this, _window, cx| {
+                            this.close_tab_scope(&tab_id, scope, cx);
+                        },
+                        cx,
+                    ));
+                }
             }
             ContextMenuTarget::EditorTab(path) => {
                 let Some(index) = self.editors.iter().position(|file| &file.path == path) else {

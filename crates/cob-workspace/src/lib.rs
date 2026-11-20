@@ -38,6 +38,12 @@ pub struct Workspace {
     /// turns this on for the workspace.
     #[serde(default)]
     pub show_terminals: bool,
+    /// Manual sidebar order for session rows, identified by pane id. This is
+    /// independent of the terminal layout: dragging a row must not move a
+    /// pane out of its split, and new panes that are not listed yet follow in
+    /// layout order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    session_order: Vec<String>,
 }
 
 impl Workspace {
@@ -55,6 +61,7 @@ impl Workspace {
             remote: false,
             created_at: now_secs(),
             show_terminals: false,
+            session_order: Vec::new(),
         }
     }
 
@@ -76,6 +83,7 @@ impl Workspace {
             remote: true,
             created_at: now_secs(),
             show_terminals: false,
+            session_order: Vec::new(),
         }
     }
 
@@ -101,6 +109,11 @@ impl Workspace {
 
     pub fn is_remote(&self) -> bool {
         self.remote
+    }
+
+    /// Stable pane ids in the order the session sidebar should paint them.
+    pub fn session_order(&self) -> &[String] {
+        &self.session_order
     }
 }
 
@@ -344,6 +357,68 @@ impl WorkspaceSet {
         }
     }
 
+    /// Move one workspace immediately before or after another workspace in the
+    /// same set. The active workspace is stored by id, so reordering never
+    /// changes which folder is selected.
+    pub fn move_workspace(
+        &mut self,
+        workspace_id: &str,
+        target_workspace_id: &str,
+        after_target: bool,
+    ) -> bool {
+        let Some(source_index) = self
+            .workspaces
+            .iter()
+            .position(|workspace| workspace.id == workspace_id)
+        else {
+            return false;
+        };
+        let Some(target_index) = self
+            .workspaces
+            .iter()
+            .position(|workspace| workspace.id == target_workspace_id)
+        else {
+            return false;
+        };
+        if source_index == target_index {
+            return false;
+        }
+
+        let mut insertion_index = target_index + usize::from(after_target);
+        if source_index < insertion_index {
+            insertion_index -= 1;
+        }
+        let unchanged = insertion_index == source_index;
+        let workspace = self.workspaces.remove(source_index);
+        self.workspaces
+            .insert(insertion_index.min(self.workspaces.len()), workspace);
+        !unchanged
+    }
+
+    /// Replace a workspace's manual session row order. Duplicate ids are
+    /// ignored so a malformed or stale state file cannot repeat a row.
+    pub fn set_session_order(
+        &mut self,
+        workspace_id: &str,
+        order: impl IntoIterator<Item = String>,
+    ) -> bool {
+        let Some(workspace) = self
+            .workspaces
+            .iter_mut()
+            .find(|workspace| workspace.id == workspace_id)
+        else {
+            return false;
+        };
+        let mut clean = Vec::new();
+        for id in order {
+            if !id.is_empty() && !clean.iter().any(|existing| existing == &id) {
+                clean.push(id);
+            }
+        }
+        workspace.session_order = clean;
+        true
+    }
+
     pub fn validate_active(&mut self) {
         if self.active().is_none() {
             self.active_workspace = self
@@ -472,6 +547,8 @@ impl WorkspaceSet {
 
     /// Apply the changes between `baseline` and `self` onto `disk`.
     fn merge_onto(&self, mut disk: Self, baseline: &Self) -> Self {
+        let order_changed =
+            shared_workspace_order(self, baseline) != shared_workspace_order(baseline, self);
         for previous in &baseline.workspaces {
             match self.workspaces.iter().find(|w| w.id == previous.id) {
                 None => disk.workspaces.retain(|w| w.id != previous.id),
@@ -494,10 +571,39 @@ impl WorkspaceSet {
         if self.active_workspace != baseline.active_workspace {
             disk.active_workspace = self.active_workspace.clone();
         }
+        if order_changed {
+            // Apply this window's order to the workspaces both sides know,
+            // while keeping entries another window added since our baseline.
+            let mut wanted = Vec::with_capacity(disk.workspaces.len());
+            for workspace in &self.workspaces {
+                if let Some(index) = disk
+                    .workspaces
+                    .iter()
+                    .position(|candidate| candidate.id == workspace.id)
+                {
+                    wanted.push(disk.workspaces.remove(index));
+                }
+            }
+            wanted.extend(disk.workspaces);
+            disk.workspaces = wanted;
+        }
         disk.next_id = disk.next_id.max(self.next_id);
         disk.validate_active();
         disk
     }
+}
+
+fn shared_workspace_order<'a>(set: &'a WorkspaceSet, other: &WorkspaceSet) -> Vec<&'a str> {
+    set.workspaces
+        .iter()
+        .filter(|workspace| {
+            other
+                .workspaces
+                .iter()
+                .any(|candidate| candidate.id == workspace.id)
+        })
+        .map(|workspace| workspace.id.as_str())
+        .collect()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -622,6 +728,37 @@ mod tests {
     }
 
     #[test]
+    fn workspaces_move_before_or_after_without_changing_active() {
+        let mut set = WorkspaceSet::default();
+        let first = set.add_remote("/srv/a").unwrap().id;
+        let second = set.add_remote("/srv/b").unwrap().id;
+        let third = set.add_remote("/srv/c").unwrap().id;
+        assert!(set.activate(&second));
+
+        assert!(set.move_workspace(&first, &third, false));
+        assert_eq!(
+            set.workspaces()
+                .iter()
+                .map(|workspace| workspace.id.as_str())
+                .collect::<Vec<_>>(),
+            [second.as_str(), first.as_str(), third.as_str()]
+        );
+        assert_eq!(set.active_id(), Some(second.as_str()));
+
+        assert!(set.move_workspace(&third, &second, true));
+        assert_eq!(
+            set.workspaces()
+                .iter()
+                .map(|workspace| workspace.id.as_str())
+                .collect::<Vec<_>>(),
+            [second.as_str(), third.as_str(), first.as_str()]
+        );
+        assert!(!set.move_workspace(&second, &third, false));
+        assert!(!set.move_workspace("missing", &first, false));
+        assert_eq!(set.active_id(), Some(second.as_str()));
+    }
+
+    #[test]
     fn find_local_matches_canonically_but_does_not_activate() {
         let first = temp_dir("find-local-one");
         let second = temp_dir("find-local-two");
@@ -719,6 +856,57 @@ mod tests {
         assert!(!loaded.set_show_terminals("missing", true));
 
         let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn session_order_roundtrips_and_drops_duplicate_ids() {
+        let state_dir = temp_dir("session-order");
+        let path = state_dir.join("state.json");
+        let mut set = WorkspaceSet::default();
+        let workspace = set.add_remote("/srv/app").unwrap();
+        assert!(set.set_session_order(
+            &workspace.id,
+            ["p3", "p1", "p3", "", "p2"].into_iter().map(str::to_string),
+        ));
+        set.save(&path).unwrap();
+
+        let loaded = WorkspaceSet::load(&path).unwrap();
+        assert_eq!(
+            loaded.get(&workspace.id).unwrap().session_order(),
+            ["p3", "p1", "p2"]
+        );
+        assert!(!loaded.get(&workspace.id).unwrap().show_terminals);
+        let _ = fs::remove_dir_all(state_dir);
+    }
+
+    #[test]
+    fn save_merging_persists_order_without_dropping_another_windows_workspace() {
+        let state_dir = temp_dir("merge-order");
+        let path = state_dir.join("state.json");
+        let mut window_a = WorkspaceSet::default();
+        let a = window_a.add_remote("/srv/a").unwrap().id;
+        let b = window_a.add_remote("/srv/b").unwrap().id;
+        window_a.save(&path).unwrap();
+
+        let mut window_b = WorkspaceSet::load(&path).unwrap();
+        let baseline_b = window_b.clone();
+        let baseline_a = window_a.clone();
+
+        let c = window_a.add_remote("/srv/c").unwrap().id;
+        window_a.save_merging(&path, &baseline_a).unwrap();
+        assert!(window_b.move_workspace(&b, &a, false));
+        window_b.save_merging(&path, &baseline_b).unwrap();
+
+        let merged = WorkspaceSet::load(&path).unwrap();
+        assert_eq!(
+            merged
+                .workspaces()
+                .iter()
+                .map(|workspace| workspace.id.as_str())
+                .collect::<Vec<_>>(),
+            [b.as_str(), a.as_str(), c.as_str()]
+        );
         let _ = fs::remove_dir_all(state_dir);
     }
 

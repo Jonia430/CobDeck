@@ -737,7 +737,22 @@ struct PendingTerminalClose {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TerminalCloseTarget {
     Tab(String),
+    Tabs {
+        tab_ids: Vec<String>,
+        /// The right-clicked tab is brought back into focus after a scope
+        /// close; `None` for Close all.
+        activate_after: Option<String>,
+    },
     Pane(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabCloseScope {
+    This,
+    Others,
+    Right,
+    Left,
+    All,
 }
 
 /// The state of the editor's find/replace bar.
@@ -1678,6 +1693,133 @@ struct PaneDrag {
     label: SharedString,
 }
 
+/// Payload for reordering the terminal tab strip. The stable id survives
+/// concurrent closes while the drag is in flight; the label only paints the
+/// translucent tab under the pointer.
+#[derive(Clone, Debug)]
+struct TabDrag {
+    tab_id: String,
+    label: SharedString,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TabDropTarget {
+    tab_id: String,
+    after_target: bool,
+}
+
+struct TabDragGhost {
+    label: SharedString,
+    theme: Arc<theme::ThemeSnapshot>,
+}
+
+impl Render for TabDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .h(px(TOP_BAR_HEIGHT))
+            .flex()
+            .items_center()
+            .rounded_sm()
+            .border_1()
+            .border_color(rgba(self.theme.accent_border))
+            .bg(rgba(self.theme.panel_alt))
+            .opacity(0.82)
+            .text_sm()
+            .text_color(rgba(self.theme.text))
+            .child(self.label.clone())
+    }
+}
+
+/// A host, workspace or session row dragged inside the sidebar. One payload
+/// type lets every row clear the same insertion preview, while the variants
+/// keep drops strictly within their own list.
+#[derive(Clone, Debug)]
+enum SidebarDragItem {
+    Host {
+        id: String,
+        label: SharedString,
+    },
+    Workspace {
+        host: Option<String>,
+        id: String,
+        label: SharedString,
+    },
+    Session {
+        workspace_id: String,
+        pane_id: String,
+        label: SharedString,
+    },
+}
+
+impl SidebarDragItem {
+    fn label(&self) -> &SharedString {
+        match self {
+            Self::Host { label, .. }
+            | Self::Workspace { label, .. }
+            | Self::Session { label, .. } => label,
+        }
+    }
+}
+
+/// When a release arrives before the insertion preview can update, dropping on
+/// a later item inserts after it and dropping on an earlier item inserts
+/// before it. Sessions use this vertically; terminal tabs use it horizontally.
+fn drag_prefers_after(source: Option<usize>, target: Option<usize>) -> bool {
+    source
+        .zip(target)
+        .is_some_and(|(source, target)| source < target)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SidebarDropTarget {
+    Host {
+        id: String,
+        after_target: bool,
+    },
+    Workspace {
+        host: Option<String>,
+        id: String,
+        after_target: bool,
+    },
+    Session {
+        workspace_id: String,
+        pane_id: String,
+        after_target: bool,
+    },
+}
+
+/// A compact stand-in that follows the pointer while a sidebar row is moved.
+struct SidebarDragGhost {
+    label: SharedString,
+    theme: Arc<theme::ThemeSnapshot>,
+}
+
+impl Render for SidebarDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(210.0))
+            .h(px(26.0))
+            .px_2()
+            .flex()
+            .items_center()
+            .rounded_md()
+            .border_1()
+            .border_color(rgba(self.theme.accent_border))
+            .bg(rgba(self.theme.panel_alt))
+            .opacity(0.76)
+            .text_xs()
+            .text_color(rgba(self.theme.text))
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .truncate()
+                    .child(self.label.clone()),
+            )
+    }
+}
+
 /// Translucent stand-in that follows the cursor while a pane is dragged. The
 /// original pane stays where it is: only the release swaps the two panes.
 struct PaneDragGhost {
@@ -1912,6 +2054,7 @@ fn collect_sidebar_sessions(
     layout: &Layout,
     panes: Option<&HashMap<String, PaneRuntime>>,
     stored: Option<&StoredSpace>,
+    session_order: &[String],
     active_workspace: bool,
     show_terminals: bool,
 ) -> Vec<SidebarSession> {
@@ -1966,7 +2109,20 @@ fn collect_sidebar_sessions(
             });
         }
     }
+    sort_sidebar_sessions(&mut sessions, session_order);
     sessions
+}
+
+fn sort_sidebar_sessions(sessions: &mut [SidebarSession], session_order: &[String]) {
+    if session_order.is_empty() {
+        return;
+    }
+    sessions.sort_by_key(|session| {
+        session_order
+            .iter()
+            .position(|pane_id| pane_id == &session.pane_id)
+            .unwrap_or(usize::MAX)
+    });
 }
 
 pub struct CobDeckApp {
@@ -1979,6 +2135,12 @@ pub struct CobDeckApp {
     /// release swaps the two panes and the pane paints the "release to swap"
     /// hint while this names it. `None` means "no valid target".
     pane_drag_target: Option<String>,
+    /// Terminal tab under a dragged tab and whether the insertion line is on
+    /// its right half.
+    tab_drag_target: Option<TabDropTarget>,
+    /// Row under a dragged host, workspace or session and whether the
+    /// horizontal insertion line sits below it.
+    sidebar_drop_target: Option<SidebarDropTarget>,
     next_id: u64,
     ssh: SshForm,
     show_ssh: bool,
@@ -2467,12 +2629,7 @@ impl CobDeckApp {
         port: u16,
         hosts: Vec<HostRef>,
     ) -> Self {
-        let active = HostIdentity::new(&user, &host, port);
-        let hosts = hosts
-            .into_iter()
-            .map(|host| host.identity())
-            .filter(|identity| *identity != active)
-            .collect();
+        let hosts = hosts.into_iter().map(|host| host.identity()).collect();
         Self::build(
             window,
             cx,
@@ -2527,6 +2684,24 @@ impl CobDeckApp {
             Some((&self.layout, &self.panes)),
             &self.spaces,
             &self.stored_layouts,
+        )
+    }
+
+    /// Session rows for the active workspace, in the user's saved sidebar
+    /// order. Unknown pane ids keep their layout order after listed rows.
+    fn active_workspace_sessions(&self) -> Vec<SidebarSession> {
+        let Some(workspace) = self.workspaces.active() else {
+            return Vec::new();
+        };
+        collect_sidebar_sessions(
+            &self.theme,
+            &workspace.id,
+            &self.layout,
+            Some(&self.panes),
+            None,
+            workspace.session_order(),
+            true,
+            workspace.show_terminals,
         )
     }
 
@@ -2713,11 +2888,26 @@ impl CobDeckApp {
         } else {
             HostConnection::Disconnected
         };
+        let mut host_order = Vec::new();
+        for identity in &startup_hosts {
+            let id = identity.id();
+            if !host_order.contains(&id) {
+                host_order.push(id);
+            }
+        }
+        if let Some(identity) = &active_identity {
+            let id = identity.id();
+            if !host_order.contains(&id) {
+                host_order.insert(0, id);
+            }
+        }
         let mut app = Self {
             layout: Layout::new(),
             panes: HashMap::new(),
             pending_panes: HashSet::new(),
             pane_drag_target: None,
+            tab_drag_target: None,
+            sidebar_drop_target: None,
             next_id: 0,
             ssh,
             show_ssh: false,
@@ -2730,7 +2920,7 @@ impl CobDeckApp {
             active_connection,
             active_connection_error: None,
             hosts: HashMap::new(),
-            host_order: Vec::new(),
+            host_order,
             collapsed_hosts: HashSet::new(),
             pending_host_action: None,
             pending_host_request: None,
@@ -2960,11 +3150,6 @@ impl CobDeckApp {
             last_window_size_check: Instant::now() - Duration::from_secs(1),
             last_window_active: true,
         };
-        // The active host is part of the display order even though its state
-        // lives in the flat fields, so a host switch does not move rows.
-        if let Some(identity) = &app.active_host {
-            app.host_order.push(identity.id());
-        }
         let font_search = app.font_search.clone();
         cx.observe(&font_search, |this, field, cx| {
             let query = field.read(cx).value().to_string();
@@ -5072,6 +5257,38 @@ mod tests {
         assert!(!sidebar_session_visible(false, false));
         assert!(sidebar_session_visible(true, false));
         assert!(sidebar_session_visible(true, true));
+    }
+
+    #[test]
+    fn saved_session_order_comes_first_and_unknown_rows_keep_layout_order() {
+        let session = |pane_id: &str| SidebarSession {
+            workspace_id: "ws".into(),
+            tab_id: format!("tab-{pane_id}"),
+            pane_id: pane_id.into(),
+            title: pane_id.into(),
+            tab_index: 1,
+            status: SessionStatus::Idle,
+            finished_unread: false,
+            active: false,
+            agent_tag: None,
+        };
+        let mut sessions = vec![session("p4"), session("p2"), session("p1"), session("p3")];
+        sort_sidebar_sessions(&mut sessions, &["p3".into(), "p1".into()]);
+        assert_eq!(
+            sessions
+                .iter()
+                .map(|session| session.pane_id.as_str())
+                .collect::<Vec<_>>(),
+            ["p3", "p1", "p4", "p2"]
+        );
+    }
+
+    #[test]
+    fn area_drop_uses_drag_direction_when_the_preview_has_not_landed() {
+        assert!(drag_prefers_after(Some(0), Some(2)));
+        assert!(!drag_prefers_after(Some(2), Some(0)));
+        assert!(!drag_prefers_after(Some(1), Some(1)));
+        assert!(!drag_prefers_after(None, Some(0)));
     }
 
     #[test]

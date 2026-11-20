@@ -1281,10 +1281,11 @@ impl CobDeckApp {
         let Some(name) = path.rsplit('/').next().filter(|name| !name.is_empty()) else {
             return;
         };
+        let selection_end = inline_rename_selection_end(name, self.remote_is_dir(&path));
         let input = cx.new(|cx| {
             TextField::new(name, "", false, cx)
                 .compact()
-                .select_all_on_type()
+                .select_range_on_type(0..selection_end)
         });
         input.read(cx).focus(window);
         self.inline_file_generation = self.inline_file_generation.wrapping_add(1);
@@ -2351,7 +2352,10 @@ impl CobDeckApp {
             Some(input) => self.inline_edit_cell(input),
             None => div()
                 .flex_1()
+                .min_w(px(0.0))
                 .overflow_hidden()
+                .line_clamp(1)
+                .text_ellipsis()
                 .text_sm()
                 .text_color(rgba(self.theme.text_secondary))
                 .child(name)
@@ -2981,6 +2985,15 @@ impl CobDeckApp {
     }
 }
 
+/// VS Code selects a file's stem for inline rename, leaving its extension
+/// available as context. Directories and dotfiles are selected in full.
+fn inline_rename_selection_end(name: &str, is_dir: bool) -> usize {
+    if is_dir {
+        return name.len();
+    }
+    name.rfind('.').filter(|dot| *dot > 0).unwrap_or(name.len())
+}
+
 /// Absolute (or workspace-relative) text for the FILES selection, one path per
 /// line. A remote root is POSIX, so it is joined with `/`; a local root is a
 /// platform path and joins with [`Path::join`].
@@ -3158,6 +3171,17 @@ mod tests {
     fn a_short_path_is_shown_unchanged() {
         assert_eq!(elide_path("/home/dev/project", 40), "/home/dev/project");
         assert_eq!(elide_path(r"C:\work\cob-deck", 40), r"C:\work\cob-deck");
+    }
+
+    #[test]
+    fn inline_rename_selects_the_stem_but_not_the_extension() {
+        assert_eq!(
+            inline_rename_selection_end("abcdefghijklmn.json", false),
+            14
+        );
+        assert_eq!(inline_rename_selection_end(".gitignore", false), 10);
+        assert_eq!(inline_rename_selection_end("README", false), 6);
+        assert_eq!(inline_rename_selection_end("folder.name", true), 11);
     }
 
     #[test]

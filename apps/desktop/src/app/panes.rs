@@ -549,19 +549,96 @@ impl CobDeckApp {
         self.perform_close_tab(tab_id, cx);
     }
 
+    pub(super) fn close_tab_scope(
+        &mut self,
+        tab_id: &str,
+        scope: TabCloseScope,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target_index) = self.layout.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        if scope == TabCloseScope::This {
+            self.close_tab(tab_id, cx);
+            return;
+        }
+
+        let tab_ids: Vec<String> =
+            terminal_close_indexes(self.layout.tabs.len(), target_index, scope)
+                .into_iter()
+                .filter_map(|index| self.layout.tabs.get(index).map(|tab| tab.id.clone()))
+                .collect();
+        let activate_after = (scope != TabCloseScope::All).then(|| tab_id.to_string());
+        self.close_tabs(&tab_ids, activate_after.as_deref(), cx);
+    }
+
+    fn close_tabs(
+        &mut self,
+        tab_ids: &[String],
+        activate_after: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut seen = HashSet::new();
+        let tab_ids: Vec<String> = tab_ids
+            .iter()
+            .filter(|tab_id| self.layout.tab(tab_id).is_some())
+            .filter(|tab_id| seen.insert((*tab_id).clone()))
+            .cloned()
+            .collect();
+        if tab_ids.is_empty() {
+            return;
+        }
+
+        let leaves: Vec<String> = tab_ids
+            .iter()
+            .filter_map(|tab_id| self.layout.tab(tab_id))
+            .flat_map(|tab| tab.leaves().into_iter().map(str::to_string))
+            .collect();
+        let target = TerminalCloseTarget::Tabs {
+            tab_ids: tab_ids.clone(),
+            activate_after: activate_after.map(str::to_string),
+        };
+        let title = if tab_ids.len() == 1 {
+            self.layout
+                .tab(&tab_ids[0])
+                .map(|tab| tab.title.clone())
+                .unwrap_or_default()
+        } else {
+            self.tr("selected tabs", "选中的标签").to_string()
+        };
+        if self.request_terminal_close(target, title, &leaves, cx) {
+            return;
+        }
+        self.perform_close_tabs(&tab_ids, activate_after, cx);
+    }
+
     fn perform_close_tab(&mut self, tab_id: &str, cx: &mut Context<Self>) {
-        let leaves: Vec<String> = self
-            .layout
-            .tab(tab_id)
-            .map(|tab| tab.leaves().into_iter().map(str::to_string).collect())
-            .unwrap_or_default();
+        self.perform_close_tabs(&[tab_id.to_string()], None, cx);
+    }
+
+    fn perform_close_tabs(
+        &mut self,
+        tab_ids: &[String],
+        activate_after: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let leaves: Vec<String> = tab_ids
+            .iter()
+            .filter_map(|tab_id| self.layout.tab(tab_id))
+            .flat_map(|tab| tab.leaves().into_iter().map(str::to_string))
+            .collect();
         for pane_id in leaves {
             self.pending_panes.remove(&pane_id);
             if let Some(pane) = self.panes.remove(&pane_id) {
                 pane.session.kill();
             }
         }
-        self.layout.remove_tab(tab_id);
+        for tab_id in tab_ids {
+            self.layout.remove_tab(tab_id);
+        }
+        if let Some(tab_id) = activate_after {
+            self.layout.activate_tab(tab_id);
+        }
         self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
         self.persist_layouts(cx);
         cx.notify();
@@ -646,6 +723,10 @@ impl CobDeckApp {
         };
         match pending.target {
             TerminalCloseTarget::Tab(tab_id) => self.perform_close_tab(&tab_id, cx),
+            TerminalCloseTarget::Tabs {
+                tab_ids,
+                activate_after,
+            } => self.perform_close_tabs(&tab_ids, activate_after.as_deref(), cx),
             TerminalCloseTarget::Pane(pane_id) => self.perform_close_pane(&pane_id, cx),
         }
     }
@@ -660,6 +741,14 @@ impl CobDeckApp {
             }
             (TerminalCloseTarget::Tab(_), Language::Zh) => {
                 format!("要关闭标签页“{}”吗？", pending.title)
+            }
+            (TerminalCloseTarget::Tabs { tab_ids, .. }, Language::En) => format!(
+                "Close {} tab{}?",
+                tab_ids.len(),
+                if tab_ids.len() == 1 { "" } else { "s" }
+            ),
+            (TerminalCloseTarget::Tabs { tab_ids, .. }, Language::Zh) => {
+                format!("要关闭 {} 个标签页吗？", tab_ids.len())
             }
             (TerminalCloseTarget::Pane(_), Language::En) => {
                 format!("Close this pane in \"{}\"?", pending.title)
@@ -924,6 +1013,70 @@ impl CobDeckApp {
         }
     }
 
+    pub(super) fn set_tab_drag_target(
+        &mut self,
+        target: Option<TabDropTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tab_drag_target != target {
+            self.tab_drag_target = target;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn clear_tab_drag_target_for(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if self
+            .tab_drag_target
+            .as_ref()
+            .is_some_and(|target| target.tab_id == tab_id)
+        {
+            self.set_tab_drag_target(None, cx);
+        }
+    }
+
+    /// Apply the insertion preview recorded by the target tab. The tab order
+    /// is the only state that changes: panes, sessions and the active tab id
+    /// stay attached to their tabs.
+    pub(super) fn drop_tab_drag(
+        &mut self,
+        drag: &TabDrag,
+        target_tab_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .tab_drag_target
+            .take()
+            .filter(|target| target.tab_id == target_tab_id)
+            .or_else(|| {
+                let source = self
+                    .layout
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.id == drag.tab_id)?;
+                let target = self
+                    .layout
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.id == target_tab_id)?;
+                Some(TabDropTarget {
+                    tab_id: target_tab_id.to_string(),
+                    after_target: drag_prefers_after(Some(source), Some(target)),
+                })
+            });
+        let Some(target) = target else {
+            return;
+        };
+        if target.tab_id == target_tab_id
+            && target.tab_id != drag.tab_id
+            && self
+                .layout
+                .move_tab(&drag.tab_id, &target.tab_id, target.after_target)
+        {
+            self.persist_layouts(cx);
+        }
+        cx.notify();
+    }
+
     /// Whether a dragged pane header is currently over `this_pane`, which is
     /// what makes that pane the swap target. Only panes of the same tab
     /// qualify, and a pane is never its own target.
@@ -1040,9 +1193,47 @@ impl CobDeckApp {
     }
 }
 
+fn terminal_close_indexes(
+    tab_count: usize,
+    target_index: usize,
+    scope: TabCloseScope,
+) -> Vec<usize> {
+    if target_index >= tab_count {
+        return Vec::new();
+    }
+    match scope {
+        TabCloseScope::This => vec![target_index],
+        TabCloseScope::Others => (0..tab_count)
+            .filter(|index| *index != target_index)
+            .collect(),
+        TabCloseScope::Right => (target_index + 1..tab_count).collect(),
+        TabCloseScope::Left => (0..target_index).collect(),
+        TabCloseScope::All => (0..tab_count).collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_close_scopes_are_relative_to_the_clicked_tab() {
+        assert_eq!(terminal_close_indexes(4, 1, TabCloseScope::This), vec![1]);
+        assert_eq!(
+            terminal_close_indexes(4, 1, TabCloseScope::Others),
+            vec![0, 2, 3]
+        );
+        assert_eq!(
+            terminal_close_indexes(4, 1, TabCloseScope::Right),
+            vec![2, 3]
+        );
+        assert_eq!(terminal_close_indexes(4, 1, TabCloseScope::Left), vec![0]);
+        assert_eq!(
+            terminal_close_indexes(4, 1, TabCloseScope::All),
+            vec![0, 1, 2, 3]
+        );
+        assert!(terminal_close_indexes(4, 4, TabCloseScope::All).is_empty());
+    }
 
     /// A table row: the flag to set, and the surface that must then own keys.
     type SurfaceCase = (fn(&mut ModalSurfaces), KeyboardOwner);

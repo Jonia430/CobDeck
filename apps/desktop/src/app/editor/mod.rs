@@ -1391,10 +1391,12 @@ impl CobDeckApp {
     }
 
     pub(super) fn inline_edit_cell(&self, input: Entity<TextField>) -> AnyElement {
+        // Start at the file name and fill the rest of the row, matching VS
+        // Code's inline tree editor.
         div()
             .flex_1()
             .min_w(px(0.0))
-            .child(input)
+            .child(div().w_full().min_w(px(0.0)).child(input))
             .into_any_element()
     }
 

@@ -505,6 +505,32 @@ impl Layout {
         }
     }
 
+    /// Move a tab immediately before or after another tab.
+    ///
+    /// The active tab is stored by id, so reordering never changes which
+    /// session is selected. Returns `false` for unknown tabs, a self-drop, or
+    /// a drop that would leave the order unchanged.
+    pub fn move_tab(&mut self, tab_id: &str, target_tab_id: &str, after_target: bool) -> bool {
+        let Some(source_index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return false;
+        };
+        let Some(target_index) = self.tabs.iter().position(|tab| tab.id == target_tab_id) else {
+            return false;
+        };
+        if source_index == target_index {
+            return false;
+        }
+
+        let mut insertion_index = target_index + usize::from(after_target);
+        if source_index < insertion_index {
+            insertion_index -= 1;
+        }
+        let unchanged = insertion_index == source_index;
+        let tab = self.tabs.remove(source_index);
+        self.tabs.insert(insertion_index.min(self.tabs.len()), tab);
+        !unchanged
+    }
+
     pub fn rename_tab(&mut self, tab_id: &str, title: impl Into<String>) -> bool {
         let title = title.into();
         let title = title.trim();
@@ -867,6 +893,39 @@ mod tests {
         let removed = layout.remove_tab("t2").unwrap();
         assert_eq!(removed.id, "t2");
         assert_eq!(layout.active_tab.as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn tabs_move_before_or_after_the_drop_target() {
+        let mut layout = layout_with_tab();
+        layout.add_tab(TabLayout::new("t2", "build", "p3"));
+        layout.add_tab(TabLayout::new("t3", "test", "p4"));
+        layout.add_tab(TabLayout::new("t4", "deploy", "p5"));
+        layout.activate_tab("t3");
+
+        assert!(layout.move_tab("t1", "t3", false));
+        assert_eq!(
+            layout
+                .tabs
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            ["t2", "t1", "t3", "t4"]
+        );
+        assert_eq!(layout.active_tab.as_deref(), Some("t3"));
+
+        assert!(layout.move_tab("t3", "t4", true));
+        assert_eq!(
+            layout
+                .tabs
+                .iter()
+                .map(|tab| tab.id.as_str())
+                .collect::<Vec<_>>(),
+            ["t2", "t1", "t4", "t3"]
+        );
+        assert!(!layout.move_tab("t4", "t3", false));
+        assert!(!layout.move_tab("missing", "t2", false));
+        assert_eq!(layout.active_tab.as_deref(), Some("t3"));
     }
 
     #[test]

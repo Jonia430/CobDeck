@@ -360,7 +360,10 @@ impl CobDeckApp {
         .child(
             div()
                 .flex_1()
+                .min_w(px(0.0))
                 .overflow_hidden()
+                .line_clamp(1)
+                .text_ellipsis()
                 .text_xs()
                 .text_color(rgba(self.theme.text))
                 .child(display),
@@ -570,7 +573,10 @@ impl CobDeckApp {
         .child(
             div()
                 .flex_1()
+                .min_w(px(0.0))
                 .overflow_hidden()
+                .line_clamp(1)
+                .text_ellipsis()
                 .text_xs()
                 .text_color(rgba(self.theme.text_secondary))
                 .child(display),
