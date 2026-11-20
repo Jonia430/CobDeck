@@ -1294,6 +1294,7 @@ impl CobDeckApp {
             }
             borrowed.working_text = text.clone();
             borrowed.diff.update_working_text(&text);
+            borrowed.max_columns = diff_max_columns(&borrowed.diff);
             borrowed.expanded_gaps.clear();
             borrowed.rows_revision = borrowed.rows_revision.wrapping_add(1);
             borrowed.current_hunk = if borrowed.diff.hunks.is_empty() {
@@ -1668,6 +1669,18 @@ impl CobDeckApp {
             }
         };
         let row_count = rows.len();
+        let overview_scrollbar = self.render_editor_scrollbar(
+            EditorScrollbarTarget::Diff,
+            EditorScrollbarAxis::Vertical,
+            self.diff_overview_marks(&rows, diff),
+            cx,
+        );
+        let horizontal_scrollbar = self.render_editor_scrollbar(
+            EditorScrollbarTarget::Diff,
+            EditorScrollbarAxis::Horizontal,
+            Vec::new(),
+            cx,
+        );
         let view_for_rows = view.clone();
         let processor = cx.processor(move |this, range: Range<usize>, _window, cx| {
             let mut items = Vec::with_capacity(range.len());
@@ -1753,8 +1766,9 @@ impl CobDeckApp {
                             else {
                                 return;
                             };
+                            let max_h_scroll = this.diff_h_scroll_limit().unwrap_or(f32::MAX);
                             let mut view = view.borrow_mut();
-                            let next = (view.h_scroll - delta).max(0.0);
+                            let next = (view.h_scroll - delta).clamp(0.0, max_h_scroll);
                             if next != view.h_scroll {
                                 view.h_scroll = next;
                                 cx.notify();
@@ -1764,9 +1778,16 @@ impl CobDeckApp {
                     ))
                     .font(crate::fonts::code_font(self.terminal_font.clone()))
                     .child(
-                        uniform_list("diff-rows", row_count, processor)
+                        div()
+                            .relative()
                             .size_full()
-                            .track_scroll(self.diff_scroll.clone()),
+                            .child(
+                                uniform_list("diff-rows", row_count, processor)
+                                    .size_full()
+                                    .track_scroll(self.diff_scroll.clone()),
+                            )
+                            .child(overview_scrollbar)
+                            .child(horizontal_scrollbar),
                     ),
             )
             .into_any_element()

@@ -12,6 +12,7 @@ mod diff;
 mod find;
 mod image;
 mod nav;
+mod scrollbar;
 
 /// Upper bound on rendered lines for the plain-text editor. The viewport only
 /// builds the visible slice, but the index is rebuilt from the whole buffer
@@ -2116,6 +2117,18 @@ impl CobDeckApp {
             let total_lines = line_count + hidden_lines;
             let min_row_width =
                 EDITOR_GUTTER * self.ui_scale() + lines.max_columns as f32 * self.editor_char_width;
+            let overview_scrollbar = self.render_editor_scrollbar(
+                EditorScrollbarTarget::Editor,
+                EditorScrollbarAxis::Vertical,
+                self.editor_overview_marks(file),
+                cx,
+            );
+            let horizontal_scrollbar = self.render_editor_scrollbar(
+                EditorScrollbarTarget::Editor,
+                EditorScrollbarAxis::Horizontal,
+                Vec::new(),
+                cx,
+            );
             let processor = cx.processor(move |this, range: Range<usize>, _window, _cx| {
                 let mut items = Vec::with_capacity(range.len());
                 let Some(file) = this.active_file() else {
@@ -2174,15 +2187,22 @@ impl CobDeckApp {
                     )
                 })
                 .child(
-                    uniform_list("editor-lines", line_count, processor)
+                    div()
+                        .relative()
                         .flex_1()
                         .w_full()
                         .min_h(px(0.0))
-                        .p_2()
-                        .with_horizontal_sizing_behavior(
-                            ListHorizontalSizingBehavior::Unconstrained,
+                        .child(
+                            uniform_list("editor-lines", line_count, processor)
+                                .size_full()
+                                .p_2()
+                                .with_horizontal_sizing_behavior(
+                                    ListHorizontalSizingBehavior::Unconstrained,
+                                )
+                                .track_scroll(self.editor_lines_scroll.clone()),
                         )
-                        .track_scroll(self.editor_lines_scroll.clone()),
+                        .child(overview_scrollbar)
+                        .child(horizontal_scrollbar),
                 )
                 .into_any_element()
         };

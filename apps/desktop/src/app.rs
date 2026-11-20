@@ -2138,6 +2138,9 @@ pub struct CobDeckApp {
     diff_revert_undo: Option<DiffRevertUndo>,
     /// Scroll state of the virtualized plain-text editor line list.
     editor_lines_scroll: UniformListScrollHandle,
+    /// Overview-scrollbar thumb grab. Shared by the plain editor and diff
+    /// lists because only the active tab can receive a drag.
+    editor_scrollbar_drag: Option<EditorScrollbarDrag>,
     /// Scroll state of the virtualized SEARCH result list.
     search_scroll: UniformListScrollHandle,
     /// Virtualized Markdown preview: one item per top-level block. GPUI's
@@ -2822,6 +2825,7 @@ impl CobDeckApp {
             diff_scroll,
             diff_revert_undo: None,
             editor_lines_scroll,
+            editor_scrollbar_drag: None,
             search_scroll,
             preview_list,
             preview_list_len: std::cell::Cell::new(0),

@@ -30,6 +30,9 @@ pub(super) struct DiffView {
     /// Horizontal offset in pixels shared by both halves, so a long line can
     /// be read without widening the window.
     pub(super) h_scroll: f32,
+    /// Longest source line in characters. The side-by-side renderer applies
+    /// one shared horizontal offset, so this is the extent for its scrollbar.
+    pub(super) max_columns: usize,
 }
 
 /// Flattened rows of the diff being painted, keyed by the view and its
@@ -86,6 +89,28 @@ pub(super) enum QuickDiffKind {
 pub(super) struct QuickDiffMark {
     pub(super) line: usize,
     pub(super) kind: QuickDiffKind,
+}
+
+/// Which virtualized editor list owns the active overview-scrollbar drag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EditorScrollbarTarget {
+    Editor,
+    Diff,
+}
+
+/// Axis of the active overview-scrollbar drag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EditorScrollbarAxis {
+    Vertical,
+    Horizontal,
+}
+
+/// Pointer offset inside the scrollbar thumb while it is being dragged.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EditorScrollbarDrag {
+    pub(super) target: EditorScrollbarTarget,
+    pub(super) axis: EditorScrollbarAxis,
+    pub(super) grab: f32,
 }
 
 /// The index copy of a file, kept for the editor's quick-diff gutter.
@@ -191,6 +216,15 @@ static NEXT_OPEN_FILE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 
 pub(super) fn next_open_file_id() -> u64 {
     NEXT_OPEN_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn diff_max_columns(diff: &FileDiff) -> usize {
+    diff.old_lines
+        .iter()
+        .chain(&diff.new_lines)
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0)
 }
 
 /// Display label for an editor tab. Diff tabs carry a generated path prefix,
@@ -376,6 +410,7 @@ impl OpenFile {
         repo_root: PathBuf,
         working: Option<DiffWorkingFile>,
     ) -> Self {
+        let max_columns = diff_max_columns(&diff);
         let path = if diff.staged {
             format!("diff (staged): {}", diff.path)
         } else {
@@ -474,6 +509,7 @@ impl OpenFile {
                 busy: false,
                 working_text,
                 h_scroll: 0.0,
+                max_columns,
             }))),
             save_path,
             saving: false,
