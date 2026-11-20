@@ -12,13 +12,19 @@ use super::*;
 use gpui::AnimationExt;
 
 impl CobDeckApp {
-    fn workspace_status_indicator(&self, tone: theme::Tone) -> AnyElement {
+    /// The round signal shared by the collapsed rail's workspace and session
+    /// rows; it matches the tab and session status dots.
+    fn status_dot(colour: u32) -> AnyElement {
         div()
-            .size(px(8.0))
+            .size(px(6.0))
             .flex_shrink_0()
-            .rounded(px(2.0))
-            .bg(rgba(self.theme.tone(tone)))
+            .rounded_full()
+            .bg(rgba(colour))
             .into_any_element()
+    }
+
+    fn workspace_status_indicator(&self, tone: theme::Tone) -> AnyElement {
+        Self::status_dot(self.theme.tone(tone))
     }
 
     fn session_status_indicator(&self, status: SessionStatus, pane_id: &str) -> AnyElement {
@@ -555,12 +561,7 @@ impl CobDeckApp {
                         .child(if enabled {
                             self.workspace_status_indicator(summary.tone)
                         } else {
-                            div()
-                                .size(px(8.0))
-                                .flex_shrink_0()
-                                .rounded(px(2.0))
-                                .bg(rgba(dot_colour))
-                                .into_any_element()
+                            Self::status_dot(dot_colour)
                         })
                         .into_any_element(),
                     );
