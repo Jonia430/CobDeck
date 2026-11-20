@@ -166,16 +166,69 @@ Agent TUI（Claude Code 的 Ink）在收到 `SIGWINCH` 后按**当前 PTY 宽度
 - 回归测试：上述过渡期间 PTY 只收到最终稳定尺寸；`cob-term` 的 reflow/flood 用例
   保持绿色。
 - 验收：pane 任意尺寸变化后，Agent 新输出按当前宽度排版；历史不再出现 10–20 列碎片。
+- **2026-11-20 已完成一项**：退化测量（0 或不足一个 cell，含最小化 / 隐藏 / 未布局
+  首帧）在视图层直接丢弃（`ui::terminal::pane_is_measurable`），不再进入 reflow，也
+  不会同步给 PTY/SSH；其余过渡审计仍待做。
 
 ### 代码位置
 
-- `apps/desktop/src/ui/terminal.rs:47-58`：`grid_size`，空尺寸返回 `(2,1)`。
-- `apps/desktop/src/ui/terminal_view.rs:453-481`：`apply_bounds` 每次测量都发
-  `session.resize`。
-- `crates/cob-session/src/actor.rs:926`、`:1356-1375`：`PTY_MIN_COLS = 20`，PTY 在
-  150ms 稳定后同步。
-- `apps/desktop/src/app/panes.rs:316-317`：本地会话初始 100×28。
+- `apps/desktop/src/ui/terminal.rs`：`grid_size`（空尺寸返回 `(2,1)`）与
+  `pane_is_measurable`（拒绝退化测量）。
+- `apps/desktop/src/ui/terminal_view.rs`：`apply_bounds` 每次测量都发 `session.resize`，
+  先经过 `pane_is_measurable`。
+- `crates/cob-session/src/actor.rs`：`PTY_MIN_COLS = 20`，PTY 在 150ms 稳定后同步；
+  agent pane 的宽度变化写 info 日志。
+- `apps/desktop/src/app/panes.rs`：本地会话初始 100×28。
 - 安装版 `cobdeck.exe` 若早于 2026-11-17 的 grid hold，复现概率更高。
+
+## 已知上游行为：Claude Code 在宽度变化后重复输出（2026-11-20）
+
+### 现象
+
+宽 pane 里运行 `claude`，拖动窗口或分割线改变列数后，同一段回复在 scrollback 里出现
+两份，两份的折行宽度不同（例如一份按 50 列、一份按 80 列），中间还可能夹着别的段落被
+漏擦的残行。
+
+### 先排除 CobDeck 自身
+
+- SSH 的 `ChannelMsg::Data` / `ExtendedData` 各转发一次（`crates/cob-ssh/src/lib.rs` 的
+  `run_channel`），actor 的唯一入口是 `absorb` → `Terminal::feed`，UI 只画 `Frame`；
+  不存在第二条字节通路，也没有快照重放；
+- 示例里两份内容的折行宽度不同，说明是程序在**两个宽度上各打印了一次**；同一个网格
+  不会把一段文字按两种宽度各排一遍；
+- `cob-term` 的 flood/resize 测试（本文件“测试证据”一节）断言每个 token 恰好出现一次。
+
+### 根因
+
+Claude Code 的 classic（内联）渲染器收到 `SIGWINCH` 后，按自己记录的光标坐标清屏，并从
+`nativeHistory` 重放整段对话。终端在 resize 时已经按新宽度 reflow 了 scrollback，清屏
+坐标与实际内容错位，重放内容被**追加**而不是替换，于是 scrollback 里留下两份。宽度变化
+改变已输出内容占用的行数，所以主要是宽度触发的。Windows Terminal / xterm.js 同样复现，
+与 CobDeck 的实现无关。
+
+上游 issue：[#84247](https://github.com/anthropics/claude-code/issues/84247)（重复已输出
+行）、[#98411](https://github.com/anthropics/claude-code/issues/98411)（Windows Terminal
+的根因分析：`handleResize()` 从 `nativeHistory` 0 重放，擦除序列坐标已失效）、
+[#46834](https://github.com/anthropics/claude-code/issues/46834)（每次 relayout 多一份）。
+
+### 规避
+
+- 在 Claude Code 里执行 `/tui fullscreen`：fullscreen 渲染器跑在 alternate screen 上，
+  没有 scrollback，resize 后整屏按当前宽度重绘，不会重放 transcript；`/tui default`
+  切回；也可以用 `CLAUDE_CODE_NO_FLICKER=1 claude` 启动。官方说明：
+  <https://code.claude.com/docs/en/fullscreen>。
+- 会话期间尽量不改 pane 列数。CobDeck 已把 PTY 增量合并为“稳定后一次”（见上文 Split
+  hold 一节），但用户主动改宽仍会触发一次重放。
+- “锁定 PTY 宽度、pane 显示时软折行”只适用于纯文本输出：TUI 按 PTY 列数排版并做光标
+  相对定位，网格按更窄的 pane 软折行后，它的擦行/定位会永久错位（见“已评估并否决：
+  固定 PTY 宽度”）。
+
+### CobDeck 侧已做的加固
+
+- 视图层用 `pane_is_measurable` 拒绝 0/退化测量（最小化、隐藏、未布局首帧），不再把
+  网格 reflow 到 `grid_size` 的 2×1 兜底，也不会把退化尺寸同步给 PTY/SSH；
+- agent pane 的 PTY 宽度变化会写一行 `info` 日志（带 agent 名），便于把一份重复输出
+  报告与触发它的那次 resize 对上。
 
 ## 测试证据
 

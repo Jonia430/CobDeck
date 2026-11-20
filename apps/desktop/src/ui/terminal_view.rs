@@ -31,7 +31,9 @@ const SEARCH_MATCH_LIMIT: usize = 2000;
 /// Minimum spacing between scrollback rescans while output streams.
 const SEARCH_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-use crate::ui::terminal::{Selection, TerminalElement, TerminalPaintCache, grid_size, metrics};
+use crate::ui::terminal::{
+    Selection, TerminalElement, TerminalPaintCache, grid_size, metrics, pane_is_measurable,
+};
 use crate::ui::text_field::TextField;
 
 /// Something the app shell paints from a session changed. The terminal view
@@ -475,6 +477,18 @@ impl TerminalView {
         if self.last_cell_size != cell_size {
             self.last_cell_size = cell_size;
             self.session.set_cell_size(cell_size.0, cell_size.1);
+        }
+        // A minimized, hidden or not-yet-laid-out window measures zero bounds;
+        // `grid_size` would return its 2×1 floor, which reflows the scrollback
+        // into two columns and is then synced to the program. Keep the grid at
+        // its last real size until the pane is measured again.
+        if !pane_is_measurable(
+            bounds,
+            px(cell_width),
+            px(line_height),
+            px(self.style.padding),
+        ) {
+            return;
         }
         if self.last_size != (cols, rows) {
             self.last_size = (cols, rows);

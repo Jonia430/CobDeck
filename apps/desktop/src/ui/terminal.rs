@@ -57,6 +57,25 @@ pub fn grid_size(
     (cols, rows)
 }
 
+/// Whether a measured pane can hold at least one whole cell.
+///
+/// A window that is minimized, hidden or not laid out yet reports zero bounds,
+/// and [`grid_size`] still returns its 2×1 floor for it. Reflowing the whole
+/// grid into two columns is not reversible for text a program has already
+/// hard-wrapped, and the PTY sync that follows hands the program a degenerate
+/// size; an agent TUI answers that by re-laying-out its transcript at that
+/// width. The view skips such a measurement and keeps the previous grid until
+/// the pane is real.
+pub fn pane_is_measurable(
+    bounds: Bounds<Pixels>,
+    cell_width: Pixels,
+    line_height: Pixels,
+    padding: Pixels,
+) -> bool {
+    bounds.size.width - padding * 2.0 >= cell_width
+        && bounds.size.height - padding * 2.0 >= line_height
+}
+
 /// Paints an immutable [`Frame`]. It never touches the session: measuring the
 /// pane and issuing a resize belongs to `TerminalView`.
 pub struct TerminalElement {
@@ -712,6 +731,39 @@ mod tests {
         assert_eq!(grid_size(pane, px(8.0), px(16.0), px(0.0)), (100, 30));
         // A padding wider than the pane still leaves a usable 2×1 grid.
         assert_eq!(grid_size(pane, px(8.0), px(16.0), px(2_000.0)), (2, 1));
+    }
+
+    /// A minimized, hidden or not-yet-laid-out window measures zero (or a few
+    /// pixels); that must not reflow the grid to the 2×1 floor and must not be
+    /// synced to the program, because an agent TUI re-lays-out its transcript
+    /// when it receives that size.
+    #[test]
+    fn a_degenerate_pane_measurement_is_rejected() {
+        let cell = px(8.0);
+        let line = px(16.0);
+        let padding = px(6.0);
+
+        let empty = Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(0.0)));
+        assert!(!pane_is_measurable(empty, cell, line, padding));
+
+        // The inset is on both sides, so the smallest real pane is one cell
+        // plus two paddings.
+        let one_cell = Bounds::new(
+            point(px(0.0), px(0.0)),
+            size(cell + padding * 2.0, line + padding * 2.0),
+        );
+        assert!(pane_is_measurable(one_cell, cell, line, padding));
+
+        let one_pixel_short = Bounds::new(
+            point(px(0.0), px(0.0)),
+            size(cell + padding * 2.0 - px(1.0), line + padding * 2.0),
+        );
+        assert!(!pane_is_measurable(one_pixel_short, cell, line, padding));
+
+        // Padding wider than the pane (a mis-measured first frame) is rejected
+        // even though the bounds themselves are non-zero.
+        let wide_padding = Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(480.0)));
+        assert!(!pane_is_measurable(wide_padding, cell, line, px(2_000.0)));
     }
 
     #[test]
