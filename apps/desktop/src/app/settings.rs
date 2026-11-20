@@ -3,6 +3,7 @@
 //! Child module of `app`. Methods were moved out of `app.rs` mechanically and
 //! still take `CobDeckApp`; they share the state defined in the parent module.
 
+use super::pane_icons::{THEMES_FOLDER_ICON, svg_path_icon};
 use super::*;
 
 /// Idle-timeout presets offered by the Settings row, in seconds. `0` is
@@ -377,26 +378,29 @@ impl CobDeckApp {
         id: &'static str,
         kind: SettingsDropdown,
         width: f32,
-        content: AnyElement,
+        label: impl Into<SharedString>,
         options: Vec<AnyElement>,
         cx: &Context<Self>,
     ) -> AnyElement {
-        self.settings_select_with_header(id, kind, width, content, None, options, cx)
+        self.settings_select_with_header(id, kind, width, label, None, None, options, cx)
     }
 
-    /// A settings select with an optional control pinned above its scrolling
-    /// options. The font pickers use this for their live search field.
+    /// A settings select with an optional leading preview and a control pinned
+    /// above its scrolling options. Every trigger gets the same centred label
+    /// slot and right-aligned chevron here, so individual rows cannot drift.
     fn settings_select_with_header(
         &self,
         id: &'static str,
         kind: SettingsDropdown,
         width: f32,
-        content: AnyElement,
+        label: impl Into<SharedString>,
+        leading: Option<AnyElement>,
         header: Option<AnyElement>,
         options: Vec<AnyElement>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = &self.theme;
+        let label: SharedString = label.into();
         let open = self.settings_dropdown == Some(kind);
         // A narrow trigger may sit next to another control (the theme folder
         // button), so the menu keeps a readable minimum width and grows left.
@@ -427,9 +431,40 @@ impl CobDeckApp {
                         this.settings_dropdown = opening.then_some(kind);
                         cx.notify();
                     }))
-                    .child(content)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when_some(leading, |this, leading| {
+                                this.child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top_0()
+                                        .bottom_0()
+                                        .flex()
+                                        .items_center()
+                                        .child(leading),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(rgba(theme.text))
+                                    .child(label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
                             .text_xs()
                             .text_color(rgba(theme.muted))
                             .child(if open { "▴" } else { "▾" }),
@@ -999,16 +1034,10 @@ impl CobDeckApp {
                 "setting-language",
                 SettingsDropdown::Language,
                 CONTROL_WIDTH,
-                div()
-                    .flex_1()
-                    .text_center()
-                    .text_sm()
-                    .text_color(rgba(theme.text))
-                    .child(match language {
-                        Language::En => "English",
-                        Language::Zh => "中文",
-                    })
-                    .into_any_element(),
+                match language {
+                    Language::En => "English",
+                    Language::Zh => "中文",
+                },
                 language_options,
                 cx,
             ),
@@ -1069,15 +1098,6 @@ impl CobDeckApp {
             );
         }
         let current_name = theme.data.name.clone();
-        let theme_label = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .overflow_hidden()
-            .text_center()
-            .text_sm()
-            .text_color(rgba(theme.text))
-            .child(current_name)
-            .into_any_element();
         let theme_select_width = CONTROL_WIDTH - CONTROL_ICON_SIZE - 4.0;
         let mut theme_control = div()
             .w(px(CONTROL_WIDTH))
@@ -1088,7 +1108,7 @@ impl CobDeckApp {
                 "theme-select",
                 SettingsDropdown::Theme,
                 theme_select_width,
-                theme_label,
+                current_name,
                 options,
                 cx,
             ));
@@ -1120,7 +1140,11 @@ impl CobDeckApp {
                     }
                     cx.notify();
                 }))
-                .child("📂"),
+                .child(svg_path_icon(
+                    THEMES_FOLDER_ICON,
+                    theme.muted,
+                    CONTROL_ICON_SIZE * 0.5,
+                )),
             );
         }
         let theme_row = settings_row(
@@ -1206,28 +1230,15 @@ impl CobDeckApp {
                 "setting-code-font",
                 SettingsDropdown::CodeFont,
                 CONTROL_WIDTH,
-                div()
-                    .flex()
-                    .min_w(px(0.0))
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .font(crate::fonts::code_font(self.terminal_font.clone()))
-                            .text_size(px(font_size))
-                            .child("Aa"),
-                    )
-                    .child(
-                        div()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .truncate()
-                            .text_sm()
-                            .text_color(rgba(theme.text))
-                            .child(code_font_label),
-                    )
-                    .into_any_element(),
+                code_font_label,
+                Some(
+                    div()
+                        .flex_shrink_0()
+                        .font(crate::fonts::code_font(self.terminal_font.clone()))
+                        .text_size(px(font_size))
+                        .child("Aa")
+                        .into_any_element(),
+                ),
                 Some(self.font_search_header()),
                 self.font_choice_options(false, &self.settings.code_font, cx),
                 cx,
@@ -1255,28 +1266,15 @@ impl CobDeckApp {
                 "setting-ui-font",
                 SettingsDropdown::UiFont,
                 CONTROL_WIDTH,
-                div()
-                    .flex()
-                    .min_w(px(0.0))
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .font(gpui::font(self.ui_font.clone()))
-                            .text_size(crate::ui::ui_size(14.0))
-                            .child("Aa"),
-                    )
-                    .child(
-                        div()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .truncate()
-                            .text_sm()
-                            .text_color(rgba(theme.text))
-                            .child(ui_font_label),
-                    )
-                    .into_any_element(),
+                ui_font_label,
+                Some(
+                    div()
+                        .flex_shrink_0()
+                        .font(gpui::font(self.ui_font.clone()))
+                        .text_size(crate::ui::ui_size(14.0))
+                        .child("Aa")
+                        .into_any_element(),
+                ),
                 Some(self.font_search_header()),
                 self.font_choice_options(true, &self.settings.ui_font, cx),
                 cx,
@@ -1500,13 +1498,7 @@ impl CobDeckApp {
                 "setting-auto-save",
                 SettingsDropdown::AutoSave,
                 CONTROL_WIDTH,
-                div()
-                    .flex_1()
-                    .text_center()
-                    .text_sm()
-                    .text_color(rgba(theme.text))
-                    .child(self.auto_save_label(auto_save))
-                    .into_any_element(),
+                self.auto_save_label(auto_save),
                 auto_save_options,
                 cx,
             ),
@@ -1577,13 +1569,7 @@ impl CobDeckApp {
                 "setting-ssh-idle-timeout",
                 SettingsDropdown::SshIdleTimeout,
                 CONTROL_WIDTH,
-                div()
-                    .flex_1()
-                    .text_center()
-                    .text_sm()
-                    .text_color(rgba(theme.text))
-                    .child(self.ssh_timeout_label(current))
-                    .into_any_element(),
+                self.ssh_timeout_label(current),
                 timeout_options,
                 cx,
             ),

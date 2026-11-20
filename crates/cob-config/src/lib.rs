@@ -23,9 +23,9 @@ pub enum Language {
 #[serde(rename_all = "lowercase")]
 pub enum EditorMode {
     /// Keep the editor as a resizable column between the pane well and dock.
-    #[default]
     Classic,
     /// Float the editor over the pane without changing the pane's layout width.
+    #[default]
     Drawer,
 }
 
@@ -458,7 +458,7 @@ pub struct AppSettings {
     /// Connect another SSH host into the current remote window instead of
     /// opening a second window. Off keeps the one-window-one-host behaviour;
     /// connecting from a local window always opens a new remote window.
-    #[serde(default)]
+    #[serde(default = "default_multi_host_window")]
     pub multi_host_window: bool,
     /// Give up an SSH session after this much total silence from the server.
     /// `0` never disconnects for inactivity: the keepalive probe (every 30 s,
@@ -534,7 +534,7 @@ struct AppSettingsRaw {
     dock_width: f32,
     #[serde(default = "default_remember_ssh")]
     remember_ssh_sessions: bool,
-    #[serde(default)]
+    #[serde(default = "default_multi_host_window")]
     multi_host_window: bool,
     #[serde(default)]
     ssh_inactivity_timeout_secs: u64,
@@ -631,6 +631,10 @@ fn default_remember_ssh() -> bool {
     true
 }
 
+fn default_multi_host_window() -> bool {
+    true
+}
+
 /// Themes opt in with `[material]`; this stays on so selecting such a theme
 /// shows the frosted window without a second step. Off is the per-machine
 /// escape hatch (performance, readability, remote desktop).
@@ -656,10 +660,10 @@ impl Default for AppSettings {
             sidebar_width: default_sidebar_width(),
             sidebar_workspaces_height: default_sidebar_workspaces_height(),
             editor_width: default_editor_width(),
-            editor_mode: EditorMode::Classic,
+            editor_mode: EditorMode::default(),
             dock_width: default_dock_width(),
             remember_ssh_sessions: default_remember_ssh(),
-            multi_host_window: false,
+            multi_host_window: default_multi_host_window(),
             // Never drop an idle SSH connection by default; the user picks a
             // timeout in Settings if they want the old one-hour safety net.
             ssh_inactivity_timeout_secs: 0,
@@ -918,7 +922,11 @@ mod tests {
         assert_eq!(settings.sidebar_width, 248.0);
         assert_eq!(settings.sidebar_workspaces_height, 160.0);
         assert_eq!(settings.editor_width, 580.0);
-        assert_eq!(settings.editor_mode, EditorMode::Classic);
+        assert_eq!(settings.editor_mode, EditorMode::Drawer);
+        assert!(
+            settings.multi_host_window,
+            "remote windows accept multiple hosts by default"
+        );
         assert_eq!(settings.dock_width, 288.0);
         assert!(!settings.shortcuts.is_empty());
         assert!(
@@ -974,21 +982,26 @@ mod tests {
     fn language_defaults_to_chinese_but_keeps_an_explicit_english_choice() {
         let missing: AppSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(missing.language, Language::Zh);
-        assert_eq!(missing.editor_mode, EditorMode::Classic);
+        assert_eq!(missing.editor_mode, EditorMode::Drawer);
+        assert!(missing.multi_host_window);
 
         let english: AppSettings = serde_json::from_str(r#"{"language":"en"}"#).unwrap();
         assert_eq!(english.language, Language::En);
+
+        let single_host: AppSettings =
+            serde_json::from_str(r#"{"multi_host_window":false}"#).unwrap();
+        assert!(!single_host.multi_host_window);
     }
 
     #[test]
-    fn editor_mode_round_trips_and_defaults_to_classic() {
+    fn editor_mode_round_trips_and_defaults_to_drawer() {
         let missing: AppSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(missing.editor_mode, EditorMode::Classic);
+        assert_eq!(missing.editor_mode, EditorMode::Drawer);
 
-        let drawer: AppSettings = serde_json::from_str(r#"{"editor_mode":"drawer"}"#).unwrap();
-        assert_eq!(drawer.editor_mode, EditorMode::Drawer);
-        let json = serde_json::to_string(&drawer).unwrap();
-        assert!(json.contains(r#""editor_mode":"drawer""#));
+        let classic: AppSettings = serde_json::from_str(r#"{"editor_mode":"classic"}"#).unwrap();
+        assert_eq!(classic.editor_mode, EditorMode::Classic);
+        let json = serde_json::to_string(&classic).unwrap();
+        assert!(json.contains(r#""editor_mode":"classic""#));
     }
 
     #[test]

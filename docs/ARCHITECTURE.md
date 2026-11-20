@@ -135,7 +135,7 @@ UI 不做增量 patch，也不假设两帧之间的差异。这样即使 UI 掉�
 └──────────────────────────────────────────────────────────────┘
 ```
 
-- 默认的 `classic` 模式使用上面的分栏；`Settings → General → Editor → Use editor drawer` 可切到 `drawer` 模式（`settings.json` 的 `editor_mode`）。抽屉是 root 级浮层，不参与 flex 布局：pane 布局宽度和 PTY 列数保持不变，编辑器从标题栏下沿展开，右侧停在 FILES 左缘，左侧 sidebar/终端条由主题 overlay 压暗并作为“只收起”的命中层；
+- 默认的 `drawer` 模式把编辑器作为浮层显示；在 `Settings → General → Editor → Use editor drawer` 关闭后切到 `classic` 模式（`settings.json` 的 `editor_mode`），使用上面的分栏。抽屉是 root 级浮层，不参与 flex 布局：pane 布局宽度和 PTY 列数保持不变，编辑器从标题栏下沿展开，右侧停在 FILES 左缘，左侧 sidebar/终端条由主题 overlay 压暗并作为“只收起”的命中层；
 - 经典模式下左侧栏、编辑器、右侧 FILES/GIT 面板左侧各有 1px 分隔线（约 9px 透明拖动热区），宽度分别持久化到 `settings.json`；抽屉宽度固定为窗口约 25%，窄窗口保留最小编辑区；rail 顶部（FILES 之上）的 **编辑** 按钮负责打开/收起抽屉，点击左侧命中层也会收起，编辑器头部不再有 `«` / `»` 按钮；
 - 侧栏分上下两区：工作区列表（状态灯 + 待处理数字胶囊，灯在展开/收起态都按优先级取色）与会话列表（只显示当前工作区的会话），中间的分隔条只改侧栏内部比例，不触发终端 resize；
 - 点击文件只在终端和右侧栏之间展开编辑器，不会替换 FILES/GIT；编辑器停止输入约 350ms 自动保存，关闭文件前先落盘；全屏按钮把编辑器覆盖到整个内容区域；
