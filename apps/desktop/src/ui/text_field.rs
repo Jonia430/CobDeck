@@ -155,8 +155,9 @@ pub struct TextField {
     /// Last painted width. Wrapping follows the real layout width instead of a
     /// fixed constant, so resizing a window or a dock re-flows the value.
     width_hint: Rc<Cell<f32>>,
-    /// Initial inline edits can select only the stem. Keep the suffix visible
-    /// until the user edits or moves the caret, as VS Code does.
+    /// Initial inline edits select only the stem. Keep the end of the value in
+    /// view (extension included) until the user edits or moves the caret, the
+    /// same tail view a native input shows after focusing a long file name.
     reveal_trailing_text: bool,
     /// Inline edits scroll horizontally so the caret stays visible. Ordinary
     /// form fields keep their existing single-line layout.
@@ -216,7 +217,8 @@ impl TextField {
     }
 
     /// Select `range` on first typing. When the selection leaves a suffix,
-    /// start with the field scrolled to keep that suffix visible.
+    /// start with the field scrolled to the end so the extension stays visible,
+    /// matching a native input that focuses at the end of a long name.
     pub fn select_range_on_type(mut self, range: Range<usize>) -> Self {
         let start = floor_char_boundary(&self.value, range.start);
         let end = floor_char_boundary(&self.value, range.end).max(start);
@@ -561,7 +563,7 @@ impl TextField {
 
     /// Horizontal scroll needed to keep the caret visible. Inline rename can
     /// additionally scroll to the end so the unselected extension remains in
-    /// view while the stem is selected.
+    /// view while the stem is selected, like VS Code's explorer rename input.
     fn single_line_scroll_offset(&self, bounds: Bounds<Pixels>, window: &Window) -> f32 {
         if !self.scroll_caret_into_view
             || self.masked
@@ -960,6 +962,9 @@ fn shape_segment(
     )
 }
 
+/// Left inset for a single-line value. The caret must stay inside the viewport;
+/// an initial inline rename that left a suffix unselected instead pins the
+/// value's end to the right edge, so the extension stays visible.
 fn single_line_horizontal_offset(
     text_width: f32,
     caret_x: f32,
@@ -1459,6 +1464,8 @@ impl Render for TextField {
 
         div()
             .relative()
+            .w_full()
+            .min_w(px(0.0))
             .h(px(self.height))
             .pl(px(SINGLE_LINE_PADDING_X))
             .pr(px(if revealing {
@@ -1699,7 +1706,10 @@ mod tests {
     }
 
     #[test]
-    fn trailing_context_scrolls_the_selected_stem_into_view() {
+    fn an_initial_rename_scrolls_to_the_trailing_text() {
+        // A rename that leaves the extension unselected pins the value's end to
+        // the right edge (140 - 100 = 40), even though the caret sits inside
+        // the viewport. Ordinary caret following still applies afterwards.
         assert_eq!(
             single_line_horizontal_offset(140.0, 90.0, 100.0, true),
             40.0

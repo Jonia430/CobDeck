@@ -2291,6 +2291,7 @@ impl CobDeckApp {
         let icon = if directory { "▸" } else { "·" };
         div()
             .id("inline-new-file")
+            .w_full()
             .h(px(LIST_ROW_HEIGHT))
             .pl(px(6.0 + depth as f32 * 12.0))
             .pr_2()
@@ -2416,7 +2417,12 @@ impl CobDeckApp {
                 .selected(selected)
                 .text(kit::RowText::Small)
         };
-        kit::row(div().id(row_id), &self.theme, props)
+        // `uniform_list` lays an item out at its content width unless it asks
+        // for the full one. Without this the row stays as wide as the longest
+        // file name: the name never ellipsizes when the dock narrows and the
+        // inline rename input measures the whole name instead of the row, so
+        // it never scrolls to the trailing text.
+        kit::row(div().id(row_id).w_full(), &self.theme, props)
             .when(!editing, |this| {
                 this.on_drag((*drag).clone(), move |drag, _, _, cx| {
                     cx.new(|_| FileDragGhost {
