@@ -2081,52 +2081,38 @@ impl CobDeckApp {
                 .child(text)
                 .into_any_element()
         };
+        let requirements = div()
+            .max_w(px(390.0))
+            .whitespace_normal()
+            .text_right()
+            .text_xs()
+            .text_color(rgba(theme.muted))
+            .child(self.tr(
+                "Windows 10 22H2 / Windows 11 (x64) · Direct3D 11 graphics driver",
+                "Windows 10 22H2 / Windows 11（x64）· Direct3D 11 显卡驱动",
+            ))
+            .into_any_element();
         let rows = vec![
             settings_row(
                 theme,
-                self.tr("Version", "版本"),
+                self.tr("Software", "软件名称"),
                 None,
-                value(format!("{} {}", cob_brand::NAME, cob_brand::VERSION)),
+                value(cob_brand::NAME.to_string()),
             ),
             settings_row(
                 theme,
-                self.tr("Built with", "技术栈"),
+                self.tr("Version", "版本号"),
                 None,
-                value("Rust 2024 · GPUI · alacritty_terminal · russh".to_string()),
-            ),
-            // The old status bar carried a "software rendering" marker. It
-            // moves here so the answer to "why is it slow" stays findable
-            // without a permanent line of text on screen.
-            settings_row(
-                theme,
-                self.tr("Renderer", "渲染后端"),
-                None,
-                value(if crate::gpu::is_software() {
-                    self.tr("Software (WARP)", "软件渲染 (WARP)").to_string()
-                } else {
-                    "GPU".to_string()
-                }),
+                value(cob_brand::VERSION.to_string()),
             ),
             settings_row(
                 theme,
-                self.tr("Theme", "主题"),
+                self.tr("System requirements", "运行环境要求"),
                 None,
-                value(self.theme.data.name.clone()),
-            ),
-            settings_row(
-                theme,
-                self.tr("State", "状态文件"),
-                None,
-                value(self.state_path.display().to_string()),
-            ),
-            settings_row(
-                theme,
-                self.tr("Settings", "设置文件"),
-                None,
-                value(self.settings_path.display().to_string()),
+                requirements,
             ),
         ];
-        settings_section(theme, self.tr("ABOUT", "关于"), None, rows)
+        settings_section(theme, self.tr("ABOUT SOFTWARE", "关于软件"), None, rows)
     }
 
     /// Human label for a shortcut action id, so the list reads as actions
