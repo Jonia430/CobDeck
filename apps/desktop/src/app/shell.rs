@@ -52,6 +52,130 @@ impl CobDeckApp {
             .into_any_element()
     }
 
+    /// Expanded workspace row: one coloured count per agent bucket, worst
+    /// first (blocked, working, finished). Zero buckets are omitted; a
+    /// workspace with no agent activity keeps the dim session total so the
+    /// right edge is never blank.
+    fn workspace_status_counts(&self, summary: &WorkspaceSummary) -> AnyElement {
+        let mut parts: Vec<AnyElement> = Vec::new();
+        for (count, tone) in [
+            (summary.attention, theme::Tone::Danger),
+            (summary.working, theme::Tone::Warn),
+            (summary.finished, theme::Tone::Success),
+        ] {
+            if count == 0 {
+                continue;
+            }
+            let colour = self.theme.tone(tone);
+            parts.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .size(px(5.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgba(colour)),
+                    )
+                    .child(
+                        div()
+                            .text_size(crate::ui::ui_size(10.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgba(colour))
+                            .child(count.to_string()),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if parts.is_empty() {
+            return div()
+                .text_size(crate::ui::ui_size(11.0))
+                .text_color(rgba(self.theme.dim))
+                .child(summary.total.to_string())
+                .into_any_element();
+        }
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(6.0))
+            .children(parts)
+            .into_any_element()
+    }
+
+    /// The dot before a tab label. It folds the tab's Agent panes into the
+    /// same priority as a workspace row — blocked (red) > working (yellow,
+    /// blinking) > finished and unread (green) — and keeps the accent marker,
+    /// or the red "every pane exited" marker, for a tab without Agent activity.
+    fn tab_status_indicator(&self, tab: &TabLayout, cx: &gpui::App) -> AnyElement {
+        let mut attention = false;
+        let mut working = false;
+        let mut blinking = false;
+        let mut finished = false;
+        let mut panes = 0usize;
+        let mut exited = 0usize;
+        for pane_id in tab.leaves() {
+            let Some(pane) = self.panes.get(pane_id) else {
+                continue;
+            };
+            panes += 1;
+            if pane.view.read(cx).exit.is_some() {
+                exited += 1;
+            }
+            let meta = pane.session.meta();
+            if meta.agent.is_none() {
+                continue;
+            }
+            match meta.status {
+                SessionStatus::Waiting | SessionStatus::Blocked | SessionStatus::Error => {
+                    attention = true;
+                }
+                SessionStatus::Working => {
+                    working = true;
+                    blinking = true;
+                }
+                SessionStatus::Thinking => working = true,
+                _ => {}
+            }
+            // A pane on screen is acknowledged by `sync_pane_visibility`; the
+            // `!visible` check only avoids a one-frame flash before the actor
+            // processes `mark_seen`.
+            if meta.finished_unread && !pane.visible {
+                finished = true;
+            }
+        }
+        let colour = if attention {
+            self.theme.tone(theme::Tone::Danger)
+        } else if working {
+            self.theme.tone(theme::Tone::Warn)
+        } else if finished {
+            self.theme.tone(theme::Tone::Success)
+        } else if panes > 0 && exited == panes {
+            self.theme.tone(theme::Tone::Danger)
+        } else {
+            self.theme.accent
+        };
+        let dot = div()
+            .size(px(6.0))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(rgba(colour));
+        if blinking && self.enter_animation().is_some() {
+            dot.with_animation(
+                self.element_id("tab-status", &tab.id),
+                gpui::Animation::new(Duration::from_millis(900))
+                    .repeat()
+                    .with_easing(gpui::ease_in_out),
+                |dot, delta| dot.opacity(0.28 + 0.72 * delta),
+            )
+            .into_any_element()
+        } else {
+            dot.into_any_element()
+        }
+    }
+
     /// One workspace row, optionally nested under a host row. The workspace
     /// name and its terminal toggle are read from the row's own host, so a
     /// background host's rows are accurate without installing it.
@@ -89,16 +213,7 @@ impl CobDeckApp {
         };
         let workspace_name = workspace.name.clone();
 
-        let badge = if summary.attention > 0 {
-            self.attention_badge(summary.attention, summary.tone)
-        } else {
-            div()
-                .flex_shrink_0()
-                .text_size(crate::ui::ui_size(11.0))
-                .text_color(rgba(self.theme.dim))
-                .child(summary.total.to_string())
-                .into_any_element()
-        };
+        let badge = self.workspace_status_counts(summary);
 
         let name_colour = if !enabled {
             self.theme.disabled
@@ -132,11 +247,10 @@ impl CobDeckApp {
         )
         .child(
             div()
-                .w(px(18.0))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .justify_center()
+                .justify_end()
                 .child(badge),
         );
         if !enabled {
@@ -1532,12 +1646,7 @@ impl CobDeckApp {
             let tab_id_for_close = tab.id.clone();
             let tab_id_for_rename = tab.id.clone();
             let tab_id_for_menu = tab.id.clone();
-            let exited = !tab.leaves().is_empty()
-                && tab
-                    .leaves()
-                    .iter()
-                    .filter_map(|pane_id| self.panes.get(*pane_id))
-                    .all(|pane| pane.view.read(cx).exit.is_some());
+            let tab_status = self.tab_status_indicator(tab, cx);
             tabs.push(
                 kit::editor_tab(
                     div().id(self.element_id("tab", &tab_id)),
@@ -1577,11 +1686,7 @@ impl CobDeckApp {
                         this.activate_tab(&tab_id, window, cx);
                     }
                 }))
-                .child(div().size(px(6.0)).rounded_full().bg(if exited {
-                    rgba(self.theme.danger)
-                } else {
-                    rgba(self.theme.accent)
-                }))
+                .child(tab_status)
                 .child(kit::editor_tab_label(div(), &self.theme, is_active).child(title_for_label))
                 .when(tab_zoomed, |this| {
                     this.child(kit::zoom_marker(div(), &self.theme).child("Z"))

@@ -61,6 +61,9 @@ struct MetaKey {
     agent: Option<AgentRef>,
     status: SessionStatus,
     title: Option<String>,
+    /// The sidebar's workspace counts change when a finished turn is
+    /// acknowledged, even if agent, status and title stay the same.
+    finished_unread: bool,
 }
 
 impl MetaKey {
@@ -69,6 +72,7 @@ impl MetaKey {
             agent: meta.agent.clone(),
             status: meta.status,
             title: meta.title.clone(),
+            finished_unread: meta.finished_unread,
         }
     }
 }

@@ -62,6 +62,8 @@ pub struct MetaChange {
     pub task: bool,
     pub agent: bool,
     pub exited: bool,
+    /// An agent turn ended and the "finished, results ready" latch changed.
+    pub finished: bool,
     /// The evidence behind the status changed even if the status did not. The
     /// UI needs this for the "Explain agent state" view.
     pub diagnostics: bool,
@@ -69,7 +71,13 @@ pub struct MetaChange {
 
 impl MetaChange {
     pub fn changed(self) -> bool {
-        self.status || self.title || self.task || self.agent || self.exited || self.diagnostics
+        self.status
+            || self.title
+            || self.task
+            || self.agent
+            || self.exited
+            || self.finished
+            || self.diagnostics
     }
 }
 
@@ -89,6 +97,12 @@ pub struct SessionMeta {
     pub ended_ms: Option<u64>,
     pub agent: Option<AgentRef>,
     pub agent_source: Option<AgentSource>,
+    /// True from the moment an agent turn ends back at Idle until the UI
+    /// acknowledges it (the pane is on screen or its workspace is visited).
+    /// Only raised when the tracker saw that agent actively working, so an
+    /// agent that merely sits at its prompt is never reported as finished.
+    /// Never persisted.
+    pub finished_unread: bool,
     /// Read-only evidence for the current status. Never persisted; surfaced by
     /// the "Explain agent state" command.
     pub diagnostics: AgentDiagnostics,
@@ -186,6 +200,8 @@ pub struct StatusTracker {
     ended_ms: Option<u64>,
     agent: Option<AgentRef>,
     agent_source: Option<AgentSource>,
+    /// See [`SessionMeta::finished_unread`].
+    finished_unread: bool,
     activity: [u64; ACTIVITY_BUCKETS],
     activity_second: u64,
     waiting: bool,
@@ -221,6 +237,7 @@ impl StatusTracker {
             ended_ms: None,
             agent: None,
             agent_source: None,
+            finished_unread: false,
             activity: [0; ACTIVITY_BUCKETS],
             activity_second: now_ms / 1000,
             waiting: false,
@@ -237,6 +254,7 @@ impl StatusTracker {
 
     pub fn feed(&mut self, data: &[u8], now_ms: u64) -> MetaChange {
         let before = self.status;
+        let before_finished = self.finished_unread;
         let before_title = self.title.clone();
         let before_task = self.task.clone();
         if self.ended_ms.is_some() || data.is_empty() {
@@ -293,12 +311,14 @@ impl StatusTracker {
             task: before_task != self.task,
             agent: false,
             exited: false,
+            finished: before_finished != self.finished_unread,
             diagnostics: !before_diagnostics.same_evidence(&self.diagnostics),
         }
     }
 
     pub fn tick(&mut self, now_ms: u64) -> MetaChange {
         let before = self.status;
+        let before_finished = self.finished_unread;
         if self.ended_ms.is_some() {
             return MetaChange::default();
         }
@@ -307,6 +327,7 @@ impl StatusTracker {
         self.evaluate(now_ms);
         MetaChange {
             status: before != self.status,
+            finished: before_finished != self.finished_unread,
             diagnostics: !before_diagnostics.same_evidence(&self.diagnostics),
             ..MetaChange::default()
         }
@@ -318,6 +339,7 @@ impl StatusTracker {
     /// integration reports (OSC 7501) still take precedence in `evaluate`.
     pub fn observe_screen(&mut self, screen: &Screen, now_ms: u64) -> MetaChange {
         let before = self.status;
+        let before_finished = self.finished_unread;
         if self.ended_ms.is_some() {
             return MetaChange::default();
         }
@@ -338,6 +360,7 @@ impl StatusTracker {
         self.evaluate(now_ms);
         MetaChange {
             status: before != self.status,
+            finished: before_finished != self.finished_unread,
             diagnostics: !before_diagnostics.same_evidence(&self.diagnostics),
             ..MetaChange::default()
         }
@@ -402,6 +425,7 @@ impl StatusTracker {
 
     pub fn input(&mut self, now_ms: u64) -> MetaChange {
         let before = self.status;
+        let before_finished = self.finished_unread;
         if self.ended_ms.is_some() {
             return MetaChange::default();
         }
@@ -412,6 +436,7 @@ impl StatusTracker {
         self.set_status(SessionStatus::Working, now_ms);
         MetaChange {
             status: before != self.status,
+            finished: before_finished != self.finished_unread,
             ..MetaChange::default()
         }
     }
@@ -429,6 +454,8 @@ impl StatusTracker {
         };
         self.status_since_ms = now_ms;
         self.waiting = false;
+        // The pane is gone; there is no result to look at any more.
+        self.finished_unread = false;
         // The screen evidence described a live process; keeping it would make
         // "explain state" show a working or blocked agent that is gone.
         self.diagnostics.reason = StatusReason::Exited;
@@ -456,6 +483,7 @@ impl StatusTracker {
         source: Option<AgentSource>,
     ) -> MetaChange {
         let changed = self.agent != agent;
+        let before_finished = self.finished_unread;
         if !changed {
             // The process watcher reports the same agent every poll; wiping
             // the screen evidence each time made a blocked prompt flicker
@@ -470,10 +498,14 @@ impl StatusTracker {
         self.screen_detection = None;
         self.pending_idle_since = None;
         self.pending_idle_confirmations = 0;
+        // A different agent (or none) owns the pane now; a result from the
+        // previous one must not survive.
+        self.finished_unread = false;
         self.agent = agent;
         self.agent_source = source;
         MetaChange {
             agent: changed,
+            finished: before_finished,
             ..MetaChange::default()
         }
     }
@@ -531,14 +563,61 @@ impl StatusTracker {
             ended_ms: self.ended_ms,
             agent: self.agent.clone(),
             agent_source: self.agent_source,
+            finished_unread: self.finished_unread,
             diagnostics: self.diagnostics.clone(),
         }
     }
 
     fn set_status(&mut self, status: SessionStatus, now_ms: u64) {
-        if self.status != status {
-            self.status = status;
-            self.status_since_ms = now_ms;
+        if self.status == status {
+            return;
+        }
+        let before = self.status;
+        self.status = status;
+        self.status_since_ms = now_ms;
+        self.note_turn_end(before);
+    }
+
+    /// Maintain the "finished, results ready" latch across a status change.
+    ///
+    /// Only a transition out of active work raises it: an agent that starts
+    /// and sits Idle (`Starting -> Idle`) never marks itself finished. A new
+    /// turn (working, thinking, waiting or blocked) supersedes an unread
+    /// result, because the user is clearly interacting with that pane again.
+    fn note_turn_end(&mut self, before: SessionStatus) {
+        match self.status {
+            SessionStatus::Idle
+                if self.agent.is_some()
+                    && matches!(
+                        before,
+                        SessionStatus::Working
+                            | SessionStatus::Thinking
+                            | SessionStatus::Waiting
+                            | SessionStatus::Blocked
+                    ) =>
+            {
+                self.finished_unread = true;
+            }
+            SessionStatus::Working
+            | SessionStatus::Thinking
+            | SessionStatus::Waiting
+            | SessionStatus::Blocked => {
+                self.finished_unread = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// The UI has shown the pane (or visited its workspace): drop the
+    /// "finished, results ready" latch for this session.
+    pub fn mark_seen(&mut self) -> MetaChange {
+        if !self.finished_unread {
+            return MetaChange::default();
+        }
+        self.finished_unread = false;
+        MetaChange {
+            finished: true,
+            ..MetaChange::default()
         }
     }
 
@@ -930,6 +1009,57 @@ mod tests {
 
         tracker.observe_screen(&screen(&["──────────", "❯ ", "──────────"]), 1200);
         assert_eq!(tracker.snapshot().status, SessionStatus::Idle);
+    }
+
+    #[test]
+    fn only_a_finished_agent_turn_raises_the_finished_latch() {
+        let mut tracker = StatusTracker::new("claude", 0);
+
+        // Idle during startup is not a finished turn: the agent never worked.
+        tracker.set_agent(Some(claude_agent()), None);
+        tracker.set_status(SessionStatus::Idle, 100);
+        assert!(!tracker.snapshot().finished_unread);
+
+        // Working -> Idle is.
+        tracker.set_status(SessionStatus::Working, 200);
+        tracker.set_status(SessionStatus::Idle, 300);
+        assert!(tracker.snapshot().finished_unread);
+        assert!(tracker.mark_seen().finished);
+        assert!(!tracker.snapshot().finished_unread);
+        assert!(
+            !tracker.mark_seen().finished,
+            "acknowledging twice is a no-op"
+        );
+
+        // A blocked turn the user resolves also ends in a readable result.
+        tracker.set_status(SessionStatus::Blocked, 400);
+        assert!(!tracker.snapshot().finished_unread);
+        tracker.set_status(SessionStatus::Idle, 500);
+        assert!(tracker.snapshot().finished_unread);
+
+        // Starting a new turn supersedes the unread result.
+        tracker.set_status(SessionStatus::Working, 600);
+        assert!(!tracker.snapshot().finished_unread);
+    }
+
+    #[test]
+    fn replacing_or_exiting_the_agent_clears_the_finished_latch() {
+        let mut tracker = StatusTracker::new("claude", 0);
+        tracker.set_agent(Some(claude_agent()), None);
+        tracker.set_status(SessionStatus::Working, 100);
+        tracker.set_status(SessionStatus::Idle, 200);
+        assert!(tracker.snapshot().finished_unread);
+
+        let change = tracker.set_agent(None, None);
+        assert!(change.finished);
+        assert!(!tracker.snapshot().finished_unread);
+
+        tracker.set_agent(Some(claude_agent()), None);
+        tracker.set_status(SessionStatus::Working, 300);
+        tracker.set_status(SessionStatus::Idle, 400);
+        assert!(tracker.snapshot().finished_unread);
+        tracker.exit(Some(0), 500, false);
+        assert!(!tracker.snapshot().finished_unread);
     }
 
     #[test]

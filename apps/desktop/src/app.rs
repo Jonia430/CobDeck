@@ -1332,16 +1332,23 @@ struct SidebarSession {
 }
 
 /// What the workspace list needs from one workspace, aggregated over its
-/// sessions. The list paints a status dot and either an attention capsule or
-/// the total; the session section never affects another workspace's row.
+/// sessions. The expanded row paints one coloured count per bucket (blocked,
+/// working, finished) and falls back to the session total when the workspace
+/// has no agent activity; the collapsed rail paints one dot by priority. The
+/// session section never affects another workspace's row.
 #[derive(Clone, Debug)]
 struct WorkspaceSummary {
     id: String,
     /// Waiting + blocked + error sessions. Only these raise a capsule.
     attention: usize,
+    /// Agents actively working or thinking.
+    working: usize,
+    /// Agents whose last turn finished and whose result has not been seen.
+    finished: usize,
     total: usize,
     /// Aggregate colour: Danger (needs input/blocked) > Warn (working or
-    /// thinking) > Muted. Selection is a row background, never this colour.
+    /// thinking) > Success (finished, results ready) > Muted. Selection is a
+    /// row background, never this colour.
     tone: theme::Tone,
 }
 
@@ -1352,8 +1359,8 @@ struct StatusTally {
     total: usize,
     waiting: usize,
     blocked: usize,
-    working: bool,
-    thinking: bool,
+    working: usize,
+    finished: usize,
 }
 
 impl StatusTally {
@@ -1364,10 +1371,16 @@ impl StatusTally {
             // An error needs the same attention as a blocked agent and is the
             // most severe thing a workspace row can show.
             SessionStatus::Blocked | SessionStatus::Error => self.blocked += 1,
-            SessionStatus::Working => self.working = true,
-            SessionStatus::Thinking => self.thinking = true,
+            SessionStatus::Working | SessionStatus::Thinking => self.working += 1,
             SessionStatus::Starting | SessionStatus::Idle | SessionStatus::Exited => {}
         }
+    }
+
+    /// Count an agent pane whose last turn ended and whose result the UI has
+    /// not acknowledged yet. Orthogonal to `add`: the pane is also counted in
+    /// its current (Idle) status bucket, which contributes no other number.
+    fn add_finished(&mut self) {
+        self.finished += 1;
     }
 
     fn attention(self) -> usize {
@@ -1377,8 +1390,10 @@ impl StatusTally {
     fn tone(self) -> theme::Tone {
         if self.blocked > 0 || self.waiting > 0 {
             theme::Tone::Danger
-        } else if self.working || self.thinking {
+        } else if self.working > 0 {
             theme::Tone::Warn
+        } else if self.finished > 0 {
+            theme::Tone::Success
         } else {
             theme::Tone::Muted
         }
@@ -5386,6 +5401,7 @@ mod tests {
         let mut tally = StatusTally::default();
         tally.add(SessionStatus::Working);
         tally.add(SessionStatus::Thinking);
+        assert_eq!(tally.working, 2);
         assert_eq!(tally.tone(), theme::Tone::Warn);
         assert_eq!(tally.attention(), 0);
 
@@ -5402,18 +5418,32 @@ mod tests {
         assert_eq!(tally.attention(), 3);
         assert_eq!(tally.total, 5);
 
-        // Starting, idle and exited are counted but never raise attention.
+        // Starting, idle and exited are counted but never raise a bucket.
         let mut quiet = StatusTally::default();
         quiet.add(SessionStatus::Starting);
         quiet.add(SessionStatus::Idle);
         quiet.add(SessionStatus::Exited);
         assert_eq!(quiet.total, 3);
         assert_eq!(quiet.attention(), 0);
+        assert_eq!(quiet.working, 0);
+        assert_eq!(quiet.finished, 0);
         assert_eq!(quiet.tone(), theme::Tone::Muted);
 
         let mut thinking = StatusTally::default();
         thinking.add(SessionStatus::Thinking);
         assert_eq!(thinking.tone(), theme::Tone::Warn);
+
+        // A finished, unread agent is green and outranks nothing, while any
+        // live activity keeps the higher priority tone.
+        let mut finished = StatusTally::default();
+        finished.add(SessionStatus::Idle);
+        finished.add_finished();
+        assert_eq!(finished.finished, 1);
+        assert_eq!(finished.tone(), theme::Tone::Success);
+        finished.add(SessionStatus::Working);
+        assert_eq!(finished.tone(), theme::Tone::Warn);
+        finished.add(SessionStatus::Blocked);
+        assert_eq!(finished.tone(), theme::Tone::Danger);
     }
 
     #[test]

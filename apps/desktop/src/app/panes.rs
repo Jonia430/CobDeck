@@ -74,6 +74,12 @@ impl CobDeckApp {
                 pane.visible = visible;
                 pane.session.set_visible(visible);
             }
+            // A pane on screen has been looked at: its finished result no
+            // longer needs to raise a workspace count. Background tabs and
+            // stashed workspaces keep the latch until they are shown.
+            if visible && pane.session.meta().finished_unread {
+                pane.session.mark_seen();
+            }
         }
     }
 

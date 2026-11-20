@@ -389,6 +389,12 @@ impl SessionHandle {
             source: Some(AgentSource::Process),
         });
     }
+
+    /// The pane is on screen: drop the "finished, results ready" latch.
+    /// Cheap to call every frame; the actor only publishes when it changes.
+    pub fn mark_seen(&self) {
+        let _ = self.cmd.send(Command::MarkSeen);
+    }
 }
 
 impl Drop for SessionHandle {
@@ -434,6 +440,8 @@ enum Command {
         agent: Option<AgentRef>,
         source: Option<AgentSource>,
     },
+    /// Clear the finished-turn latch; the user has seen this pane.
+    MarkSeen,
     /// Replace the terminal palette (theme switch).
     SetPalette(Palette),
     /// Minimum gap between published frames. The UI raises this on a software
@@ -1296,6 +1304,11 @@ impl Actor {
                 self.observe_screen();
                 true
             }
+            Command::MarkSeen => {
+                let change = self.tracker.mark_seen();
+                self.sync_meta(change, false);
+                true
+            }
             Command::SetCellSize { width, height } => {
                 // No frame change: the grid is untouched. The metrics only
                 // affect replies to later width/height queries.
@@ -1392,6 +1405,22 @@ impl Actor {
         if let Err(error) = self.backend.resize(cols, rows) {
             self.emit_error(format!("resize failed: {error}"));
         } else {
+            // A width change is what makes Claude Code's classic (inline)
+            // renderer replay its transcript; the terminal has already
+            // reflowed the scrollback, so the replay lands as duplicate
+            // copies. The line lets a duplicate-output report be correlated
+            // with the resize that caused it (see docs/RESIZE.md).
+            if cols != self.last_synced.0
+                && let Some(agent) = self.tracker.agent()
+            {
+                log::info!(
+                    "session {}: pty width {} -> {cols} while {} is detected; \
+                     a classic-renderer agent may replay its transcript",
+                    self.id,
+                    self.last_synced.0,
+                    agent.name
+                );
+            }
             self.last_synced = (cols, rows);
             self.terminal.note_pty_resize();
         }

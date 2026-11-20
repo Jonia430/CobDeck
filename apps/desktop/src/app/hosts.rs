@@ -1112,12 +1112,17 @@ pub(super) fn summaries_for(
         .iter()
         .map(|workspace| {
             let is_active = active_id == Some(workspace.id.as_str());
+            // A background host keeps its last active workspace in `spaces`
+            // (`HostState::take_active` stashes it there), so `active_live`
+            // being `None` is not "no live handle": the stashed space is the
+            // live runtime and must win over the stored layout.
+            let stashed = spaces
+                .get(&workspace.id)
+                .map(|space| (&space.layout, &space.panes));
             let live = if is_active {
-                active_live
+                active_live.or(stashed)
             } else {
-                spaces
-                    .get(&workspace.id)
-                    .map(|space| (&space.layout, &space.panes))
+                stashed
             };
             let Some((layout, panes)) = live else {
                 // No live handle: count the panes the stored layout remembers
@@ -1138,6 +1143,8 @@ pub(super) fn summaries_for(
                 return WorkspaceSummary {
                     id: workspace.id.clone(),
                     attention: 0,
+                    working: 0,
+                    finished: 0,
                     total,
                     tone: theme::Tone::Muted,
                 };
@@ -1149,8 +1156,15 @@ pub(super) fn summaries_for(
                         continue;
                     };
                     let meta = pane.session.meta();
-                    if sidebar_session_visible(workspace.show_terminals, meta.agent.is_some()) {
+                    let has_agent = meta.agent.is_some();
+                    if sidebar_session_visible(workspace.show_terminals, has_agent) {
                         tally.add(meta.status);
+                        // A result on screen is already being read; the actor
+                        // acknowledgment arrives a beat later, so hide it here
+                        // as well instead of flashing a count for one frame.
+                        if has_agent && meta.finished_unread && !pane.visible {
+                            tally.add_finished();
+                        }
                     } else {
                         // Hidden terminal panes still count as sessions of the
                         // workspace; they just cannot raise a capsule.
@@ -1161,6 +1175,8 @@ pub(super) fn summaries_for(
             WorkspaceSummary {
                 id: workspace.id.clone(),
                 attention: tally.attention(),
+                working: tally.working,
+                finished: tally.finished,
                 total: tally.total,
                 tone: tally.tone(),
             }
@@ -1290,6 +1306,65 @@ mod tests {
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].total, 1);
         assert_eq!(summaries[0].attention, 0);
+        assert_eq!(summaries[0].tone, theme::Tone::Muted);
+    }
+
+    /// A background host's last active workspace was stashed into `spaces` by
+    /// `take_active`, so it has a live runtime even though the caller has no
+    /// flat `active_live`. Reading the stored layout instead silently drops
+    /// the agent status the row should show.
+    #[test]
+    fn a_background_host_reads_its_active_workspace_from_spaces() {
+        let mut workspaces = WorkspaceSet::default();
+        let workspace = workspaces.add_remote("/srv/app").unwrap();
+
+        // The stored layout still remembers one pane; the live space is bare.
+        // Which source was read is therefore visible in `total`.
+        let mut stored_layout = Layout::new();
+        stored_layout.add_tab(TabLayout::new(
+            "t1".to_string(),
+            "1".to_string(),
+            "p1".to_string(),
+        ));
+        let mut stored_panes = HashMap::new();
+        stored_panes.insert(
+            "p1".to_string(),
+            StoredPane {
+                title: "shell".to_string(),
+                local: false,
+                cwd: None,
+                program: None,
+                args: Vec::new(),
+                ssh: None,
+            },
+        );
+        let mut stored = LayoutStore::default();
+        stored.spaces.insert(
+            workspace.id.clone(),
+            StoredSpace {
+                layout: stored_layout,
+                panes: stored_panes,
+            },
+        );
+
+        let mut spaces = HashMap::new();
+        spaces.insert(
+            workspace.id.clone(),
+            SpaceRuntime {
+                layout: Layout::new(),
+                panes: HashMap::new(),
+                editors: Vec::new(),
+                active_editor: 0,
+                nav: NavigationHistory::default(),
+            },
+        );
+
+        let summaries = summaries_for(&workspaces, workspaces.active_id(), None, &spaces, &stored);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(
+            summaries[0].total, 0,
+            "the stashed live layout must win over the stored one"
+        );
         assert_eq!(summaries[0].tone, theme::Tone::Muted);
     }
 
