@@ -1,10 +1,12 @@
 use super::*;
 
-const SCROLLBAR_VERTICAL_LANE_WIDTH: f32 = 14.0;
+const SCROLLBAR_VERTICAL_LANE_WIDTH: f32 = 20.0;
 const SCROLLBAR_HORIZONTAL_HIT_HEIGHT: f32 = 12.0;
-const SCROLLBAR_THUMB_WIDTH: f32 = 6.0;
-const SCROLLBAR_ACTIVE_THUMB_WIDTH: f32 = 8.0;
-const SCROLLBAR_MARK_WIDTH: f32 = 4.0;
+const SCROLLBAR_VERTICAL_THUMB_WIDTH: f32 = 8.0;
+const SCROLLBAR_VERTICAL_ACTIVE_THUMB_WIDTH: f32 = 10.0;
+const SCROLLBAR_HORIZONTAL_THICKNESS: f32 = 6.0;
+const SCROLLBAR_HORIZONTAL_ACTIVE_THICKNESS: f32 = 8.0;
+const SCROLLBAR_MARK_WIDTH: f32 = 5.0;
 const SCROLLBAR_MIN_THUMB_HEIGHT: f32 = 24.0;
 const SCROLLBAR_MIN_MARK_HEIGHT: f32 = 3.0;
 const MAX_SCROLLBAR_MARKS: usize = 384;
@@ -151,6 +153,15 @@ fn scrollbar_offset_for_pointer(
         return 0.0;
     }
     ((pointer_y - track_top - grab) / travel * max_offset).clamp(0.0, max_offset)
+}
+
+fn wheel_scroll_delta(event: &gpui::ScrollWheelEvent, line_height: Pixels) -> (f32, f32) {
+    let delta = event.delta.pixel_delta(line_height);
+    if event.modifiers.shift {
+        (f32::from(delta.x) + f32::from(delta.y), 0.0)
+    } else {
+        (f32::from(delta.x), f32::from(delta.y))
+    }
 }
 
 fn push_merged_mark(marks: &mut Vec<ScrollbarMark>, start: f32, end: f32, kind: ScrollbarMarkKind) {
@@ -459,6 +470,107 @@ impl CobDeckApp {
         }
     }
 
+    pub(super) fn editor_mouse_wheel(
+        &mut self,
+        event: &gpui::ScrollWheelEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let (delta_x, delta_y) = wheel_scroll_delta(event, px(self.editor_line_height));
+        if delta_x == 0.0 && delta_y == 0.0 {
+            return;
+        }
+        let handle = &self.editor_lines_scroll;
+        let state = handle.0.borrow();
+        let current = state.base_handle.offset();
+        let max = state.base_handle.max_offset();
+        let next = Point {
+            x: px((f32::from(current.x) + delta_x).clamp(-f32::from(max.width), 0.0)),
+            y: px((f32::from(current.y) + delta_y).clamp(-f32::from(max.height), 0.0)),
+        };
+        let changed = next != current;
+        if changed {
+            state.base_handle.set_offset(next);
+        }
+        drop(state);
+        if changed {
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
+    pub(super) fn diff_mouse_wheel(
+        &mut self,
+        event: &gpui::ScrollWheelEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let delta = event.delta.pixel_delta(px(self.editor_line_height));
+        let delta_x = f32::from(delta.x);
+        let delta_y = f32::from(delta.y);
+        if delta_x == 0.0 && delta_y == 0.0 {
+            return;
+        }
+        let horizontal = event.modifiers.shift || delta_x.abs() > delta_y.abs();
+        if horizontal {
+            self.scroll_diff_horizontally(event, delta_x, delta_y, cx);
+        } else {
+            let handle = &self.diff_scroll;
+            let state = handle.0.borrow();
+            let current = state.base_handle.offset();
+            let max = state.base_handle.max_offset();
+            let next = px((f32::from(current.y) + delta_y).clamp(-f32::from(max.height), 0.0));
+            if next != current.y {
+                state.base_handle.set_offset(Point {
+                    x: current.x,
+                    y: next,
+                });
+                drop(state);
+                cx.notify();
+            }
+        }
+        cx.stop_propagation();
+    }
+
+    pub(super) fn diff_horizontal_mouse_wheel(
+        &mut self,
+        event: &gpui::ScrollWheelEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta = event.delta.pixel_delta(px(self.editor_line_height));
+        let delta_x = f32::from(delta.x);
+        let delta_y = f32::from(delta.y);
+        if !event.modifiers.shift && delta_x.abs() <= delta_y.abs() {
+            return;
+        }
+        self.scroll_diff_horizontally(event, delta_x, delta_y, cx);
+        cx.stop_propagation();
+    }
+
+    fn scroll_diff_horizontally(
+        &mut self,
+        event: &gpui::ScrollWheelEvent,
+        delta_x: f32,
+        delta_y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.active_file().and_then(|file| file.diff.clone()) else {
+            return;
+        };
+        let max = self.diff_h_scroll_limit().unwrap_or(0.0);
+        let mut view = view.borrow_mut();
+        let delta = if event.modifiers.shift {
+            delta_y
+        } else {
+            -delta_x
+        };
+        let next = (view.h_scroll + delta).clamp(0.0, max);
+        if next != view.h_scroll {
+            view.h_scroll = next;
+            drop(view);
+            cx.notify();
+        }
+    }
+
     pub(super) fn drag_editor_scrollbar_outside(
         &mut self,
         position: Point<Pixels>,
@@ -505,8 +617,10 @@ impl CobDeckApp {
         let min_thumb_height = self.ui_px(SCROLLBAR_MIN_THUMB_HEIGHT);
         let vertical_lane_width = self.ui_px(SCROLLBAR_VERTICAL_LANE_WIDTH);
         let horizontal_hit_height = self.ui_px(SCROLLBAR_HORIZONTAL_HIT_HEIGHT);
-        let regular_thumb_width = self.ui_px(SCROLLBAR_THUMB_WIDTH);
-        let active_thumb_width = self.ui_px(SCROLLBAR_ACTIVE_THUMB_WIDTH);
+        let vertical_thumb_width = self.ui_px(SCROLLBAR_VERTICAL_THUMB_WIDTH);
+        let vertical_active_thumb_width = self.ui_px(SCROLLBAR_VERTICAL_ACTIVE_THUMB_WIDTH);
+        let horizontal_thickness = self.ui_px(SCROLLBAR_HORIZONTAL_THICKNESS);
+        let horizontal_active_thickness = self.ui_px(SCROLLBAR_HORIZONTAL_ACTIVE_THICKNESS);
         let mark_width = self.ui_px(SCROLLBAR_MARK_WIDTH);
         let min_mark_height = self.ui_px(SCROLLBAR_MIN_MARK_HEIGHT);
         let marker_inset = self.ui_px((SCROLLBAR_VERTICAL_LANE_WIDTH - SCROLLBAR_MARK_WIDTH) * 0.5);
@@ -541,10 +655,11 @@ impl CobDeckApp {
                 };
                 let track_extent = metrics.track_extent;
                 let thumb = metrics.scrollable.then(|| {
-                    let thickness = if dragging {
-                        active_thumb_width
-                    } else {
-                        regular_thumb_width
+                    let thickness = match (axis, dragging) {
+                        (EditorScrollbarAxis::Vertical, true) => vertical_active_thumb_width,
+                        (EditorScrollbarAxis::Vertical, false) => vertical_thumb_width,
+                        (EditorScrollbarAxis::Horizontal, true) => horizontal_active_thickness,
+                        (EditorScrollbarAxis::Horizontal, false) => horizontal_thickness,
                     };
                     let rect = match axis {
                         EditorScrollbarAxis::Vertical => Bounds::new(
@@ -601,13 +716,11 @@ impl CobDeckApp {
             },
             move |bounds, paint, window, _cx| {
                 if axis == EditorScrollbarAxis::Vertical {
-                    let alpha = if dragging { 0x28 } else { 0x14 };
+                    let alpha = if dragging { 0x3c } else { 0x28 };
                     window.paint_quad(
                         gpui::fill(
                             bounds,
-                            Hsla::from(
-                                paint_theme.translucent(paint_theme.panel_alt, alpha),
-                            ),
+                            Hsla::from(paint_theme.translucent(paint_theme.panel_alt, alpha)),
                         )
                         .corner_radii(px(2.0)),
                     );
@@ -684,6 +797,14 @@ impl CobDeckApp {
                 this.editor_scrollbar_mouse_up(cx);
             }),
         )
+        .on_scroll_wheel(
+            cx.listener(
+                move |this, event: &gpui::ScrollWheelEvent, _window, cx| match target {
+                    EditorScrollbarTarget::Editor => this.editor_mouse_wheel(event, cx),
+                    EditorScrollbarTarget::Diff => this.diff_mouse_wheel(event, cx),
+                },
+            ),
+        )
         .child(canvas)
         .into_any_element()
     }
@@ -737,6 +858,22 @@ mod tests {
             scrollbar_offset_for_pointer(50.0, 0.0, 20.0, 20.0, 10.0, 200.0),
             0.0
         );
+    }
+
+    #[test]
+    fn shifted_wheel_maps_to_horizontal_scrolling() {
+        let event = gpui::ScrollWheelEvent {
+            delta: ScrollDelta::Pixels(Point {
+                x: px(7.0),
+                y: px(-11.0),
+            }),
+            modifiers: gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(wheel_scroll_delta(&event, px(20.0)), (-4.0, 0.0));
     }
 
     #[test]

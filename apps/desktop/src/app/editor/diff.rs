@@ -1738,44 +1738,7 @@ impl CobDeckApp {
                         }),
                     )
                     .on_key_down(cx.listener(Self::editor_key))
-                    // Shift+wheel (or a horizontal trackpad swipe) pans both
-                    // diff halves; rows are clipped, so without this a long
-                    // line can never be read.
-                    .on_scroll_wheel(cx.listener(
-                        |this, event: &gpui::ScrollWheelEvent, _window, cx| {
-                            let delta = match event.delta {
-                                ScrollDelta::Pixels(delta) => {
-                                    if event.modifiers.shift {
-                                        -f32::from(delta.y)
-                                    } else {
-                                        f32::from(delta.x)
-                                    }
-                                }
-                                ScrollDelta::Lines(delta) => {
-                                    if event.modifiers.shift {
-                                        -delta.y * 40.0
-                                    } else {
-                                        delta.x * 40.0
-                                    }
-                                }
-                            };
-                            if delta == 0.0 {
-                                return;
-                            }
-                            let Some(view) = this.active_file().and_then(|file| file.diff.clone())
-                            else {
-                                return;
-                            };
-                            let max_h_scroll = this.diff_h_scroll_limit().unwrap_or(f32::MAX);
-                            let mut view = view.borrow_mut();
-                            let next = (view.h_scroll - delta).clamp(0.0, max_h_scroll);
-                            if next != view.h_scroll {
-                                view.h_scroll = next;
-                                cx.notify();
-                            }
-                            cx.stop_propagation();
-                        },
-                    ))
+                    .on_scroll_wheel(cx.listener(Self::diff_horizontal_mouse_wheel))
                     .font(crate::fonts::code_font(self.terminal_font.clone()))
                     .child(
                         div()
