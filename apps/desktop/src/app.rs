@@ -1479,6 +1479,7 @@ enum GitTreeRow<'a> {
         depth: usize,
         name: String,
         key: String,
+        path_prefix: String,
         count: usize,
         collapsed: bool,
     },
@@ -1502,11 +1503,14 @@ enum GitPanelRow {
     },
     Empty,
     Folder {
+        section: ScmSectionKind,
         depth: usize,
         name: String,
         key: String,
+        path_prefix: String,
         count: usize,
         collapsed: bool,
+        ordered: Rc<Vec<String>>,
     },
     File {
         section: ScmSectionKind,
@@ -1616,6 +1620,7 @@ fn collect_git_tree_rows<'a>(
             depth,
             name: name.to_string(),
             key,
+            path_prefix: format!("{prefix}{name}/"),
             count: group.len(),
             collapsed: is_collapsed,
         });
@@ -1634,6 +1639,17 @@ fn collect_git_tree_rows<'a>(
             .to_string();
         rows.push(GitTreeRow::File { depth, name, file });
     }
+}
+
+/// Paths in one section below a tree directory. This uses the section's
+/// already-shared path list, so a folder action does not need another copy of
+/// every descendant path in the row model.
+fn git_paths_under_directory(paths: &[String], prefix: &str) -> Vec<String> {
+    paths
+        .iter()
+        .filter(|path| path.starts_with(prefix))
+        .cloned()
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -5235,6 +5251,22 @@ mod tests {
         ];
         let refs: Vec<&GitFile> = files.iter().collect();
         let rows = git_tree_rows(&refs, "changed", &HashSet::new());
+        let directory_prefixes: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| match row {
+                GitTreeRow::Dir { path_prefix, .. } => Some(path_prefix.as_str()),
+                GitTreeRow::File { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            directory_prefixes,
+            vec![
+                "apps/",
+                "apps/desktop/",
+                "apps/desktop/src/",
+                "apps/desktop/src/ui/",
+            ]
+        );
         assert_eq!(
             tree_labels(&rows),
             vec![
@@ -5258,6 +5290,28 @@ mod tests {
                 "    dir src (2) [x]",
                 "file Cargo.toml",
             ]
+        );
+    }
+
+    #[test]
+    fn git_directory_action_selects_only_descendants() {
+        let paths = vec![
+            "apps/desktop/src/app.rs".to_string(),
+            "apps/desktop/src/ui/text_field.rs".to_string(),
+            "apps/desktop/src2/not_a_child.rs".to_string(),
+            "Cargo.toml".to_string(),
+        ];
+
+        assert_eq!(
+            git_paths_under_directory(&paths, "apps/desktop/src/"),
+            vec![
+                "apps/desktop/src/app.rs".to_string(),
+                "apps/desktop/src/ui/text_field.rs".to_string(),
+            ]
+        );
+        assert_eq!(
+            git_paths_under_directory(&paths, "apps/desktop/src/ui/"),
+            vec!["apps/desktop/src/ui/text_field.rs".to_string()]
         );
     }
 

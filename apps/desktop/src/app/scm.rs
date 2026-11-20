@@ -14,6 +14,12 @@ use cob_gitcmd::{GitCommand, PathPlatform};
 /// column does not shift as the pointer moves between rows.
 const GIT_ACTION_SLOT: f32 = 54.0;
 
+/// Tree indentation. The section chevron starts at the list row's normal
+/// padding; a top-level folder starts one visual step farther right so group
+/// headers and directory tree levels read as a hierarchy.
+const GIT_TREE_INDENT_STEP: f32 = 14.0;
+const GIT_TREE_TOP_LEVEL_INDENT: f32 = 18.0;
+
 /// Input for one background refresh in [`CobDeckApp::sync_git_async`]: reuse
 /// an open repository or open one from the workspace root.
 enum LocalGitStart {
@@ -122,12 +128,25 @@ impl CobDeckApp {
                 .child(self.tr("No changes", "没有更改"))
                 .into_any_element(),
             GitPanelRow::Folder {
+                section,
                 depth,
                 name,
                 key,
+                path_prefix,
                 count,
                 collapsed,
-            } => self.git_folder_row(*depth, name, key, *count, *collapsed, cx),
+                ordered,
+            } => self.git_folder_row(
+                *section,
+                *depth,
+                name,
+                key,
+                path_prefix,
+                *count,
+                *collapsed,
+                ordered.clone(),
+                cx,
+            ),
             GitPanelRow::File {
                 section,
                 depth,
@@ -197,7 +216,12 @@ impl CobDeckApp {
             cx.notify();
         }))
         .child(div().w(px(12.0)).child(if open { "▾" } else { "▸" }))
-        .child(div().child(self.tr(label_en, label_zh)))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgba(self.theme.text_secondary))
+                .child(self.tr(label_en, label_zh)),
+        )
         .child(div().flex_1())
         .child(
             div()
@@ -268,7 +292,7 @@ impl CobDeckApp {
             &self.theme,
             kit::RowProps {
                 depth,
-                indent_step: 14.0,
+                indent_step: GIT_TREE_INDENT_STEP,
                 ..kit::RowProps::list().selected(selected)
             },
         )
@@ -488,15 +512,35 @@ impl CobDeckApp {
 
     fn git_folder_row(
         &self,
+        section: ScmSectionKind,
         depth: usize,
         name: &str,
         key: &str,
+        path_prefix: &str,
         count: usize,
         collapsed: bool,
+        ordered: Rc<Vec<String>>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key_for_click = key.to_string();
         let display = name.to_string();
+        let stage_prefix = path_prefix.to_string();
+        let stage_ordered = ordered;
+        let stage_action = (section != ScmSectionKind::Staged).then(|| {
+            kit::row_action(
+                div().id(SharedString::from(format!("git-folder-stage-{key}"))),
+                &self.theme,
+                kit::ActionTone::Accent,
+            )
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                cx.stop_propagation();
+                this.git_stage_many(
+                    git_paths_under_directory(stage_ordered.as_ref(), &stage_prefix),
+                    cx,
+                );
+            }))
+            .child("+")
+        });
         kit::row(
             div()
                 .id(SharedString::from(format!("git-tree-{key}")))
@@ -504,8 +548,8 @@ impl CobDeckApp {
             &self.theme,
             kit::RowProps {
                 depth,
-                indent_step: 14.0,
-                padding_left: 6.0,
+                indent_step: GIT_TREE_INDENT_STEP,
+                padding_left: GIT_TREE_TOP_LEVEL_INDENT,
                 ..kit::RowProps::list()
             },
         )
@@ -537,6 +581,7 @@ impl CobDeckApp {
                 .text_color(rgba(self.theme.faint))
                 .child(count.to_string()),
         )
+        .when_some(stage_action, |row, action| row.child(action))
         .into_any_element()
     }
 
@@ -1037,14 +1082,18 @@ impl CobDeckApp {
                                     depth,
                                     name,
                                     key,
+                                    path_prefix,
                                     count,
                                     collapsed,
                                 } => rows.push(GitPanelRow::Folder {
+                                    section: kind,
                                     depth,
                                     name,
                                     key,
+                                    path_prefix,
                                     count,
                                     collapsed,
+                                    ordered: ordered.clone(),
                                 }),
                                 GitTreeRow::File { depth, name, file } => {
                                     let drag = file_drag(&file.path, &name);
@@ -1203,11 +1252,17 @@ impl CobDeckApp {
                 cx.notify();
             }))
             .child(div().w(px(12.0)).child(if graph_open { "▾" } else { "▸" }))
-            .child(div().flex_1().child(format!(
-                "{} · {}",
-                self.tr("GRAPH", "提交图"),
-                self.git_log.len()
-            )))
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(rgba(self.theme.text_secondary))
+                    .child(format!(
+                        "{} · {}",
+                        self.tr("GRAPH", "提交图"),
+                        self.git_log.len()
+                    )),
+            )
             .child(
                 div()
                     .text_xs()
