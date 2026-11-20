@@ -900,18 +900,33 @@ impl CobDeckApp {
         self.focus_editor_pending = false;
         // The plain editor scrolls through the virtualized list's base handle;
         // the diff view tracks `editor_scroll` directly.
-        let (bounds, offset) = {
+        let (bounds, offset, content_height) = {
             let scroll = self.editor_lines_scroll.0.borrow();
-            (scroll.base_handle.bounds(), scroll.base_handle.offset())
+            (
+                scroll.base_handle.bounds(),
+                scroll.base_handle.offset(),
+                scroll
+                    .last_item_size
+                    .map(|size| f32::from(size.contents.height)),
+            )
         };
         let local_x = f32::from(event.position.x - bounds.origin.x) - f32::from(offset.x);
         let local_y = f32::from(event.position.y - bounds.origin.y) - f32::from(offset.y);
-        let gutter = EDITOR_GUTTER * self.ui_scale();
+        let padding = f32::from(self.ui_px(EDITOR_PADDING));
+        let gutter = f32::from(self.ui_px(EDITOR_GUTTER));
+        let line_count = self
+            .active_file()
+            .map(|file| self.editor_line_index(file).len())
+            .unwrap_or(0);
+        let line_height = content_height.map_or(self.editor_line_height, |height| {
+            measured_editor_line_height(self.editor_line_height, height, line_count, padding)
+        });
         let (line, column) = editor_line_column(
             local_x,
             local_y,
             self.editor_char_width,
-            self.editor_line_height,
+            line_height,
+            padding,
             gutter,
         );
         let Some(file) = self.active_file() else {
@@ -922,7 +937,7 @@ impl CobDeckApp {
         }
         // Clicking a Quick Diff marker in the gutter opens the file's diff.
         let path = file.path.clone();
-        let in_gutter = local_x < EDITOR_PADDING + gutter;
+        let in_gutter = local_x < padding + gutter;
         let marked = self
             .quick_diff_marks
             .get(&path)
@@ -972,18 +987,34 @@ impl CobDeckApp {
         if file.binary || file.read_only {
             return;
         }
-        let (bounds, offset) = {
+        let (bounds, offset, content_height) = {
             let scroll = self.editor_lines_scroll.0.borrow();
-            (scroll.base_handle.bounds(), scroll.base_handle.offset())
+            (
+                scroll.base_handle.bounds(),
+                scroll.base_handle.offset(),
+                scroll
+                    .last_item_size
+                    .map(|size| f32::from(size.contents.height)),
+            )
         };
         let local_x = f32::from(event.position.x - bounds.origin.x) - f32::from(offset.x);
         let local_y = f32::from(event.position.y - bounds.origin.y) - f32::from(offset.y);
+        let padding = f32::from(self.ui_px(EDITOR_PADDING));
+        let gutter = f32::from(self.ui_px(EDITOR_GUTTER));
+        let line_count = self
+            .active_file()
+            .map(|file| self.editor_line_index(file).len())
+            .unwrap_or(0);
+        let line_height = content_height.map_or(self.editor_line_height, |height| {
+            measured_editor_line_height(self.editor_line_height, height, line_count, padding)
+        });
         let (line, column) = editor_line_column(
             local_x,
             local_y,
             self.editor_char_width,
-            self.editor_line_height,
-            EDITOR_GUTTER * self.ui_scale(),
+            line_height,
+            padding,
+            gutter,
         );
         if let Some(file) = self.active_file_mut() {
             if file.selection_anchor.is_none() {

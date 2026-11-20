@@ -4435,12 +4435,35 @@ fn editor_line_column(
     y: f32,
     char_width: f32,
     line_height: f32,
+    padding: f32,
     gutter: f32,
 ) -> (usize, usize) {
-    let line = ((y - EDITOR_PADDING).max(0.0) / line_height).floor() as usize;
-    let text_x = (x - EDITOR_PADDING - gutter).max(0.0);
+    let line = ((y - padding).max(0.0) / line_height).floor() as usize;
+    let text_x = (x - padding - gutter).max(0.0);
     let column = (text_x / char_width).round() as usize;
     (line, column)
+}
+
+/// The virtual list paints with its measured, pixel-snapped row height. The
+/// editor's configured line height can differ by a small fraction of a pixel
+/// at non-integral Windows scale factors; treating that difference as a row
+/// height accumulates into several lines after scrolling. Recover the height
+/// uniform_list actually used from its content extent.
+fn measured_editor_line_height(
+    configured: f32,
+    content_height: f32,
+    line_count: usize,
+    padding: f32,
+) -> f32 {
+    if line_count == 0 {
+        return configured;
+    }
+    let measured = (content_height - padding * 2.0) / line_count as f32;
+    if measured.is_finite() && measured >= configured * 0.5 && measured <= configured * 2.0 {
+        measured
+    } else {
+        configured
+    }
 }
 
 fn move_cursor_line(file: &mut OpenFile, down: bool) {
@@ -5140,6 +5163,7 @@ mod tests {
                 EDITOR_PADDING,
                 EDITOR_CHAR_WIDTH,
                 EDITOR_LINE_HEIGHT,
+                EDITOR_PADDING,
                 EDITOR_GUTTER,
             ),
             (0, 0)
@@ -5151,6 +5175,7 @@ mod tests {
                 EDITOR_PADDING + EDITOR_LINE_HEIGHT * 2.4,
                 EDITOR_CHAR_WIDTH,
                 EDITOR_LINE_HEIGHT,
+                EDITOR_PADDING,
                 EDITOR_GUTTER,
             ),
             (2, 3)
@@ -5162,6 +5187,7 @@ mod tests {
                 1.0,
                 EDITOR_CHAR_WIDTH,
                 EDITOR_LINE_HEIGHT,
+                EDITOR_PADDING,
                 EDITOR_GUTTER,
             ),
             (0, 0)
@@ -5176,9 +5202,33 @@ mod tests {
             EDITOR_PADDING + EDITOR_LINE_HEIGHT * 500.0,
             EDITOR_CHAR_WIDTH,
             EDITOR_LINE_HEIGHT,
+            EDITOR_PADDING,
             EDITOR_GUTTER,
         );
         assert_eq!(line_column_offset(text, line, column), text.len());
+    }
+
+    #[test]
+    fn measured_row_height_keeps_deep_editor_clicks_on_the_painted_line() {
+        // At 125% Windows scaling an 18px logical row can paint as 23 device
+        // pixels, or 18.4 logical pixels. A click on line 350 must not use the
+        // configured 18px height against the list's 18.4px scroll extent.
+        let configured = 18.0;
+        let painted = 18.4;
+        let clicked_index = 349;
+        let local_y = EDITOR_PADDING * 2.0 + clicked_index as f32 * painted;
+        let reported_content_height = 386.0 * painted + EDITOR_PADDING * 2.0;
+        let measured =
+            measured_editor_line_height(configured, reported_content_height, 386, EDITOR_PADDING);
+        let (line, _) = editor_line_column(
+            EDITOR_PADDING + EDITOR_GUTTER,
+            local_y,
+            EDITOR_CHAR_WIDTH,
+            measured,
+            EDITOR_PADDING,
+            EDITOR_GUTTER,
+        );
+        assert_eq!(line, clicked_index);
     }
 
     #[test]
