@@ -27,6 +27,15 @@ fn context_menu_size(target: &ContextMenuTarget, editor_count: usize) -> (f32, f
     }
 }
 
+fn git_file_path(root: &str, path: &str, remote: bool) -> String {
+    let relative_path = path.trim_start_matches('/');
+    if remote {
+        format!("{}/{}", root.trim_end_matches('/'), relative_path)
+    } else {
+        Path::new(root).join(relative_path).display().to_string()
+    }
+}
+
 /// Move the keyboard highlight over the enabled rows. `enabled` holds the
 /// visual indices of rows that can run; `current` is the highlight before the
 /// move (an index into `enabled`). Wraps from the first/last enabled row.
@@ -1051,6 +1060,29 @@ impl CobDeckApp {
                     },
                     cx,
                 ));
+                let copy_root = self
+                    .remote_git
+                    .as_ref()
+                    .map(|remote| (remote.root.clone(), true))
+                    .or_else(|| {
+                        self.git_status
+                            .as_ref()
+                            .map(|status| (status.root.to_string_lossy().into_owned(), false))
+                    });
+                let copy_path = target_path.clone();
+                items.push(self.context_item_enabled(
+                    "ctx-git-copy-file-path",
+                    self.tr("Copy file path", "复制文件路径"),
+                    false,
+                    copy_root.is_some(),
+                    move |_this, _window, cx| {
+                        if let Some((root, remote)) = copy_root.as_ref() {
+                            let text = git_file_path(root, &copy_path, *remote);
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
+                    },
+                    cx,
+                ));
                 if kind == ScmSectionKind::Staged {
                     let paths = paths.clone();
                     items.push(self.context_item(
@@ -1190,7 +1222,9 @@ impl CobDeckApp {
 
 #[cfg(test)]
 mod tests {
-    use super::next_enabled_index;
+    use std::path::Path;
+
+    use super::{git_file_path, next_enabled_index};
 
     #[test]
     fn keyboard_navigation_skips_disabled_rows_and_stops_at_the_edges() {
@@ -1203,5 +1237,20 @@ mod tests {
         assert_eq!(next_enabled_index(&enabled, Some(2), false), Some(5));
         assert_eq!(next_enabled_index(&enabled, Some(0), true), Some(0));
         assert_eq!(next_enabled_index(&[], None, false), None);
+    }
+
+    #[test]
+    fn git_file_paths_join_the_active_root() {
+        assert_eq!(
+            git_file_path("/home/me/repo/", "/src/main.rs", true),
+            "/home/me/repo/src/main.rs"
+        );
+        assert_eq!(
+            git_file_path("workspace", "src/main.rs", false),
+            Path::new("workspace")
+                .join("src/main.rs")
+                .display()
+                .to_string()
+        );
     }
 }
