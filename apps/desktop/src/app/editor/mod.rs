@@ -1726,14 +1726,7 @@ impl CobDeckApp {
                     .w(px(SPLITTER_GRAB_WIDTH))
                     .h_full()
                     .cursor(CursorStyle::ResizeLeftRight)
-                    .on_drag(EditorResizeDrag, {
-                        let theme = self.theme.clone();
-                        move |_, _, _, cx| {
-                            cx.new(|_| DragGhost {
-                                theme: theme.clone(),
-                            })
-                        }
-                    })
+                    .on_drag(EditorResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, _event, _window, cx| {

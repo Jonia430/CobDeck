@@ -942,7 +942,6 @@ impl CobDeckApp {
         }
 
         let section_group = SharedString::from("collapsed-sidebar-section-splitter");
-        let section_drag_theme = self.theme.clone();
         div()
             .id("collapsed-sidebar")
             .w(px(DOCK_RAIL_WIDTH))
@@ -1039,10 +1038,8 @@ impl CobDeckApp {
                     .flex_shrink_0()
                     .group(section_group.clone())
                     .cursor(CursorStyle::ResizeUpDown)
-                    .on_drag(SidebarSectionDrag, move |_, _, _, cx| {
-                        cx.new(|_| HorizontalDragGhost {
-                            theme: section_drag_theme.clone(),
-                        })
+                    .on_drag(SidebarSectionDrag, |_, _, _, cx| {
+                        cx.new(|_| HorizontalDragGhost)
                     })
                     .on_click(cx.listener(|this, event: &ClickEvent, _window, cx| {
                         let is_double = matches!(
@@ -1395,7 +1392,6 @@ impl CobDeckApp {
         // sidebar's internal proportion: pane sizes and PTY sizes do not move,
         // so this deliberately does not touch `HoldResize`/`HoldPty`.
         let section_group = SharedString::from("sidebar-section-splitter");
-        let section_drag_theme = self.theme.clone();
         let section_splitter = div()
             .id("sidebar-section-splitter")
             .relative()
@@ -1403,10 +1399,8 @@ impl CobDeckApp {
             .flex_shrink_0()
             .group(section_group.clone())
             .cursor(CursorStyle::ResizeUpDown)
-            .on_drag(SidebarSectionDrag, move |_, _, _, cx| {
-                cx.new(|_| HorizontalDragGhost {
-                    theme: section_drag_theme.clone(),
-                })
+            .on_drag(SidebarSectionDrag, |_, _, _, cx| {
+                cx.new(|_| HorizontalDragGhost)
             })
             .on_click(cx.listener(|this, event: &ClickEvent, _window, cx| {
                 let is_double = matches!(
@@ -1939,7 +1933,6 @@ impl CobDeckApp {
     }
     pub(super) fn sidebar_gutter(&self, cx: &mut Context<Self>) -> AnyElement {
         let group = SharedString::from("sidebar-splitter");
-        let drag_theme = self.theme.clone();
         div()
             .relative()
             .w(px(SPLITTER_WIDTH))
@@ -1975,11 +1968,7 @@ impl CobDeckApp {
                     .w(px(SPLITTER_GRAB_WIDTH))
                     .h_full()
                     .cursor(CursorStyle::ResizeLeftRight)
-                    .on_drag(SidebarResizeDrag, move |_, _, _, cx| {
-                        cx.new(|_| DragGhost {
-                            theme: drag_theme.clone(),
-                        })
-                    })
+                    .on_drag(SidebarResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, _event, _window, cx| {
@@ -2273,7 +2262,6 @@ impl CobDeckApp {
                 let first_el = self.render_node(tab_id, first, window, cx);
                 let second_el = self.render_node(tab_id, second, window, cx);
                 let entity = cx.entity();
-                let drag_theme = self.theme.clone();
                 let drag = SplitDrag {
                     tab_id: tab_id.to_string(),
                     split_id: split_id.clone(),
@@ -2335,9 +2323,7 @@ impl CobDeckApp {
                             let _ = hold_entity.update(cx, |this, cx| {
                                 this.begin_split_drag(cx);
                             });
-                            cx.new(|_| DragGhost {
-                                theme: drag_theme.clone(),
-                            })
+                            cx.new(|_| DragGhost)
                         }
                     });
                 let container = match direction {

@@ -1884,9 +1884,10 @@ struct EditorResizeDrag;
 #[derive(Clone, Debug)]
 struct DockResizeDrag;
 
-struct DragGhost {
-    theme: Arc<theme::ThemeSnapshot>,
-}
+/// GPUI requires a renderable view as the drag image. Resize splitters use a
+/// zero-sized one: the native resize cursor already identifies the drag, and a
+/// pointer-following image would keep moving after the ratio reaches its clamp.
+struct DragGhost;
 
 /// Drag payload for a file row.
 ///
@@ -1945,18 +1946,17 @@ impl Render for FileDragGhost {
 
 impl Render for DragGhost {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().w(px(2.0)).h(px(28.0)).bg(rgba(self.theme.accent))
+        div().w(px(0.0)).h(px(0.0))
     }
 }
 
-/// The same accent line turned horizontal, for the sidebar's section splitter.
-struct HorizontalDragGhost {
-    theme: Arc<theme::ThemeSnapshot>,
-}
+/// Horizontal counterpart retained so section drags still carry their own
+/// payload without painting a pointer-following image.
+struct HorizontalDragGhost;
 
 impl Render for HorizontalDragGhost {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().w(px(28.0)).h(px(2.0)).bg(rgba(self.theme.accent))
+        div().w(px(0.0)).h(px(0.0))
     }
 }
 

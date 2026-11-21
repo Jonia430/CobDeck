@@ -127,7 +127,6 @@ impl CobDeckApp {
                         .bg(self.splitter_bg()),
                 )
         });
-        let drag_theme = self.theme.clone();
         // Painted after the dock panel and extending into it, so the grab
         // area never overlaps the terminal scrollbar on the left.
         let resizer_handle = self.show_dock.then(|| {
@@ -144,11 +143,7 @@ impl CobDeckApp {
                 .w(px(SPLITTER_GRAB_WIDTH))
                 .h_full()
                 .cursor(CursorStyle::ResizeLeftRight)
-                .on_drag(DockResizeDrag, move |_, _, _, cx| {
-                    cx.new(|_| DragGhost {
-                        theme: drag_theme.clone(),
-                    })
-                })
+                .on_drag(DockResizeDrag, |_, _, _, cx| cx.new(|_| DragGhost))
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(|this, _event, _window, cx| {
