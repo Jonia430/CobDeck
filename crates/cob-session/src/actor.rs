@@ -2768,11 +2768,39 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         let frame = wait_for_size(&handle, 12, 8);
+        // The pane is narrower than `PTY_MIN_COLS`, so ConPTY keeps a
+        // 20-column buffer and repaints 20 columns into a 12-column grid:
+        // the prompt wraps, and the extra rows scroll its start into
+        // scrollback. The alacritty backend repairs that by moving the
+        // viewport boundary (`reveal_wrapped_top_line`); libghostty-vt 1.0.1
+        // exposes no grid surgery, so the Ghostty backend keeps the start in
+        // scrollback instead. The content must still be there -- scrolling up
+        // has to show it -- which is what the branch below pins.
+        #[cfg(not(feature = "vt-ghostty"))]
         assert!(
             first_visible_content(&frame).is_some_and(|line| line.starts_with("PS ")),
             "prompt start disappeared after the ConPTY repaint:\n{}",
             frame.visible_text()
         );
+        #[cfg(feature = "vt-ghostty")]
+        {
+            assert!(
+                frame.history_size > 0,
+                "the wrapped prompt start must be in scrollback:\n{}",
+                frame.visible_text()
+            );
+            handle.scroll(8);
+            assert!(
+                wait_for_text(&handle, "PS ", Duration::from_secs(3)),
+                "the prompt start was lost, not just scrolled out:\n{}",
+                handle
+                    .frames
+                    .peek()
+                    .map(|frame| frame.visible_text())
+                    .unwrap_or_default()
+            );
+            handle.scroll_to_bottom();
+        }
 
         handle.resize(70, 14);
         wait_for_size(&handle, 70, 14);

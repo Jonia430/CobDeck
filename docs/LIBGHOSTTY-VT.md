@@ -372,14 +372,11 @@ ghostty_render_state_update(state, terminal)
 ```powershell
 cargo test -p cob-term --features vt-ghostty     # 46 passed（后端契约 + Kitty 编码）
 cargo test -p cob-term                            # 48 passed（alacritty 不变）
-cargo test -p cob-session --features vt-ghostty   # 54 passed, 2 failed（见下；默认后端 55/1）
-cargo build -p cobdeck --features vt-ghostty      # 成功
+cargo test -p cob-session --features vt-ghostty   # 56 passed（与默认后端相同）
+cargo check -p cobdeck --all-targets --features vt-ghostty  # 成功
 ```
 
-`cob-session` 的两个失败：
-
-1. `conpty_resize_updates_dimensions_and_keeps_the_prompt`：真实语义差异——收窄后 `reveal_wrapped_top_line` 无等价物，prompt 起点被推进 scrollback。这是文档 §7.5 记录的 S3 待办。
-2. `powershell_history_moves_when_the_default_is_unwritable`：`master` 上同样失败（本机权限环境），与后端无关；并行跑测试时偶尔连带 `conpty_resize...` 因 WindowsApps 别名报 os error 1920，单独重跑即过。
+`conpty_resize_updates_dimensions_and_keeps_the_prompt` 曾是两个后端差异之一，现按后端分支断言：alacritty 仍要求 prompt 开头留在视口；Ghostty 要求开头在 scrollback、上滚可见、拉宽后完整（见 §12.4 与 `RESIZE.md`）。`powershell_history_moves_when_the_default_is_unwritable` 与本机权限环境有关（`master` 上也出现过失败），与后端无关；并行跑测试时偶尔因 WindowsApps 别名报 os error 1920，单独重跑即过。
 
 真实窗口冒烟：带 feature 的 debug exe 在隔离 `COBDECK_STATE_DIR` 下启动，PowerShell 7 提示符、ANSI 颜色、中文错误文本均正确；窗口 1200×700→1600×900 缩放后 prompt 仍在底部、无重复行；`cobdeck.log` 无新增错误（`RefCell already borrowed` 在 alacritty 构建同样出现）。
 
@@ -393,7 +390,7 @@ cargo build -p cobdeck --features vt-ghostty      # 成功
 
 | 差距 | 影响 | 处理建议 |
 | --- | --- | --- |
-| 顶部折行修复无等价物 | 收窄时 prompt 起点丢进历史（唯一真实回归） | S3 在 Ghostty 侧研究 reflow/scroll 组合，或在宿主侧用 scroll_viewport 补偿 |
+| 顶部折行修复无等价物 | 仅当 pane 窄于 `PTY_MIN_COLS` 时，ConPTY 的 20 列重绘把 prompt 起点推进历史；内容不丢，上滚可见 | 已接受并写入 LIMITATIONS/RESIZE（2026-11-21）；等内核暴露网格边界接口再做等价修复 |
 | `FrameCell.zero` 仅 2 槽 | 2027 开启后 ZWJ 簇被截断到 3 个码点 | 按文档 §2.3 扩成可变字素存储并改 UI；在此之前建议不开启 2027 |
 | `dump()` 逐 cell 走 grid ref | 10k 行诊断路径较慢，不宜进每帧 | 仅测试/诊断使用；如需生产级导出改用 formatter |
 | 搜索大小写 | 仅 ASCII 忽略大小写；匹配按 newest→oldest | 封装层折叠或写入 LIMITATIONS |

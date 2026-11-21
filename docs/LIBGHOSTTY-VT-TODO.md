@@ -24,8 +24,13 @@
 
 ### A2. 收窄时的顶部折行（唯一已知行为回归）
 
-- [ ] `conpty_resize_updates_dimensions_and_keeps_the_prompt` 在 Ghostty 下失败：prompt 起点被推进 scrollback。
-- [ ] 方案二选一：在 Ghostty 侧用 scroll/reflow 组合补偿，或接受差异并写入 LIMITATIONS（同时撤回 `docs/RESIZE.md` 的对应承诺）。
+已结论（2026-11-21）：接受差异并记录，等待内核提供网格边界接口。
+
+- [x] 定位根因：pane 窄于 `PTY_MIN_COLS`（20 列）时 PTY 仍按 20 列运行，ConPTY 的 20 列重绘在更窄的网格里折行上滚；不是 Ghostty reflow 丢行（纯 `60→12` reflow 探针内容完整，开头仍在视口）。
+- [x] 试过 `resize_pull_scrollback = true`：对 ConPTY 重绘无效（重绘按自己的 20 列缓冲覆盖），维持本地 `false`。
+- [x] `conpty_resize_updates_dimensions_and_keeps_the_prompt` 改为按后端分支断言：alacritty 仍断言 prompt 开头可见；Ghostty 断言开头在 scrollback、向上滚动可见、拉宽后完整。
+- [x] 写入 `docs/LIMITATIONS.md` 与 `docs/RESIZE.md`；两个后端 `cob-session` 均 56 passed。
+- [ ] 若后续 libghostty-vt 暴露网格/视口边界改写接口，再实现等价修复；vendor 升级时复查（`LIBGHOSTTY-VT.md` §12.4）。
 - [ ] 删除 vendor 补丁前，先移植/保留三个 vendor 测试的语义。
 
 ### A3. 真实环境冒烟
@@ -92,7 +97,7 @@ cargo build -p cobdeck --release --features vt-ghostty
 
 # 测试
 cargo test -p cob-term --features vt-ghostty        # 46
-cargo test -p cob-session --features vt-ghostty     # 54 + 2 known（顶部折行、本机权限）
+cargo test -p cob-session --features vt-ghostty     # 56（与默认后端相同）
 cargo test --workspace --no-run                     # 两种 feature 都能编译
 
 # 软件渲染策略冒烟
