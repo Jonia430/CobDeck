@@ -1,0 +1,293 @@
+//! Contract tests for the libghostty-vt backend.
+//!
+//! These mirror the backend-independent assertions of the alacritty tests.
+//! Reflow/pull/top-anchor expectations differ by design and are covered in
+//! `docs/LIBGHOSTTY-VT.md`, not here.
+
+use super::*;
+
+#[test]
+fn basic_output() {
+    let mut term = Terminal::new(40, 10, 1000);
+    term.feed(b"hello\r\nworld");
+    let frame = term.frame();
+    assert_eq!(frame.row_text(0).trim_end(), "hello");
+    assert_eq!(frame.row_text(1).trim_end(), "world");
+    assert_eq!(frame.cursor.row, 1);
+    assert_eq!(frame.cursor.col, 5);
+}
+
+#[test]
+fn dim_inverse_and_hidden_paint_from_resolved_colors() {
+    let mut term = Terminal::new(10, 2, 10);
+    term.feed(b"\x1b[2;7mX\x1b[0m ");
+    let frame = term.frame();
+    let inverse = *frame.cell(0, 0).expect("cell");
+    assert_eq!(inverse.ch, 'X');
+    assert_ne!(inverse.fg, inverse.bg, "inverse must swap fg and bg");
+
+    term.feed(b"\x1b[8mY");
+    let frame = term.frame();
+    let hidden = *frame.cell(0, 2).expect("cell");
+    assert_eq!(hidden.ch, 'Y');
+    assert_eq!(hidden.fg, hidden.bg, "a hidden cell paints its background");
+}
+
+#[test]
+fn default_background_cells_are_marked() {
+    let mut term = Terminal::new(10, 2, 10);
+    term.feed(b"A\x1b[41mB\x1b[49mC\x1b[7mD");
+    let frame = term.frame();
+    assert!(frame.cells[0].bg_default, "plain output uses the pane base");
+    assert!(!frame.cells[1].bg_default, "SGR 41 sets a real background");
+    assert!(frame.cells[2].bg_default, "SGR 49 restores the default");
+    assert!(!frame.cells[3].bg_default, "INVERSE paints the foreground");
+}
+
+#[test]
+fn sgr_58_underline_colour_reaches_the_frame() {
+    let mut term = Terminal::new(10, 2, 10);
+    term.feed(b"\x1b[4;58:2::255:0:0mX");
+    let frame = term.frame();
+    assert!(frame.cells[0].style.underline);
+    assert_eq!(
+        frame.cells[0].style.underline_color,
+        Some(Rgb::new(255, 0, 0))
+    );
+}
+
+#[test]
+fn a_cursor_on_a_wide_character_spacer_uses_the_glyph_column() {
+    let mut term = Terminal::new(10, 3, 10);
+    term.feed("中".as_bytes());
+    term.feed(b"\x1b[1;2H");
+    let frame = term.frame();
+    assert!(frame.cells[0].wide, "{:?}", frame.cells[0]);
+    assert!(frame.cells[1].spacer, "{:?}", frame.cells[1]);
+    assert_eq!(frame.cursor.col, 0);
+}
+
+#[test]
+fn osc8_hyperlinks_cover_only_the_span() {
+    let mut term = Terminal::new(20, 2, 10);
+    term.feed(b"\x1b]8;;https://example.com\x1b\\go\x1b]8;;\x1b\\ there");
+    let frame = term.frame();
+    assert_eq!(frame.hyperlink(0, 0), Some("https://example.com"));
+    assert_eq!(frame.hyperlink(0, 1), Some("https://example.com"));
+    assert_eq!(frame.hyperlink(0, 3), None);
+    assert_eq!(frame.hyperlink(9, 0), None);
+}
+
+#[test]
+fn osc52_stores_reach_the_clipboard_and_never_the_grid() {
+    let mut term = Terminal::new(20, 3, 100);
+    let output = term.feed(b"\x1b]52;c;aGVsbG8=\x07");
+    assert_eq!(output.clipboard, vec!["hello".to_string()]);
+    assert!(output.pty_write.is_empty(), "a store must not be answered");
+    assert!(!term.frame().visible_text().contains("hello"));
+}
+
+#[test]
+fn osc_titles_leave_the_grid_and_the_title_to_the_session_tracker() {
+    let mut term = Terminal::new(30, 3, 100);
+    let output = term.feed(b"\x1b]0;zero title\x07\x1b]2;window title\x07ok");
+    assert!(output.pty_write.is_empty(), "a title set is not a query");
+    assert!(output.clipboard.is_empty());
+    let frame = term.frame();
+    assert!(frame.visible_text().contains("ok"));
+    assert!(!frame.visible_text().contains("title"));
+}
+
+#[test]
+fn synchronized_output_freezes_the_published_picture() {
+    let mut term = Terminal::new(20, 3, 100);
+    assert!(!term.synchronized());
+    term.feed(b"\x1b[?2026hhello");
+    assert!(term.synchronized());
+    // The kernel's grid already holds the new text; the host contract is that
+    // the published picture stays at the pre-hold state.
+    assert_eq!(term.frame().row_text(0).trim_end(), "");
+
+    term.feed(b"\x1b[?2026l");
+    assert!(!term.synchronized());
+    assert_eq!(term.frame().row_text(0).trim_end(), "hello");
+}
+
+#[test]
+fn expired_synchronized_update_is_released() {
+    let mut term = Terminal::new(20, 3, 100);
+    term.feed(b"\x1b[?2026hstalled");
+    assert!(term.flush_sync_if_expired().is_none(), "too early");
+    std::thread::sleep(Duration::from_millis(180));
+    assert!(term.flush_sync_if_expired().is_some());
+    assert!(!term.synchronized());
+    assert_eq!(term.frame().row_text(0).trim_end(), "stalled");
+}
+
+#[test]
+fn win32_input_mode_is_tracked() {
+    let mut term = Terminal::new(20, 5, 100);
+    assert!(!term.frame().modes.win32_input, "off by default");
+    term.feed(b"\x1b[?9001h");
+    assert!(
+        term.frame().modes.win32_input,
+        "DECSET 9001 asks for Win32 input records"
+    );
+    term.feed(b"\x1b[?9001l");
+    assert!(!term.frame().modes.win32_input);
+}
+
+#[test]
+fn terminal_reports_cursor_position() {
+    let mut term = Terminal::new(20, 5, 100);
+    let output = term.feed(b"\x1b[6n");
+    assert!(!output.pty_write.is_empty(), "DSR must be answered");
+    assert!(output.pty_write.starts_with(b"\x1b["));
+}
+
+#[test]
+fn scrolling_moves_the_viewport_through_history() {
+    let mut term = Terminal::new(20, 3, 100);
+    for line in 0..10 {
+        term.feed(format!("line {line}\r\n").as_bytes());
+    }
+    assert_eq!(term.scroll_display_offset(), 0);
+
+    term.scroll(2);
+    let frame = term.frame();
+    assert_eq!(frame.display_offset, 2);
+    assert_eq!(frame.row_text(0).trim_end(), "line 6");
+    assert_eq!(frame.row_text(2).trim_end(), "line 8");
+
+    term.scroll(-1);
+    assert_eq!(term.scroll_display_offset(), 1);
+    term.scroll_to_bottom();
+    assert_eq!(term.scroll_display_offset(), 0);
+}
+
+#[test]
+fn scroll_to_targets_an_absolute_offset_and_clamps() {
+    let mut term = Terminal::new(20, 3, 100);
+    for line in 0..10 {
+        term.feed(format!("line {line}\r\n").as_bytes());
+    }
+    let history = term.frame().history_size;
+    assert!(history > 3);
+
+    term.scroll_to(history / 2);
+    assert_eq!(term.scroll_display_offset(), history / 2);
+
+    term.scroll_to(history + 100);
+    assert_eq!(term.scroll_display_offset(), history);
+
+    term.scroll_to(0);
+    assert_eq!(term.scroll_display_offset(), 0);
+}
+
+#[test]
+fn search_reaches_scrollback_and_reports_columns() {
+    let mut term = Terminal::new(20, 3, 100);
+    term.feed(b"alpha needle\r\n");
+    for _ in 0..6 {
+        term.feed(b"filler\r\n");
+    }
+    term.feed(b"beta NEEDLE\r\n");
+    let matches = term.search("needle", 10);
+    assert_eq!(matches.len(), 2, "{matches:?}");
+    assert!(matches[0].line < 0, "{matches:?}");
+    assert_eq!(matches[0].start_col, 6);
+    assert_eq!(matches[0].end_col, 11);
+    assert_eq!(matches[1].start_col, 5);
+    assert_eq!(matches[1].end_col, 10);
+}
+
+#[test]
+fn search_caps_results_and_ignores_an_empty_query() {
+    let mut term = Terminal::new(20, 4, 100);
+    for _ in 0..20 {
+        term.feed(b"hit\r\n");
+    }
+    assert_eq!(term.search("hit", 5).len(), 5);
+    assert!(term.search("", 5).is_empty());
+    assert!(term.search("hit", 0).is_empty());
+}
+
+#[test]
+fn visible_lines_reads_the_live_screen_without_scrollback() {
+    let mut term = Terminal::new(10, 4, 100);
+    for i in 0..8 {
+        term.feed(format!("L{i}\r\n").as_bytes());
+    }
+    assert_eq!(term.visible_lines(), ["L5", "L6", "L7", ""]);
+
+    term.scroll(100);
+    assert_eq!(term.visible_lines(), ["L5", "L6", "L7", ""]);
+}
+
+#[test]
+fn visible_lines_into_reuses_the_row_buffers() {
+    let mut term = Terminal::new(20, 3, 100);
+    term.feed(b"one\r\ntwo\r\nthree");
+    let mut lines = Vec::new();
+    term.visible_lines_into(&mut lines);
+    assert_eq!(lines, ["one", "two", "three"]);
+    let pointers: Vec<*const u8> = lines.iter().map(|line| line.as_ptr()).collect();
+
+    term.feed(b"\r\x1b[2Kshort");
+    term.visible_lines_into(&mut lines);
+    assert_eq!(lines, ["one", "two", "short"]);
+    assert_eq!(
+        lines.iter().map(|line| line.as_ptr()).collect::<Vec<_>>(),
+        pointers,
+        "the row Strings must be reused, not reallocated"
+    );
+}
+
+#[test]
+fn a_custom_palette_reaches_every_frame_cell() {
+    let mut term = Terminal::new(20, 2, 10);
+    let before = term.frame().generation;
+    let mut palette = Palette {
+        foreground: Rgb::new(1, 2, 3),
+        background: Rgb::new(4, 5, 6),
+        ..Palette::default()
+    };
+    palette.ansi[1] = Rgb::new(200, 0, 0);
+    palette.ansi[9] = Rgb::new(255, 128, 0);
+    term.set_palette(palette);
+    assert!(term.frame().generation > before);
+
+    term.feed(b"\x1b[31mR\x1b[1;31mB\x1b[0mD");
+    let frame = term.frame();
+    assert_eq!(frame.cells[0].ch, 'R');
+    assert_eq!(frame.cells[0].fg, Rgb::new(200, 0, 0));
+    assert_eq!(frame.cells[1].fg, Rgb::new(255, 128, 0));
+    assert_eq!(frame.cells[2].fg, Rgb::new(1, 2, 3));
+    assert!(
+        frame.cells.iter().all(|cell| cell.bg == Rgb::new(4, 5, 6)),
+        "a cell kept the previous background"
+    );
+}
+
+#[test]
+fn size_queries_report_the_painted_cell_metrics() {
+    let mut term = Terminal::new(80, 24, 100);
+    term.set_cell_size(9, 18);
+    let output = term.feed(b"\x1b[14t\x1b[16t");
+    let text = String::from_utf8_lossy(&output.pty_write);
+    assert!(text.contains("\x1b[4;432;720t"), "CSI 14 t: {text:?}");
+    assert!(text.contains("\x1b[6;18;9t"), "CSI 16 t: {text:?}");
+}
+
+#[test]
+fn dump_reads_scrollback_and_the_screen_exactly_once() {
+    let mut term = Terminal::new(20, 3, 100);
+    for line in 0..8 {
+        term.feed(format!("line {line}\r\n").as_bytes());
+    }
+    let dump = term.dump();
+    for line in 0..8 {
+        let needle = format!("line {line}");
+        assert_eq!(dump.matches(&needle).count(), 1, "{needle} in {dump:?}");
+    }
+}

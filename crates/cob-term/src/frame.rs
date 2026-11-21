@@ -135,6 +135,10 @@ pub struct Modes {
     pub alternate_screen: bool,
     pub show_cursor: bool,
     pub focus_events: bool,
+    /// Kitty keyboard protocol flags (DECSET 2026-independent `CSI > flags u`).
+    /// Zero means the application did not enable the protocol. Stage 2 moves
+    /// key encoding to the kernel encoder and consumes these flags.
+    pub kitty_keyboard: u8,
     /// DECSET 9001: the program asked for Win32 input mode records. When set,
     /// non-ASCII text has to be encoded as `CSI Vk;Sc;Uc;Kd;Cs;Rc _` records;
     /// ConPTY's raw UTF-8 input path drops some multi-byte characters (for
@@ -162,6 +166,7 @@ impl Modes {
             show_cursor: mode.contains(TermMode::SHOW_CURSOR),
             focus_events: mode.contains(TermMode::FOCUS_IN_OUT),
             win32_input: mode.contains(TermMode::WIN32_INPUT),
+            kitty_keyboard: 0,
         }
     }
 

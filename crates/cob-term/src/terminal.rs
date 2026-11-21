@@ -104,6 +104,17 @@ struct PostResizeRepaint {
 }
 
 impl Terminal {
+    /// Backend-parity constructor. The alacritty backend has no pull option, so
+    /// the options are ignored; only the Ghostty backend consumes them.
+    pub fn new_with_options(
+        cols: u16,
+        rows: u16,
+        scrollback: usize,
+        _options: crate::TerminalOptions,
+    ) -> Self {
+        Self::new(cols, rows, scrollback)
+    }
+
     pub fn new(cols: u16, rows: u16, scrollback: usize) -> Self {
         let cols = cols.max(2);
         let rows = rows.max(1);

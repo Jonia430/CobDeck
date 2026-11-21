@@ -6,6 +6,11 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+# Use the libghostty-vt VT kernel instead of alacritty_terminal.
+vt-ghostty = ["cob-term/vt-ghostty"]
+
 [dependencies]
 cob-brand.workspace = true
 cob-term.workspace = true
