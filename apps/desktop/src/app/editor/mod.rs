@@ -2374,11 +2374,6 @@ impl CobDeckApp {
             .into_any_element()
     }
 
-    pub(super) fn next_id(&mut self, prefix: &str) -> String {
-        self.next_id += 1;
-        format!("{prefix}{}", self.next_id)
-    }
-
     pub(super) fn active_file(&self) -> Option<&OpenFile> {
         self.editors.get(self.active_editor)
     }

@@ -54,6 +54,7 @@ async-channel.workspace = true
 tokio.workspace = true
 dirs.workspace = true
 notify.workspace = true
+uuid.workspace = true
 gpui = { version = "0.2.2", default-features = false, features = ["windows-manifest"] }
 
 [target.'cfg(windows)'.dependencies]

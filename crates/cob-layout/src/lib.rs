@@ -475,7 +475,27 @@ impl Layout {
     }
 
     pub fn add_tab(&mut self, tab: TabLayout) -> bool {
-        if self.tabs.iter().any(|existing| existing.id == tab.id) {
+        let leaves = tab.leaves();
+        let mut unique_leaves = HashSet::new();
+        let split_ids = tab.split_ids();
+        let mut unique_splits = HashSet::new();
+        if tab.id.is_empty()
+            || tab.root.is_none()
+            || leaves
+                .iter()
+                .any(|pane_id| pane_id.is_empty() || !unique_leaves.insert(*pane_id))
+            || split_ids
+                .iter()
+                .any(|split_id| split_id.is_empty() || !unique_splits.insert(*split_id))
+            || self.tabs.iter().any(|existing| {
+                existing.id == tab.id
+                    || leaves.iter().any(|pane_id| existing.contains(pane_id))
+                    || existing
+                        .split_ids()
+                        .into_iter()
+                        .any(|split_id| unique_splits.contains(split_id))
+            })
+        {
             return false;
         }
         self.active_tab = Some(tab.id.clone());
@@ -554,6 +574,20 @@ impl Layout {
         new_pane_id: impl Into<String>,
         ratio: f32,
     ) -> bool {
+        let split_id = split_id.into();
+        let new_pane_id = new_pane_id.into();
+        if split_id.is_empty()
+            || new_pane_id.is_empty()
+            || self.tabs.iter().any(|tab| {
+                tab.contains(&new_pane_id)
+                    || tab
+                        .split_ids()
+                        .into_iter()
+                        .any(|existing| existing == split_id.as_str())
+            })
+        {
+            return false;
+        }
         let Some(tab) = self.tab_mut(tab_id) else {
             return false;
         };
@@ -562,7 +596,7 @@ impl Layout {
         };
         let new_leaf = PaneNode::leaf(new_pane_id);
         let replacement = PaneNode::Split {
-            split_id: split_id.into(),
+            split_id,
             direction,
             ratio: ratio.clamp(MIN_RATIO, MAX_RATIO),
             first: Box::new(PaneNode::leaf(pane_id)),
@@ -699,6 +733,9 @@ impl Layout {
             }
             tab.ensure_active_pane();
         }
+        // A pane alias removed above can leave its tab with no root. Such a
+        // tab cannot own a session and must not survive the repair.
+        self.tabs.retain(|tab| !tab.is_empty());
         if self
             .active_tab
             .as_deref()
@@ -969,7 +1006,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_pane_ids_are_dropped_so_one_runtime_cannot_alias_two_leaves() {
+    fn duplicate_pane_ids_are_dropped_and_empty_alias_tabs_are_removed() {
         let mut layout = Layout::new();
         layout.tabs.push(TabLayout {
             id: "t1".into(),
@@ -995,7 +1032,41 @@ mod tests {
         }
         // The first occurrence keeps the id (and its saved pane config).
         assert_eq!(layout.tab("t1").unwrap().leaves(), vec!["p1"]);
-        assert!(layout.tab("t2").unwrap().leaves().is_empty());
+        assert!(layout.tab("t2").is_none());
+    }
+
+    #[test]
+    fn adding_a_tab_cannot_alias_a_pane_or_split_from_another_tab() {
+        let mut layout = Layout::new();
+        let mut first = TabLayout::new("t1", "1", "p1");
+        first.root = Some(PaneNode::Split {
+            split_id: "s1".into(),
+            direction: SplitDirection::Row,
+            ratio: 0.5,
+            first: Box::new(PaneNode::leaf("p1")),
+            second: Box::new(PaneNode::leaf("p2")),
+        });
+        assert!(layout.add_tab(first));
+
+        assert!(!layout.add_tab(TabLayout::new("t2", "2", "p1")));
+        let mut duplicate_split = TabLayout::new("t2", "2", "p3");
+        duplicate_split.root = Some(PaneNode::Split {
+            split_id: "s1".into(),
+            direction: SplitDirection::Row,
+            ratio: 0.5,
+            first: Box::new(PaneNode::leaf("p3")),
+            second: Box::new(PaneNode::leaf("p4")),
+        });
+        assert!(!layout.add_tab(duplicate_split));
+    }
+
+    #[test]
+    fn splitting_rejects_an_existing_pane_or_split_id() {
+        let mut layout = layout_with_tab();
+        assert!(!layout.split_pane("t1", "p1", SplitDirection::Row, "s1", "p1", 0.5));
+        assert!(layout.split_pane("t1", "p1", SplitDirection::Row, "s1", "p2", 0.5));
+        assert!(!layout.split_pane("t1", "p1", SplitDirection::Column, "s1", "p3", 0.5));
+        assert!(!layout.split_pane("t1", "p1", SplitDirection::Column, "s2", "p2", 0.5));
     }
 
     #[test]

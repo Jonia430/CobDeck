@@ -338,10 +338,6 @@ impl CobDeckApp {
         self.active_connection_error = slot.error.take();
         slot.state.install(self);
         self.install_active_space();
-        // Pane ids are allocated from a window-wide counter. The moved panes
-        // already used ids beyond the new window's fresh counter, so move it
-        // past every id in the host before anything new is created.
-        self.next_id = self.next_id.max(max_layout_id(self));
         self.resubscribe_handover_panes(cx);
         self.sync_pane_visibility();
         self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());
@@ -1338,39 +1334,6 @@ fn move_id_order(ids: &mut Vec<String>, id: &str, target_id: &str, after_target:
     let moved = ids.remove(source_index);
     ids.insert(insertion_index.min(ids.len()), moved);
     !unchanged
-}
-
-/// Largest numeric pane/tab/split id in the host's live layouts. Used after a
-/// handover so new ids cannot collide with the moved ones.
-fn max_layout_id(app: &CobDeckApp) -> u64 {
-    let mut max = 0;
-    let mut scan = |layout: &Layout| {
-        for tab in &layout.tabs {
-            if let Some(digits) = tab.id.strip_prefix('t') {
-                max = max.max(digits.parse::<u64>().unwrap_or(0));
-            }
-            for split in tab.split_ids() {
-                if let Some(digits) = split.strip_prefix('s') {
-                    max = max.max(digits.parse::<u64>().unwrap_or(0));
-                }
-            }
-            for pane_id in tab.leaves() {
-                if let Some(digits) = pane_id.strip_prefix('p') {
-                    max = max.max(digits.parse::<u64>().unwrap_or(0));
-                }
-            }
-        }
-    };
-    scan(&app.layout);
-    for space in app.spaces.values() {
-        scan(&space.layout);
-    }
-    for slot in app.hosts.values() {
-        for space in slot.state.spaces.values() {
-            scan(&space.layout);
-        }
-    }
-    max
 }
 
 #[cfg(test)]

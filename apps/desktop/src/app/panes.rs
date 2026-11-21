@@ -152,6 +152,43 @@ impl CobDeckApp {
         Some((tab.id.clone(), pane))
     }
 
+    fn layout_id_is_live(&self, id: &str) -> bool {
+        let contains = |layout: &Layout| {
+            layout.tabs.iter().any(|tab| {
+                tab.id == id
+                    || tab.contains(id)
+                    || tab.split_ids().into_iter().any(|split| split == id)
+            })
+        };
+        contains(&self.layout) || self.spaces.values().any(|space| contains(&space.layout))
+    }
+
+    pub(super) fn fresh_layout_id(&self, prefix: char) -> String {
+        loop {
+            let id = ids::new_layout_id(prefix);
+            if !self.layout_id_is_live(&id) {
+                return id;
+            }
+            log::error!("discarded duplicate generated layout id: {id}");
+        }
+    }
+
+    pub(super) fn fresh_pane_id(&self) -> String {
+        loop {
+            let id = self.fresh_layout_id('p');
+            if !self.panes.contains_key(&id)
+                && !self.pending_panes.contains(&id)
+                && !self
+                    .spaces
+                    .values()
+                    .any(|space| space.panes.contains_key(&id))
+            {
+                return id;
+            }
+            log::error!("discarded occupied generated pane id: {id}");
+        }
+    }
+
     /// Borrow the active pane's remote filesystem.
     ///
     /// Render paths must use this: `active_remote()` hands out a clone, and a
@@ -257,7 +294,7 @@ impl CobDeckApp {
                 let title = name
                     .filter(|name| !name.trim().is_empty())
                     .unwrap_or_else(|| self.next_tab_name());
-                let tab_id = self.next_id("t");
+                let tab_id = self.fresh_layout_id('t');
                 self.layout
                     .add_tab(TabLayout::new(tab_id, title, pane_id.clone()));
                 self.focus_pending = Some(pane_id);
@@ -380,7 +417,7 @@ impl CobDeckApp {
         // A software rasterizer cannot show 125 frames per second; slow the
         // publish cadence before the pane produces its first flood.
         handle.set_frame_interval(crate::gpu::frame_interval());
-        let pane_id = self.next_id("p");
+        let pane_id = self.fresh_pane_id();
         let view =
             cx.new(|cx| TerminalView::new(handle.clone(), history.clone(), search_placeholder, cx));
         let subscription = self.subscribe_terminal_events(&pane_id, &view, cx);
@@ -468,7 +505,7 @@ impl CobDeckApp {
                     Ok(handle) => {
                         let new_pane_id =
                             this.install_local_pane(cx, Arc::new(handle), spawn_cwd, program, args);
-                        let split_id = this.next_id("s");
+                        let split_id = this.fresh_layout_id('s');
                         if this.layout.split_pane(
                             &tab_id,
                             &pane_id,

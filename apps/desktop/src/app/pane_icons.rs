@@ -18,6 +18,10 @@ pub(super) enum SvgPathCommand {
     Cubic(f32, f32, f32, f32, f32, f32),
     Arc(f32, f32, f32, bool, bool, f32, f32),
     Close,
+    /// End one source `<path>` element. The following contours are painted as
+    /// a separate fill so overlapping, oppositely wound holes cannot cancel
+    /// the glyph at their intersections.
+    PathEnd,
 }
 
 pub(super) const NEW_WORKSPACE_ICON: &[SvgPathCommand] = &[
@@ -796,6 +800,8 @@ pub(super) const RAIL_SEARCH_ICON: &[SvgPathCommand] = &[
     SvgPathCommand::Close,
 ];
 
+/// Preserve the source SVG's path boundaries: the branch curve overlaps both
+/// rings, so merging all three elements into one fill creates seams.
 pub(super) const RAIL_GIT_ICON: &[SvgPathCommand] = &[
     SvgPathCommand::Move(0.250000000, 0.666666667),
     SvgPathCommand::Arc(
@@ -868,6 +874,7 @@ pub(super) const RAIL_GIT_ICON: &[SvgPathCommand] = &[
         0.166666667,
     ),
     SvgPathCommand::Close,
+    SvgPathCommand::PathEnd,
     SvgPathCommand::Move(0.250000000, 0.916666667),
     SvgPathCommand::Arc(
         0.166666667,
@@ -908,6 +915,7 @@ pub(super) const RAIL_GIT_ICON: &[SvgPathCommand] = &[
         0.666666667,
     ),
     SvgPathCommand::Close,
+    SvgPathCommand::PathEnd,
     SvgPathCommand::Move(0.375000000, 0.791666667),
     SvgPathCommand::Arc(
         0.041666667,
@@ -1979,8 +1987,12 @@ pub(super) fn svg_path_icon(
             let mut path = gpui::PathBuilder::fill();
             for command in commands {
                 match *command {
-                    SvgPathCommand::Move(x, y) => path.move_to(at(x, y)),
-                    SvgPathCommand::Line(x, y) => path.line_to(at(x, y)),
+                    SvgPathCommand::Move(x, y) => {
+                        path.move_to(at(x, y));
+                    }
+                    SvgPathCommand::Line(x, y) => {
+                        path.line_to(at(x, y));
+                    }
                     SvgPathCommand::Quad(cx, cy, x, y) => {
                         path.curve_to(at(x, y), at(cx, cy));
                     }
@@ -1994,9 +2006,17 @@ pub(super) fn svg_path_icon(
                             large_arc,
                             sweep,
                             at(x, y),
-                        )
+                        );
                     }
-                    SvgPathCommand::Close => path.close(),
+                    SvgPathCommand::Close => {
+                        path.close();
+                    }
+                    SvgPathCommand::PathEnd => {
+                        if let Ok(path) = path.build() {
+                            window.paint_path(path, rgb(color));
+                        }
+                        path = gpui::PathBuilder::fill();
+                    }
                 }
             }
             if let Ok(path) = path.build() {

@@ -613,14 +613,14 @@ impl CobDeckApp {
         let Some(session) = self.pending_remote_session.take() else {
             return;
         };
-        let pane_id = self.next_id("p");
+        let pane_id = self.fresh_pane_id();
         let (pane_id, pane) = self.build_remote_pane(pane_id, cx, session, Some(root.to_string()));
         // A restored or picked workspace may differ from the login directory.
         // Move the shell into its workspace root; a new home workspace needs
         // no command at all.
         self.write_remote_start_dir(&pane, Some(root));
         let mut layout = Layout::new();
-        let tab_id = self.next_id("t");
+        let tab_id = self.fresh_layout_id('t');
         layout.add_tab(TabLayout::new(tab_id, "1".to_string(), pane_id.clone()));
         let mut panes = HashMap::new();
         panes.insert(pane_id, pane);
@@ -806,8 +806,8 @@ impl CobDeckApp {
         // immediate; the pane shows "connecting…" until the session lands.
         // Opening the connection used to leave the window unchanged for as
         // long as the probe and handshake took, which read as a freeze.
-        let new_pane_id = self.next_id("p");
-        let split_id = self.next_id("s");
+        let new_pane_id = self.fresh_pane_id();
+        let split_id = self.fresh_layout_id('s');
         if !self.layout.split_pane(
             &tab_id,
             &pane_id,
@@ -1030,7 +1030,7 @@ impl CobDeckApp {
             return;
         }
         let pane_id = match &target {
-            RemoteInsert::Tab { .. } => self.next_id("p"),
+            RemoteInsert::Tab { .. } => self.fresh_pane_id(),
             RemoteInsert::Split { new_pane_id, .. } => new_pane_id.clone(),
         };
         let (pane_id, pane) = self.build_remote_pane(pane_id, cx, session, root);
@@ -1038,7 +1038,7 @@ impl CobDeckApp {
 
         match target {
             RemoteInsert::Tab { name } => {
-                let tab_id = self.next_id("t");
+                let tab_id = self.fresh_layout_id('t');
                 if active {
                     let title = name
                         .filter(|name| !name.trim().is_empty())

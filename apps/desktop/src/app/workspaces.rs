@@ -311,7 +311,6 @@ impl CobDeckApp {
         }
 
         let mut panes: HashMap<String, PaneRuntime> = HashMap::new();
-        let mut max_id = 0u64;
         for pane_id in &leaf_ids {
             let Some(pane) = stored.panes.get(pane_id) else {
                 continue;
@@ -369,21 +368,7 @@ impl CobDeckApp {
                     return false;
                 }
             }
-            if let Some(digits) = pane_id.strip_prefix('p') {
-                max_id = max_id.max(digits.parse::<u64>().unwrap_or(0));
-            }
         }
-        for tab in &stored.layout.tabs {
-            if let Some(digits) = tab.id.strip_prefix('t') {
-                max_id = max_id.max(digits.parse::<u64>().unwrap_or(0));
-            }
-            for split in tab.split_ids() {
-                if let Some(digits) = split.strip_prefix('s') {
-                    max_id = max_id.max(digits.parse::<u64>().unwrap_or(0));
-                }
-            }
-        }
-        self.next_id = max_id;
         self.layout = stored.layout;
         self.panes = panes;
         self.focus_pending = self.layout.active().and_then(|tab| tab.active_pane.clone());

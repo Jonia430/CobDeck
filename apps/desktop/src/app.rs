@@ -63,6 +63,7 @@ mod editor_drawer;
 mod editor_model;
 mod files;
 mod hosts;
+mod ids;
 mod image_info;
 mod image_model;
 mod keys;
@@ -2153,7 +2154,6 @@ pub struct CobDeckApp {
     /// Row under a dragged host, workspace or session and whether the
     /// horizontal insertion line sits below it.
     sidebar_drop_target: Option<SidebarDropTarget>,
-    next_id: u64,
     ssh: SshForm,
     show_ssh: bool,
     /// VS Code-style remote quick pick: saved hosts plus "Connect to Host…".
@@ -2936,7 +2936,6 @@ impl CobDeckApp {
             pane_drag_target: None,
             tab_drag_target: None,
             sidebar_drop_target: None,
-            next_id: 0,
             ssh,
             show_ssh: false,
             show_ssh_picker: false,
