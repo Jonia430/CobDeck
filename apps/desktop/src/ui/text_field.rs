@@ -1608,7 +1608,7 @@ impl TextField {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded_md()
+                    .rounded(px(theme.metrics().radius_sm))
                     .cursor_pointer()
                     .hover(|style| style.bg(gpui::rgb(theme.hover)))
                     .tooltip({

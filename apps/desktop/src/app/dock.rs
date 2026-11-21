@@ -3,7 +3,10 @@
 //! Child module of `app`. The dock body lives here; each tab renders from its
 //! own module (`files`, `search`, `scm`).
 
-use super::pane_icons::{EDIT_PENCIL_ICON, svg_path_icon};
+use super::pane_icons::{
+    EDIT_PENCIL_ICON, RAIL_FILES_ICON, RAIL_GIT_ICON, RAIL_SEARCH_ICON, RAIL_SETTINGS_ICON,
+    SvgPathCommand, svg_path_icon,
+};
 use super::*;
 
 impl CobDeckApp {
@@ -161,55 +164,44 @@ impl CobDeckApp {
                 .child(kit::vline(&self.theme, group).absolute().top_0().left_0())
         });
 
+        // Rail controls are icon-only. Their labels live in hover tooltips so
+        // the 46 px rail stays compact without making the functions ambiguous.
         let rail_button = |id: &'static str,
-                           glyph: &'static str,
-                           label: &'static str,
+                           icon: &'static [SvgPathCommand],
+                           label: &str,
                            active: bool,
                            tab: DockTab,
                            cx: &mut Context<Self>| {
+            let theme = self.theme.clone();
+            let tooltip_lines = vec![label.to_string()];
             kit::rail_button(
                 div()
                     .id(id)
                     .w(px(38.0))
-                    .h(px(42.0))
+                    .h(px(38.0))
                     .rounded(px(self.theme.metrics().radius_md))
                     .flex()
-                    .flex_col()
                     .items_center()
-                    .justify_center()
-                    .gap_0p5(),
+                    .justify_center(),
                 &self.theme,
                 active,
             )
+            .tooltip(move |_window, cx| {
+                cx.new(|_| TextTooltip::new(theme.clone(), tooltip_lines.clone()))
+                    .into()
+            })
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 this.toggle_dock_tab(tab, cx);
             }))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgba(if active {
-                        self.theme.accent
-                    } else {
-                        self.theme.muted
-                    }))
-                    .child(glyph),
-            )
-            .child(
-                div()
-                    // The rail is 46 px wide with a 38 px button: "Search" at
-                    // 12 px wraps its last letter onto a second line. Every
-                    // rail label uses 9 px and never wraps. The rail geometry
-                    // is fixed, so these labels deliberately ignore the
-                    // interface font scale (`ui_font_size`).
-                    .whitespace_nowrap()
-                    .text_size(px(9.0))
-                    .text_color(rgba(if active {
-                        self.theme.text
-                    } else {
-                        self.theme.muted
-                    }))
-                    .child(label),
-            )
+            .child(svg_path_icon(
+                icon,
+                if active {
+                    self.theme.accent
+                } else {
+                    self.theme.muted
+                },
+                18.0,
+            ))
         };
 
         // The drawer's entry point sits above FILES. It toggles the drawer
@@ -224,13 +216,11 @@ impl CobDeckApp {
                     .id("rail-editor")
                     .relative()
                     .w(px(38.0))
-                    .h(px(42.0))
+                    .h(px(38.0))
                     .rounded(px(self.theme.metrics().radius_md))
                     .flex()
-                    .flex_col()
                     .items_center()
-                    .justify_center()
-                    .gap_0p5(),
+                    .justify_center(),
                 &self.theme,
                 self.editor_drawer_open,
             )
@@ -256,19 +246,8 @@ impl CobDeckApp {
                 } else {
                     self.theme.muted
                 },
-                14.0,
+                18.0,
             ))
-            .child(
-                div()
-                    .whitespace_nowrap()
-                    .text_size(px(9.0))
-                    .text_color(rgba(if self.editor_drawer_open {
-                        self.theme.text
-                    } else {
-                        self.theme.muted
-                    }))
-                    .child(self.tr("Edit", "编辑")),
-            )
             .when(editor_drawer_dirty, |this| {
                 this.child(
                     div()
@@ -285,7 +264,7 @@ impl CobDeckApp {
 
         let files_button = rail_button(
             "rail-files",
-            "▤",
+            RAIL_FILES_ICON,
             self.tr("Files", "文件"),
             files_active,
             DockTab::Files,
@@ -293,13 +272,20 @@ impl CobDeckApp {
         );
         let search_button = rail_button(
             "rail-search",
-            "⌕",
+            RAIL_SEARCH_ICON,
             self.tr("Search", "搜索"),
             search_tab_active,
             DockTab::Search,
             cx,
         );
-        let git_button = rail_button("rail-git", "⑂", "Git", git_active, DockTab::Git, cx);
+        let git_button = rail_button(
+            "rail-git",
+            RAIL_GIT_ICON,
+            "Git",
+            git_active,
+            DockTab::Git,
+            cx,
+        );
 
         // Application actions sit below the workspace tools, separated by a
         // hairline. The rail is the only chrome that is always on screen
@@ -307,55 +293,33 @@ impl CobDeckApp {
         // Settings lives here instead of in a status bar. SSH moved to the
         // workspace header's `+` menu, the workspace list's blank-area menu and
         // the command palette (design/ssh-entry).
-        let app_rail_button = |id: &'static str,
-                               glyph: &'static str,
-                               label: &'static str,
-                               tooltip_lines: Vec<String>| {
-            kit::rail_button(
-                div()
-                    .id(id)
-                    .w(px(38.0))
-                    .h(px(42.0))
-                    .rounded(px(self.theme.metrics().radius_md))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_0p5(),
-                &self.theme,
-                false,
-            )
-            .tooltip({
-                let theme = self.theme.clone();
-                move |_window, cx| {
-                    let lines = tooltip_lines.clone();
-                    cx.new(|_| TextTooltip::new(theme.clone(), lines)).into()
-                }
-            })
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgba(self.theme.muted))
-                    .child(glyph),
-            )
-            .child(
-                div()
-                    // The rail is 46 px wide and the button 38: "Settings" at
-                    // 10 px wraps onto two lines, so the application labels use
-                    // 9 px and never wrap. Like the tab labels above, the rail
-                    // geometry is fixed and does not follow the interface
-                    // font scale.
-                    .whitespace_nowrap()
-                    .text_size(px(9.0))
-                    .text_color(rgba(self.theme.muted))
-                    .child(label),
-            )
-        };
+        let app_rail_button =
+            |id: &'static str, icon: &'static [SvgPathCommand], tooltip_lines: Vec<String>| {
+                kit::rail_button(
+                    div()
+                        .id(id)
+                        .w(px(38.0))
+                        .h(px(38.0))
+                        .rounded(px(self.theme.metrics().radius_md))
+                        .flex()
+                        .items_center()
+                        .justify_center(),
+                    &self.theme,
+                    false,
+                )
+                .tooltip({
+                    let theme = self.theme.clone();
+                    move |_window, cx| {
+                        let lines = tooltip_lines.clone();
+                        cx.new(|_| TextTooltip::new(theme.clone(), lines)).into()
+                    }
+                })
+                .child(svg_path_icon(icon, self.theme.muted, 18.0))
+            };
 
         let settings_button = app_rail_button(
             "rail-settings",
-            "⚙",
-            self.tr("Settings", "设置"),
+            RAIL_SETTINGS_ICON,
             vec![
                 self.tr("Settings", "设置").to_string(),
                 "Ctrl+,".to_string(),

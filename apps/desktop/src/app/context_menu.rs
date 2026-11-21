@@ -1149,7 +1149,7 @@ impl CobDeckApp {
             .w(px(menu_width))
             .max_h(px(420.0))
             .py_1()
-            .rounded_md()
+            .rounded(px(self.theme.metrics().radius_md))
             .bg(rgba(self.theme.panel_alt))
             .border_1()
             .border_color(rgba(self.theme.border_strong))

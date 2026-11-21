@@ -10,7 +10,6 @@ use crate::ui::material;
 const DRAWER_LEFT_RATIO: f32 = 0.25;
 const DRAWER_MIN_WIDTH: f32 = 160.0;
 const DRAWER_OVERLAY_ALPHA: u8 = 0x4d;
-const DRAWER_RADIUS: f32 = 12.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct EditorDrawerBounds {
@@ -165,7 +164,7 @@ impl CobDeckApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded_l(px(DRAWER_RADIUS))
+            .rounded_l(px(self.theme.metrics().radius_md))
             .border_l_1()
             .border_color(rgba(self.theme.border))
             .bg(self.editor_surface_bg(self.theme.editor_bg))

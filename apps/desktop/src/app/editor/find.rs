@@ -314,7 +314,7 @@ impl CobDeckApp {
             .id(id)
             .px_1()
             .py_1()
-            .rounded_sm()
+            .rounded(px(self.theme.metrics().radius_sm))
             .flex_shrink_0()
             .text_xs()
             .text_color(rgba(if enabled {
@@ -367,7 +367,7 @@ impl CobDeckApp {
                 .right_2()
                 .w(px(360.0))
                 .p_2()
-                .rounded_md()
+                .rounded(px(self.theme.metrics().radius_md))
                 .bg(rgba(self.theme.panel_alt))
                 .border_1()
                 .border_color(rgba(self.theme.border_strong))
@@ -504,7 +504,7 @@ impl CobDeckApp {
             .id(id)
             .px_2()
             .py_1()
-            .rounded_sm()
+            .rounded(px(self.theme.metrics().radius_sm))
             .flex_shrink_0()
             .text_xs()
             .text_color(rgba(if enabled {

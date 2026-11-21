@@ -450,7 +450,7 @@ impl CobDeckApp {
             },
         )
         .mx_2()
-        .rounded(px(self.theme.metrics().radius_md))
+        .rounded(px(self.theme.metrics().radius_sm))
         .relative()
         .gap_2()
         .when(is_drop_target, |this| {
@@ -678,7 +678,7 @@ impl CobDeckApp {
             },
         )
         .mx_2()
-        .rounded(px(self.theme.metrics().radius_md))
+        .rounded(px(self.theme.metrics().radius_sm))
         .relative()
         .gap_2()
         .when(is_drop_target, |this| {
@@ -1527,7 +1527,7 @@ impl CobDeckApp {
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .px_1()
-                    .rounded_sm()
+                    .rounded(px(self.theme.metrics().radius_sm))
                     .text_xs()
                     .text_color(rgba(color))
                     .child(name)
@@ -1543,7 +1543,7 @@ impl CobDeckApp {
                     },
                 )
                 .mx_1()
-                .rounded(px(self.theme.metrics().radius_md))
+                .rounded(px(self.theme.metrics().radius_sm))
                 .relative()
                 .gap_2()
                 .when(is_drop_target, |this| {
@@ -1827,7 +1827,7 @@ impl CobDeckApp {
                         .mx_3()
                         .mb_2()
                         .p_2()
-                        .rounded_md()
+                        .rounded(px(self.theme.metrics().radius_md))
                         .bg(rgba(self.theme.danger_bg))
                         .text_xs()
                         .text_color(rgba(self.theme.danger_text))
@@ -2468,8 +2468,9 @@ impl CobDeckApp {
         let pane_id_rename = pane_id.to_string();
         let pane_id_for_menu = pane_id.to_string();
         let tab_id_for_menu = tab_id.to_string();
-        // The title row's empty middle is the drag handle: the name and the
-        // zoom/split/close buttons keep their own click behaviour.
+        // The title text and the empty middle before the buttons are drag
+        // handles. A click still activates the pane and a double-click renames
+        // it through the header's handlers.
         let drag_payload = PaneDrag {
             tab_id: tab_id.to_string(),
             pane_id: pane_id.to_string(),
@@ -2479,6 +2480,10 @@ impl CobDeckApp {
             SharedString::from(self.tr("Drop it on another pane", "拖到另一个窗格上"));
         let drag_theme = self.theme.clone();
         let drag_entity = cx.entity().downgrade();
+        let title_drag_payload = drag_payload.clone();
+        let title_drag_ghost_hint = drag_ghost_hint.clone();
+        let title_drag_theme = drag_theme.clone();
+        let title_drag_entity = drag_entity.clone();
 
         let header = div()
             .id(self.element_id("pane-header", pane_id))
@@ -2539,13 +2544,34 @@ impl CobDeckApp {
                 }
             }))
             .child(
-                kit::text_action(div().text_xs(), &self.theme, kit::ActionTone::Muted)
-                    .text_color(rgba(if active {
-                        self.theme.text
-                    } else {
-                        self.theme.muted
-                    }))
-                    .child(title_for_label),
+                kit::text_action(
+                    div()
+                        .id(self.element_id("pane-title-drag", pane_id))
+                        .text_xs()
+                        .on_drag(title_drag_payload, move |drag, _offset, _window, cx| {
+                            // Match the empty-middle handle so a drag can start
+                            // on the pane name without changing rename or
+                            // activation.
+                            let _ = title_drag_entity
+                                .update(cx, |this, cx| this.set_pane_drag_target(None, cx));
+                            let label = drag.label.clone();
+                            let hint = title_drag_ghost_hint.clone();
+                            cx.new(|_| PaneDragGhost {
+                                label,
+                                hint,
+                                theme: title_drag_theme.clone(),
+                            })
+                        }),
+                    &self.theme,
+                    kit::ActionTone::Muted,
+                )
+                .text_color(rgba(if active {
+                    self.theme.text
+                } else {
+                    self.theme.muted
+                }))
+                .cursor(CursorStyle::OpenHand)
+                .child(title_for_label),
             )
             .when(active && self.prefix_active, |this| {
                 // The prefix is keyboard mode, not window state: it belongs to
@@ -2556,7 +2582,7 @@ impl CobDeckApp {
                         .flex_shrink_0()
                         .whitespace_nowrap()
                         .px_1()
-                        .rounded_sm()
+                        .rounded(px(self.theme.metrics().radius_sm))
                         .bg(rgba(self.theme.accent_bg))
                         .text_size(crate::ui::ui_size(10.0))
                         .text_color(rgba(self.theme.accent))
@@ -2565,10 +2591,9 @@ impl CobDeckApp {
             })
             .child(
                 // Pressing the empty part of the title row and moving swaps
-                // this pane with the pane it is dropped on. It is a separate
-                // element from the header so the name (double-click rename)
-                // and the four buttons below keep their own interactions; a
-                // click still activates the pane through the header.
+                // this pane with the pane it is dropped on. The title label
+                // carries the same drag payload; keeping this filler separate
+                // preserves the buttons' own interactions.
                 div()
                     .id(self.element_id("pane-drag", pane_id))
                     .flex_1()
@@ -2603,7 +2628,7 @@ impl CobDeckApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded_sm()
+                    .rounded(px(self.theme.metrics().radius_sm))
                     // Zoom only changes the painting; it must not run the
                     // header's activation (which refreshes the FILES/GIT
                     // panels with blocking subprocesses) on the way down.
@@ -2805,7 +2830,7 @@ impl CobDeckApp {
                             div()
                                 .px_3()
                                 .py_1()
-                                .rounded_md()
+                                .rounded(px(self.theme.metrics().radius_md))
                                 .bg(rgba(self.theme.panel_alt))
                                 .border_1()
                                 .border_color(rgba(self.theme.accent_border))
@@ -2860,7 +2885,7 @@ impl CobDeckApp {
             .flex()
             .items_center()
             .justify_center()
-            .rounded_md()
+            .rounded(px(self.theme.metrics().radius_sm))
             .text_sm()
             .text_color(rgba(if enabled {
                 self.theme.text_secondary

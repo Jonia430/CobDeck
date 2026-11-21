@@ -1650,7 +1650,7 @@ impl CobDeckApp {
         };
         let panel = div()
             .w(px(480.0))
-            .rounded_lg()
+            .rounded(px(self.theme.metrics().radius_md))
             .bg(rgba(self.theme.panel))
             .border_1()
             .border_color(rgba(self.theme.border_strong))
@@ -1720,7 +1720,7 @@ impl CobDeckApp {
                     kit::RowProps::list(),
                 )
                 .mx_1()
-                .rounded(px(self.theme.metrics().radius_md))
+                .rounded(px(self.theme.metrics().radius_sm))
                 .gap_2()
                 .on_click(cx.listener(move |this, _event, window, cx| {
                     this.pick_remote_dir(&path, window, cx);
@@ -1830,7 +1830,7 @@ impl CobDeckApp {
                     kit::RowProps::list(),
                 )
                 .mx_1()
-                .rounded(px(self.theme.metrics().radius_md))
+                .rounded(px(self.theme.metrics().radius_sm))
                 .gap_2()
                 .on_click(cx.listener(move |this, _event, window, cx| {
                     this.pick_remote_dir(&drill, window, cx);

@@ -37,4 +37,4 @@ pub use row::{
 pub use slider::slider;
 pub use splitter::{hline, vline};
 pub use surface::{card, menu_surface, palette};
-pub use tabs::{editor_tab, editor_tab_label, section_tab, tab_close, zoom_marker};
+pub use tabs::{editor_tab, editor_tab_label, tab_close, zoom_marker};

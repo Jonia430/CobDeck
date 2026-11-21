@@ -3238,7 +3238,7 @@ impl CobDeckApp {
                 div()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .w(px(440.0))
-                    .rounded_lg()
+                    .rounded(px(self.theme.metrics().radius_md))
                     .bg(rgba(self.theme.panel))
                     .border_1()
                     .border_color(rgba(self.theme.border_strong))

@@ -2292,7 +2292,7 @@ impl Render for TerminalView {
                         .right(px(0.0))
                         .w(px(self.style.scrollbar_width))
                         .h(relative(height))
-                        .rounded_sm()
+                        .rounded(px(theme.metrics().radius_sm))
                         .bg(thumb_color)
                 });
 
@@ -2517,7 +2517,7 @@ impl Render for TerminalView {
                         .right_2()
                         .bottom_2()
                         .p_2()
-                        .rounded_md()
+                        .rounded(px(theme.metrics().radius_md))
                         .bg(gpui::rgb(theme.danger_bg))
                         .text_color(gpui::rgb(theme.danger_text))
                         .text_sm()

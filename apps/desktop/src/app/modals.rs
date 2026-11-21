@@ -14,7 +14,7 @@ impl CobDeckApp {
         let error = self.file_error.clone();
         let panel = div()
             .w(px(500.0))
-            .rounded_lg()
+            .rounded(px(self.theme.metrics().radius_md))
             .bg(rgba(self.theme.panel))
             .border_1()
             .border_color(rgba(self.theme.border_strong))
@@ -60,7 +60,7 @@ impl CobDeckApp {
                 this.child(
                     div()
                         .p_2()
-                        .rounded_md()
+                        .rounded(px(self.theme.metrics().radius_sm))
                         .bg(rgba(self.theme.danger_bg))
                         .text_xs()
                         .text_color(rgba(self.theme.danger_text))
@@ -148,7 +148,7 @@ impl CobDeckApp {
             let selected = index == self.hunk_selection;
             rows.push(
                 div()
-                    .rounded_md()
+                    .rounded(px(self.theme.metrics().radius_sm))
                     .border_1()
                     .border_color(rgba(if selected {
                         self.theme.accent_border
@@ -195,7 +195,7 @@ impl CobDeckApp {
                     .w(px(760.0))
                     .max_h(px(720.0))
                     .overflow_hidden()
-                    .rounded_lg()
+                    .rounded(px(self.theme.metrics().radius_md))
                     .bg(rgba(self.theme.panel))
                     .border_1()
                     .border_color(rgba(self.theme.border_strong))
@@ -283,7 +283,7 @@ impl CobDeckApp {
             .child(kit::fade_body(
                 div()
                     .w(px(460.0))
-                    .rounded_lg()
+                    .rounded(px(self.theme.metrics().radius_md))
                     .bg(rgba(self.theme.panel))
                     .border_1()
                     .border_color(rgba(self.theme.border_strong))
@@ -438,7 +438,7 @@ impl CobDeckApp {
             .child(kit::fade_body(
                 div()
                     .w(px(480.0))
-                    .rounded_lg()
+                    .rounded(px(self.theme.metrics().radius_md))
                     .bg(rgba(self.theme.panel))
                     .border_1()
                     .border_color(rgba(self.theme.border_strong))
@@ -501,7 +501,7 @@ impl CobDeckApp {
             .child(kit::fade_body(
                 div()
                     .w(px(360.0))
-                    .rounded_lg()
+                    .rounded(px(self.theme.metrics().radius_md))
                     .bg(rgba(self.theme.panel))
                     .border_1()
                     .border_color(rgba(self.theme.border_strong))
@@ -561,7 +561,7 @@ impl CobDeckApp {
             .child(kit::fade_body(
                 div()
                     .w(px(440.0))
-                    .rounded_lg()
+                    .rounded(px(self.theme.metrics().radius_md))
                     .bg(rgba(self.theme.panel))
                     .border_1()
                     .border_color(rgba(self.theme.border_strong))
@@ -643,7 +643,7 @@ impl CobDeckApp {
             .child(kit::fade_body(
                 div()
                     .w(px(560.0))
-                    .rounded_lg()
+                    .rounded(px(self.theme.metrics().radius_md))
                     .bg(rgba(self.theme.panel))
                     .border_1()
                     .border_color(rgba(self.theme.border_strong))
@@ -684,7 +684,7 @@ impl CobDeckApp {
                         this.child(
                             div()
                                 .p_2()
-                                .rounded_md()
+                                .rounded(px(self.theme.metrics().radius_sm))
                                 .bg(rgba(self.theme.danger_bg))
                                 .text_xs()
                                 .text_color(rgba(self.theme.danger_text))

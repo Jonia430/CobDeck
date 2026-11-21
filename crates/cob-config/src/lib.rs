@@ -456,6 +456,12 @@ pub struct AppSettings {
     /// the app's existing UI density; the terminal keeps its own `font_size`.
     #[serde(default = "default_ui_font_size")]
     pub ui_font_size: f32,
+    /// Per-machine override of the theme's base corner radius, in logical
+    /// pixels. `None` follows the theme. When set, every rounded surface uses
+    /// this radius (the theme's large radius keeps its proportion), so one
+    /// control unifies buttons, fields, rows, cards and dialogs.
+    #[serde(default)]
+    pub corner_radius: Option<f32>,
     /// Terminal, editor and diff family. `Auto` keeps the theme's optional
     /// family and falls back to the embedded Nerd Font.
     #[serde(default)]
@@ -575,6 +581,8 @@ struct AppSettingsRaw {
     #[serde(default = "default_ui_font_size")]
     ui_font_size: f32,
     #[serde(default)]
+    corner_radius: Option<f32>,
+    #[serde(default)]
     code_font: FontChoice,
     #[serde(default)]
     ui_font: FontChoice,
@@ -639,6 +647,7 @@ impl From<AppSettingsRaw> for AppSettings {
             theme: raw.theme,
             font_size: raw.font_size,
             ui_font_size: raw.ui_font_size,
+            corner_radius: raw.corner_radius,
             code_font: raw.code_font,
             ui_font: raw.ui_font,
             disabled_agents: raw.disabled_agents,
@@ -682,6 +691,11 @@ fn default_font_size() -> f32 {
 pub const DEFAULT_UI_FONT_SIZE: f32 = 14.0;
 pub const MIN_UI_FONT_SIZE: f32 = 10.0;
 pub const MAX_UI_FONT_SIZE: f32 = 20.0;
+/// Bounds of the per-machine corner-radius override. `0` squares every
+/// rounded surface; `24` is the roundest a UI control can be without losing
+/// its shape.
+pub const MIN_CORNER_RADIUS: f32 = 0.0;
+pub const MAX_CORNER_RADIUS: f32 = 24.0;
 /// Size of one rem at the default UI font size. `text_sm` (0.875 rem) equals
 /// [`DEFAULT_UI_FONT_SIZE`], which keeps the existing density untouched.
 pub const UI_REM_BASE: f32 = 16.0;
@@ -737,6 +751,7 @@ impl Default for AppSettings {
             theme: ThemeId::default(),
             font_size: default_font_size(),
             ui_font_size: default_ui_font_size(),
+            corner_radius: None,
             code_font: FontChoice::Auto,
             ui_font: FontChoice::Auto,
             disabled_agents: Vec::new(),
@@ -783,6 +798,9 @@ impl AppSettings {
     fn normalize_in_place(&mut self) {
         self.font_size = self.font_size.clamp(10.0, 22.0);
         self.ui_font_size = self.ui_font_size.clamp(MIN_UI_FONT_SIZE, MAX_UI_FONT_SIZE);
+        self.corner_radius = self
+            .corner_radius
+            .map(|radius| radius.clamp(MIN_CORNER_RADIUS, MAX_CORNER_RADIUS));
         self.code_font = normalize_font_choice(std::mem::take(&mut self.code_font));
         self.ui_font = normalize_font_choice(std::mem::take(&mut self.ui_font));
         self.window_width = self.window_width.map(|width| width.clamp(760.0, 3840.0));
@@ -1120,6 +1138,27 @@ mod tests {
             .ui_font_size,
             MAX_UI_FONT_SIZE
         );
+        // The corner radius is an optional override: `None` follows the theme,
+        // a number is clamped to the supported range.
+        assert_eq!(
+            AppSettings {
+                corner_radius: Some(-4.0),
+                ..AppSettings::default()
+            }
+            .normalize()
+            .corner_radius,
+            Some(MIN_CORNER_RADIUS)
+        );
+        assert_eq!(
+            AppSettings {
+                corner_radius: Some(999.0),
+                ..AppSettings::default()
+            }
+            .normalize()
+            .corner_radius,
+            Some(MAX_CORNER_RADIUS)
+        );
+        assert_eq!(AppSettings::default().normalize().corner_radius, None);
         assert_eq!(clamped.sidebar_width, 200.0);
         assert_eq!(clamped.sidebar_workspaces_height, 96.0);
         assert_eq!(clamped.editor_width, 1200.0);

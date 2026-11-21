@@ -140,6 +140,35 @@ struct ActiveTheme {
 
 static LAST_REVISION: AtomicU64 = AtomicU64::new(0);
 
+/// Per-machine corner-radius override (logical pixels), or `None` to follow
+/// the theme. Only the two radius metrics change; the rest of the theme's
+/// metrics stay as declared.
+static RADIUS_OVERRIDE: LazyLock<RwLock<Option<f32>>> = LazyLock::new(|| RwLock::new(None));
+
+fn radius_override() -> Option<f32> {
+    *RADIUS_OVERRIDE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Apply the user's override to a theme's declared metrics. The large radius
+/// keeps the theme's own small/large proportion, so one value picks the whole
+/// scale without flattening a theme's design. A theme with a zero small radius
+/// (square by design) stays square.
+fn apply_radius_override(data: &mut cob_theme::ThemeData) {
+    let Some(base) = radius_override() else {
+        return;
+    };
+    let declared_sm = data.metrics.radius_sm;
+    let ratio = if declared_sm > 0.0 {
+        data.metrics.radius_md / declared_sm
+    } else {
+        1.6
+    };
+    data.metrics.radius_sm = base;
+    data.metrics.radius_md = base * ratio;
+}
+
 static ACTIVE: LazyLock<RwLock<ActiveTheme>> = LazyLock::new(|| {
     // Before `configure` runs there is no directory yet; the embedded default
     // example keeps the first frame paintable.
@@ -318,9 +347,10 @@ pub fn set_theme_id(id: &ThemeId) -> Arc<ThemeSnapshot> {
         .or_else(|| catalog.themes.first())
         .cloned();
     drop(catalog);
-    let Some(data) = data else {
+    let Some(mut data) = data else {
         return snapshot();
     };
+    apply_radius_override(&mut data);
     let mut active = ACTIVE
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -332,6 +362,18 @@ pub fn set_theme_id(id: &ThemeId) -> Arc<ThemeSnapshot> {
     let snapshot = Arc::new(ThemeSnapshot::new(data));
     active.snapshot = snapshot.clone();
     snapshot
+}
+
+/// Store the per-machine corner-radius override and rebuild the active
+/// snapshot so the next frame paints with it. `None` follows the theme again.
+/// The theme id does not change: the catalogue keeps the declared metrics and
+/// only the active snapshot is derived from them plus the override.
+pub fn set_radius_override(base: Option<f32>) -> Arc<ThemeSnapshot> {
+    *RADIUS_OVERRIDE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = base;
+    let id = read().snapshot.data.id.clone();
+    set_theme_id(&id)
 }
 
 /// The palette, metrics and syntax colours currently in effect. Callers that

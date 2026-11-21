@@ -555,7 +555,7 @@ impl CobDeckApp {
                         div()
                             .flex_shrink_0()
                             .px_1()
-                            .rounded_sm()
+                            .rounded(px(self.theme.metrics().radius_sm))
                             .bg(rgba(self.theme.accent_bg))
                             .text_xs()
                             .text_color(rgba(self.theme.accent))

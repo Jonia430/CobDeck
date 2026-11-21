@@ -1,7 +1,4 @@
-//! Tab chrome shared by the editor tab bar and the settings page.
-//!
-//! The two tabs differ only in size and wording, so they share one hover /
-//! selected / close implementation.
+//! Tab chrome shared by the editor and pane tab bars.
 
 use gpui::prelude::FluentBuilder;
 use gpui::{FontWeight, Hsla, InteractiveElement, Styled, px, rgb, transparent_black};
@@ -51,27 +48,6 @@ pub fn zoom_marker<E: Styled>(el: E, theme: &ThemeSnapshot) -> E {
     el.text_sm()
         .font_weight(FontWeight::BOLD)
         .text_color(rgb(theme.accent))
-}
-
-/// A settings-page section tab: a full-size chip that becomes the raised
-/// plane with accent text when active. The tab bar carries no rule of its
-/// own, so the selected chip is the only thing that reads as "current page".
-pub fn section_tab<E>(el: E, theme: &ThemeSnapshot, active: bool) -> E
-where
-    E: Styled + InteractiveElement + FluentBuilder,
-{
-    let hover = theme.hover;
-    let hover_text = theme.text;
-    el.px_3()
-        .py_2()
-        .rounded(px(theme.metrics().radius_sm))
-        .text_sm()
-        .text_color(rgb(if active { theme.accent } else { theme.muted }))
-        .when(active, |this| {
-            this.bg(rgb(theme.selected)).font_weight(FontWeight::MEDIUM)
-        })
-        .cursor_pointer()
-        .hover(move |style| style.bg(rgb(hover)).text_color(rgb(hover_text)))
 }
 
 /// The `×` that closes a tab.

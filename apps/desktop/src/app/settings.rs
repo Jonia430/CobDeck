@@ -656,7 +656,7 @@ impl CobDeckApp {
 
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.show_settings = true;
-        self.settings_tab = SettingsTab::General;
+        self.settings_tab = SettingsTab::Appearance;
         self.settings_dropdown = None;
         self.refresh_themes(cx);
     }
@@ -691,6 +691,14 @@ impl CobDeckApp {
     /// session actor (they resolve cell colours) and repaints the window.
     pub(super) fn apply_theme(&mut self, cx: &mut Context<Self>) {
         let snapshot = theme::set_theme_id(&self.settings.theme);
+        self.install_theme(snapshot, cx);
+    }
+
+    /// Re-derive the active snapshot from the theme's declared metrics plus the
+    /// corner-radius override. One entry point for the radius setting, like
+    /// `apply_theme` for the palette.
+    pub(super) fn apply_corner_radius(&mut self, cx: &mut Context<Self>) {
+        let snapshot = theme::set_radius_override(self.settings.corner_radius);
         self.install_theme(snapshot, cx);
     }
 
@@ -779,11 +787,25 @@ impl CobDeckApp {
 
     pub(super) fn settings_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let active = self.settings_tab;
-        let tab = |label: &'static str, value: SettingsTab| {
-            kit::section_tab(
-                div().id(SharedString::from(format!("settings-tab-{label}"))),
+        let nav_item = |id: &'static str, label: &'static str, value: SettingsTab| {
+            let selected = active == value;
+            let label_color = if selected {
+                self.theme.accent
+            } else {
+                self.theme.muted
+            };
+            kit::row(
+                div()
+                    .id(SharedString::from(format!("settings-nav-{id}")))
+                    .w_full(),
                 &self.theme,
-                active == value,
+                kit::RowProps {
+                    height: 34.0,
+                    padding_left: 10.0,
+                    padding_right: 10.0,
+                    text: kit::RowText::Small,
+                    ..kit::RowProps::list().selected(selected)
+                },
             )
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 this.settings_tab = value;
@@ -795,11 +817,14 @@ impl CobDeckApp {
                 }
                 cx.notify();
             }))
-            .child(label)
+            .child(div().text_color(rgba(label_color)).child(label))
         };
 
         let body = match self.settings_tab {
-            SettingsTab::General => self.settings_general(cx),
+            SettingsTab::Appearance => self.settings_appearance(cx),
+            SettingsTab::Terminal => self.settings_terminal(cx),
+            SettingsTab::Editor => self.settings_editor(cx),
+            SettingsTab::Remote => self.settings_remote(cx),
             SettingsTab::Agents => self.settings_agents(cx),
             SettingsTab::Shortcuts => self.settings_shortcuts(cx),
             SettingsTab::About => self.settings_about(),
@@ -808,10 +833,11 @@ impl CobDeckApp {
         let modal = kit::centered(kit::backdrop(&self.theme, true, self.enter_animation())).child(
             kit::fade_body(
                 div()
-                    .w(px(640.0))
-                    .max_h(px(640.0))
+                    .w(px(880.0))
+                    .h(px(620.0))
+                    .max_h(px(620.0))
                     .overflow_hidden()
-                    .rounded_lg()
+                    .rounded(px(self.theme.metrics().radius_md))
                     .bg(rgba(self.theme.panel))
                     .border_1()
                     .border_color(rgba(self.theme.border_strong))
@@ -853,26 +879,89 @@ impl CobDeckApp {
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .px_4()
-                            .pb_1()
-                            .child(tab(self.tr("General", "通用"), SettingsTab::General))
-                            .child(tab(self.tr("Agents", "Agent"), SettingsTab::Agents))
-                            .child(tab(self.tr("Shortcuts", "快捷键"), SettingsTab::Shortcuts))
-                            .child(tab(self.tr("About", "关于"), SettingsTab::About)),
-                    )
-                    .child(
-                        div()
-                            .id("settings-body")
                             .flex_1()
                             .min_h(px(0.0))
-                            .overflow_y_scroll()
-                            .px_5()
-                            .pt_2()
-                            .pb_5()
-                            .child(body),
+                            .flex()
+                            .border_t_1()
+                            .border_color(rgba(self.theme.border_soft))
+                            .child(
+                                div()
+                                    .w(px(204.0))
+                                    .flex_none()
+                                    .h_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .p_3()
+                                    .border_r_1()
+                                    .border_color(rgba(self.theme.border_soft))
+                                    .bg(rgba(self.theme.panel_alt))
+                                    .child(settings_nav_group(
+                                        &self.theme,
+                                        self.tr("Workspace", "工作区"),
+                                    ))
+                                    .child(nav_item(
+                                        "appearance",
+                                        self.tr("Appearance", "外观"),
+                                        SettingsTab::Appearance,
+                                    ))
+                                    .child(nav_item(
+                                        "terminal",
+                                        self.tr("Terminal", "终端"),
+                                        SettingsTab::Terminal,
+                                    ))
+                                    .child(nav_item(
+                                        "editor",
+                                        self.tr("Editor", "编辑器"),
+                                        SettingsTab::Editor,
+                                    ))
+                                    .child(settings_nav_group(
+                                        &self.theme,
+                                        self.tr("Connections", "连接"),
+                                    ))
+                                    .child(nav_item(
+                                        "remote",
+                                        self.tr("Remote access", "远程访问"),
+                                        SettingsTab::Remote,
+                                    ))
+                                    .child(settings_nav_group(
+                                        &self.theme,
+                                        self.tr("Tools", "工具"),
+                                    ))
+                                    .child(nav_item(
+                                        "agents",
+                                        self.tr("Agents", "Agent"),
+                                        SettingsTab::Agents,
+                                    ))
+                                    .child(nav_item(
+                                        "shortcuts",
+                                        self.tr("Shortcuts", "快捷键"),
+                                        SettingsTab::Shortcuts,
+                                    ))
+                                    .child(div().flex_1())
+                                    .child(
+                                        div()
+                                            .border_t_1()
+                                            .border_color(rgba(self.theme.border_soft))
+                                            .pt_2()
+                                            .child(nav_item(
+                                                "about",
+                                                self.tr("About", "关于"),
+                                                SettingsTab::About,
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-body")
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .h_full()
+                                    .overflow_y_scroll()
+                                    .px_5()
+                                    .py_4()
+                                    .child(body),
+                            ),
                     ),
                 self.enter_animation(),
             ),
@@ -895,21 +984,7 @@ impl CobDeckApp {
         }
     }
 
-    /// General settings, grouped into sections in one column: labels are
-    /// left-aligned and every control sits on the same right edge.
-    fn settings_general(&self, cx: &Context<Self>) -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .child(self.settings_appearance(cx))
-            .child(self.settings_terminal_section(cx))
-            .child(self.settings_editor_section(cx))
-            .child(self.settings_ssh_section(cx))
-            .into_any_element()
-    }
-
-    fn settings_terminal_section(&self, cx: &Context<Self>) -> AnyElement {
+    fn settings_terminal(&self, cx: &Context<Self>) -> AnyElement {
         let theme = &self.theme;
         let selection = self.settings.terminal_selection;
         let selection_options = [
@@ -1392,7 +1467,7 @@ impl CobDeckApp {
                 .w(px(CONTROL_WIDTH))
                 .flex()
                 .items_center()
-                .rounded(px(theme.metrics().radius_sm))
+                .rounded(px(theme.metrics().radius_md))
                 .border(px(theme.metrics().border_width))
                 .border_color(rgba(theme.border_strong))
                 .bg(rgba(theme.input_bg))
@@ -1528,7 +1603,7 @@ impl CobDeckApp {
                 .w(px(CONTROL_WIDTH))
                 .flex()
                 .items_center()
-                .rounded(px(theme.metrics().radius_sm))
+                .rounded(px(theme.metrics().radius_md))
                 .border(px(theme.metrics().border_width))
                 .border_color(rgba(theme.border_strong))
                 .bg(rgba(theme.input_bg))
@@ -1558,6 +1633,80 @@ impl CobDeckApp {
                     cx.listener(|this, _event, _window, cx| {
                         this.settings.ui_font_size =
                             (this.settings.ui_font_size + 1.0).min(cob_config::MAX_UI_FONT_SIZE);
+                        this.save_settings();
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element(),
+        );
+
+        // Corner radius: one control for every rounded surface. `None` follows
+        // the theme; the first step stores a per-machine override.
+        let effective_radius = self
+            .settings
+            .corner_radius
+            .unwrap_or_else(|| theme.metrics().radius_sm);
+        let corner_radius_row = settings_row(
+            theme,
+            self.tr("Corner radius", "圆角"),
+            Some((
+                SharedString::from(if self.settings.corner_radius.is_some() {
+                    self.tr(
+                        "Overrides the theme for the whole app.",
+                        "覆盖主题，应用到整个界面。",
+                    )
+                } else {
+                    self.tr("Follows the active theme.", "跟随当前主题。")
+                }),
+                theme.muted,
+            )),
+            div()
+                .w(px(CONTROL_WIDTH))
+                .flex()
+                .items_center()
+                .rounded(px(theme.metrics().radius_md))
+                .border(px(theme.metrics().border_width))
+                .border_color(rgba(theme.border_strong))
+                .bg(rgba(theme.input_bg))
+                .child(stepper_button(
+                    theme,
+                    "corner-radius-smaller",
+                    "−",
+                    cx.listener(|this, _event, _window, cx| {
+                        // Read at click time, not from the render snapshot: two
+                        // fast clicks must not both start from the same old
+                        // value.
+                        let current = this
+                            .settings
+                            .corner_radius
+                            .unwrap_or_else(|| this.theme.metrics().radius_sm);
+                        this.settings.corner_radius =
+                            Some((current - 1.0).max(cob_config::MIN_CORNER_RADIUS));
+                        this.apply_corner_radius(cx);
+                        this.save_settings();
+                        cx.notify();
+                    }),
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_center()
+                        .text_sm()
+                        .text_color(rgba(theme.text))
+                        .child(format!("{effective_radius:.0} px")),
+                )
+                .child(stepper_button(
+                    theme,
+                    "corner-radius-larger",
+                    "+",
+                    cx.listener(|this, _event, _window, cx| {
+                        let current = this
+                            .settings
+                            .corner_radius
+                            .unwrap_or_else(|| this.theme.metrics().radius_sm);
+                        this.settings.corner_radius =
+                            Some((current + 1.0).min(cob_config::MAX_CORNER_RADIUS));
+                        this.apply_corner_radius(cx);
                         this.save_settings();
                         cx.notify();
                     }),
@@ -1797,6 +1946,7 @@ impl CobDeckApp {
         rows.push(font_size_row);
         rows.push(code_font_row);
         rows.push(ui_font_size_row);
+        rows.push(corner_radius_row);
         rows.push(ui_font_row);
         rows.push(window_row);
         rows.extend(clear_acrylic_row);
@@ -1807,7 +1957,7 @@ impl CobDeckApp {
         settings_section(theme, self.tr("APPEARANCE", "外观"), None, rows)
     }
 
-    fn settings_editor_section(&self, cx: &Context<Self>) -> AnyElement {
+    fn settings_editor(&self, cx: &Context<Self>) -> AnyElement {
         let theme = &self.theme;
         let auto_save = self.settings.editor.auto_save;
         let auto_save_options = [
@@ -1892,7 +2042,7 @@ impl CobDeckApp {
         settings_section(theme, self.tr("EDITOR", "编辑器"), Some(restore), rows)
     }
 
-    fn settings_ssh_section(&self, cx: &Context<Self>) -> AnyElement {
+    fn settings_remote(&self, cx: &Context<Self>) -> AnyElement {
         let theme = &self.theme;
         let current = self.settings.ssh_inactivity_timeout_secs;
         let timeout_options = SSH_IDLE_TIMEOUT_PRESETS
@@ -1954,7 +2104,7 @@ impl CobDeckApp {
             .into_any_element();
         settings_section(
             theme,
-            self.tr("SSH", "SSH"),
+            self.tr("SSH CONNECTIONS", "SSH 连接"),
             None,
             vec![row, multi_host_row, multi_host_hint],
         )
@@ -2393,6 +2543,23 @@ fn settings_section(
                 .p_1()
                 .children(rows),
         )
+        .into_any_element()
+}
+
+/// A quiet heading between groups in the settings navigation rail.
+fn settings_nav_group(
+    theme: &theme::ThemeSnapshot,
+    title: impl Into<SharedString>,
+) -> AnyElement {
+    let title: SharedString = title.into();
+    div()
+        .px_2()
+        .pt_3()
+        .pb_1()
+        .text_xs()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(rgba(theme.faint))
+        .child(title)
         .into_any_element()
 }
 

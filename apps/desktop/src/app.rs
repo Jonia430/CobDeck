@@ -859,7 +859,10 @@ enum DockTab {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsTab {
-    General,
+    Appearance,
+    Terminal,
+    Editor,
+    Remote,
     Agents,
     Shortcuts,
     About,
@@ -1729,7 +1732,7 @@ impl Render for TabDragGhost {
             .h(px(TOP_BAR_HEIGHT))
             .flex()
             .items_center()
-            .rounded_sm()
+            .rounded(px(self.theme.metrics().radius_sm))
             .border_1()
             .border_color(rgba(self.theme.accent_border))
             .bg(rgba(self.theme.panel_alt))
@@ -1812,7 +1815,7 @@ impl Render for SidebarDragGhost {
             .px_2()
             .flex()
             .items_center()
-            .rounded_md()
+            .rounded(px(self.theme.metrics().radius_sm))
             .border_1()
             .border_color(rgba(self.theme.accent_border))
             .bg(rgba(self.theme.panel_alt))
@@ -1845,7 +1848,7 @@ impl Render for PaneDragGhost {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded_md()
+            .rounded(px(self.theme.metrics().radius_md))
             .border_1()
             .border_color(rgba(self.theme.accent_border))
             .bg(rgba(self.theme.panel))
@@ -1929,7 +1932,7 @@ impl Render for FileDragGhost {
             .flex()
             .items_center()
             .gap_1()
-            .rounded_md()
+            .rounded(px(self.theme.metrics().radius_sm))
             .bg(rgba(self.theme.panel))
             .border_1()
             .border_color(rgba(self.theme.accent_border))
@@ -2824,6 +2827,7 @@ impl CobDeckApp {
         let theme_dir = std::env::var_os(cob_brand::THEME_DIR_ENV)
             .map(PathBuf::from)
             .unwrap_or_else(|| storage::themes_dir(&global_state_path));
+        theme::set_radius_override(settings.corner_radius);
         theme::configure(&theme_dir, &settings.theme);
         // Resolve code and UI fonts before the first pane is created, so the
         // startup window already uses the saved choices.
@@ -3169,7 +3173,7 @@ impl CobDeckApp {
             font_search_query: String::new(),
             settings_path,
             show_settings: false,
-            settings_tab: SettingsTab::General,
+            settings_tab: SettingsTab::Appearance,
             settings_dropdown: None,
             pending_settings_reset: None,
             pending_app_close: false,
@@ -4874,7 +4878,7 @@ fn stepper_button(
             .id(id)
             .px_3()
             .py_1()
-            .rounded(px(theme.metrics().radius_sm))
+            .rounded(px(theme.metrics().radius_md))
             .text_sm()
             .text_color(rgba(theme.muted)),
         theme,

@@ -734,7 +734,7 @@ impl CobDeckApp {
 
         let panel = div()
             .w(px(520.0))
-            .rounded_lg()
+            .rounded(px(self.theme.metrics().radius_md))
             .bg(rgba(self.theme.panel))
             .border_1()
             .border_color(rgba(self.theme.border_strong))
@@ -857,7 +857,7 @@ impl CobDeckApp {
                 this.child(
                     div()
                         .p_2()
-                        .rounded_md()
+                        .rounded(px(self.theme.metrics().radius_sm))
                         .bg(rgba(self.theme.danger_bg))
                         .text_xs()
                         .text_color(rgba(self.theme.danger_text))
@@ -922,7 +922,7 @@ impl CobDeckApp {
                 },
             )
             .mx_1()
-            .rounded(px(self.theme.metrics().radius_md))
+            .rounded(px(self.theme.metrics().radius_sm))
             .gap_3()
             .on_click(cx.listener(|this, _event, window, cx| {
                 this.open_ssh(window, cx);
@@ -1062,7 +1062,7 @@ impl CobDeckApp {
 
         let panel = div()
             .w(px(560.0))
-            .rounded_lg()
+            .rounded(px(self.theme.metrics().radius_md))
             .bg(rgba(self.theme.panel))
             .border_1()
             .border_color(rgba(self.theme.border_strong))

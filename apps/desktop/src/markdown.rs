@@ -373,7 +373,7 @@ fn code(
     }
     div()
         .p_2()
-        .rounded_md()
+        .rounded(px(theme.metrics().radius_md))
         .bg(rgba(theme.panel))
         .border_1()
         .border_color(rgba(theme.border_soft))
@@ -465,7 +465,7 @@ fn table(
         .flex_col()
         .border_1()
         .border_color(rgba(theme.border_soft))
-        .rounded_md()
+        .rounded(px(theme.metrics().radius_md))
         .overflow_hidden()
         .children(children)
         .into_any_element()

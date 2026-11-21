@@ -19,8 +19,8 @@ pub const COMPACT_ROW_HEIGHT: f32 = 24.0;
 pub const INDENT_STEP: f32 = 12.0;
 /// Horizontal padding of a list row.
 pub const ROW_PADDING: f32 = 10.0;
-/// Corner radius of a row's hover/selection background.
-pub const ROW_RADIUS: f32 = 4.0;
+/// Corner radius of a row's hover/selection background. Rows are small
+/// surfaces, so they take the theme's small radius like other compact chrome.
 /// Horizontal inset so a selected row reads as a rounded chip inside the list
 /// instead of a full-width band touching both edges.
 pub const ROW_INSET: f32 = 4.0;
@@ -146,7 +146,7 @@ where
             props.padding_left + props.depth as f32 * props.indent_step
         ))
         .pr(px(props.padding_right))
-        .rounded(px(ROW_RADIUS))
+        .rounded(px(theme.metrics().radius_sm))
         .flex()
         .items_center()
         .gap_1()
