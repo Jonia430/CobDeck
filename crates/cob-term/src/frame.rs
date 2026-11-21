@@ -29,13 +29,15 @@ pub struct Style {
 
 /// A single grid cell prepared for rendering.
 ///
-/// `ch` is the base character. Combining marks live in `zero`; they are rare,
-/// so a fixed two-char buffer keeps the whole frame allocation-free per cell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `ch` is the base character; `zero` holds the rest of the grapheme cluster
+/// (combining marks, variation selectors, ZWJ sequences), so a lone character
+/// carries an empty slice that never allocates. A fixed-size pair used to
+/// truncate a ZWJ emoji family to three codepoints; DEC mode 2027 keeps the
+/// whole cluster in one cell, so the tail has to be variable.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameCell {
     pub ch: char,
-    pub zero: [char; 2],
-    pub zero_len: u8,
+    pub zero: Box<[char]>,
     pub fg: Rgb,
     pub bg: Rgb,
     /// The cell has no explicit background (SGR default), so the pane surface
@@ -54,8 +56,7 @@ impl Default for FrameCell {
     fn default() -> Self {
         Self {
             ch: ' ',
-            zero: ['\0'; 2],
-            zero_len: 0,
+            zero: Box::default(),
             fg: Rgb::default(),
             bg: Rgb::default(),
             bg_default: true,
@@ -67,9 +68,10 @@ impl Default for FrameCell {
 }
 
 impl FrameCell {
-    /// The cell's text, including combining marks. Empty for wide spacers.
+    /// The cell's text, including the rest of the grapheme cluster. Empty for
+    /// wide spacers.
     pub fn text(&self) -> String {
-        let mut text = String::with_capacity(1 + self.zero_len as usize);
+        let mut text = String::with_capacity(1 + self.zero.len());
         self.push_text_into(&mut text);
         text
     }
@@ -81,7 +83,7 @@ impl FrameCell {
             return;
         }
         out.push(self.ch);
-        for ch in self.zero.iter().take(self.zero_len as usize) {
+        for ch in self.zero.iter() {
             out.push(*ch);
         }
     }
@@ -135,6 +137,13 @@ pub struct Modes {
     pub alternate_screen: bool,
     pub show_cursor: bool,
     pub focus_events: bool,
+    /// Kitty keyboard protocol flags, pushed by the program with
+    /// `CSI > flags u`. Zero keeps `encode_key` on its byte-for-byte xterm
+    /// path; a non-zero value hands key encoding to the Ghostty key encoder
+    /// (`ghostty::keys`, `vt-ghostty` only), which is what disambiguates
+    /// Ctrl+I from Tab and Shift+Enter from Enter. The alacritty backend never
+    /// reports non-zero.
+    pub kitty_keyboard: u8,
     /// DECSET 9001: the program asked for Win32 input mode records. When set,
     /// non-ASCII text has to be encoded as `CSI Vk;Sc;Uc;Kd;Cs;Rc _` records;
     /// ConPTY's raw UTF-8 input path drops some multi-byte characters (for
@@ -162,6 +171,7 @@ impl Modes {
             show_cursor: mode.contains(TermMode::SHOW_CURSOR),
             focus_events: mode.contains(TermMode::FOCUS_IN_OUT),
             win32_input: mode.contains(TermMode::WIN32_INPUT),
+            kitty_keyboard: 0,
         }
     }
 
@@ -263,7 +273,7 @@ impl Frame {
                 continue;
             }
             text.push(cell.ch);
-            for ch in cell.zero.iter().take(cell.zero_len as usize) {
+            for ch in cell.zero.iter() {
                 text.push(*ch);
             }
         }

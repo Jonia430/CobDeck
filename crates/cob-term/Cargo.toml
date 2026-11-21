@@ -6,8 +6,14 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+# Replace the alacritty VT kernel with libghostty-vt (experimental).
+vt-ghostty = []
+
 [dependencies]
 alacritty_terminal.workspace = true
 parking_lot.workspace = true
+cob-brand.workspace = true
 
 [dev-dependencies]

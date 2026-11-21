@@ -164,6 +164,16 @@ cargo test --workspace
 # target\dist\CobDeck-win64.zip
 ```
 
+实验内核（libghostty-vt）：
+
+```powershell
+.\scripts\build.ps1 -Ghostty              # 等价于 cargo build -p cobdeck --features vt-ghostty
+.\scripts\build.ps1 -Release -Package -Ghostty
+.\scripts\test.ps1 -Ghostty               # 整个 workspace 用 Ghostty 后端跑测试
+```
+
+`vendor/libghostty-vt/1.0.1/x86_64-windows-gnu/` 是官方预编译的 Windows GNU 静态库（MIT，`SHA256SUMS` 锁定）；feature 默认关闭，不启用时二进制与之前完全一致。`-Package -Ghostty` 会把库的 LICENSE 复制为 `LICENSES\libghostty-vt.txt`，并在 `PORTABLE.txt` 里注明。其他平台（Linux/macOS）需要自己用 Zig 构建库并设置 `COBDECK_GHOSTTY_LIB_DIR`。背景与已知差距见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md)、[LIBGHOSTTY-VT-TODO.md](LIBGHOSTTY-VT-TODO.md)。
+
 `-Package` 会调用 `scripts/verify-portable.ps1` 检查导入表：只允许 Windows 10/11 自带的系统 DLL，出现 `libgcc_s_seh-1.dll`、`libstdc++-6.dll`、`libwinpthread-1.dll`、`VCRUNTIME140.dll` 等非系统依赖时直接失败；同时检查 exe 中没有泄漏 `src/platform/windows/shaders.hlsl` 构建路径。目标机器只需要 Windows 10/11 x64 和可用的 Direct3D 11 显卡驱动，不需要安装 VC++ 运行库、.NET、WebView2、MinGW 运行时或本项目的构建输出。可选工具只有 `git.exe`（GIT 面板）和 PowerShell/CMD（本地 shell）。
 
 安装包：

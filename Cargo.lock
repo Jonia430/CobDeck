@@ -1244,6 +1244,7 @@ name = "cob-term"
 version = "0.1.5"
 dependencies = [
  "alacritty_terminal",
+ "cob-brand",
  "parking_lot",
 ]
 

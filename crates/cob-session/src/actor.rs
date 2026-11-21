@@ -764,60 +764,85 @@ fn spawn_actor(
     let (frames, wake) = FrameSink::new();
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
 
-    let mut terminal = Terminal::new(config.cols, config.rows, config.scrollback);
-    terminal.set_palette(config.palette);
-    let tracker = StatusTracker::new(config.label.clone(), 0);
+    let ActorConfig {
+        cols,
+        rows,
+        scrollback,
+        label,
+        kind,
+        shell_pid,
+        palette,
+    } = config;
+    let tracker = StatusTracker::new(label.clone(), 0);
     let started = tracker.started_at();
     let meta = Arc::new(Mutex::new(Arc::new(tracker.snapshot())));
     let reported_cwd = Arc::new(Mutex::new(None));
     let search = Arc::new(Mutex::new(SearchSnapshot::default()));
-    let mut actor = Actor {
-        id,
-        terminal,
-        frames: frames.clone(),
-        events: events_tx,
-        backend,
-        dirty: true,
-        exited: false,
-        visible: true,
-        last_publish: Instant::now() - Duration::from_secs(1),
-        frame_interval: DEFAULT_FRAME_INTERVAL,
-        tracker,
-        screen: Screen {
-            title: String::new(),
-            lines: Vec::new(),
-        },
-        meta: meta.clone(),
-        reported_cwd: reported_cwd.clone(),
-        cwd_osc: crate::osc::CwdOsc::default(),
-        search: search.clone(),
-        started,
-        last_meta: Instant::now() - Duration::from_secs(1),
-        last_screen: Instant::now() - Duration::from_secs(1),
-        last_screen_generation: 0,
-        pending_exit: None,
-        output_closed: false,
-        pending_resize: None,
-        pending_sync: false,
-        last_apply: Instant::now(),
-        last_synced: (config.cols.max(2), config.rows.max(1)),
-        resize_hold: false,
-        resize_hold_since: Instant::now(),
-        pty_hold: false,
-        pty_hold_since: Instant::now(),
-    };
-    actor.publish_now();
 
+    let thread_frames = frames.clone();
+    let thread_meta = meta.clone();
+    let thread_reported_cwd = reported_cwd.clone();
+    let thread_search = search.clone();
     thread::Builder::new()
         .name(format!("{}-session-{id}", cob_brand::SLUG))
-        .spawn(move || actor.run(cmd_rx, feed_rx))
+        .spawn(move || {
+            // The terminal must be created on the thread that owns it: the
+            // libghostty-vt backend's handles are not `Send`, and the actor is
+            // its only writer.
+            //
+            // Windows ConPTY must not pull scrollback when the viewport grows:
+            // the host repaints into the taller grid instead, and pulling
+            // replays history. Unix PTYs and SSH keep the pull.
+            let options = cob_term::TerminalOptions {
+                resize_pull_scrollback: !(cfg!(windows) && kind == SessionKind::Local),
+            };
+            let mut terminal = Terminal::new_with_options(cols, rows, scrollback, options);
+            terminal.set_palette(palette);
+            let mut actor = Actor {
+                id,
+                terminal,
+                frames: thread_frames,
+                events: events_tx,
+                backend,
+                dirty: true,
+                exited: false,
+                visible: true,
+                last_publish: Instant::now() - Duration::from_secs(1),
+                frame_interval: DEFAULT_FRAME_INTERVAL,
+                tracker,
+                screen: Screen {
+                    title: String::new(),
+                    lines: Vec::new(),
+                },
+                meta: thread_meta,
+                reported_cwd: thread_reported_cwd,
+                cwd_osc: crate::osc::CwdOsc::default(),
+                search: thread_search,
+                started,
+                last_meta: Instant::now() - Duration::from_secs(1),
+                last_screen: Instant::now() - Duration::from_secs(1),
+                last_screen_generation: 0,
+                pending_exit: None,
+                output_closed: false,
+                pending_resize: None,
+                pending_sync: false,
+                last_apply: Instant::now(),
+                last_synced: (cols.max(2), rows.max(1)),
+                resize_hold: false,
+                resize_hold_since: Instant::now(),
+                pty_hold: false,
+                pty_hold_since: Instant::now(),
+            };
+            actor.publish_now();
+            actor.run(cmd_rx, feed_rx);
+        })
         .map_err(|error| anyhow::anyhow!("failed to start session thread: {error}"))?;
 
     Ok(SessionHandle {
         id,
-        label: config.label,
-        kind: config.kind,
-        shell_pid: config.shell_pid,
+        label,
+        kind,
+        shell_pid,
         frames,
         wake,
         events: SessionEvents(events_rx),
@@ -1126,6 +1151,11 @@ impl Actor {
                     // time-based transitions are handled by `tick` below.
                     if self.last_screen.elapsed() >= screen_poll_for(self.frame_interval)
                         && self.tracker.tracks_screen()
+                        // A synchronized update repaints the grid in place; the
+                        // live viewport is half-drawn until the hold releases,
+                        // so reading it here would flicker an agent badge. The
+                        // 150 ms flush bounds how long this can defer a poll.
+                        && !self.terminal.synchronized()
                         && (self.terminal.generation() != self.last_screen_generation
                             || self.tracker.needs_idle_confirmation())
                     {
@@ -2738,11 +2768,39 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         let frame = wait_for_size(&handle, 12, 8);
+        // The pane is narrower than `PTY_MIN_COLS`, so ConPTY keeps a
+        // 20-column buffer and repaints 20 columns into a 12-column grid:
+        // the prompt wraps, and the extra rows scroll its start into
+        // scrollback. The alacritty backend repairs that by moving the
+        // viewport boundary (`reveal_wrapped_top_line`); libghostty-vt 1.0.1
+        // exposes no grid surgery, so the Ghostty backend keeps the start in
+        // scrollback instead. The content must still be there -- scrolling up
+        // has to show it -- which is what the branch below pins.
+        #[cfg(not(feature = "vt-ghostty"))]
         assert!(
             first_visible_content(&frame).is_some_and(|line| line.starts_with("PS ")),
             "prompt start disappeared after the ConPTY repaint:\n{}",
             frame.visible_text()
         );
+        #[cfg(feature = "vt-ghostty")]
+        {
+            assert!(
+                frame.history_size > 0,
+                "the wrapped prompt start must be in scrollback:\n{}",
+                frame.visible_text()
+            );
+            handle.scroll(8);
+            assert!(
+                wait_for_text(&handle, "PS ", Duration::from_secs(3)),
+                "the prompt start was lost, not just scrolled out:\n{}",
+                handle
+                    .frames
+                    .peek()
+                    .map(|frame| frame.visible_text())
+                    .unwrap_or_default()
+            );
+            handle.scroll_to_bottom();
+        }
 
         handle.resize(70, 14);
         wait_for_size(&handle, 70, 14);

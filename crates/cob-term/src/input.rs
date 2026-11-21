@@ -2,9 +2,12 @@
 //! terminal program expects.
 //!
 //! This intentionally covers the common xterm protocol (including application
-//! cursor keys and bracketed paste). Kitty's keyboard protocol is not
-//! implemented: the emulator's `kitty_keyboard` option is off, so the
-//! sequences are consumed but never reported.
+//! cursor keys and bracketed paste). A program that enables the Kitty keyboard
+//! protocol (`CSI > flags u`) is the one exception: with the `vt-ghostty`
+//! backend its flags reach `Modes::kitty_keyboard` and `encode_key` hands the
+//! event to `ghostty::keys`, the kernel's encoder. Every other program keeps
+//! the byte-identical xterm output below, and the alacritty backend never
+//! reports the flags.
 //!
 //! Win32 input mode (DECSET 9001) is only used for text. ConPTY requests it
 //! when the console program reads raw input records (codex's TUI does), and in
@@ -88,6 +91,15 @@ impl Modifiers {
 /// Encode one key event. Returns `None` when the key has no terminal meaning.
 pub fn encode_key(key: Key, mods: Modifiers, modes: Modes) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(8);
+
+    // Win32 input mode is a record stream, and a Kitty-enabled program parses
+    // `CSI u`; the two are never mixed. The record path below (reachable only
+    // with `win32_input`) wins when both are somehow set, because ConPTY's
+    // console programs cannot read escaping sequences.
+    #[cfg(feature = "vt-ghostty")]
+    if !modes.win32_input && modes.kitty_keyboard != 0 {
+        return crate::ghostty::keys::encode_key(key, mods, modes);
+    }
 
     // In Win32 input mode the host parses a record stream: a byte is only a
     // key once it can be delimited. Every encoding below already is (single
@@ -821,6 +833,137 @@ mod tests {
             .unwrap(),
             b"\x1b[<48;1;1M"
         );
+    }
+
+    /// Kitty's protocol is the only thing that changes the encoding: a
+    /// program that never sent `CSI > flags u` keeps the xterm bytes above.
+    #[cfg(feature = "vt-ghostty")]
+    mod kitty {
+        use super::*;
+
+        fn kitty(flags: u8) -> Modes {
+            Modes {
+                kitty_keyboard: flags,
+                ..Modes::default()
+            }
+        }
+
+        #[test]
+        fn disambiguates_ctrl_i_from_tab_and_enter_from_shift_enter() {
+            let modes = kitty(1);
+            // Tab and Ctrl+I are the same byte in legacy xterm; the protocol
+            // separates them, which is the reason for this path.
+            assert_eq!(encode_key(Key::Tab, Modifiers::NONE, modes).unwrap(), b"\t");
+            assert_eq!(
+                encode_key(Key::Char('i'), Modifiers::ctrl(), modes).unwrap(),
+                b"\x1b[105;5u"
+            );
+            assert_eq!(
+                encode_key(Key::Enter, Modifiers::NONE, modes).unwrap(),
+                b"\r"
+            );
+            assert_eq!(
+                encode_key(Key::Enter, Modifiers::shift(), modes).unwrap(),
+                b"\x1b[13;2u"
+            );
+            // Escape is `CSI 27 u` rather than the bare prefix byte.
+            assert_eq!(
+                encode_key(Key::Escape, Modifiers::NONE, modes).unwrap(),
+                b"\x1b[27u"
+            );
+            assert_eq!(
+                encode_key(Key::Char('['), Modifiers::ctrl(), modes).unwrap(),
+                b"\x1b[91;5u"
+            );
+        }
+
+        #[test]
+        fn printable_and_special_keys_keep_their_xterm_shape() {
+            let modes = kitty(1);
+            assert_eq!(
+                encode_key(Key::Char('a'), Modifiers::NONE, modes).unwrap(),
+                b"a"
+            );
+            // Shift+letter reports the unshifted key plus the modifier.
+            assert_eq!(
+                encode_key(Key::Char('A'), Modifiers::shift(), modes).unwrap(),
+                b"\x1b[97;2u"
+            );
+            assert_eq!(
+                encode_key(Key::Char('a'), Modifiers::alt(), modes).unwrap(),
+                b"\x1b[97;3u"
+            );
+            assert_eq!(
+                encode_key(Key::Up, Modifiers::NONE, modes).unwrap(),
+                b"\x1b[A"
+            );
+            assert_eq!(
+                encode_key(Key::Up, Modifiers::ctrl(), modes).unwrap(),
+                b"\x1b[1;5A"
+            );
+            assert_eq!(
+                encode_key(Key::Delete, Modifiers::NONE, modes).unwrap(),
+                b"\x1b[3~"
+            );
+        }
+
+        #[test]
+        fn cursor_keys_use_the_protocol_form_regardless_of_dec_mode_1() {
+            // Kitty defines cursor keys as `CSI 1 ; modifiers A`; DEC mode 1
+            // (application cursor) only shapes the legacy encoding, so it must
+            // not turn the protocol form into SS3.
+            let normal = kitty(1);
+            let app = Modes {
+                app_cursor: true,
+                ..kitty(1)
+            };
+            assert_eq!(
+                encode_key(Key::Up, Modifiers::NONE, normal).unwrap(),
+                b"\x1b[A"
+            );
+            assert_eq!(
+                encode_key(Key::Up, Modifiers::NONE, app).unwrap(),
+                b"\x1b[A"
+            );
+            // Repeated calls keep working: the thread-local encoder is reused
+            // and only re-applies options that changed.
+            assert_eq!(
+                encode_key(Key::Up, Modifiers::NONE, normal).unwrap(),
+                b"\x1b[A"
+            );
+        }
+
+        #[test]
+        fn a_non_latin_character_carries_its_codepoint() {
+            let modes = kitty(1);
+            assert_eq!(
+                encode_key(Key::Char('中'), Modifiers::ctrl(), modes).unwrap(),
+                b"\x1b[20013;5u"
+            );
+            // Without a modifier the character is still plain text.
+            assert_eq!(
+                encode_key(Key::Char('中'), Modifiers::NONE, modes).unwrap(),
+                "中".as_bytes()
+            );
+        }
+
+        #[test]
+        fn win32_input_mode_keeps_its_records_and_never_mixes_protocols() {
+            let modes = Modes {
+                win32_input: true,
+                kitty_keyboard: 1,
+                ..Modes::default()
+            };
+            // A program reading records must not receive CSI u.
+            assert_eq!(
+                encode_key(Key::Escape, Modifiers::NONE, modes).unwrap(),
+                b"\x1b[27;1;27;1;0;1_\x1b[27;1;27;0;0;1_"
+            );
+            assert_eq!(
+                encode_key(Key::Char('i'), Modifiers::ctrl(), modes).unwrap(),
+                [0x09]
+            );
+        }
     }
 
     #[test]

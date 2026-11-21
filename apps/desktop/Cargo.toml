@@ -17,6 +17,11 @@ path = "src/main.rs"
 name = "cobdeck-demo"
 path = "src/bin/cobdeck-demo.rs"
 
+[features]
+default = []
+# Use the experimental libghostty-vt terminal kernel.
+vt-ghostty = ["cob-session/vt-ghostty"]
+
 [dependencies]
 cob-brand.workspace = true
 cob-term.workspace = true

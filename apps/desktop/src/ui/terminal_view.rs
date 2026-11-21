@@ -727,7 +727,7 @@ impl TerminalView {
         (after..frame.cols as usize).all(|col| {
             frame
                 .cell(row, col)
-                .is_none_or(|cell| cell.spacer || (cell.ch == ' ' && cell.zero_len == 0))
+                .is_none_or(|cell| cell.spacer || (cell.ch == ' ' && cell.zero.is_empty()))
         })
     }
 
@@ -1379,7 +1379,7 @@ impl TerminalView {
         if offset != frame.display_offset as usize {
             self.session.scroll_to(offset);
         }
-        self.selection = selection_for_line(hit, offset, frame.rows as usize);
+        self.selection = selection_for_match(&frame, hit, offset);
     }
 
     fn step_search(&mut self, forward: bool) {
@@ -2659,14 +2659,33 @@ fn middle_click_action(
     }
 }
 
-/// Viewport coordinates of a scrollback match for the given display offset,
-/// or `None` when the line is outside the painted viewport.
-fn selection_for_line(hit: SearchMatch, offset: usize, rows: usize) -> Option<Selection> {
-    let row = hit.line + offset as i32;
-    (row >= 0 && (row as usize) < rows).then(|| Selection {
-        start: (row as usize, hit.start_col),
-        end: (row as usize, hit.end_col),
-    })
+/// Viewport selection for a scrollback match at the given display offset, or
+/// `None` when the match is entirely outside the painted viewport.
+///
+/// The Ghostty backend reports matches that span a soft-wrapped row boundary;
+/// such a match covers every row it touches, clamped to the viewport.
+fn selection_for_match(frame: &Frame, hit: SearchMatch, offset: usize) -> Option<Selection> {
+    let rows = frame.rows as usize;
+    let cols = frame.cols as usize;
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    let start_row = hit.line + offset as i32;
+    let end_row = hit.end_line.max(hit.line) + offset as i32;
+    if end_row < 0 || start_row >= rows as i32 {
+        return None;
+    }
+    let start = if start_row < 0 {
+        (0, 0)
+    } else {
+        (start_row as usize, hit.start_col.min(cols - 1))
+    };
+    let end = if end_row >= rows as i32 {
+        (rows - 1, cols - 1)
+    } else {
+        (end_row as usize, hit.end_col.min(cols - 1))
+    };
+    Some(Selection { start, end })
 }
 
 /// Display offset that makes a match visible. A line already in view keeps the
@@ -2746,7 +2765,7 @@ fn row_content_end(frame: &Frame, row: usize) -> usize {
         .find(|col| {
             frame
                 .cell(row, *col)
-                .is_some_and(|cell| !cell.spacer && (cell.ch != ' ' || cell.zero_len > 0))
+                .is_some_and(|cell| !cell.spacer && (cell.ch != ' ' || !cell.zero.is_empty()))
         })
         .map(|col| col + 1)
         .unwrap_or(0);
@@ -3390,20 +3409,56 @@ mod tests {
 
     #[test]
     fn a_search_match_maps_through_the_scroll_offset() {
+        let frame = Frame::empty(20, 10);
         let hit = SearchMatch {
             line: -2,
             start_col: 4,
+            end_line: -2,
             end_col: 6,
         };
         assert_eq!(
-            selection_for_line(hit, 5, 10),
+            selection_for_match(&frame, hit, 5),
             Some(Selection {
                 start: (3, 4),
                 end: (3, 6),
             })
         );
         // Outside the painted viewport.
-        assert_eq!(selection_for_line(hit, 0, 10), None);
+        assert_eq!(selection_for_match(&frame, hit, 0), None);
+    }
+
+    #[test]
+    fn a_wrapped_search_match_covers_every_row_it_touches() {
+        let frame = Frame::empty(20, 10);
+        let hit = SearchMatch {
+            line: 2,
+            start_col: 15,
+            end_line: 3,
+            end_col: 4,
+        };
+        assert_eq!(
+            selection_for_match(&frame, hit, 0),
+            Some(Selection {
+                start: (2, 15),
+                end: (3, 4),
+            })
+        );
+
+        // A match that begins above the viewport is clamped to its first row,
+        // and one that continues past the bottom ends at the last cell.
+        let hit = SearchMatch {
+            line: -1,
+            start_col: 10,
+            end_line: 20,
+            end_col: 5,
+        };
+        assert_eq!(
+            selection_for_match(&frame, hit, 0),
+            Some(Selection {
+                start: (0, 0),
+                end: (9, 19),
+            })
+        );
     }
 
     #[test]
@@ -3416,6 +3471,7 @@ mod tests {
         let live = SearchMatch {
             line: 1,
             start_col: 0,
+            end_line: 1,
             end_col: 1,
         };
         assert_eq!(match_scroll_offset(&frame, live), 0);
@@ -3424,6 +3480,7 @@ mod tests {
         let history = SearchMatch {
             line: -50,
             start_col: 0,
+            end_line: -50,
             end_col: 1,
         };
         assert_eq!(match_scroll_offset(&frame, history), 49);

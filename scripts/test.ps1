@@ -1,5 +1,9 @@
 # Run the workspace tests with the same Windows GNU environment as build.ps1.
-param([string]$Package = '')
+#
+#   .\scripts\test.ps1                      # default (alacritty) backend
+#   .\scripts\test.ps1 -Ghostty             # every crate with vt-ghostty
+#   .\scripts\test.ps1 -Package cob-term -Ghostty
+param([string]$Package = '', [switch]$Ghostty)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -49,10 +53,18 @@ $env:TEMP = $tmp
 $env:TMP = $tmp
 $env:TMPDIR = $tmp
 
+$featureArgs = @()
+if ($Ghostty) {
+    # The feature lives on cobdeck/cob-session/cob-term; package-scoped
+    # syntax keeps `--workspace` from asking other crates for it.
+    if ($Package) { $featureArgs = @('--features', 'vt-ghostty') }
+    else { $featureArgs = @('--features', 'cobdeck/vt-ghostty') }
+}
+
 if ($Package) {
-    & cargo test -p $Package
+    & cargo test -p $Package @featureArgs
 } else {
-    & cargo test --workspace
+    & cargo test --workspace @featureArgs
 }
 $testExit = $LASTEXITCODE
 
