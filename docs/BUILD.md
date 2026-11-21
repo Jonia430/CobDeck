@@ -174,6 +174,12 @@ cargo test --workspace
 # 产物：target\dist\CobDeck-Setup-<version>-x64.exe
 ```
 
-版本号**只维护一处**：`Cargo.toml` 的 `[workspace.package] version`。所有 crate 用 `version.workspace = true` 自动继承，「设置 → 关于」的 `cob_brand::VERSION` 来自编译期的 `CARGO_PKG_VERSION`，`Cargo.lock` 由 cargo 自动刷新（不要手改）。`scripts/installer.ps1` 读取这同一个值并通过 `/DAppVersion` 传给 Inno Setup；`installer/cobdeck.iss` 不保存任何版本字面量，直接用 ISCC 编译会报错并提示通过该脚本打包。
+版本号**只维护一处**：`Cargo.toml` 的 `[workspace.package] version`。修改时执行：
+
+```powershell
+.\scripts\set-version.ps1 0.2.0
+```
+
+脚本会校验 SemVer，更新工作区版本并刷新 `Cargo.lock`。所有 crate 用 `version.workspace = true` 自动继承，「设置 → 关于」的 `cob_brand::VERSION` 来自编译期的 `CARGO_PKG_VERSION`，`Cargo.lock` 不要手改。`scripts/installer.ps1` 读取同一个值并通过 `/DAppVersion` 传给 Inno Setup；`installer/cobdeck.iss` 不保存任何版本字面量，直接用 ISCC 编译会报错并提示通过该脚本打包。
 
 > 当前 release 的 `CobDeck.exe` 约 **30 MB**（含内嵌字体、图标和 shader 字节码；2026-11-09 起不再内置约 11 MB 的 Starship，体积相应减少）；首次启动的内存占用没有重新基准测试。exe 默认未签名，SmartScreen 可能对下载副本提示；正式分发前用 `-Sign` 或受信任证书签名。
