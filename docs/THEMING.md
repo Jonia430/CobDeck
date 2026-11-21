@@ -295,7 +295,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - **毛玻璃窗口**开关：默认开，对声明了 `[material]` 的主题生效（全部示例主题都声明；省略该段的主题保持实心）；关闭后所有主题强制实心（性能/可读性逃生口，尤其 Win10）。窗口外观由 `render` 里的 `sync_window_material` 按状态推送，具体实现由 `backdrop.rs` 按系统选择（Win11 DWM system backdrop / Win10 legacy accent / macOS vibrancy），切换不需要重启。
 - **清透 Acrylic（legacy）**开关：只在 Windows 11 22H2+（`backdrop::backend()` 为 DWM system backdrop）显示，默认关。打开后改走旧版 `SetWindowCompositionAttribute` + `ACCENT_ENABLE_ACRYLICBLURBEHIND`，tint 只有 1/255，等于只模糊、不着色，观感更接近 ELYTerminal；代价是失去 DWM 的 opaque flip path，可能更耗性能，所以默认仍走 DWM。Win10 本来只有 legacy，macOS/Linux 不显示该行。
 - **窗口不透明度**滑块（30%–100%）：默认显示主题的 `[material].window_alpha`；拖动后写入 `settings.json` 的 `window_opacity`（每台机器一份，之后不再跟随主题），旁边的 **主题** 按钮清除覆盖。100% 视为实心并关闭系统背景，与 ELYTerminal 的“满不透明度即不模糊”一致；滑块只在 **毛玻璃窗口** 开启且当前主题声明 `[material]` 时可用。
-- **毛玻璃终端**与**毛玻璃编辑器**是两个独立开关：均默认关，只在 **毛玻璃窗口** 生效时有效；毛玻璃窗口关闭时两行都置灰、不可点击。终端 pane 的 well 只跟随毛玻璃终端，文件编辑器经典面板和抽屉只跟随毛玻璃编辑器，二者都用 `editor_bg` + `max(窗口不透明度, Material::MIN_PANE_ALPHA)` 画内容平面（不透明度可以压低 chrome，但 pane/editor 始终保留 86% 的可读性地板）；终端默认背景格透明，显式 SGR 背景与全屏 TUI 底色保持不透明；全屏编辑器覆盖实时内容、GPUI 无法模糊应用内背景，因此保持不透明。
+- **毛玻璃终端**与**毛玻璃编辑器**是两个独立开关：均默认关，只在 **毛玻璃窗口** 生效时有效；毛玻璃窗口关闭时两行都置灰、不可点击。终端 pane 的 well 只跟随毛玻璃终端，文件编辑器经典面板和抽屉只跟随毛玻璃编辑器，二者都用 `editor_bg` + **窗口不透明度** 画内容平面；chrome、pane 和编辑器共用同一个 alpha，30%–100% 滑块会同步调整三处；终端默认背景格透明，显式 SGR 背景与全屏 TUI 底色保持不透明；全屏编辑器覆盖实时内容、GPUI 无法模糊应用内背景，因此保持不透明。
 - 设置页只保留一个入口：
   - **Open themes folder**：主题下拉右侧的文件夹图标按钮，用系统文件管理器打开 `<state dir>/themes/`（无目录则先创建）。首次启动会把 12 个示例 `.toml` 写进去，所以打开后可以直接复制、修改或删除任何主题文件。Windows 上在独立 OLE 线程里调用 `ShellExecuteExW`，绝不在 GPUI UI 线程同步调用——该调用会抽取调用线程的消息队列，在 UI 线程上会重入事件循环并撞上 “RefCell already borrowed” 崩溃（2026-11-09 修复）。
 - 错误展示：设置页主题区顶部 banner，列出“文件名: 行: 原因”，最多 5 条 + “还有 N 条”。
@@ -420,7 +420,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] 内置示例 **Dusk**（`crates/cob-theme/themes/dusk.toml`，`window_alpha = 0.68`）：首次启动会把示例写进主题目录，Settings → Theme → Dusk 就能验证开关。同日补：其余 11 个示例主题也都声明了 `[material]`（深色 0.74–0.80、浅色 0.86–0.88），单测 `every_example_theme_supports_the_frosted_window` 防止再次漏掉。
 - [x] `AppSettings.window_material`（默认开）+ Settings → General 主题区的 **毛玻璃窗口** 开关；关闭后所有主题强制实心。
 - [x] `AppSettings.clear_acrylic`（默认关，仅 Win11 22H2+ 显示）+ **清透 Acrylic（legacy）** 开关：Win11 从 DWM system backdrop 切到旧版 `SetWindowCompositionAttribute` acrylic（tint 1/255），更接近 ELYTerminal；`backdrop::apply(window, on, clear)` 同时清掉另一条路径，避免两层 acrylic 叠加。
-- [x] `AppSettings.window_opacity`（`Option<f32>`，30%–100%）+ Settings → General 的 **窗口不透明度** 滑块：`None` 跟随主题，拖动后成为每机器覆盖，**主题** 按钮恢复；100% 关闭 backdrop（`glass_active` 走实心），pane/editor 仍受 `Material::MIN_PANE_ALPHA` 地板保护。
+- [x] `AppSettings.window_opacity`（`Option<f32>`，30%–100%）+ Settings → General 的 **窗口不透明度** 滑块：`None` 跟随主题，拖动后成为每机器覆盖，**主题** 按钮恢复；同一个 alpha 同时用于 chrome、毛玻璃 pane 和毛玻璃编辑器；100% 关闭 backdrop（`glass_active` 走实心）。
 - [x] Windows 走 GPUI 的 `WindowBackgroundAppearance::Blurred`（内部 `ACCENT_ENABLE_ACRYLICBLURBEHIND`），macOS 走 `NSVisualEffectView`；窗口外观只在 `render` 的 `sync_window_material` 里按状态推送，切换不重启。
   - 2026-11-16 改：实现从 GPUI 挪到 `apps/desktop/src/backdrop.rs`，按系统自适应——**Win11 22H2+（build ≥ 22621）**用 DWM system backdrop（`DWMWA_SYSTEMBACKDROP_TYPE` + 沉浸式深色 + `DwmExtendFrameIntoClientArea(-1)`，WinUI/Tauri 同款），**Win10 1809+**用 legacy accent policy（GPUI 原实现），DWM 调用被拒时自动退回 legacy；`backdrop_active` 记录实际生效结果，没生效时 chrome 画实心。主题里 `[material]` 只表达意图，不再需要为某个 Windows 版本单独做主题。
 - [x] 只有 chrome（titlebar / sidebar / dock / rail / statusbar / 工作区 tab 条）默认半透明；终端与编辑器默认保持不透明，**毛玻璃终端** 开启时 pane well 以内容平面色透出背景，**毛玻璃编辑器** 开启时编辑器经典面板和抽屉独立透出背景（终端显式背景格仍不透明，全屏编辑器保持不透明）。根视图在材质启用时透明，材质关闭时仍是不透明 `bg`。区域之间的 **1px 分隔缝**用 `splitter_bg()`（= 终端内容平面色）垫底并画得比布局列宽 1px（编辑器/dock 缝两侧各 1px，侧栏缝只向右 1px），防止分数缩放下 1px 元素后面漏出 1 设备像素的桌面裂缝；可见分隔线由 `ui/kit/splitter` 常驻绘制 1px `border`，悬停时变 `accent`（抓取带 6px），和终端内部 pane 分屏、侧栏 section 分割线共用一套实现。
@@ -434,9 +434,9 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 - [x] `AppSettings.frosted_panes`（默认关）+ Settings → General 的 **毛玻璃终端** 开关；只在 `window_material` 开、当前主题声明 `[material]`、平台支持时生效。切换时通过 `TerminalStyle` 重推所有 pane（含 stash 的 workspace），不重建会话。
 - [x] `AppSettings.frosted_editor`（默认关）+ Settings → General 的 **毛玻璃编辑器** 开关，与终端窗格互不影响；经典编辑器面板和抽屉读取同一个编辑器表面判断。
-- [x] pane well 与编辑器面板分别使用 `editor_bg`（`mix(bg, panel, 0.75)`）半透明内容平面，alpha 取 `max(window_alpha, Material::MIN_PANE_ALPHA = 0.86)`；pane header 只叠加低 alpha 状态色，避免第二层玻璃叠加成实心；全屏编辑器覆盖实时内容且 GPUI 无法模糊应用内背景，保持不透明（编辑器玻璃开启时用不透明 `editor_bg` 匹配色，不跳色）。
+- [x] pane well 与编辑器面板分别使用 `editor_bg`（`mix(bg, panel, 0.75)`）半透明内容平面，alpha 与 chrome 共用窗口不透明度；pane header 只叠加低 alpha 状态色，避免第二层玻璃叠加成实心；全屏编辑器覆盖实时内容且 GPUI 无法模糊应用内背景，保持不透明（编辑器玻璃开启时用不透明 `editor_bg` 匹配色，不跳色）。
 - [x] `FrameCell.bg_default` 标记默认背景格：毛玻璃终端下默认格透明，显式 SGR 背景（含 INVERSE）与全屏 TUI 底色仍不透明；`Frame::shows_same_picture` 仍比较整个 `cells`，不会漏掉这一位。
-- [x] 单测：`default_background_cells_are_marked`、`a_frosted_pane_keeps_more_body_than_the_chrome`、`a_frosted_pane_paints_only_explicit_cell_backgrounds`、`frosted_panes_round_trips`、`frosted_editor_round_trips`。
+- [x] 单测：`default_background_cells_are_marked`、`user_opacity_is_the_single_alpha_for_every_material_surface`、`a_frosted_pane_paints_only_explicit_cell_backgrounds`、`frosted_panes_round_trips`、`frosted_editor_round_trips`。
 - [ ] 真实窗口目检：亮/暗壁纸下的终端与编辑器文字对比度、Markdown 预览、并排 diff、全屏 TUI（vim/htop）、选中与光标；Win10 Acrylic 掉帧仍靠用户关闭开关。
 
 ## 8. 风险与对策

@@ -3432,15 +3432,6 @@ impl CobDeckApp {
         }
     }
 
-    /// The opacity a frosted pane/editor surface uses: the same override, but
-    /// never below the pane readability floor.
-    pub(super) fn frosted_alpha(&self) -> Option<u8> {
-        match self.settings.window_opacity {
-            Some(_) => self.theme.pane_alpha_with(self.settings.window_opacity),
-            None => self.theme.pane_alpha(),
-        }
-    }
-
     /// Whether the theme's translucent window is in effect. The setting is the
     /// user's per-machine override; a theme without `[material]` stays solid
     /// regardless, and a platform without a backdrop effect (Linux today)
@@ -3483,7 +3474,7 @@ impl CobDeckApp {
         if !self.pane_glass_active() {
             return None;
         }
-        Some((self.theme.editor_bg, self.frosted_alpha()?))
+        Some((self.theme.editor_bg, self.material_alpha()?))
     }
 
     /// Whether the file editor follows the frosted window independently of
@@ -3497,7 +3488,7 @@ impl CobDeckApp {
         if !self.editor_glass_active() {
             return None;
         }
-        Some((self.theme.editor_bg, self.frosted_alpha()?))
+        Some((self.theme.editor_bg, self.material_alpha()?))
     }
 
     /// The pane header is part of the same glass sheet as the pane body. While

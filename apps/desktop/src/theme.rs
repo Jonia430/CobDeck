@@ -91,20 +91,6 @@ impl ThemeSnapshot {
         self.window_alpha_with(None)
     }
 
-    /// The opacity a frosted terminal pane uses: the chrome alpha, raised to
-    /// [`Material::MIN_PANE_ALPHA`] because text sits directly on it. The user
-    /// override lowers the chrome freely but never below the pane floor.
-    pub fn pane_alpha_with(&self, opacity: Option<f32>) -> Option<u8> {
-        self.window_alpha_with(opacity).map(|alpha| {
-            alpha.max((Material::MIN_PANE_ALPHA.clamp(0.0, 1.0) * 255.0).round() as u8)
-        })
-    }
-
-    /// The pane opacity the theme asks for, without a user override.
-    pub fn pane_alpha(&self) -> Option<u8> {
-        self.pane_alpha_with(None)
-    }
-
     /// A shadow colour derived from the theme background, so an elevation can
     /// never be a hard-coded black that vanishes on a light theme.
     pub fn shadow(&self, alpha: u8) -> Rgba {
@@ -403,52 +389,25 @@ mod tests {
         assert_eq!(super::directory(), None);
     }
 
-    /// A terminal pane sits directly under its text, so it must never be as
-    /// transparent as the chrome even when the theme asks for a light veil.
     #[test]
-    fn a_frosted_pane_keeps_more_body_than_the_chrome() {
-        let data = cob_theme::example_theme("cobdeck").expect("example theme");
-        let theme = super::ThemeSnapshot::new(data);
-        let chrome = theme.window_alpha().expect("CobDeck declares [material]");
-        let pane = theme
-            .pane_alpha()
-            .expect("a material theme has a pane alpha");
-        assert!(
-            pane > chrome,
-            "pane {pane} must be more opaque than chrome {chrome}"
-        );
-        let floor = (cob_theme::Material::MIN_PANE_ALPHA * 255.0).round() as u8;
-        assert!(pane >= floor);
-    }
-
-    #[test]
-    fn a_theme_without_a_material_has_no_pane_alpha() {
+    fn a_theme_without_a_material_has_no_window_alpha() {
         let mut data = cob_theme::example_theme("cobdeck").expect("example theme");
         data.material = None;
         let theme = super::ThemeSnapshot::new(data);
-        assert_eq!(theme.pane_alpha(), None);
+        assert_eq!(theme.window_alpha(), None);
     }
 
     #[test]
-    fn user_opacity_overrides_the_chrome_but_respects_the_pane_floor() {
+    fn user_opacity_is_the_single_alpha_for_every_material_surface() {
         let data = cob_theme::example_theme("cobdeck").expect("example theme");
         let theme = super::ThemeSnapshot::new(data);
         let theme_alpha = theme.window_alpha().expect("CobDeck declares [material]");
-        let overridden = theme
-            .window_alpha_with(Some(0.5))
-            .expect("an override keeps the material");
-        assert!(
-            overridden < theme_alpha,
-            "0.5 must be lighter than the theme"
-        );
-        assert_eq!(overridden, 128);
-
-        let floor = (cob_theme::Material::MIN_PANE_ALPHA * 255.0).round() as u8;
         assert_eq!(
-            theme.pane_alpha_with(Some(0.5)),
-            Some(floor),
-            "a pane keeps its readability floor even under a light chrome"
+            theme.window_alpha_with(Some(0.5)),
+            Some(128),
+            "the slider value must reach chrome, panes and the editor unchanged"
         );
+        assert!(128 < theme_alpha, "0.5 must be lighter than the theme");
         assert_eq!(
             theme.window_alpha_with(Some(1.0)),
             Some(255),

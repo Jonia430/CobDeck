@@ -523,9 +523,10 @@ pub struct AppSettings {
     pub clear_acrylic: bool,
     /// Per-machine override of the theme's `[material].window_alpha`, in
     /// [`MIN_WINDOW_OPACITY`]..=1.0. `None` follows the theme, which is what a
-    /// fresh install shows; once the user moves the slider the value applies
-    /// to every theme until it is reset to the theme. Only effective while
-    /// `window_material` is on and the theme declares `[material]`.
+    /// fresh install shows; once the user moves the slider the value is the
+    /// shared alpha for chrome, frosted panes and the editor until it is reset
+    /// to the theme. Only effective while `window_material` is on and the theme
+    /// declares `[material]`.
     #[serde(default)]
     pub window_opacity: Option<f32>,
     /// Also let the terminal panes tint over the system backdrop. Effective
