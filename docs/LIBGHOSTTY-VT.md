@@ -365,6 +365,7 @@ ghostty_render_state_update(state, terminal)
 - `vendor/libghostty-vt/`：1.0.1 头文件、静态库、导入库、LICENSE、`SHA256SUMS`、来源说明。
 - `crates/cob-term`：`build.rs` 链接静态库；`src/ghostty/{sys,terminal,keys,tests}.rs`；feature `vt-ghostty`（默认关闭）。后端实现 `Terminal` 的全部既有方法（帧、滚动、搜索、dump、可见行、模式、palette、同步输出），`Modes` 新增 `kitty_keyboard: u8`，`Palette` 改为 `Copy`。**reflow/flood 两个回归测试（每个 token 恰好出现一次）已移植到 Ghostty 后端并通过**。
 - **S2 输入（第一批）**：程序用 `CSI > flags u` 打开 Kitty 键盘协议后，`Modes.kitty_keyboard` 非零，`encode_key` 交给 `ghostty/keys.rs`（库的 key encoder，`ALT_ESC_PREFIX = true`、Windows 上 macOS option-as-alt 关闭、backarrow 关闭）。flags 为 0 时仍走原 xterm 编码，字节逐字节不变；DECSET 9001 的记录编码优先于 Kitty，两种协议不会混发。这项改动解决了 Ctrl+I/Tab、Shift+Enter/Enter、Esc/序列前缀无法区分的问题。
+- **S1 遗留（第一批）**：`FrameCell.zero` 由 `[char;2]` 改为 `Box<[char]>`（空切片不分配），DEC 2027 默认开启——ZWJ 家庭 emoji 一个 cell 装下整簇；搜索 `SearchMatch` 增加 `end_line`，跨软折行命中在 UI 里完整高亮；非 ASCII 查询按 lower/upper/title 变体合并（库只折叠 ASCII）；Kitty graphics 与 DA 身份用测试钉住（图形应答 `OK` 但暂不渲染；DA1 `?62;22`）。
 - `crates/cob-session`：`Terminal` 改在 actor 线程闭包内构造（Ghostty 句柄 `!Send`，文档 §2.2 的要求）；Windows 本地会话传 `resize_pull_scrollback = false`。feature 直通 `vt-ghostty`。
 - `apps/desktop`：feature 直通；不启用时行为与 `master` 完全一致。
 
@@ -392,11 +393,12 @@ cargo check -p cobdeck --all-targets --features vt-ghostty  # 成功
 | 差距 | 影响 | 处理建议 |
 | --- | --- | --- |
 | 顶部折行修复无等价物 | 仅当 pane 窄于 `PTY_MIN_COLS` 时，ConPTY 的 20 列重绘把 prompt 起点推进历史；内容不丢，上滚可见 | 已接受并写入 LIMITATIONS/RESIZE（2026-11-21）；等内核暴露网格边界接口再做等价修复 |
-| `FrameCell.zero` 仅 2 槽 | 2027 开启后 ZWJ 簇被截断到 3 个码点 | 按文档 §2.3 扩成可变字素存储并改 UI；在此之前建议不开启 2027 |
+| `FrameCell` 字素 | `zero: Box<[char]>`（空切片不分配）；DEC 2027 默认开启，ZWJ 家庭 emoji 一个 cell 装下整簇（7 码点），UI 按 cell 文本绘制 | 已完成（2026-11-21）；`FrameCell` 不再是 `Copy` |
 | `dump()` 逐 cell 走 grid ref | 10k 行诊断路径较慢，不宜进每帧 | 仅测试/诊断使用；如需生产级导出改用 formatter |
-| 搜索大小写 | 仅 ASCII 忽略大小写；匹配按 newest→oldest | 封装层折叠或写入 LIMITATIONS |
-| 跨折行命中 | `SearchMatch` 只能表达单行 | 跨行命中暂按“截到行尾”处理 |
-| 图片/sixel | 渲染未接，sixel 无接口 | 维持“不支持”应答 |
+| 搜索大小写 | 库只折叠 ASCII；非 ASCII 查询用 lower/upper/title 三个变体合并，混合大小写非 ASCII 词（`éCOLE`）仍可能漏 | 已完成变体折叠；20k 行实测 17–61 ms |
+| 跨折行命中 | 库本身能跨软折行匹配；`SearchMatch` 已增加 `end_line`，UI 高亮/选区按多行处理 | 已完成 |
+| 图片/sixel | Kitty graphics 被库接受并回 `OK`，但 CobDeck 还不渲染，画面空白；sixel 无接口 | 已决定保持库默认（10 MB、应答 OK）：`storage limit=0` 会让客户端静默等待超时，小 limit 会谎报 `ENOMEM`，都更糟；测试 `kitty_graphics_answer_ok_without_rendering` 钉住 |
+| DA 身份 | 库默认 `CSI ? 62 ; 22 c`（VT220 + ANSI color；alacritty 为 `?6c`），XTVERSION 回 `CobDeck` | 已用 `device_attribute_identity_is_pinned` 钉死；保留更强的响应，vendor 升级若改默认会直接失败 |
 | Kitty 按键释放 | 只发 press；开启 `REPORT_EVENTS` 的程序收不到 release/repeat，依赖抬起的交互（部分游戏、按住操作）不完整 | 在 UI 侧补释放事件，或把按键路由进 actor 后由内核编码 |
 | DEC 66 / modifyOtherKeys | 不在 `Modes`，encoder 这两项保持库默认 | 需要时把状态补进 `Modes` 再传给 encoder |
 
@@ -404,6 +406,7 @@ cargo check -p cobdeck --all-targets --features vt-ghostty  # 成功
 
 - 2026-11-21：S0 实测完成；分支 `feat/libghostty-vt` 落地 feature 后端、actor 线程内构造、Windows ConPTY no-pull 接线与 24 个后端契约测试。数字与差距见 §12。
 - 2026-11-21：S2 输入第一批——Kitty 键盘协议交给库的 key encoder，xterm/9001 路径保持不变；新增 6 个测试（Ctrl+I/Tab、Shift+Enter、Esc、非拉丁字符、9001 优先、flags 经终端到帧）。
+- 2026-11-21：S1 遗留第一批——可变字素 + DEC 2027 默认开启、跨软折行搜索（`end_line`）与非 ASCII 大小写变体、Kitty graphics 与 DA 身份钉死；`cob-term` 51 / `cob-session` 56 / `cobdeck` 290 通过。
 
 ### 12.5 SSH 与多宿主评估（2026-11-21）
 

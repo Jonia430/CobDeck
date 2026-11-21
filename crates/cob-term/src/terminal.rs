@@ -29,6 +29,10 @@ pub struct SearchMatch {
     pub line: i32,
     /// First column of the match.
     pub start_col: usize,
+    /// Last line of the match. The alacritty grid searches one row at a time,
+    /// so this always equals `line`; the field exists for the Ghostty backend,
+    /// which matches across soft-wrapped row boundaries.
+    pub end_line: i32,
     /// Last column of the match (inclusive).
     pub end_col: usize,
 }
@@ -404,14 +408,10 @@ impl Terminal {
                     .map(|color| self.palette.resolve(color, false)),
                 strikeout: flags.contains(Flags::STRIKEOUT),
             };
-            let mut zero = ['\0'; 2];
-            let mut zero_len = 0u8;
-            if let Some(zero_width) = cell.zerowidth() {
-                for ch in zero_width.iter().take(2) {
-                    zero[zero_len as usize] = *ch;
-                    zero_len += 1;
-                }
-            }
+            let zero: Box<[char]> = cell
+                .zerowidth()
+                .map(|zero_width| zero_width.iter().copied().collect())
+                .unwrap_or_default();
             let index = row as usize * cols + point.column.0;
             if let Some(link) = cell.hyperlink() {
                 hyperlinks.push((index as u32, std::sync::Arc::from(link.uri())));
@@ -419,7 +419,6 @@ impl Terminal {
             cells[index] = FrameCell {
                 ch: cell.c,
                 zero,
-                zero_len,
                 fg,
                 bg,
                 bg_default,
@@ -560,6 +559,7 @@ impl Terminal {
                 matches.push(SearchMatch {
                     line,
                     start_col,
+                    end_line: line,
                     end_col,
                 });
                 if matches.len() >= limit {
@@ -698,13 +698,13 @@ mod tests {
         term.feed(b"\x1b[2;7mX\x1b[0m ");
 
         let frame = term.frame();
-        let inverse = *frame.cell(0, 0).expect("cell");
+        let inverse = frame.cell(0, 0).expect("cell").clone();
         assert_eq!(inverse.ch, 'X');
         assert_ne!(inverse.fg, inverse.bg, "inverse must swap fg and bg");
 
         term.feed(b"\x1b[8mY");
         let frame = term.frame();
-        let hidden = *frame.cell(0, 2).expect("cell");
+        let hidden = frame.cell(0, 2).expect("cell").clone();
         assert_eq!(hidden.ch, 'Y');
         assert_eq!(hidden.fg, hidden.bg, "a hidden cell paints its background");
     }

@@ -504,11 +504,11 @@ fn text_segments(frame: &Frame, row: usize) -> Vec<Segment> {
         if cell.spacer {
             continue;
         }
-        if cell.wide || !cell.ch.is_ascii() || cell.zero_len > 0 {
+        if cell.wide || !cell.ch.is_ascii() || !cell.zero.is_empty() {
             if let Some(segment) = current.take() {
                 segments.push(segment);
             }
-            let mut text = String::with_capacity(1 + cell.zero_len as usize);
+            let mut text = String::with_capacity(1 + cell.zero.len());
             cell.push_text_into(&mut text);
             segments.push(Segment {
                 col,

@@ -207,6 +207,7 @@ pub mod opt {
     pub const COLOR_CURSOR: i32 = 14;
     pub const COLOR_PALETTE: i32 = 15;
     pub const CLIPBOARD_WRITE: i32 = 27;
+    pub const MODE_DEFAULT: i32 = 34;
     pub const SCROLLBACK_MAX_BYTES: i32 = 28;
     pub const SCROLLBACK_MAX_LINES: i32 = 29;
     pub const RESIZE_PULL_SCROLLBACK: i32 = 41;

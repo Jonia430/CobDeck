@@ -22,13 +22,13 @@ fn dim_inverse_and_hidden_paint_from_resolved_colors() {
     let mut term = Terminal::new(10, 2, 10);
     term.feed(b"\x1b[2;7mX\x1b[0m ");
     let frame = term.frame();
-    let inverse = *frame.cell(0, 0).expect("cell");
+    let inverse = frame.cell(0, 0).expect("cell").clone();
     assert_eq!(inverse.ch, 'X');
     assert_ne!(inverse.fg, inverse.bg, "inverse must swap fg and bg");
 
     term.feed(b"\x1b[8mY");
     let frame = term.frame();
-    let hidden = *frame.cell(0, 2).expect("cell");
+    let hidden = frame.cell(0, 2).expect("cell").clone();
     assert_eq!(hidden.ch, 'Y');
     assert_eq!(hidden.fg, hidden.bg, "a hidden cell paints its background");
 }
@@ -371,4 +371,88 @@ fn interleaved_resize_during_flood_never_duplicates() {
             "{needle} duplicated or missing"
         );
     }
+}
+
+#[test]
+fn search_reports_a_match_that_spans_a_soft_wrap() {
+    let mut term = Terminal::new(5, 4, 100);
+    term.feed(b"abcdefghij");
+    let matches = term.search("defg", 10);
+    assert_eq!(matches.len(), 1, "{matches:?}");
+    let hit = matches[0];
+    assert_eq!((hit.line, hit.start_col), (0, 3));
+    assert_eq!(
+        (hit.end_line, hit.end_col),
+        (1, 1),
+        "the wrapped tail must not be truncated to the first row's last column"
+    );
+}
+
+#[test]
+fn search_folds_non_ascii_case_with_query_variants() {
+    let mut term = Terminal::new(20, 3, 100);
+    term.feed("École\r\nécole\r\n".as_bytes());
+    let lower = term.search("école", 10);
+    assert_eq!(lower.len(), 2, "{lower:?}");
+    assert!(
+        lower[0].line <= lower[1].line,
+        "matches stay oldest first: {lower:?}"
+    );
+    let upper = term.search("ÉCOLE", 10);
+    assert_eq!(upper.len(), 2, "{upper:?}");
+}
+
+/// The identity a program probes must not drift with a vendor upgrade.
+///
+/// libghostty-vt answers DA1 as VT220 + ANSI color (`?62;22`); the alacritty
+/// backend answers `?6` (VT102). Keeping the library's more capable response
+/// is deliberate -- apps that gate colour on DA1 keep it -- and this test makes
+/// a future default change fail loudly instead of silently changing identity.
+#[test]
+fn device_attribute_identity_is_pinned() {
+    let mut term = Terminal::new(20, 5, 100);
+    assert_eq!(term.feed(b"\x1b[c").pty_write, b"\x1b[?62;22c", "DA1");
+    assert_eq!(term.feed(b"\x1b[>c").pty_write, b"\x1b[>1;0;0c", "DA2");
+    assert_eq!(
+        term.feed(b"\x1b[=c").pty_write,
+        b"\x1bP!|00000000\x1b\\",
+        "DA3"
+    );
+    assert_eq!(
+        term.feed(b"\x1b[>q").pty_write,
+        b"\x1bP>|CobDeck\x1b\\",
+        "XTVERSION"
+    );
+}
+
+/// Kitty graphics stay enabled so clients get an explicit answer, but CobDeck
+/// does not paint images yet: the reply is `OK` and the picture is blank.
+///
+/// The alternatives are worse: with `storage limit = 0` the kernel stays
+/// silent and clients wait for their timeout, and a tiny limit answers a
+/// misleading `ENOMEM`. This test pins the current contract so a vendor
+/// upgrade (or a later renderer) is a deliberate change.
+#[test]
+fn kitty_graphics_answer_ok_without_rendering() {
+    let mut term = Terminal::new(20, 5, 100);
+    let out = term.feed(b"\x1b_Gi=2,f=24,s=1,v=1,a=T;AAAA\x1b\\");
+    assert_eq!(out.pty_write, b"\x1b_Gi=2;OK\x1b\\");
+    // No grid content appears where the image would be.
+    assert_eq!(term.frame().row_text(0).trim_end(), "");
+}
+
+/// DEC 2027 is on by default, so a ZWJ sequence is one grapheme cell and the
+/// whole cluster survives into the frame (a fixed two-char tail used to cut a
+/// family emoji to three codepoints).
+#[test]
+fn a_zwj_emoji_family_stays_in_one_cell() {
+    let mut term = Terminal::new(10, 3, 100);
+    term.feed("👨‍👩‍👧‍👦".as_bytes());
+    let frame = term.frame();
+    let cell = frame.cell(0, 0).expect("cell");
+    assert_eq!(cell.ch, '👨');
+    assert_eq!(cell.zero.len(), 6, "cluster tail: {:?}", cell.text());
+    assert_eq!(cell.text(), "👨‍👩‍👧‍👦");
+    assert!(cell.wide, "a ZWJ family paints as a double-width glyph");
+    assert!(frame.cell(0, 1).expect("spacer").spacer);
 }

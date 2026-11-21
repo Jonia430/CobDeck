@@ -8,6 +8,7 @@
 //! on the thread that will feed it (the session actor thread). This is why the
 //! backend cannot be constructed before the actor thread starts.
 
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -26,6 +27,9 @@ pub struct SearchMatch {
     pub line: i32,
     /// First column of the match.
     pub start_col: usize,
+    /// Last line of the match. Differs from `line` only when the match spans
+    /// a soft-wrapped row boundary.
+    pub end_line: i32,
     /// Last column of the match (inclusive).
     pub end_col: usize,
 }
@@ -352,6 +356,24 @@ impl Terminal {
             set(
                 sys::opt::RESIZE_PULL_SCROLLBACK,
                 &pull as *const bool as *const c_void,
+            );
+
+            // Grapheme clustering (DEC 2027) is on by default: `FrameCell`
+            // carries the whole cluster, so a ZWJ emoji family paints as one
+            // glyph instead of split cells. Applications can still toggle it.
+            let grapheme_clusters = sys::ModeConfig {
+                mode: 2027,
+                value: true,
+            };
+            let result = sys::ghostty_terminal_set(
+                handle,
+                sys::opt::MODE_DEFAULT,
+                &grapheme_clusters as *const sys::ModeConfig as *const c_void,
+            );
+            assert_eq!(
+                result,
+                sys::SUCCESS,
+                "libghostty-vt rejected the grapheme-cluster default ({result})"
             );
 
             let mut terminal = Self {
@@ -893,25 +915,17 @@ impl Terminal {
             } else {
                 &[][..]
             };
-            let mut ch = ' ';
-            let mut zero = ['\0'; 2];
-            let mut zero_len = 0u8;
-            let decoded: Vec<char> = std::str::from_utf8(text)
-                .map(|value| value.chars().collect())
-                .unwrap_or_default();
-            if let Some(first) = decoded.first() {
-                ch = *first;
-                for extra in decoded.iter().skip(1).take(2) {
-                    zero[zero_len as usize] = *extra;
-                    zero_len += 1;
-                }
-            }
+            let mut chars = std::str::from_utf8(text).unwrap_or("").chars();
+            let ch = chars.next().unwrap_or(' ');
+            // DEC 2027 keeps a whole ZWJ cluster in one cell, so the tail is
+            // not capped: an empty iterator collects to a slice with no
+            // allocation, which is what ordinary cells pay.
+            let zero: Box<[char]> = chars.collect();
             let (fg_raw, bg_raw, bg_default, style_out) = resolve_style(&style, palette);
             let index = row * self.cols as usize + column;
             out[index] = FrameCell {
                 ch,
                 zero,
-                zero_len,
                 fg: fg_raw,
                 bg: bg_raw,
                 bg_default,
@@ -1174,9 +1188,11 @@ impl Terminal {
 
     /// Case-insensitive search across scrollback and the live screen.
     ///
-    /// Matching is delegated to the kernel's incremental search. Its case
-    /// folding only ignores ASCII letter case; that difference from the
-    /// alacritty backend's Unicode folding is deliberate and documented.
+    /// Matching is delegated to the kernel's incremental search, which folds
+    /// ASCII case only. A query containing non-ASCII letters is therefore run
+    /// in a few case variants and the results are merged, so `école` still
+    /// finds `École`; mixed-case non-ASCII words (`éCOLE`) only match a
+    /// variant.
     pub fn search(&mut self, query: &str, limit: usize) -> Vec<SearchMatch> {
         if query.is_empty() || limit == 0 {
             return Vec::new();
@@ -1185,9 +1201,39 @@ impl Terminal {
             Some(search) => search,
             None => return Vec::new(),
         };
+        let (history, _) = self.scroll_metrics();
+        let mut matches: Vec<SearchMatch> = Vec::new();
+        let mut seen: HashSet<(i32, usize, i32, usize)> = HashSet::new();
+        for needle in search_variants(query) {
+            for hit in self.search_needle(search, &needle, history, limit) {
+                if seen.insert((hit.line, hit.start_col, hit.end_line, hit.end_col)) {
+                    matches.push(hit);
+                }
+            }
+        }
+        // The kernel reports newest first; the UI expects oldest first.
+        matches.sort_by_key(|hit| (hit.line, hit.start_col, hit.end_line, hit.end_col));
+        matches.truncate(limit);
+        matches
+    }
+
+    /// One kernel search pass; results carry the end row too, so a match that
+    /// spans a soft-wrapped boundary can be highlighted in full.
+    ///
+    /// The kernel lists matches newest first and has no output limit, so only
+    /// the oldest `limit` entries are mapped: they are the ones the UI keeps,
+    /// and a one-letter query over a huge scrollback must not allocate a
+    /// `SearchMatch` for every hit.
+    fn search_needle(
+        &self,
+        search: NonNull<c_void>,
+        needle: &str,
+        history: usize,
+        limit: usize,
+    ) -> Vec<SearchMatch> {
         let needle = sys::StringRef {
-            ptr: query.as_ptr(),
-            len: query.len(),
+            ptr: needle.as_ptr(),
+            len: needle.len(),
         };
         let scroll = sys::search::SCROLL_NONE;
         unsafe {
@@ -1204,8 +1250,7 @@ impl Terminal {
                 sys::search::OPT_SELECT_SCROLL,
                 &scroll as *const i32 as *const c_void,
             );
-            let result = sys::ghostty_search_run(search.as_ptr());
-            if result != sys::SUCCESS {
+            if sys::ghostty_search_run(search.as_ptr()) != sys::SUCCESS {
                 return Vec::new();
             }
             let mut status = 0i32;
@@ -1246,33 +1291,23 @@ impl Terminal {
             if result != sys::SUCCESS {
                 return Vec::new();
             }
-            let selections = &selections[..buffer.len.min(count)];
-            let (history, _) = self.scroll_metrics();
-            let mut matches = Vec::with_capacity(selections.len());
-            // The kernel reports newest first; the UI expects oldest first.
-            for selection in selections.iter().rev() {
-                let Some(start) = self.selection_point(&selection.start, history) else {
-                    continue;
-                };
-                let end = self
-                    .selection_point(&selection.end, history)
-                    .unwrap_or(start);
-                let (line, start_col) = start;
-                let end_col = if end.0 == line {
-                    end.1
-                } else {
-                    self.cols as usize - 1
-                };
-                matches.push(SearchMatch {
-                    line,
-                    start_col,
-                    end_col,
-                });
-                if matches.len() >= limit {
-                    break;
-                }
-            }
-            matches
+            let available = buffer.len.min(count);
+            let first = available.saturating_sub(limit);
+            selections[first..available]
+                .iter()
+                .filter_map(|selection| {
+                    let start = self.selection_point(&selection.start, history)?;
+                    let end = self
+                        .selection_point(&selection.end, history)
+                        .unwrap_or(start);
+                    Some(SearchMatch {
+                        line: start.0,
+                        start_col: start.1,
+                        end_line: end.0,
+                        end_col: end.1,
+                    })
+                })
+                .collect()
         }
     }
 
@@ -1384,6 +1419,36 @@ fn resolve_color(color: &sys::StyleColor, palette: &Palette, bold: bool, default
             }
         }
     }
+}
+
+/// Case variants to feed the kernel's ASCII-only matcher.
+///
+/// A plain ASCII query is searched once. A query with non-ASCII letters is
+/// tried as typed, lowercased, uppercased and title-cased; the caller merges
+/// and de-duplicates the results. This covers the ordinary forms (`école` in
+/// `École`, `ÉCOLE` in `école`) without inventing a second text grid.
+fn search_variants(query: &str) -> Vec<String> {
+    let mut variants = vec![query.to_string()];
+    if query.chars().any(|ch| !ch.is_ascii() && ch.is_alphabetic()) {
+        for variant in [
+            query.to_lowercase(),
+            query.to_uppercase(),
+            title_case(query),
+        ] {
+            if !variant.is_empty() && !variants.contains(&variant) {
+                variants.push(variant);
+            }
+        }
+    }
+    variants
+}
+
+fn title_case(query: &str) -> String {
+    let mut chars = query.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    first.to_uppercase().chain(chars).collect()
 }
 
 #[cfg(test)]

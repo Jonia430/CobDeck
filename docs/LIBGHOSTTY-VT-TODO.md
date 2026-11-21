@@ -56,11 +56,11 @@
 
 ## B. S1 遗留（不阻塞启用，但影响收益）
 
-- [ ] `FrameCell` 字素扩展（`zero: [char; 2]` → 可变字素），同时改 UI 绘制、选区、`shows_same_picture`；完成后才开启 DECSET 2027（当前 ZWJ 簇截断到 3 个码点）。
-- [ ] DA 身份显式钉死（当前用库默认 `CSI ? 62 ; 22 c`；XTVERSION 已回 `CobDeck`）。
-- [ ] 搜索语义：ASCII-only 大小写折叠、跨折行命中（`SearchMatch` 只能表达单行）、10k 行 250 ms 预算复测。
+- [x] `FrameCell` 字素扩展：`zero: Box<[char]>`（空切片不分配；`FrameCell` 不再 `Copy`），UI 绘制/选区/帧比较同步改；DEC 2027 创建时经 `MODE_DEFAULT` 默认开启。`a_zwj_emoji_family_stays_in_one_cell` 覆盖 7 码点家庭 emoji 单 cell。alacritty 后端也改成可变尾部（行为不变）。
+- [x] DA 身份钉死：新增 `device_attribute_identity_is_pinned`，钉住 DA1 `?62;22`（VT220 + ANSI color，比 alacritty 的 `?6c` 更强）、DA2 `>1;0;0c`、DA3、XTVERSION `CobDeck`；vendor 升级若改默认会直接失败。
+- [x] 搜索语义：`SearchMatch` 增加 `end_line`，跨软折行命中在 UI 里完整高亮/选区；非 ASCII 查询按 lower/upper/title 变体合并补偿库的 ASCII-only 折叠；20k 行实测 17–61 ms（预算 250 ms）。剩下：混合大小写非 ASCII 词（`éCOLE`）仍可能漏，已写入 LIMITATIONS。
 - [ ] `dump()` 走逐 cell grid ref，仅适合诊断；如需导出改 formatter。
-- [ ] Kitty graphics 策略：渲染未接前，TUI 目前会收到 `OK` 但画面空白；`storage limit = 0` 时库静默不应答。需要在“明确拒绝”和“接受但空白”之间做决定。
+- [x] Kitty graphics 策略：定为“接受但空白”。实测 `storage limit=0` 时库完全静默（客户端只能等超时），小 limit 会回 `ENOMEM`（误导），都更糟；保留默认 10 MB 并回 `OK`，用 `kitty_graphics_answer_ok_without_rendering` 钉住。
 - [ ] 同步输出 hold 期间的 agent 轮询已加门控（`!terminal.synchronized()`），需在真实 SSH/Claude Code 下复核徽章不闪。
 - [ ] 内存使用查询（`DATA_MEMORY_USAGE` 需要 sized struct）若要做诊断面板再补。
 
@@ -91,7 +91,8 @@
 - [x] S2 输入第一批：Kitty 协议交给库的 key encoder；`win32_input`/xterm 路径逐字节不变。
 - [x] 顶部折行差异：按后端分支断言，写入 `LIMITATIONS.md` / `RESIZE.md`，两个后端 `cob-session` 均 56 passed。
 - [x] 发布接线：`build.ps1 -Ghostty`、`test.ps1 -Ghostty`、`LICENSES\libghostty-vt.txt`、`PORTABLE.txt`、About 内核行；`-Release -Package -Ghostty` 通过。
-- [x] `cargo test -p cob-term --features vt-ghostty` 46 passed；`cob-session` 56 passed。
+- [x] S1 遗留第一批：可变字素 + DEC 2027、跨折行搜索与 Unicode 变体折叠、Kitty graphics/DA 策略钉死。
+- [x] `cargo test -p cob-term --features vt-ghostty` 51 passed；`cob-session` 56 passed；`cobdeck` 290 passed。
 
 ## F. 复现命令
 
@@ -102,7 +103,7 @@ cargo build -p cobdeck --release --features vt-ghostty
 .\scripts\build.ps1 -Release -Package -Ghostty      # 脚本 + 打包/导入表检查
 
 # 测试
-cargo test -p cob-term --features vt-ghostty        # 46
+cargo test -p cob-term --features vt-ghostty        # 51
 cargo test -p cob-session --features vt-ghostty     # 56（与默认后端相同）
 .\scripts\test.ps1 -Ghostty                         # 整个 workspace（cobdeck/vt-ghostty）
 cargo test --workspace --no-run                     # 两种 feature 都能编译
