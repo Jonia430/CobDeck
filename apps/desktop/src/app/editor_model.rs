@@ -15,11 +15,12 @@ pub(super) struct DiffView {
     /// Repository root this diff belongs to, so a status refresh for another
     /// workspace cannot close an unrelated tab.
     pub(super) repo_root: PathBuf,
-    /// Gap indices (the unchanged region after hunk N) that the user expanded.
-    pub(super) expanded_gaps: HashSet<usize>,
-    /// Bumped whenever `diff` or `expanded_gaps` changes. The flattened row
-    /// list is cached against it, because walking every hunk on every frame
-    /// was O(diff rows) per repaint.
+    /// Indices of contiguous unchanged regions the user collapsed. Empty means
+    /// the full file is visible.
+    pub(super) collapsed_gaps: HashSet<usize>,
+    /// Bumped whenever `diff` or `collapsed_gaps` changes. The flattened row
+    /// list is cached against it, because walking every diff row on every
+    /// frame was O(file size) per repaint.
     pub(super) rows_revision: u64,
     pub(super) current_hunk: Option<usize>,
     pub(super) error: Option<String>,
@@ -502,7 +503,7 @@ impl OpenFile {
                 orig_path,
                 remote,
                 repo_root,
-                expanded_gaps: HashSet::new(),
+                collapsed_gaps: HashSet::new(),
                 rows_revision: 0,
                 current_hunk,
                 error: None,

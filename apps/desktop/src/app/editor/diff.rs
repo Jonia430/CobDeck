@@ -213,64 +213,71 @@ pub(super) fn diff_working_line<'a>(
     text.get(range)
 }
 
-pub(super) fn diff_list_rows(diff: &FileDiff, expanded: &HashSet<usize>) -> Vec<DiffListRow> {
-    let mut rows = Vec::new();
+/// Flatten the full aligned diff. Every contiguous unchanged region gets a
+/// collapse control but is visible by default, including the file's leading
+/// and trailing lines.
+pub(super) fn diff_list_rows(diff: &FileDiff, collapsed: &HashSet<usize>) -> Vec<DiffListRow> {
+    let mut rows = Vec::with_capacity(diff.rows.len());
+    let mut revert_hunks = vec![None; diff.rows.len()];
     for (hunk_index, hunk) in diff.hunks.iter().enumerate() {
-        if hunk_index > 0 {
-            let previous = &diff.hunks[hunk_index - 1];
-            let gap_index = hunk_index - 1;
-            let old_start = previous.old_start() + previous.old_len();
-            let new_start = previous.new_start() + previous.new_len();
-            let count = hunk.old_start().saturating_sub(old_start);
-            if count > 0 {
-                rows.push(DiffListRow::GapToggle { gap_index, count });
-                if expanded.contains(&gap_index) {
-                    for offset in 0..count {
-                        rows.push(DiffListRow::Context {
-                            old_line: old_start + offset,
-                            new_line: new_start + offset,
-                        });
-                    }
+        if let Some(slot) = revert_hunks.get_mut(hunk.first_change_row()) {
+            *slot = Some(hunk_index);
+        }
+    }
+
+    let mut row_index = 0;
+    let mut gap_index = 0;
+    while row_index < diff.rows.len() {
+        if diff.rows[row_index].kind != DiffRowKind::Context {
+            rows.push(DiffListRow::Line {
+                row_index,
+                revert_hunk: revert_hunks[row_index],
+            });
+            row_index += 1;
+            continue;
+        }
+
+        let start = row_index;
+        while row_index < diff.rows.len() && diff.rows[row_index].kind == DiffRowKind::Context {
+            row_index += 1;
+        }
+        let count = row_index - start;
+        rows.push(DiffListRow::GapToggle { gap_index, count });
+        if !collapsed.contains(&gap_index) {
+            for position in start..row_index {
+                let row = &diff.rows[position];
+                if let (Some(old_line), Some(new_line)) = (row.old_line, row.new_line) {
+                    rows.push(DiffListRow::Context {
+                        old_line: old_line - 1,
+                        new_line: new_line - 1,
+                    });
                 }
             }
         }
-        for row_index in hunk.first_row()..hunk.last_row() {
-            rows.push(DiffListRow::Line {
-                row_index,
-                revert_hunk: (row_index == hunk.first_change_row()).then_some(hunk_index),
-            });
-        }
+        gap_index += 1;
     }
     rows
 }
 
-/// Flat index of the first line of `hunk_index`, mirroring [`diff_list_rows`].
+/// Flat index of the first changed line of `hunk_index`, mirroring
+/// [`diff_list_rows`].
 pub(super) fn diff_hunk_flat_index(
     diff: &FileDiff,
-    expanded: &HashSet<usize>,
+    collapsed: &HashSet<usize>,
     hunk_index: usize,
 ) -> usize {
-    let mut index = 0;
-    for (position, hunk) in diff.hunks.iter().enumerate() {
-        if position > 0 {
-            let previous = &diff.hunks[position - 1];
-            let gap_index = position - 1;
-            let count = hunk
-                .old_start()
-                .saturating_sub(previous.old_start() + previous.old_len());
-            if count > 0 {
-                index += 1;
-                if expanded.contains(&gap_index) {
-                    index += count;
-                }
-            }
-        }
-        if position == hunk_index {
-            return index;
-        }
-        index += hunk.last_row() - hunk.first_row();
-    }
-    index
+    let Some(hunk) = diff.hunks.get(hunk_index) else {
+        return diff_list_rows(diff, collapsed).len();
+    };
+    diff_list_rows(diff, collapsed)
+        .iter()
+        .position(|row| {
+            matches!(
+                row,
+                DiffListRow::Line { row_index, .. } if *row_index == hunk.first_change_row()
+            )
+        })
+        .unwrap_or(0)
 }
 
 impl CobDeckApp {
@@ -595,7 +602,7 @@ impl CobDeckApp {
         }
         let index = index.min(borrowed.diff.hunks.len() - 1);
         borrowed.current_hunk = Some(index);
-        let flat = diff_hunk_flat_index(&borrowed.diff, &borrowed.expanded_gaps, index);
+        let flat = diff_hunk_flat_index(&borrowed.diff, &borrowed.collapsed_gaps, index);
         drop(borrowed);
         self.diff_scroll.scroll_to_item(flat, ScrollStrategy::Top);
         cx.notify();
@@ -1298,7 +1305,7 @@ impl CobDeckApp {
             borrowed.working_text = text.clone();
             borrowed.diff.update_working_text(&text);
             borrowed.max_columns = diff_max_columns(&borrowed.diff);
-            borrowed.expanded_gaps.clear();
+            borrowed.collapsed_gaps.clear();
             borrowed.rows_revision = borrowed.rows_revision.wrapping_add(1);
             borrowed.current_hunk = if borrowed.diff.hunks.is_empty() {
                 None
@@ -1651,8 +1658,8 @@ impl CobDeckApp {
                     .child(new_label),
             );
 
-        // Flattening walks every hunk and pushes one row per diff line, so the
-        // list is reused until the diff or the expanded gaps change.
+        // Flattening walks every diff row and pushes one line per file line, so the
+        // list is reused until the diff or the collapsed regions change.
         let revision = borrowed.rows_revision;
         let cached = {
             let cache = self.diff_rows_cache.borrow();
@@ -1666,7 +1673,7 @@ impl CobDeckApp {
         let rows = match cached {
             Some(rows) => rows,
             None => {
-                let rows = Rc::new(diff_list_rows(diff, &borrowed.expanded_gaps));
+                let rows = Rc::new(diff_list_rows(diff, &borrowed.collapsed_gaps));
                 *self.diff_rows_cache.borrow_mut() = Some((view.clone(), revision, rows.clone()));
                 rows
             }
@@ -1771,7 +1778,7 @@ impl CobDeckApp {
     ) -> AnyElement {
         match entry {
             DiffListRow::GapToggle { gap_index, count } => {
-                let expanded = view.borrow().expanded_gaps.contains(&gap_index);
+                let expanded = !view.borrow().collapsed_gaps.contains(&gap_index);
                 self.render_diff_gap_toggle(view, gap_index, count, expanded, cx)
             }
             DiffListRow::Context { old_line, new_line } => {
@@ -1827,8 +1834,8 @@ impl CobDeckApp {
             .text_color(rgba(self.theme.muted))
             .on_click(cx.listener(move |_this, _event, _window, cx| {
                 let mut borrowed = gap_view.borrow_mut();
-                if !borrowed.expanded_gaps.remove(&gap_index) {
-                    borrowed.expanded_gaps.insert(gap_index);
+                if !borrowed.collapsed_gaps.remove(&gap_index) {
+                    borrowed.collapsed_gaps.insert(gap_index);
                 }
                 borrowed.rows_revision = borrowed.rows_revision.wrapping_add(1);
                 drop(borrowed);

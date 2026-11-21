@@ -215,8 +215,8 @@ fn selection_highlight(theme: &theme::ThemeSnapshot) -> HighlightStyle {
     }
 }
 
-/// One row of the flattened diff list. Gaps become a toggle row plus one row
-/// per expanded context line, so every entry is the same height and
+/// One row of the flattened diff list. Unchanged regions become a toggle row
+/// plus one row per visible context line, so every entry is the same height and
 /// `uniform_list` can lay them out without measuring each row.
 #[derive(Clone, Copy)]
 pub(super) enum DiffListRow {
@@ -3038,7 +3038,7 @@ mod tests {
     }
 
     #[test]
-    fn diff_flat_rows_expand_gaps_and_track_hunk_starts() {
+    fn diff_flat_rows_show_the_whole_file_and_track_hunk_changes() {
         let old: String = (1..=20).map(|n| format!("line {n}\n")).collect();
         let new = old
             .replace("line 2\n", "line two\n")
@@ -3053,30 +3053,69 @@ mod tests {
         );
         assert_eq!(diff.hunks.len(), 2, "the fixture needs two separate hunks");
 
-        let collapsed = diff_list_rows(&diff, &HashSet::new());
-        let expanded = diff_list_rows(&diff, &HashSet::from([0]));
-        let gap_count = collapsed
+        let full = diff_list_rows(&diff, &HashSet::new());
+        let first_gap_collapsed = diff_list_rows(&diff, &HashSet::from([0]));
+        let gap_count = full
             .iter()
             .find_map(|row| match row {
                 DiffListRow::GapToggle { count, .. } => Some(*count),
                 _ => None,
             })
-            .expect("two hunks should leave one gap");
+            .expect("the file starts with an unchanged region");
         assert!(gap_count > 0);
-        assert_eq!(expanded.len() - collapsed.len(), gap_count);
+        assert_eq!(full.len() - first_gap_collapsed.len(), gap_count);
+        assert_eq!(
+            full.iter()
+                .filter(|row| matches!(row, DiffListRow::Context { .. } | DiffListRow::Line { .. }))
+                .count(),
+            diff.rows.len(),
+            "the expanded list must contain every line in the file"
+        );
         assert!(
-            collapsed
-                .iter()
+            full.iter()
                 .any(|row| matches!(row, DiffListRow::GapToggle { .. }))
         );
 
         for (hunk, entry) in diff.hunks.iter().enumerate() {
             let index = diff_hunk_flat_index(&diff, &HashSet::new(), hunk);
-            match collapsed[index] {
-                DiffListRow::Line { row_index, .. } => assert_eq!(row_index, entry.first_row()),
-                _ => panic!("hunk {hunk} should start on a line row"),
+            match full[index] {
+                DiffListRow::Line { row_index, .. } => {
+                    assert_eq!(row_index, entry.first_change_row())
+                }
+                _ => panic!("hunk {hunk} should start on its first changed line"),
             }
         }
+    }
+
+    #[test]
+    fn one_hunk_still_shows_the_unchanged_start_and_end_of_the_file() {
+        let old: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        let new = old.replace("line 10\n", "line ten\n");
+        let diff = FileDiff::build(
+            "x",
+            "x",
+            false,
+            Some(old.as_bytes()),
+            Some(new.as_bytes()),
+            false,
+        );
+        assert_eq!(diff.hunks.len(), 1);
+
+        let full = diff_list_rows(&diff, &HashSet::new());
+        let visible_lines: Vec<_> = full
+            .iter()
+            .filter_map(|row| match row {
+                DiffListRow::Context { old_line, new_line } => Some((*old_line, *new_line)),
+                DiffListRow::Line { row_index, .. } => {
+                    let row = &diff.rows[*row_index];
+                    Some((row.old_line? - 1, row.new_line? - 1))
+                }
+                DiffListRow::GapToggle { .. } => None,
+            })
+            .collect();
+        assert_eq!(visible_lines.len(), 20);
+        assert_eq!(visible_lines.first(), Some(&(0, 0)));
+        assert_eq!(visible_lines.last(), Some(&(19, 19)));
     }
 
     #[test]
