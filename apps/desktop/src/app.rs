@@ -1279,6 +1279,10 @@ enum ContextMenuTarget {
         tab_id: String,
         pane_id: String,
     },
+    /// Right click on the workspace path above the FILES tree.
+    FilesHeader {
+        remote: bool,
+    },
     Files {
         remote: bool,
         /// The row that was right-clicked, if any. Used as the paste target.

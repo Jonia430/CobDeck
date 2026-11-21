@@ -2676,25 +2676,6 @@ impl CobDeckApp {
             .flex()
             .items_center()
             .gap_2()
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    if !this.finish_inline_file_edit(window, cx) {
-                        return;
-                    }
-                    this.open_context_menu(
-                        ContextMenuTarget::Files {
-                            remote,
-                            target: None,
-                        },
-                        f32::from(event.position.x),
-                        f32::from(event.position.y),
-                        window,
-                        cx,
-                    );
-                }),
-            )
             .on_drop::<FileDrag>({
                 let view = cx.entity().downgrade();
                 move |drag, window, cx| {
@@ -2724,6 +2705,22 @@ impl CobDeckApp {
                             cx.new(|_| TextTooltip::new(theme.clone(), lines)).into()
                         }
                     })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if !this.finish_inline_file_edit(window, cx) {
+                                return;
+                            }
+                            this.open_context_menu(
+                                ContextMenuTarget::FilesHeader { remote },
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .child(label),
             )
             .child(

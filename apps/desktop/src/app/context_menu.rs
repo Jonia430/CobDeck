@@ -12,6 +12,7 @@ fn context_menu_size(target: &ContextMenuTarget, editor_count: usize) -> (f32, f
         // The Files menu now grows past the panel cap (copy-path entries plus
         // the explorer toggles), so clamp against the tallest it can be.
         ContextMenuTarget::Files { .. } => (220.0, 420.0),
+        ContextMenuTarget::FilesHeader { .. } => (198.0, 86.0),
         ContextMenuTarget::EditorTabList => {
             let rows = editor_count as f32;
             (250.0, (rows * 28.0 + 16.0).clamp(60.0, 420.0))
@@ -667,6 +668,31 @@ impl CobDeckApp {
                     true,
                     move |this, _window, cx| {
                         this.close_pane(&pane_for_close, cx);
+                    },
+                    cx,
+                ));
+            }
+            ContextMenuTarget::FilesHeader { remote } => {
+                let remote = *remote;
+                items.push(self.context_item(
+                    "ctx-files-copy-root-path",
+                    self.tr("Copy workspace path", "复制工作区路径"),
+                    false,
+                    |this, _window, cx| this.copy_workspace_path(cx),
+                    cx,
+                ));
+                items.push(self.context_item(
+                    "ctx-files-refresh",
+                    self.tr("Refresh", "刷新"),
+                    false,
+                    move |this, _window, cx| {
+                        if remote {
+                            this.tree.explorer.set_nodes(Vec::new());
+                            this.reload_tree(cx);
+                        } else {
+                            this.reload_tree(cx);
+                            cx.notify();
+                        }
                     },
                     cx,
                 ));
