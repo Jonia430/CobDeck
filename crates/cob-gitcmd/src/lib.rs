@@ -311,6 +311,7 @@ pub fn status(root: &str) -> GitCommand {
         .literal("--porcelain=v2")
         .literal("--branch")
         .literal("--untracked-files=all")
+        .literal("--ignored=matching")
 }
 
 /// Local `git status` whose paths are NUL-terminated raw bytes.
@@ -325,6 +326,7 @@ pub fn status_raw(root: &str) -> GitCommand {
         .literal("-z")
         .literal("--branch")
         .literal("--untracked-files=all")
+        .literal("--ignored=matching")
 }
 
 pub fn branch_list(root: &str) -> GitCommand {
@@ -819,12 +821,13 @@ mod tests {
                 "status",
                 "--porcelain=v2",
                 "--branch",
-                "--untracked-files=all"
+                "--untracked-files=all",
+                "--ignored=matching"
             ]
         );
         assert_eq!(
             command.shell(quote),
-            "git -C '/srv/app' -c status.relativePaths=true status --porcelain=v2 --branch --untracked-files=all"
+            "git -C '/srv/app' -c status.relativePaths=true status --porcelain=v2 --branch --untracked-files=all --ignored=matching"
         );
         assert_eq!(
             status_raw("/srv/app").args(),
@@ -833,7 +836,8 @@ mod tests {
                 "--porcelain=v2",
                 "-z",
                 "--branch",
-                "--untracked-files=all"
+                "--untracked-files=all",
+                "--ignored=matching"
             ]
         );
     }

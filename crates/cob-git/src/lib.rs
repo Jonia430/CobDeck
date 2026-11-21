@@ -3,6 +3,7 @@
 //! All commands are argv-based, run with a pinned environment, and pass paths
 //! after `--`. Commit messages and pathspecs go through stdin where possible.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -300,6 +301,10 @@ pub struct GitStatus {
     pub behind: u32,
     pub operation: GitOperation,
     pub files: Vec<GitFile>,
+    /// Paths Git reports as ignored after applying every ignore source. A
+    /// directory entry keeps Git's trailing slash so descendants can inherit
+    /// the ignored state without re-running Git for every row.
+    pub ignored: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -310,6 +315,40 @@ impl GitStatus {
 
     pub fn unstaged(&self) -> impl Iterator<Item = &GitFile> {
         self.files.iter().filter(|file| file.unstaged)
+    }
+
+    /// Build a lookup for painting ignored FILES rows. This is derived from
+    /// Git's own status answer; callers never interpret ignore files.
+    pub fn ignore_set(&self) -> GitIgnoreSet<'_> {
+        let mut exact = HashSet::new();
+        let mut directories = Vec::new();
+        for path in &self.ignored {
+            if let Some(directory) = path.strip_suffix('/') {
+                directories.push(directory);
+            } else {
+                exact.insert(path.as_str());
+            }
+        }
+        GitIgnoreSet { exact, directories }
+    }
+}
+
+/// A cheap path lookup over the ignored entries in one [`GitStatus`].
+#[derive(Default)]
+pub struct GitIgnoreSet<'a> {
+    exact: HashSet<&'a str>,
+    directories: Vec<&'a str>,
+}
+
+impl GitIgnoreSet<'_> {
+    pub fn is_ignored(&self, path: &str) -> bool {
+        self.exact.contains(path)
+            || self.directories.iter().any(|directory| {
+                path == *directory
+                    || path
+                        .strip_prefix(directory)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
     }
 }
 
@@ -2543,6 +2582,8 @@ pub fn parse_status(output: &str, root: PathBuf) -> GitStatus {
             }
         } else if let Some(path) = line.strip_prefix("? ") {
             status.files.push(untracked_file(status_text_path(path)));
+        } else if let Some(path) = line.strip_prefix("! ") {
+            status.ignored.push(status_text_path(path));
         }
     }
     // A workspace below the repository root also sees changes above it; those
@@ -2551,6 +2592,9 @@ pub fn parse_status(output: &str, root: PathBuf) -> GitStatus {
     status
         .files
         .retain(|file| is_workspace_relative_bytes(&decode_status_path(&file.path)));
+    status
+        .ignored
+        .retain(|path| is_workspace_relative_bytes(&decode_status_path(path)));
     status
 }
 
@@ -2639,11 +2683,18 @@ pub fn parse_status_bytes_with_prefix(output: &[u8], root: PathBuf, prefix: &[u8
             && let Some(path) = workspace_path(path, prefix)
         {
             status.files.push(untracked_file(status_path_string(path)));
+        } else if let Some(path) = record.strip_prefix(b"! ")
+            && let Some(path) = workspace_path(path, prefix)
+        {
+            status.ignored.push(status_path_string(path));
         }
     }
     status
         .files
         .retain(|file| is_workspace_relative_bytes(&decode_status_path(&file.path)));
+    status
+        .ignored
+        .retain(|path| is_workspace_relative_bytes(&decode_status_path(path)));
     status
 }
 
@@ -2657,6 +2708,7 @@ fn empty_status(root: PathBuf) -> GitStatus {
         behind: 0,
         operation: GitOperation::None,
         files: Vec::new(),
+        ignored: Vec::new(),
         error: None,
     }
 }
@@ -3314,6 +3366,50 @@ mod tests {
         let ignored = parse_file("!!", "debug.log", None).unwrap();
         assert_eq!(ignored.label, "I");
         assert_eq!(ignored.kind, "ignored");
+    }
+
+    #[test]
+    fn status_uses_git_ignore_semantics_instead_of_reading_gitignore() {
+        let Some((dir, repo)) = temp_repo("ignored-status") else {
+            return;
+        };
+        std::fs::write(dir.join(".gitignore"), "*.log\n!keep.log\nbuild/\n").unwrap();
+        std::fs::write(dir.join("ignored.log"), "ignored\n").unwrap();
+        std::fs::write(dir.join("keep.log"), "negated\n").unwrap();
+        std::fs::create_dir_all(dir.join("build/deep")).unwrap();
+        std::fs::write(dir.join("build/deep/output.bin"), "ignored\n").unwrap();
+        std::fs::write(dir.join(".git/info/exclude"), "private.txt\n").unwrap();
+        std::fs::write(dir.join("private.txt"), "local exclude\n").unwrap();
+
+        let status = repo.status().unwrap();
+        let ignored = status.ignore_set();
+        assert!(ignored.is_ignored("ignored.log"));
+        assert!(ignored.is_ignored("build"));
+        assert!(ignored.is_ignored("build/deep/output.bin"));
+        assert!(ignored.is_ignored("private.txt"));
+        assert!(!ignored.is_ignored("keep.log"));
+        assert!(!ignored.is_ignored("a.txt"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn porcelain_v2_status_keeps_ignored_paths_out_of_changes() {
+        let status = parse_status(
+            "! build/\n! logs/debug.log\n? keep.log\n",
+            std::path::PathBuf::from("."),
+        );
+        assert_eq!(status.ignored, vec!["build/", "logs/debug.log"]);
+        assert_eq!(status.files.len(), 1);
+        assert_eq!(status.files[0].path, "keep.log");
+
+        let raw = b"! crates/pkg/target/\0! crates/pkg/ignored.log\0! root.log\0";
+        let status = parse_status_bytes_with_prefix(
+            raw,
+            std::path::PathBuf::from("/repo/crates/pkg"),
+            b"crates/pkg/",
+        );
+        assert_eq!(status.ignored, vec!["target/", "ignored.log"]);
+        assert!(status.files.is_empty());
     }
 
     #[test]

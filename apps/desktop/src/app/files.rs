@@ -4,8 +4,10 @@
 //! still take `CobDeckApp`; they share the state defined in the parent module.
 
 use super::pane_icons::{
-    FILES_CHEVRON_DOWN_ICON, FILES_CHEVRON_RIGHT_ICON, FILES_DOCUMENT_ICON,
-    FILES_FOLDER_CLOSED_ICON, FILES_FOLDER_OPEN_ICON, svg_path_icon,
+    FILES_ARCHIVE_SYMBOL, FILES_CHEVRON_DOWN_ICON, FILES_CHEVRON_RIGHT_ICON, FILES_CODE_SYMBOL,
+    FILES_CONFIG_SYMBOL, FILES_DOCUMENT_SYMBOL, FILES_FILE_SHEET_ICON, FILES_FOLDER_CLOSED_ICON,
+    FILES_FOLDER_OPEN_ICON, FILES_GIT_SYMBOL, FILES_IMAGE_SYMBOL, FILES_LOCK_SYMBOL,
+    FILES_MEDIA_SYMBOL, SvgPathCommand, svg_path_icon,
 };
 use super::*;
 
@@ -107,17 +109,36 @@ enum ExternalOutcome {
     Changed(FileContent),
 }
 
-/// Visual grouping for the document icon in FILES. The icon shape stays the
-/// same; its theme colour makes common file families easier to scan without
-/// pulling in a per-language icon pack.
+/// File families with a distinct FILES glyph. The set mirrors the most useful
+/// distinctions from Material Icon Theme without adding a runtime icon map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FileIconKind {
+    Rust,
+    JavaScript,
+    TypeScript,
+    Python,
+    Go,
+    Java,
+    Markdown,
+    Html,
+    Css,
+    Shell,
+    Json,
+    Config,
+    Git,
+    Lock,
+    Image,
+    Media,
+    Archive,
     Code,
     Document,
-    Config,
-    Image,
-    Archive,
     Other,
+}
+
+#[derive(Clone, Copy)]
+enum FileIconSymbol {
+    Text(&'static str),
+    Path(&'static [SvgPathCommand]),
 }
 
 /// The blocking half of an external-change check, run off the UI thread.
@@ -134,11 +155,29 @@ fn check_external_file(fs: &LocalFs, path: &str, snapshot_etag: &str) -> Externa
 }
 
 fn file_icon_kind(name: &str) -> FileIconKind {
+    if [".gitignore", ".gitattributes", ".gitmodules", ".gitkeep"]
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+    {
+        return FileIconKind::Git;
+    }
+    if [
+        "Cargo.lock",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "composer.lock",
+        "go.sum",
+    ]
+    .iter()
+    .any(|known| name.eq_ignore_ascii_case(known))
+    {
+        return FileIconKind::Lock;
+    }
     if [
         "Dockerfile",
         "Makefile",
         "CMakeLists.txt",
-        ".gitignore",
         ".editorconfig",
         ".env",
     ]
@@ -155,27 +194,68 @@ fn file_icon_kind(name: &str) -> FileIconKind {
     }
 
     let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
-    if [
-        "rs", "go", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "c", "h", "cc", "cpp", "cxx",
-        "hpp", "java", "kt", "kts", "swift", "rb", "php", "cs", "fs", "fsx", "lua", "sh", "bash",
-        "zsh", "fish", "ps1", "vue", "svelte", "html", "htm", "css", "scss", "sass", "less", "sql",
-        "zig", "nim", "dart", "ex", "exs", "erl", "hrl", "clj", "cljs", "hs", "ml", "mli", "sol",
-        "asm", "s", "glsl", "wgsl",
-    ]
-    .iter()
-    .any(|known| extension.eq_ignore_ascii_case(known))
-    {
-        return FileIconKind::Code;
+    if extension.eq_ignore_ascii_case("rs") {
+        return FileIconKind::Rust;
     }
-    if ["md", "mdx", "txt", "rst", "adoc", "org"]
+    if ["js", "mjs", "cjs", "jsx"]
         .iter()
         .any(|known| extension.eq_ignore_ascii_case(known))
     {
-        return FileIconKind::Document;
+        return FileIconKind::JavaScript;
+    }
+    if ["ts", "tsx"]
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
+    {
+        return FileIconKind::TypeScript;
+    }
+    if ["py", "pyw"]
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
+    {
+        return FileIconKind::Python;
+    }
+    if extension.eq_ignore_ascii_case("go") {
+        return FileIconKind::Go;
+    }
+    if extension.eq_ignore_ascii_case("java") {
+        return FileIconKind::Java;
+    }
+    if ["md", "mdx", "rst", "adoc", "org"]
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
+    {
+        return FileIconKind::Markdown;
+    }
+    if ["html", "htm", "xhtml", "hbs"]
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
+    {
+        return FileIconKind::Html;
+    }
+    if ["css", "scss", "sass", "less", "styl"]
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
+    {
+        return FileIconKind::Css;
+    }
+    if ["sh", "bash", "zsh", "fish", "ps1", "bat", "cmd"]
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
+    {
+        return FileIconKind::Shell;
+    }
+    if ["json", "jsonc", "json5"]
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
+    {
+        return FileIconKind::Json;
+    }
+    if extension.eq_ignore_ascii_case("lock") {
+        return FileIconKind::Lock;
     }
     if [
-        "json", "jsonc", "json5", "toml", "yaml", "yml", "ini", "conf", "cfg", "xml", "csv", "tsv",
-        "lock", "plist", "env",
+        "toml", "yaml", "yml", "ini", "conf", "cfg", "xml", "csv", "tsv", "plist", "env",
     ]
     .iter()
     .any(|known| extension.eq_ignore_ascii_case(known))
@@ -190,13 +270,61 @@ fn file_icon_kind(name: &str) -> FileIconKind {
     {
         return FileIconKind::Image;
     }
+    if [
+        "mp3", "wav", "flac", "ogg", "m4a", "aac", "mp4", "m4v", "mov", "avi", "mkv", "webm",
+    ]
+    .iter()
+    .any(|known| extension.eq_ignore_ascii_case(known))
+    {
+        return FileIconKind::Media;
+    }
     if ["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "zst"]
         .iter()
         .any(|known| extension.eq_ignore_ascii_case(known))
     {
         return FileIconKind::Archive;
     }
+    if ["txt", "pdf"]
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
+    {
+        return FileIconKind::Document;
+    }
+    if [
+        "c", "h", "cc", "cpp", "cxx", "hpp", "kt", "kts", "swift", "rb", "php", "cs", "fs", "fsx",
+        "lua", "vue", "svelte", "sql", "zig", "nim", "dart", "ex", "exs", "erl", "hrl", "clj",
+        "cljs", "hs", "ml", "mli", "sol", "asm", "s", "glsl", "wgsl",
+    ]
+    .iter()
+    .any(|known| extension.eq_ignore_ascii_case(known))
+    {
+        return FileIconKind::Code;
+    }
     FileIconKind::Other
+}
+
+fn file_icon_symbol(kind: FileIconKind) -> FileIconSymbol {
+    match kind {
+        FileIconKind::Rust => FileIconSymbol::Text("R"),
+        FileIconKind::JavaScript => FileIconSymbol::Text("JS"),
+        FileIconKind::TypeScript => FileIconSymbol::Text("TS"),
+        FileIconKind::Python => FileIconSymbol::Text("PY"),
+        FileIconKind::Go => FileIconSymbol::Text("GO"),
+        FileIconKind::Java => FileIconSymbol::Text("J"),
+        FileIconKind::Markdown => FileIconSymbol::Text("M"),
+        FileIconKind::Html => FileIconSymbol::Text("<>"),
+        FileIconKind::Css => FileIconSymbol::Text("#"),
+        FileIconKind::Shell => FileIconSymbol::Text(">_"),
+        FileIconKind::Json => FileIconSymbol::Text("{}"),
+        FileIconKind::Config => FileIconSymbol::Path(FILES_CONFIG_SYMBOL),
+        FileIconKind::Git => FileIconSymbol::Path(FILES_GIT_SYMBOL),
+        FileIconKind::Lock => FileIconSymbol::Path(FILES_LOCK_SYMBOL),
+        FileIconKind::Image => FileIconSymbol::Path(FILES_IMAGE_SYMBOL),
+        FileIconKind::Media => FileIconSymbol::Path(FILES_MEDIA_SYMBOL),
+        FileIconKind::Archive => FileIconSymbol::Path(FILES_ARCHIVE_SYMBOL),
+        FileIconKind::Code => FileIconSymbol::Path(FILES_CODE_SYMBOL),
+        FileIconKind::Document | FileIconKind::Other => FileIconSymbol::Path(FILES_DOCUMENT_SYMBOL),
+    }
 }
 
 impl CobDeckApp {
@@ -204,15 +332,62 @@ impl CobDeckApp {
         theme::mix(self.theme.accent, self.theme.muted, 0.28)
     }
 
-    fn file_icon_color(&self, name: &str) -> u32 {
-        match file_icon_kind(name) {
+    fn file_icon_color(&self, kind: FileIconKind) -> u32 {
+        match kind {
+            FileIconKind::Rust | FileIconKind::JavaScript | FileIconKind::Html => self.theme.warn,
+            FileIconKind::TypeScript | FileIconKind::Go => self.theme.info,
+            FileIconKind::Python | FileIconKind::Markdown | FileIconKind::Shell => {
+                self.theme.success_text
+            }
+            FileIconKind::Java | FileIconKind::Git => self.theme.danger,
+            FileIconKind::Css => self.theme.info,
+            FileIconKind::Json | FileIconKind::Config | FileIconKind::Lock => self.theme.warn,
+            FileIconKind::Image => self.theme.info,
+            FileIconKind::Media => self.theme.info,
+            FileIconKind::Archive => self.theme.danger,
             FileIconKind::Code => self.theme.syntax().function,
             FileIconKind::Document => self.theme.success_text,
-            FileIconKind::Config => self.theme.warn,
-            FileIconKind::Image => self.theme.info,
-            FileIconKind::Archive => self.theme.danger,
             FileIconKind::Other => self.theme.muted,
         }
+    }
+
+    fn file_icon_element(&self, kind: FileIconKind, ignored: bool) -> AnyElement {
+        let color = if ignored {
+            self.theme.disabled
+        } else {
+            self.file_icon_color(kind)
+        };
+        let sheet = theme::mix(color, self.theme.panel, if ignored { 0.88 } else { 0.76 });
+        let symbol = file_icon_symbol(kind);
+        div()
+            .relative()
+            .w(px(14.0))
+            .h(px(14.0))
+            .flex_shrink_0()
+            .child(svg_path_icon(FILES_FILE_SHEET_ICON, sheet, 14.0))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(3.0))
+                    .top(px(3.5))
+                    .w(px(8.0))
+                    .h(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(match symbol {
+                        FileIconSymbol::Text(text) => div()
+                            .text_size(px(6.5))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgba(color))
+                            .child(text)
+                            .into_any_element(),
+                        FileIconSymbol::Path(path) => {
+                            svg_path_icon(path, color, 8.0).into_any_element()
+                        }
+                    }),
+            )
+            .into_any_element()
     }
 
     pub(super) fn apply_explorer_settings(&mut self) {
@@ -2166,9 +2341,18 @@ impl CobDeckApp {
             )
         });
         let anchor = new_edit.and_then(|edit| edit.anchor.as_deref());
-        let inline_row = |edit: &InlineFileEdit| FileListRow::InlineNew {
-            parent: edit.parent.clone(),
-            directory: matches!(edit.action, InlineFileAction::NewDir),
+        let ignored = self
+            .git_status
+            .as_ref()
+            .map(GitStatus::ignore_set)
+            .unwrap_or_default();
+        let inline_row = |edit: &InlineFileEdit| {
+            let ignored = ignored.is_ignored(&edit.parent);
+            FileListRow::InlineNew {
+                parent: edit.parent.clone(),
+                directory: matches!(edit.action, InlineFileAction::NewDir),
+                ignored,
+            }
         };
         let mut inline_rendered = false;
         // One path index per rebuild instead of a scan per row.
@@ -2213,6 +2397,7 @@ impl CobDeckApp {
                 expanded: row.expanded,
                 has_error: row.has_error,
                 has_nested: row.has_nested,
+                ignored: ignored.is_ignored(&row.path),
                 editing,
                 ordered: ordered.clone(),
             });
@@ -2339,9 +2524,11 @@ impl CobDeckApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match row {
-            FileListRow::InlineNew { parent, directory } => {
-                self.inline_new_element(parent, *directory, cx)
-            }
+            FileListRow::InlineNew {
+                parent,
+                directory,
+                ignored,
+            } => self.inline_new_element(parent, *directory, *ignored, cx),
             FileListRow::Tree {
                 path,
                 name,
@@ -2351,6 +2538,7 @@ impl CobDeckApp {
                 has_error,
                 has_nested,
                 badge,
+                ignored,
                 editing,
                 ordered,
             } => {
@@ -2366,6 +2554,7 @@ impl CobDeckApp {
                     *has_error,
                     *has_nested,
                     badge.clone(),
+                    *ignored,
                     *editing,
                     ordered.clone(),
                     drag,
@@ -2380,6 +2569,7 @@ impl CobDeckApp {
         &self,
         parent: &str,
         directory: bool,
+        ignored: bool,
         _cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(edit) = self.inline_file_edit.as_ref() else {
@@ -2387,10 +2577,18 @@ impl CobDeckApp {
         };
         let depth = inline_parent_depth(parent);
         let icon = if directory {
-            svg_path_icon(FILES_FOLDER_CLOSED_ICON, self.folder_icon_color(), 14.0)
-                .into_any_element()
+            svg_path_icon(
+                FILES_FOLDER_CLOSED_ICON,
+                if ignored {
+                    self.theme.disabled
+                } else {
+                    self.folder_icon_color()
+                },
+                14.0,
+            )
+            .into_any_element()
         } else {
-            svg_path_icon(FILES_DOCUMENT_ICON, self.theme.muted, 14.0).into_any_element()
+            self.file_icon_element(FileIconKind::Other, ignored)
         };
         div()
             .id("inline-new-file")
@@ -2426,6 +2624,7 @@ impl CobDeckApp {
         has_error: bool,
         has_nested: bool,
         badge: Option<FileBadge>,
+        ignored: bool,
         editing: bool,
         ordered: Rc<Vec<String>>,
         drag: Rc<FileDrag>,
@@ -2446,6 +2645,11 @@ impl CobDeckApp {
         } else {
             FILES_CHEVRON_RIGHT_ICON
         };
+        let folder_color = if ignored {
+            self.theme.disabled
+        } else {
+            self.folder_icon_color()
+        };
         let entry_icon = if is_dir {
             svg_path_icon(
                 if expanded {
@@ -2453,21 +2657,19 @@ impl CobDeckApp {
                 } else {
                     FILES_FOLDER_CLOSED_ICON
                 },
-                self.folder_icon_color(),
+                folder_color,
                 14.0,
             )
             .into_any_element()
         } else {
-            svg_path_icon(
-                FILES_DOCUMENT_ICON,
+            self.file_icon_element(
                 if kind == ExplorerKind::Symlink {
-                    self.theme.info
+                    FileIconKind::Other
                 } else {
-                    self.file_icon_color(&name)
+                    file_icon_kind(&name)
                 },
-                14.0,
+                ignored,
             )
-            .into_any_element()
         };
         let editing_input = editing
             .then(|| {
@@ -2486,7 +2688,11 @@ impl CobDeckApp {
                 .line_clamp(1)
                 .text_ellipsis()
                 .text_sm()
-                .text_color(rgba(self.theme.text_secondary))
+                .text_color(rgba(if ignored {
+                    self.theme.disabled
+                } else {
+                    self.theme.text_secondary
+                }))
                 .child(name)
                 .into_any_element(),
         };
@@ -2508,8 +2714,12 @@ impl CobDeckApp {
             let tooltip_text = badge.tooltip.clone();
             // The row model carries a tone, not a colour: resolve it here so a
             // theme switch repaints the cached rows as-is.
-            let mut color = self.theme.tone(badge.tone);
-            if badge.inherited {
+            let mut color = if ignored {
+                self.theme.disabled
+            } else {
+                self.theme.tone(badge.tone)
+            };
+            if badge.inherited && !ignored {
                 // An aggregated directory status is dimmed toward the panel so
                 // it reads as inherited rather than tracked for the directory.
                 color = theme::blend(color, self.theme.panel, 0.35);
@@ -3230,11 +3440,20 @@ mod tests {
 
     #[test]
     fn file_icons_group_common_file_families() {
-        assert_eq!(file_icon_kind("main.rs"), FileIconKind::Code);
+        assert_eq!(file_icon_kind("main.rs"), FileIconKind::Rust);
+        assert_eq!(file_icon_kind("app.js"), FileIconKind::JavaScript);
+        assert_eq!(file_icon_kind("app.tsx"), FileIconKind::TypeScript);
+        assert_eq!(file_icon_kind("script.py"), FileIconKind::Python);
         assert_eq!(file_icon_kind("README"), FileIconKind::Document);
-        assert_eq!(file_icon_kind("settings.toml"), FileIconKind::Config);
+        assert_eq!(file_icon_kind("guide.md"), FileIconKind::Markdown);
+        assert_eq!(file_icon_kind("package.json"), FileIconKind::Json);
+        assert_eq!(file_icon_kind("Cargo.toml"), FileIconKind::Config);
+        assert_eq!(file_icon_kind(".gitignore"), FileIconKind::Git);
+        assert_eq!(file_icon_kind("Cargo.lock"), FileIconKind::Lock);
         assert_eq!(file_icon_kind("screenshot.PNG"), FileIconKind::Image);
+        assert_eq!(file_icon_kind("demo.mp4"), FileIconKind::Media);
         assert_eq!(file_icon_kind("release.tar.gz"), FileIconKind::Archive);
+        assert_eq!(file_icon_kind("main.c"), FileIconKind::Code);
         assert_eq!(file_icon_kind("blob.bin"), FileIconKind::Other);
     }
 

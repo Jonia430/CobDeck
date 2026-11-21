@@ -1469,6 +1469,7 @@ enum FileListRow {
     InlineNew {
         parent: String,
         directory: bool,
+        ignored: bool,
     },
     Tree {
         /// Shared, so the four closures that need the path (click, context
@@ -1483,6 +1484,7 @@ enum FileListRow {
         has_error: bool,
         has_nested: bool,
         badge: Option<FileBadge>,
+        ignored: bool,
         editing: bool,
         ordered: Rc<Vec<String>>,
     },
@@ -6088,6 +6090,7 @@ mod tests {
                 git_file("worktree-only.txt", '.', 'M'),
                 git_file("new.txt", '?', '?'),
             ],
+            ignored: Vec::new(),
             error: None,
         };
 

@@ -3812,6 +3812,7 @@ mod tests {
                 kind: "renamed".into(),
                 label: "R".into(),
             }],
+            ignored: Vec::new(),
             error: None,
         };
         assert_eq!(

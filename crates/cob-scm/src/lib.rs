@@ -635,6 +635,7 @@ mod tests {
             behind: 0,
             operation: GitOperation::None,
             files,
+            ignored: Vec::new(),
             error: None,
         }
     }
