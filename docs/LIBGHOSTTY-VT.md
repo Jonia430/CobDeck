@@ -420,3 +420,21 @@ VT 内核与传输无关：SSH pane 走 `spawn_stream`，与本地 pane 是同�
 结论：**没有发现 SSH 或 multi-host 专属的阻断项**；唯一的行为差距（收窄时 prompt 起点）与传输无关，本地/SSH 相同。
 
 - 2026-11-21（追加）：把 `reflow_keeps_content_exactly_once` 与 `interleaved_resize_during_flood_never_duplicates` 移植到 Ghostty 契约测试，均通过；后端契约测试增至 26 个。
+
+### 12.6 Windows 10 / Server 2019 与无 GPU（2026-11-21）
+
+目标环境是 Windows Server 2019（10.0.17763）虚拟机、无 GPU。逐层核对：
+
+| 层 | 结论 | 依据 |
+| --- | --- | --- |
+| 系统 API | ✅ 兼容 1809 | 新内核只新增 `DiscardVirtualMemory`（Win8.1+）与 `Nt*`/`Rtl*`（Vista–Win8 起）导入；无更高版本 API，PE 子系统版本仍是 6.0 |
+| DLL 依赖 | ✅ 没有增加 | 两个构建的导入 DLL 列表完全相同（`d3d11/dxgi/dwrite/...` 也一致）；静态链接不需要随包分发额外 DLL |
+| CPU | ✅ 不要求 AVX2 | 主对象按基线 x86_64 编译；SIMD 由 Highway + simdutf 运行时派发（`cpuid`/`xgetbv` + 按函数分节），不支持 AVX2 的 vCPU 会走低档路径，只是解析略慢 |
+| GPU | ✅ 与内核无关 | libghostty-vt 是纯 CPU 的 VT 内核，不引入任何 D3D/DXGI/DWrite 依赖；绘制仍是 GPUI |
+| 软件渲染路径 | ✅ 已实测 | `COBDECK_FORCE_SOFTWARE=1` 触发既有策略（30 fps、动画关闭、不透明窗口）；release Ghostty 构建下启动、输入、执行命令、渲染均正常，日志出现 `renderer: software rendering (...); terminal frames are capped at 30 fps` |
+| WARP 自动识别 | ✅ 既有逻辑 | 适配器名为 `Microsoft Basic Render Driver` / `Microsoft Basic Display Adapter` 时自动进入软件策略（`gpu.rs`） |
+| 内存 | ✅ 更省 | 同 fixture 下每 pane 约为 alacritty 的 1/3，对内存有限的 VM 更友好 |
+| Server 2019 ConPTY | ⚠️ 需在真实 VM 验证 | 1809 是 ConPTY 首个 GA 版本；`pull=false` 正是为 ConPTY 设的，但本机是 Win11，未在 1809 上实测 |
+| DWM/背景材质 | ✅ 既有回退 | 1809 走 Win10 的 accent policy 分支，`backdrop_active` 为实际结果，失败时画不透明平面 |
+
+仍需在真实 VM 上做的验收：release 构建直接运行（确认日志里的 WARP 适配器行与 30 fps 策略）、`scripts/verify-portable.ps1`、以及 Server 2019 下的 ConPTY resize 冒烟。若使用 Server Core（无桌面体验），任何 GUI 程序都无法运行，不在支持范围。
