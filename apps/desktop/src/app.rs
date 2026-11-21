@@ -2353,6 +2353,16 @@ pub struct CobDeckApp {
     autosave_generation: u64,
     git: Option<GitRepo>,
     git_status: Option<GitStatus>,
+    /// Local Git processes share one serialized worker. Status reads and
+    /// mutations must not race each other or block the UI event loop.
+    local_git_worker: scm::LocalGitWorker,
+    /// Identity of the repository context that owns queued local work.
+    git_context_key: String,
+    /// Bumped when the active repository context changes; stale worker
+    /// completions still release their queue slot but do not update this UI.
+    git_context_generation: u64,
+    /// Number of user-requested local Git mutations awaiting a UI result.
+    git_operation_pending: usize,
     /// Virtualized SCM list scroll position.
     git_scroll: UniformListScrollHandle,
     /// Cached flattened SCM rows. Dragging the editor splitter re-renders the
@@ -3072,6 +3082,10 @@ impl CobDeckApp {
             autosave_generation: 0,
             git: None,
             git_status: None,
+            local_git_worker: scm::LocalGitWorker::new(),
+            git_context_key: String::new(),
+            git_context_generation: 0,
+            git_operation_pending: 0,
             git_scroll: UniformListScrollHandle::new(),
             git_rows_revision: 1,
             git_rows_cache: RefCell::new((0, Rc::new(Vec::new()))),

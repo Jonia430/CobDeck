@@ -714,28 +714,31 @@ impl CobDeckApp {
         let Some(remote) = undo.remote else {
             // Same repository the diff tab records, not whichever workspace
             // happens to be active now.
-            let result = match GitRepo::new(&repo_root) {
-                Ok(repo) => if staged {
-                    repo.apply_index_patch(&patch)
-                } else {
-                    repo.apply_worktree_patch(&patch)
-                }
-                .map_err(|error| error.to_string()),
-                Err(error) => Err(error.to_string()),
-            };
-            match result {
-                Ok(()) => {
-                    self.refresh_git(cx);
-                    self.load_diff(&path, orig_path.as_deref(), staged, None, cx);
-                }
-                Err(error) => {
-                    let message = self.diff_revert_error(&error);
-                    let mut borrowed = view.borrow_mut();
-                    borrowed.busy = false;
-                    borrowed.error = Some(message);
-                    cx.notify();
-                }
-            }
+            let patch = patch.clone();
+            self.run_local_git_job(
+                move || {
+                    let repo = GitRepo::new(&repo_root).map_err(|error| error.to_string())?;
+                    if staged {
+                        repo.apply_index_patch(&patch)
+                    } else {
+                        repo.apply_worktree_patch(&patch)
+                    }
+                    .map_err(|error| error.to_string())
+                },
+                move |this, result, cx| match result {
+                    Ok(()) => {
+                        this.refresh_git(cx);
+                        this.load_diff(&path, orig_path.as_deref(), staged, None, cx);
+                    }
+                    Err(error) => {
+                        let message = this.diff_revert_error(&error);
+                        let mut borrowed = view.borrow_mut();
+                        borrowed.busy = false;
+                        borrowed.error = Some(message);
+                    }
+                },
+                cx,
+            );
             return;
         };
 
@@ -833,7 +836,7 @@ impl CobDeckApp {
             return;
         }
         let view = view.clone();
-        let (path, orig_path, staged, remote, repo_root) = {
+        let (path, orig_path, staged, remote, repo_root, diff) = {
             let borrowed = view.borrow();
             if borrowed.busy {
                 return;
@@ -847,6 +850,7 @@ impl CobDeckApp {
                 borrowed.diff.staged,
                 borrowed.remote.clone(),
                 borrowed.repo_root.clone(),
+                borrowed.diff.clone(),
             )
         };
         if self.diff_path_conflicted(&path) {
@@ -873,36 +877,35 @@ impl CobDeckApp {
         cx.notify();
 
         let Some(remote) = remote else {
-            let result = {
-                let borrowed = view.borrow();
-                // Use the repository this tab was opened from. `self.git`
-                // follows the active workspace and may point at another repo
-                // after a workspace switch; applying the hunk there would
-                // modify the wrong file.
-                match GitRepo::new(&repo_root) {
-                    Ok(repo) => if staged {
-                        repo.revert_index_hunk(&borrowed.diff, hunk_index)
+            // Use the repository this tab was opened from. `self.git` follows
+            // the active workspace and may point at another repo after a
+            // workspace switch; applying the hunk there would modify the wrong
+            // file.
+            self.run_local_git_job(
+                move || {
+                    let repo = GitRepo::new(&repo_root).map_err(|error| error.to_string())?;
+                    if staged {
+                        repo.revert_index_hunk(&diff, hunk_index)
                     } else {
-                        repo.revert_worktree_hunk(&borrowed.diff, hunk_index)
+                        repo.revert_worktree_hunk(&diff, hunk_index)
                     }
-                    .map_err(|error| error.to_string()),
-                    Err(error) => Err(error.to_string()),
-                }
-            };
-            match result {
-                Ok(()) => {
-                    self.remember_diff_revert(&path, staged, undo_patch, None);
-                    self.refresh_git(cx);
-                    self.load_diff(&path, orig_path.as_deref(), staged, Some(hunk_index), cx);
-                }
-                Err(error) => {
-                    let message = self.diff_revert_error(&error);
-                    let mut borrowed = view.borrow_mut();
-                    borrowed.busy = false;
-                    borrowed.error = Some(message);
-                    cx.notify();
-                }
-            }
+                    .map_err(|error| error.to_string())
+                },
+                move |this, result, cx| match result {
+                    Ok(()) => {
+                        this.remember_diff_revert(&path, staged, undo_patch, None);
+                        this.refresh_git(cx);
+                        this.load_diff(&path, orig_path.as_deref(), staged, Some(hunk_index), cx);
+                    }
+                    Err(error) => {
+                        let message = this.diff_revert_error(&error);
+                        let mut borrowed = view.borrow_mut();
+                        borrowed.busy = false;
+                        borrowed.error = Some(message);
+                    }
+                },
+                cx,
+            );
             return;
         };
 

@@ -9,6 +9,38 @@ use super::*;
 
 use cob_gitcmd::{GitCommand, PathPlatform};
 
+type LocalGitTask = Box<dyn FnOnce() + Send + 'static>;
+
+/// A per-window serial executor for local Git work.
+///
+/// Submitting is non-blocking; commands run in FIFO order on one background
+/// thread so a status read cannot overtake a commit and two mutations cannot
+/// rewrite the index concurrently.
+pub(super) struct LocalGitWorker {
+    tasks: async_channel::Sender<LocalGitTask>,
+}
+
+impl LocalGitWorker {
+    pub(super) fn new() -> Self {
+        let (tasks, queue) = async_channel::unbounded();
+        std::thread::Builder::new()
+            .name("cobdeck-local-git".to_string())
+            .spawn(move || {
+                while let Ok(task) = queue.recv_blocking() {
+                    // One panicking command must not take down the queue and
+                    // strand every later refresh or user action.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                }
+            })
+            .expect("spawn local Git worker");
+        Self { tasks }
+    }
+
+    fn submit(&self, task: impl FnOnce() + Send + 'static) -> bool {
+        self.tasks.try_send(Box::new(task)).is_ok()
+    }
+}
+
 /// Width reserved for a file row's action buttons. The buttons are built only
 /// for the row under the pointer, but the space is always reserved so the name
 /// column does not shift as the pointer moves between rows.
@@ -80,7 +112,135 @@ fn quick_diff_marks(baseline: &str, text: &str) -> Vec<QuickDiffMark> {
         .collect()
 }
 
+fn smart_commit_decision_from_status(
+    snapshot: &ScmSnapshot,
+    status: &GitStatus,
+    enabled: bool,
+    tracked_only: bool,
+) -> (SmartCommitPlan, Vec<String>) {
+    let staged = snapshot
+        .section(ScmSectionKind::Staged)
+        .map(|section| section.count())
+        .unwrap_or(0);
+    let changes = snapshot
+        .section(ScmSectionKind::Changes)
+        .map(|section| section.count())
+        .unwrap_or(0);
+    let untracked_only = status
+        .files
+        .iter()
+        .filter(|file| file.index == '?' || file.kind == "untracked")
+        .count();
+    let changes_tracked = changes.saturating_sub(untracked_only);
+    let plan = cob_scm::smart_commit_plan(
+        staged,
+        changes_tracked,
+        untracked_only,
+        enabled,
+        tracked_only,
+    );
+    let paths = match plan {
+        SmartCommitPlan::StageTracked => snapshot
+            .section(ScmSectionKind::Changes)
+            .map(|section| {
+                section
+                    .resources
+                    .iter()
+                    .filter(|resource| resource.code != 'U')
+                    .map(|resource| resource.path.clone())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    (plan, paths)
+}
+
 impl CobDeckApp {
+    /// Run one local Git command sequence off the UI thread. Results are
+    /// ignored when the active repository changed while the task was queued.
+    fn run_local_git_task<T, F, A>(&mut self, work: F, apply: A, cx: &mut Context<Self>) -> bool
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+        A: FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    {
+        let generation = self.git_context_generation;
+        let (tx, rx) = async_channel::bounded(1);
+        let submitted = self.local_git_worker.submit(move || {
+            let result = work();
+            let _ = tx.send_blocking(result);
+        });
+        if !submitted {
+            self.git_error = Some("local Git worker is unavailable".to_string());
+            cx.notify();
+            return false;
+        }
+        self.git_operation_pending += 1;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = rx.recv().await;
+            let _ = this.update(cx, |this, cx| {
+                this.git_operation_pending = this.git_operation_pending.saturating_sub(1);
+                if this.git_context_generation == generation {
+                    match result {
+                        Ok(result) => apply(this, result, cx),
+                        Err(_) => {
+                            this.git_error =
+                                Some("local Git task failed in the background".to_string())
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// Run work tied to a specific diff tab rather than the active repository.
+    /// Its completion remains valid after a workspace switch because the tab
+    /// records the repository it was opened from.
+    pub(in crate::app) fn run_local_git_job<T, F, A>(
+        &mut self,
+        work: F,
+        apply: A,
+        cx: &mut Context<Self>,
+    ) -> bool
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+        A: FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    {
+        let (tx, rx) = async_channel::bounded(1);
+        let submitted = self.local_git_worker.submit(move || {
+            let result = work();
+            let _ = tx.send_blocking(result);
+        });
+        if !submitted {
+            self.git_error = Some("local Git worker is unavailable".to_string());
+            cx.notify();
+            return false;
+        }
+        self.git_operation_pending += 1;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = rx.recv().await;
+            let _ = this.update(cx, |this, cx| {
+                this.git_operation_pending = this.git_operation_pending.saturating_sub(1);
+                match result {
+                    Ok(result) => apply(this, result, cx),
+                    Err(_) => {
+                        this.git_error = Some("local Git task failed in the background".to_string())
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
     /// Index of the GIT row under the pointer, if the pointer is over the list.
     ///
     /// It is derived from the list bounds (captured after prepaint), the list's
@@ -786,6 +946,14 @@ impl CobDeckApp {
                         .text_xs()
                         .text_color(rgba(self.theme.danger))
                         .child(format!("↓{behind}")),
+                )
+            })
+            .when(self.git_operation_pending > 0, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgba(self.theme.muted))
+                        .child(self.tr("working…", "处理中…")),
                 )
             })
             .child(
@@ -1636,12 +1804,28 @@ impl CobDeckApp {
     /// switch has superseded it. Branch, log and stash are fetched only while
     /// the GIT panel is visible, because only that panel paints them.
     pub(super) fn sync_git_async(&mut self, cx: &mut Context<Self>) {
+        let active_remote = self.active_remote_git();
+        let context_key = active_remote
+            .as_ref()
+            .map(|remote| format!("remote:{}", remote.root))
+            .or_else(|| {
+                self.workspaces
+                    .active_local_root()
+                    .map(|root| format!("local:{}", root.display()))
+            })
+            .unwrap_or_default();
+        if self.git_context_key != context_key {
+            self.git_context_key = context_key;
+            self.git_context_generation = self.git_context_generation.wrapping_add(1);
+        }
+
         // A context switch supersedes any in-flight refresh, whether it came
-        // from a save or from an earlier activation.
+        // from a save or from an earlier activation. Local mutations are only
+        // invalidated above when their repository identity changes.
         self.git_async_generation = self.git_async_generation.wrapping_add(1);
         self.remote_git_generation = self.remote_git_generation.wrapping_add(1);
 
-        if let Some(remote) = self.active_remote_git() {
+        if let Some(remote) = active_remote {
             self.remote_git = Some(remote);
             self.git = None;
             self.set_git_status(None);
@@ -1728,7 +1912,7 @@ impl CobDeckApp {
     ) {
         let generation = self.git_async_generation;
         let (tx, rx) = async_channel::bounded(1);
-        std::thread::spawn(move || {
+        let submitted = self.local_git_worker.submit(move || {
             let repo = match start {
                 LocalGitStart::Existing(repo) => Ok(repo),
                 LocalGitStart::Open(root) => GitRepo::new(root),
@@ -1751,6 +1935,11 @@ impl CobDeckApp {
                 .map_err(|error| error.to_string());
             let _ = tx.send_blocking(result);
         });
+        if !submitted {
+            self.git_error = Some("local Git worker is unavailable".to_string());
+            cx.notify();
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let Ok(result) = rx.recv().await else {
                 return;
@@ -2344,15 +2533,19 @@ impl CobDeckApp {
         let Some(repo) = self.git.as_ref() else {
             return;
         };
-        match repo.stage_hunk(&hunk) {
-            Ok(()) => {
-                self.hunks = None;
-                self.git_error = None;
-                self.refresh_git(cx);
-            }
-            Err(error) => self.git_error = Some(error.to_string()),
-        }
-        cx.notify();
+        let repo = repo.clone();
+        self.run_local_git_task(
+            move || repo.stage_hunk(&hunk).map_err(|error| error.to_string()),
+            |this, result, cx| match result {
+                Ok(()) => {
+                    this.hunks = None;
+                    this.git_error = None;
+                    this.refresh_git(cx);
+                }
+                Err(error) => this.git_error = Some(error),
+            },
+            cx,
+        );
     }
 
     pub(super) fn git_stage(&mut self, path: String, cx: &mut Context<Self>) {
@@ -2385,21 +2578,24 @@ impl CobDeckApp {
             );
             return;
         }
-        let error = if let Some(repo) = self.git.as_ref() {
-            repo.stage(&paths).err().map(|error| error.to_string())
-        } else {
-            None
+        let Some(repo) = self.git.clone() else {
+            return;
         };
-        self.refresh_git(cx);
-        if let Some(error) = error {
-            // A successful status refresh clears `git_error`; re-apply the
-            // staging failure so the panel does not silently look unchanged.
-            self.git_error = Some(error);
-            cx.notify();
-        }
-        for path in &paths {
-            self.reload_open_diff(path, cx);
-        }
+        let task_paths = paths.clone();
+        self.run_local_git_task(
+            move || repo.stage(&task_paths).map_err(|error| error.to_string()),
+            move |this, result, cx| match result {
+                Ok(()) => {
+                    this.git_error = None;
+                    for path in &paths {
+                        this.reload_open_diff(path, cx);
+                    }
+                    this.refresh_git(cx);
+                }
+                Err(error) => this.git_error = Some(error),
+            },
+            cx,
+        );
     }
 
     pub(super) fn git_unstage(&mut self, path: String, cx: &mut Context<Self>) {
@@ -2419,15 +2615,24 @@ impl CobDeckApp {
             );
             return;
         }
-        if let Some(repo) = self.git.as_ref() {
-            if let Err(error) = repo.unstage(&paths) {
-                self.git_error = Some(error.to_string());
-            }
-        }
-        self.refresh_git(cx);
-        for path in &paths {
-            self.reload_open_diff(path, cx);
-        }
+        let Some(repo) = self.git.clone() else {
+            return;
+        };
+        let task_paths = paths.clone();
+        self.run_local_git_task(
+            move || repo.unstage(&task_paths).map_err(|error| error.to_string()),
+            move |this, result, cx| match result {
+                Ok(()) => {
+                    this.git_error = None;
+                    for path in &paths {
+                        this.reload_open_diff(path, cx);
+                    }
+                    this.refresh_git(cx);
+                }
+                Err(error) => this.git_error = Some(error),
+            },
+            cx,
+        );
     }
 
     pub(super) fn git_section_paths(&self, kind: ScmSectionKind) -> Vec<String> {
@@ -2510,15 +2715,24 @@ impl CobDeckApp {
             cx.notify();
             return;
         }
-        if let Some(repo) = self.git.as_ref() {
-            if let Err(error) = repo.discard(&paths) {
-                self.git_error = Some(error.to_string());
-            }
-        }
-        self.refresh_git(cx);
-        for path in &paths {
-            self.reload_open_diff(path, cx);
-        }
+        let Some(repo) = self.git.clone() else {
+            return;
+        };
+        let task_paths = paths.clone();
+        self.run_local_git_task(
+            move || repo.discard(&task_paths).map_err(|error| error.to_string()),
+            move |this, result, cx| match result {
+                Ok(()) => {
+                    this.git_error = None;
+                    for path in &paths {
+                        this.reload_open_diff(path, cx);
+                    }
+                    this.refresh_git(cx);
+                }
+                Err(error) => this.git_error = Some(error),
+            },
+            cx,
+        );
     }
 
     /// Discard a staged entry completely: unstage it and throw away the
@@ -2540,15 +2754,27 @@ impl CobDeckApp {
             }
             return;
         }
-        if let Some(repo) = self.git.as_ref() {
-            if let Err(error) = repo.discard_staged(&paths) {
-                self.git_error = Some(error.to_string());
-            }
-        }
-        self.refresh_git(cx);
-        for path in &paths {
-            self.reload_open_diff(path, cx);
-        }
+        let Some(repo) = self.git.clone() else {
+            return;
+        };
+        let task_paths = paths.clone();
+        self.run_local_git_task(
+            move || {
+                repo.discard_staged(&task_paths)
+                    .map_err(|error| error.to_string())
+            },
+            move |this, result, cx| match result {
+                Ok(()) => {
+                    this.git_error = None;
+                    for path in &paths {
+                        this.reload_open_diff(path, cx);
+                    }
+                    this.refresh_git(cx);
+                }
+                Err(error) => this.git_error = Some(error),
+            },
+            cx,
+        );
     }
 
     /// Run the discard that the confirmation dialog is asking about.
@@ -2698,59 +2924,19 @@ impl CobDeckApp {
 
     /// Apply smart commit and return the paths that must be staged, if any.
     pub(super) fn smart_commit_decision(&self) -> (SmartCommitPlan, Vec<String>) {
-        let Some(snapshot) = self.scm.snapshot.as_ref() else {
+        let (Some(snapshot), Some(status)) = (self.scm.snapshot.as_ref(), self.git_status.as_ref())
+        else {
             return (SmartCommitPlan::Nothing, Vec::new());
         };
-        let staged = snapshot
-            .section(ScmSectionKind::Staged)
-            .map(|section| section.count())
-            .unwrap_or(0);
-        let changes = snapshot
-            .section(ScmSectionKind::Changes)
-            .map(|section| section.count())
-            .unwrap_or(0);
-        let untracked = snapshot
-            .section(ScmSectionKind::Untracked)
-            .map(|section| section.count())
-            .unwrap_or(0);
-        // `mixed` puts untracked files in Changes, so derive them separately.
-        let untracked_only = self
-            .git_status
-            .as_ref()
-            .map(|status| {
-                status
-                    .files
-                    .iter()
-                    .filter(|file| file.index == '?' || file.kind == "untracked")
-                    .count()
-            })
-            .unwrap_or(untracked);
-        let changes_tracked = changes.saturating_sub(untracked_only);
-        let plan = cob_scm::smart_commit_plan(
-            staged,
-            changes_tracked,
-            untracked_only,
+        smart_commit_decision_from_status(
+            snapshot,
+            status,
             self.settings.scm.enable_smart_commit,
             matches!(
                 self.settings.scm.smart_commit_changes,
                 SmartCommitChanges::Tracked
             ),
-        );
-        let paths = match plan {
-            SmartCommitPlan::StageTracked => snapshot
-                .section(ScmSectionKind::Changes)
-                .map(|section| {
-                    section
-                        .resources
-                        .iter()
-                        .filter(|resource| resource.code != 'U')
-                        .map(|resource| resource.path.clone())
-                        .collect()
-                })
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
-        (plan, paths)
+        )
     }
 
     pub(super) fn git_commit(&mut self, cx: &mut Context<Self>) {
@@ -2810,71 +2996,56 @@ impl CobDeckApp {
             });
             return;
         }
-        let (plan, paths) = self.smart_commit_decision();
-        match plan {
-            SmartCommitPlan::NoStagedChanges => {
-                self.git_error = Some(
-                    self.tr(
-                        "no staged changes; enable smart commit or stage files first",
-                        "没有已暂存的更改；请启用 smart commit 或先暂存文件",
-                    )
-                    .to_string(),
-                );
-                cx.notify();
-                return;
-            }
-            SmartCommitPlan::Nothing => {
-                self.git_error = Some(
-                    self.tr("there are no changes to commit", "没有可提交的更改")
+        let Some(repo) = self.git.clone() else {
+            self.git_error = Some("not a git repository".to_string());
+            cx.notify();
+            return;
+        };
+        let post = self.settings.scm.post_commit_command;
+        let scm_options = self.scm_options();
+        let smart_commit = self.settings.scm.enable_smart_commit;
+        let tracked_only = matches!(
+            self.settings.scm.smart_commit_changes,
+            SmartCommitChanges::Tracked
+        );
+        self.run_local_git_task(
+            move || {
+                run_local_commit(
+                    &repo,
+                    scm_options,
+                    smart_commit,
+                    tracked_only,
+                    options,
+                    &message,
+                    post,
+                )
+            },
+            move |this, result, cx| match result {
+                Ok(LocalCommitOutcome::Committed { push_error }) => {
+                    this.git_message.update(cx, |field, cx| field.clear(cx));
+                    this.git_amend = false;
+                    this.git_error = push_error;
+                    this.refresh_git(cx);
+                }
+                Ok(LocalCommitOutcome::NoStagedChanges) => {
+                    this.git_error = Some(
+                        this.tr(
+                            "no staged changes; enable smart commit or stage files first",
+                            "没有已暂存的更改；请启用 smart commit 或先暂存文件",
+                        )
                         .to_string(),
-                );
-                cx.notify();
-                return;
-            }
-            SmartCommitPlan::StageAll => {
-                if let Some(repo) = self.git.as_ref()
-                    && let Err(error) = repo.stage_all()
-                {
-                    self.git_error = Some(error.to_string());
-                    cx.notify();
-                    return;
+                    );
                 }
-            }
-            SmartCommitPlan::StageTracked => {
-                if !paths.is_empty()
-                    && let Some(repo) = self.git.as_ref()
-                    && let Err(error) = repo.stage(&paths)
-                {
-                    self.git_error = Some(error.to_string());
-                    cx.notify();
-                    return;
+                Ok(LocalCommitOutcome::Nothing) => {
+                    this.git_error = Some(
+                        this.tr("there are no changes to commit", "没有可提交的更改")
+                            .to_string(),
+                    );
                 }
-            }
-            SmartCommitPlan::CommitIndex => {}
-        }
-        let result = self
-            .git
-            .as_ref()
-            .ok_or_else(|| "not a git repository".to_string())
-            .and_then(|repo| {
-                repo.commit_with(&message, options)
-                    .map_err(|error| error.to_string())
-            });
-        match result {
-            Ok(_) => {
-                self.git_message.update(cx, |field, cx| field.clear(cx));
-                self.git_error = None;
-                self.git_amend = false;
-                match self.settings.scm.post_commit_command {
-                    PostCommitCommand::Push | PostCommitCommand::Sync => {
-                        self.git_remote(GitRemote::Push, cx);
-                    }
-                    PostCommitCommand::None => {}
-                }
-            }
-            Err(error) => self.git_error = Some(error),
-        }
-        self.refresh_git(cx);
+                Err(error) => this.git_error = Some(error),
+            },
+            cx,
+        );
     }
 
     pub(super) fn git_commit_and_push(&mut self, cx: &mut Context<Self>) {
@@ -2891,16 +3062,24 @@ impl CobDeckApp {
             self.run_remote_git(cob_gitcmd::switch(&remote.root, &branch), cx);
             return;
         }
-        if let Some(repo) = self.git.as_ref() {
-            match repo.switch_branch(&branch) {
+        let Some(repo) = self.git.clone() else {
+            return;
+        };
+        self.run_local_git_task(
+            move || {
+                repo.switch_branch(&branch)
+                    .map_err(|error| error.to_string())
+            },
+            |this, result, cx| match result {
                 Ok(()) => {
-                    self.git_error = None;
-                    self.show_branches = false;
+                    this.git_error = None;
+                    this.show_branches = false;
+                    this.refresh_git(cx);
                 }
-                Err(error) => self.git_error = Some(error.to_string()),
-            }
-        }
-        self.refresh_git(cx);
+                Err(error) => this.git_error = Some(error),
+            },
+            cx,
+        );
     }
 
     /// Run the SCM Action Button: Commit, Publish, Sync or Continue.
@@ -2915,15 +3094,26 @@ impl CobDeckApp {
         }
         if let Some(remote) = self.remote_git.clone() {
             self.run_remote_git(cob_gitcmd::push_upstream(&remote.root, &branch), cx);
-        } else if let Some(repo) = self.git.as_ref() {
-            match repo.publish_branch(&branch) {
-                Ok(output) => {
-                    let first = output.lines().next().unwrap_or("").trim();
-                    self.git_error = (!first.is_empty()).then(|| first.to_string());
-                }
-                Err(error) => self.git_error = Some(error.to_string()),
-            }
-            self.refresh_git(cx);
+        } else if let Some(repo) = self.git.clone() {
+            let task_branch = branch.clone();
+            self.run_local_git_task(
+                move || {
+                    repo.publish_branch(&task_branch)
+                        .map(|output| {
+                            let first = output.lines().next().unwrap_or("").trim();
+                            (!first.is_empty()).then(|| first.to_string())
+                        })
+                        .map_err(|error| error.to_string())
+                },
+                |this, result, cx| {
+                    this.git_error = match result {
+                        Ok(message) => message,
+                        Err(error) => Some(error),
+                    };
+                    this.refresh_git(cx);
+                },
+                cx,
+            );
         }
     }
 
@@ -2939,18 +3129,28 @@ impl CobDeckApp {
             self.remote_git_run(command, cx);
             return;
         }
-        let Some(repo) = self.git.as_ref() else {
+        let Some(repo) = self.git.clone() else {
             return;
         };
-        let result = repo.pull().and_then(|_| repo.push());
-        match result {
-            Ok(output) => {
-                let first = output.lines().next().unwrap_or("").trim();
-                self.git_error = (!first.is_empty()).then(|| first.to_string());
-            }
-            Err(error) => self.git_error = Some(error.to_string()),
-        }
-        self.refresh_git(cx);
+        self.run_local_git_task(
+            move || {
+                repo.pull()
+                    .and_then(|_| repo.push())
+                    .map(|output| {
+                        let first = output.lines().next().unwrap_or("").trim();
+                        (!first.is_empty()).then(|| first.to_string())
+                    })
+                    .map_err(|error| error.to_string())
+            },
+            |this, result, cx| {
+                this.git_error = match result {
+                    Ok(message) => message,
+                    Err(error) => Some(error),
+                };
+                this.refresh_git(cx);
+            },
+            cx,
+        );
     }
 
     pub(super) fn git_continue(&mut self, cx: &mut Context<Self>) {
@@ -2973,21 +3173,35 @@ impl CobDeckApp {
             }
             return;
         }
-        let Some(repo) = self.git.as_ref() else {
+        let Some(repo) = self.git.clone() else {
             return;
         };
-        let result = match repo.operation() {
-            GitOperation::Merge => repo.merge_continue(),
-            GitOperation::Rebase => repo.rebase_continue(),
-            GitOperation::CherryPick => repo.cherry_pick_continue(),
-            GitOperation::Revert => repo.revert_continue(),
-            GitOperation::None => repo.merge_continue(),
-        };
-        match result {
-            Ok(_) => self.git_error = None,
-            Err(error) => self.git_error = Some(error.to_string()),
-        }
-        self.refresh_git(cx);
+        let operation = self
+            .git_status
+            .as_ref()
+            .map(|status| status.operation)
+            .unwrap_or(GitOperation::None);
+        self.run_local_git_task(
+            move || {
+                match operation {
+                    GitOperation::Merge => repo.merge_continue(),
+                    GitOperation::Rebase => repo.rebase_continue(),
+                    GitOperation::CherryPick => repo.cherry_pick_continue(),
+                    GitOperation::Revert => repo.revert_continue(),
+                    GitOperation::None => repo.merge_continue(),
+                }
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+            },
+            |this, result, cx| match result {
+                Ok(()) => {
+                    this.git_error = None;
+                    this.refresh_git(cx);
+                }
+                Err(error) => this.git_error = Some(error),
+            },
+            cx,
+        );
     }
 
     pub(super) fn resolve_git_conflict(
@@ -3026,17 +3240,28 @@ impl CobDeckApp {
             }
             return;
         }
-        if let Some(repo) = self.git.as_ref() {
-            let result = match side {
-                Some(side) => repo.resolve_conflict(&path, side),
-                None => repo.mark_resolved(&path),
-            };
-            if let Err(error) = result {
-                self.git_error = Some(error.to_string());
-            }
-        }
-        self.reload_open_diff(&path, cx);
-        self.refresh_git(cx);
+        let Some(repo) = self.git.clone() else {
+            return;
+        };
+        let task_path = path.clone();
+        self.run_local_git_task(
+            move || {
+                match side {
+                    Some(side) => repo.resolve_conflict(&task_path, side),
+                    None => repo.mark_resolved(&task_path),
+                }
+                .map_err(|error| error.to_string())
+            },
+            move |this, result, cx| match result {
+                Ok(()) => {
+                    this.git_error = None;
+                    this.reload_open_diff(&path, cx);
+                    this.refresh_git(cx);
+                }
+                Err(error) => this.git_error = Some(error),
+            },
+            cx,
+        );
     }
 
     pub(super) fn start_new_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3065,18 +3290,22 @@ impl CobDeckApp {
             self.run_remote_git(cob_gitcmd::switch_create(&remote.root, &name), cx);
             return;
         }
-        if let Some(repo) = self.git.as_ref() {
-            match repo.create_branch(&name) {
+        let Some(repo) = self.git.clone() else {
+            return;
+        };
+        self.run_local_git_task(
+            move || repo.create_branch(&name).map_err(|error| error.to_string()),
+            |this, result, cx| match result {
                 Ok(()) => {
-                    self.branch_input = None;
-                    self.branch_error = None;
-                    self.git_error = None;
+                    this.branch_input = None;
+                    this.branch_error = None;
+                    this.git_error = None;
+                    this.refresh_git(cx);
                 }
-                Err(error) => self.branch_error = Some(error.to_string()),
-            }
-        }
-        self.refresh_git(cx);
-        cx.notify();
+                Err(error) => this.branch_error = Some(error),
+            },
+            cx,
+        );
     }
 
     pub(super) fn delete_git_branch(&mut self, name: String, cx: &mut Context<Self>) {
@@ -3084,13 +3313,23 @@ impl CobDeckApp {
             self.run_remote_git(cob_gitcmd::branch_delete(&remote.root, &name), cx);
             return;
         }
-        if let Some(repo) = self.git.as_ref() {
-            match repo.delete_branch(&name, false) {
-                Ok(()) => self.git_error = None,
-                Err(error) => self.git_error = Some(error.to_string()),
-            }
-        }
-        self.refresh_git(cx);
+        let Some(repo) = self.git.clone() else {
+            return;
+        };
+        self.run_local_git_task(
+            move || {
+                repo.delete_branch(&name, false)
+                    .map_err(|error| error.to_string())
+            },
+            |this, result, cx| match result {
+                Ok(()) => {
+                    this.git_error = None;
+                    this.refresh_git(cx);
+                }
+                Err(error) => this.git_error = Some(error),
+            },
+            cx,
+        );
     }
 
     pub(super) fn stash_changes(&mut self, cx: &mut Context<Self>) {
@@ -3105,14 +3344,25 @@ impl CobDeckApp {
             cx.notify();
             return;
         }
-        if let Some(repo) = self.git.as_ref() {
-            match repo.stash("CobDeck stash", true) {
-                Ok(_) => self.git_error = None,
-                Err(error) => self.git_error = Some(error.to_string()),
-            }
-        }
-        self.git_stashes_open = true;
-        self.refresh_git(cx);
+        let Some(repo) = self.git.clone() else {
+            return;
+        };
+        self.run_local_git_task(
+            move || {
+                repo.stash("CobDeck stash", true)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            },
+            |this, result, cx| match result {
+                Ok(()) => {
+                    this.git_error = None;
+                    this.git_stashes_open = true;
+                    this.refresh_git(cx);
+                }
+                Err(error) => this.git_error = Some(error),
+            },
+            cx,
+        );
     }
 
     pub(super) fn apply_stash(&mut self, commit: String, pop: bool, cx: &mut Context<Self>) {
@@ -3127,13 +3377,24 @@ impl CobDeckApp {
             cx.notify();
             return;
         }
-        if let Some(repo) = self.git.as_ref() {
-            match repo.stash_apply(&commit, pop) {
-                Ok(_) => self.git_error = None,
-                Err(error) => self.git_error = Some(error.to_string()),
-            }
-        }
-        self.refresh_git(cx);
+        let Some(repo) = self.git.clone() else {
+            return;
+        };
+        self.run_local_git_task(
+            move || {
+                repo.stash_apply(&commit, pop)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            },
+            |this, result, cx| match result {
+                Ok(()) => {
+                    this.git_error = None;
+                    this.refresh_git(cx);
+                }
+                Err(error) => this.git_error = Some(error),
+            },
+            cx,
+        );
     }
 
     pub(super) fn drop_stash(&mut self, commit: String, cx: &mut Context<Self>) {
@@ -3148,13 +3409,20 @@ impl CobDeckApp {
             cx.notify();
             return;
         }
-        if let Some(repo) = self.git.as_ref() {
-            match repo.stash_drop(&commit) {
-                Ok(()) => self.git_error = None,
-                Err(error) => self.git_error = Some(error.to_string()),
-            }
-        }
-        self.refresh_git(cx);
+        let Some(repo) = self.git.clone() else {
+            return;
+        };
+        self.run_local_git_task(
+            move || repo.stash_drop(&commit).map_err(|error| error.to_string()),
+            |this, result, cx| match result {
+                Ok(()) => {
+                    this.git_error = None;
+                    this.refresh_git(cx);
+                }
+                Err(error) => this.git_error = Some(error),
+            },
+            cx,
+        );
     }
 
     pub(super) fn git_remote(&mut self, action: GitRemote, cx: &mut Context<Self>) {
@@ -3167,22 +3435,31 @@ impl CobDeckApp {
             self.remote_git_run(remote_shell(&command), cx);
             return;
         }
-        let Some(repo) = self.git.as_ref() else {
+        let Some(repo) = self.git.clone() else {
             return;
         };
-        let result = match action {
-            GitRemote::Fetch => repo.fetch(),
-            GitRemote::Pull => repo.pull(),
-            GitRemote::Push => repo.push(),
-        };
-        match result {
-            Ok(output) => {
-                let first = output.lines().next().unwrap_or("").trim();
-                self.git_error = (!first.is_empty()).then(|| first.to_string());
-            }
-            Err(error) => self.git_error = Some(error.to_string()),
-        }
-        self.refresh_git(cx);
+        self.run_local_git_task(
+            move || {
+                match action {
+                    GitRemote::Fetch => repo.fetch(),
+                    GitRemote::Pull => repo.pull(),
+                    GitRemote::Push => repo.push(),
+                }
+                .map(|output| {
+                    let first = output.lines().next().unwrap_or("").trim();
+                    (!first.is_empty()).then(|| first.to_string())
+                })
+                .map_err(|error| error.to_string())
+            },
+            |this, result, cx| {
+                this.git_error = match result {
+                    Ok(message) => message,
+                    Err(error) => Some(error),
+                };
+                this.refresh_git(cx);
+            },
+            cx,
+        );
     }
 
     /// Run a command built and validated by `cob-gitcmd`, surfacing a refused
@@ -3345,6 +3622,49 @@ fn remote_discard_command(
     Ok(groups.join(" && "))
 }
 
+/// Apply the same smart-commit sequence as the remote backend. A push failure
+/// is returned separately because the commit already succeeded and its message
+/// must still be cleared.
+enum LocalCommitOutcome {
+    Committed { push_error: Option<String> },
+    NoStagedChanges,
+    Nothing,
+}
+
+fn run_local_commit(
+    repo: &GitRepo,
+    scm_options: ScmOptions,
+    smart_commit: bool,
+    tracked_only: bool,
+    options: CommitOptions,
+    message: &str,
+    post: PostCommitCommand,
+) -> Result<LocalCommitOutcome, String> {
+    let status = repo.status().map_err(|error| error.to_string())?;
+    let snapshot = ScmSnapshot::from_status(&status, &scm_options);
+    let (plan, paths) =
+        smart_commit_decision_from_status(&snapshot, &status, smart_commit, tracked_only);
+    match plan {
+        SmartCommitPlan::StageAll => repo.stage_all().map_err(|error| error.to_string())?,
+        SmartCommitPlan::StageTracked if !paths.is_empty() => {
+            repo.stage(&paths).map_err(|error| error.to_string())?
+        }
+        SmartCommitPlan::StageTracked | SmartCommitPlan::CommitIndex => {}
+        SmartCommitPlan::NoStagedChanges => return Ok(LocalCommitOutcome::NoStagedChanges),
+        SmartCommitPlan::Nothing => return Ok(LocalCommitOutcome::Nothing),
+    }
+    repo.commit_with(message, options)
+        .map_err(|error| error.to_string())?;
+    if matches!(post, PostCommitCommand::Push | PostCommitCommand::Sync)
+        && let Err(error) = repo.push()
+    {
+        return Ok(LocalCommitOutcome::Committed {
+            push_error: Some(error.to_string()),
+        });
+    }
+    Ok(LocalCommitOutcome::Committed { push_error: None })
+}
+
 /// Build the remote commit command line.
 ///
 /// Remote and local commits must agree: staging uses `add -A` (so a deletion
@@ -3382,6 +3702,87 @@ mod tests {
 
     fn options() -> cob_git::CommitOptions {
         cob_git::CommitOptions::default()
+    }
+
+    fn temp_scm_repo(name: &str) -> Option<(PathBuf, GitRepo)> {
+        let dir = std::env::temp_dir().join(format!("cobdeck-scm-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).ok()?;
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+        };
+        run(&["init"]).or_else(|| run(&["init", "-b", "main"]))?;
+        run(&["config", "user.name", "CobDeck Test"])?;
+        run(&["config", "user.email", "test@example.com"])?;
+        let repo = GitRepo::new(&dir).ok()?;
+        Some((dir, repo))
+    }
+
+    #[test]
+    fn local_git_worker_submits_without_waiting_and_runs_in_order() {
+        let worker = LocalGitWorker::new();
+        let (started_tx, started_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        assert!(worker.submit(move || {
+            started_tx.send_blocking(()).unwrap();
+            release_rx.recv_blocking().unwrap();
+        }));
+        started_rx.recv_blocking().unwrap();
+
+        let (second_tx, second_rx) = async_channel::bounded(1);
+        assert!(worker.submit(move || {
+            second_tx.send_blocking(()).unwrap();
+        }));
+        assert!(
+            second_rx.try_recv().is_err(),
+            "the second task ran while the first was still active"
+        );
+
+        release_tx.send_blocking(()).unwrap();
+        second_rx.recv_blocking().unwrap();
+    }
+
+    #[test]
+    fn local_git_worker_survives_a_panicking_task() {
+        let worker = LocalGitWorker::new();
+        assert!(worker.submit(|| panic!("expected test panic")));
+        let (done_tx, done_rx) = async_channel::bounded(1);
+        assert!(worker.submit(move || {
+            done_tx.send_blocking(()).unwrap();
+        }));
+        done_rx.recv_blocking().unwrap();
+    }
+
+    #[test]
+    fn local_smart_commit_reads_fresh_status_off_the_ui_thread() {
+        let Some((dir, repo)) = temp_scm_repo("async-commit") else {
+            return;
+        };
+        std::fs::write(dir.join("new.txt"), "committed from the worker\n").unwrap();
+
+        let outcome = run_local_commit(
+            &repo,
+            ScmOptions::default(),
+            true,
+            false,
+            options(),
+            "async commit",
+            PostCommitCommand::None,
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            LocalCommitOutcome::Committed { push_error: None }
+        ));
+        assert!(repo.status().unwrap().files.is_empty());
+        assert_eq!(repo.log(1).unwrap()[0].subject, "async commit");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
