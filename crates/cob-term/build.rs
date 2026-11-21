@@ -1,4 +1,10 @@
 //! Links the vendored libghostty-vt static library when `vt-ghostty` is on.
+//!
+//! The feature requests the Ghostty backend; this script decides whether the
+//! target can actually link it and emits `cfg(vt_ghostty_backend)` only when it
+//! can. That keeps `default` builds working on targets without a vendored
+//! library (MSVC, Linux, macOS) by falling back to alacritty_terminal with a
+//! build warning instead of failing the build.
 
 use std::path::PathBuf;
 
@@ -6,6 +12,7 @@ const VERSION: &str = "1.0.1";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-check-cfg=cfg(vt_ghostty_backend)");
     if std::env::var_os("CARGO_FEATURE_VT_GHOSTTY").is_none() {
         return;
     }
@@ -18,20 +25,24 @@ fn main() {
     // developer build can be pointed at without touching the vendored tree.
     let lib_dir = match std::env::var_os("COBDECK_GHOSTTY_LIB_DIR") {
         Some(dir) => PathBuf::from(dir),
-        None => {
-            if target_os != "windows" || target_env != "gnu" {
-                panic!(
-                    "cob-term feature `vt-ghostty` needs a libghostty-vt {VERSION} library for \
-                     {target_os}/{target_env}. Only the x86_64-windows-gnu static package is \
-                     vendored; set COBDECK_GHOSTTY_LIB_DIR to a directory containing \
-                     `ghostty-vt-static` for other targets."
-                );
-            }
+        None if target_os == "windows" && target_env == "gnu" => {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../vendor/libghostty-vt")
                 .join(VERSION)
                 .join("x86_64-windows-gnu")
                 .join("lib")
+        }
+        None => {
+            // `default` enables the feature, so a developer on another target
+            // must still get a working build. Say so loudly instead of failing
+            // the whole workspace.
+            println!(
+                "cargo:warning=libghostty-vt {VERSION} is only vendored for \
+                 x86_64-pc-windows-gnu; {target_os}/{target_env} builds with \
+                 alacritty_terminal. Set COBDECK_GHOSTTY_LIB_DIR to a \
+                 libghostty-vt directory to use the Ghostty backend here."
+            );
+            return;
         }
     };
 
@@ -72,4 +83,7 @@ fn main() {
     if target_os == "windows" {
         println!("cargo:rustc-link-lib=ntdll");
     }
+    // The crate selects the backend from this cfg, not from the feature: the
+    // feature only expresses intent.
+    println!("cargo:rustc-cfg=vt_ghostty_backend");
 }

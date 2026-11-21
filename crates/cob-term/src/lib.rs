@@ -1,10 +1,11 @@
 //! cob-term — a backend-agnostic terminal core.
 //!
-//! It wraps a VT emulator (alacritty_terminal) and exposes:
+//! It wraps a VT emulator (libghostty-vt when the target can link it,
+//! alacritty_terminal otherwise) and exposes:
 //!
 //! - an ordered `Terminal` that is fed bytes and resized on one thread,
 //! - immutable `Frame` snapshots for a renderer,
-//! - xterm key/paste/mouse encoders.
+//! - xterm/VT key/paste/mouse encoders.
 //!
 //! The important invariant is that no other component ever replays output or
 //! keeps a second terminal grid. That is what keeps a flooded session coherent
@@ -12,21 +13,30 @@
 
 mod color;
 mod frame;
-#[cfg(feature = "vt-ghostty")]
+#[cfg(vt_ghostty_backend)]
 mod ghostty;
 mod input;
-#[cfg(not(feature = "vt-ghostty"))]
+#[cfg(not(vt_ghostty_backend))]
 mod terminal;
 
 pub use color::{Palette, Rgb};
 pub use frame::{Cursor, CursorShape, Frame, FrameCell, Modes, MouseMode, Style};
-#[cfg(feature = "vt-ghostty")]
+#[cfg(vt_ghostty_backend)]
 pub use ghostty::terminal::{SearchMatch, Terminal, TerminalOutput};
 pub use input::{
     Key, Modifiers, MouseButton, MouseKind, encode_key, encode_mouse, encode_paste, encode_text,
 };
-#[cfg(not(feature = "vt-ghostty"))]
+#[cfg(not(vt_ghostty_backend))]
 pub use terminal::{SearchMatch, Terminal, TerminalOutput};
+
+/// Which VT kernel this build actually linked.
+///
+/// The build script emits `vt_ghostty_backend` only when the `vt-ghostty`
+/// feature is on *and* the target has a usable libghostty-vt library; other
+/// targets fall back to alacritty with a build warning. Anything that reports
+/// the kernel (Settings > About) or branches on backend-specific behaviour
+/// must read this, not `cfg!(feature = "vt-ghostty")`.
+pub const GHOSTTY_BACKEND: bool = cfg!(vt_ghostty_backend);
 
 /// Backend-neutral construction options.
 ///

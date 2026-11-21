@@ -4,7 +4,7 @@
 #   .\scripts\dev.ps1 -NoBuild     # relaunch the last binary immediately
 #   .\scripts\dev.ps1 -Release     # release binary
 #   .\scripts\dev.ps1 -Watch       # rebuild + relaunch on every save
-#   .\scripts\dev.ps1 -Ghostty     # experimental libghostty-vt kernel
+#   .\scripts\dev.ps1 -Alacritty   # old alacritty_terminal kernel
 #
 # Rust is compiled ahead of time, so a source change always needs a rebuild —
 # there is no interpreter or hot-reload mode (GPUI 0.2 cannot swap code into a
@@ -18,7 +18,8 @@ param(
     [switch]$Release,
     [switch]$NoBuild,
     [switch]$Watch,
-    [switch]$Ghostty
+    [switch]$Ghostty,
+    [switch]$Alacritty
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,9 +38,12 @@ if ($NoBuild) {
     exit 0
 }
 
+if ($Ghostty -and $Alacritty) {
+    throw '-Ghostty and -Alacritty are mutually exclusive; the Ghostty kernel is already the default.'
+}
 $cargoArgs = @('run', '-p', 'cobdeck', '--bin', 'cobdeck')
 if ($Release) { $cargoArgs += '--release' }
-if ($Ghostty) { $cargoArgs += @('--features', 'vt-ghostty') }
+if ($Alacritty) { $cargoArgs += '--no-default-features' }
 
 if ($Watch) {
     if (-not (Get-Command cargo-watch -ErrorAction SilentlyContinue)) {

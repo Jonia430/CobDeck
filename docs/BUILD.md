@@ -167,14 +167,17 @@ cargo test --workspace
 实验内核（libghostty-vt）：
 
 ```powershell
-.\scripts\build.ps1 -Ghostty              # 等价于 cargo build -p cobdeck --features vt-ghostty
-.\scripts\build.ps1 -Release -Package -Ghostty
-.\scripts\run.ps1 -Ghostty                # 构建并启动
-.\scripts\dev.ps1 -Ghostty                # 增量构建并启动
-.\scripts\test.ps1 -Ghostty               # 整个 workspace 用 Ghostty 后端跑测试
+.\scripts\build.ps1                       # 默认内核（libghostty-vt）
+.\scripts\build.ps1 -Alacritty            # 旧的 alacritty_terminal 内核
+.\scripts\build.ps1 -Release -Package     # 打包默认内核 + MIT 声明
+.\scripts\run.ps1                         # 构建并启动（默认内核）
+.\scripts\dev.ps1                         # 增量构建并启动（默认内核）
+.\scripts\test.ps1                        # 整个 workspace 用默认内核跑测试
+.\scripts\test.ps1 -Alacritty             # 整个 workspace 用旧后端跑测试
+.\scripts\test.ps1 -Package cob-term -Ghostty  # 显式给单包开 feature
 ```
 
-`vendor/libghostty-vt/1.0.1/x86_64-windows-gnu/` 是官方预编译的 Windows GNU 静态库（MIT，`SHA256SUMS` 锁定）；feature 默认关闭，不启用时二进制与之前完全一致。`-Package -Ghostty` 会把库的 LICENSE 复制为 `LICENSES\libghostty-vt.txt`，并在 `PORTABLE.txt` 里注明。其他平台（Linux/macOS）需要自己用 Zig 构建库并设置 `COBDECK_GHOSTTY_LIB_DIR`。背景与已知差距见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md)、[LIBGHOSTTY-VT-TODO.md](LIBGHOSTTY-VT-TODO.md)。
+`vendor/libghostty-vt/1.0.1/x86_64-windows-gnu/` 是官方预编译的 Windows GNU 静态库（MIT，`SHA256SUMS` 锁定）。**libghostty-vt 现在是默认内核**（`apps/desktop` 的 `default` feature）；打包默认复制 `LICENSES\libghostty-vt.txt` 并在 `PORTABLE.txt` 里注明。`-Alacritty`（或 `--no-default-features`）切回 alacritty_terminal。其他目标（MSVC、Linux、macOS）没有 vendored 库时，`build.rs` 会打一条构建警告并自动回退 alacritty；要让它们也用 Ghostty，用 Zig 构建库并设置 `COBDECK_GHOSTTY_LIB_DIR`。背景与已知差距见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md)、[LIBGHOSTTY-VT-TODO.md](LIBGHOSTTY-VT-TODO.md)。
 
 `-Package` 会调用 `scripts/verify-portable.ps1` 检查导入表：只允许 Windows 10/11 自带的系统 DLL，出现 `libgcc_s_seh-1.dll`、`libstdc++-6.dll`、`libwinpthread-1.dll`、`VCRUNTIME140.dll` 等非系统依赖时直接失败；同时检查 exe 中没有泄漏 `src/platform/windows/shaders.hlsl` 构建路径。目标机器只需要 Windows 10/11 x64 和可用的 Direct3D 11 显卡驱动，不需要安装 VC++ 运行库、.NET、WebView2、MinGW 运行时或本项目的构建输出。可选工具只有 `git.exe`（GIT 面板）和 PowerShell/CMD（本地 shell）。
 

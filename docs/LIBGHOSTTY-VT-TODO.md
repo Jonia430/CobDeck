@@ -1,6 +1,6 @@
 # libghostty-vt 集成：待验证与未完成清单
 
-更新于 2026-11-21。对应分支 `feat/libghostty-vt`（feature `vt-ghostty`，默认关闭）。
+更新于 2026-11-22。已合入 `master`；feature `vt-ghostty` 是 `apps/desktop` 的默认 feature（其他目标无库时构建期回退 alacritty）。
 背景、实测数字与设计见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md) §12。
 
 标记：`[ ]` 待做 / `[~]` 部分完成 / `[x]` 已完成。按“是否阻塞默认启用”排序。
@@ -51,7 +51,7 @@
 - [x] 打包：`-Package -Ghostty` 复制 `LICENSES\libghostty-vt.txt`，并在 `PORTABLE.txt` 注明实验内核。
 - [x] 设置页 About 增加“终端内核”一行（`libghostty-vt 1.0.1 (MIT, experimental)` / `alacritty_terminal 0.26`）。
 - [x] release + `scripts/verify-portable.ps1`（带 feature）通过（2026-11-21：`-Release -Package -Ghostty`，26 个导入全部为 Windows 系统 DLL，含 `ntdll`；`LICENSES\libghostty-vt.txt` 与 `PORTABLE.txt` 声明均已生成）。
-- [ ] 决定默认后端与切换方式（feature 默认值 / UI 开关 / 仅开发者构建）；当前 feature 默认关闭，等 A3。
+- [x] 默认后端：2026-11-22 起 `vt-ghostty` 是 `apps/desktop` 的默认 feature（按产品要求先切，A3 发现的问题在主线上修）；无 vendored 库的目标由 build.rs 警告并回退 alacritty，`-Alacritty` 可显式切回。
 - [ ] 若 MSVC 目标要支持：DLL 侧载与每个测试二进制的 DLL 复制。
 
 ## B. S1 遗留（不阻塞启用，但影响收益）

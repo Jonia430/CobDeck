@@ -96,7 +96,7 @@ pub fn encode_key(key: Key, mods: Modifiers, modes: Modes) -> Option<Vec<u8>> {
     // `CSI u`; the two are never mixed. The record path below (reachable only
     // with `win32_input`) wins when both are somehow set, because ConPTY's
     // console programs cannot read escaping sequences.
-    #[cfg(feature = "vt-ghostty")]
+    #[cfg(vt_ghostty_backend)]
     if !modes.win32_input && modes.kitty_keyboard != 0 {
         return crate::ghostty::keys::encode_key(key, mods, modes);
     }
@@ -837,7 +837,7 @@ mod tests {
 
     /// Kitty's protocol is the only thing that changes the encoding: a
     /// program that never sent `CSI > flags u` keeps the xterm bytes above.
-    #[cfg(feature = "vt-ghostty")]
+    #[cfg(vt_ghostty_backend)]
     mod kitty {
         use super::*;
 

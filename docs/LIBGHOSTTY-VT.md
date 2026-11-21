@@ -101,7 +101,7 @@ libghostty-vt 1.0.1（[文档](https://lib.ghostty.org/vt/index.html)、[安装]
 
 - **整体帧率/输入延迟**：发布节奏仍是 8 ms（软件渲染 33 ms）、`Frame` 仍是全量快照、绘制仍是 GPUI；`libghostty-vt` 不提供可嵌入 GPUI 的渲染器。若用户抱怨“打字发黏/动画掉帧”，先看 `COBDECK_FRAME_BUDGET`、GPUI paint 与 ConPTY。
 - **平滑滚动**：内核能给 overscan 行，但滚轮步进、惯性与动画都在 `terminal_view`，是独立 UI 工作。
-- **终端内图片**：Kitty graphics 在 1.0.1 可用，但有三个默认约束：只允许直接数据（file/temp/shared-memory 媒介默认关闭）；存储上限 10 MB；PNG 解码需宿主提供 `GHOSTTY_SYS_OPT_DECODE_PNG`。GPUI 侧还要新增解码、缓存、裁剪与滚动同步；Windows 本地 pane 的 ConPTY 可能丢弃 APC（[Windows Terminal #8389](https://github.com/microsoft/terminal/issues/8389)），S0 必须先验证。**渲染器就绪前，内核层应回答不支持 Kitty graphics**，否则支持图片的 TUI 会画空白。
+- **终端内图片**：Kitty graphics 在 1.0.1 可用，但有三个默认约束：只允许直接数据（file/temp/shared-memory 媒介默认关闭）；存储上限 10 MB；PNG 解码需宿主提供 `GHOSTTY_SYS_OPT_DECODE_PNG`。GPUI 侧还要新增解码、缓存、裁剪与滚动同步；Windows 本地 pane 的 ConPTY 可能丢弃 APC（[Windows Terminal #8389](https://github.com/microsoft/terminal/issues/8389)），S0 必须先验证。渲染器就绪前的策略按 §12.4 的决定：保持库默认（接受并回 `OK`，画面空白）；`storage limit=0` 会让客户端静默等待超时，小 limit 会谎报 `ENOMEM`，都更糟。
 - **sixel**：1.0.1 的 API 目录里没有 sixel 专用接口；第三方文章的支持声明不能当作可用能力，S0 直接喂 sixel 字节验证。
 - **渲染器**：`ghostty-renderer-capi` 这类第三方库交换的是 GPU 上下文与纹理，不是 GPUI 的 element 树；接入等于在窗口里再挂一块独立渲染面，需独立项目评估。
 - **Claude Code 的宽度重放**：仍是上游行为（[LIMITATIONS.md](LIMITATIONS.md) 第 18 行）。
@@ -153,7 +153,7 @@ S0 只回答“能不能链接、成本多少、行为差在哪”，范围必�
 
 ### 6.3 双后端与默认值
 
-- 编译期 feature `vt-ghostty` **默认关闭**；S1 期间两套后端都编译，`scripts/test.ps1` 增加双跑任务。
+- 编译期 feature `vt-ghostty` 现在是 `apps/desktop` 的**默认 feature**（2026-11-22 切换）。`build.rs` 只在目标能链接库时发出 `cfg(vt_ghostty_backend)`：Windows GNU 用 vendored 静态库，其他目标若没有 `COBDECK_GHOSTTY_LIB_DIR` 则打警告并回退 alacritty；`--no-default-features` / `-Alacritty` 可显式切回。两套后端都保留，`scripts/test.ps1 -Alacritty` 跑旧后端。
 - 测试分两类：后端无关（`Frame` 契约、去重、搜索 UI 语义）与后端相关（reflow、pull、顶部锚定、输入编码）；后者必须两套都跑或有明确排除理由。
 - S3 收口后删除 alacritty 后端与 vendor 目录；若 Linux/macOS 仍无 Zig/系统包，旧后端保留在 `cfg(not(windows))`，不得直接删除。
 - 删除条件：`cargo test --workspace` 在 Windows GNU、Linux、macOS 三目标绿；smoke 矩阵通过；文档与构建脚本同步。
@@ -363,7 +363,7 @@ ghostty_render_state_update(state, terminal)
 ### 12.2 分支实现
 
 - `vendor/libghostty-vt/`：1.0.1 头文件、静态库、导入库、LICENSE、`SHA256SUMS`、来源说明。
-- `crates/cob-term`：`build.rs` 链接静态库；`src/ghostty/{sys,terminal,keys,tests}.rs`；feature `vt-ghostty`（默认关闭）。后端实现 `Terminal` 的全部既有方法（帧、滚动、搜索、dump、可见行、模式、palette、同步输出），`Modes` 新增 `kitty_keyboard: u8`，`Palette` 改为 `Copy`。**reflow/flood 两个回归测试（每个 token 恰好出现一次）已移植到 Ghostty 后端并通过**。
+- `crates/cob-term`：`build.rs` 链接静态库；`src/ghostty/{sys,terminal,keys,tests}.rs`；feature `vt-ghostty`（`apps/desktop` 默认开启，其他目标回退 alacritty）。后端实现 `Terminal` 的全部既有方法（帧、滚动、搜索、dump、可见行、模式、palette、同步输出），`Modes` 新增 `kitty_keyboard: u8`，`Palette` 改为 `Copy`。**reflow/flood 两个回归测试（每个 token 恰好出现一次）已移植到 Ghostty 后端并通过**。
 - **S2 输入（第一批）**：程序用 `CSI > flags u` 打开 Kitty 键盘协议后，`Modes.kitty_keyboard` 非零，`encode_key` 交给 `ghostty/keys.rs`（库的 key encoder，`ALT_ESC_PREFIX = true`、Windows 上 macOS option-as-alt 关闭、backarrow 关闭）。flags 为 0 时仍走原 xterm 编码，字节逐字节不变；DECSET 9001 的记录编码优先于 Kitty，两种协议不会混发。这项改动解决了 Ctrl+I/Tab、Shift+Enter/Enter、Esc/序列前缀无法区分的问题。
 - **S1 遗留（第一批）**：`FrameCell.zero` 由 `[char;2]` 改为 `Box<[char]>`（空切片不分配），DEC 2027 默认开启——ZWJ 家庭 emoji 一个 cell 装下整簇；搜索 `SearchMatch` 增加 `end_line`，跨软折行命中在 UI 里完整高亮；非 ASCII 查询按 lower/upper/title 变体合并（库只折叠 ASCII）；Kitty graphics 与 DA 身份用测试钉住（图形应答 `OK` 但暂不渲染；DA1 `?62;22`）。
 - `crates/cob-session`：`Terminal` 改在 actor 线程闭包内构造（Ghostty 句柄 `!Send`，文档 §2.2 的要求）；Windows 本地会话传 `resize_pull_scrollback = false`。feature 直通 `vt-ghostty`。

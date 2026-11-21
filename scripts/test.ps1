@@ -1,9 +1,9 @@
 # Run the workspace tests with the same Windows GNU environment as build.ps1.
 #
-#   .\scripts\test.ps1                      # default (alacritty) backend
-#   .\scripts\test.ps1 -Ghostty             # every crate with vt-ghostty
+#   .\scripts\test.ps1                      # default (libghostty-vt) backend
+#   .\scripts\test.ps1 -Alacritty           # old alacritty_terminal backend
 #   .\scripts\test.ps1 -Package cob-term -Ghostty
-param([string]$Package = '', [switch]$Ghostty)
+param([string]$Package = '', [switch]$Ghostty, [switch]$Alacritty)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -53,8 +53,15 @@ $env:TEMP = $tmp
 $env:TMP = $tmp
 $env:TMPDIR = $tmp
 
+if ($Ghostty -and $Alacritty) {
+    throw '-Ghostty and -Alacritty are mutually exclusive.'
+}
 $featureArgs = @()
-if ($Ghostty) {
+if ($Alacritty) {
+    # Workspace members other than cobdeck have empty defaults, so this only
+    # drops libghostty-vt.
+    $featureArgs = @('--no-default-features')
+} elseif ($Ghostty) {
     # The feature lives on cobdeck/cob-session/cob-term; package-scoped
     # syntax keeps `--workspace` from asking other crates for it.
     if ($Package) { $featureArgs = @('--features', 'vt-ghostty') }

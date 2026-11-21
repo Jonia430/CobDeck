@@ -2776,14 +2776,13 @@ mod tests {
         // exposes no grid surgery, so the Ghostty backend keeps the start in
         // scrollback instead. The content must still be there -- scrolling up
         // has to show it -- which is what the branch below pins.
-        #[cfg(not(feature = "vt-ghostty"))]
-        assert!(
-            first_visible_content(&frame).is_some_and(|line| line.starts_with("PS ")),
-            "prompt start disappeared after the ConPTY repaint:\n{}",
-            frame.visible_text()
-        );
-        #[cfg(feature = "vt-ghostty")]
-        {
+        if !cob_term::GHOSTTY_BACKEND {
+            assert!(
+                first_visible_content(&frame).is_some_and(|line| line.starts_with("PS ")),
+                "prompt start disappeared after the ConPTY repaint:\n{}",
+                frame.visible_text()
+            );
+        } else {
             assert!(
                 frame.history_size > 0,
                 "the wrapped prompt start must be in scrollback:\n{}",

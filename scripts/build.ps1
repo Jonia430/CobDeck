@@ -5,7 +5,7 @@
 #   .\scripts\build.ps1 -Release -Package # portable directory + zip
 #   .\scripts\build.ps1 -Run             # build and launch
 #   .\scripts\build.ps1 -Release -Sign   # build, then sign the exe
-#   .\scripts\build.ps1 -Release -Ghostty # experimental libghostty-vt kernel
+#   .\scripts\build.ps1 -Alacritty       # force the old alacritty_terminal kernel
 #
 # Set MINGW_PREFIX if your MinGW lives somewhere other than the
 # auto-detected locations. The MSVC toolchain works without this script.
@@ -15,9 +15,11 @@
 # SDK. `-Package` additionally verifies that every imported DLL belongs to
 # Windows itself and writes target\dist\CobDeck-win64.zip.
 #
-# `-Ghostty` links the vendored libghostty-vt instead of alacritty_terminal
-# (`--features vt-ghostty`, see docs/LIBGHOSTTY-VT.md). It is experimental:
-# only the Windows GNU static link is vendored.
+# The default kernel is the vendored libghostty-vt (`vt-ghostty` is a default
+# feature; see docs/LIBGHOSTTY-VT.md). `-Alacritty` builds with
+# `--no-default-features` instead. `-Ghostty` is accepted for compatibility --
+# it is the default. Targets without a vendored library fall back to alacritty
+# with a build warning.
 
 param(
     [switch]$Release,
@@ -25,7 +27,8 @@ param(
     [switch]$Sign,
     [switch]$SelfSigned,
     [switch]$Package,
-    [switch]$Ghostty
+    [switch]$Ghostty,
+    [switch]$Alacritty
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,13 +38,18 @@ Set-Location $root
 if ($Package -and -not $Release) {
     throw '-Package requires -Release.'
 }
+if ($Ghostty -and $Alacritty) {
+    throw '-Ghostty and -Alacritty are mutually exclusive; the Ghostty kernel is already the default.'
+}
 if ($Release -and (-not $env:GPUI_FXC_PATH -or -not (Test-Path $env:GPUI_FXC_PATH))) {
     throw 'release builds need fxc.exe or the fxc shim at target\tools\fxc.exe. Run .\scripts\build.ps1 -Release again after fixing the shim build.'
 }
 
+# Default (and -Ghostty) builds the libghostty-vt kernel; -Alacritty opts out.
+$useGhostty = -not $Alacritty
 $cargoArgs = @('build', '-p', 'cobdeck')
 if ($Release) { $cargoArgs += '--release' }
-if ($Ghostty) { $cargoArgs += @('--features', 'vt-ghostty') }
+if ($Alacritty) { $cargoArgs += '--no-default-features' }
 
 Write-Host "cargo $($cargoArgs -join ' ')"
 & cargo @cargoArgs
@@ -87,7 +95,7 @@ if ($Package) {
     $licenses = Join-Path $dist 'LICENSES'
     New-Item -ItemType Directory -Force $licenses | Out-Null
     Copy-Item (Join-Path $root 'apps\desktop\resources\fonts\LICENSE') (Join-Path $licenses 'CaskaydiaMono.txt')
-    if ($Ghostty) {
+    if ($useGhostty) {
         Copy-Item (Join-Path $root 'vendor\libghostty-vt\1.0.1\x86_64-windows-gnu\LICENSE') (Join-Path $licenses 'libghostty-vt.txt')
     }
 
@@ -117,10 +125,10 @@ The executable is unsigned. Windows SmartScreen may show a warning for a
 newly downloaded copy; use "More info -> Run anyway" or distribute a signed
 build.
 '@
-    if ($Ghostty) {
+    if ($useGhostty) {
         $notices += @'
 
-This build uses the experimental libghostty-vt terminal kernel.
+This build uses the libghostty-vt terminal kernel.
 libghostty-vt is MIT licensed; see LICENSES\libghostty-vt.txt.
 '@
     }
@@ -135,6 +143,6 @@ if ($Run) {
     # `cargo run` never has to guess.
     $runArgs = @('run', '-p', 'cobdeck', '--bin', 'cobdeck')
     if ($Release) { $runArgs += '--release' }
-    if ($Ghostty) { $runArgs += @('--features', 'vt-ghostty') }
+    if ($Alacritty) { $runArgs += '--no-default-features' }
     & cargo @runArgs
 }
