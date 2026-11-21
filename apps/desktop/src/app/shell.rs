@@ -1070,33 +1070,10 @@ impl CobDeckApp {
                     .child(
                         div()
                             .absolute()
-                            .top(px(3.0))
-                            .left_0()
-                            .right_0()
-                            .h(px(1.0))
-                            .bg(rgba(self.theme.separator))
-                            .group_hover(section_group.clone(), |style| {
-                                style.bg(rgba(self.theme.accent_border))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(2.0))
-                            .left_0()
-                            .right_0()
+                            .inset_0()
                             .flex()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .w(px(24.0))
-                                    .h(px(3.0))
-                                    .rounded_full()
-                                    .bg(rgba(self.theme.border))
-                                    .group_hover(section_group, |style| {
-                                        style.bg(rgba(self.theme.accent_border))
-                                    }),
-                            ),
+                            .items_center()
+                            .child(kit::hline(&self.theme, section_group.clone())),
                     ),
             )
             .child(div().h(px(SIDEBAR_SESSION_HEADER)).w_full().flex_shrink_0())
@@ -1431,33 +1408,10 @@ impl CobDeckApp {
             .child(
                 div()
                     .absolute()
-                    .top(px(3.0))
-                    .left_0()
-                    .right_0()
-                    .h(px(1.0))
-                    .bg(rgba(self.theme.separator))
-                    .group_hover(section_group.clone(), |style| {
-                        style.bg(rgba(self.theme.accent_border))
-                    }),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(2.0))
-                    .left_0()
-                    .right_0()
+                    .inset_0()
                     .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w(px(28.0))
-                            .h(px(3.0))
-                            .rounded_full()
-                            .bg(rgba(self.theme.border))
-                            .group_hover(section_group, |style| {
-                                style.bg(rgba(self.theme.accent_border))
-                            }),
-                    ),
+                    .items_center()
+                    .child(kit::hline(&self.theme, section_group.clone())),
             );
 
         let session_header = div()
@@ -1984,15 +1938,10 @@ impl CobDeckApp {
                         }),
                     )
                     .child(
-                        div()
+                        kit::vline(&self.theme, group.clone())
                             .absolute()
                             .top_0()
-                            .right_0()
-                            .w(px(SPLITTER_WIDTH))
-                            .h_full()
-                            // No idle divider line; the accent line is only a
-                            // hover affordance for the drag target.
-                            .group_hover(group, |style| style.bg(rgba(self.theme.accent_border))),
+                            .right_0(),
                     ),
             )
             .into_any_element()
@@ -2352,16 +2301,10 @@ impl CobDeckApp {
                                 .w(px(SPLITTER_GRAB_WIDTH))
                                 .h_full()
                                 .child(
-                                    div()
+                                    kit::vline(&self.theme, group_name.clone())
                                         .absolute()
                                         .top_0()
-                                        .left_0()
-                                        .w(px(SPLITTER_WIDTH))
-                                        .h_full()
-                                        .bg(rgba(self.theme.border_strong))
-                                        .group_hover(group_name, |style| {
-                                            style.bg(rgba(self.theme.accent_border))
-                                        }),
+                                        .left_0(),
                                 ),
                         ),
                     SplitDirection::Column => div()
@@ -2388,16 +2331,10 @@ impl CobDeckApp {
                                 .w_full()
                                 .h(px(SPLITTER_GRAB_WIDTH))
                                 .child(
-                                    div()
+                                    kit::hline(&self.theme, group_name.clone())
                                         .absolute()
                                         .top_0()
-                                        .left_0()
-                                        .w_full()
-                                        .h(px(SPLITTER_WIDTH))
-                                        .bg(rgba(self.theme.border_strong))
-                                        .group_hover(group_name, |style| {
-                                            style.bg(rgba(self.theme.accent_border))
-                                        }),
+                                        .left_0(),
                                 ),
                         ),
                 };

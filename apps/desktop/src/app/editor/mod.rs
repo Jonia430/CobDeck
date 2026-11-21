@@ -1742,17 +1742,10 @@ impl CobDeckApp {
                         }),
                     )
                     .child(
-                        div()
+                        kit::vline(&self.theme, splitter_group)
                             .absolute()
                             .top_0()
-                            .left_0()
-                            .w(px(SPLITTER_WIDTH))
-                            .h_full()
-                            // No idle divider line; the accent line is only a
-                            // hover affordance for the drag target.
-                            .group_hover(splitter_group, |style| {
-                                style.bg(rgba(self.theme.accent_border))
-                            }),
+                            .left_0(),
                     ),
             )
             .into_any_element()

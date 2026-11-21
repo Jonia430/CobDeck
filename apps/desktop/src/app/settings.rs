@@ -571,6 +571,13 @@ impl CobDeckApp {
                 // change here can add or remove their translucent surface.
                 self.apply_terminal_style(cx);
             }
+            SettingsToggle::ClearAcrylic => {
+                // Windows 11 only; the row is hidden elsewhere. The backdrop
+                // is pushed from `render`, so only the choice is recorded.
+                if self.settings.window_material {
+                    self.settings.clear_acrylic = !self.settings.clear_acrylic;
+                }
+            }
             SettingsToggle::FrostedPanes => {
                 // The row is disabled while the window material is off, so a
                 // stale click must not flip an inert setting.
@@ -1566,6 +1573,130 @@ impl CobDeckApp {
             SettingsToggle::WindowMaterial,
             cx,
         );
+        // The legacy accent acrylic exists only where DWM also offers the
+        // system backdrop (Windows 11 22H2+). Windows 10 has just the legacy
+        // path, and macOS/Linux have neither, so the row stays hidden there.
+        let clear_acrylic_row = (cfg!(target_os = "windows")
+            && crate::backdrop::backend() == crate::backdrop::Backdrop::SystemBackdrop)
+            .then(|| {
+                self.settings_toggle_row(
+                    "clear-acrylic",
+                    self.tr("Clear acrylic (legacy)", "清透 Acrylic（legacy）"),
+                    !self.settings.window_material,
+                    self.settings.clear_acrylic,
+                    SettingsToggle::ClearAcrylic,
+                    cx,
+                )
+            });
+        // The theme's own alpha is the default; the slider stores a per-machine
+        // override only once the user moves it, so switching themes keeps
+        // their intended opacity until the user chooses one.
+        let opacity_enabled = self.settings.window_material && self.theme.material().is_some();
+        let effective_opacity = self.settings.window_opacity.unwrap_or_else(|| {
+            self.theme
+                .material()
+                .map_or(theme::Material::DEFAULT_WINDOW_ALPHA, |material| {
+                    material.window_alpha
+                })
+        });
+        let opacity_fraction = ((effective_opacity - cob_config::MIN_WINDOW_OPACITY)
+            / (1.0 - cob_config::MIN_WINDOW_OPACITY))
+            .clamp(0.0, 1.0);
+        let opacity_entity = cx.entity();
+        let opacity_change = {
+            let entity = opacity_entity.clone();
+            move |fraction: f32, _window: &mut gpui::Window, cx: &mut gpui::App| {
+                // One percent is the visible step; rounding also stops a
+                // full-window repaint for pointer noise the user cannot see.
+                let opacity = ((cob_config::MIN_WINDOW_OPACITY
+                    + fraction * (1.0 - cob_config::MIN_WINDOW_OPACITY))
+                    * 100.0)
+                    .round()
+                    / 100.0;
+                entity.update(cx, |this, cx| {
+                    if this.settings.window_opacity == Some(opacity) {
+                        return;
+                    }
+                    this.settings.window_opacity = Some(opacity);
+                    cx.notify();
+                });
+            }
+        };
+        let opacity_commit = {
+            let entity = opacity_entity;
+            move |_window: &mut gpui::Window, cx: &mut gpui::App| {
+                entity.update(cx, |this, _cx| this.save_settings());
+            }
+        };
+        let opacity_reset = self.settings.window_opacity.map(|_| {
+            kit::button(
+                div().id("window-opacity-theme"),
+                &self.theme,
+                kit::ButtonKind::Ghost,
+                kit::ButtonSize::Compact,
+            )
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.settings.window_opacity = None;
+                this.save_settings();
+                cx.notify();
+            }))
+            .child(self.tr("Theme", "主题"))
+            .into_any_element()
+        });
+        let opacity_control = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(kit::slider(
+                "window-opacity",
+                &self.theme,
+                opacity_fraction,
+                160.0,
+                opacity_enabled,
+                opacity_change,
+                opacity_commit,
+            ))
+            .child(
+                div()
+                    .w(px(36.0))
+                    .text_right()
+                    .text_xs()
+                    .text_color(rgba(if opacity_enabled {
+                        self.theme.text_secondary
+                    } else {
+                        self.theme.disabled
+                    }))
+                    .child(format!("{:.0}%", effective_opacity * 100.0)),
+            )
+            // The reset button appears only after the first override. Its slot
+            // is always reserved: letting the row grow under the pointer would
+            // move the track mid-drag and make the value jump.
+            .child(
+                div()
+                    .w(px(56.0))
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .children(opacity_reset),
+            )
+            .into_any_element();
+        let opacity_hint = (!opacity_enabled).then(|| {
+            let hint = if self.settings.window_material {
+                self.tr(
+                    "This theme has no [material] section",
+                    "当前主题没有 [material] 段",
+                )
+            } else {
+                self.tr("Turn on the frosted window first", "请先开启毛玻璃窗口")
+            };
+            (SharedString::from(hint), self.theme.faint)
+        });
+        let opacity_row = settings_row(
+            theme,
+            self.tr("Window opacity", "窗口不透明度"),
+            opacity_hint,
+            opacity_control,
+        );
         let panes_row = self.settings_toggle_row(
             "frosted-panes",
             self.tr("Frosted terminal", "毛玻璃终端"),
@@ -1668,6 +1799,8 @@ impl CobDeckApp {
         rows.push(ui_font_size_row);
         rows.push(ui_font_row);
         rows.push(window_row);
+        rows.extend(clear_acrylic_row);
+        rows.push(opacity_row);
         rows.push(panes_row);
         rows.push(editor_row);
 

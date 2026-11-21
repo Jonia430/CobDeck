@@ -158,20 +158,7 @@ impl CobDeckApp {
                         cx.notify();
                     }),
                 )
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .w(px(SPLITTER_WIDTH))
-                        .h_full()
-                        // No idle divider line: the seam is only the boundary
-                        // between two surfaces. The accent line appears while
-                        // the splitter is hovered, which keeps the drag target
-                        // discoverable without drawing a line across the
-                        // content.
-                        .group_hover(group, |style| style.bg(rgba(self.theme.accent_border))),
-                )
+                .child(kit::vline(&self.theme, group).absolute().top_0().left_0())
         });
 
         let rail_button = |id: &'static str,

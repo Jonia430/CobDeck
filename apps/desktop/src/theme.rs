@@ -77,19 +77,32 @@ impl ThemeSnapshot {
     }
 
     /// The chrome opacity as a byte, for `translucent`. `None` when the theme
-    /// does not request a material.
-    pub fn window_alpha(&self) -> Option<u8> {
-        self.data
-            .material
-            .map(|material| (material.window_alpha.clamp(0.0, 1.0) * 255.0).round() as u8)
+    /// does not request a material. `opacity` is the user's per-machine
+    /// override (`settings.window_opacity`); `None` follows the theme.
+    pub fn window_alpha_with(&self, opacity: Option<f32>) -> Option<u8> {
+        self.data.material.map(|material| {
+            let fraction = opacity.unwrap_or(material.window_alpha);
+            (fraction.clamp(0.0, 1.0) * 255.0).round() as u8
+        })
     }
 
-    /// The opacity a frosted terminal pane uses: the theme's chrome alpha,
-    /// raised to [`Material::MIN_PANE_ALPHA`] because text sits directly on it.
-    pub fn pane_alpha(&self) -> Option<u8> {
-        self.window_alpha().map(|alpha| {
+    /// The chrome opacity the theme asks for, without a user override.
+    pub fn window_alpha(&self) -> Option<u8> {
+        self.window_alpha_with(None)
+    }
+
+    /// The opacity a frosted terminal pane uses: the chrome alpha, raised to
+    /// [`Material::MIN_PANE_ALPHA`] because text sits directly on it. The user
+    /// override lowers the chrome freely but never below the pane floor.
+    pub fn pane_alpha_with(&self, opacity: Option<f32>) -> Option<u8> {
+        self.window_alpha_with(opacity).map(|alpha| {
             alpha.max((Material::MIN_PANE_ALPHA.clamp(0.0, 1.0) * 255.0).round() as u8)
         })
+    }
+
+    /// The pane opacity the theme asks for, without a user override.
+    pub fn pane_alpha(&self) -> Option<u8> {
+        self.pane_alpha_with(None)
     }
 
     /// A shadow colour derived from the theme background, so an elevation can
@@ -144,8 +157,8 @@ static LAST_REVISION: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: LazyLock<RwLock<ActiveTheme>> = LazyLock::new(|| {
     // Before `configure` runs there is no directory yet; the embedded default
     // example keeps the first frame paintable.
-    let data =
-        cob_theme::example_theme(cob_brand::SLUG).expect("the default example theme must parse");
+    let data = cob_theme::example_theme(cob_theme::DEFAULT_THEME)
+        .expect("the default example theme must parse");
     RwLock::new(ActiveTheme {
         snapshot: Arc::new(ThemeSnapshot::new(data)),
     })
@@ -212,10 +225,10 @@ pub fn configure(dir: &Path, id: &ThemeId) -> Arc<ThemeSnapshot> {
             loaded = cob_theme::load_dir(dir);
         }
     }
-    // The product default first, then by display name, so the dropdown does
-    // not depend on file-system order and the fallback is the default theme.
+    // The default theme first, then by display name, so the dropdown does not
+    // depend on file-system order and the fallback is the default theme.
     loaded.themes.sort_by(|a, b| {
-        let rank = |theme: &cob_theme::ThemeData| theme.id.as_str() != cob_brand::SLUG;
+        let rank = |theme: &cob_theme::ThemeData| theme.id.as_str() != cob_theme::DEFAULT_THEME;
         rank(a)
             .cmp(&rank(b))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
@@ -414,6 +427,33 @@ mod tests {
         data.material = None;
         let theme = super::ThemeSnapshot::new(data);
         assert_eq!(theme.pane_alpha(), None);
+    }
+
+    #[test]
+    fn user_opacity_overrides_the_chrome_but_respects_the_pane_floor() {
+        let data = cob_theme::example_theme("cobdeck").expect("example theme");
+        let theme = super::ThemeSnapshot::new(data);
+        let theme_alpha = theme.window_alpha().expect("CobDeck declares [material]");
+        let overridden = theme
+            .window_alpha_with(Some(0.5))
+            .expect("an override keeps the material");
+        assert!(
+            overridden < theme_alpha,
+            "0.5 must be lighter than the theme"
+        );
+        assert_eq!(overridden, 128);
+
+        let floor = (cob_theme::Material::MIN_PANE_ALPHA * 255.0).round() as u8;
+        assert_eq!(
+            theme.pane_alpha_with(Some(0.5)),
+            Some(floor),
+            "a pane keeps its readability floor even under a light chrome"
+        );
+        assert_eq!(
+            theme.window_alpha_with(Some(1.0)),
+            Some(255),
+            "100% turns the material opaque"
+        );
     }
 
     /// The directory fingerprint is what "open Settings → reload changed

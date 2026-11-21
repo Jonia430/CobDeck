@@ -46,9 +46,15 @@ impl fmt::Display for ThemeId {
     }
 }
 
+/// The theme a fresh install starts with. It must name a bundled example file
+/// (`themes/<id>.toml`): Dusk ships with the app and keeps the default
+/// install's dark, low-contrast look. `theme::configure` also sorts this id
+/// first, so it is the fallback when the selected theme file is gone.
+pub const DEFAULT_THEME: &str = "dusk";
+
 impl Default for ThemeId {
     fn default() -> Self {
-        Self::parse(cob_brand::SLUG)
+        Self::parse(DEFAULT_THEME)
     }
 }
 
@@ -1740,6 +1746,7 @@ bg = "#101010"
     fn theme_id_roundtrips() {
         assert_eq!(ThemeId::parse("tokyo-night").as_str(), "tokyo-night");
         assert_eq!(ThemeId::parse("file:aurora").as_str(), "aurora");
-        assert_eq!(ThemeId::default().as_str(), cob_brand::SLUG);
+        assert_eq!(ThemeId::default().as_str(), DEFAULT_THEME);
+        assert_eq!(DEFAULT_THEME, "dusk");
     }
 }

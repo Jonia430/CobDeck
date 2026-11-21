@@ -6,7 +6,9 @@
 //!
 //! - Windows 11 22H2+ (build 22621+): the DWM system backdrop
 //!   (`DWMWA_SYSTEMBACKDROP_TYPE`), the call WinUI and Tauri make. The GPU
-//!   composites it and the window keeps the opaque flip path.
+//!   composites it and the window keeps the opaque flip path. The user can ask
+//!   for the legacy accent-policy acrylic instead (`clear_acrylic`): it passes
+//!   no tint, so it is clearer, at the cost of leaving the flip path.
 //! - Windows 10 1809+ (build 17763+): the legacy accent policy GPUI
 //!   implements (`ACCENT_ENABLE_ACRYLICBLURBEHIND`), the only option there.
 //! - macOS: GPUI's `NSVisualEffectView` vibrancy.
@@ -35,11 +37,14 @@ pub(crate) enum Backdrop {
     Solid,
 }
 
-/// Turn the translucent backdrop on or off. Returns whether the window is
-/// translucent afterwards; a `false` result means the chrome must paint
-/// opaque planes. The path actually taken is logged once per change.
-pub(crate) fn apply(window: &Window, on: bool) -> bool {
-    platform_apply(window, on)
+/// Turn the translucent backdrop on or off. `clear` selects the legacy
+/// acrylic on Windows 11 (no tint, clearer) instead of the DWM system
+/// backdrop; it is ignored on Windows 10 and on other platforms. Returns
+/// whether the window is translucent afterwards; a `false` result means the
+/// chrome must paint opaque planes. The path actually taken is logged once per
+/// change.
+pub(crate) fn apply(window: &Window, on: bool, clear: bool) -> bool {
+    platform_apply(window, on, clear)
 }
 
 /// The backend this platform uses.
@@ -67,19 +72,23 @@ pub(crate) fn backend() -> Backdrop {
 }
 
 #[cfg(target_os = "windows")]
-fn platform_apply(window: &Window, on: bool) -> bool {
+fn platform_apply(window: &Window, on: bool, clear: bool) -> bool {
     if !on {
-        // Clear whichever path was used; the opaque appearance also disables
-        // the legacy accent policy.
-        if windows::build() >= 22_621 {
-            windows::system_backdrop(window, false);
-        }
-        window.set_background_appearance(gpui::WindowBackgroundAppearance::Opaque);
+        clear_backdrops(window);
         log::info!("backdrop: solid");
         return false;
     }
     match backend() {
         Backdrop::SystemBackdrop => {
+            // Clear whichever acrylic was in use before: the two paths stack
+            // otherwise, and a leftover accent policy would tint the DWM
+            // backdrop.
+            clear_backdrops(window);
+            if clear {
+                window.set_background_appearance(gpui::WindowBackgroundAppearance::Blurred);
+                log::info!("backdrop: legacy acrylic (clear) on");
+                return true;
+            }
             if windows::system_backdrop(window, true) {
                 log::info!("backdrop: DWM system backdrop on");
                 return true;
@@ -102,8 +111,19 @@ fn platform_apply(window: &Window, on: bool) -> bool {
     }
 }
 
+/// Disable both Windows acrylic paths. DWM's system backdrop and the legacy
+/// accent policy are independent attributes; whichever one was on must be
+/// cleared before the other is set (and on a switch back to solid).
+#[cfg(target_os = "windows")]
+fn clear_backdrops(window: &Window) {
+    if windows::build() >= 22_621 {
+        windows::system_backdrop(window, false);
+    }
+    window.set_background_appearance(gpui::WindowBackgroundAppearance::Opaque);
+}
+
 #[cfg(target_os = "macos")]
-fn platform_apply(window: &Window, on: bool) -> bool {
+fn platform_apply(window: &Window, on: bool, _clear: bool) -> bool {
     window.set_background_appearance(if on {
         gpui::WindowBackgroundAppearance::Blurred
     } else {
@@ -114,7 +134,7 @@ fn platform_apply(window: &Window, on: bool) -> bool {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn platform_apply(_window: &Window, on: bool) -> bool {
+fn platform_apply(_window: &Window, on: bool, _clear: bool) -> bool {
     if on {
         log::info!("backdrop: this platform has no backdrop; the window stays solid");
     }

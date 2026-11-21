@@ -173,7 +173,7 @@ window_alpha = 0.78            # 0.2–1.0；只影响 chrome，编辑器/终端
 | 一致性 | `material.window_alpha` 超出 0.2–1.0 | 钳制到边界，加载成功 |
 | 一致性 | `terminal.background` 未显式指定时必须等于 `foundation.bg`，`foreground` 同理 | 现有单测 [theme.rs:615](../apps/desktop/src/theme.rs:615) 改为“未覆盖时相等” |
 
-解析失败只影响该文件：其余主题正常加载，当前主题若失效则回退到第一个可用主题（默认是 `cobdeck`）并保留用户原 key（不静默改写 `settings.json`）。目录里一个主题都没有时，启动会补回示例文件；只删掉某几个主题时不会补回。
+解析失败只影响该文件：其余主题正常加载，当前主题若失效则回退到第一个可用主题（默认是 `dusk`）并保留用户原 key（不静默改写 `settings.json`）。目录里一个主题都没有时，启动会补回示例文件；只删掉某几个主题时不会补回。
 
 ### 4.4 标识与向后兼容
 
@@ -293,7 +293,9 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 - **Settings → General → 主题**：一个扁平列表，列出 `themes/*.toml` 里的全部主题，卡片显示名称、明暗、主要 swatch；当前主题打勾。下拉本身只有主题行，右侧的文件夹按钮用于打开主题目录。
 - **毛玻璃窗口**开关：默认开，对声明了 `[material]` 的主题生效（全部示例主题都声明；省略该段的主题保持实心）；关闭后所有主题强制实心（性能/可读性逃生口，尤其 Win10）。窗口外观由 `render` 里的 `sync_window_material` 按状态推送，具体实现由 `backdrop.rs` 按系统选择（Win11 DWM system backdrop / Win10 legacy accent / macOS vibrancy），切换不需要重启。
-- **毛玻璃终端**与**毛玻璃编辑器**是两个独立开关：均默认关，只在 **毛玻璃窗口** 生效时有效；毛玻璃窗口关闭时两行都置灰、不可点击。终端 pane 的 well 只跟随毛玻璃终端，文件编辑器经典面板和抽屉只跟随毛玻璃编辑器，二者都用 `editor_bg` + `max(window_alpha, Material::MIN_PANE_ALPHA)` 画内容平面；终端默认背景格透明，显式 SGR 背景与全屏 TUI 底色保持不透明；全屏编辑器覆盖实时内容、GPUI 无法模糊应用内背景，因此保持不透明。
+- **清透 Acrylic（legacy）**开关：只在 Windows 11 22H2+（`backdrop::backend()` 为 DWM system backdrop）显示，默认关。打开后改走旧版 `SetWindowCompositionAttribute` + `ACCENT_ENABLE_ACRYLICBLURBEHIND`，tint 只有 1/255，等于只模糊、不着色，观感更接近 ELYTerminal；代价是失去 DWM 的 opaque flip path，可能更耗性能，所以默认仍走 DWM。Win10 本来只有 legacy，macOS/Linux 不显示该行。
+- **窗口不透明度**滑块（30%–100%）：默认显示主题的 `[material].window_alpha`；拖动后写入 `settings.json` 的 `window_opacity`（每台机器一份，之后不再跟随主题），旁边的 **主题** 按钮清除覆盖。100% 视为实心并关闭系统背景，与 ELYTerminal 的“满不透明度即不模糊”一致；滑块只在 **毛玻璃窗口** 开启且当前主题声明 `[material]` 时可用。
+- **毛玻璃终端**与**毛玻璃编辑器**是两个独立开关：均默认关，只在 **毛玻璃窗口** 生效时有效；毛玻璃窗口关闭时两行都置灰、不可点击。终端 pane 的 well 只跟随毛玻璃终端，文件编辑器经典面板和抽屉只跟随毛玻璃编辑器，二者都用 `editor_bg` + `max(窗口不透明度, Material::MIN_PANE_ALPHA)` 画内容平面（不透明度可以压低 chrome，但 pane/editor 始终保留 86% 的可读性地板）；终端默认背景格透明，显式 SGR 背景与全屏 TUI 底色保持不透明；全屏编辑器覆盖实时内容、GPUI 无法模糊应用内背景，因此保持不透明。
 - 设置页只保留一个入口：
   - **Open themes folder**：主题下拉右侧的文件夹图标按钮，用系统文件管理器打开 `<state dir>/themes/`（无目录则先创建）。首次启动会把 12 个示例 `.toml` 写进去，所以打开后可以直接复制、修改或删除任何主题文件。Windows 上在独立 OLE 线程里调用 `ShellExecuteExW`，绝不在 GPUI UI 线程同步调用——该调用会抽取调用线程的消息队列，在 UI 线程上会重入事件循环并撞上 “RefCell already borrowed” 崩溃（2026-11-09 修复）。
 - 错误展示：设置页主题区顶部 banner，列出“文件名: 行: 原因”，最多 5 条 + “还有 N 条”。
@@ -401,7 +403,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 
 目标：不改布局与逻辑，只重做颜色、层级、组件状态与浮层动效。改动范围限定在 `cob-theme`、`ui/kit/`、`ui/material.rs`、`ui/motion.rs`、`ui/text_field.rs` 与少量 `app/**` 的静态颜色。
 
-- [x] **P8-1** 默认主题改为“石墨 + 玉青”：`bg #0a0e14 / panel #111823 / panel_alt #172031 / surface #1f2b3d / border #263246 / text #e4e9f0 / muted #8d99aa / accent #5eead4`；`themes/cobdeck.toml` 同步，ANSI 16 色重排。
+- [x] **P8-1** 默认主题改为“石墨 + 玉青”：`bg #0a0e14 / panel #111823 / panel_alt #172031 / surface #1f2b3d / border #263246 / text #e4e9f0 / muted #8d99aa / accent #5eead4`；`themes/cobdeck.toml` 同步，ANSI 16 色重排。**2026-11-21 起**首次启动的默认主题改为 **Dusk**（`themes/dusk.toml`，`ThemeId::default()` 与主题下拉的 fallback 都跟随 `cob_theme::DEFAULT_THEME`）；CobDeck 主题保留为可选主题，已有 `settings.json` 里的 `theme` 不会被改写。
 - [x] **P8-2** `derive_palette` 的层级修复：hover 保持中性（5.5%），**选中改为 accent 18% 混合**（原来两者只差 4%，选中读起来只是“更 hover”）；`editor_bg` 提到接近 panel；`tab_active_bg = panel_alt`；`border_soft`/`separator` 变安静，`border_strong` 更清楚；accent 的 `*_bg`/`*_border` 加深。新增单测 `selection_is_distinct_from_hover`。
 - [x] **P8-3** `UiMetrics` 默认值 `radius_sm 5 / radius_md 8`（`docs/theme.schema.json` 与 §4.2 示例同步）。
 - [x] **P8-4** kit：行高 24→26、内边距 8→10、行圆角 4、左右 4px 内缩、左侧 2px 透明/accent 指示条（宽度恒定，选中不位移）、选中字重 MEDIUM；Primary 按钮改为实心 accent + `bg` 文字，Secondary 改为描边；tab 激活态加 2px accent 底边；toggle 22×12→26×14。
@@ -417,9 +419,11 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] `[material]`（`window_alpha`，0.2–1.0）+ `docs/theme.schema.json`；解析时钳制，单测 `material_is_optional_and_clamped` 覆盖“缺段 / 空段 / 调值 / 越界”。
 - [x] 内置示例 **Dusk**（`crates/cob-theme/themes/dusk.toml`，`window_alpha = 0.68`）：首次启动会把示例写进主题目录，Settings → Theme → Dusk 就能验证开关。同日补：其余 11 个示例主题也都声明了 `[material]`（深色 0.74–0.80、浅色 0.86–0.88），单测 `every_example_theme_supports_the_frosted_window` 防止再次漏掉。
 - [x] `AppSettings.window_material`（默认开）+ Settings → General 主题区的 **毛玻璃窗口** 开关；关闭后所有主题强制实心。
+- [x] `AppSettings.clear_acrylic`（默认关，仅 Win11 22H2+ 显示）+ **清透 Acrylic（legacy）** 开关：Win11 从 DWM system backdrop 切到旧版 `SetWindowCompositionAttribute` acrylic（tint 1/255），更接近 ELYTerminal；`backdrop::apply(window, on, clear)` 同时清掉另一条路径，避免两层 acrylic 叠加。
+- [x] `AppSettings.window_opacity`（`Option<f32>`，30%–100%）+ Settings → General 的 **窗口不透明度** 滑块：`None` 跟随主题，拖动后成为每机器覆盖，**主题** 按钮恢复；100% 关闭 backdrop（`glass_active` 走实心），pane/editor 仍受 `Material::MIN_PANE_ALPHA` 地板保护。
 - [x] Windows 走 GPUI 的 `WindowBackgroundAppearance::Blurred`（内部 `ACCENT_ENABLE_ACRYLICBLURBEHIND`），macOS 走 `NSVisualEffectView`；窗口外观只在 `render` 的 `sync_window_material` 里按状态推送，切换不重启。
   - 2026-11-16 改：实现从 GPUI 挪到 `apps/desktop/src/backdrop.rs`，按系统自适应——**Win11 22H2+（build ≥ 22621）**用 DWM system backdrop（`DWMWA_SYSTEMBACKDROP_TYPE` + 沉浸式深色 + `DwmExtendFrameIntoClientArea(-1)`，WinUI/Tauri 同款），**Win10 1809+**用 legacy accent policy（GPUI 原实现），DWM 调用被拒时自动退回 legacy；`backdrop_active` 记录实际生效结果，没生效时 chrome 画实心。主题里 `[material]` 只表达意图，不再需要为某个 Windows 版本单独做主题。
-- [x] 只有 chrome（titlebar / sidebar / dock / rail / statusbar / 工作区 tab 条）默认半透明；终端与编辑器默认保持不透明，**毛玻璃终端** 开启时 pane well 以内容平面色透出背景，**毛玻璃编辑器** 开启时编辑器经典面板和抽屉独立透出背景（终端显式背景格仍不透明，全屏编辑器保持不透明）。根视图在材质启用时透明，材质关闭时仍是不透明 `bg`。区域之间的 **1px 分隔缝**用 `splitter_bg()`（= 终端内容平面色）填满，并画得比布局列宽 1px（编辑器/dock 缝两侧各 1px，侧栏缝只向右 1px）：分数缩放下 1px 元素后面会留 1 设备像素的裂缝，溢出层把裂缝盖住；分隔线本身不常驻绘制（只在悬停时出现 accent 线），所以静止时看不到一条"线"。
+- [x] 只有 chrome（titlebar / sidebar / dock / rail / statusbar / 工作区 tab 条）默认半透明；终端与编辑器默认保持不透明，**毛玻璃终端** 开启时 pane well 以内容平面色透出背景，**毛玻璃编辑器** 开启时编辑器经典面板和抽屉独立透出背景（终端显式背景格仍不透明，全屏编辑器保持不透明）。根视图在材质启用时透明，材质关闭时仍是不透明 `bg`。区域之间的 **1px 分隔缝**用 `splitter_bg()`（= 终端内容平面色）垫底并画得比布局列宽 1px（编辑器/dock 缝两侧各 1px，侧栏缝只向右 1px），防止分数缩放下 1px 元素后面漏出 1 设备像素的桌面裂缝；可见分隔线由 `ui/kit/splitter` 常驻绘制 1px `border`，悬停时变 `accent`（抓取带 6px），和终端内部 pane 分屏、侧栏 section 分割线共用一套实现。
 - [x] chrome 的 1px 横线（标题栏底边、各 top bar 的底边）一律用子元素画（`CobDeckApp::chrome_rule`），不用 `border_b_1` / `border_t_1`：border 会让该元素自己的背景内缩 1 逻辑 px，150% 缩放下 1.5 设备 px 的边只落 1 设备 px，旁边那 1 设备 px 没人画 —— 窗口是透明合成，于是 tab 与 pane 之间出现 1px 的透明缝隙；子元素画法不内缩背景，线只占自己那一行，四条 top bar 的线仍然连成一条。
 - [x] 真实窗口验证（2026-11-09，120 DPI，Win11）：开 `window_alpha = 0.72` 时侧栏/dock 能透出桌面，关掉开关后恢复实心；截图 `target/glass-window.png` / `target/glass-off.png`（仅本地）。
   - 2026-11-16 复验（Win11 25H2，Intel UHD）：日志 `cobdeck::backdrop: SystemBackdrop on`；同一窗口关掉 **毛玻璃窗口** 前后截图，侧栏平均亮度 (40,48,59) → (19,22,28)，放大可见壁纸被模糊成连续色块，确认 DWM system backdrop 生效而非半透明空窗。
@@ -487,7 +491,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 4. 改了文件后重新打开设置页或主题列表会自动重扫（名称/mtime/长度或目录 mtime 变化时）。文件监测（watch）不在本期范围。
 5. 自动化/截图可以设 `COBDECK_THEME_DIR` 指向任意目录，替代默认目录。
 
-一个坏文件只影响它自己：其余主题照常加载，错误与警告列在主题区下方的 banner 里（可展开、可复制）。若当前选中的主题文件被删除或解析失败，会回退到第一个可用主题（默认 `cobdeck`）。
+一个坏文件只影响它自己：其余主题照常加载，错误与警告列在主题区下方的 banner 里（可展开、可复制）。若当前选中的主题文件被删除或解析失败，会回退到第一个可用主题（默认 `dusk`）。
 
 ### 11.2 最小示例
 

@@ -123,7 +123,7 @@ cargo test --workspace
 2. **P2 工作台细节**：可视化 known_hosts、SSH Agent、更多 Agent 元数据。
 3. **P3 远程增强**：ProxyJump、多跳、端口转发。
 4. **P4 发布**：Windows 安装包、Linux 包、自动更新、CI 矩阵。
-5. **可选内核升级**：若引入 Zig 工具链，可把 `alacritty_terminal` 换成 Ghostty 的 `libghostty-vt`，UI 层不需要改。
+5. **可选内核升级**：把 `alacritty_terminal` 换成 Ghostty 的 `libghostty-vt`（Windows 预编译静态库不需要 Zig），可行性、收益、风险与分阶段计划见 [docs/LIBGHOSTTY-VT.md](docs/LIBGHOSTTY-VT.md)。
 
 ## License
 

@@ -1,4 +1,5 @@
-//! Shared interaction components: rows, buttons, overlays, tabs and surfaces.
+//! Shared interaction components: rows, buttons, sliders, overlays, tabs and
+//! surfaces.
 //!
 //! `ui/text_field.rs` and `ui/terminal.rs` already prove the "one widget, one
 //! implementation" rule. This module extends it to the components every panel
@@ -19,6 +20,8 @@
 pub mod button;
 pub mod overlay;
 pub mod row;
+pub mod slider;
+pub mod splitter;
 pub mod surface;
 pub mod tabs;
 
@@ -31,5 +34,7 @@ pub use row::{
     ActionTone, ROW_HEIGHT, RowKey, RowModifiers, RowNav, RowProps, RowState, RowText,
     RowTransition, classify_key, disclosure, row, row_action, text_action,
 };
+pub use slider::slider;
+pub use splitter::{hline, vline};
 pub use surface::{card, menu_surface, palette};
 pub use tabs::{editor_tab, editor_tab_label, section_tab, tab_close, zoom_marker};

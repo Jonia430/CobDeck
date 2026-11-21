@@ -514,6 +514,20 @@ pub struct AppSettings {
     /// section.
     #[serde(default = "default_window_material")]
     pub window_material: bool,
+    /// Windows 11 only: use the legacy `SetWindowCompositionAttribute`
+    /// acrylic instead of the DWM system backdrop. The legacy path passes a
+    /// near-zero tint, so it is clearer and closer to ELYTerminal; the DWM
+    /// backdrop keeps the opaque flip path and is the default. Ignored on
+    /// Windows 10 (legacy is the only backend) and on other platforms.
+    #[serde(default)]
+    pub clear_acrylic: bool,
+    /// Per-machine override of the theme's `[material].window_alpha`, in
+    /// [`MIN_WINDOW_OPACITY`]..=1.0. `None` follows the theme, which is what a
+    /// fresh install shows; once the user moves the slider the value applies
+    /// to every theme until it is reset to the theme. Only effective while
+    /// `window_material` is on and the theme declares `[material]`.
+    #[serde(default)]
+    pub window_opacity: Option<f32>,
     /// Also let the terminal panes tint over the system backdrop. Effective
     /// only while `window_material` is on and the theme declares `[material]`.
     /// Off by default because terminal text sits directly on the surface.
@@ -594,6 +608,10 @@ struct AppSettingsRaw {
     #[serde(default = "default_window_material")]
     window_material: bool,
     #[serde(default)]
+    clear_acrylic: bool,
+    #[serde(default)]
+    window_opacity: Option<f32>,
+    #[serde(default)]
     frosted_panes: bool,
     #[serde(default)]
     frosted_editor: bool,
@@ -637,6 +655,8 @@ impl From<AppSettingsRaw> for AppSettings {
             multi_host_window: raw.multi_host_window,
             ssh_inactivity_timeout_secs: raw.ssh_inactivity_timeout_secs,
             window_material: raw.window_material,
+            clear_acrylic: raw.clear_acrylic,
+            window_opacity: raw.window_opacity,
             frosted_panes: raw.frosted_panes,
             frosted_editor: raw.frosted_editor,
             terminal_selection: raw.terminal_selection,
@@ -704,6 +724,11 @@ fn default_window_material() -> bool {
     true
 }
 
+/// The darkest the user may make the window. Below this the chrome stops being
+/// readable over a bright wallpaper; a theme may still pick a darker value in
+/// `[material]`, this bound only applies to the per-machine override.
+pub const MIN_WINDOW_OPACITY: f32 = 0.3;
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -730,6 +755,8 @@ impl Default for AppSettings {
             // timeout in Settings if they want the old one-hour safety net.
             ssh_inactivity_timeout_secs: 0,
             window_material: default_window_material(),
+            clear_acrylic: false,
+            window_opacity: None,
             frosted_panes: false,
             frosted_editor: false,
             terminal_selection: TerminalSelectionAction::default(),
@@ -765,6 +792,9 @@ impl AppSettings {
         self.sidebar_workspaces_height = self.sidebar_workspaces_height.clamp(96.0, 520.0);
         self.editor_width = self.editor_width.clamp(320.0, 1200.0);
         self.dock_width = self.dock_width.clamp(240.0, 560.0);
+        self.window_opacity = self
+            .window_opacity
+            .map(|opacity| opacity.clamp(MIN_WINDOW_OPACITY, 1.0));
         self.agents = normalize_list(std::mem::take(&mut self.agents));
         self.disabled_agents.sort();
         self.disabled_agents.dedup();
@@ -1002,6 +1032,11 @@ mod tests {
         let settings = AppSettings::default().normalize();
         assert_eq!(settings.language, Language::Zh);
         assert_eq!(settings.theme, ThemeId::default());
+        assert_eq!(
+            settings.theme.as_str(),
+            cob_theme::DEFAULT_THEME,
+            "a fresh install starts on Dusk"
+        );
         assert_eq!(settings.font_size, 14.0);
         assert_eq!(settings.ui_font_size, DEFAULT_UI_FONT_SIZE);
         assert_eq!(settings.sidebar_width, 248.0);
@@ -1337,6 +1372,52 @@ mod tests {
         );
         let loaded: AppSettings = serde_json::from_str(&json).unwrap();
         assert!(loaded.frosted_editor);
+    }
+
+    #[test]
+    fn clear_acrylic_round_trips() {
+        let settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(
+            !settings.clear_acrylic,
+            "the DWM system backdrop stays the default"
+        );
+
+        let settings = AppSettings {
+            clear_acrylic: true,
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let loaded: AppSettings = serde_json::from_str(&json).unwrap();
+        assert!(
+            loaded.clear_acrylic,
+            "the legacy acrylic choice must survive a save/load round trip: {json}"
+        );
+    }
+
+    #[test]
+    fn window_opacity_round_trips_and_normalizes() {
+        let settings: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            settings.window_opacity, None,
+            "a fresh install follows the theme's [material] alpha"
+        );
+
+        let settings = AppSettings {
+            window_opacity: Some(0.55),
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let loaded: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            loaded.window_opacity,
+            Some(0.55),
+            "the override must survive a save/load round trip: {json}"
+        );
+
+        let low: AppSettings = serde_json::from_str(r#"{"window_opacity":0.05}"#).unwrap();
+        assert_eq!(low.window_opacity, Some(MIN_WINDOW_OPACITY));
+        let high: AppSettings = serde_json::from_str(r#"{"window_opacity":1.5}"#).unwrap();
+        assert_eq!(high.window_opacity, Some(1.0));
     }
 
     #[test]

@@ -130,7 +130,7 @@ const TOP_BAR_HEIGHT: f32 = 34.0;
 const SIDEBAR_SESSION_HEADER: f32 = 28.0;
 /// Grab area of the vertical splitter between the workspace and session
 /// sections. The visible seam is 1 px; the rest is a transparent hit area.
-const SIDEBAR_SECTION_SPLITTER: f32 = 8.0;
+const SIDEBAR_SECTION_SPLITTER: f32 = kit::splitter::HIT;
 /// Bottom control that switches between the full sidebar and its status rail.
 const SIDEBAR_TOGGLE_HEIGHT: f32 = 32.0;
 /// The workspace list never shrinks below three rows while the session list
@@ -140,10 +140,11 @@ const MIN_SESSION_PANEL: f32 = 120.0;
 
 /// Visible width of every splitter (sidebar, editor, dock). The drag handle is
 /// a wider transparent overlay so a 1px line stays easy to grab.
-const SPLITTER_WIDTH: f32 = 1.0;
+const SPLITTER_WIDTH: f32 = kit::splitter::LINE;
 /// Transparent hit area of a sidebar/editor/dock splitter. It extends toward
-/// the panel being resized, which is painted before the handle.
-const SPLITTER_GRAB_WIDTH: f32 = 9.0;
+/// the panel being resized, which is painted before the handle. Matches
+/// elyterminal's resize handle so every seam is equally easy to catch.
+const SPLITTER_GRAB_WIDTH: f32 = kit::splitter::HIT;
 // Width the shell keeps when the editor or dock splitter is dragged. It is a
 // floor, not a preferred size: users can trade shell width for editor/diff
 // space down to this point.
@@ -881,6 +882,7 @@ enum SettingsDropdown {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsToggle {
     WindowMaterial,
+    ClearAcrylic,
     FrostedPanes,
     FrostedEditor,
     MultiHostWindow,
@@ -2468,10 +2470,11 @@ pub struct CobDeckApp {
     /// The applied theme. Every colour this window paints is read from here;
     /// `apply_theme` is the only place that replaces it.
     theme: Arc<theme::ThemeSnapshot>,
-    /// What the platform was last told about the window backdrop. `render`
-    /// compares it with `glass_active()` so the DWM/NSWindow call only runs
-    /// when the state actually changes.
-    window_material_applied: bool,
+    /// What the platform was last told about the window backdrop: whether the
+    /// material is on and whether the legacy clear-acrylic path was requested.
+    /// `render` compares it with the wanted pair so the DWM/NSWindow call only
+    /// runs when the state actually changes.
+    window_material_applied: (bool, bool),
     /// Whether the platform actually made the window translucent. The
     /// backdrop is chosen per OS (DWM system backdrop on Windows 11 22H2+, the
     /// legacy accent policy on Windows 10, vibrancy on macOS), so chrome must
@@ -3147,7 +3150,7 @@ impl CobDeckApp {
             settings_baseline: settings.clone(),
             settings,
             theme: theme_snapshot,
-            window_material_applied: false,
+            window_material_applied: (false, false),
             backdrop_active: false,
             terminal_font,
             code_font_missing,
@@ -3411,6 +3414,25 @@ impl CobDeckApp {
         crate::ui::motion::animation(self.theme.motion())
     }
 
+    /// The chrome alpha in effect: the user's per-machine opacity override,
+    /// else the theme's `[material].window_alpha`. `None` when the theme does
+    /// not request a material.
+    pub(super) fn material_alpha(&self) -> Option<u8> {
+        match self.settings.window_opacity {
+            Some(_) => self.theme.window_alpha_with(self.settings.window_opacity),
+            None => self.theme.window_alpha(),
+        }
+    }
+
+    /// The opacity a frosted pane/editor surface uses: the same override, but
+    /// never below the pane readability floor.
+    pub(super) fn frosted_alpha(&self) -> Option<u8> {
+        match self.settings.window_opacity {
+            Some(_) => self.theme.pane_alpha_with(self.settings.window_opacity),
+            None => self.theme.pane_alpha(),
+        }
+    }
+
     /// Whether the theme's translucent window is in effect. The setting is the
     /// user's per-machine override; a theme without `[material]` stays solid
     /// regardless, and a platform without a backdrop effect (Linux today)
@@ -3423,7 +3445,7 @@ impl CobDeckApp {
     /// CPU-composited desktop can do, and it would be paid on every frame.
     pub(super) fn glass_active(&self) -> bool {
         self.settings.window_material
-            && self.theme.material().is_some()
+            && self.material_alpha().is_some_and(|alpha| alpha < 255)
             && !crate::gpu::is_software()
             && self.backdrop_active
     }
@@ -3432,7 +3454,7 @@ impl CobDeckApp {
     /// material is active. Terminal and editor content follow independently
     /// through [`Self::pane_surface`] and [`Self::editor_surface`].
     pub(super) fn chrome_bg(&self, colour: u32) -> Rgba {
-        match self.theme.window_alpha() {
+        match self.material_alpha() {
             Some(alpha) if self.glass_active() => self.theme.translucent(colour, alpha),
             _ => rgba(colour),
         }
@@ -3453,7 +3475,7 @@ impl CobDeckApp {
         if !self.pane_glass_active() {
             return None;
         }
-        Some((self.theme.editor_bg, self.theme.pane_alpha()?))
+        Some((self.theme.editor_bg, self.frosted_alpha()?))
     }
 
     /// Whether the file editor follows the frosted window independently of
@@ -3467,7 +3489,7 @@ impl CobDeckApp {
         if !self.editor_glass_active() {
             return None;
         }
-        Some((self.theme.editor_bg, self.theme.pane_alpha()?))
+        Some((self.theme.editor_bg, self.frosted_alpha()?))
     }
 
     /// The pane header is part of the same glass sheet as the pane body. While
@@ -3561,11 +3583,12 @@ impl CobDeckApp {
     /// colour, not a chrome or border colour: in the solid theme it is the
     /// opaque window background, and with frosted panes it is the same
     /// translucent sheet as the panes, so the seam never reads as a cut
-    /// through the content. Each seam paints this colour wider than its own
-    /// 1px column (see `render_dock` and `sidebar_gutter`), because GPUI can
+    /// through the content. The visible `border` line is painted on top of
+    /// this base by `ui::kit::splitter`; the base exists because GPUI can
     /// leave a one-device-pixel crack after a 1px flex item at fractional
     /// scaling, and the window is composited over the desktop while the
-    /// material is on.
+    /// material is on. Each seam paints this colour wider than its own 1px
+    /// column (see `render_dock` and `sidebar_gutter`).
     pub(super) fn splitter_bg(&self) -> Rgba {
         self.pane_well_bg()
     }
@@ -3577,13 +3600,17 @@ impl CobDeckApp {
     /// how to deliver it (see [`crate::backdrop`]). `backdrop_active` records
     /// what it actually did, and that is what chrome painting reads.
     fn sync_window_material(&mut self, window: &Window) {
-        let wanted = self.settings.window_material
-            && self.theme.material().is_some()
+        // At 100% the planes are opaque, so the platform backdrop would be
+        // invisible work (and on Windows keeps the acrylic path off the fast
+        // flip model). Matching ELY: full opacity means no blur.
+        let on = self.settings.window_material
+            && self.material_alpha().is_some_and(|alpha| alpha < 255)
             && !crate::gpu::is_software();
+        let wanted = (on, on && self.settings.clear_acrylic);
         if self.window_material_applied == wanted {
             return;
         }
-        self.backdrop_active = crate::backdrop::apply(window, wanted);
+        self.backdrop_active = crate::backdrop::apply(window, wanted.0, wanted.1);
         self.window_material_applied = wanted;
     }
 }

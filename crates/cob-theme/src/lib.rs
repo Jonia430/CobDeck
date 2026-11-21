@@ -13,9 +13,9 @@ use cob_term::{Palette as TerminalPalette, Rgb};
 
 mod doc;
 pub use doc::{
-    LoadedThemes, MOTION_MAX_MS, Material, MotionEasing, MotionSpec, SCHEMA, SyntaxColors,
-    SyntaxToken, ThemeData, ThemeError, ThemeId, ThemeWarning, UiMetrics, ensure_examples,
-    example_theme, example_themes, load_dir, restore_examples,
+    DEFAULT_THEME, LoadedThemes, MOTION_MAX_MS, Material, MotionEasing, MotionSpec, SCHEMA,
+    SyntaxColors, SyntaxToken, ThemeData, ThemeError, ThemeId, ThemeWarning, UiMetrics,
+    ensure_examples, example_theme, example_themes, load_dir, restore_examples,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
