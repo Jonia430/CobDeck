@@ -1449,7 +1449,7 @@ impl TerminalView {
         // The caret no longer sits at the end of the mirror's line.
         self.input.forget();
         self.completion = None;
-        self.session.write(bytes);
+        self.session.write_pointer(bytes);
         true
     }
 
@@ -1545,7 +1545,7 @@ impl TerminalView {
                     translate_modifiers(event.modifiers),
                     modes,
                 ) {
-                    self.session.write(bytes);
+                    self.session.write_pointer(bytes);
                 }
             }
             self.selecting = false;
@@ -1605,7 +1605,7 @@ impl TerminalView {
                         translate_modifiers(event.modifiers),
                         modes,
                     ) {
-                        self.session.write(bytes);
+                        self.session.write_pointer(bytes);
                     }
                 }
             }
@@ -1658,7 +1658,7 @@ impl TerminalView {
                         translate_modifiers(event.modifiers),
                         modes,
                     ) {
-                        self.session.write(bytes);
+                        self.session.write_pointer(bytes);
                     }
                 }
             }
@@ -1804,7 +1804,7 @@ impl TerminalView {
                     translate_modifiers(event.modifiers),
                     modes,
                 ) {
-                    self.session.write(bytes);
+                    self.session.write_pointer(bytes);
                 }
             }
             cx.stop_propagation();
@@ -1878,7 +1878,7 @@ impl TerminalView {
                     translate_modifiers(event.modifiers),
                     modes,
                 ) {
-                    self.session.write(bytes);
+                    self.session.write_pointer(bytes);
                 }
             }
         }
@@ -1907,7 +1907,7 @@ impl TerminalView {
                         modes,
                     )
                 {
-                    self.session.write(bytes);
+                    self.session.write_pointer(bytes);
                 }
             }
             WheelAction::AlternateScroll { up, lines } => {
@@ -1921,7 +1921,7 @@ impl TerminalView {
                     for _ in 0..lines {
                         bytes.extend_from_slice(&sequence);
                     }
-                    self.session.write(bytes);
+                    self.session.write_pointer(bytes);
                 }
             }
             WheelAction::Scrollback(lines) => self.session.scroll(lines),

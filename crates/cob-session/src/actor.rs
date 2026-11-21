@@ -246,6 +246,14 @@ impl SessionHandle {
         let _ = self.cmd.send(Command::Write(bytes.into()));
     }
 
+    /// Forward a pointer report to the running program without treating it as
+    /// typed input. Moving the mouse or scrolling a TUI must not make an idle
+    /// agent look like it started a turn; the screen detector remains the
+    /// authority for whether that interaction made the agent work.
+    pub fn write_pointer(&self, bytes: impl Into<Vec<u8>>) {
+        let _ = self.cmd.send(Command::WritePointer(bytes.into()));
+    }
+
     pub fn paste(&self, text: impl Into<String>) {
         let _ = self.cmd.send(Command::Paste(text.into()));
     }
@@ -408,6 +416,9 @@ impl Drop for SessionHandle {
 
 enum Command {
     Write(Vec<u8>),
+    /// Pointer reports are byte-for-byte user input to the program, but they
+    /// do not start an agent turn on their own.
+    WritePointer(Vec<u8>),
     /// Typed text, encoded by the actor for the current terminal modes
     /// (Win32 input mode changes how non-ASCII characters must be sent).
     WriteText(String),
@@ -1163,6 +1174,10 @@ impl Actor {
             Command::Write(bytes) => {
                 let change = self.tracker.input(self.now_ms());
                 self.sync_meta(change, false);
+                self.write_pty(&bytes);
+                true
+            }
+            Command::WritePointer(bytes) => {
                 self.write_pty(&bytes);
                 true
             }
@@ -2179,6 +2194,50 @@ mod tests {
             wait_for_status(&handle, SessionStatus::Idle, Duration::from_secs(2)),
             "idle prompt was not detected"
         );
+    }
+
+    #[test]
+    fn pointer_reports_do_not_restart_an_idle_agent_turn() {
+        let (handle, mut peer) =
+            spawn_stream(60, 10, 500, "pointer-idle".to_string()).expect("spawn stream");
+        handle.set_agent(Some(AgentRef::new(
+            "claude",
+            "Claude Code",
+            "claude",
+            "#d97757",
+        )));
+        peer.output("\x1b[2J\x1b[H──────────\r\n❯ \r\n──────────".as_bytes());
+        assert!(
+            wait_for_status(&handle, SessionStatus::Idle, Duration::from_secs(2)),
+            "idle prompt was not detected"
+        );
+        let idle_since = handle.meta().status_since_ms;
+
+        let report = b"\x1b[<35;5;3M";
+        handle.write_pointer(report);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match peer.commands.try_recv() {
+                Ok(StreamCommand::Write(bytes)) => {
+                    assert_eq!(bytes, report);
+                    break;
+                }
+                Ok(other) => panic!("unexpected stream command: {other:?}"),
+                Err(_) => assert!(
+                    Instant::now() < deadline,
+                    "pointer report never reached the transport"
+                ),
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // The actor must not pass briefly through Working on the way back to
+        // the same idle screen, because that metadata edge starts the 900 ms
+        // indicator animation in every session and tab row.
+        thread::sleep(Duration::from_millis(30));
+        let meta = handle.meta();
+        assert_eq!(meta.status, SessionStatus::Idle);
+        assert_eq!(meta.status_since_ms, idle_since);
     }
 
     #[test]
