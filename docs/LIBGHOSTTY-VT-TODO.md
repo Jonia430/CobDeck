@@ -63,6 +63,8 @@
 - [x] Kitty graphics 策略：定为“接受但空白”。实测 `storage limit=0` 时库完全静默（客户端只能等超时），小 limit 会回 `ENOMEM`（误导），都更糟；保留默认 10 MB 并回 `OK`，用 `kitty_graphics_answer_ok_without_rendering` 钉住。
 - [ ] 同步输出 hold 期间的 agent 轮询已加门控（`!terminal.synchronized()`），需在真实 SSH/Claude Code 下复核徽章不闪。
 - [ ] 内存使用查询（`DATA_MEMORY_USAGE` 需要 sized struct）若要做诊断面板再补。
+- [ ] 字素簇的鼠标/光标映射：2027 开启后一个 cell 可含多个码点，`char_index`/`row_content_end` 仍按字符计数；宽字符原有处理未变，但 emoji 密集行上的点击定位、输入行镜像需实机复核。
+- [ ] 搜索的混合大小写非 ASCII 词（`éCOLE`）：lower/upper/title 变体覆盖不到，需要上游 Unicode 折叠能力；已写入 LIMITATIONS。
 
 ## C. S3 清理（明确暂缓：能不删就不删）
 
@@ -76,7 +78,7 @@
 - [ ] 亚行平滑滚动（RenderState overscan + 滚轮动画）。
 - [ ] Kitty graphics 渲染（解码、缓存、裁剪、滚动同步；ConPTY APC 先验证）。
 - [ ] selection 迁移到内核 selection（应用层选区已可用，非必须）。
-- [ ] 搜索增量（feed/tick）与大小写折叠封装。
+- [ ] 搜索增量：search 仍在 actor 命令处理里同步跑完（20k 行约 17–61 ms，会短暂占住 actor）；改成 `ghostty_search_tick` 分片推进。大小写变体折叠已完成。
 - [ ] 字素 UI（与 B 的字素扩展合并）。
 
 ## E. 已完成（供对照）

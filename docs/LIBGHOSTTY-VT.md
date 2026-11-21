@@ -372,9 +372,10 @@ ghostty_render_state_update(state, terminal)
 验收（本机）：
 
 ```powershell
-cargo test -p cob-term --features vt-ghostty     # 46 passed（后端契约 + Kitty 编码）
+cargo test -p cob-term --features vt-ghostty     # 51 passed（后端契约 + Kitty 编码 + 字素/搜索/身份）
 cargo test -p cob-term                            # 48 passed（alacritty 不变）
 cargo test -p cob-session --features vt-ghostty   # 56 passed（与默认后端相同）
+cargo test -p cobdeck --features vt-ghostty       # 290 passed
 cargo check -p cobdeck --all-targets --features vt-ghostty  # 成功
 ```
 
