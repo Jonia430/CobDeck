@@ -331,6 +331,8 @@ ghostty_render_state_update(state, terminal)
 
 ## 12. S0 实测结果与分支实现（2026-11-21）
 
+> 待验证项与未完成功能清单：见 [LIBGHOSTTY-VT-TODO.md](LIBGHOSTTY-VT-TODO.md)。
+
 分支 `feat/libghostty-vt`（worktree `.worktrees/libghostty-vt`）完成 S0 探针并落地了 feature 级后端；`master` 未改动。环境：Windows 11、Rust 1.99.1 GNU、`rust-lld`、官方 `libghostty-vt 1.0.1 x86_64-windows-gnu` 静态包。
 
 ### 12.1 S0 数字
