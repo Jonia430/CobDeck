@@ -933,7 +933,7 @@ impl CobDeckApp {
         let Some(file) = self.active_file() else {
             return;
         };
-        if file.binary || file.read_only {
+        if file.binary {
             return;
         }
         // Clicking a Quick Diff marker in the gutter opens the file's diff.
@@ -985,7 +985,7 @@ impl CobDeckApp {
         let Some(file) = self.active_file() else {
             return;
         };
-        if file.binary || file.read_only {
+        if file.binary {
             return;
         }
         let (bounds, offset, content_height) = {
@@ -1289,7 +1289,7 @@ impl CobDeckApp {
 
     fn editor_select_all(&mut self, cx: &mut Context<Self>) {
         if let Some(file) = self.active_file_mut() {
-            if file.binary || file.read_only {
+            if file.binary {
                 return;
             }
             file.selection_anchor = Some(0);

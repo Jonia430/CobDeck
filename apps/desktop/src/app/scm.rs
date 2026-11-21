@@ -1380,8 +1380,9 @@ impl CobDeckApp {
                     )
                     .child(
                         div()
-                            .w(px(54.0))
+                            .w(px(64.0))
                             .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_xs()
                             .text_color(rgba(self.theme.accent))
                             .child(hash),
