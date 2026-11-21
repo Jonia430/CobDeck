@@ -4027,7 +4027,7 @@ impl Render for CobDeckApp {
             .is_some()
             .then(|| self.custom_agent_modal(cx));
         let hunk_modal = self.hunks.is_some().then(|| self.hunk_modal(cx));
-        let settings_modal = self.show_settings.then(|| self.settings_modal(cx));
+        let settings_modal = self.show_settings.then(|| self.settings_modal(window, cx));
         let reset_settings_modal = self
             .pending_settings_reset
             .is_some()

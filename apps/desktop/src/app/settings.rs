@@ -785,7 +785,10 @@ impl CobDeckApp {
         .into_any_element()
     }
 
-    pub(super) fn settings_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn settings_modal(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let (window_width, window_height) = logical_window_size(window);
+        let modal_width = (window_width * 0.86).clamp(640.0, 880.0);
+        let modal_height = (window_height * 0.84).clamp(420.0, 620.0);
         let active = self.settings_tab;
         let nav_item = |id: &'static str, label: &'static str, value: SettingsTab| {
             let selected = active == value;
@@ -833,9 +836,8 @@ impl CobDeckApp {
         let modal = kit::centered(kit::backdrop(&self.theme, true, self.enter_animation())).child(
             kit::fade_body(
                 div()
-                    .w(px(880.0))
-                    .h(px(620.0))
-                    .max_h(px(620.0))
+                    .w(px(modal_width))
+                    .h(px(modal_height))
                     .overflow_hidden()
                     .rounded(px(self.theme.metrics().radius_md))
                     .bg(rgba(self.theme.panel))
@@ -2547,10 +2549,7 @@ fn settings_section(
 }
 
 /// A quiet heading between groups in the settings navigation rail.
-fn settings_nav_group(
-    theme: &theme::ThemeSnapshot,
-    title: impl Into<SharedString>,
-) -> AnyElement {
+fn settings_nav_group(theme: &theme::ThemeSnapshot, title: impl Into<SharedString>) -> AnyElement {
     let title: SharedString = title.into();
     div()
         .px_2()
