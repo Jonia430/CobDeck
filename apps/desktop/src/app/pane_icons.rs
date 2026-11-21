@@ -282,6 +282,81 @@ pub(super) const EDIT_PENCIL_ICON: &[SvgPathCommand] = &[
     SvgPathCommand::Close,
 ];
 
+/// FILES tree glyphs. These use the same filled-path renderer as the pane
+/// headers so they inherit the active theme and stay sharp at small sizes.
+pub(super) const FILES_CHEVRON_RIGHT_ICON: &[SvgPathCommand] = &[
+    SvgPathCommand::Move(0.30, 0.18),
+    SvgPathCommand::Line(0.72, 0.50),
+    SvgPathCommand::Line(0.30, 0.82),
+    SvgPathCommand::Close,
+];
+
+pub(super) const FILES_CHEVRON_DOWN_ICON: &[SvgPathCommand] = &[
+    SvgPathCommand::Move(0.18, 0.32),
+    SvgPathCommand::Line(0.82, 0.32),
+    SvgPathCommand::Line(0.50, 0.72),
+    SvgPathCommand::Close,
+];
+
+pub(super) const FILES_FOLDER_CLOSED_ICON: &[SvgPathCommand] = &[
+    SvgPathCommand::Move(0.10, 0.20),
+    SvgPathCommand::Quad(0.10, 0.12, 0.19, 0.12),
+    SvgPathCommand::Line(0.38, 0.12),
+    SvgPathCommand::Quad(0.43, 0.12, 0.47, 0.16),
+    SvgPathCommand::Line(0.58, 0.28),
+    SvgPathCommand::Line(0.84, 0.28),
+    SvgPathCommand::Quad(0.90, 0.28, 0.90, 0.36),
+    SvgPathCommand::Line(0.90, 0.82),
+    SvgPathCommand::Quad(0.90, 0.90, 0.82, 0.90),
+    SvgPathCommand::Line(0.18, 0.90),
+    SvgPathCommand::Quad(0.10, 0.90, 0.10, 0.82),
+    SvgPathCommand::Close,
+];
+
+pub(super) const FILES_FOLDER_OPEN_ICON: &[SvgPathCommand] = &[
+    SvgPathCommand::Move(0.10, 0.22),
+    SvgPathCommand::Quad(0.10, 0.14, 0.18, 0.14),
+    SvgPathCommand::Line(0.38, 0.14),
+    SvgPathCommand::Quad(0.43, 0.14, 0.47, 0.18),
+    SvgPathCommand::Line(0.57, 0.30),
+    SvgPathCommand::Line(0.84, 0.30),
+    SvgPathCommand::Quad(0.89, 0.30, 0.88, 0.36),
+    SvgPathCommand::Line(0.84, 0.50),
+    SvgPathCommand::Line(0.16, 0.50),
+    SvgPathCommand::Quad(0.10, 0.50, 0.10, 0.44),
+    SvgPathCommand::Close,
+    SvgPathCommand::Move(0.10, 0.47),
+    SvgPathCommand::Line(0.90, 0.47),
+    SvgPathCommand::Line(0.84, 0.84),
+    SvgPathCommand::Quad(0.83, 0.90, 0.76, 0.90),
+    SvgPathCommand::Line(0.20, 0.90),
+    SvgPathCommand::Quad(0.14, 0.90, 0.12, 0.84),
+    SvgPathCommand::Close,
+];
+
+/// A document outline with a folded top-right corner. The inner contour is
+/// wound in the opposite direction so the fill renderer cuts out the page.
+pub(super) const FILES_DOCUMENT_ICON: &[SvgPathCommand] = &[
+    SvgPathCommand::Move(0.24, 0.08),
+    SvgPathCommand::Line(0.61, 0.08),
+    SvgPathCommand::Line(0.82, 0.29),
+    SvgPathCommand::Line(0.82, 0.85),
+    SvgPathCommand::Quad(0.82, 0.92, 0.75, 0.92),
+    SvgPathCommand::Line(0.25, 0.92),
+    SvgPathCommand::Quad(0.18, 0.92, 0.18, 0.85),
+    SvgPathCommand::Line(0.18, 0.15),
+    SvgPathCommand::Quad(0.18, 0.08, 0.25, 0.08),
+    SvgPathCommand::Close,
+    SvgPathCommand::Move(0.27, 0.16),
+    SvgPathCommand::Line(0.27, 0.82),
+    SvgPathCommand::Quad(0.27, 0.86, 0.31, 0.86),
+    SvgPathCommand::Line(0.69, 0.86),
+    SvgPathCommand::Quad(0.74, 0.86, 0.74, 0.82),
+    SvgPathCommand::Line(0.74, 0.32),
+    SvgPathCommand::Line(0.58, 0.16),
+    SvgPathCommand::Close,
+];
+
 pub(super) const WORKSPACE_ICON: &[&[(f32, f32)]] = &[&[
     (0.8499, 0.4167),
     (0.8576, 0.4187),

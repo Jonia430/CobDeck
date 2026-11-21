@@ -3,6 +3,10 @@
 //! Child module of `app`. Methods were moved out of `app.rs` mechanically and
 //! still take `CobDeckApp`; they share the state defined in the parent module.
 
+use super::pane_icons::{
+    FILES_CHEVRON_DOWN_ICON, FILES_CHEVRON_RIGHT_ICON, FILES_DOCUMENT_ICON,
+    FILES_FOLDER_CLOSED_ICON, FILES_FOLDER_OPEN_ICON, svg_path_icon,
+};
 use super::*;
 
 use crate::fs_service::{FsReply, MovePolicy, PasteRequest, PasteUndo};
@@ -103,6 +107,19 @@ enum ExternalOutcome {
     Changed(FileContent),
 }
 
+/// Visual grouping for the document icon in FILES. The icon shape stays the
+/// same; its theme colour makes common file families easier to scan without
+/// pulling in a per-language icon pack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileIconKind {
+    Code,
+    Document,
+    Config,
+    Image,
+    Archive,
+    Other,
+}
+
 /// The blocking half of an external-change check, run off the UI thread.
 fn check_external_file(fs: &LocalFs, path: &str, snapshot_etag: &str) -> ExternalOutcome {
     match fs.stat(path) {
@@ -116,7 +133,88 @@ fn check_external_file(fs: &LocalFs, path: &str, snapshot_etag: &str) -> Externa
     }
 }
 
+fn file_icon_kind(name: &str) -> FileIconKind {
+    if [
+        "Dockerfile",
+        "Makefile",
+        "CMakeLists.txt",
+        ".gitignore",
+        ".editorconfig",
+        ".env",
+    ]
+    .iter()
+    .any(|known| name.eq_ignore_ascii_case(known))
+    {
+        return FileIconKind::Config;
+    }
+    if ["README", "LICENSE", "CHANGELOG"]
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+    {
+        return FileIconKind::Document;
+    }
+
+    let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
+    if [
+        "rs", "go", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "c", "h", "cc", "cpp", "cxx",
+        "hpp", "java", "kt", "kts", "swift", "rb", "php", "cs", "fs", "fsx", "lua", "sh", "bash",
+        "zsh", "fish", "ps1", "vue", "svelte", "html", "htm", "css", "scss", "sass", "less", "sql",
+        "zig", "nim", "dart", "ex", "exs", "erl", "hrl", "clj", "cljs", "hs", "ml", "mli", "sol",
+        "asm", "s", "glsl", "wgsl",
+    ]
+    .iter()
+    .any(|known| extension.eq_ignore_ascii_case(known))
+    {
+        return FileIconKind::Code;
+    }
+    if ["md", "mdx", "txt", "rst", "adoc", "org"]
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
+    {
+        return FileIconKind::Document;
+    }
+    if [
+        "json", "jsonc", "json5", "toml", "yaml", "yml", "ini", "conf", "cfg", "xml", "csv", "tsv",
+        "lock", "plist", "env",
+    ]
+    .iter()
+    .any(|known| extension.eq_ignore_ascii_case(known))
+    {
+        return FileIconKind::Config;
+    }
+    if [
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "tif", "tiff", "avif", "heic",
+    ]
+    .iter()
+    .any(|known| extension.eq_ignore_ascii_case(known))
+    {
+        return FileIconKind::Image;
+    }
+    if ["zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "zst"]
+        .iter()
+        .any(|known| extension.eq_ignore_ascii_case(known))
+    {
+        return FileIconKind::Archive;
+    }
+    FileIconKind::Other
+}
+
 impl CobDeckApp {
+    fn folder_icon_color(&self) -> u32 {
+        theme::mix(self.theme.accent, self.theme.muted, 0.28)
+    }
+
+    fn file_icon_color(&self, name: &str) -> u32 {
+        match file_icon_kind(name) {
+            FileIconKind::Code => self.theme.syntax().function,
+            FileIconKind::Document => self.theme.success_text,
+            FileIconKind::Config => self.theme.warn,
+            FileIconKind::Image => self.theme.info,
+            FileIconKind::Archive => self.theme.danger,
+            FileIconKind::Other => self.theme.muted,
+        }
+    }
+
     pub(super) fn apply_explorer_settings(&mut self) {
         let sort = self.explorer_sort();
         let show_hidden = self.settings.explorer.show_hidden;
@@ -2288,7 +2386,12 @@ impl CobDeckApp {
             return div().h(px(LIST_ROW_HEIGHT)).into_any_element();
         };
         let depth = inline_parent_depth(parent);
-        let icon = if directory { "▸" } else { "·" };
+        let icon = if directory {
+            svg_path_icon(FILES_FOLDER_CLOSED_ICON, self.folder_icon_color(), 14.0)
+                .into_any_element()
+        } else {
+            svg_path_icon(FILES_DOCUMENT_ICON, self.theme.muted, 14.0).into_any_element()
+        };
         div()
             .id("inline-new-file")
             .w_full()
@@ -2300,9 +2403,11 @@ impl CobDeckApp {
             .gap_1()
             .child(
                 div()
-                    .w(px(12.0))
-                    .text_xs()
-                    .text_color(rgba(self.theme.muted))
+                    .w(px(14.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .child(icon),
             )
             .child(self.inline_edit_cell(edit.input.clone()))
@@ -2336,10 +2441,33 @@ impl CobDeckApp {
         let ordered_for_click = ordered;
         let name = name.to_string();
         let is_dir = kind.is_dir();
-        let icon = if is_dir || has_nested {
-            if expanded { "▾" } else { "▸" }
+        let disclosure_icon = if expanded {
+            FILES_CHEVRON_DOWN_ICON
         } else {
-            "·"
+            FILES_CHEVRON_RIGHT_ICON
+        };
+        let entry_icon = if is_dir {
+            svg_path_icon(
+                if expanded {
+                    FILES_FOLDER_OPEN_ICON
+                } else {
+                    FILES_FOLDER_CLOSED_ICON
+                },
+                self.folder_icon_color(),
+                14.0,
+            )
+            .into_any_element()
+        } else {
+            svg_path_icon(
+                FILES_DOCUMENT_ICON,
+                if kind == ExplorerKind::Symlink {
+                    self.theme.info
+                } else {
+                    self.file_icon_color(&name)
+                },
+                14.0,
+            )
+            .into_any_element()
         };
         let editing_input = editing
             .then(|| {
@@ -2508,16 +2636,11 @@ impl CobDeckApp {
                 cx.notify();
             }))
             .child({
-                let icon_color = if is_dir || has_nested {
-                    self.theme.muted
-                } else {
-                    self.theme.dim
-                };
                 if has_nested && !is_dir {
                     kit::disclosure(div(), &self.theme)
                         .id(SharedString::from(format!("{child_id_prefix}-nested")))
-                        .text_color(rgba(icon_color))
-                        .child(icon)
+                        .text_color(rgba(self.theme.muted))
+                        .child(svg_path_icon(disclosure_icon, self.theme.muted, 10.0))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             cx.stop_propagation();
                             this.toggle_nested_row(&nested_path, remote);
@@ -2527,12 +2650,22 @@ impl CobDeckApp {
                 } else {
                     div()
                         .w(px(12.0))
-                        .text_xs()
-                        .text_color(rgba(icon_color))
-                        .child(icon)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(svg_path_icon(disclosure_icon, self.theme.faint, 10.0))
                         .into_any_element()
                 }
             })
+            .child(
+                div()
+                    .w(px(14.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(entry_icon),
+            )
             .when_some(badge_element, |this, badge| this.child(badge))
             .when(has_error, |this| {
                 this.child(
@@ -3093,6 +3226,16 @@ mod tests {
 
     fn watch_batch(root: &Path, entries: &[PathBuf]) -> WatchBatch {
         prepare_watch_batch(root, entries.to_vec())
+    }
+
+    #[test]
+    fn file_icons_group_common_file_families() {
+        assert_eq!(file_icon_kind("main.rs"), FileIconKind::Code);
+        assert_eq!(file_icon_kind("README"), FileIconKind::Document);
+        assert_eq!(file_icon_kind("settings.toml"), FileIconKind::Config);
+        assert_eq!(file_icon_kind("screenshot.PNG"), FileIconKind::Image);
+        assert_eq!(file_icon_kind("release.tar.gz"), FileIconKind::Archive);
+        assert_eq!(file_icon_kind("blob.bin"), FileIconKind::Other);
     }
 
     #[test]
