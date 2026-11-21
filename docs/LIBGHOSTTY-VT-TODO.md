@@ -71,7 +71,7 @@
 - [ ] vendor `alacritty_terminal`、`[patch.crates-io]`、双后端：**Windows/Linux/macOS 三平台 Ghostty 全绿后再议**。
 - [ ] Linux（Zig 0.17 或发行版包）/ macOS（XCFramework）构建与分发。
 - [ ] 删除后同步更新 `docs/LIMITATIONS.md`（第 15/17/18 行）、`docs/RESIZE.md`、`docs/BUILD.md`、`CLAUDE.md`。
-- [ ] `scripts/test.ps1` 增加双后端矩阵或收口为单后端。
+- [~] `scripts/test.ps1` 已有 `-Ghostty` 开关（一次跑一个后端）；是否合并成一条命令跑两遍矩阵，等收口时再定。
 
 ## D. S4 可选（独立排期，不与启用捆绑）
 
@@ -79,7 +79,7 @@
 - [ ] Kitty graphics 渲染（解码、缓存、裁剪、滚动同步；ConPTY APC 先验证）。
 - [ ] selection 迁移到内核 selection（应用层选区已可用，非必须）。
 - [ ] 搜索增量：search 仍在 actor 命令处理里同步跑完（20k 行约 17–61 ms，会短暂占住 actor）；改成 `ghostty_search_tick` 分片推进。大小写变体折叠已完成。
-- [ ] 字素 UI（与 B 的字素扩展合并）。
+- [x] 字素 UI：随 B 的字素扩展一起完成——`push_text_into` 按整簇绘制，宽字符 spacer 与选区不变。
 
 ## E. 已完成（供对照）
 
