@@ -135,9 +135,12 @@ pub struct Modes {
     pub alternate_screen: bool,
     pub show_cursor: bool,
     pub focus_events: bool,
-    /// Kitty keyboard protocol flags (DECSET 2026-independent `CSI > flags u`).
-    /// Zero means the application did not enable the protocol. Stage 2 moves
-    /// key encoding to the kernel encoder and consumes these flags.
+    /// Kitty keyboard protocol flags, pushed by the program with
+    /// `CSI > flags u`. Zero keeps `encode_key` on its byte-for-byte xterm
+    /// path; a non-zero value hands key encoding to the Ghostty key encoder
+    /// (`ghostty::keys`, `vt-ghostty` only), which is what disambiguates
+    /// Ctrl+I from Tab and Shift+Enter from Enter. The alacritty backend never
+    /// reports non-zero.
     pub kitty_keyboard: u8,
     /// DECSET 9001: the program asked for Win32 input mode records. When set,
     /// non-ASCII text has to be encoded as `CSI Vk;Sc;Uc;Kd;Cs;Rc _` records;

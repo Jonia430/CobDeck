@@ -4,5 +4,6 @@
 //! contract as the alacritty backend. Only this module may contain `unsafe`
 //! FFI plumbing; the rest of the crate stays pure.
 
+pub mod keys;
 pub mod sys;
 pub mod terminal;

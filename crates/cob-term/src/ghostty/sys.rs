@@ -23,6 +23,10 @@ pub type GhosttyRenderStateRowIterator = *mut c_void;
 pub type GhosttyRenderStateRowCells = *mut c_void;
 /// Opaque search handle.
 pub type GhosttySearch = *mut c_void;
+/// Opaque key encoder handle.
+pub type GhosttyKeyEncoder = *mut c_void;
+/// Opaque key event handle.
+pub type GhosttyKeyEvent = *mut c_void;
 /// Packed cell value.
 pub type GhosttyCell = u64;
 
@@ -75,6 +79,15 @@ pub const STYLE_UNDERLINE_MASK: u16 = 0x7 << STYLE_UNDERLINE_SHIFT;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StringRef {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+/// Borrowed UTF-8 string passed by value (`GhosttyString` in the C headers).
+/// The library never copies it, so the bytes must live across the call.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GhosttyString {
     pub ptr: *const u8,
     pub len: usize,
 }
@@ -265,6 +278,72 @@ pub mod search {
     pub const SCROLL_NONE: i32 = 1;
 }
 
+/// Key encoder options (`GhosttyKeyEncoderOption`).
+pub mod key_opt {
+    pub const CURSOR_KEY_APPLICATION: i32 = 1;
+    pub const KEYPAD_KEY_APPLICATION: i32 = 2;
+    pub const IGNORE_KEYPAD_WITH_NUMLOCK: i32 = 3;
+    pub const ALT_ESC_PREFIX: i32 = 4;
+    pub const MODIFY_OTHER_KEYS_STATE_2: i32 = 5;
+    pub const KITTY_FLAGS: i32 = 6;
+    pub const MACOS_OPTION_AS_ALT: i32 = 7;
+    pub const BACKARROW_KEY_MODE: i32 = 8;
+}
+
+/// Kitty keyboard protocol flags (`GhosttyKittyKeyFlags`).
+pub mod kitty {
+    pub const DISAMBIGUATE: u8 = 1 << 0;
+    pub const REPORT_EVENTS: u8 = 1 << 1;
+    pub const REPORT_ALTERNATES: u8 = 1 << 2;
+    pub const REPORT_ALL: u8 = 1 << 3;
+    pub const REPORT_ASSOCIATED: u8 = 1 << 4;
+}
+
+/// Key action, modifier bits and physical key codes (`GhosttyKeyAction`,
+/// `GhosttyMods`, `GhosttyKey`).
+pub mod key {
+    pub const ACTION_RELEASE: i32 = 0;
+    pub const ACTION_PRESS: i32 = 1;
+    pub const ACTION_REPEAT: i32 = 2;
+
+    pub const MODS_SHIFT: u16 = 1 << 0;
+    pub const MODS_CTRL: u16 = 1 << 1;
+    pub const MODS_ALT: u16 = 1 << 2;
+    pub const MODS_SUPER: u16 = 1 << 3;
+
+    pub const UNIDENTIFIED: i32 = 0;
+    pub const BACKQUOTE: i32 = 1;
+    pub const BACKSLASH: i32 = 2;
+    pub const BRACKET_LEFT: i32 = 3;
+    pub const BRACKET_RIGHT: i32 = 4;
+    pub const COMMA: i32 = 5;
+    pub const DIGIT_0: i32 = 6;
+    pub const EQUAL: i32 = 16;
+    pub const A: i32 = 20;
+    pub const Z: i32 = 45;
+    pub const MINUS: i32 = 46;
+    pub const PERIOD: i32 = 47;
+    pub const QUOTE: i32 = 48;
+    pub const SEMICOLON: i32 = 49;
+    pub const SLASH: i32 = 50;
+    pub const BACKSPACE: i32 = 53;
+    pub const ENTER: i32 = 58;
+    pub const SPACE: i32 = 63;
+    pub const TAB: i32 = 64;
+    pub const DELETE: i32 = 68;
+    pub const END: i32 = 69;
+    pub const HOME: i32 = 71;
+    pub const INSERT: i32 = 72;
+    pub const PAGE_DOWN: i32 = 73;
+    pub const PAGE_UP: i32 = 74;
+    pub const ARROW_DOWN: i32 = 75;
+    pub const ARROW_LEFT: i32 = 76;
+    pub const ARROW_RIGHT: i32 = 77;
+    pub const ARROW_UP: i32 = 78;
+    pub const ESCAPE: i32 = 120;
+    pub const F1: i32 = 121;
+}
+
 /// Cursor shape values reported by the render state.
 pub const CURSOR_STYLE_BAR: i32 = 0;
 pub const CURSOR_STYLE_BLOCK: i32 = 1;
@@ -371,6 +450,30 @@ unsafe extern "C" {
     pub fn ghostty_search_get(search: GhosttySearch, data: i32, out: *mut c_void) -> i32;
     pub fn ghostty_search_run(search: GhosttySearch) -> i32;
     pub fn ghostty_search_tick(search: GhosttySearch, out_status: *mut i32) -> i32;
+
+    pub fn ghostty_key_encoder_new(allocator: *const c_void, out: *mut GhosttyKeyEncoder) -> i32;
+    pub fn ghostty_key_encoder_free(encoder: GhosttyKeyEncoder);
+    pub fn ghostty_key_encoder_set(
+        encoder: GhosttyKeyEncoder,
+        option: i32,
+        value: *const c_void,
+    ) -> i32;
+    pub fn ghostty_key_encoder_encode(
+        encoder: GhosttyKeyEncoder,
+        event: GhosttyKeyEvent,
+        buf: *mut u8,
+        buf_len: usize,
+        out_written: *mut usize,
+    ) -> i32;
+
+    pub fn ghostty_key_event_new(allocator: *const c_void, out: *mut GhosttyKeyEvent) -> i32;
+    pub fn ghostty_key_event_free(event: GhosttyKeyEvent);
+    pub fn ghostty_key_event_set_action(event: GhosttyKeyEvent, action: i32) -> i32;
+    pub fn ghostty_key_event_set_key(event: GhosttyKeyEvent, key: i32) -> i32;
+    pub fn ghostty_key_event_set_mods(event: GhosttyKeyEvent, mods: u16) -> i32;
+    pub fn ghostty_key_event_set_utf8(event: GhosttyKeyEvent, utf8: GhosttyString) -> i32;
+    pub fn ghostty_key_event_set_unshifted_codepoint(event: GhosttyKeyEvent, codepoint: u32)
+    -> i32;
 }
 
 /// Pin the layout of every fixed-size struct the backend reads or writes.
@@ -387,6 +490,7 @@ pub fn assert_layouts() {
         assert!(size_of::<Style>() == 16);
         assert!(offset_of!(Style, flags) == 12);
         assert!(size_of::<StringRef>() == 16);
+        assert!(size_of::<GhosttyString>() == 16);
         assert!(size_of::<Buffer>() == 24);
         assert!(size_of::<GridRef>() == 16);
         assert!(size_of::<Selection>() == 40);

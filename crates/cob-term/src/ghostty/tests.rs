@@ -137,6 +137,39 @@ fn win32_input_mode_is_tracked() {
     assert!(!term.frame().modes.win32_input);
 }
 
+/// The frame's Kitty flags are the input encoder's switch: while they are
+/// zero `encode_key` keeps the xterm bytes, and the first non-zero push hands
+/// key encoding to the kernel encoder.
+#[test]
+fn kitty_keyboard_flags_reach_the_frame_and_switch_encoding() {
+    use crate::{Key, Modifiers, encode_key};
+
+    let mut term = Terminal::new(20, 5, 100);
+    assert_eq!(term.frame().modes.kitty_keyboard, 0, "off by default");
+    assert_eq!(
+        encode_key(Key::Char('i'), Modifiers::ctrl(), term.frame().modes).unwrap(),
+        [0x09]
+    );
+
+    term.feed(b"\x1b[>1u");
+    let modes = term.frame().modes;
+    assert_eq!(
+        modes.kitty_keyboard, 1,
+        "CSI > 1 u enables kitty disambiguation"
+    );
+    assert_eq!(
+        encode_key(Key::Char('i'), Modifiers::ctrl(), modes).unwrap(),
+        b"\x1b[105;5u"
+    );
+
+    term.feed(b"\x1b[<u");
+    assert_eq!(term.frame().modes.kitty_keyboard, 0);
+    assert_eq!(
+        encode_key(Key::Char('i'), Modifiers::ctrl(), term.frame().modes).unwrap(),
+        [0x09]
+    );
+}
+
 #[test]
 fn terminal_reports_cursor_position() {
     let mut term = Terminal::new(20, 5, 100);

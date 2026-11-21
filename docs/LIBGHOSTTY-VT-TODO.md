@@ -9,13 +9,18 @@
 
 ### A1. S2 输入迁移（最大的用户可见缺口）
 
-- [ ] `encode_key` 换成 Ghostty key encoder；`Modes.kitty_keyboard` 真正被消费。
-- [ ] 保持 `alt_esc_prefix = true`（探针里库默认是 false，`Alt+1` 只发 `1`，会让人以为 Alt 绑定坏了）。
-- [ ] 保留 `win32_input`（DECSET 9001）记录编码路径与 **lone ESC** 处理（中英文弯引号的历史 bug）。
-- [ ] 优先级固定：`win32_input` 开 → 记录编码；否则 → Kitty/xterm 编码；不得混发。
-- [ ] 回归矩阵：死键、AltGr、IME 提交、`Shift+Enter`、`Ctrl+Enter`、左右修饰键、`Esc`/`Ctrl+[`、中文弯引号、鼠标与粘贴（保持现有编码）。
-- [ ] 每次 `set_from_terminal` 后重设 `OPT_MACOS_OPTION_AS_ALT`（Windows 上保持关闭）。
-- [ ] 现有设置页快捷键与两段式前缀不受影响（应用层 `capture_key` 先于终端），需补一条回归说明。
+第一批已完成（2026-11-21）：program 打开 Kitty 协议后 `encode_key` 走库的 key encoder，其余程序字节不变。
+
+- [x] `Modes.kitty_keyboard` 真正被消费；flags 非零时 `encode_key` 交给 `ghostty/keys.rs`。
+- [x] 保持 `alt_esc_prefix = true`（库默认 false，`Alt+1` 只发 `1`）。
+- [x] 保留 `win32_input`（DECSET 9001）记录编码路径与 **lone ESC** 处理。
+- [x] 优先级固定：`win32_input` 开 → 记录编码；否则 Kitty 开 → 库 encoder；否则 → 原 xterm 编码；不混发。
+- [x] Windows 上 `OPT_MACOS_OPTION_AS_ALT` 固定关闭（encoder 创建时设置一次；没有用 `set_from_terminal`，所以不存在被重置的问题）。
+- [x] 单元测试覆盖：Ctrl+I/Tab、Shift+Enter、Esc/`Ctrl+[`、非拉丁字符、9001 优先、flags 经终端到帧。
+- [ ] 真实键盘回归矩阵：死键、AltGr、IME 提交、`Ctrl+Enter`、左右修饰键、中文弯引号、鼠标与粘贴。
+- [ ] 按键 release/repeat：目前只发 press，`REPORT_EVENTS` 程序收不到抬起事件；需要 UI 补事件或把编码路由进 actor。
+- [ ] DEC 66 / modifyOtherKeys 未进 `Modes`，encoder 这两项保持库默认。
+- [ ] 补一条说明/回归：设置页快捷键与两段式前缀仍由应用层 `capture_key` 先处理，终端不参与。
 
 ### A2. 收窄时的顶部折行（唯一已知行为回归）
 
@@ -76,7 +81,7 @@
 - [x] `Terminal` 在 actor 线程内构造；多线程并发压测通过。
 - [x] 每 pane 内存约为 alacritty 的 1/3；release exe +2.1 MiB。
 - [x] 本地真实窗口冒烟（含强制软件渲染策略）。
-- [x] `cargo test -p cob-term --features vt-ghostty` 40 passed；`cob-session` 55 passed / 1 known gap。
+- [x] `cargo test -p cob-term --features vt-ghostty` 46 passed；`cob-session` 54 passed / 2 known（顶部折行 + 本机权限）。
 
 ## F. 复现命令
 
@@ -86,8 +91,8 @@ cargo build -p cobdeck --features vt-ghostty
 cargo build -p cobdeck --release --features vt-ghostty
 
 # 测试
-cargo test -p cob-term --features vt-ghostty        # 40
-cargo test -p cob-session --features vt-ghostty     # 55 + 顶部折行已知失败
+cargo test -p cob-term --features vt-ghostty        # 46
+cargo test -p cob-session --features vt-ghostty     # 54 + 2 known（顶部折行、本机权限）
 cargo test --workspace --no-run                     # 两种 feature 都能编译
 
 # 软件渲染策略冒烟

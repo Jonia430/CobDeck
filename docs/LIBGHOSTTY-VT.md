@@ -362,16 +362,17 @@ ghostty_render_state_update(state, terminal)
 ### 12.2 分支实现
 
 - `vendor/libghostty-vt/`：1.0.1 头文件、静态库、导入库、LICENSE、`SHA256SUMS`、来源说明。
-- `crates/cob-term`：`build.rs` 链接静态库；`src/ghostty/{sys,terminal,tests}.rs`；feature `vt-ghostty`（默认关闭）。后端实现 `Terminal` 的全部既有方法（帧、滚动、搜索、dump、可见行、模式、palette、同步输出），`Modes` 新增 `kitty_keyboard: u8`，`Palette` 改为 `Copy`。**reflow/flood 两个回归测试（每个 token 恰好出现一次）已移植到 Ghostty 后端并通过**。
+- `crates/cob-term`：`build.rs` 链接静态库；`src/ghostty/{sys,terminal,keys,tests}.rs`；feature `vt-ghostty`（默认关闭）。后端实现 `Terminal` 的全部既有方法（帧、滚动、搜索、dump、可见行、模式、palette、同步输出），`Modes` 新增 `kitty_keyboard: u8`，`Palette` 改为 `Copy`。**reflow/flood 两个回归测试（每个 token 恰好出现一次）已移植到 Ghostty 后端并通过**。
+- **S2 输入（第一批）**：程序用 `CSI > flags u` 打开 Kitty 键盘协议后，`Modes.kitty_keyboard` 非零，`encode_key` 交给 `ghostty/keys.rs`（库的 key encoder，`ALT_ESC_PREFIX = true`、Windows 上 macOS option-as-alt 关闭、backarrow 关闭）。flags 为 0 时仍走原 xterm 编码，字节逐字节不变；DECSET 9001 的记录编码优先于 Kitty，两种协议不会混发。这项改动解决了 Ctrl+I/Tab、Shift+Enter/Enter、Esc/序列前缀无法区分的问题。
 - `crates/cob-session`：`Terminal` 改在 actor 线程闭包内构造（Ghostty 句柄 `!Send`，文档 §2.2 的要求）；Windows 本地会话传 `resize_pull_scrollback = false`。feature 直通 `vt-ghostty`。
 - `apps/desktop`：feature 直通；不启用时行为与 `master` 完全一致。
 
 验收（本机）：
 
 ```powershell
-cargo test -p cob-term --features vt-ghostty     # 40 passed（26 个后端契约 + 既有）
+cargo test -p cob-term --features vt-ghostty     # 46 passed（后端契约 + Kitty 编码）
 cargo test -p cob-term                            # 48 passed（alacritty 不变）
-cargo test -p cob-session --features vt-ghostty   # 55 passed, 1 failed（默认后端 56 passed）
+cargo test -p cob-session --features vt-ghostty   # 54 passed, 2 failed（见下；默认后端 55/1）
 cargo build -p cobdeck --features vt-ghostty      # 成功
 ```
 
@@ -384,7 +385,7 @@ cargo build -p cobdeck --features vt-ghostty      # 成功
 
 ### 12.3 未做（按原计划）
 
-- S2 输入编码仍走 `input.rs` 的 xterm/9001 记录编码；`Modes.kitty_keyboard` 只上报不使用。
+- S2 输入的剩余部分：只发按键 press，不发 release/repeat（要求 `REPORT_EVENTS` 的程序收不到抬起事件）；DEC 66（keypad application）和 modifyOtherKeys 不在 `Modes` 里，encoder 从 `Modes` 手动配置而不是 `set_from_terminal`，这两项保持库默认；真实键盘回归矩阵（死键、AltGr、IME、Shift+Enter、中文弯引号）待在实机补测。
 - S3 的 no-pull UX 文档、vendor 补丁删除、CSI 16 t 的 LIMITATIONS 更新。
 - S4：亚行平滑滚动、Kitty graphics 渲染、selection 迁移、增量搜索。
 
@@ -398,10 +399,13 @@ cargo build -p cobdeck --features vt-ghostty      # 成功
 | 搜索大小写 | 仅 ASCII 忽略大小写；匹配按 newest→oldest | 封装层折叠或写入 LIMITATIONS |
 | 跨折行命中 | `SearchMatch` 只能表达单行 | 跨行命中暂按“截到行尾”处理 |
 | 图片/sixel | 渲染未接，sixel 无接口 | 维持“不支持”应答 |
+| Kitty 按键释放 | 只发 press；开启 `REPORT_EVENTS` 的程序收不到 release/repeat，依赖抬起的交互（部分游戏、按住操作）不完整 | 在 UI 侧补释放事件，或把按键路由进 actor 后由内核编码 |
+| DEC 66 / modifyOtherKeys | 不在 `Modes`，encoder 这两项保持库默认 | 需要时把状态补进 `Modes` 再传给 encoder |
 
 ## 13. 修订记录（追加）
 
 - 2026-11-21：S0 实测完成；分支 `feat/libghostty-vt` 落地 feature 后端、actor 线程内构造、Windows ConPTY no-pull 接线与 24 个后端契约测试。数字与差距见 §12。
+- 2026-11-21：S2 输入第一批——Kitty 键盘协议交给库的 key encoder，xterm/9001 路径保持不变；新增 6 个测试（Ctrl+I/Tab、Shift+Enter、Esc、非拉丁字符、9001 优先、flags 经终端到帧）。
 
 ### 12.5 SSH 与多宿主评估（2026-11-21）
 
