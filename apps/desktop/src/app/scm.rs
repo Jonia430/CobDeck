@@ -1759,6 +1759,8 @@ impl CobDeckApp {
                         .child(
                             div()
                                 .flex_1()
+                                .text_xs()
+                                .text_color(rgba(self.theme.text_secondary))
                                 .child(format!("{} · {stash_count}", self.tr("STASHES", "储藏"))),
                         ),
                 )
