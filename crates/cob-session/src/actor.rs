@@ -1151,6 +1151,11 @@ impl Actor {
                     // time-based transitions are handled by `tick` below.
                     if self.last_screen.elapsed() >= screen_poll_for(self.frame_interval)
                         && self.tracker.tracks_screen()
+                        // A synchronized update repaints the grid in place; the
+                        // live viewport is half-drawn until the hold releases,
+                        // so reading it here would flicker an agent badge. The
+                        // 150 ms flush bounds how long this can defer a poll.
+                        && !self.terminal.synchronized()
                         && (self.terminal.generation() != self.last_screen_generation
                             || self.tracker.needs_idle_confirmation())
                     {

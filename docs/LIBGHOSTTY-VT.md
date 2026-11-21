@@ -352,7 +352,10 @@ ghostty_render_state_update(state, terminal)
 | OSC 52 | `CLIPBOARD_WRITE` 回调带 contents + 同步 reply | 可以在回调内接收并回 `SUCCESS` |
 | sixel | 字节被静默吞掉，`UNKNOWN_SEQUENCE` 不触发 | 1.0.1 没有 sixel；渲染器就绪前只能答不支持 |
 | Kitty graphics | `_G a=q` 被解析，错误经 `WRITE_PTY` 回 `EINVAL` | APC 链路成立；渲染侧未接 |
-| 体积 | debug exe：Ghostty 后端 801 MB vs alacritty 805 MB | debug 数字不作发布结论，release 未测 |
+| 体积（release exe） | 默认 30.67 MiB → Ghostty 32.79 MiB（+2.1 MiB，+6.9%） | 引入静态内核**增加约 2 MB**，不是十几 MB；13 MB 归档里大部分是调试信息，链接时被丢弃 |
+| 每 pane 内存（80×24，10k 行） | 1 pane：alacritty 25.3 MB vs Ghostty 11.7 MB；16 pane：310.3 MB vs 114.2 MB | 同 fixture 下 Ghostty 约为 alacritty 的 **1/3**；多 pane/多宿主更省内存 |
+| 每 pane 内存（200×60，10k 行） | 1 pane：58.3 MB vs 20.6 MB；16 pane：774.9 MB vs 257.3 MB | 同上 |
+| 多线程 | 8 线程各自 create/feed/frame/search/free ×10 轮，85 ms 内完成，无崩溃 | 每个 pane 一个独立 handle，可在各自 session 线程并发使用 |
 
 ### 12.2 分支实现
 
@@ -366,14 +369,14 @@ ghostty_render_state_update(state, terminal)
 ```powershell
 cargo test -p cob-term --features vt-ghostty     # 38 passed（24 个后端契约 + 既有）
 cargo test -p cob-term                            # 48 passed（alacritty 不变）
-cargo test -p cob-session --features vt-ghostty   # 54 passed, 2 failed
+cargo test -p cob-session --features vt-ghostty   # 55 passed, 1 failed（默认后端 56 passed）
 cargo build -p cobdeck --features vt-ghostty      # 成功
 ```
 
 `cob-session` 的两个失败：
 
 1. `conpty_resize_updates_dimensions_and_keeps_the_prompt`：真实语义差异——收窄后 `reveal_wrapped_top_line` 无等价物，prompt 起点被推进 scrollback。这是文档 §7.5 记录的 S3 待办。
-2. `powershell_history_moves_when_the_default_is_unwritable`：`master` 上同样失败（本机权限环境），与后端无关。
+2. `powershell_history_moves_when_the_default_is_unwritable`：`master` 上同样失败（本机权限环境），与后端无关；并行跑测试时偶尔连带 `conpty_resize...` 因 WindowsApps 别名报 os error 1920，单独重跑即过。
 
 真实窗口冒烟：带 feature 的 debug exe 在隔离 `COBDECK_STATE_DIR` 下启动，PowerShell 7 提示符、ANSI 颜色、中文错误文本均正确；窗口 1200×700→1600×900 缩放后 prompt 仍在底部、无重复行；`cobdeck.log` 无新增错误（`RefCell already borrowed` 在 alacritty 构建同样出现）。
 
@@ -397,3 +400,21 @@ cargo build -p cobdeck --features vt-ghostty      # 成功
 ## 13. 修订记录（追加）
 
 - 2026-11-21：S0 实测完成；分支 `feat/libghostty-vt` 落地 feature 后端、actor 线程内构造、Windows ConPTY no-pull 接线与 24 个后端契约测试。数字与差距见 §12。
+
+### 12.5 SSH 与多宿主评估（2026-11-21）
+
+VT 内核与传输无关：SSH pane 走 `spawn_stream`，与本地 pane 是同一个 `Terminal` 类型、同一条 actor 队列，只是字节来源不同。逐项核对：
+
+| 关注点 | 结论 | 依据 |
+| --- | --- | --- |
+| pull 策略 | Windows 本地 ConPTY = `false`；SSH 与 Unix 本地 = `true` | `actor.rs` 按 `SessionKind` 选择，符合文档 §7.2 的平台/传输矩阵 |
+| SSH 流会话 | 启动、resize、同步输出、hold 全部通过 | `cob-session` 的 `spawn_stream` 测试在 `vt-ghostty` 下 55 个通过 |
+| 多宿主窗口 | 无影响 | 每个 pane 的 `Terminal` 只活在它的 actor 线程；窗口切换/“移到新窗口”移动的是 `SessionHandle`，从不移动 `Terminal` |
+| 并发 | 每个 pane 一个独立 handle，可跨线程并发 | 8 线程 ×10 轮 create/feed/frame/search/free 压测通过 |
+| 内存 | 同 fixture 下每 pane 约为 alacritty 的 1/3（见 §12.1） | 80×24/200×60 × 10k 行，1 与 16 pane 实测 |
+| agent 屏幕轮询 | 新增：同步输出 hold 期间跳过 `observe_screen` | 内核在 hold 期间就更新网格，轮询半成品画面会让 Claude Code 等徽章闪烁；150 ms 强制释放保证轮询不会被无限推迟 |
+| 搜索 / OSC 52 / 光标 / 鼠标 | 与本地一致 | 都在客户端内核完成，传输层只搬字节 |
+| 顶部折行 | SSH 同样缺失修复（不是 ConPTY 专属） | vendor 补丁的 `reveal_wrapped_top_line` 在 Ghostty 无等价物 |
+| 仓库体积 | `vendor/libghostty-vt` 14 MB，其中 13 MB 归档约 9.5 MB 是 DWARF | 只影响源码仓库；`objcopy --strip-debug` 可降到 ~3.6 MB，exe 不变；不 strip 也符合“和原来差不多”的要求 |
+
+结论：**没有发现 SSH 或 multi-host 专属的阻断项**；唯一的行为差距（收窄时 prompt 起点）与传输无关，本地/SSH 相同。
