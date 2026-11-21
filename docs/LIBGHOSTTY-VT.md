@@ -244,9 +244,10 @@ ghostty_render_state_update(state, terminal)
 - 方案 A（建议）：把 `Modes` 扩成 Ghostty 编码所需的完整纯数据，UI 缓存 encoder，`Modes` 变化时 `set` 一次。方案 B（按键送 actor 编码）多一次队列往返，不采用。
 - **9001**：Ghostty mode 表没有 DECSET 9001。在 `cob-session` 用增量扫描器跟踪 `CSI ? 9001 h/l`（参考 `crates/cob-session/src/osc.rs` 的 `CwdOsc`），OR 进 `Modes.win32_input`；测试 `feeding_csi_9001_sets_win32_input` 与非 ASCII IME 提交产出 `CSI 0;0;Uc;1;0;1_` 记录。
 - **Win32 lone ESC**：编码后若 `modes.win32_input && bytes == [0x1b]`，改走 `win32_escape_record(key, mods)`；否则 ConPTY 记录解析器会永久等待，Esc/Ctrl+[ 失效。
-- **优先级**：`if modes.win32_input { 旧 xterm/记录编码 } else { kitty 编码 }`；同一 pane 同时开两种模式时不得混发。
-- **S1 期间的 kitty**：编码器未换前，终端对 kitty 查询答“不支持”或强制 flags=0；否则 nvim/helix 会启用并收到错误字节。
-- **encoder sync**：每次 `set_from_terminal` 都会重置所有选项，包括 `MACOS_OPTION_AS_ALT`；每次 sync 后重设该选项。定义不变量：UI 只用最新已发布的 `Modes` 编码（必要时把 mode revision 写进 `Frame`）。
+- **优先级**：`if modes.win32_input { 旧 xterm/记录编码 } else if kitty flags != 0 { 库 encoder } else { 旧 xterm }`；同一 pane 同时开两种模式时不得混发。
+- **kitty flags**：`Modes.kitty_keyboard` 非零才走库 encoder；为 0 时字节与旧编码器完全一致。flags 随 `Frame` 发布（`shows_same_picture` 比较 `modes`，所以 flags 变化一定会有新帧）。
+- **encoder sync（实现与计划不同）**：`ghostty_key_encoder_set_from_terminal` 需要一个终端句柄，而终端属于 actor；UI 线程的编码器改为直接由 `Modes` 配置（cursor application、kitty flags 变化时重设）。`ALT_ESC_PREFIX = true`、`MACOS_OPTION_AS_ALT = false`、backarrow=false 在创建时设一次，因此不存在被 `set_from_terminal` 重置的问题。DEC 66 与 modifyOtherKeys 不在 `Modes`，保持库默认（见 TODO）。
+- **应用层快捷键**：`CobDeckApp::capture_key` 挂在窗口的 `capture_key_down`，早于焦点路径的 `TerminalView::on_key_down`，命中后 `stop_propagation`；设置页的单键绑定与两段式前缀都不经过终端编码，换内核不影响。
 - **字段完备**：encoder 会读 keypad、backarrow、modifyOtherKeys、numlock；逐个加 `Modes` 字段与往返测试。
 - **回归矩阵**：死键、AltGr、IME 提交、`Shift+Enter` 经 ConPTY、中文弯引号；鼠标/粘贴首期沿用现有 `encode_mouse`/`encode_paste`（含不安全粘贴拦截）。
 - 外部先例：Paneflow 在 2026-07 用 ConPTY + libghostty-vt + GPUI 完成 Windows 迁移，明确提到 AltGr、死键、IME、`Shift+Enter` 的回归点（[参考](https://paneflow.dev/blog/libghostty-windows)），仅作参考，非本仓库证据。

@@ -20,7 +20,7 @@
 - [ ] 真实键盘回归矩阵：死键、AltGr、IME 提交、`Ctrl+Enter`、左右修饰键、中文弯引号、鼠标与粘贴。
 - [ ] 按键 release/repeat：目前只发 press，`REPORT_EVENTS` 程序收不到抬起事件；需要 UI 补事件或把编码路由进 actor。
 - [ ] DEC 66 / modifyOtherKeys 未进 `Modes`，encoder 这两项保持库默认。
-- [ ] 补一条说明/回归：设置页快捷键与两段式前缀仍由应用层 `capture_key` 先处理，终端不参与。
+- [x] 设置页快捷键与两段式前缀不受影响：`capture_key` 挂在窗口根 `capture_key_down`，先于终端焦点路径并 `stop_propagation`（已写入 `LIBGHOSTTY-VT.md` §7.6）。
 
 ### A2. 收窄时的顶部折行（唯一已知行为回归）
 
@@ -46,10 +46,12 @@
 
 ### A4. 发布与产品接线
 
-- [ ] `scripts/build.ps1` / 打包是否暴露 `--features vt-ghostty`。
-- [ ] release + `scripts/verify-portable.ps1`（带 feature）通过；确认导入 DLL 仍全部属于 Windows。
-- [ ] About/第三方许可加入 libghostty-vt 的 MIT 声明。
-- [ ] 决定默认后端与切换方式（feature 默认值 / UI 开关 / 仅开发者构建）。
+- [x] `scripts/build.ps1 -Ghostty`（debug/release/package/run 都传 `--features vt-ghostty`）。
+- [x] `scripts/test.ps1 -Ghostty`（工作区用 `--features cobdeck/vt-ghostty`，单包用 `vt-ghostty`）。
+- [x] 打包：`-Package -Ghostty` 复制 `LICENSES\libghostty-vt.txt`，并在 `PORTABLE.txt` 注明实验内核。
+- [x] 设置页 About 增加“终端内核”一行（`libghostty-vt 1.0.1 (MIT, experimental)` / `alacritty_terminal 0.26`）。
+- [x] release + `scripts/verify-portable.ps1`（带 feature）通过（2026-11-21：`-Release -Package -Ghostty`，26 个导入全部为 Windows 系统 DLL，含 `ntdll`；`LICENSES\libghostty-vt.txt` 与 `PORTABLE.txt` 声明均已生成）。
+- [ ] 决定默认后端与切换方式（feature 默认值 / UI 开关 / 仅开发者构建）；当前 feature 默认关闭，等 A3。
 - [ ] 若 MSVC 目标要支持：DLL 侧载与每个测试二进制的 DLL 复制。
 
 ## B. S1 遗留（不阻塞启用，但影响收益）

@@ -2092,6 +2092,16 @@ impl CobDeckApp {
                 "Windows 10 22H2 / Windows 11（x64）· Direct3D 11 显卡驱动",
             ))
             .into_any_element();
+        // Which VT kernel this build linked, so a bug report says it without
+        // asking the user to read the build flags.
+        let kernel = if cfg!(feature = "vt-ghostty") {
+            self.tr(
+                "libghostty-vt 1.0.1 (MIT, experimental)",
+                "libghostty-vt 1.0.1（MIT，实验）",
+            )
+        } else {
+            self.tr("alacritty_terminal 0.26", "alacritty_terminal 0.26")
+        };
         let rows = vec![
             settings_row(
                 theme,
@@ -2104,6 +2114,12 @@ impl CobDeckApp {
                 self.tr("Version", "版本号"),
                 None,
                 value(cob_brand::VERSION.to_string()),
+            ),
+            settings_row(
+                theme,
+                self.tr("Terminal kernel", "终端内核"),
+                None,
+                value(kernel.to_string()),
             ),
             settings_row(
                 theme,

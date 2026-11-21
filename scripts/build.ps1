@@ -5,6 +5,7 @@
 #   .\scripts\build.ps1 -Release -Package # portable directory + zip
 #   .\scripts\build.ps1 -Run             # build and launch
 #   .\scripts\build.ps1 -Release -Sign   # build, then sign the exe
+#   .\scripts\build.ps1 -Release -Ghostty # experimental libghostty-vt kernel
 #
 # Set MINGW_PREFIX if your MinGW lives somewhere other than the
 # auto-detected locations. The MSVC toolchain works without this script.
@@ -13,13 +14,18 @@
 # cobdeck.exe has no dependency on this machine's Cargo registry or Windows
 # SDK. `-Package` additionally verifies that every imported DLL belongs to
 # Windows itself and writes target\dist\CobDeck-win64.zip.
+#
+# `-Ghostty` links the vendored libghostty-vt instead of alacritty_terminal
+# (`--features vt-ghostty`, see docs/LIBGHOSTTY-VT.md). It is experimental:
+# only the Windows GNU static link is vendored.
 
 param(
     [switch]$Release,
     [switch]$Run,
     [switch]$Sign,
     [switch]$SelfSigned,
-    [switch]$Package
+    [switch]$Package,
+    [switch]$Ghostty
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,6 +41,7 @@ if ($Release -and (-not $env:GPUI_FXC_PATH -or -not (Test-Path $env:GPUI_FXC_PAT
 
 $cargoArgs = @('build', '-p', 'cobdeck')
 if ($Release) { $cargoArgs += '--release' }
+if ($Ghostty) { $cargoArgs += @('--features', 'vt-ghostty') }
 
 Write-Host "cargo $($cargoArgs -join ' ')"
 & cargo @cargoArgs
@@ -80,6 +87,9 @@ if ($Package) {
     $licenses = Join-Path $dist 'LICENSES'
     New-Item -ItemType Directory -Force $licenses | Out-Null
     Copy-Item (Join-Path $root 'apps\desktop\resources\fonts\LICENSE') (Join-Path $licenses 'CaskaydiaMono.txt')
+    if ($Ghostty) {
+        Copy-Item (Join-Path $root 'vendor\libghostty-vt\1.0.1\x86_64-windows-gnu\LICENSE') (Join-Path $licenses 'libghostty-vt.txt')
+    }
 
     $notices = @'
 CobDeck portable build
@@ -107,6 +117,13 @@ The executable is unsigned. Windows SmartScreen may show a warning for a
 newly downloaded copy; use "More info -> Run anyway" or distribute a signed
 build.
 '@
+    if ($Ghostty) {
+        $notices += @'
+
+This build uses the experimental libghostty-vt terminal kernel.
+libghostty-vt is MIT licensed; see LICENSES\libghostty-vt.txt.
+'@
+    }
     Set-Content -Path (Join-Path $dist 'PORTABLE.txt') -Value $notices -Encoding utf8
 
     Compress-Archive -Path (Join-Path $dist '*') -DestinationPath $zip
@@ -118,5 +135,6 @@ if ($Run) {
     # `cargo run` never has to guess.
     $runArgs = @('run', '-p', 'cobdeck', '--bin', 'cobdeck')
     if ($Release) { $runArgs += '--release' }
+    if ($Ghostty) { $runArgs += @('--features', 'vt-ghostty') }
     & cargo @runArgs
 }
