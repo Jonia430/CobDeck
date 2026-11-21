@@ -512,13 +512,6 @@ impl CobDeckApp {
         )
         .child(
             div()
-                .w(px(12.0))
-                .text_xs()
-                .text_color(rgba(self.theme.tone(git_tone(&label))))
-                .child(label),
-        )
-        .child(
-            div()
                 .flex_1()
                 .min_w(px(0.0))
                 .overflow_hidden()
@@ -669,6 +662,17 @@ impl CobDeckApp {
                 .flex()
                 .justify_end()
                 .children(actions),
+        )
+        // Keep the compact Git status column at the far right, while hover
+        // actions stay immediately before it. The name still owns the flexible
+        // space, so long paths elide without moving the status badge.
+        .child(
+            div()
+                .w(px(12.0))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(rgba(self.theme.tone(git_tone(&label))))
+                .child(label),
         )
         .into_any_element()
     }
