@@ -32,6 +32,7 @@ const SEARCH_MATCH_LIMIT: usize = 2000;
 /// Minimum spacing between scrollback rescans while output streams.
 const SEARCH_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
+use crate::ui::scrollbar::ScrollbarBase;
 use crate::ui::terminal::{
     Selection, TerminalElement, TerminalPaintCache, grid_size, metrics, pane_is_measurable,
 };
@@ -156,8 +157,7 @@ pub struct TerminalStyle {
     pub font_size: f32,
     /// Inset between the pane edge and the first cell.
     pub padding: f32,
-    /// Width of the scrollback thumb while hovered or dragged; the resting
-    /// thumb stays 1px like Windows Terminal.
+    /// Width of the scrollback thumb's hit area while hovered or dragged.
     pub scrollbar_width: f32,
     /// The frosted pane surface, when the user asked for one. `None` keeps the
     /// terminal on its opaque theme background.
@@ -326,13 +326,8 @@ pub struct TerminalView {
     search_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     /// Pointer offset inside the scrollbar thumb while it is being dragged.
     scrollbar_grab: Option<f32>,
-    /// The hovered state painted last frame; it widens the 1px indicator.
-    ///
-    /// It is derived from the live pointer in `render` instead of being tracked by
-    /// a window-level mouse listener. `on_mouse_move` only asks for a frame when
-    /// the derived value flips, so a pointer that leaves the pane or the window
-    /// cannot leave a widened thumb behind.
-    scrollbar_hovered: bool,
+    /// Shared hover/drag visibility state for the scrollback thumb.
+    scrollbar: ScrollbarBase,
     /// Shell command history shared by every pane.
     history: Arc<CommandHistoryStore>,
     /// Mirror of the shell's editable line, used as the completion prefix and
@@ -491,7 +486,7 @@ impl TerminalView {
             meta_key,
             search_bounds: Arc::new(Mutex::new(None)),
             scrollbar_grab: None,
-            scrollbar_hovered: false,
+            scrollbar: ScrollbarBase::default(),
             history,
             input: InputLine::default(),
             completion: None,
@@ -1508,6 +1503,7 @@ impl TerminalView {
                     thumb_height / 2.0
                 };
                 self.scrollbar_grab = Some(grab);
+                self.scrollbar.set_dragging(true);
                 if !on_thumb {
                     self.scrollbar_scroll_to(event.position, grab);
                 }
@@ -1571,8 +1567,7 @@ impl TerminalView {
         // leave the pane. Hover is painted from the pointer in `render`, so only a
         // flip has to request the next frame.
         let hovered = self.scrollbar_grab.is_none() && self.scrollbar_hover_at(event.position);
-        if self.scrollbar_hovered != hovered {
-            self.scrollbar_hovered = hovered;
+        if self.scrollbar.set_hovered(hovered) {
             cx.notify();
         }
         if let Some(grab) = self.scrollbar_grab {
@@ -1633,6 +1628,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         if self.scrollbar_grab.take().is_some() {
+            self.scrollbar.set_dragging(false);
             self.suppress_click_move = false;
             cx.stop_propagation();
             cx.notify();
@@ -1712,6 +1708,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         if self.scrollbar_grab.take().is_some() {
+            self.scrollbar.set_dragging(false);
             self.suppress_click_move = false;
             cx.notify();
             return;
@@ -1931,8 +1928,7 @@ impl TerminalView {
 
     /// Window-space scrollbar geometry for the current frame:
     /// `(terminal bounds, thumb top, thumb height, history size)`.
-    /// Whether `position` is inside the scrollbar thumb's hover area. The
-    /// band is wider than the 1px indicator so it is easy to find.
+    /// Whether `position` is inside the scrollbar thumb's hover area.
     fn scrollbar_hover_at(&self, position: Point<Pixels>) -> bool {
         let Some((bounds, thumb_top, thumb_height, _)) = self.scrollbar_geometry() else {
             return false;
@@ -2267,6 +2263,7 @@ impl Render for TerminalView {
         let search_field = self.search_field.clone();
         let search_bounds = self.search_bounds.clone();
         let dragging = self.scrollbar_grab.is_some();
+        self.scrollbar.set_dragging(dragging);
         // Read the hovered state from the live pointer rather than keeping it in a
         // window-level listener: the listener ran for every mouse event of every pane,
         // while this derivation costs one hit test per painted pane. `on_mouse_move`
@@ -2275,33 +2272,29 @@ impl Render for TerminalView {
         let hovered = !dragging
             && window.is_window_hovered()
             && self.scrollbar_hover_at(window.mouse_position());
-        self.scrollbar_hovered = hovered;
+        self.scrollbar.set_hovered(hovered);
+        let visible = self.scrollbar.is_visible();
         let thumb_color = if dragging {
             gpui::rgb(theme.muted)
         } else {
             gpui::rgb(theme.faint)
         };
-        let scrollbar = (!frame.modes.mouse_reporting() && !frame.modes.alternate_screen)
-            .then(|| scrollbar_thumb(frame.history_size, frame.display_offset, frame.rows))
-            .flatten()
-            .map(|(top, height)| {
-                // 1px at rest, the click band wide while hovered or dragged, so the
-                // pointer never has to find a 1px target.
-                div()
-                    .absolute()
-                    .top(relative(top))
-                    .right(px(0.0))
-                    .w(px(if dragging || hovered {
-                        // Matches the click band exactly, so the widened
-                        // thumb is the whole target.
-                        self.style.scrollbar_width
-                    } else {
-                        1.0
-                    }))
-                    .h(relative(height))
-                    .rounded_sm()
-                    .bg(thumb_color)
-            });
+        let scrollbar =
+            (visible && !frame.modes.mouse_reporting() && !frame.modes.alternate_screen)
+                .then(|| scrollbar_thumb(frame.history_size, frame.display_offset, frame.rows))
+                .flatten()
+                .map(|(top, height)| {
+                    // The hit band stays wide while the thumb is visible, so the
+                    // pointer never has to find a hairline target.
+                    div()
+                        .absolute()
+                        .top(relative(top))
+                        .right(px(0.0))
+                        .w(px(self.style.scrollbar_width))
+                        .h(relative(height))
+                        .rounded_sm()
+                        .bg(thumb_color)
+                });
 
         let exited = self.exit.is_some();
         let bell = self
@@ -2428,6 +2421,7 @@ impl Render for TerminalView {
                                             return;
                                         }
                                         if this.scrollbar_grab.take().is_some() {
+                                            this.scrollbar.set_dragging(false);
                                             this.suppress_click_move = false;
                                             cx.notify();
                                         }

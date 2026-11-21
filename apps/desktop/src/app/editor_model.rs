@@ -100,11 +100,7 @@ pub(super) enum EditorScrollbarTarget {
 }
 
 /// Axis of the active overview-scrollbar drag.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum EditorScrollbarAxis {
-    Vertical,
-    Horizontal,
-}
+pub(super) use crate::ui::scrollbar::ScrollbarAxis as EditorScrollbarAxis;
 
 /// Pointer offset inside the scrollbar thumb while it is being dragged.
 #[derive(Clone, Copy, Debug)]

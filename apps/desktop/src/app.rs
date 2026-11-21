@@ -93,6 +93,7 @@ use crate::storage;
 use crate::theme;
 use crate::ui::kit;
 use crate::ui::rem_scope::dialog as dialog_scope;
+use crate::ui::scrollbar::ScrollbarBase;
 use crate::ui::terminal_view::{TerminalCommand, TerminalStyle, TerminalView, TerminalViewEvent};
 use crate::ui::text_field::TextField;
 use crate::ui::tooltip::TextTooltip;
@@ -2326,6 +2327,9 @@ pub struct CobDeckApp {
     /// Overview-scrollbar thumb grab. Shared by the plain editor and diff
     /// lists because only the active tab can receive a drag.
     editor_scrollbar_drag: Option<EditorScrollbarDrag>,
+    /// Shared hover/drag visibility state for the active editor list.
+    editor_scrollbar_vertical: ScrollbarBase,
+    editor_scrollbar_horizontal: ScrollbarBase,
     /// Scroll state of the virtualized SEARCH result list.
     search_scroll: UniformListScrollHandle,
     /// Virtualized Markdown preview: one item per top-level block. GPUI's
@@ -3051,6 +3055,8 @@ impl CobDeckApp {
             diff_revert_undo: None,
             editor_lines_scroll,
             editor_scrollbar_drag: None,
+            editor_scrollbar_vertical: ScrollbarBase::default(),
+            editor_scrollbar_horizontal: ScrollbarBase::default(),
             search_scroll,
             preview_list,
             preview_list_len: std::cell::Cell::new(0),

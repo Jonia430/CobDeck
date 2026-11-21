@@ -260,6 +260,20 @@ impl CobDeckApp {
         }
     }
 
+    fn scrollbar_base(&self, axis: EditorScrollbarAxis) -> ScrollbarBase {
+        match axis {
+            EditorScrollbarAxis::Vertical => self.editor_scrollbar_vertical,
+            EditorScrollbarAxis::Horizontal => self.editor_scrollbar_horizontal,
+        }
+    }
+
+    fn scrollbar_base_mut(&mut self, axis: EditorScrollbarAxis) -> &mut ScrollbarBase {
+        match axis {
+            EditorScrollbarAxis::Vertical => &mut self.editor_scrollbar_vertical,
+            EditorScrollbarAxis::Horizontal => &mut self.editor_scrollbar_horizontal,
+        }
+    }
+
     fn scrollbar_track_bounds(&self, target: EditorScrollbarTarget) -> Bounds<Pixels> {
         self.scrollbar_handle(target)
             .0
@@ -436,6 +450,7 @@ impl CobDeckApp {
             metrics.thumb_extent * 0.5
         };
         self.editor_scrollbar_drag = Some(EditorScrollbarDrag { target, axis, grab });
+        self.scrollbar_base_mut(axis).set_dragging(true);
         self.scroll_editor_scrollbar_to(target, axis, pointer, grab, cx);
         cx.notify();
     }
@@ -465,9 +480,11 @@ impl CobDeckApp {
     }
 
     pub(super) fn editor_scrollbar_mouse_up(&mut self, cx: &mut Context<Self>) {
-        if self.editor_scrollbar_drag.take().is_some() {
-            cx.notify();
-        }
+        let Some(drag) = self.editor_scrollbar_drag.take() else {
+            return;
+        };
+        self.scrollbar_base_mut(drag.axis).set_dragging(false);
+        cx.notify();
     }
 
     pub(super) fn editor_mouse_wheel(
@@ -599,6 +616,7 @@ impl CobDeckApp {
         let dragging = self
             .editor_scrollbar_drag
             .is_some_and(|drag| drag.target == target && drag.axis == axis);
+        let visible = self.scrollbar_base(axis).is_visible();
         let handle = self.scrollbar_handle(target).clone();
         let paint_handle = handle.clone();
         let diff_view =
@@ -642,6 +660,12 @@ impl CobDeckApp {
 
         let canvas = canvas(
             move |bounds, _window, _cx| {
+                if !visible {
+                    return ScrollbarPaint {
+                        thumb: None,
+                        marks: Vec::new(),
+                    };
+                }
                 let metrics = if let Some(view) = diff_view.as_ref() {
                     diff_horizontal_metrics(view, bounds, char_width, ui_scale, min_thumb_height)
                 } else {
@@ -797,6 +821,11 @@ impl CobDeckApp {
                 this.editor_scrollbar_mouse_up(cx);
             }),
         )
+        .on_hover(cx.listener(move |this, hovered, _window, cx| {
+            if this.scrollbar_base_mut(axis).set_hovered(*hovered) {
+                cx.notify();
+            }
+        }))
         .on_scroll_wheel(
             cx.listener(
                 move |this, event: &gpui::ScrollWheelEvent, _window, cx| match target {
