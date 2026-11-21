@@ -88,7 +88,10 @@
 - [x] `Terminal` 在 actor 线程内构造；多线程并发压测通过。
 - [x] 每 pane 内存约为 alacritty 的 1/3；release exe +2.1 MiB。
 - [x] 本地真实窗口冒烟（含强制软件渲染策略）。
-- [x] `cargo test -p cob-term --features vt-ghostty` 46 passed；`cob-session` 54 passed / 2 known（顶部折行 + 本机权限）。
+- [x] S2 输入第一批：Kitty 协议交给库的 key encoder；`win32_input`/xterm 路径逐字节不变。
+- [x] 顶部折行差异：按后端分支断言，写入 `LIMITATIONS.md` / `RESIZE.md`，两个后端 `cob-session` 均 56 passed。
+- [x] 发布接线：`build.ps1 -Ghostty`、`test.ps1 -Ghostty`、`LICENSES\libghostty-vt.txt`、`PORTABLE.txt`、About 内核行；`-Release -Package -Ghostty` 通过。
+- [x] `cargo test -p cob-term --features vt-ghostty` 46 passed；`cob-session` 56 passed。
 
 ## F. 复现命令
 
@@ -96,10 +99,12 @@
 # 构建（Windows GNU，先 . scripts\env.ps1）
 cargo build -p cobdeck --features vt-ghostty
 cargo build -p cobdeck --release --features vt-ghostty
+.\scripts\build.ps1 -Release -Package -Ghostty      # 脚本 + 打包/导入表检查
 
 # 测试
 cargo test -p cob-term --features vt-ghostty        # 46
 cargo test -p cob-session --features vt-ghostty     # 56（与默认后端相同）
+.\scripts\test.ps1 -Ghostty                         # 整个 workspace（cobdeck/vt-ghostty）
 cargo test --workspace --no-run                     # 两种 feature 都能编译
 
 # 软件渲染策略冒烟
