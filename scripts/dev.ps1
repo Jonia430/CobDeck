@@ -4,6 +4,7 @@
 #   .\scripts\dev.ps1 -NoBuild     # relaunch the last binary immediately
 #   .\scripts\dev.ps1 -Release     # release binary
 #   .\scripts\dev.ps1 -Watch       # rebuild + relaunch on every save
+#   .\scripts\dev.ps1 -Ghostty     # experimental libghostty-vt kernel
 #
 # Rust is compiled ahead of time, so a source change always needs a rebuild —
 # there is no interpreter or hot-reload mode (GPUI 0.2 cannot swap code into a
@@ -16,7 +17,8 @@
 param(
     [switch]$Release,
     [switch]$NoBuild,
-    [switch]$Watch
+    [switch]$Watch,
+    [switch]$Ghostty
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,6 +39,7 @@ if ($NoBuild) {
 
 $cargoArgs = @('run', '-p', 'cobdeck', '--bin', 'cobdeck')
 if ($Release) { $cargoArgs += '--release' }
+if ($Ghostty) { $cargoArgs += @('--features', 'vt-ghostty') }
 
 if ($Watch) {
     if (-not (Get-Command cargo-watch -ErrorAction SilentlyContinue)) {

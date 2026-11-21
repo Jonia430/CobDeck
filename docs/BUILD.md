@@ -169,6 +169,8 @@ cargo test --workspace
 ```powershell
 .\scripts\build.ps1 -Ghostty              # 等价于 cargo build -p cobdeck --features vt-ghostty
 .\scripts\build.ps1 -Release -Package -Ghostty
+.\scripts\run.ps1 -Ghostty                # 构建并启动
+.\scripts\dev.ps1 -Ghostty                # 增量构建并启动
 .\scripts\test.ps1 -Ghostty               # 整个 workspace 用 Ghostty 后端跑测试
 ```
 
