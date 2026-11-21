@@ -360,14 +360,14 @@ ghostty_render_state_update(state, terminal)
 ### 12.2 分支实现
 
 - `vendor/libghostty-vt/`：1.0.1 头文件、静态库、导入库、LICENSE、`SHA256SUMS`、来源说明。
-- `crates/cob-term`：`build.rs` 链接静态库；`src/ghostty/{sys,terminal,tests}.rs`；feature `vt-ghostty`（默认关闭）。后端实现 `Terminal` 的全部既有方法（帧、滚动、搜索、dump、可见行、模式、palette、同步输出），`Modes` 新增 `kitty_keyboard: u8`，`Palette` 改为 `Copy`。
+- `crates/cob-term`：`build.rs` 链接静态库；`src/ghostty/{sys,terminal,tests}.rs`；feature `vt-ghostty`（默认关闭）。后端实现 `Terminal` 的全部既有方法（帧、滚动、搜索、dump、可见行、模式、palette、同步输出），`Modes` 新增 `kitty_keyboard: u8`，`Palette` 改为 `Copy`。**reflow/flood 两个回归测试（每个 token 恰好出现一次）已移植到 Ghostty 后端并通过**。
 - `crates/cob-session`：`Terminal` 改在 actor 线程闭包内构造（Ghostty 句柄 `!Send`，文档 §2.2 的要求）；Windows 本地会话传 `resize_pull_scrollback = false`。feature 直通 `vt-ghostty`。
 - `apps/desktop`：feature 直通；不启用时行为与 `master` 完全一致。
 
 验收（本机）：
 
 ```powershell
-cargo test -p cob-term --features vt-ghostty     # 38 passed（24 个后端契约 + 既有）
+cargo test -p cob-term --features vt-ghostty     # 40 passed（26 个后端契约 + 既有）
 cargo test -p cob-term                            # 48 passed（alacritty 不变）
 cargo test -p cob-session --features vt-ghostty   # 55 passed, 1 failed（默认后端 56 passed）
 cargo build -p cobdeck --features vt-ghostty      # 成功
@@ -418,3 +418,5 @@ VT 内核与传输无关：SSH pane 走 `spawn_stream`，与本地 pane 是同�
 | 仓库体积 | `vendor/libghostty-vt` 14 MB，其中 13 MB 归档约 9.5 MB 是 DWARF | 只影响源码仓库；`objcopy --strip-debug` 可降到 ~3.6 MB，exe 不变；不 strip 也符合“和原来差不多”的要求 |
 
 结论：**没有发现 SSH 或 multi-host 专属的阻断项**；唯一的行为差距（收窄时 prompt 起点）与传输无关，本地/SSH 相同。
+
+- 2026-11-21（追加）：把 `reflow_keeps_content_exactly_once` 与 `interleaved_resize_during_flood_never_duplicates` 移植到 Ghostty 契约测试，均通过；后端契约测试增至 26 个。

@@ -291,3 +291,51 @@ fn dump_reads_scrollback_and_the_screen_exactly_once() {
         assert_eq!(dump.matches(&needle).count(), 1, "{needle} in {dump:?}");
     }
 }
+
+#[test]
+fn reflow_keeps_content_exactly_once() {
+    let mut term = Terminal::new(80, 24, 5000);
+    for i in 0..300 {
+        let mut line = format!("#{i:04}#");
+        line.push_str("\r\n");
+        term.feed(line.as_bytes());
+    }
+    assert!(term.resize(31, 24));
+    assert!(term.resize(120, 30));
+    assert!(term.resize(72, 18));
+
+    let dump = term.dump();
+    for i in 0..300 {
+        let needle = format!("#{i:04}#");
+        assert_eq!(
+            dump.matches(&needle).count(),
+            1,
+            "{needle} duplicated or missing"
+        );
+    }
+}
+
+#[test]
+fn interleaved_resize_during_flood_never_duplicates() {
+    let mut term = Terminal::new(90, 26, 5000);
+    let widths = [47u16, 120, 33, 100, 61, 140, 72, 90];
+    for (i, width) in widths.iter().enumerate() {
+        for line in 0..80 {
+            let id = i * 80 + line;
+            let mut text = format!("#{id:04}#");
+            text.push_str("\r\n");
+            term.feed(text.as_bytes());
+        }
+        assert!(term.resize(*width, 26));
+    }
+
+    let dump = term.dump();
+    for i in 0..(widths.len() * 80) {
+        let needle = format!("#{i:04}#");
+        assert_eq!(
+            dump.matches(&needle).count(),
+            1,
+            "{needle} duplicated or missing"
+        );
+    }
+}
