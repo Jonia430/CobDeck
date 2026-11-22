@@ -12,7 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cob_agent::{
-    ProcessEntry, ProcessMatch, RegistryAgent, descendant_pids, identify_agent, needs_command_line,
+    ProcessEntry, ProcessMatch, RegistryAgent, apply_cached_agent_version, descendant_pids,
+    identify_agent, needs_command_line, probe_local_agent_version,
 };
 use crossbeam_channel::Sender as CbSender;
 
@@ -218,8 +219,13 @@ fn watch(
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) =
                     ProcessActivity::observed(running_processes);
-                if feed.send(Feed::Agent(agent)).is_err() {
+                if feed.send(Feed::Agent(agent.clone())).is_err() {
                     return;
+                }
+                if let Some(found) = &agent
+                    && found.agent.version.is_none()
+                {
+                    let _ = probe_local_agent_version(&found.agent, found.pid);
                 }
             }
             Ok(ScanOutcome::ShellMissing) => {
@@ -381,7 +387,11 @@ fn classify_subtree(
         }
         entry.command = command_line(pid);
     }
-    identify_agent(shell_pid, &subtree, registry)
+    let mut found = identify_agent(shell_pid, &subtree, registry);
+    if let Some(found) = &mut found {
+        apply_cached_agent_version(&mut found.agent, found.pid);
+    }
+    found
 }
 
 #[cfg(windows)]

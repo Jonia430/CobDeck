@@ -4,16 +4,21 @@
 //! Version probes are capped at 1.8s and 64 KiB, and never inherit secrets from
 //! the parent environment.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::definition::{AgentDefinition, AgentSource, RegistryAgent};
+use regex::Regex;
+
+use crate::definition::{AgentDefinition, AgentRef, AgentSource, RegistryAgent};
 
 pub const PROBE_TIMEOUT: Duration = Duration::from_millis(1800);
 pub const PROBE_LIMIT: u64 = 64 * 1024;
+const ACTIVE_VERSION_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentHealth {
@@ -79,11 +84,7 @@ fn discover_one(agent: &RegistryAgent, options: &DiscoveryOptions<'_>) -> AgentV
         };
     };
 
-    let should_probe = definition.launch.is_none()
-        && !path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+    let should_probe = definition.launch.is_none();
     let (version, health) = if should_probe {
         match probe_version(&path) {
             Probe::Version(version) => (Some(version), AgentHealth::Ok),
@@ -110,15 +111,36 @@ enum Probe {
 }
 
 fn probe_version(path: &Path) -> Probe {
-    let mut command = Command::new(path);
+    let is_windows_script = cfg!(windows)
+        && path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+            });
+    let mut command = if is_windows_script {
+        Command::new("cmd.exe")
+    } else {
+        Command::new(path)
+    };
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
+        if is_windows_script {
+            command
+                .args(["/d", "/s", "/c"])
+                .raw_arg(format!("\"{}\" --version", path.display()));
+        } else {
+            command.arg("--version");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        command.arg("--version");
     }
     command
-        .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -171,6 +193,74 @@ fn probe_version(path: &Path) -> Probe {
         return Probe::Version(version);
     }
     Probe::NoVersion
+}
+
+/// Extract the first semantic version from normal CLI version text.
+///
+/// Agent CLIs commonly print `claude 2.1.316`, `codex-cli 0.50.0`, or a
+/// version followed by build metadata. Keeping only the numeric version makes
+/// manifest ranges portable across those labels.
+pub fn extract_agent_version(text: &str) -> Option<String> {
+    static VERSION_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|[^0-9])(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)")
+            .expect("valid agent version regex")
+    });
+    VERSION_RE
+        .captures(text)
+        .and_then(|captures| captures.get(1))
+        .map(|version| version.as_str().to_string())
+}
+
+static ACTIVE_VERSIONS: LazyLock<Mutex<HashMap<(String, u32, String), (Instant, Option<String>)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn active_version_key(agent: &AgentRef, pid: u32) -> (String, u32, String) {
+    (agent.id.clone(), pid, agent.command.clone())
+}
+
+/// Apply a version already learned for this exact running process without
+/// spawning another probe. Process watchers call this on every scan.
+pub fn apply_cached_agent_version(agent: &mut AgentRef, pid: u32) {
+    if agent.version.is_some() {
+        return;
+    }
+    agent.version = ACTIVE_VERSIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&active_version_key(agent, pid))
+        .filter(|(at, _)| at.elapsed() < ACTIVE_VERSION_TTL)
+        .and_then(|(_, version)| version.clone());
+}
+
+/// Probe the running client version, caching both success and failure for this
+/// pid. The process watcher should report the unversioned Agent first, then
+/// call this on its worker thread so version detection never delays the badge.
+pub fn probe_local_agent_version(agent: &AgentRef, pid: u32) -> Option<String> {
+    let key = active_version_key(agent, pid);
+    if let Some((_at, version)) = ACTIVE_VERSIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .filter(|(at, _)| at.elapsed() < ACTIVE_VERSION_TTL)
+    {
+        return version.clone();
+    }
+    let Some(path) = find_executable(&agent.command, &DiscoveryOptions::default()) else {
+        ACTIVE_VERSIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, (Instant::now(), None));
+        return None;
+    };
+    let version = match probe_version(&path) {
+        Probe::Version(text) => extract_agent_version(&text),
+        Probe::NoVersion | Probe::Failed => None,
+    };
+    ACTIVE_VERSIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, (Instant::now(), version.clone()));
+    version
 }
 
 /// Keep the first [`PROBE_LIMIT`] bytes of a pipe, then discard the rest.
@@ -437,6 +527,19 @@ mod tests {
     }
 
     #[test]
+    fn semantic_versions_are_extracted_from_cli_labels() {
+        assert_eq!(
+            extract_agent_version("claude 2.1.316").as_deref(),
+            Some("2.1.316")
+        );
+        assert_eq!(
+            extract_agent_version("codex-cli 0.50.0-beta.2\n").as_deref(),
+            Some("0.50.0-beta.2")
+        );
+        assert_eq!(extract_agent_version("version unknown"), None);
+    }
+
+    #[test]
     fn missing_binary_is_not_found() {
         let options = DiscoveryOptions {
             project_root: None,
@@ -471,6 +574,27 @@ mod tests {
             found.map(|path| path.file_name().unwrap().to_string_lossy().to_uppercase()),
             Some("COBDECK-FAKE-AGENT.CMD".to_string())
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn version_probe_runs_cmd_shims_through_cmd_exe() {
+        let dir = std::env::current_dir().unwrap().join(format!(
+            "target-version-shim-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("agent.cmd");
+        std::fs::write(&script, "@echo off\r\necho agent 2.3.4\r\n").unwrap();
+        assert!(matches!(
+            probe_version(&script),
+            Probe::Version(ref value) if value.contains("2.3.4")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

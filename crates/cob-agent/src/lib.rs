@@ -15,10 +15,15 @@ pub use definition::{
     normalize_list, quote_shell_token, resolve_argv, resolve_registry, tokenize_args,
     validate_definition,
 };
-pub use detect::{Screen, ScreenDetection, ScreenState, detect, has_profile};
+pub use detect::{
+    ManifestInfo, ManifestIssue, ManifestMatchKind, ManifestResolution, ManifestSource, Screen,
+    ScreenDetection, ScreenState, configure_manifest_dir, detect, detect_for_version, has_profile,
+    has_profile_for_version, manifest_info, resolve_manifest,
+};
 pub use discover::{
-    AgentHealth, AgentView, DiscoveryOptions, PROBE_LIMIT, PROBE_TIMEOUT, discover_local,
-    find_executable, registry_from_definitions, searchable_bins, source_label,
+    AgentHealth, AgentView, DiscoveryOptions, PROBE_LIMIT, PROBE_TIMEOUT,
+    apply_cached_agent_version, discover_local, extract_agent_version, find_executable,
+    probe_local_agent_version, registry_from_definitions, searchable_bins, source_label,
 };
 pub use process::{
     PS_COMMAND, ProcessEntry, ProcessMatch, ProcessMatchKind, ProcessObservation, ProcessProbe,

@@ -1079,9 +1079,12 @@ version = "0.1.7"
 dependencies = [
  "cob-brand",
  "dirs 6.0.0",
+ "log",
  "regex",
+ "semver",
  "serde",
  "serde_json",
+ "toml 0.8.23",
 ]
 
 [[package]]

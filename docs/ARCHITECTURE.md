@@ -152,7 +152,7 @@ UI 不做增量 patch，也不假设两帧之间的差异。这样即使 UI 掉�
    - 任一文件已知但变化 → 拒绝（`KeyChanged`，fallback 不能掩盖 key 变化）；
    - 未知 + `accept_unknown_host_key` → 优先追加到 `~/.ssh/known_hosts`；该文件不可写（只读 profile、杀毒软件/受控文件夹访问、沙箱、文件被占用）时改写 app 状态目录下的 fallback，下次连接直接命中；两个位置都失败时不阻断本次连接，而是记录 warning 并通过 `SshSession::warning` 显示；
    - 未知且未授权 → 拒绝，并给出 SHA256 指纹。
-2. 认证：password 或 private key（支持 passphrase；RSA 自动协商 hash）。
+2. 认证：password 或 private key（支持 passphrase；RSA 自动协商 hash）。OneKey 是应用层的可复用账号凭据；连接前解析成对应 username + password，`cob-ssh` 不感知 OneKey。
 3. `channel_open_session` → `request_pty("xterm-256color", cols, rows)` → `request_shell`。连接完成后不写入启动命令：shell 停在 sshd 给它的登录目录。只有 workspace 根与登录目录不同（恢复已有 workspace、新 tab、分屏目标目录）时，应用才向 PTY 写入一行带引号的 `cd`，让该 shell 进入对应目录；新主机的 `~` 工作区不写任何命令。
 4. `spawn_stream` 创建 session actor 和 `StreamPeer`。
 5. Tokio task 循环 `select!`：
@@ -217,6 +217,6 @@ SSH 通道任务和 session actor 之间只有字节、退出和 resize 命令�
 
 - **split pane**：布局树放在 `apps/desktop`，每个 pane 仍是一个独立 `TerminalView` + `SessionHandle`；终端层不需要改。
 - **选择/搜索**：在 `cob-term` 里基于 `alacritty_terminal` 的 selection API 生成选区，Frame 增加 selection 字段。
-- **Agent 状态**：actor 每 100ms 从同一个 `Terminal` 读取可见屏幕（`visible_lines`），连同 OSC 7501/133 一起交给 `cob-agent::StatusTracker`。判定顺序是集成上报 → 可见审批 UI 覆盖非 blocked 上报 → 屏幕清单（Claude Code / Codex / Gemini / OpenCode / Cursor / Amp）→ 通用启发式；状态只作为 `SessionEvent` 发布，不复制网格、不影响 VT。
+- **Agent 状态**：actor 每 100ms 从同一个 `Terminal` 读取可见屏幕（`visible_lines`），连同 OSC 7501/133 一起交给 `cob-agent::StatusTracker`。运行中客户端版本来自本地或 SSH 的 `--version` 探测；同一 Agent 可有多份 TOML，按精确版本、semver 范围、通用清单依次选择。没有适用 manifest 时进入 `Unknown`，不会套用不匹配版本或伪装成 Idle。用户 override 每秒递归检查并在约 1 秒内热重载，规则变化会强制重新评估当前屏幕。判定顺序是集成上报 → 可见审批 UI → 适用屏幕清单 → 通用启发式；状态只作为 `SessionEvent` 发布，不复制网格、不影响 VT。
 - **文件树/编辑器/Git**：直接走本地文件系统或 SFTP，不需要 PTY 通道。
 - **替换终端内核**：`cob-term` 的公开 API 是 `feed/resize/frame`，可以在不改 UI 的情况下换成 Ghostty 的 `libghostty-vt`（评估与计划见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md)）。

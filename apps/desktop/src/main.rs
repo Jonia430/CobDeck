@@ -131,6 +131,10 @@ fn main() {
     gpui::Application::new().run(|cx| {
         fonts::install(cx);
         let state_path = app::default_state_path();
+        let detection_dir = std::env::var_os(cob_brand::AGENT_DETECTION_DIR_ENV)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| storage::agent_detection_dir(&state_path));
+        cob_agent::configure_manifest_dir(Some(detection_dir));
         let settings_path = cob_config::settings_path(&state_path);
         let mut settings = cob_config::AppSettings::load_or_default(&settings_path);
         let display = Bounds::maximized(None, cx);

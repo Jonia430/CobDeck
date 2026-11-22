@@ -225,6 +225,15 @@ pub(crate) fn themes_dir(state_path: &Path) -> PathBuf {
         .join("themes")
 }
 
+/// `<state_dir>/agent-detection/`: user manifests used by the hot-reloading
+/// screen detector. Built-in manifests remain the offline fallback.
+pub(crate) fn agent_detection_dir(state_path: &Path) -> PathBuf {
+    state_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("agent-detection")
+}
+
 pub(crate) fn workspace_state(state_path: &Path) -> PathBuf {
     sibling(state_path, WORKSPACE_STATE_FILE)
 }

@@ -99,10 +99,11 @@ sh -c 'echo $$; ps -axo pid,ppid,args 2>/dev/null || ps -eo pid,ppid,args || ps 
 
 1. **集成上报（OSC 7501）**：8 秒内有效，作为权威状态。
 2. **可见审批覆盖**：屏幕清单匹配到 `visible_blocker` 的 blocked UI 时，覆盖非 blocked 的集成上报；集成已经报 blocked 则保持。
-3. **屏幕清单**：按优先级取最高匹配规则；同优先级先定义者胜。规则支持 `contains`（大小写不敏感、全部命中）、`regex`（全部命中）、`line_regex`（每个模式至少命中一行）、`any`/`all`/`not` 门，以及 `visible_idle`/`visible_blocker`/`visible_working`。
-4. **无匹配**：带清单的已知 agent 回退 `Idle`；启动 3 秒内保持 `Starting`，避免刚启动时闪 idle。
-5. **Working → 普通 idle 防抖**：没有可见 idle chrome 时，需要 3 次观察（上限 700ms）才发布 Idle；显式 prompt 或 blocker 立即发布。
-6. **无清单 agent / 普通 shell**：沿用输出节奏 + 等待关键词的启发式。
+3. **版本化清单选择**：先按运行中客户端版本选择精确版本、semver 范围或无版本条件的通用清单；版本专用清单不匹配时不能套用。
+4. **屏幕清单**：按优先级取最高匹配规则；同优先级先定义者胜。规则支持 `contains`（大小写不敏感、全部命中）、`regex`（全部命中）、`line_regex`（每个模式至少命中一行）、`any`/`all`/`not` 门，以及 `visible_idle`/`visible_blocker`/`visible_working`。
+5. **无匹配**：有适用清单但屏幕规则没命中时回退 `Idle`；没有适用 manifest 时状态为 `Unknown`，不能伪装成空闲。
+6. **Working → 普通 idle 防抖**：没有可见 idle chrome 时，需要 3 次观察（上限 700ms）才发布 Idle；显式 prompt 或 blocker 立即发布。
+7. **无清单 agent / 普通 shell**：沿用输出节奏 + 等待关键词的启发式。
 
 状态映射：Herdr 的 `working/blocked/idle/unknown` → CobDeck 的 `Working/Blocked/Idle`；`skip_state_update` 规则（transcript viewer、model picker）不改变当前状态。CobDeck 额外的 `Waiting/Thinking` 仍可由 OSC 7501 或通用启发式产生。
 
@@ -175,7 +176,7 @@ COBDECK_AGENT_UI_CAPTURE=1 cargo test -p cob-session --test agent_ui_capture -- 
 
 1. **真实 Agent UI 验证**：Claude Code 2.1.316 已实测（见上）；Codex / Gemini / OpenCode / Cursor / Amp 仍未实测。远端 `ps` 探测已在真实主机上验证（见 P2）；fish 登录 shell 已用合成快照覆盖（`sh -c` 包装），BusyBox `ps`、容器内 sshd 已有合成输入覆盖（2026-11-06），但还没有在真实 BusyBox/容器主机上跑过。
 2. **缺失区域**：`osc_progress`（OSC 9;4）、`prompt_box_body`、`after_last_prompt_marker` / `before_current_prompt_marker`、`last_non_empty_above_prompt_box` 未实现；相关规则目前用 `whole_recent` / `bottom_non_empty_lines` 近似。**2026-11-06 决定不实现**：Agent 范围冻结在 Herdr 内置的 6 个，且没有真实误判证据支持这套区域；实现需要 `cob-term` 帧快照额外暴露 OSC 9;4 进度与提示符行范围，收益不成比例。出现真实误判时先在 `detect.rs` 补合成用例再评估。
-3. **清单加载**：规则内置在 Rust 中，没有 Herdr 的本地覆盖 / 远程清单更新 / `min_engine_version` 校验。需要时再实现 TOML 加载。
+3. **清单分发**：规则已迁移到版本化 TOML，并支持多候选、精确/范围客户端版本条件、本地 override、严格校验、内容哈希去重和约 1 秒热重载；内置通用清单仍在二进制中作为离线 fallback。远端目录、稳定/预览通道和远端规则版本回滚保护尚未实现，详见 [AGENT-MANIFESTS.md](AGENT-MANIFESTS.md)。
 4. **非 Windows 本地归属**：Linux 已按 `/proc` 实现；macOS 暂不枚举本地进程，本地 pane 没有 Agent 归属（SSH pane 不受影响）。
 5. **进程树归属的固有限制**：没有前台进程组时，后代扫描无法区分“当前前台”和“同 shell 下仍在运行的旧 agent 进程”。Herdr 的 Windows 版有同样限制。另外，在本地 pane 里手动 `ssh` / `wsl` / `docker exec` 进入另一层环境后启动的 Agent 不在宿主进程树里，输入命令也不再兜底，因此不会显示 Agent；远程场景应使用 CobDeck 的 SSH pane（远端 `ps` 探测）。
 6. **远端 shell 覆盖**：探测命令包在 `sh -c` 里，因此 fish 等非 POSIX 登录 shell 已可用；仍需主机提供 `sh`/`ps`，且 sshd 采用每通道 fork 的常见布局。不满足时该 pane 暂时没有 Agent 归属。

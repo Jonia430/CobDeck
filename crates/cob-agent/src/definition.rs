@@ -575,6 +575,7 @@ impl RegistryAgent {
                 .color
                 .clone()
                 .unwrap_or_else(|| DEFAULT_AGENT_COLOR.to_string()),
+            version: None,
         }
     }
 }
@@ -585,6 +586,10 @@ pub struct AgentRef {
     pub name: String,
     pub command: String,
     pub color: String,
+    /// Best-effort version of the running client. `None` means it has not been
+    /// established yet; version-constrained manifests must not be selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 impl AgentRef {
@@ -599,7 +604,13 @@ impl AgentRef {
             name: name.into(),
             command: command.into(),
             color: color.into(),
+            version: None,
         }
+    }
+
+    pub fn with_version(mut self, version: Option<String>) -> Self {
+        self.version = version;
+        self
     }
 }
 

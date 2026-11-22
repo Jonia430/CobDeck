@@ -1157,7 +1157,8 @@ impl Actor {
                         // 150 ms flush bounds how long this can defer a poll.
                         && !self.terminal.synchronized()
                         && (self.terminal.generation() != self.last_screen_generation
-                            || self.tracker.needs_idle_confirmation())
+                            || self.tracker.needs_idle_confirmation()
+                            || self.tracker.needs_screen_refresh())
                     {
                         self.observe_screen();
                     }
@@ -1335,7 +1336,9 @@ impl Actor {
                 // A periodic remote probe repeats the same agent; re-setting
                 // it would reset the screen detector and pending-idle state.
                 let same = match (&agent, self.tracker.agent()) {
-                    (Some(new), Some(current)) => new.id == current.id,
+                    (Some(new), Some(current)) => {
+                        new.id == current.id && new.version == current.version
+                    }
                     (None, None) => true,
                     _ => false,
                 };
@@ -1549,10 +1552,9 @@ impl Actor {
     fn handle_process_agent(&mut self, found: Option<ProcessMatch>) {
         match found {
             Some(found) => {
-                let same = self
-                    .tracker
-                    .agent()
-                    .is_some_and(|agent| agent.id == found.agent.id);
+                let same = self.tracker.agent().is_some_and(|agent| {
+                    agent.id == found.agent.id && agent.version == found.agent.version
+                });
                 if same {
                     return;
                 }

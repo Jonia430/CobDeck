@@ -27,6 +27,8 @@ const PENDING_IDLE_CAP_MS: u64 = 700;
 pub enum SessionStatus {
     #[default]
     Starting,
+    /// The agent is known, but no manifest applies to its client version.
+    Unknown,
     Working,
     Thinking,
     Waiting,
@@ -44,6 +46,7 @@ impl SessionStatus {
     pub fn label(self) -> &'static str {
         match self {
             Self::Starting => "starting",
+            Self::Unknown => "unknown",
             Self::Working => "working",
             Self::Thinking => "thinking",
             Self::Waiting => "waiting",
@@ -115,6 +118,8 @@ pub enum StatusReason {
     Starting,
     /// An OSC 7501 integration report is within its TTL.
     Integration,
+    /// No manifest is applicable to the detected client version.
+    NoApplicableManifest,
     /// A live approval UI overrode a non-blocked integration report.
     VisibleBlocker,
     /// A screen-manifest rule matched.
@@ -133,6 +138,7 @@ impl StatusReason {
         match self {
             Self::Starting => "starting",
             Self::Integration => "integration",
+            Self::NoApplicableManifest => "no_applicable_manifest",
             Self::VisibleBlocker => "visible_blocker",
             Self::ScreenManifest => "screen_manifest",
             Self::IdleFallback => "idle_fallback",
@@ -150,8 +156,12 @@ impl StatusReason {
 pub struct AgentDiagnostics {
     /// The agent has a screen manifest, so manifest rules decide its state.
     pub has_manifest: bool,
+    /// Active manifest source, version and any ignored-override warning.
+    pub manifest: Option<crate::ManifestInfo>,
+    /// Why no version-compatible manifest was selected.
+    pub manifest_issue: Option<String>,
     /// Stable id of the rule that produced the latest screen detection.
-    pub screen_rule: Option<&'static str>,
+    pub screen_rule: Option<String>,
     pub visible_idle: bool,
     pub visible_blocker: bool,
     pub visible_working: bool,
@@ -166,6 +176,8 @@ impl AgentDiagnostics {
     /// evaluation and must not turn into a metadata event.
     fn same_evidence(&self, other: &Self) -> bool {
         self.has_manifest == other.has_manifest
+            && self.manifest == other.manifest
+            && self.manifest_issue == other.manifest_issue
             && self.screen_rule == other.screen_rule
             && self.visible_idle == other.visible_idle
             && self.visible_blocker == other.visible_blocker
@@ -211,6 +223,12 @@ pub struct StatusTracker {
     /// The agent has a screen manifest, so manifest rules (not generic output
     /// timing) decide its state.
     screen_profile: bool,
+    manifest_unavailable: bool,
+    /// Last check for a hot-reloaded override being added or removed.
+    last_profile_check_ms: u64,
+    /// A manifest changed and the current screen must be evaluated again even
+    /// when the terminal generation did not change.
+    manifest_dirty: bool,
     /// Latest manifest result; `None` means no rule matched.
     screen_detection: Option<ScreenDetection>,
     /// Working -> plain idle is held briefly so a turn's last redraw does not
@@ -245,6 +263,9 @@ impl StatusTracker {
             osc_state: None,
             scanner: OscScanner::default(),
             screen_profile: false,
+            manifest_unavailable: false,
+            last_profile_check_ms: now_ms,
+            manifest_dirty: false,
             screen_detection: None,
             pending_idle_since: None,
             pending_idle_confirmations: 0,
@@ -324,6 +345,10 @@ impl StatusTracker {
         }
         self.shift_activity(now_ms);
         let before_diagnostics = self.diagnostics.clone();
+        if now_ms.saturating_sub(self.last_profile_check_ms) >= 1_000 {
+            self.last_profile_check_ms = now_ms;
+            self.refresh_manifest_profile();
+        }
         self.evaluate(now_ms);
         MetaChange {
             status: before != self.status,
@@ -343,14 +368,14 @@ impl StatusTracker {
         if self.ended_ms.is_some() {
             return MetaChange::default();
         }
-        self.screen_profile = self
-            .agent
-            .as_ref()
-            .is_some_and(|agent| detect::has_profile(&agent.id));
+        self.refresh_manifest_profile();
         let detection = self
             .agent
             .as_ref()
-            .and_then(|agent| detect::detect(&agent.id, screen));
+            .filter(|_| self.screen_profile)
+            .and_then(|agent| {
+                detect::detect_for_version(&agent.id, agent.version.as_deref(), screen)
+            });
         if self.hold_plain_idle(&detection, now_ms) {
             return MetaChange::default();
         }
@@ -358,6 +383,7 @@ impl StatusTracker {
         self.record_detection(&detection);
         self.screen_detection = detection;
         self.evaluate(now_ms);
+        self.manifest_dirty = false;
         MetaChange {
             status: before != self.status,
             finished: before_finished != self.finished_unread,
@@ -370,7 +396,7 @@ impl StatusTracker {
         self.diagnostics.has_manifest = self.screen_profile;
         match detection {
             Some(detection) => {
-                self.diagnostics.screen_rule = Some(detection.rule);
+                self.diagnostics.screen_rule = Some(detection.rule.clone());
                 self.diagnostics.visible_idle = detection.visible_idle;
                 self.diagnostics.visible_blocker = detection.visible_blocker;
                 self.diagnostics.visible_working = detection.visible_working;
@@ -382,6 +408,32 @@ impl StatusTracker {
                 self.diagnostics.visible_working = false;
             }
         }
+    }
+
+    fn refresh_manifest_profile(&mut self) {
+        let resolution = self
+            .agent
+            .as_ref()
+            .map(|agent| detect::resolve_manifest(&agent.id, agent.version.as_deref()));
+        let (next_profile, next_unavailable, next_manifest, next_issue) = match resolution {
+            Some(detect::ManifestResolution::Selected(info)) => (true, false, Some(info), None),
+            Some(detect::ManifestResolution::Unavailable { issue, .. }) => {
+                (false, true, None, Some(issue.to_string()))
+            }
+            Some(detect::ManifestResolution::NotConfigured) | None => (false, false, None, None),
+        };
+        if self.screen_profile != next_profile
+            || self.manifest_unavailable != next_unavailable
+            || self.diagnostics.manifest != next_manifest
+            || self.diagnostics.manifest_issue != next_issue
+        {
+            self.manifest_dirty = true;
+        }
+        self.screen_profile = next_profile;
+        self.manifest_unavailable = next_unavailable;
+        self.diagnostics.has_manifest = self.screen_profile;
+        self.diagnostics.manifest = next_manifest;
+        self.diagnostics.manifest_issue = next_issue;
     }
 
     /// Herdr holds a Working -> plain-idle transition for a few observations:
@@ -491,9 +543,10 @@ impl StatusTracker {
             self.agent_source = source;
             return MetaChange::default();
         }
-        self.screen_profile = agent
-            .as_ref()
-            .is_some_and(|agent| detect::has_profile(&agent.id));
+        self.agent = agent;
+        self.agent_source = source;
+        self.last_profile_check_ms = self.started_ms;
+        self.refresh_manifest_profile();
         self.record_detection(&None);
         self.screen_detection = None;
         self.pending_idle_since = None;
@@ -501,8 +554,6 @@ impl StatusTracker {
         // A different agent (or none) owns the pane now; a result from the
         // previous one must not survive.
         self.finished_unread = false;
-        self.agent = agent;
-        self.agent_source = source;
         MetaChange {
             agent: changed,
             finished: before_finished,
@@ -541,6 +592,11 @@ impl StatusTracker {
     /// has not changed, otherwise the pending transition can never confirm.
     pub fn needs_idle_confirmation(&self) -> bool {
         self.pending_idle_since.is_some() && self.ended_ms.is_none()
+    }
+
+    /// True when a hot-reloaded manifest needs the live screen re-evaluated.
+    pub fn needs_screen_refresh(&self) -> bool {
+        self.screen_profile && self.manifest_dirty && self.ended_ms.is_none()
     }
 
     pub fn started_at(&self) -> Instant {
@@ -645,11 +701,6 @@ impl StatusTracker {
         }
         self.refresh_integration(now_ms);
         let since_start = now_ms.saturating_sub(self.started_ms);
-        if self.bytes_out == 0 && since_start < 2500 {
-            self.diagnostics.reason = StatusReason::Starting;
-            self.set_status(SessionStatus::Starting, now_ms);
-            return;
-        }
         if let Some((state, _)) = self.live_integration(now_ms) {
             // Herdr lets a live approval UI override a non-blocked
             // integration report; an integration that already reports
@@ -665,6 +716,16 @@ impl StatusTracker {
                 self.diagnostics.reason = StatusReason::Integration;
                 self.set_status(state, now_ms);
             }
+            return;
+        }
+        if self.manifest_unavailable {
+            self.diagnostics.reason = StatusReason::NoApplicableManifest;
+            self.set_status(SessionStatus::Unknown, now_ms);
+            return;
+        }
+        if self.bytes_out == 0 && since_start < 2500 {
+            self.diagnostics.reason = StatusReason::Starting;
+            self.set_status(SessionStatus::Starting, now_ms);
             return;
         }
         let since_output = self
@@ -949,6 +1010,7 @@ fn map_state(value: &str) -> Option<SessionStatus> {
         "waiting" => Some(SessionStatus::Waiting),
         "blocked" => Some(SessionStatus::Blocked),
         "idle" | "done" => Some(SessionStatus::Idle),
+        "unknown" => Some(SessionStatus::Unknown),
         "error" => Some(SessionStatus::Error),
         _ => None,
     }
@@ -1080,7 +1142,17 @@ mod tests {
         assert_eq!(meta.status, SessionStatus::Blocked);
         assert!(meta.diagnostics.has_manifest);
         assert_eq!(meta.diagnostics.reason, StatusReason::ScreenManifest);
-        assert_eq!(meta.diagnostics.screen_rule, Some("permission_prompt"));
+        assert_eq!(
+            meta.diagnostics.screen_rule.as_deref(),
+            Some("permission_prompt")
+        );
+        assert_eq!(
+            meta.diagnostics
+                .manifest
+                .as_ref()
+                .map(|manifest| manifest.source.label()),
+            Some("builtin")
+        );
         assert!(meta.diagnostics.visible_blocker);
         assert!(meta.diagnostics.integration.is_none());
     }
@@ -1138,7 +1210,7 @@ mod tests {
         assert!(!change.status, "the status must stay blocked");
         assert!(change.diagnostics, "the rule change must be observable");
         assert_eq!(
-            tracker.snapshot().diagnostics.screen_rule,
+            tracker.snapshot().diagnostics.screen_rule.as_deref(),
             Some("blocked_form")
         );
     }
@@ -1216,6 +1288,26 @@ mod tests {
         tracker.observe_screen(&screen(&["Continue? [y/N]"]), 1100);
         tracker.tick(4000);
         assert_eq!(tracker.snapshot().status, SessionStatus::Waiting);
+    }
+
+    #[test]
+    fn no_applicable_manifest_is_unknown_not_idle() {
+        let mut tracker = StatusTracker::new("versioned", 0);
+        tracker.set_agent(
+            Some(
+                AgentRef::new("versioned", "Versioned", "versioned", "#8bd49c")
+                    .with_version(Some("9.0.0".to_string())),
+            ),
+            None,
+        );
+        tracker.screen_profile = false;
+        tracker.manifest_unavailable = true;
+        tracker.diagnostics.manifest_issue =
+            Some("no manifest applies to client version 9.0.0".to_string());
+        tracker.tick(100);
+        let meta = tracker.snapshot();
+        assert_eq!(meta.status, SessionStatus::Unknown);
+        assert_eq!(meta.diagnostics.reason, StatusReason::NoApplicableManifest);
     }
 
     #[test]

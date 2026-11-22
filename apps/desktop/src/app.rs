@@ -1401,7 +1401,10 @@ impl StatusTally {
             // most severe thing a workspace row can show.
             SessionStatus::Blocked | SessionStatus::Error => self.blocked += 1,
             SessionStatus::Working | SessionStatus::Thinking => self.working += 1,
-            SessionStatus::Starting | SessionStatus::Idle | SessionStatus::Exited => {}
+            SessionStatus::Starting
+            | SessionStatus::Unknown
+            | SessionStatus::Idle
+            | SessionStatus::Exited => {}
         }
     }
 
@@ -3275,6 +3278,7 @@ impl CobDeckApp {
     fn tr_status(&self, status: SessionStatus) -> &'static str {
         let (en, zh) = match status {
             SessionStatus::Starting => ("starting", "启动中"),
+            SessionStatus::Unknown => ("unknown", "未适配"),
             SessionStatus::Working => ("working", "工作中"),
             SessionStatus::Thinking => ("thinking", "思考中"),
             SessionStatus::Waiting => ("waiting", "等待输入"),
@@ -4253,7 +4257,7 @@ fn rgba(hex: u32) -> Rgba {
 /// the neutral tone. Resolved by the caller, so the row model holds no colour.
 fn session_status_tone(status: SessionStatus, finished_unread: bool) -> theme::Tone {
     match status {
-        SessionStatus::Starting => theme::Tone::Muted,
+        SessionStatus::Starting | SessionStatus::Unknown => theme::Tone::Muted,
         SessionStatus::Working => theme::Tone::Warn,
         SessionStatus::Thinking => theme::Tone::Warn,
         SessionStatus::Waiting => theme::Tone::Danger,
@@ -5896,6 +5900,7 @@ mod tests {
         assert!(status_blinks(SessionStatus::Working));
         for status in [
             SessionStatus::Starting,
+            SessionStatus::Unknown,
             SessionStatus::Thinking,
             SessionStatus::Waiting,
             SessionStatus::Blocked,

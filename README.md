@@ -100,7 +100,7 @@ Linux 需要 X11/Wayland 开发库与显卡驱动；环境细节与小内存机�
 - 工作区 `+` 菜单 / 空白处右键的 **SSH 连接…**（或命令面板）连接远程主机，连接后新开一个绑定该主机的远程窗口；
 - 右侧 **FILES / SEARCH / GIT** 跟随活动窗格，在本地与远程之间切换；
 - 编辑器自动保存，支持 Markdown 预览、查找替换、并排 diff 与图片查看；
-- Agent 状态来自进程归属、屏幕清单与 OSC 7501/133，不采集 token 或工具调用历史；
+- Agent 状态来自进程归属、可热重载的 TOML 屏幕清单与 OSC 7501/133，不采集 token 或工具调用历史；
 - `Ctrl+,` 打开设置：语言、主题、终端字号、界面字号、快捷键与 Agent。
 
 ## 验证
@@ -120,7 +120,7 @@ cargo test --workspace
 > 近期执行清单以 [docs/VSCODE-PARITY-TODO.md](docs/VSCODE-PARITY-TODO.md) 的 P0–P8 为准；下面是更长期的产品路线图。
 
 1. **P1 终端体验**：IME、字体缩放、可配置快捷键、编辑器选择与自动滚动。
-2. **P2 工作台细节**：可视化 known_hosts、SSH Agent、更多 Agent 元数据。
+2. **P2 工作台细节**：可视化 known_hosts、OneKey 管理、更多 Agent 元数据。
 3. **P3 远程增强**：ProxyJump、多跳、端口转发。
 4. **P4 发布**：Windows 安装包、Linux 包、自动更新、CI 矩阵。
 5. **可选内核升级**：把 `alacritty_terminal` 换成 Ghostty 的 `libghostty-vt`（Windows 预编译静态库不需要 Zig），可行性、收益、风险与分阶段计划见 [docs/LIBGHOSTTY-VT.md](docs/LIBGHOSTTY-VT.md)。

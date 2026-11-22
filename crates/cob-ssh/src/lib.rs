@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use cob_agent::{
-    PS_COMMAND, ProcessObservation, ProcessProbe, RegistryAgent, interactive_shell_pid_from_ps,
-    observe_processes_from_ps,
+    PS_COMMAND, ProcessObservation, ProcessProbe, RegistryAgent, ShellKind, extract_agent_version,
+    interactive_shell_pid_from_ps, observe_processes_from_ps, quote_shell_token,
 };
 use cob_session::{SessionHandle, spawn_stream};
 use russh::client::{self, Handle};
@@ -526,6 +526,33 @@ impl SshControl {
             .await
             .map(|observation| ProcessProbe::Snapshot(observation.agent))
             .unwrap_or(ProcessProbe::Unavailable)
+    }
+
+    /// Best-effort version of the agent command available to this SSH login.
+    ///
+    /// The probe uses `sh -c` so the login shell's syntax is irrelevant. A
+    /// missing `--version`, timeout, malformed output, or unavailable command
+    /// returns `None`; callers then use only generic manifests.
+    pub async fn probe_agent_version(
+        &self,
+        command: &str,
+        timeout: Duration,
+        max_output: usize,
+    ) -> Option<String> {
+        let command = command.trim();
+        if command.is_empty() {
+            return None;
+        }
+        let invocation = format!(
+            "{} --version 2>/dev/null",
+            quote_shell_token(command, ShellKind::Posix)
+        );
+        let script = format!("sh -c {}", quote_shell_token(&invocation, ShellKind::Posix));
+        let output = self.exec(&script, timeout, max_output).await.ok()?;
+        if output.timed_out || output.rejected || output.truncated || output.stdout.is_empty() {
+            return None;
+        }
+        extract_agent_version(&output.stdout_text())
     }
 
     /// Read the pane's process tree once for both agent attribution and the

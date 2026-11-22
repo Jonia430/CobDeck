@@ -416,6 +416,9 @@ impl CobDeckApp {
             // Only clear a badge this probe published; a typed command or the
             // screen manifest may own the current agent.
             let mut announced: Option<String> = None;
+            // Version probes are cached by pid: a client update/restart gets a
+            // new pid, while steady-state attribution does no extra exec work.
+            let mut versions: HashMap<(String, u32), Option<String>> = HashMap::new();
             // Consecutive "no agent on the host" probes. A pane that has been
             // idle for a minute does not need a remote `ps` every two seconds;
             // any agent appearance resets the backoff.
@@ -448,7 +451,7 @@ impl CobDeckApp {
                                 running_processes,
                             ));
                         }
-                        if let Some(found) = observation.agent {
+                        if let Some(mut found) = observation.agent {
                             if announced.as_deref() != Some(found.agent.id.as_str()) {
                                 log::debug!(
                                     "ssh pane: agent {} attributed from remote process {} (pid {})",
@@ -462,7 +465,27 @@ impl CobDeckApp {
                             // agent name typed into the running agent's prompt.
                             announced = Some(found.agent.id.clone());
                             idle_probes = 0;
-                            handle.set_agent_from_process(Some(found.agent));
+                            let version_key = (found.agent.id.clone(), found.pid);
+                            if let Some(Some(version)) = versions.get(&version_key) {
+                                found.agent.version = Some(version.clone());
+                            }
+                            handle.set_agent_from_process(Some(found.agent.clone()));
+                            if !versions.contains_key(&version_key) {
+                                let version = control
+                                    .probe_agent_version(
+                                        &found.agent.command,
+                                        Duration::from_secs(4),
+                                        64 * 1024,
+                                    )
+                                    .await;
+                                versions.insert(version_key, version.clone());
+                                if version.is_some() {
+                                    found.agent.version = version;
+                                    if let Some(handle) = weak.upgrade() {
+                                        handle.set_agent_from_process(Some(found.agent));
+                                    }
+                                }
+                            }
                         } else {
                             // Publish every empty result: the actor uses it to
                             // expire a typed command that never started. A

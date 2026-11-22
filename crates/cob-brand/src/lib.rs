@@ -30,6 +30,9 @@ pub const ENV_PREFIX: &str = "COBDECK_";
 /// Extra executable search path read by agent discovery.
 pub const AGENT_PATH_ENV: &str = "COBDECK_AGENT_PATH";
 
+/// Overrides the directory containing hot-reloadable agent screen manifests.
+pub const AGENT_DETECTION_DIR_ENV: &str = "COBDECK_AGENT_DETECTION_DIR";
+
 /// Log file written inside the per-user data directory.
 pub const LOG_FILE: &str = "cobdeck.log";
 
@@ -108,6 +111,7 @@ mod tests {
     fn reserved_environment_names_share_the_prefix() {
         assert!(STATE_DIR_ENV.starts_with(ENV_PREFIX));
         assert!(AGENT_PATH_ENV.starts_with(ENV_PREFIX));
+        assert!(AGENT_DETECTION_DIR_ENV.starts_with(ENV_PREFIX));
         assert!(FRAME_BUDGET_ENV.starts_with(ENV_PREFIX));
         assert!(FRAME_TRACE_ENV.starts_with(ENV_PREFIX));
         assert!(THEME_DIR_ENV.starts_with(ENV_PREFIX));

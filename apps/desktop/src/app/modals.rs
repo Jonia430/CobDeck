@@ -375,6 +375,13 @@ impl CobDeckApp {
                 .unwrap_or("—");
             rows.push((self.tr("Agent", "Agent"), format!("{agent} · {source}")));
             rows.push((
+                self.tr("Client version", "客户端版本"),
+                meta.agent
+                    .as_ref()
+                    .and_then(|agent| agent.version.clone())
+                    .unwrap_or_else(|| "unknown".to_string()),
+            ));
+            rows.push((
                 self.tr("Status", "状态"),
                 self.tr_status(meta.status).to_string(),
             ));
@@ -391,9 +398,37 @@ impl CobDeckApp {
                 })
                 .to_string(),
             ));
+            if let Some(manifest) = &meta.diagnostics.manifest {
+                let source = match &manifest.source {
+                    cob_agent::ManifestSource::Builtin => "builtin".to_string(),
+                    cob_agent::ManifestSource::Override(path) => {
+                        path.to_string_lossy().into_owned()
+                    }
+                };
+                rows.push((
+                    self.tr("Manifest version", "清单版本"),
+                    format!("{} · v{}", manifest.source.label(), manifest.version),
+                ));
+                rows.push((self.tr("Manifest id", "清单 ID"), manifest.id.clone()));
+                rows.push((
+                    self.tr("Manifest match", "清单匹配"),
+                    manifest.match_kind.label().to_string(),
+                ));
+                rows.push((self.tr("Manifest source", "清单来源"), source));
+                if let Some(warning) = &manifest.warning {
+                    rows.push((self.tr("Manifest warning", "清单警告"), warning.clone()));
+                }
+            }
+            if let Some(issue) = &meta.diagnostics.manifest_issue {
+                rows.push((self.tr("Manifest issue", "清单适配问题"), issue.clone()));
+            }
             rows.push((
                 self.tr("Matched rule", "命中规则"),
-                meta.diagnostics.screen_rule.unwrap_or("—").to_string(),
+                meta.diagnostics
+                    .screen_rule
+                    .as_deref()
+                    .unwrap_or("—")
+                    .to_string(),
             ));
             let mut visible = Vec::new();
             if meta.diagnostics.visible_idle {

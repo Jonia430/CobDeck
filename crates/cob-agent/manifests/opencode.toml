@@ -1,0 +1,48 @@
+schema_version = 1
+id = "opencode"
+version = 2026112201
+min_engine_version = 1
+aliases = ["open-code"]
+
+[[rules]]
+id = "permission_required"
+state = "blocked"
+priority = 300
+region = "whole"
+visible_blocker = true
+any = [
+  { contains = ["△ Permission required"] },
+  { all = [
+      { contains = ["esc dismiss"] },
+      { any = [
+          { contains = ["enter confirm"] },
+          { contains = ["enter submit"] },
+          { contains = ["enter toggle"] },
+        ] },
+      { any = [
+          { contains = ["↑↓ select"] },
+          { contains = ["⇥ tab"] },
+        ] },
+    ] },
+]
+
+[[rules]]
+id = "interrupt_hint_working"
+state = "working"
+priority = 110
+region = "whole"
+visible_working = true
+any = [
+  { contains = ["esc to interrupt"] },
+  { contains = ["ctrl+c to interrupt"] },
+  { contains = ["press esc to interrupt"] },
+  { line_regex = ['(?i).*opencode.*esc (again to )?interrupt'] },
+]
+
+[[rules]]
+id = "progress_bar_working"
+state = "working"
+priority = 100
+region = "whole"
+visible_working = true
+regex = ['(■|⬝){4,}']
