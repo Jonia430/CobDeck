@@ -327,19 +327,32 @@ fn file_icon_symbol(kind: FileIconKind) -> FileIconSymbol {
     }
 }
 
+fn neutral_gray(color: u32) -> u32 {
+    let red = (color >> 16) & 0xff;
+    let green = (color >> 8) & 0xff;
+    let blue = color & 0xff;
+    let gray = (299 * red + 587 * green + 114 * blue + 500) / 1000;
+    (gray << 16) | (gray << 8) | gray
+}
+
 impl CobDeckApp {
     fn folder_icon_color(&self) -> u32 {
         theme::mix(self.theme.accent, self.theme.muted, 0.28)
     }
 
     fn ignored_text_color(&self) -> u32 {
-        // Keep ignored rows readable over translucent chrome. `disabled` is
-        // reserved for unavailable controls and is too faint for file names.
-        theme::mix(self.theme.text_secondary, self.theme.muted, 0.35)
+        // A neutral grey, not just a desaturated theme accent. Move the normal
+        // text tone toward the panel enough to read as ignored, while staying
+        // well above the unreadable `disabled` tone.
+        neutral_gray(theme::mix(
+            self.theme.text_secondary,
+            self.theme.panel,
+            0.42,
+        ))
     }
 
-    fn ignored_icon_color(&self, color: u32) -> u32 {
-        theme::mix(color, self.theme.muted, 0.55)
+    fn ignored_icon_color(&self) -> u32 {
+        self.ignored_text_color()
     }
 
     fn file_icon_color(&self, kind: FileIconKind) -> u32 {
@@ -362,13 +375,12 @@ impl CobDeckApp {
     }
 
     fn file_icon_element(&self, kind: FileIconKind, ignored: bool) -> AnyElement {
-        let full_color = self.file_icon_color(kind);
         let color = if ignored {
-            self.ignored_icon_color(full_color)
+            self.ignored_icon_color()
         } else {
-            full_color
+            self.file_icon_color(kind)
         };
-        let sheet = theme::mix(color, self.theme.panel, if ignored { 0.82 } else { 0.76 });
+        let sheet = theme::mix(color, self.theme.panel, if ignored { 0.86 } else { 0.76 });
         let symbol = file_icon_symbol(kind);
         div()
             .relative()
@@ -2612,7 +2624,7 @@ impl CobDeckApp {
             svg_path_icon(
                 FILES_FOLDER_CLOSED_ICON,
                 if ignored {
-                    self.ignored_icon_color(self.folder_icon_color())
+                    self.ignored_icon_color()
                 } else {
                     self.folder_icon_color()
                 },
@@ -2678,7 +2690,7 @@ impl CobDeckApp {
             FILES_CHEVRON_RIGHT_ICON
         };
         let folder_color = if ignored {
-            self.ignored_icon_color(self.folder_icon_color())
+            self.ignored_icon_color()
         } else {
             self.folder_icon_color()
         };
@@ -3499,6 +3511,13 @@ mod tests {
         assert_eq!(file_icon_kind("release.tar.gz"), FileIconKind::Archive);
         assert_eq!(file_icon_kind("main.c"), FileIconKind::Code);
         assert_eq!(file_icon_kind("blob.bin"), FileIconKind::Other);
+    }
+
+    #[test]
+    fn ignored_colors_are_neutral_gray() {
+        let gray = neutral_gray(0x12a6ff);
+        assert_eq!(gray & 0xff, (gray >> 8) & 0xff);
+        assert_eq!(gray & 0xff, (gray >> 16) & 0xff);
     }
 
     #[test]
