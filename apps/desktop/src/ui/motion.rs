@@ -1,10 +1,11 @@
 //! Theme-driven motion: enter transitions for small floating surfaces.
 //!
-//! Motion is display data (a [`MotionSpec`] on the theme) plus two gates that
-//! the theme does not control: the operating system's reduced-motion setting
-//! and the frame-budget degradation in `CobDeckApp`. All three can only turn
-//! transitions *off*; none changes what an element looks like once it is
-//! settled, so disabling motion never changes function or readability.
+//! Motion is display data (a [`MotionSpec`] on the theme) plus three gates
+//! that the theme does not control: the operating system's reduced-motion
+//! setting, a software rasterizer (every animated frame is a full-window CPU
+//! repaint) and the frame-budget degradation in `CobDeckApp`. All of them can
+//! only turn transitions *off*; none changes what an element looks like once
+//! it is settled, so disabling motion never changes function or readability.
 //!
 //! Only floating, short-lived surfaces use this: the command palette and a
 //! dropdown menu fade (and rise a few pixels) when they mount. Terminals,
@@ -57,6 +58,17 @@ fn os_animations_enabled() -> bool {
 #[cfg(not(target_os = "windows"))]
 fn os_animations_enabled() -> bool {
     true
+}
+
+/// The three gates combined: transitions may run only when the user or the
+/// operating system has not asked for reduced motion, the renderer is not a
+/// software rasterizer and the frame-budget gate has not degraded motion.
+///
+/// [`animation`] only sees the theme's spec, so every caller that turns a
+/// `MotionSpec` into an animation must pass the gates through this predicate
+/// first (`CobDeckApp::enter_animation` is the only such caller).
+pub fn transitions_allowed(reduced_motion: bool, software_renderer: bool, degraded: bool) -> bool {
+    !(reduced_motion || software_renderer || degraded)
 }
 
 /// Build the theme's animation, or `None` when motion is off.
@@ -169,7 +181,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{animation, reduced_motion};
+    use super::{animation, reduced_motion, transitions_allowed};
     use crate::theme::{MotionEasing, MotionSpec};
 
     #[test]
@@ -214,5 +226,16 @@ mod tests {
     #[test]
     fn the_reduced_motion_gate_is_stable() {
         assert_eq!(reduced_motion(), reduced_motion());
+    }
+
+    /// Any single gate is enough to switch transitions off; only the all-clear
+    /// combination lets them run.
+    #[test]
+    fn any_gate_alone_switches_transitions_off() {
+        assert!(transitions_allowed(false, false, false));
+        assert!(!transitions_allowed(true, false, false));
+        assert!(!transitions_allowed(false, true, false));
+        assert!(!transitions_allowed(false, false, true));
+        assert!(!transitions_allowed(true, true, true));
     }
 }

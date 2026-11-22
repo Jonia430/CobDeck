@@ -3427,9 +3427,13 @@ impl CobDeckApp {
     }
 
     /// The theme's enter animation, or `None` when the theme, the operating
-    /// system or the frame gate turned motion off.
+    /// system, the renderer or the frame gate turned motion off.
     pub(super) fn enter_animation(&self) -> Option<gpui::Animation> {
-        if self.motion_degraded || crate::gpu::is_software() {
+        if !crate::ui::motion::transitions_allowed(
+            crate::ui::motion::reduced_motion(),
+            crate::gpu::is_software(),
+            self.motion_degraded,
+        ) {
             return None;
         }
         crate::ui::motion::animation(self.theme.motion())
