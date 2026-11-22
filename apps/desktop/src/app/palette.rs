@@ -14,6 +14,30 @@ use crate::fs_service::SearchRequest;
 /// hidden entry and the 13th+ match is reachable with the arrow keys.
 pub(super) const PALETTE_VISIBLE_ROWS: usize = 12;
 
+/// File and content results reserve two lines for the path. Eight of those
+/// rows occupy the same height as the twelve single-line command rows above,
+/// so neither kind of result is clipped by the palette's maximum height.
+const PALETTE_RESULT_VISIBLE_ROWS: usize = 8;
+const PALETTE_ROW_HEIGHT: f32 = 32.0;
+const PALETTE_PATH_ROW_HEIGHT: f32 = 48.0;
+const PALETTE_FILE_DETAIL_WIDTH: f32 = 40.0;
+const PALETTE_CONTENT_DETAIL_WIDTH: f32 = 180.0;
+
+fn palette_row_height(item: &PaletteItem) -> f32 {
+    match item {
+        PaletteItem::Command { .. } => PALETTE_ROW_HEIGHT,
+        PaletteItem::File { .. } | PaletteItem::Content { .. } => PALETTE_PATH_ROW_HEIGHT,
+    }
+}
+
+fn palette_visible_rows(query: &str) -> usize {
+    if query.is_empty() {
+        PALETTE_VISIBLE_ROWS
+    } else {
+        PALETTE_RESULT_VISIBLE_ROWS
+    }
+}
+
 impl CobDeckApp {
     pub(super) fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_open = true;
@@ -268,24 +292,27 @@ impl CobDeckApp {
         // Keep all results; slide the visible window so the selection is
         // always on screen and later matches remain reachable.
         let total = self.palette_results.len();
-        let start = if total <= PALETTE_VISIBLE_ROWS {
+        let visible_rows = palette_visible_rows(&self.palette_query);
+        let start = if total <= visible_rows {
             0
         } else {
-            let half = PALETTE_VISIBLE_ROWS / 2;
+            let half = visible_rows / 2;
             self.palette_index
                 .saturating_sub(half)
-                .min(total - PALETTE_VISIBLE_ROWS)
+                .min(total - visible_rows)
         };
         let mut rows = Vec::new();
         for (offset, item) in self
             .palette_results
             .iter()
             .skip(start)
-            .take(PALETTE_VISIBLE_ROWS)
+            .take(visible_rows)
             .enumerate()
         {
             let index = start + offset;
             let active = index == self.palette_index;
+            let is_path_result =
+                matches!(item, PaletteItem::File { .. } | PaletteItem::Content { .. });
             let label = match item {
                 PaletteItem::Command { command, .. } => self.tr_command(*command).to_string(),
                 _ => item.label().to_string(),
@@ -301,7 +328,7 @@ impl CobDeckApp {
                     div().id(SharedString::from(format!("palette-{index}"))),
                     &self.theme,
                     kit::RowProps {
-                        height: 32.0,
+                        height: palette_row_height(item),
                         padding_left: 12.0,
                         ..kit::RowProps::list().selected(active)
                     },
@@ -321,18 +348,40 @@ impl CobDeckApp {
                         }))
                         .child(icon),
                 )
-                .child(
-                    div()
-                        .max_w(px(280.0))
-                        .overflow_hidden()
-                        .text_sm()
-                        .text_color(rgba(self.theme.text))
-                        .child(label),
-                )
-                .child(
+                .child(if is_path_result {
                     div()
                         .flex_1()
-                        .overflow_hidden()
+                        .min_w(px(0.0))
+                        .whitespace_normal()
+                        .line_clamp(2)
+                        .text_ellipsis()
+                        .text_sm()
+                        .text_color(rgba(self.theme.text))
+                        .child(label)
+                } else {
+                    div()
+                        .max_w(px(280.0))
+                        .whitespace_nowrap()
+                        .line_clamp(1)
+                        .text_ellipsis()
+                        .text_sm()
+                        .text_color(rgba(self.theme.text))
+                        .child(label)
+                })
+                .child(
+                    div()
+                        .when(is_path_result, |this| {
+                            let width = match item {
+                                PaletteItem::Content { .. } => PALETTE_CONTENT_DETAIL_WIDTH,
+                                _ => PALETTE_FILE_DETAIL_WIDTH,
+                            };
+                            this.w(px(width)).flex_shrink_0()
+                        })
+                        .when(!is_path_result, |this| this.flex_1())
+                        .min_w(px(0.0))
+                        .whitespace_normal()
+                        .line_clamp(if is_path_result { 2 } else { 1 })
+                        .text_ellipsis()
                         .text_xs()
                         .text_color(rgba(self.theme.faint))
                         .child(detail),
@@ -417,5 +466,39 @@ impl CobDeckApp {
             )
             .child(panel)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_results_reserve_two_lines_and_keep_the_palette_height() {
+        let command = PaletteItem::Command {
+            command: PaletteCommand::Settings,
+            label: "Settings".to_string(),
+            detail: "language, agents, shortcuts".to_string(),
+        };
+        let file = PaletteItem::File {
+            path: "design/glide/glass.html".to_string(),
+            line: None,
+        };
+        let content = PaletteItem::Content {
+            path: "vendor/libghostty-vt/1.0.1/source.c".to_string(),
+            line: 1,
+            column: 1,
+            preview: "match".to_string(),
+        };
+
+        assert_eq!(palette_row_height(&command), PALETTE_ROW_HEIGHT);
+        assert_eq!(palette_row_height(&file), PALETTE_PATH_ROW_HEIGHT);
+        assert_eq!(palette_row_height(&content), PALETTE_PATH_ROW_HEIGHT);
+        assert_eq!(
+            PALETTE_VISIBLE_ROWS as f32 * PALETTE_ROW_HEIGHT,
+            PALETTE_RESULT_VISIBLE_ROWS as f32 * PALETTE_PATH_ROW_HEIGHT
+        );
+        assert_eq!(palette_visible_rows(""), PALETTE_VISIBLE_ROWS);
+        assert_eq!(palette_visible_rows("ssh"), PALETTE_RESULT_VISIBLE_ROWS);
     }
 }
