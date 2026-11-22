@@ -2026,10 +2026,7 @@ impl CobDeckApp {
         );
         let multi_host_row = self.settings_toggle_row(
             "setting-multi-host-window",
-            self.tr(
-                "Multiple hosts in one remote window",
-                "远程窗口内使用多台主机",
-            ),
+            self.tr("Multi-hosts Mode", "Multi-hosts模式"),
             false,
             self.settings.multi_host_window,
             SettingsToggle::MultiHostWindow,
@@ -2042,8 +2039,8 @@ impl CobDeckApp {
             .text_xs()
             .text_color(rgba(theme.muted))
             .child(self.tr(
-                "Applies when connecting from a remote window. A local window always opens a new remote window.",
-                "只对“从远程窗口再连一台主机”生效；从本地窗口连接仍会新开远程窗口。",
+                "Manages multiple SSH hosts in one remote window, with separate workspaces and sessions for each host.",
+                "在同一远程窗口中管理多台 SSH 主机，每台主机保留独立的工作区与会话。",
             ))
             .into_any_element();
         settings_section(
