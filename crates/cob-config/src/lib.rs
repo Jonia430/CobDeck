@@ -456,11 +456,14 @@ pub struct AppSettings {
     /// the app's existing UI density; the terminal keeps its own `font_size`.
     #[serde(default = "default_ui_font_size")]
     pub ui_font_size: f32,
-    /// Per-machine override of the theme's base corner radius, in logical
-    /// pixels. `None` follows the theme. When set, every rounded surface uses
-    /// this radius (the theme's large radius keeps its proportion), so one
-    /// control unifies buttons, fields, rows, cards and dialogs.
-    #[serde(default)]
+    /// Per-machine base corner radius, in logical pixels. The default is
+    /// [`DEFAULT_CORNER_RADIUS`], so a fresh install already uses one value.
+    /// Every rounded surface follows it (the theme's large radius keeps its
+    /// proportion), so one control unifies buttons, fields, rows, cards and
+    /// dialogs. The field stays optional only so a `null` written by an older
+    /// build loads as the default instead of breaking the settings file;
+    /// [`AppSettings::normalize`] turns `None` into the default.
+    #[serde(default = "default_corner_radius")]
     pub corner_radius: Option<f32>,
     /// Terminal, editor and diff family. `Auto` keeps the theme's optional
     /// family and falls back to the embedded Nerd Font.
@@ -580,7 +583,7 @@ struct AppSettingsRaw {
     font_size: f32,
     #[serde(default = "default_ui_font_size")]
     ui_font_size: f32,
-    #[serde(default)]
+    #[serde(default = "default_corner_radius")]
     corner_radius: Option<f32>,
     #[serde(default)]
     code_font: FontChoice,
@@ -696,6 +699,13 @@ pub const MAX_UI_FONT_SIZE: f32 = 20.0;
 /// its shape.
 pub const MIN_CORNER_RADIUS: f32 = 0.0;
 pub const MAX_CORNER_RADIUS: f32 = 24.0;
+/// The radius a fresh install starts with. Overrides the theme's declared
+/// small radius, so the first launch already shows the unified value.
+pub const DEFAULT_CORNER_RADIUS: f32 = 4.0;
+
+fn default_corner_radius() -> Option<f32> {
+    Some(DEFAULT_CORNER_RADIUS)
+}
 /// Size of one rem at the default UI font size. `text_sm` (0.875 rem) equals
 /// [`DEFAULT_UI_FONT_SIZE`], which keeps the existing density untouched.
 pub const UI_REM_BASE: f32 = 16.0;
@@ -751,7 +761,7 @@ impl Default for AppSettings {
             theme: ThemeId::default(),
             font_size: default_font_size(),
             ui_font_size: default_ui_font_size(),
-            corner_radius: None,
+            corner_radius: default_corner_radius(),
             code_font: FontChoice::Auto,
             ui_font: FontChoice::Auto,
             disabled_agents: Vec::new(),
@@ -798,9 +808,11 @@ impl AppSettings {
     fn normalize_in_place(&mut self) {
         self.font_size = self.font_size.clamp(10.0, 22.0);
         self.ui_font_size = self.ui_font_size.clamp(MIN_UI_FONT_SIZE, MAX_UI_FONT_SIZE);
-        self.corner_radius = self
-            .corner_radius
-            .map(|radius| radius.clamp(MIN_CORNER_RADIUS, MAX_CORNER_RADIUS));
+        self.corner_radius = Some(
+            self.corner_radius
+                .unwrap_or(DEFAULT_CORNER_RADIUS)
+                .clamp(MIN_CORNER_RADIUS, MAX_CORNER_RADIUS),
+        );
         self.code_font = normalize_font_choice(std::mem::take(&mut self.code_font));
         self.ui_font = normalize_font_choice(std::mem::take(&mut self.ui_font));
         self.window_width = self.window_width.map(|width| width.clamp(760.0, 3840.0));
@@ -1158,7 +1170,16 @@ mod tests {
             .corner_radius,
             Some(MAX_CORNER_RADIUS)
         );
-        assert_eq!(AppSettings::default().normalize().corner_radius, None);
+        assert_eq!(
+            AppSettings::default().normalize().corner_radius,
+            Some(DEFAULT_CORNER_RADIUS)
+        );
+        // An older settings.json without the key also starts at 4 px, and a
+        // `null` written by an intermediate build loads as the default too.
+        let legacy: AppSettings = serde_json::from_str(r#"{"language":"zh"}"#).unwrap();
+        assert_eq!(legacy.corner_radius, Some(DEFAULT_CORNER_RADIUS));
+        let null_radius: AppSettings = serde_json::from_str(r#"{"corner_radius":null}"#).unwrap();
+        assert_eq!(null_radius.corner_radius, Some(DEFAULT_CORNER_RADIUS));
         assert_eq!(clamped.sidebar_width, 200.0);
         assert_eq!(clamped.sidebar_workspaces_height, 96.0);
         assert_eq!(clamped.editor_width, 1200.0);

@@ -1594,14 +1594,10 @@ impl CobDeckApp {
             theme,
             self.tr("Corner radius", "圆角"),
             Some((
-                SharedString::from(if self.settings.corner_radius.is_some() {
-                    self.tr(
-                        "Overrides the theme for the whole app.",
-                        "覆盖主题，应用到整个界面。",
-                    )
-                } else {
-                    self.tr("Follows the active theme.", "跟随当前主题。")
-                }),
+                SharedString::from(self.tr(
+                    "Applies to buttons, fields, rows, cards and dialogs.",
+                    "应用到按钮、输入框、列表行和对话框。",
+                )),
                 theme.muted,
             )),
             div()
@@ -1721,21 +1717,6 @@ impl CobDeckApp {
                 entity.update(cx, |this, _cx| this.save_settings());
             }
         };
-        let opacity_reset = self.settings.window_opacity.map(|_| {
-            kit::button(
-                div().id("window-opacity-theme"),
-                &self.theme,
-                kit::ButtonKind::Ghost,
-                kit::ButtonSize::Compact,
-            )
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.settings.window_opacity = None;
-                this.save_settings();
-                cx.notify();
-            }))
-            .child(self.tr("Theme", "主题"))
-            .into_any_element()
-        });
         let opacity_control = div()
             .flex()
             .items_center()
@@ -1760,17 +1741,6 @@ impl CobDeckApp {
                         self.theme.disabled
                     }))
                     .child(format!("{:.0}%", effective_opacity * 100.0)),
-            )
-            // The reset button appears only after the first override. Its slot
-            // is always reserved: letting the row grow under the pointer would
-            // move the track mid-drag and make the value jump.
-            .child(
-                div()
-                    .w(px(56.0))
-                    .flex_none()
-                    .flex()
-                    .justify_end()
-                    .children(opacity_reset),
             )
             .into_any_element();
         let opacity_hint = (!opacity_enabled).then(|| {
@@ -2026,7 +1996,7 @@ impl CobDeckApp {
         );
         let multi_host_row = self.settings_toggle_row(
             "setting-multi-host-window",
-            self.tr("Multi-hosts Mode", "Multi-hosts模式"),
+            self.tr("Multi-Hosts Mode", "Multi-Hosts模式"),
             false,
             self.settings.multi_host_window,
             SettingsToggle::MultiHostWindow,
