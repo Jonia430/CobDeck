@@ -2204,6 +2204,27 @@ impl CobDeckApp {
         cx.notify();
     }
 
+    /// Open the selected local file's containing folder, or the selected
+    /// folder itself, in the system file manager.
+    pub(super) fn open_in_folder(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.is_remote() {
+            return;
+        }
+        let Some(fs) = self.fs.as_ref() else {
+            return;
+        };
+        let is_dir = self
+            .tree
+            .explorer
+            .find(path)
+            .is_some_and(ExplorerNode::is_dir);
+        let directory = file_manager_directory(fs.root(), path, is_dir);
+        if let Err(error) = crate::platform::open_directory(&directory) {
+            log::warn!("open file location {}: {error}", directory.display());
+        }
+        cx.notify();
+    }
+
     /// Copy the FILES selection as absolute or workspace-relative paths, one
     /// per line, like Explorer's "Copy Path" / "Copy Relative Path".
     pub(super) fn copy_selected_paths(&mut self, relative: bool, cx: &mut Context<Self>) {
@@ -3441,6 +3462,18 @@ fn file_row_kind(rows: &[FileListRow], path: &str) -> Option<ExplorerKind> {
     })
 }
 
+fn file_manager_directory(root: &Path, path: &str, is_dir: bool) -> PathBuf {
+    let absolute = root.join(path);
+    if is_dir {
+        absolute
+    } else {
+        absolute
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| root.to_path_buf())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3490,6 +3523,16 @@ mod tests {
             paths_text("/ws/", true, &paths[..1], false),
             "/ws/src/main.rs"
         );
+    }
+
+    #[test]
+    fn open_in_folder_uses_the_parent_directory_for_files() {
+        let root = Path::new("workspace");
+        assert_eq!(
+            file_manager_directory(root, "src/main.rs", false),
+            root.join("src")
+        );
+        assert_eq!(file_manager_directory(root, "src", true), root.join("src"));
     }
 
     #[test]

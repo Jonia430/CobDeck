@@ -36,6 +36,12 @@ fn git_file_path(root: &str, path: &str, remote: bool) -> String {
     }
 }
 
+/// "Open in Folder" is a local-only operation; remote paths have no local
+/// file-manager location to reveal.
+fn file_location_menu_target<'a>(remote: bool, target: Option<&'a str>) -> Option<&'a str> {
+    if remote { None } else { target }
+}
+
 /// Move the keyboard highlight over the enabled rows. `enabled` holds the
 /// visual indices of rows that can run; `current` is the highlight before the
 /// move (an index into `enabled`). Wraps from the first/last enabled row.
@@ -877,6 +883,16 @@ impl CobDeckApp {
                         },
                         cx,
                     ));
+                    if let Some(path) = file_location_menu_target(remote, target.as_deref()) {
+                        let path = path.to_string();
+                        items.push(self.context_item(
+                            "ctx-files-open-location",
+                            self.tr("Open in Folder", "打开文件位置"),
+                            false,
+                            move |this, _window, cx| this.open_in_folder(&path, cx),
+                            cx,
+                        ));
+                    }
                 } else {
                     items.push(self.context_item(
                         "ctx-files-copy-root-path",
@@ -1224,7 +1240,17 @@ impl CobDeckApp {
 mod tests {
     use std::path::Path;
 
-    use super::{git_file_path, next_enabled_index};
+    use super::{file_location_menu_target, git_file_path, next_enabled_index};
+
+    #[test]
+    fn open_in_folder_is_only_available_for_local_rows() {
+        assert_eq!(
+            file_location_menu_target(false, Some("src/main.rs")),
+            Some("src/main.rs")
+        );
+        assert_eq!(file_location_menu_target(true, Some("src/main.rs")), None);
+        assert_eq!(file_location_menu_target(false, None), None);
+    }
 
     #[test]
     fn keyboard_navigation_skips_disabled_rows_and_stops_at_the_edges() {
