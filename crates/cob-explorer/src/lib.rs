@@ -281,6 +281,24 @@ impl ExplorerState {
         find_node(&self.nodes, path)
     }
 
+    /// Every directory whose children came from disk, including directories
+    /// inside collapsed branches. A manual refresh re-reads these listings so
+    /// a later expand cannot reveal children that were stale while hidden.
+    pub fn loaded_directory_paths(&self) -> Vec<String> {
+        fn collect(nodes: &[ExplorerNode], paths: &mut Vec<String>) {
+            for node in nodes {
+                if node.is_dir() && node.loaded {
+                    paths.push(node.entry.path.clone());
+                }
+                collect(&node.children, paths);
+            }
+        }
+
+        let mut paths = Vec::new();
+        collect(&self.nodes, &mut paths);
+        paths
+    }
+
     /// Replace a directory's children after a successful listing. The directory
     /// is marked loaded and expanded.
     pub fn set_children(&mut self, path: &str, mut children: Vec<ExplorerNode>) -> bool {
@@ -1223,6 +1241,22 @@ mod tests {
             .map(|node| node.entry.name.as_str())
             .collect();
         assert_eq!(roots, ["alpha", "beta"]);
+    }
+
+    #[test]
+    fn loaded_directory_paths_include_collapsed_branches() {
+        let mut state = ExplorerState::new();
+        state.set_nodes(vec![dir(
+            "target",
+            vec![dir("target/dist", vec![file("target/dist/app.exe")])],
+        )]);
+        state.set_expanded("target", false);
+        state.set_expanded("target/dist", false);
+
+        assert_eq!(
+            state.loaded_directory_paths(),
+            ["target".to_string(), "target/dist".to_string()]
+        );
     }
 
     #[test]

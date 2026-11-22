@@ -12,7 +12,7 @@ fn context_menu_size(target: &ContextMenuTarget, editor_count: usize) -> (f32, f
         // The Files menu now grows past the panel cap (copy-path entries plus
         // the explorer toggles), so clamp against the tallest it can be.
         ContextMenuTarget::Files { .. } => (220.0, 420.0),
-        ContextMenuTarget::FilesHeader { .. } => (198.0, 86.0),
+        ContextMenuTarget::FilesHeader => (198.0, 86.0),
         ContextMenuTarget::EditorTabList => {
             let rows = editor_count as f32;
             (250.0, (rows * 28.0 + 16.0).clamp(60.0, 420.0))
@@ -687,8 +687,7 @@ impl CobDeckApp {
                     cx,
                 ));
             }
-            ContextMenuTarget::FilesHeader { remote } => {
-                let remote = *remote;
+            ContextMenuTarget::FilesHeader => {
                 items.push(self.context_item(
                     "ctx-files-copy-root-path",
                     self.tr("Copy workspace path", "复制工作区路径"),
@@ -700,15 +699,7 @@ impl CobDeckApp {
                     "ctx-files-refresh",
                     self.tr("Refresh", "刷新"),
                     false,
-                    move |this, _window, cx| {
-                        if remote {
-                            this.tree.explorer.set_nodes(Vec::new());
-                            this.reload_tree(cx);
-                        } else {
-                            this.reload_tree(cx);
-                            cx.notify();
-                        }
-                    },
+                    move |this, _window, cx| this.refresh_files_tree(None, cx),
                     cx,
                 ));
             }
@@ -717,6 +708,7 @@ impl CobDeckApp {
                 let paste_target = target.clone();
                 let new_file_target = target.clone();
                 let new_dir_target = target.clone();
+                let refresh_target = target.clone();
                 let has_selection = if remote {
                     self.tree.selected_path().is_some()
                 } else {
@@ -908,13 +900,7 @@ impl CobDeckApp {
                     self.tr("Refresh", "刷新"),
                     false,
                     move |this, _window, cx| {
-                        if remote {
-                            this.tree.explorer.set_nodes(Vec::new());
-                            this.reload_tree(cx);
-                        } else {
-                            this.reload_tree(cx);
-                            cx.notify();
-                        }
+                        this.refresh_files_tree(refresh_target.as_deref(), cx);
                     },
                     cx,
                 ));

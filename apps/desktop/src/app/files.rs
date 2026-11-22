@@ -550,6 +550,27 @@ impl CobDeckApp {
         cx.notify();
     }
 
+    /// Manual FILES refresh. Header/blank-menu refresh re-reads every directory
+    /// already loaded in the tree, while a row-menu refresh targets that row's
+    /// directory (or its parent for a file). Root-only reloads preserve loaded
+    /// children by design, so they cannot discover a new entry such as
+    /// `target/dist` after an ignored build path changes on disk.
+    pub(super) fn refresh_files_tree(&mut self, target: Option<&str>, cx: &mut Context<Self>) {
+        let targeted_dir =
+            target.and_then(|path| manual_refresh_directory(&self.tree.explorer, path));
+        if let Some(dir) = targeted_dir {
+            self.refresh_tree_dir_force(&dir, cx);
+            return;
+        }
+
+        let loaded_dirs = self.tree.explorer.loaded_directory_paths();
+        self.reload_tree(cx);
+        for dir in loaded_dirs {
+            self.refresh_tree_dir(&dir, cx);
+        }
+        cx.notify();
+    }
+
     fn apply_root_listing(
         &mut self,
         result: Result<Listing, FsError>,
@@ -1134,12 +1155,22 @@ impl CobDeckApp {
     }
 
     pub(super) fn refresh_tree_dir(&mut self, dir: &str, cx: &mut Context<Self>) {
+        self.refresh_tree_dir_inner(dir, false, cx);
+    }
+
+    fn refresh_tree_dir_force(&mut self, dir: &str, cx: &mut Context<Self>) {
+        self.refresh_tree_dir_inner(dir, true, cx);
+    }
+
+    fn refresh_tree_dir_inner(&mut self, dir: &str, force: bool, cx: &mut Context<Self>) {
         if dir.is_empty() {
             self.reload_tree(cx);
             return;
         }
-        let loaded = self.tree.explorer.find(dir).is_some_and(|node| node.loaded);
-        if !loaded {
+        let Some(node) = self.tree.explorer.find(dir) else {
+            return;
+        };
+        if !force && !node.loaded {
             return;
         }
         let Some(service) = self.files_service() else {
@@ -3100,7 +3131,7 @@ impl CobDeckApp {
                                 return;
                             }
                             this.open_context_menu(
-                                ContextMenuTarget::FilesHeader { remote },
+                                ContextMenuTarget::FilesHeader,
                                 f32::from(event.position.x),
                                 f32::from(event.position.y),
                                 window,
@@ -3140,12 +3171,7 @@ impl CobDeckApp {
                     if !this.finish_inline_file_edit(window, cx) {
                         return;
                     }
-                    if remote {
-                        this.reload_tree(cx);
-                    } else {
-                        this.reload_tree(cx);
-                        cx.notify();
-                    }
+                    this.refresh_files_tree(None, cx);
                 }))
                 .child("↻"),
             )
@@ -3486,6 +3512,20 @@ fn file_manager_directory(root: &Path, path: &str, is_dir: bool) -> PathBuf {
     }
 }
 
+fn manual_refresh_directory(explorer: &ExplorerState, target: &str) -> Option<String> {
+    match explorer.find(target) {
+        Some(node) if node.is_dir() => Some(target.to_string()),
+        Some(_) => {
+            let parent = parent_path(target);
+            (!parent.is_empty()).then_some(parent)
+        }
+        // The target may have been removed between opening the menu and
+        // clicking Refresh; re-list its path so a recreated folder can
+        // reappear.
+        None => Some(target.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3552,6 +3592,25 @@ mod tests {
             root.join("src")
         );
         assert_eq!(file_manager_directory(root, "src", true), root.join("src"));
+    }
+
+    #[test]
+    fn manual_refresh_targets_the_context_directory() {
+        let mut explorer = ExplorerState::new();
+        explorer.set_nodes(vec![
+            ExplorerNode::new(ExplorerEntry::dir("target", "target")),
+            ExplorerNode::new(ExplorerEntry::file("Cargo.toml", "Cargo.toml")),
+        ]);
+
+        assert_eq!(
+            manual_refresh_directory(&explorer, "target"),
+            Some("target".to_string())
+        );
+        assert_eq!(
+            manual_refresh_directory(&explorer, "target/dist"),
+            Some("target/dist".to_string())
+        );
+        assert_eq!(manual_refresh_directory(&explorer, "Cargo.toml"), None);
     }
 
     #[test]
