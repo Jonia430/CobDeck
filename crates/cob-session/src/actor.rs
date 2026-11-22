@@ -687,6 +687,11 @@ pub fn spawn_local(config: SessionConfig) -> anyhow::Result<SessionHandle> {
             kind: SessionKind::Local,
             shell_pid,
             palette: config.palette,
+            // Windows' console host paints PowerShell's line editor with the
+            // console's legacy "grey on black" default attribute, which an
+            // older host reports as an explicit ANSI black background. Paint it
+            // as the terminal background instead of a visible band.
+            black_background_is_default: cfg!(windows) && shell::is_powershell(&spec.program),
         },
         backend,
         feed_rx,
@@ -731,6 +736,9 @@ pub fn spawn_stream(
             // Stream sessions start with the built-in palette; the UI pushes
             // the active theme with `SessionHandle::set_palette`.
             palette: Palette::default(),
+            // A remote shell writes its own colours; only a Windows console
+            // host reports defaults as ANSI black.
+            black_background_is_default: false,
         },
         backend,
         feed_rx,
@@ -752,6 +760,11 @@ struct ActorConfig {
     kind: SessionKind,
     shell_pid: Option<u32>,
     palette: Palette,
+    /// The pane's shell draws its command line through the Windows console's
+    /// legacy attributes, so an explicit ANSI black background from it means the
+    /// console default. See
+    /// [`cob_term::TerminalOptions::black_background_is_default`].
+    black_background_is_default: bool,
 }
 
 fn spawn_actor(
@@ -772,6 +785,7 @@ fn spawn_actor(
         kind,
         shell_pid,
         palette,
+        black_background_is_default,
     } = config;
     let tracker = StatusTracker::new(label.clone(), 0);
     let started = tracker.started_at();
@@ -795,6 +809,7 @@ fn spawn_actor(
             // replays history. Unix PTYs and SSH keep the pull.
             let options = cob_term::TerminalOptions {
                 resize_pull_scrollback: !(cfg!(windows) && kind == SessionKind::Local),
+                black_background_is_default,
             };
             let mut terminal = Terminal::new_with_options(cols, rows, scrollback, options);
             terminal.set_palette(palette);
@@ -1995,6 +2010,7 @@ mod tests {
                 kind: SessionKind::Local,
                 shell_pid: None,
                 palette: Palette::default(),
+                black_background_is_default: false,
             },
             backend,
             feed_rx,

@@ -147,11 +147,7 @@ pub fn resolve(program: Option<&str>, args: &[String], label: &str) -> ShellSpec
 /// A session that already starts its own `-Command`/`-File` keeps it, since
 /// the caller asked for that exact command.
 pub fn with_readline(mut spec: ShellSpec) -> ShellSpec {
-    let stem = Path::new(&spec.program)
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if !matches!(stem.as_str(), "pwsh" | "powershell") {
+    if !is_powershell(&spec.program) {
         return spec;
     }
     let has = |flag: &str| spec.args.iter().any(|arg| arg.eq_ignore_ascii_case(flag));
@@ -171,6 +167,19 @@ pub fn with_readline(mut spec: ShellSpec) -> ShellSpec {
     spec.args.push("-Command".to_string());
     spec.args.push(PSREADLINE_EMACS.as_str().to_string());
     spec
+}
+
+/// Whether `program` is Windows PowerShell or PowerShell 7.
+///
+/// Both draw their command line with the legacy console API, which is the one
+/// case where a Windows console host can report the console's default
+/// background as an explicit ANSI black; see
+/// `cob_term::TerminalOptions::black_background_is_default`.
+pub fn is_powershell(program: &Path) -> bool {
+    program
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|stem| matches!(stem.as_str(), "pwsh" | "powershell"))
 }
 
 /// Quote one argument for a POSIX shell (single quotes, embedded quotes
@@ -218,6 +227,18 @@ mod tests {
             env: Vec::new(),
             label: "test".into(),
         }
+    }
+
+    #[test]
+    fn only_powershell_is_recognised() {
+        assert!(is_powershell(Path::new(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        )));
+        assert!(is_powershell(Path::new("pwsh")));
+        assert!(is_powershell(Path::new("PowerShell.EXE")));
+        assert!(!is_powershell(Path::new("cmd.exe")));
+        assert!(!is_powershell(Path::new("/bin/bash")));
+        assert!(!is_powershell(Path::new("powershell-ish")));
     }
 
     #[test]

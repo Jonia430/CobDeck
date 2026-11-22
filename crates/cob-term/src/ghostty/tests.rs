@@ -44,6 +44,52 @@ fn default_background_cells_are_marked() {
     assert!(!frame.cells[3].bg_default, "INVERSE paints the foreground");
 }
 
+/// Windows' console host reports PowerShell's line editor with the console's
+/// legacy "grey on black" default attribute. A host that predates
+/// microsoft/terminal#6698 renders that as an explicit ANSI black
+/// background, and PSReadLine only re-sends the shortened line after
+/// Backspace, so the cells it stopped covering kept the black band. With
+/// `black_background_is_default` that background is the pane base again.
+#[test]
+fn powershell_legacy_default_background_does_not_paint_a_band() {
+    // A prompt, five typed spaces, then one Backspace: the host repaints
+    // the shorter line and leaves the last cell exactly as it was.
+    let paint = concat!(
+        "PS C:\\> ",
+        "\x1b[40m     \x1b[0m",
+        "\x1b[1;9H\x1b[40m    \x1b[0m",
+        "\x1b[1;13H"
+    )
+    .as_bytes();
+
+    let mut console = Terminal::new(20, 2, 10);
+    console.feed(paint);
+    let frame = console.frame();
+    assert!(
+        !frame.cells[8].bg_default,
+        "the host really asked for ANSI black"
+    );
+    assert_eq!(frame.cells[8].bg, Palette::default().ansi[0]);
+
+    let mut powershell = Terminal::new_with_options(
+        20,
+        2,
+        10,
+        crate::TerminalOptions {
+            black_background_is_default: true,
+            ..crate::TerminalOptions::default()
+        },
+    );
+    powershell.feed(paint);
+    let frame = powershell.frame();
+    for col in 8..13 {
+        assert!(
+            frame.cells[col].bg_default,
+            "column {col} must paint the pane base, not a black band"
+        );
+    }
+}
+
 #[test]
 fn sgr_58_underline_colour_reaches_the_frame() {
     let mut term = Terminal::new(10, 2, 10);

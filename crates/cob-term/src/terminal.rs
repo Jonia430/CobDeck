@@ -82,10 +82,18 @@ impl EventListener for Listener {
     }
 }
 
+/// ANSI 0 by either spelling: `SGR 40` names black, `SGR 48;5;0` indexes it.
+fn is_ansi_black(color: Color) -> bool {
+    matches!(color, Color::Named(NamedColor::Black) | Color::Indexed(0))
+}
+
 pub struct Terminal {
     term: Term<Listener>,
     parser: Processor,
     palette: Palette,
+    /// Paint an explicit ANSI black background as the default background. See
+    /// [`TerminalOptions::black_background_is_default`](crate::TerminalOptions).
+    black_background_is_default: bool,
     cols: u16,
     rows: u16,
     /// Painted cell size in device-independent pixels, reported by the UI.
@@ -109,14 +117,17 @@ struct PostResizeRepaint {
 
 impl Terminal {
     /// Backend-parity constructor. The alacritty backend has no pull option, so
-    /// the options are ignored; only the Ghostty backend consumes them.
+    /// `resize_pull_scrollback` is ignored here; `black_background_is_default`
+    /// is honoured by both backends.
     pub fn new_with_options(
         cols: u16,
         rows: u16,
         scrollback: usize,
-        _options: crate::TerminalOptions,
+        options: crate::TerminalOptions,
     ) -> Self {
-        Self::new(cols, rows, scrollback)
+        let mut terminal = Self::new(cols, rows, scrollback);
+        terminal.black_background_is_default = options.black_background_is_default;
+        terminal
     }
 
     pub fn new(cols: u16, rows: u16, scrollback: usize) -> Self {
@@ -135,6 +146,7 @@ impl Terminal {
             term,
             parser: Processor::new(),
             palette: Palette::default(),
+            black_background_is_default: false,
             cols,
             rows,
             // Unknown until the UI paints the pane; a real value replaces
@@ -396,9 +408,13 @@ impl Terminal {
             let (fg, bg) = self.palette.cell_colors(cell.fg, cell.bg, flags);
             // Only a cell that never received an SGR background may show the
             // pane surface. INVERSE swaps the two colours, so its resolved
-            // background is a real foreground colour, not the pane base.
+            // background is a real foreground colour, not the pane base. An
+            // explicit black counts as "no background" when the host renders
+            // the console's legacy default that way (see
+            // `TerminalOptions::black_background_is_default`).
             let bg_default = !flags.contains(Flags::INVERSE)
-                && matches!(cell.bg, Color::Named(NamedColor::Background));
+                && (matches!(cell.bg, Color::Named(NamedColor::Background))
+                    || (self.black_background_is_default && is_ansi_black(cell.bg)));
             let style = Style {
                 bold: flags.contains(Flags::BOLD),
                 italic: flags.intersects(Flags::ITALIC | Flags::BOLD_ITALIC),
@@ -1257,6 +1273,52 @@ mod tests {
             frame.cells[5].bg_default,
             "cells past the output still use the pane base"
         );
+    }
+
+    /// Windows' console host reports PowerShell's line editor with the console's
+    /// legacy "grey on black" default attribute. A host that predates
+    /// microsoft/terminal#6698 renders that as an explicit ANSI black
+    /// background, and PSReadLine only re-sends the shortened line after
+    /// Backspace, so the cells it stopped covering kept the black band. With
+    /// `black_background_is_default` that background is the pane base again.
+    #[test]
+    fn powershell_legacy_default_background_does_not_paint_a_band() {
+        // A prompt, five typed spaces, then one Backspace: the host repaints
+        // the shorter line and leaves the last cell exactly as it was.
+        let paint = concat!(
+            "PS C:\\> ",
+            "\x1b[40m     \x1b[0m",
+            "\x1b[1;9H\x1b[40m    \x1b[0m",
+            "\x1b[1;13H"
+        )
+        .as_bytes();
+
+        let mut console = Terminal::new(20, 2, 10);
+        console.feed(paint);
+        let frame = console.frame();
+        assert!(
+            !frame.cells[8].bg_default,
+            "the host really asked for ANSI black"
+        );
+        assert_eq!(frame.cells[8].bg, Palette::default().ansi[0]);
+
+        let mut powershell = Terminal::new_with_options(
+            20,
+            2,
+            10,
+            crate::TerminalOptions {
+                black_background_is_default: true,
+                ..crate::TerminalOptions::default()
+            },
+        );
+        powershell.feed(paint);
+        let frame = powershell.frame();
+        for col in 8..13 {
+            assert!(
+                frame.cells[col].bg_default,
+                "column {col} must paint the pane base, not a black band"
+            );
+        }
     }
 
     #[test]

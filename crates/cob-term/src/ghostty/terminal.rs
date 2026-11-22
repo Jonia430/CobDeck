@@ -254,6 +254,9 @@ pub struct Terminal {
     cell_width: u16,
     cell_height: u16,
     palette: Palette,
+    /// Paint an explicit ANSI black background as the default background. See
+    /// [`TerminalOptions::black_background_is_default`](crate::TerminalOptions).
+    black_background_is_default: bool,
     generation: u64,
     last_output: Instant,
     held: bool,
@@ -388,6 +391,7 @@ impl Terminal {
                 cell_width: 0,
                 cell_height: 0,
                 palette: Palette::default(),
+                black_background_is_default: options.black_background_is_default,
                 generation: 0,
                 last_output: Instant::now(),
                 held: false,
@@ -927,7 +931,8 @@ impl Terminal {
             // not capped: an empty iterator collects to a slice with no
             // allocation, which is what ordinary cells pay.
             let zero: Box<[char]> = chars.collect();
-            let (fg_raw, bg_raw, bg_default, style_out) = resolve_style(&style, palette);
+            let (fg_raw, bg_raw, bg_default, style_out) =
+                resolve_style(&style, palette, self.black_background_is_default);
             let index = row * self.cols as usize + column;
             out[index] = FrameCell {
                 ch,
@@ -1370,12 +1375,22 @@ impl Drop for Terminal {
 /// attribute flags. The resolved `fg`/`bg` here follow the same rules as the
 /// alacritty backend's [`Palette::cell_colors`]: bold brightens ANSI 0-7,
 /// faint dims, inverse swaps, and hidden paints the background.
-fn resolve_style(style: &sys::Style, palette: &Palette) -> (Rgb, Rgb, bool, Style) {
+fn resolve_style(
+    style: &sys::Style,
+    palette: &Palette,
+    black_background_is_default: bool,
+) -> (Rgb, Rgb, bool, Style) {
     let bold = style.flags & sys::STYLE_FLAG_BOLD != 0;
     let mut fg = resolve_color(&style.fg_color, palette, bold, palette.foreground);
     let mut bg = resolve_color(&style.bg_color, palette, false, palette.background);
-    let bg_default =
-        style.bg_color.tag == sys::STYLE_COLOR_NONE && style.flags & sys::STYLE_FLAG_INVERSE == 0;
+    // An explicit black counts as "no background" when the host renders the
+    // console's legacy default that way (see
+    // `TerminalOptions::black_background_is_default`).
+    let explicit_black = black_background_is_default
+        && style.bg_color.tag == sys::STYLE_COLOR_PALETTE
+        && style.bg_color.value[0] == 0;
+    let bg_default = (style.bg_color.tag == sys::STYLE_COLOR_NONE || explicit_black)
+        && style.flags & sys::STYLE_FLAG_INVERSE == 0;
 
     if style.flags & sys::STYLE_FLAG_FAINT != 0 {
         fg = fg.mix(palette.background, 0.35);
