@@ -402,6 +402,7 @@ cargo check -p cobdeck --all-targets --features vt-ghostty  # 成功
 | DA 身份 | 库默认 `CSI ? 62 ; 22 c`（VT220 + ANSI color；alacritty 为 `?6c`），XTVERSION 回 `CobDeck` | 已用 `device_attribute_identity_is_pinned` 钉死；保留更强的响应，vendor 升级若改默认会直接失败 |
 | Kitty 按键释放 | 只发 press；开启 `REPORT_EVENTS` 的程序收不到 release/repeat，依赖抬起的交互（部分游戏、按住操作）不完整 | 在 UI 侧补释放事件，或把按键路由进 actor 后由内核编码 |
 | DEC 66 / modifyOtherKeys | 不在 `Modes`，encoder 这两项保持库默认 | 需要时把状态补进 `Modes` 再传给 encoder |
+| `ACTIVE_SCREEN` 读出边界（已修复） | 库写的是 4 字节的 `GhosttyTerminalScreen` 枚举，曾读进 1 字节 `bool`，越界改写相邻栈变量，`mouse_mode`/`alternate_screen` 变成随机值；表现为 Codex 的滚轮变成 Up/Down | 已改为 `i32` 读取并加回归测试 `mouse_reporting_and_the_active_screen_are_reported_together`（2026-11-22） |
 
 ## 13. 修订记录（追加）
 

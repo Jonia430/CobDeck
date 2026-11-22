@@ -590,14 +590,20 @@ impl Terminal {
         } else {
             MouseMode::Off
         };
-        let mut alternate_screen = false;
+        // `ACTIVE_SCREEN` writes a `GhosttyTerminalScreen` (a C enum, four
+        // bytes). Reading it into a `bool` let the library overwrite three
+        // neighbouring stack bytes, which showed up as a garbage mouse mode:
+        // Codex enables `?1003;1006h`, yet the wheel fell through to the
+        // alternate-screen Up/Down path.
+        let mut screen: i32 = sys::SCREEN_PRIMARY;
         unsafe {
             sys::ghostty_terminal_get(
                 self.terminal.as_ptr(),
                 sys::data::ACTIVE_SCREEN,
-                &mut alternate_screen as *mut bool as *mut c_void,
+                &mut screen as *mut i32 as *mut c_void,
             );
         }
+        let alternate_screen = screen == sys::SCREEN_ALTERNATE;
         let mut kitty_keyboard = 0u8;
         unsafe {
             sys::ghostty_terminal_get(

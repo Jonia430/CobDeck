@@ -63,6 +63,7 @@
 - [x] Kitty graphics 策略：定为“接受但空白”。实测 `storage limit=0` 时库完全静默（客户端只能等超时），小 limit 会回 `ENOMEM`（误导），都更糟；保留默认 10 MB 并回 `OK`，用 `kitty_graphics_answer_ok_without_rendering` 钉住。
 - [ ] 同步输出 hold 期间的 agent 轮询已加门控（`!terminal.synchronized()`），需在真实 SSH/Claude Code 下复核徽章不闪。
 - [ ] 内存使用查询（`DATA_MEMORY_USAGE` 需要 sized struct）若要做诊断面板再补。
+- [x] `ACTIVE_SCREEN` 越界读（2026-11-22）：库写 4 字节枚举，曾读进 1 字节 `bool`，踩坏相邻栈变量，导致 `mouse_mode`/`alternate_screen` 随机；Codex 滚轮变成 Up/Down 就是它。已改为 `i32` 并加回归测试。
 - [ ] 字素簇的鼠标/光标映射：2027 开启后一个 cell 可含多个码点，`char_index`/`row_content_end` 仍按字符计数；宽字符原有处理未变，但 emoji 密集行上的点击定位、输入行镜像需实机复核。
 - [ ] 搜索的混合大小写非 ASCII 词（`éCOLE`）：lower/upper/title 变体覆盖不到，需要上游 Unicode 折叠能力；已写入 LIMITATIONS。
 

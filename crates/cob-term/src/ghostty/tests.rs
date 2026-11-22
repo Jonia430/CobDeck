@@ -456,3 +456,24 @@ fn a_zwj_emoji_family_stays_in_one_cell() {
     assert!(cell.wide, "a ZWJ family paints as a double-width glyph");
     assert!(frame.cell(0, 1).expect("spacer").spacer);
 }
+
+/// `ACTIVE_SCREEN` writes a four-byte C enum. Reading it into a `bool` let
+/// the library overwrite three neighbouring stack bytes, so `mouse_mode` and
+/// `alternate_screen` came back as garbage: Codex enables `?1003;1006h`, yet
+/// the wheel fell through to the alternate-screen Up/Down path.
+#[test]
+fn mouse_reporting_and_the_active_screen_are_reported_together() {
+    let mut term = Terminal::new(20, 5, 100);
+    term.feed(b"[?1049h[?1003;1006h");
+    let modes = term.modes();
+    assert!(modes.mouse_reporting(), "{modes:?}");
+    assert!(modes.sgr_mouse, "{modes:?}");
+    assert!(modes.alternate_screen, "{modes:?}");
+
+    // Leaving the alternate screen clears only the screen.
+    term.feed(b"[?1049l");
+    let modes = term.modes();
+    assert!(!modes.alternate_screen, "{modes:?}");
+    assert!(modes.mouse_reporting(), "{modes:?}");
+    assert!(modes.sgr_mouse, "{modes:?}");
+}

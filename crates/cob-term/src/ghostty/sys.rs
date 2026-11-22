@@ -345,6 +345,10 @@ pub mod key {
     pub const F1: i32 = 121;
 }
 
+/// Active screen values (`GhosttyTerminalScreen`, a four-byte C enum).
+pub const SCREEN_PRIMARY: i32 = 0;
+pub const SCREEN_ALTERNATE: i32 = 1;
+
 /// Cursor shape values reported by the render state.
 pub const CURSOR_STYLE_BAR: i32 = 0;
 pub const CURSOR_STYLE_BLOCK: i32 = 1;
