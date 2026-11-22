@@ -73,14 +73,18 @@ impl CobDeckApp {
                     true
                 }
                 "up" => {
-                    if self.palette_index > 0 {
-                        self.palette_index -= 1;
+                    let previous = self.palette_index;
+                    self.palette_index = self.palette_index.saturating_sub(1);
+                    if self.palette_index != previous {
+                        cx.notify();
                     }
                     true
                 }
                 "down" => {
-                    if self.palette_index + 1 < self.palette_results.len() {
-                        self.palette_index += 1;
+                    let next = self.palette_index.saturating_add(1);
+                    if next < self.palette_results.len() {
+                        self.palette_index = next;
+                        cx.notify();
                     }
                     true
                 }
