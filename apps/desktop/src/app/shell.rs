@@ -1862,6 +1862,8 @@ impl CobDeckApp {
                     &self.theme,
                     false,
                 )
+                .rounded_tl(px(0.0))
+                .rounded_tr(px(0.0))
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.sidebar_open = false;
                     cx.notify();
