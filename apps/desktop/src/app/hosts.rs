@@ -802,7 +802,7 @@ impl CobDeckApp {
             .find_saved(&identity.host, identity.port, &identity.user)
             .cloned();
         match saved {
-            Some(saved) if saved.is_key() || saved.is_agent() || saved.has_secret() => {
+            Some(saved) if self.connections.can_connect_saved(&saved) => {
                 self.connect_saved_session(saved, window, cx);
             }
             Some(saved) => {

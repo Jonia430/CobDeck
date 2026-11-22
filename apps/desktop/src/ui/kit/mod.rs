@@ -20,6 +20,7 @@
 pub mod button;
 pub mod overlay;
 pub mod row;
+pub mod select;
 pub mod slider;
 pub mod splitter;
 pub mod surface;
@@ -34,6 +35,7 @@ pub use row::{
     ActionTone, ROW_HEIGHT, RowKey, RowModifiers, RowNav, RowProps, RowState, RowText,
     RowTransition, classify_key, disclosure, row, row_action, text_action,
 };
+pub use select::{select_menu, select_trigger};
 pub use slider::slider;
 pub use splitter::{hline, vline};
 pub use surface::{card, menu_surface, palette};

@@ -8,8 +8,14 @@
 use super::*;
 
 use cob_connections::{
-    LoadWarning, RecentEntry, RecentStore, SavedAuth, SavedSession, SavedSessions,
+    LoadWarning, RecentEntry, RecentStore, SavedAuth, SavedOneKey, SavedSession, SavedSessions,
 };
+
+pub(crate) struct OneKeySave {
+    pub(crate) label: String,
+    pub(crate) user: String,
+    pub(crate) password: cob_secret::SecretString,
+}
 
 /// One saved session as the SSH picker and the connect form show it.
 pub(crate) struct SavedSessionRow {
@@ -81,6 +87,28 @@ impl Connections {
         self.saved.sessions()
     }
 
+    pub(crate) fn one_keys(&self) -> &[SavedOneKey] {
+        self.saved.one_keys()
+    }
+
+    pub(crate) fn find_one_key(&self, id: &str) -> Option<&SavedOneKey> {
+        self.saved.one_key(id)
+    }
+
+    pub(crate) fn one_key_secret(&self, id: &str) -> Result<Option<String>, String> {
+        self.saved
+            .one_key_secret(id)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn latest_one_key_id(&self) -> Option<&str> {
+        self.saved
+            .one_keys()
+            .iter()
+            .max_by_key(|key| key.updated_at)
+            .map(|key| key.id.as_str())
+    }
+
     /// Saved sessions ordered by most recent use, ready to paint.
     pub(crate) fn sorted_sessions(&self) -> Rc<Vec<SavedSessionRow>> {
         if let Some(rows) = self.sorted.borrow().as_ref() {
@@ -114,6 +142,52 @@ impl Connections {
 
     pub(crate) fn secret(&self, id: &str) -> Result<Option<String>, String> {
         self.saved.secret(id).map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn can_connect_saved(&self, session: &SavedSession) -> bool {
+        match &session.auth {
+            SavedAuth::Password { .. } => session.has_secret(),
+            SavedAuth::Key { .. } => true,
+            SavedAuth::OneKey { key_id } => self
+                .find_one_key(key_id)
+                .is_some_and(SavedOneKey::has_secret),
+        }
+    }
+
+    /// Resolve the reusable authentication row into the transport's concrete
+    /// password or key form. A OneKey also owns the remote user.
+    pub(crate) fn auth_for_saved(
+        &self,
+        session: &SavedSession,
+    ) -> Result<(String, SshAuth), String> {
+        let secret = self
+            .secret(&session.id)
+            .map_err(|error| format!("{error}"))?;
+        match &session.auth {
+            SavedAuth::Password { .. } => {
+                let password = secret
+                    .filter(|secret| !secret.is_empty())
+                    .ok_or_else(|| "the saved password is not available".to_string())?;
+                Ok((session.user.clone(), SshAuth::Password(password.into())))
+            }
+            SavedAuth::Key { path, .. } => Ok((
+                session.user.clone(),
+                SshAuth::Key {
+                    path: path.clone(),
+                    passphrase: secret.filter(|secret| !secret.is_empty()).map(Into::into),
+                },
+            )),
+            SavedAuth::OneKey { key_id } => {
+                let key = self
+                    .find_one_key(key_id)
+                    .ok_or_else(|| "the saved OneKey is not available".to_string())?;
+                let password = self
+                    .one_key_secret(key_id)?
+                    .filter(|secret| !secret.is_empty())
+                    .ok_or_else(|| "the saved OneKey password is not available".to_string())?;
+                Ok((key.user.clone(), SshAuth::Password(password.into())))
+            }
+        }
     }
 
     /// Another window shares these files. Re-read before every mutation so a
@@ -161,19 +235,21 @@ impl Connections {
     }
 
     /// Persist a successful connection. Passwords and key passphrases are
-    /// encrypted by `cob-secret` before the file is written. Returns the id of
-    /// the profile that was inserted or updated.
-    pub(crate) fn remember(
+    /// encrypted by `cob-secret` before the file is written. A supplied auth
+    /// record lets the session reference a reusable OneKey instead of copying
+    /// its password. Returns the id of the inserted or updated profile.
+    pub(crate) fn remember_with_auth(
         &mut self,
         config: &SshConfig,
         ip: Option<&str>,
+        auth_override: Option<SavedAuth>,
     ) -> Result<String, String> {
         self.reload_saved();
-        let auth = match &config.auth {
+        let auth = auth_override.unwrap_or_else(|| match &config.auth {
             SshAuth::Password(_) => SavedAuth::password(),
             SshAuth::Key { path, .. } => SavedAuth::key(path.clone()),
-            SshAuth::Agent => SavedAuth::agent(),
-        };
+        });
+        let uses_one_key = matches!(auth, SavedAuth::OneKey { .. });
         let id = self
             .saved
             .upsert(
@@ -185,13 +261,17 @@ impl Connections {
                 auth,
             )
             .map_err(|error| error.to_string())?;
-        let secret = match &config.auth {
-            SshAuth::Password(password) if !password.is_empty() => Some(password.as_str()),
-            SshAuth::Key {
-                passphrase: Some(passphrase),
-                ..
-            } if !passphrase.is_empty() => Some(passphrase.as_str()),
-            _ => None,
+        let secret = if uses_one_key {
+            None
+        } else {
+            match &config.auth {
+                SshAuth::Password(password) if !password.is_empty() => Some(password.as_str()),
+                SshAuth::Key {
+                    passphrase: Some(passphrase),
+                    ..
+                } if !passphrase.is_empty() => Some(passphrase.as_str()),
+                _ => None,
+            }
         };
         let mut secret_error = None;
         if let Some(secret) = secret {
@@ -209,6 +289,23 @@ impl Connections {
             Some(error) => Err(error),
             None => Ok(id),
         }
+    }
+
+    pub(crate) fn save_one_key(
+        &mut self,
+        label: &str,
+        user: &str,
+        password: &str,
+    ) -> Result<String, String> {
+        self.reload_saved();
+        let id = self
+            .saved
+            .save_one_key(label, user, password)
+            .map_err(|error| error.to_string())?;
+        self.saved
+            .save(&self.saved_path)
+            .map_err(|error| error.to_string())?;
+        Ok(id)
     }
 
     pub(crate) fn update_ip(&mut self, host: &str, port: u16, user: &str, ip: Option<&str>) {
@@ -311,7 +408,8 @@ impl CobDeckApp {
                     None => {
                         self.fill_ssh_account(&user, &host, port, cx);
                         self.ssh.use_key = false;
-                        self.ssh.use_agent = false;
+                        self.ssh.use_one_key = false;
+                        self.ssh.selected_one_key = None;
                         self.ssh.trust_new = false;
                     }
                 }
@@ -323,7 +421,7 @@ impl CobDeckApp {
 
                 let can_reconnect = saved
                     .as_ref()
-                    .is_some_and(|saved| saved.is_key() || saved.is_agent() || saved.has_secret());
+                    .is_some_and(|saved| self.connections.can_connect_saved(saved));
                 if can_reconnect {
                     self.connect_ssh(window, cx);
                 } else {
@@ -347,22 +445,49 @@ impl CobDeckApp {
         match &saved.auth {
             SavedAuth::Key { path, .. } => {
                 self.ssh.use_key = true;
-                self.ssh.use_agent = false;
+                self.ssh.use_one_key = false;
+                self.ssh.selected_one_key = None;
                 self.ssh.key_path.update(cx, |field, cx| {
                     field.set_value(display_path(path), cx);
                 });
             }
             SavedAuth::Password { .. } => {
                 self.ssh.use_key = false;
-                self.ssh.use_agent = false;
+                self.ssh.use_one_key = false;
+                self.ssh.selected_one_key = None;
             }
-            SavedAuth::Agent => {
+            SavedAuth::OneKey { key_id } => {
                 self.ssh.use_key = false;
-                self.ssh.use_agent = true;
+                self.ssh.use_one_key = true;
+                self.ssh.selected_one_key = Some(key_id.clone());
+                if let Some(key) = self.connections.find_one_key(key_id) {
+                    self.ssh.user.update(cx, |field, cx| {
+                        field.set_value(key.user.clone(), cx);
+                    });
+                }
             }
         }
+        self.ssh.one_key_picker_open = false;
+        self.ssh.save_as_one_key = false;
         self.ssh.trust_new = saved.accept_unknown_host_key;
         self.ssh.error = None;
+    }
+
+    pub(crate) fn apply_one_key(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(key) = self.connections.find_one_key(id) else {
+            self.ssh.selected_one_key = None;
+            return;
+        };
+        let user = key.user.clone();
+        self.ssh.selected_one_key = Some(id.to_string());
+        self.ssh.use_key = false;
+        self.ssh.use_one_key = true;
+        self.ssh.user.update(cx, |field, cx| {
+            field.set_value(user, cx);
+        });
+        self.ssh.password.update(cx, |field, cx| {
+            field.clear(cx);
+        });
     }
 
     pub(crate) fn fill_ssh_account(
@@ -385,8 +510,9 @@ impl CobDeckApp {
     }
 
     pub(crate) fn focus_ssh_secret(&self, window: &mut Window, cx: &Context<Self>) {
-        // The agent supplies its own key; there is no secret field to focus.
-        let field = if self.ssh.use_agent {
+        // A OneKey owns its account and secret, so there is no editable secret
+        // field to focus until the form switches back to password auth.
+        let field = if self.ssh.use_one_key {
             self.ssh.host.clone()
         } else if self.ssh.use_key {
             self.ssh.key_path.clone()
@@ -414,6 +540,11 @@ impl CobDeckApp {
         // after the user dismissed the form.
         self.ssh.generation = self.ssh.generation.wrapping_add(1);
         self.ssh.busy = false;
+        self.ssh.one_key_picker_open = false;
+        self.ssh.save_as_one_key = false;
+        self.ssh.one_key_label.update(cx, |field, cx| {
+            field.clear(cx);
+        });
         // Keep the password out of the form after the dialog is gone, and
         // start the next visit masked.
         self.ssh.password.update(cx, |field, cx| {
@@ -431,27 +562,49 @@ impl CobDeckApp {
         port: u16,
         user: &str,
         use_key: bool,
-        use_agent: bool,
     ) -> Result<Option<String>, String> {
         let Some(saved) = self.connections.find_saved(host, port, user) else {
             return Ok(None);
         };
-        if saved.is_key() != use_key || saved.is_agent() != use_agent {
+        if saved.is_key() != use_key || saved.is_one_key() {
             return Ok(None);
         }
         self.connections.secret(&saved.id)
     }
 
-    pub(crate) fn remember_connected_ssh(&mut self, config: &SshConfig, ip: Option<&str>) {
+    pub(crate) fn remember_connected_ssh(
+        &mut self,
+        config: &SshConfig,
+        ip: Option<&str>,
+        auth_override: Option<SavedAuth>,
+        one_key_save: Option<OneKeySave>,
+    ) {
         self.connections
             .update_ip(&config.host, config.port, &config.user, ip);
+        // Saving a reusable OneKey is independent from remembering this host.
+        let saved_one_key = one_key_save.and_then(|draft| {
+            match self
+                .connections
+                .save_one_key(&draft.label, &draft.user, draft.password.as_str())
+            {
+                Ok(id) => Some(SavedAuth::one_key(id)),
+                Err(error) => {
+                    log::warn!("could not save OneKey: {error}");
+                    None
+                }
+            }
+        });
+        let auth_override = saved_one_key.or(auth_override);
         // Editing an existing profile is an explicit "save": it must update
         // that entry even when automatic saving is switched off.
         let editing = self.editing_saved_ssh.take();
         if !self.settings.remember_ssh_sessions && editing.is_none() {
             return;
         }
-        match self.connections.remember(config, ip) {
+        match self
+            .connections
+            .remember_with_auth(config, ip, auth_override)
+        {
             Ok(id) => {
                 // Changing host/user/port makes `upsert` create a new profile;
                 // remove the old identity so editing does not leave a stale
@@ -637,16 +790,7 @@ impl CobDeckApp {
             this.save_settings();
             cx.notify();
         }))
-        .child(
-            div()
-                .text_sm()
-                .text_color(rgba(if remember {
-                    self.theme.accent
-                } else {
-                    self.theme.muted
-                }))
-                .child(if remember { "[x]" } else { "[ ]" }),
-        )
+        .child(kit::toggle(div(), &self.theme, remember))
         .child(
             div()
                 .text_xs()
@@ -657,6 +801,24 @@ impl CobDeckApp {
     }
 
     pub(crate) fn ssh_password_hint(&self, cx: &Context<Self>) -> AnyElement {
+        if self.ssh.use_one_key {
+            let label = self
+                .ssh
+                .selected_one_key
+                .as_deref()
+                .and_then(|id| self.connections.find_one_key(id))
+                .map(|key| format!("{} ({})", key.label, key.user));
+            if let Some(label) = label {
+                return div()
+                    .text_xs()
+                    .text_color(rgba(self.theme.info))
+                    .child(match self.settings.language {
+                        Language::En => format!("{label} will be used for this connection."),
+                        Language::Zh => format!("将使用 OneKey「{label}」连接该主机。"),
+                    })
+                    .into_any_element();
+            }
+        }
         if !cob_secret::is_available() {
             return div().into_any_element();
         }
@@ -676,7 +838,7 @@ impl CobDeckApp {
             return div().into_any_element();
         };
         if saved.is_key() != self.ssh.use_key
-            || saved.is_agent() != self.ssh.use_agent
+            || saved.is_one_key() != self.ssh.use_one_key
             || !password_empty
             || !saved.has_secret()
         {
@@ -751,8 +913,12 @@ mod tests {
         let state = temp_state("saved-merge");
         let mut first = Connections::load(&state);
         let mut second = Connections::load(&state);
-        first.remember(&config("alpha"), None).unwrap();
-        second.remember(&config("beta"), None).unwrap();
+        first
+            .remember_with_auth(&config("alpha"), None, None)
+            .unwrap();
+        second
+            .remember_with_auth(&config("beta"), None, None)
+            .unwrap();
 
         let reloaded = Connections::load(&state);
         let hosts: Vec<&str> = reloaded

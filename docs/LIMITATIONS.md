@@ -7,7 +7,7 @@
 - IME 预编辑在当前 GPUI 版本不可用；编辑器鼠标选择/Shift 选择仍较基础；
 - 远程窗口会在启动时自动重连上次的主机并打开上次 active 的 workspace，但远程 tab/分屏布局不会逐窗格恢复：每个远程 workspace 启动时打开一个新的 Shell tab，其余 tab 需手动新建；远程编辑器也不跨启动恢复；
 - 密码加密目前只在 Windows 上使用 DPAPI；其他平台会保存会话但不会保存密码/passphrase，需要重新输入；
-- `~/.ssh/config` 已支持 `Host` / `HostName` / `User` / `Port` / `IdentityFile`（含通配与否定）；ProxyJump、`Match` 块、known_hosts 可视化管理还没有。SSH Agent 已支持（OpenSSH agent / Pageant），keyboard-interactive 目前用同一密码自动应答，一次性验证码仍需单独输入界面；
+- `~/.ssh/config` 已支持 `Host` / `HostName` / `User` / `Port` / `IdentityFile`（含通配与否定）；ProxyJump、`Match` 块、known_hosts 可视化管理还没有。SSH 认证支持密码、私钥和 OneKey（可复用的标签 + 用户名 + 加密密码），不再支持 SSH Agent；keyboard-interactive 目前用同一密码自动应答，一次性验证码仍需单独输入界面；
 - Agent 状态屏幕清单目前覆盖 Claude Code / Codex / Gemini / OpenCode / Cursor / Amp，其他 agent 使用通用启发式；不做 token 消耗/工具调用历史（已确认的产品取舍）；
 - Agent 归属：本地 pane 按 shell 的后代进程识别（Windows ConPTY 没有 Unix 前台进程组，采用与 Herdr Windows 版相同的后代扫描，无法区分同 shell 下的旧 agent 进程）；SSH pane 每 2 秒通过 exec 通道在 `sh -c` 中执行 `echo $$` + `ps`，向上找到连接 sshd 作为根枚举进程（fish 登录 shell 同样可用），探测失败时保持现有状态且不回退到输入命令；主机需提供 `sh` 与可用的 `ps`，且依赖 sshd 每通道 fork 的常见布局，不满足时该 pane 暂时没有 Agent 归属；macOS 本地暂未做进程枚举，本地 pane 不显示 Agent（SSH pane 不受影响）；在本地 pane 里手动 `ssh` / `wsl` / `docker exec` 进入另一层环境后启动的 Agent 不在宿主进程树里，也不会显示（远程场景请用 CobDeck 的 SSH pane）；
 - 终端搜索（`Ctrl+F`）覆盖可见屏幕与 scrollback，按行匹配、大小写不敏感；结果上限 2000 条，输出持续滚动时最多每 250 ms 重新扫描一次，刚到达的输出在极短时间内可能尚未反映到高亮和计数。命中可以跨越软折行（`vt-ghostty` 后端，高亮覆盖所有涉及的屏幕行）；大小写折叠在 `vt-ghostty` 后端对非 ASCII 用 lower/upper/title 变体近似（库只折叠 ASCII），混合大小写的非 ASCII 词（如 `éCOLE`）可能搜不到；

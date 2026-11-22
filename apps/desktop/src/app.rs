@@ -50,8 +50,8 @@ use gpui::{
     KeyDownEvent, ListAlignment, ListHorizontalSizingBehavior, ListState, MouseButton,
     MouseClickEvent, MouseDownEvent, NavigationDirection, Pixels, Point, Render, Resource, Rgba,
     ScrollDelta, ScrollHandle, ScrollStrategy, SharedString, Size, StyledText, UTF16Selection,
-    UniformListScrollHandle, Window, WindowControlArea, canvas, deferred, div, img, px, relative,
-    rgb, uniform_list,
+    UniformListScrollHandle, Window, WindowControlArea, canvas, div, img, px, relative, rgb,
+    uniform_list,
 };
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -1010,8 +1010,12 @@ struct SshForm {
     user: Entity<TextField>,
     password: Entity<TextField>,
     key_path: Entity<TextField>,
+    one_key_label: Entity<TextField>,
     use_key: bool,
-    use_agent: bool,
+    use_one_key: bool,
+    selected_one_key: Option<String>,
+    one_key_picker_open: bool,
+    save_as_one_key: bool,
     trust_new: bool,
     error: Option<String>,
     busy: bool,
@@ -2852,8 +2856,12 @@ impl CobDeckApp {
             password: cx
                 .new(|cx| TextField::new("", "password or key passphrase", true, cx).secret()),
             key_path: cx.new(|cx| TextField::new("", "~/.ssh/id_ed25519", false, cx)),
+            one_key_label: cx.new(|cx| TextField::new("", "", false, cx)),
             use_key: false,
-            use_agent: false,
+            use_one_key: false,
+            selected_one_key: None,
+            one_key_picker_open: false,
+            save_as_one_key: false,
             trust_new: false,
             error: None,
             busy: false,

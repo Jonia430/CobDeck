@@ -5,9 +5,9 @@
 //! - [`RecentStore`] remembers the last [`MAX_RECENT`] workspace targets. A
 //!   target is either a local folder or an SSH account plus its remote working
 //!   directory, so the add-workspace dialog can offer both.
-//! - [`SavedSessions`] remembers SSH profiles. Passwords and key passphrases
-//!   are stored as [`cob_secret`] ciphertext; the plaintext never enters the
-//!   serialized file.
+//! - [`SavedSessions`] remembers SSH profiles and reusable OneKeys. Passwords
+//!   and key passphrases are stored as [`cob_secret`] ciphertext; the plaintext
+//!   never enters the serialized file.
 //!
 //! Both types are UI-independent and safe to test without GPUI.
 
@@ -23,7 +23,7 @@ use cob_secret::SecretError;
 pub const MAX_RECENT: usize = 10;
 
 const RECENT_VERSION: u32 = 1;
-const SESSIONS_VERSION: u32 = 1;
+const SESSIONS_VERSION: u32 = 2;
 
 /// A problem found while loading a persisted store.
 ///
@@ -346,23 +346,24 @@ impl SavedSession {
         matches!(self.auth, SavedAuth::Key { .. })
     }
 
-    pub fn is_agent(&self) -> bool {
-        matches!(self.auth, SavedAuth::Agent)
+    pub fn is_one_key(&self) -> bool {
+        matches!(self.auth, SavedAuth::OneKey { .. })
     }
 
     pub fn key_path(&self) -> Option<&Path> {
         match &self.auth {
             SavedAuth::Key { path, .. } => Some(path),
-            SavedAuth::Password { .. } | SavedAuth::Agent => None,
+            SavedAuth::Password { .. } | SavedAuth::OneKey { .. } => None,
         }
     }
 
-    /// Whether an encrypted password or passphrase is attached.
+    /// Whether an encrypted password or passphrase is attached directly to
+    /// this session. A OneKey secret lives in the reusable credential store.
     pub fn has_secret(&self) -> bool {
         match &self.auth {
             SavedAuth::Password { secret } => secret.is_some(),
             SavedAuth::Key { passphrase, .. } => passphrase.is_some(),
-            SavedAuth::Agent => false,
+            SavedAuth::OneKey { .. } => false,
         }
     }
 
@@ -387,7 +388,26 @@ impl SavedSession {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedOneKey {
+    pub id: String,
+    pub label: String,
+    pub user: String,
+    /// [`cob_secret::Ciphertext`]. OneKeys are only created with a password,
+    /// so a missing secret marks a damaged or unavailable profile.
+    #[serde(default)]
+    pub secret: Option<cob_secret::Ciphertext>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+impl SavedOneKey {
+    pub fn has_secret(&self) -> bool {
+        self.secret.is_some()
+    }
+}
+
+#[derive(Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SavedAuth {
     Password {
@@ -401,8 +421,8 @@ pub enum SavedAuth {
         #[serde(default)]
         passphrase: Option<cob_secret::Ciphertext>,
     },
-    /// Signing is delegated to the platform's running SSH agent.
-    Agent,
+    /// The reusable account and password are owned by `SavedOneKey`.
+    OneKey { key_id: String },
 }
 
 impl SavedAuth {
@@ -417,8 +437,45 @@ impl SavedAuth {
         }
     }
 
-    pub fn agent() -> Self {
-        Self::Agent
+    pub fn one_key(key_id: impl Into<String>) -> Self {
+        Self::OneKey {
+            key_id: key_id.into(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SavedAuth {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Wire {
+            Password {
+                #[serde(default)]
+                secret: Option<cob_secret::Ciphertext>,
+            },
+            Key {
+                path: PathBuf,
+                #[serde(default)]
+                passphrase: Option<cob_secret::Ciphertext>,
+            },
+            /// SSH Agent was removed as a connection method. Keep parsing old
+            /// profiles so the rest of the saved-host list remains available;
+            /// the migrated profile asks for a password on its next connect.
+            Agent,
+            OneKey {
+                key_id: String,
+            },
+        }
+
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Password { secret } => SavedAuth::Password { secret },
+            Wire::Key { path, passphrase } => SavedAuth::Key { path, passphrase },
+            Wire::Agent => SavedAuth::Password { secret: None },
+            Wire::OneKey { key_id } => SavedAuth::OneKey { key_id },
+        })
     }
 }
 
@@ -434,7 +491,7 @@ impl fmt::Debug for SavedAuth {
                 .field("path", path)
                 .field("passphrase", &passphrase.as_ref().map(|_| "***"))
                 .finish(),
-            Self::Agent => f.write_str("Agent"),
+            Self::OneKey { key_id } => f.debug_struct("OneKey").field("key_id", key_id).finish(),
         }
     }
 }
@@ -442,8 +499,11 @@ impl fmt::Debug for SavedAuth {
 #[derive(Clone, Debug)]
 pub enum StoreError {
     MissingSession,
+    MissingOneKey,
     /// A profile needs a non-empty host and user and a non-zero port.
     InvalidProfile,
+    /// A OneKey needs a non-empty label, user and password.
+    InvalidOneKey,
     Secret(SecretError),
 }
 
@@ -451,9 +511,11 @@ impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingSession => f.write_str("saved SSH session not found"),
+            Self::MissingOneKey => f.write_str("saved OneKey not found"),
             Self::InvalidProfile => {
                 f.write_str("saved SSH session needs a host, a user and a port")
             }
+            Self::InvalidOneKey => f.write_str("a OneKey needs a label, a user and a password"),
             Self::Secret(error) => write!(f, "{error}"),
         }
     }
@@ -473,8 +535,12 @@ pub struct SavedSessions {
     version: u32,
     #[serde(default)]
     sessions: Vec<SavedSession>,
+    #[serde(default)]
+    one_keys: Vec<SavedOneKey>,
     #[serde(default = "default_next_id")]
     next_id: u64,
+    #[serde(default = "default_next_id")]
+    next_one_key_id: u64,
 }
 
 fn default_next_id() -> u64 {
@@ -486,7 +552,9 @@ impl Default for SavedSessions {
         Self {
             version: SESSIONS_VERSION,
             sessions: Vec::new(),
+            one_keys: Vec::new(),
             next_id: 1,
+            next_one_key_id: 1,
         }
     }
 }
@@ -496,12 +564,20 @@ impl SavedSessions {
         &self.sessions
     }
 
+    pub fn one_keys(&self) -> &[SavedOneKey] {
+        &self.one_keys
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.sessions.is_empty()
+        self.sessions.is_empty() && self.one_keys.is_empty()
     }
 
     pub fn get(&self, id: &str) -> Option<&SavedSession> {
         self.sessions.iter().find(|session| session.id == id)
+    }
+
+    pub fn one_key(&self, id: &str) -> Option<&SavedOneKey> {
+        self.one_keys.iter().find(|key| key.id == id)
     }
 
     pub fn find(&self, host: &str, port: u16, user: &str) -> Option<&SavedSession> {
@@ -595,7 +671,7 @@ impl SavedSessions {
         match &mut session.auth {
             SavedAuth::Password { secret } => *secret = Some(encrypted),
             SavedAuth::Key { passphrase, .. } => *passphrase = Some(encrypted),
-            SavedAuth::Agent => return Ok(()),
+            SavedAuth::OneKey { .. } => return Ok(()),
         }
         session.updated_at = now_secs();
         Ok(())
@@ -610,7 +686,7 @@ impl SavedSessions {
         match &mut session.auth {
             SavedAuth::Password { secret } => *secret = None,
             SavedAuth::Key { passphrase, .. } => *passphrase = None,
-            SavedAuth::Agent => {}
+            SavedAuth::OneKey { .. } => {}
         }
         Ok(())
     }
@@ -621,7 +697,7 @@ impl SavedSessions {
         let encrypted = match &session.auth {
             SavedAuth::Password { secret } => secret.as_ref(),
             SavedAuth::Key { passphrase, .. } => passphrase.as_ref(),
-            SavedAuth::Agent => None,
+            SavedAuth::OneKey { .. } => None,
         };
         match encrypted {
             Some(value) => Ok(Some(cob_secret::unprotect(value)?)),
@@ -640,6 +716,66 @@ impl SavedSessions {
             Some(session) => self.secret(&session.id),
             None => Ok(None),
         }
+    }
+
+    /// Save a reusable account/password pair. Reusing the same label updates
+    /// that OneKey instead of creating an indistinguishable duplicate.
+    pub fn save_one_key(
+        &mut self,
+        label: &str,
+        user: &str,
+        plaintext: &str,
+    ) -> Result<String, StoreError> {
+        let label = label.trim();
+        let user = user.trim();
+        if label.is_empty() || user.is_empty() || plaintext.is_empty() {
+            return Err(StoreError::InvalidOneKey);
+        }
+        let encrypted = cob_secret::protect(plaintext)?;
+        let label_key = one_key_label_key(label);
+        if let Some(key) = self
+            .one_keys
+            .iter_mut()
+            .find(|key| one_key_label_key(&key.label) == label_key)
+        {
+            let id = key.id.clone();
+            key.label = label.to_string();
+            key.user = user.to_string();
+            key.secret = Some(encrypted);
+            key.updated_at = now_secs();
+            // Saved hosts display and reconnect with the account owned by the
+            // OneKey, so keep their denormalized user label in sync.
+            for session in self.sessions.iter_mut().filter(|session| {
+                matches!(
+                    &session.auth,
+                    SavedAuth::OneKey { key_id } if key_id == &id
+                )
+            }) {
+                session.user = user.to_string();
+                session.updated_at = now_secs();
+            }
+            return Ok(id);
+        }
+
+        let id = format!("k{}", self.next_one_key_id);
+        self.next_one_key_id = self.next_one_key_id.saturating_add(1);
+        self.one_keys.push(SavedOneKey {
+            id: id.clone(),
+            label: label.to_string(),
+            user: user.to_string(),
+            secret: Some(encrypted),
+            updated_at: now_secs(),
+        });
+        Ok(id)
+    }
+
+    pub fn one_key_secret(&self, id: &str) -> Result<Option<String>, StoreError> {
+        let key = self.one_key(id).ok_or(StoreError::MissingOneKey)?;
+        key.secret
+            .as_ref()
+            .map(cob_secret::unprotect)
+            .transpose()
+            .map_err(StoreError::from)
     }
 
     /// Refresh (or clear, with `None`) the peer address of an existing profile.
@@ -696,7 +832,15 @@ impl SavedSessions {
                     .filter_map(|suffix| suffix.parse::<u64>().ok())
                     .max()
                     .unwrap_or(0);
+                let max_one_key_id = store
+                    .one_keys
+                    .iter()
+                    .filter_map(|key| key.id.strip_prefix('k'))
+                    .filter_map(|suffix| suffix.parse::<u64>().ok())
+                    .max()
+                    .unwrap_or(0);
                 store.next_id = store.next_id.max(max_id.saturating_add(1));
+                store.next_one_key_id = store.next_one_key_id.max(max_one_key_id.saturating_add(1));
                 store.version = SESSIONS_VERSION;
                 store
             }
@@ -718,6 +862,10 @@ impl SavedSessions {
         store.version = SESSIONS_VERSION;
         write_json(path, &store)
     }
+}
+
+fn one_key_label_key(label: &str) -> String {
+    label.trim().to_lowercase()
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
@@ -1032,21 +1180,101 @@ mod tests {
     }
 
     #[test]
-    fn agent_auth_round_trips_without_a_secret() {
-        let json = serde_json::to_value(SavedAuth::agent()).unwrap();
-        assert_eq!(json["kind"], "agent");
+    fn one_key_auth_round_trips_without_copying_the_secret() {
+        let json = serde_json::to_value(SavedAuth::one_key("k1")).unwrap();
+        assert_eq!(json["kind"], "one_key");
+        assert_eq!(json["key_id"], "k1");
         let restored: SavedAuth = serde_json::from_value(json).unwrap();
-        assert!(matches!(restored, SavedAuth::Agent));
+        assert!(matches!(restored, SavedAuth::OneKey { ref key_id } if key_id == "k1"));
 
         let mut store = SavedSessions::default();
         let id = store
-            .upsert("host", 22, "user", false, None, SavedAuth::agent())
+            .upsert("host", 22, "user", false, None, SavedAuth::one_key("k1"))
             .unwrap();
         let session = store.get(&id).unwrap();
-        assert!(session.is_agent());
+        assert!(session.is_one_key());
         assert!(!session.is_key());
         assert!(!session.has_secret());
         assert!(store.secret(&id).unwrap().is_none());
+    }
+
+    #[test]
+    fn legacy_agent_auth_migrates_without_losing_the_session() {
+        let auth: SavedAuth = serde_json::from_value(serde_json::json!({
+            "kind": "agent"
+        }))
+        .unwrap();
+        assert!(matches!(auth, SavedAuth::Password { secret: None }));
+
+        let store: SavedSessions = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "sessions": [{
+                "id": "s1",
+                "user": "dev",
+                "host": "example.com",
+                "port": 22,
+                "auth": { "kind": "agent" },
+                "updated_at": 1
+            }],
+            "next_id": 2
+        }))
+        .unwrap();
+        assert!(store.one_keys().is_empty());
+        assert!(matches!(
+            &store.sessions()[0].auth,
+            SavedAuth::Password { secret: None }
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn one_key_is_encrypted_and_reuses_its_label() {
+        let dir = temp_dir("one-key");
+        let path = dir.join("ssh-sessions.json");
+        let mut store = SavedSessions::default();
+        let id = store
+            .save_one_key("Production", "deploy", "hunter2")
+            .unwrap();
+        assert_eq!(store.one_key(&id).unwrap().user, "deploy");
+        let session_id = store
+            .upsert(
+                "example.com",
+                22,
+                "deploy",
+                true,
+                None,
+                SavedAuth::one_key(&id),
+            )
+            .unwrap();
+        assert_eq!(
+            store.one_key_secret(&id).unwrap().as_deref(),
+            Some("hunter2")
+        );
+
+        let updated = store
+            .save_one_key("production", "release", "new-secret")
+            .unwrap();
+        assert_eq!(updated, id);
+        assert_eq!(store.one_keys().len(), 1);
+        assert_eq!(store.one_key(&id).unwrap().user, "release");
+        assert_eq!(store.get(&session_id).unwrap().user, "release");
+        assert_eq!(
+            store.one_key_secret(&id).unwrap().as_deref(),
+            Some("new-secret")
+        );
+
+        store.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("new-secret"));
+        assert!(text.contains("dpapi:v1:"));
+
+        let loaded = SavedSessions::load_or_default(&path);
+        assert_eq!(loaded.one_key(&id).unwrap().label, "production");
+        assert_eq!(
+            loaded.one_key_secret(&id).unwrap().as_deref(),
+            Some("new-secret")
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1252,7 +1480,7 @@ mod tests {
         let path = dir.join("ssh-sessions.json");
         let mut store = SavedSessions::default();
         store
-            .upsert("host", 22, "dev", false, None, SavedAuth::agent())
+            .upsert("host", 22, "dev", false, None, SavedAuth::one_key("k1"))
             .unwrap();
         store.save(&path).unwrap();
         let loaded = SavedSessions::load(&path);

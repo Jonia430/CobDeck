@@ -407,13 +407,12 @@ impl CobDeckApp {
         let open = self.settings_dropdown == Some(kind);
         // A narrow trigger may sit next to another control (the theme folder
         // button), so the menu keeps a readable minimum width and grows left.
-        let menu_width = width.max(200.0);
         div()
             .relative()
             .w(px(width))
             .child(
-                kit::field_trigger(div().id(id).w_full(), theme, open)
-                    .on_click(cx.listener(move |this, _event, window, cx| {
+                kit::select_trigger(id, theme, open, label, leading).on_click(cx.listener(
+                    move |this, _event, window, cx| {
                         let opening = this.settings_dropdown != Some(kind);
                         // Opening the theme list is the reload point: a file
                         // added while Settings stayed open shows up without a
@@ -433,75 +432,18 @@ impl CobDeckApp {
                         }
                         this.settings_dropdown = opening.then_some(kind);
                         cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when_some(leading, |this, leading| {
-                                this.child(
-                                    div()
-                                        .absolute()
-                                        .left_0()
-                                        .top_0()
-                                        .bottom_0()
-                                        .flex()
-                                        .items_center()
-                                        .child(leading),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .min_w(px(0.0))
-                                    .overflow_hidden()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(rgba(theme.text))
-                                    .child(label),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(rgba(theme.muted))
-                            .child(if open { "▴" } else { "▾" }),
-                    ),
+                    },
+                )),
             )
             .when(open, |this| {
-                let mut menu = kit::menu_surface(theme)
-                    .id(SharedString::from(format!("{id}-menu")))
-                    .absolute()
-                    .top(px(36.0))
-                    .right_0()
-                    .w(px(menu_width))
-                    .max_h(px(280.0))
-                    .flex()
-                    .flex_col()
-                    .gap_1();
-                let options = div()
-                    .id(SharedString::from(format!("{id}-options")))
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .children(options);
-                if let Some(header) = header {
-                    menu = menu.child(header);
-                }
-                let menu = menu.child(options);
-                // The scope goes inside `deferred`: a deferred child is
-                // prepainted in a later pass, after the dialog's own scope
-                // has returned, so it has to pin the size itself.
-                this.child(deferred(crate::ui::rem_scope::dialog(
-                    crate::ui::motion::fade_in(menu, "settings-menu-enter", self.enter_animation()),
-                )))
+                this.child(kit::select_menu(
+                    id,
+                    theme,
+                    Some(width),
+                    header,
+                    options,
+                    self.enter_animation(),
+                ))
             })
             .into_any_element()
     }

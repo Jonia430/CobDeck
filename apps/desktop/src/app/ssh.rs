@@ -3,7 +3,9 @@
 //! Child module of `app`. Methods were moved out of `app.rs` mechanically and
 //! still take `CobDeckApp`; they share the state defined in the parent module.
 
+use super::connections::OneKeySave;
 use super::*;
+use cob_connections::SavedAuth;
 
 impl CobDeckApp {
     /// The bottom-left remote button opens this list first, the way VS Code
@@ -86,6 +88,11 @@ impl CobDeckApp {
         self.show_ssh = true;
         self.editing_saved_ssh = None;
         self.ssh.error = None;
+        self.ssh.one_key_picker_open = false;
+        self.ssh.save_as_one_key = false;
+        self.ssh
+            .one_key_label
+            .update(cx, |field, cx| field.clear(cx));
         // A fresh form never starts with the secret revealed.
         self.ssh.password.update(cx, |field, cx| {
             field.clear(cx);
@@ -131,7 +138,7 @@ impl CobDeckApp {
         self.show_ssh_picker = false;
         self.editing_saved_ssh = None;
         self.apply_saved_ssh(&saved, cx);
-        if saved.is_key() || saved.is_agent() || saved.has_secret() {
+        if self.connections.can_connect_saved(&saved) {
             // The saved profile is the whole input: connect directly instead
             // of flashing the config form on the way. A failed attempt reopens
             // the form, so its error still has somewhere to land.
@@ -150,7 +157,7 @@ impl CobDeckApp {
             return;
         }
         let host = self.ssh.host.read(cx).value().trim().to_string();
-        let user = self.ssh.user.read(cx).value().trim().to_string();
+        let mut user = self.ssh.user.read(cx).value().trim().to_string();
         // An unparsable port used to fall back to 22 silently, connecting to
         // the wrong server while the form showed something else.
         let port = match self.ssh.port.read(cx).value().trim().parse::<u16>() {
@@ -167,6 +174,61 @@ impl CobDeckApp {
                 return;
             }
         };
+        let use_key = self.ssh.use_key;
+        let use_one_key = self.ssh.use_one_key;
+        let mut one_key_auth = None;
+        let mut one_key_secret = None;
+        if use_one_key {
+            let Some(id) = self.ssh.selected_one_key.clone() else {
+                self.ssh.error = Some(
+                    self.tr("Select a saved OneKey.", "请选择一个已保存的 OneKey。")
+                        .to_string(),
+                );
+                cx.notify();
+                return;
+            };
+            let Some(key) = self.connections.find_one_key(&id) else {
+                self.ssh.error = Some(
+                    self.tr(
+                        "The selected OneKey no longer exists.",
+                        "所选 OneKey 已不存在。",
+                    )
+                    .to_string(),
+                );
+                cx.notify();
+                return;
+            };
+            let password = match self.connections.one_key_secret(&id) {
+                Ok(Some(password)) if !password.is_empty() && !key.user.trim().is_empty() => {
+                    password
+                }
+                Ok(_) => {
+                    self.ssh.error = Some(
+                        self.tr(
+                            "The selected OneKey has no saved password.",
+                            "所选 OneKey 没有已保存的密码。",
+                        )
+                        .to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                Err(error) => {
+                    self.ssh.error = Some(format!(
+                        "{error}{}",
+                        self.tr(". Save the OneKey again.", "。请重新保存该 OneKey。")
+                    ));
+                    cx.notify();
+                    return;
+                }
+            };
+            user = key.user.clone();
+            one_key_auth = Some(SavedAuth::one_key(id));
+            one_key_secret = Some(password);
+            self.ssh.user.update(cx, |field, cx| {
+                field.set_value(user.clone(), cx);
+            });
+        }
         if host.is_empty() || user.is_empty() {
             self.ssh.error = Some(
                 self.tr("Host and user are required.", "主机和用户名不能为空。")
@@ -176,12 +238,11 @@ impl CobDeckApp {
             return;
         }
 
-        let use_agent = self.ssh.use_agent;
         let typed_secret = self.ssh.password.read(cx).value().to_string();
-        let saved_secret = if use_agent || !typed_secret.is_empty() {
+        let saved_secret = if use_one_key || !typed_secret.is_empty() {
             None
         } else {
-            match self.saved_secret_for_form(&host, port, &user, self.ssh.use_key, use_agent) {
+            match self.saved_secret_for_form(&host, port, &user, use_key) {
                 Ok(secret) => secret,
                 Err(error) => {
                     self.ssh.error = Some(format!(
@@ -193,7 +254,9 @@ impl CobDeckApp {
                 }
             }
         };
-        let secret = if typed_secret.is_empty() {
+        let secret = if use_one_key {
+            one_key_secret.unwrap_or_default()
+        } else if typed_secret.is_empty() {
             saved_secret.unwrap_or_default()
         } else {
             typed_secret
@@ -202,8 +265,8 @@ impl CobDeckApp {
         // editing host/user/port away from the saved identity: the lookup no
         // longer matches, and connecting anyway either fails obscurely or
         // stores a profile with no secret. Key auth keeps allowing an empty
-        // passphrase for unencrypted keys, and the agent supplies its own.
-        if !self.ssh.use_key && !use_agent && secret.is_empty() {
+        // passphrase for unencrypted keys.
+        if !use_key && !use_one_key && secret.is_empty() {
             self.ssh.error = Some(
                 self.tr("Enter the password for this host.", "请输入该主机的密码。")
                     .to_string(),
@@ -211,15 +274,39 @@ impl CobDeckApp {
             cx.notify();
             return;
         }
+        let save_as_one_key = !use_key && !use_one_key && self.ssh.save_as_one_key;
+        let one_key_label = self.ssh.one_key_label.read(cx).value().trim().to_string();
+        if save_as_one_key && one_key_label.is_empty() {
+            self.ssh.error = Some(
+                self.tr("Enter a label for the OneKey.", "请输入 OneKey 标签。")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        if save_as_one_key && !cob_secret::is_available() {
+            self.ssh.error = Some(
+                self.tr(
+                    "OneKey passwords cannot be encrypted on this platform.",
+                    "此平台无法加密 OneKey 密码。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let one_key_save = save_as_one_key.then(|| OneKeySave {
+            label: one_key_label,
+            user: user.clone(),
+            password: secret.clone().into(),
+        });
         // A host row that is being reconnected shows "connecting" instead of
         // its offline label. A brand-new host has no row yet and is ignored.
         let identity = HostIdentity::new(&user, &host, port);
         let host_id = identity.id();
         self.set_host_connection(&host_id, HostConnection::Connecting, None);
 
-        let auth = if use_agent {
-            SshAuth::Agent
-        } else if self.ssh.use_key {
+        let auth = if use_key {
             let raw = self.ssh.key_path.read(cx).value().trim().to_string();
             let path = if raw.is_empty() {
                 default_key_path()
@@ -259,9 +346,9 @@ impl CobDeckApp {
         );
         // Never log the credential itself; the method tells a failed login
         // apart from a server that refused that kind of auth.
-        let auth_label = if use_agent {
-            "agent"
-        } else if self.ssh.use_key {
+        let auth_label = if use_one_key {
+            "onekey"
+        } else if use_key {
             "key"
         } else {
             "password"
@@ -374,7 +461,12 @@ impl CobDeckApp {
                     session.terminal.kill();
                     return;
                 }
-                this.remember_connected_ssh(&config_for_save, ip.as_deref());
+                this.remember_connected_ssh(
+                    &config_for_save,
+                    ip.as_deref(),
+                    one_key_auth,
+                    one_key_save,
+                );
                 match this.open_remote_window(
                     window,
                     cx,
@@ -695,28 +787,16 @@ impl CobDeckApp {
         let password = self.ssh.password.clone();
         let key_path = self.ssh.key_path.clone();
         let use_key = self.ssh.use_key;
-        let use_agent = self.ssh.use_agent;
+        let use_one_key = self.ssh.use_one_key;
+        let one_key_label = self.ssh.one_key_label.clone();
+        let save_as_one_key = self.ssh.save_as_one_key;
         let trust_new = self.ssh.trust_new;
         let busy = self.ssh.busy;
         let error = self.ssh.error.clone();
         let password_hint = self.ssh_password_hint(cx);
 
-        let auth_field = if use_agent {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(field_label_string(&self.theme, self.tr("SSH AGENT", "SSH AGENT")))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgba(self.theme.faint))
-                        .child(self.tr(
-                            "Uses the keys already loaded in OpenSSH's agent (or Pageant on Windows). No password is stored.",
-                            "使用 OpenSSH agent（Windows 上可回退 Pageant）中已加载的密钥；不会保存密码。",
-                        )),
-                )
-                .into_any_element()
+        let auth_field = if use_one_key {
+            self.ssh_one_key_field(cx)
         } else if use_key {
             div()
                 .flex()
@@ -776,7 +856,6 @@ impl CobDeckApp {
                         self.tr("Connect to SSH", "连接 SSH")
                     }),
             )
-            .child(self.ssh_remember_toggle(cx))
             .child(
                 div()
                     .flex()
@@ -800,24 +879,28 @@ impl CobDeckApp {
                             .child(port),
                     ),
             )
-            .child(
+            .when(!use_one_key, |this| {
+                this.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_1()
                     .child(field_label_string(&self.theme, self.tr("USER", "用户")))
                     .child(user),
-            )
+                )
+            })
             .child(
                 div()
                     .flex()
                     .gap_1()
                     .child(seg_button(&self.theme,
                         self.tr("Password", "密码"),
-                        !use_key && !use_agent,
+                        !use_key && !use_one_key,
                         cx.listener(|this, _event, _window, cx| {
                             this.ssh.use_key = false;
-                            this.ssh.use_agent = false;
+                            this.ssh.use_one_key = false;
+                            this.ssh.selected_one_key = None;
+                            this.ssh.one_key_picker_open = false;
                             cx.notify();
                         }),
                     ))
@@ -826,16 +909,28 @@ impl CobDeckApp {
                         use_key,
                         cx.listener(|this, _event, _window, cx| {
                             this.ssh.use_key = true;
-                            this.ssh.use_agent = false;
+                            this.ssh.use_one_key = false;
+                            this.ssh.selected_one_key = None;
+                            this.ssh.one_key_picker_open = false;
                             cx.notify();
                         }),
                     ))
                     .child(seg_button(&self.theme,
-                        self.tr("SSH agent", "SSH Agent"),
-                        use_agent,
+                        self.tr("OneKey", "OneKey"),
+                        use_one_key,
                         cx.listener(|this, _event, _window, cx| {
                             this.ssh.use_key = false;
-                            this.ssh.use_agent = true;
+                            this.ssh.use_one_key = true;
+                            this.ssh.save_as_one_key = false;
+                            let latest = this
+                                .connections
+                                .latest_one_key_id()
+                                .map(str::to_string);
+                            if let Some(id) = latest {
+                                this.apply_one_key(&id, cx);
+                            } else {
+                                this.ssh.selected_one_key = None;
+                            }
                             cx.notify();
                         }),
                     )),
@@ -852,6 +947,48 @@ impl CobDeckApp {
                             "正在编辑已保存会话：密码/口令留空表示保留原值，输入新值则替换；连接成功后会写回该会话。",
                         )),
                 )
+            })
+            .child(self.ssh_remember_toggle(cx))
+            .when(!use_key && !use_one_key, |this| {
+                this.child(
+                    kit::row(
+                        div().id("save-as-one-key"),
+                        &self.theme,
+                        kit::RowProps {
+                            padding_left: 0.0,
+                            padding_right: 0.0,
+                            ..kit::RowProps::list()
+                        },
+                    )
+                    .gap_2()
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.ssh.save_as_one_key = !this.ssh.save_as_one_key;
+                        cx.notify();
+                    }))
+                    .child(kit::toggle(div(), &self.theme, save_as_one_key))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(self.theme.muted))
+                            .child(self.tr(
+                                "Save as OneKey",
+                                "保存为 OneKey",
+                            )),
+                    ),
+                )
+                .when(save_as_one_key, |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(field_label_string(
+                                &self.theme,
+                                self.tr("ONEKEY LABEL", "ONEKEY 标签"),
+                            ))
+                            .child(one_key_label),
+                    )
+                })
             })
             .child(
                 kit::row(
@@ -928,6 +1065,115 @@ impl CobDeckApp {
             .child(kit::fade_body(panel, self.enter_animation()))
     }
 
+    fn ssh_one_key_field(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut keys: Vec<(String, String, String)> = self
+            .connections
+            .one_keys()
+            .iter()
+            .map(|key| (key.id.clone(), key.label.clone(), key.user.clone()))
+            .collect();
+        keys.sort_by(|left, right| left.1.to_lowercase().cmp(&right.1.to_lowercase()));
+        let selected = self.ssh.selected_one_key.as_deref();
+        let selected_label = keys
+            .iter()
+            .find(|(id, _, _)| Some(id.as_str()) == selected)
+            .map(|(_, label, user)| format!("{label} ({user})"))
+            .unwrap_or_else(|| self.tr("Select OneKey", "选择 OneKey").to_string());
+        let open = self.ssh.one_key_picker_open;
+        let options = if keys.is_empty() {
+            vec![
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgba(self.theme.muted))
+                    .child(self.tr(
+                        "No OneKeys saved yet. Use Password and turn on Save as OneKey.",
+                        "还没有保存的 OneKey。请使用密码方式并开启“保存为 OneKey”。",
+                    ))
+                    .into_any_element(),
+            ]
+        } else {
+            keys.into_iter()
+                .map(|(id, label, user)| {
+                    let is_selected = selected == Some(id.as_str());
+                    let row_id = format!("one-key-{id}");
+                    kit::row(
+                        div().id(SharedString::from(row_id)),
+                        &self.theme,
+                        kit::RowProps {
+                            height: 34.0,
+                            ..kit::RowProps::list().selected(is_selected)
+                        },
+                    )
+                    .gap_2()
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.apply_one_key(&id, cx);
+                        this.ssh.one_key_picker_open = false;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgba(if is_selected {
+                                self.theme.accent
+                            } else {
+                                self.theme.text
+                            }))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(self.theme.muted))
+                            .child(user),
+                    )
+                    .into_any_element()
+                })
+                .collect()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(field_label_string(&self.theme, self.tr("ONEKEY", "ONEKEY")))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(
+                        kit::select_trigger(
+                            "one-key-trigger",
+                            &self.theme,
+                            open,
+                            selected_label,
+                            None,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.ssh.one_key_picker_open = !this.ssh.one_key_picker_open;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .when(open, |this| {
+                        this.child(kit::select_menu(
+                            "one-key-trigger",
+                            &self.theme,
+                            None,
+                            None,
+                            options,
+                            self.enter_animation(),
+                        ))
+                    }),
+            )
+            .into_any_element()
+    }
+
     /// VS Code's remote host picker: saved hosts first, then "Connect to
     /// Host…".
     pub(super) fn ssh_picker_modal(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -975,7 +1221,7 @@ impl CobDeckApp {
             let sessions_for_edit = sessions.clone();
             let sessions_for_delete = sessions.clone();
             let label = row.label.clone();
-            let can_connect = session.is_key() || session.is_agent() || session.has_secret();
+            let can_connect = self.connections.can_connect_saved(session);
             let row_id = format!("ssh-picker-{}", session.id);
             let selected = self.ssh_picker_index == Some(index);
             rows.push(

@@ -10,7 +10,7 @@
 
 use super::*;
 
-use cob_connections::{RecentEntry, SavedAuth, SavedSession};
+use cob_connections::{RecentEntry, SavedSession};
 use cob_remote::{canonical_remote_dir, list_remote_dirs};
 use gpui::{TitlebarOptions, WindowBounds, WindowOptions, size};
 
@@ -434,40 +434,17 @@ impl CobDeckApp {
             );
             return;
         };
-        let secret = match self.connections.secret(&saved.id) {
-            Ok(secret) => secret,
+        let (user, auth) = match self.connections.auth_for_saved(&saved) {
+            Ok(auth) => auth,
             Err(error) => {
                 self.finish_remote_restore_failure(Some(saved), error, window, cx);
                 return;
             }
         };
-        let auth = match &saved.auth {
-            SavedAuth::Key { path, .. } => SshAuth::Key {
-                path: path.clone(),
-                passphrase: secret.filter(|secret| !secret.is_empty()).map(Into::into),
-            },
-            SavedAuth::Password { .. } => {
-                let Some(secret) = secret.filter(|secret| !secret.is_empty()) else {
-                    self.finish_remote_restore_failure(
-                        Some(saved),
-                        self.tr(
-                            "The saved password is not available. Enter it and connect again.",
-                            "已保存的密码不可用。请输入密码后重新连接。",
-                        )
-                        .to_string(),
-                        window,
-                        cx,
-                    );
-                    return;
-                };
-                SshAuth::Password(secret.into())
-            }
-            SavedAuth::Agent => SshAuth::Agent,
-        };
         let config = SshConfig {
             host: saved.host.clone(),
             port: saved.port,
-            user: saved.user.clone(),
+            user,
             auth,
             cols: SSH_TERMINAL_COLS,
             rows: SSH_TERMINAL_ROWS,
