@@ -4874,6 +4874,10 @@ fn seg_button(
         },
         kit::ButtonSize::Compact,
     )
+    // The segmented auth switch sits directly above the form's inputs, so it
+    // takes the field radius rather than the compact button radius; otherwise
+    // the switch reads as a different control class from the fields around it.
+    .rounded(px(theme.metrics().radius_md))
     .on_click(on_click)
     .child(label)
 }
