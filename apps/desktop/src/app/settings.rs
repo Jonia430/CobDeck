@@ -504,26 +504,34 @@ impl CobDeckApp {
         option: SettingsToggle,
         cx: &mut Context<Self>,
     ) {
+        // A machine that cannot show the backdrop has these rows disabled; a
+        // stale click (focus still on the row when the window changed) must
+        // not record an inert preference.
+        let material_supported = crate::backdrop::material_support();
         match option {
             SettingsToggle::WindowMaterial => {
-                // The appearance itself is pushed from `render`; this only
-                // records the user's choice.
-                self.settings.window_material = !self.settings.window_material;
-                // Panes are only frosted while the window material is on, so a
-                // change here can add or remove their translucent surface.
-                self.apply_terminal_style(cx);
+                if material_supported {
+                    // The appearance itself is pushed from `render`; this only
+                    // records the user's choice.
+                    self.settings.window_material = !self.settings.window_material;
+                    // Panes are only frosted while the window material is on,
+                    // so a change here can add or remove their translucent
+                    // surface.
+                    self.apply_terminal_style(cx);
+                }
             }
             SettingsToggle::ClearAcrylic => {
                 // Windows 11 only; the row is hidden elsewhere. The backdrop
                 // is pushed from `render`, so only the choice is recorded.
-                if self.settings.window_material {
+                if self.settings.window_material && material_supported {
                     self.settings.clear_acrylic = !self.settings.clear_acrylic;
                 }
             }
             SettingsToggle::FrostedPanes => {
-                // The row is disabled while the window material is off, so a
-                // stale click must not flip an inert setting.
-                if self.settings.window_material {
+                // The row is disabled while the window material is off or the
+                // machine cannot show it, so a stale click must not flip an
+                // inert setting.
+                if self.settings.window_material && material_supported {
                     self.settings.frosted_panes = !self.settings.frosted_panes;
                     self.apply_terminal_style(cx);
                 }
@@ -531,7 +539,7 @@ impl CobDeckApp {
             SettingsToggle::FrostedEditor => {
                 // The editor surface reads this independently of terminal
                 // panes and repaints on the settings notification.
-                if self.settings.window_material {
+                if self.settings.window_material && material_supported {
                     self.settings.frosted_editor = !self.settings.frosted_editor;
                 }
             }
@@ -1654,14 +1662,36 @@ impl CobDeckApp {
                 .into_any_element(),
         );
 
+        // A machine that can never show the backdrop (no compositor blur, or
+        // WARP software rendering) gets the switch disabled and a short
+        // notice: flipping it would only record a preference that cannot take
+        // effect.
+        let material_available = crate::backdrop::material_support();
+        let material_on = material_available && self.settings.window_material;
+        let material_hint = (!material_available).then(|| {
+            self.tr(
+                "The frosted window is not available in this environment.",
+                "当前环境不支持毛玻璃效果。",
+            )
+        });
         let window_row = self.settings_toggle_row(
             "window-material",
             self.tr("Frosted window", "毛玻璃窗口"),
-            false,
+            !material_available,
             self.settings.window_material,
             SettingsToggle::WindowMaterial,
             cx,
         );
+        let window_hint = material_hint.map(|hint| {
+            div()
+                .px_3()
+                .pb_2()
+                .whitespace_normal()
+                .text_xs()
+                .text_color(rgba(theme.muted))
+                .child(hint)
+                .into_any_element()
+        });
         // The legacy accent acrylic exists only where DWM also offers the
         // system backdrop (Windows 11 22H2+). Windows 10 has just the legacy
         // path, and macOS/Linux have neither, so the row stays hidden there.
@@ -1671,7 +1701,7 @@ impl CobDeckApp {
                 self.settings_toggle_row(
                     "clear-acrylic",
                     self.tr("Clear acrylic (legacy)", "清透 Acrylic（legacy）"),
-                    !self.settings.window_material,
+                    !material_on,
                     self.settings.clear_acrylic,
                     SettingsToggle::ClearAcrylic,
                     cx,
@@ -1680,7 +1710,7 @@ impl CobDeckApp {
         // The theme's own alpha is the default; the slider stores a per-machine
         // override only once the user moves it, so switching themes keeps
         // their intended opacity until the user chooses one.
-        let opacity_enabled = self.settings.window_material && self.theme.material().is_some();
+        let opacity_enabled = material_on && self.theme.material().is_some();
         let effective_opacity = self.settings.window_opacity.unwrap_or_else(|| {
             self.theme
                 .material()
@@ -1744,7 +1774,9 @@ impl CobDeckApp {
             )
             .into_any_element();
         let opacity_hint = (!opacity_enabled).then(|| {
-            let hint = if self.settings.window_material {
+            let hint = if let Some(hint) = material_hint {
+                hint
+            } else if self.settings.window_material {
                 self.tr(
                     "This theme has no [material] section",
                     "当前主题没有 [material] 段",
@@ -1763,7 +1795,7 @@ impl CobDeckApp {
         let panes_row = self.settings_toggle_row(
             "frosted-panes",
             self.tr("Frosted terminal", "毛玻璃终端"),
-            !self.settings.window_material,
+            !material_on,
             self.settings.frosted_panes,
             SettingsToggle::FrostedPanes,
             cx,
@@ -1771,7 +1803,7 @@ impl CobDeckApp {
         let editor_row = self.settings_toggle_row(
             "frosted-editor",
             self.tr("Frosted editor", "毛玻璃编辑器"),
-            !self.settings.window_material,
+            !material_on,
             self.settings.frosted_editor,
             SettingsToggle::FrostedEditor,
             cx,
@@ -1863,6 +1895,7 @@ impl CobDeckApp {
         rows.push(corner_radius_row);
         rows.push(ui_font_row);
         rows.push(window_row);
+        rows.extend(window_hint);
         rows.extend(clear_acrylic_row);
         rows.push(opacity_row);
         rows.push(panes_row);

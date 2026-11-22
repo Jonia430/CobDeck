@@ -16,6 +16,10 @@
 //!
 //! [`apply`] reports whether the window is translucent afterwards, so the
 //! chrome can fall back to opaque planes when the platform says no.
+//!
+//! [`material_support`] answers the same question before a window exists, so
+//! Settings can disable the switch on a machine that can never show the
+//! frost instead of letting the user flip a switch that does nothing.
 
 use gpui::Window;
 
@@ -69,6 +73,21 @@ pub(crate) fn backend() -> Backdrop {
     {
         Backdrop::Solid
     }
+}
+
+/// Whether this machine can show the frosted window.
+///
+/// `false` is a lasting condition of this machine (no compositor blur, or WARP
+/// software rendering), so Settings disables the switch there instead of
+/// letting the user flip a setting that cannot do anything.
+pub(crate) fn material_support() -> bool {
+    support_for(backend(), crate::gpu::is_software())
+}
+
+/// The decision for one (backend, renderer) pair. Pure so it can be tested
+/// without a live window; [`material_support`] supplies the live pair.
+fn support_for(backend: Backdrop, software: bool) -> bool {
+    backend != Backdrop::Solid && !software
 }
 
 #[cfg(target_os = "windows")]
@@ -231,5 +250,28 @@ mod windows {
         unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
         set_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_platform_without_a_backdrop_is_unsupported() {
+        assert!(!support_for(Backdrop::Solid, false));
+        assert!(!support_for(Backdrop::Solid, true));
+    }
+
+    #[test]
+    fn a_software_renderer_never_gets_the_frosted_window() {
+        for backend in [
+            Backdrop::SystemBackdrop,
+            Backdrop::LegacyAccent,
+            Backdrop::Vibrancy,
+        ] {
+            assert!(!support_for(backend, true));
+            assert!(support_for(backend, false));
+        }
     }
 }

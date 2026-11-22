@@ -3614,10 +3614,13 @@ impl CobDeckApp {
     fn sync_window_material(&mut self, window: &Window) {
         // At 100% the planes are opaque, so the platform backdrop would be
         // invisible work (and on Windows keeps the acrylic path off the fast
-        // flip model). Matching ELY: full opacity means no blur.
+        // flip model). Matching ELY: full opacity means no blur. A machine
+        // that cannot show a backdrop (no compositor blur, or WARP software
+        // rendering) is reported by `material_support`, which is also what
+        // Settings reads to disable the switch.
         let on = self.settings.window_material
             && self.material_alpha().is_some_and(|alpha| alpha < 255)
-            && !crate::gpu::is_software();
+            && crate::backdrop::material_support();
         let wanted = (on, on && self.settings.clear_acrylic);
         if self.window_material_applied == wanted {
             return;

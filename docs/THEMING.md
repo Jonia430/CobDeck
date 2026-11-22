@@ -292,11 +292,11 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 ## 6. 设置与交互
 
 - **Settings → General → 主题**：一个扁平列表，列出 `themes/*.toml` 里的全部主题，卡片显示名称、明暗、主要 swatch；当前主题打勾。下拉本身只有主题行，右侧的文件夹按钮用于打开主题目录。
-- **毛玻璃窗口**开关：默认开，对声明了 `[material]` 的主题生效（全部示例主题都声明；省略该段的主题保持实心）；关闭后所有主题强制实心（性能/可读性逃生口，尤其 Win10）。窗口外观由 `render` 里的 `sync_window_material` 按状态推送，具体实现由 `backdrop.rs` 按系统选择（Win11 DWM system backdrop / Win10 legacy accent / macOS vibrancy），切换不需要重启。
+- **毛玻璃窗口**开关：默认开，对声明了 `[material]` 的主题生效（全部示例主题都声明；省略该段的主题保持实心）；关闭后所有主题强制实心（性能/可读性逃生口，尤其 Win10）。窗口外观由 `render` 里的 `sync_window_material` 按状态推送，具体实现由 `backdrop.rs` 按系统选择（Win11 DWM system backdrop / Win10 legacy accent / macOS vibrancy），切换不需要重启。机器不具备条件时（平台没有合成模糊，或当前是 WARP 软件渲染——DWM 会在 CPU 上逐帧模糊、合成整个窗口），`backdrop::material_support()` 判定为不可用，设置页把开关置灰并提示“当前环境不支持毛玻璃效果”，不再让用户打开一个永远不会生效的开关。
 - **清透 Acrylic（legacy）**开关：只在 Windows 11 22H2+（`backdrop::backend()` 为 DWM system backdrop）显示，默认关。打开后改走旧版 `SetWindowCompositionAttribute` + `ACCENT_ENABLE_ACRYLICBLURBEHIND`，tint 只有 1/255，等于只模糊、不着色，观感更接近 ELYTerminal；代价是失去 DWM 的 opaque flip path，可能更耗性能，所以默认仍走 DWM。Win10 本来只有 legacy，macOS/Linux 不显示该行。
-- **窗口不透明度**滑块（30%–100%）：默认显示主题的 `[material].window_alpha`；拖动后写入 `settings.json` 的 `window_opacity`（每台机器一份，之后不再跟随主题），旁边的 **主题** 按钮清除覆盖。100% 视为实心并关闭系统背景，与 ELYTerminal 的“满不透明度即不模糊”一致；滑块只在 **毛玻璃窗口** 开启且当前主题声明 `[material]` 时可用。
+- **窗口不透明度**滑块（30%–100%）：默认显示主题的 `[material].window_alpha`；拖动后写入 `settings.json` 的 `window_opacity`（每台机器一份，之后不再跟随主题），旁边的 **主题** 按钮清除覆盖。100% 视为实心并关闭系统背景，与 ELYTerminal 的“满不透明度即不模糊”一致；滑块只在 **毛玻璃窗口** 开启、机器支持背景且当前主题声明 `[material]` 时可用。
 - **圆角**（0–24 px，默认 4）：点 `−`/`+` 后写入 `settings.json` 的 `corner_radius`（每台机器一份）；新装和旧版设置文件缺这个键时都从 4 px 开始。覆盖只改两个半径度量：`radius_sm` 取该值，`radius_md` 按主题原有大小半径比例缩放，因此按钮、输入框、列表行、卡片和对话框仍保持设计上的两级圆角，只是整体一起变圆或变方。主题目录里的声明保持不变，切换主题时覆盖继续生效。所有手写 `rounded_sm/md/lg` 已改为读取快照度量，新组件也必须走 `theme.metrics()`，否则不会随这个设置变化。
-- **毛玻璃终端**与**毛玻璃编辑器**是两个独立开关：均默认关，只在 **毛玻璃窗口** 生效时有效；毛玻璃窗口关闭时两行都置灰、不可点击。终端 pane 的 well 只跟随毛玻璃终端，文件编辑器经典面板和抽屉只跟随毛玻璃编辑器，二者都用 `editor_bg` + **窗口不透明度** 画内容平面；chrome、pane 和编辑器共用同一个 alpha，30%–100% 滑块会同步调整三处；终端默认背景格透明，显式 SGR 背景与全屏 TUI 底色保持不透明；全屏编辑器覆盖实时内容、GPUI 无法模糊应用内背景，因此保持不透明。
+- **毛玻璃终端**与**毛玻璃编辑器**是两个独立开关：均默认关，只在 **毛玻璃窗口** 生效时有效；毛玻璃窗口关闭或机器不支持背景时两行都置灰、不可点击。终端 pane 的 well 只跟随毛玻璃终端，文件编辑器经典面板和抽屉只跟随毛玻璃编辑器，二者都用 `editor_bg` + **窗口不透明度** 画内容平面；chrome、pane 和编辑器共用同一个 alpha，30%–100% 滑块会同步调整三处；终端默认背景格透明，显式 SGR 背景与全屏 TUI 底色保持不透明；全屏编辑器覆盖实时内容、GPUI 无法模糊应用内背景，因此保持不透明。
 - 设置页只保留一个入口：
   - **Open themes folder**：主题下拉右侧的文件夹图标按钮，用系统文件管理器打开 `<state dir>/themes/`（无目录则先创建）。首次启动会把 12 个示例 `.toml` 写进去，所以打开后可以直接复制、修改或删除任何主题文件。Windows 上在独立 OLE 线程里调用 `ShellExecuteExW`，绝不在 GPUI UI 线程同步调用——该调用会抽取调用线程的消息队列，在 UI 线程上会重入事件循环并撞上 “RefCell already borrowed” 崩溃（2026-11-09 修复）。
 - 错误展示：设置页主题区顶部 banner，列出“文件名: 行: 原因”，最多 5 条 + “还有 N 条”。
@@ -429,6 +429,7 @@ feature 只负责：数据（path、label、badge）、点击后做什么、拖�
 - [x] 真实窗口验证（2026-11-09，120 DPI，Win11）：开 `window_alpha = 0.72` 时侧栏/dock 能透出桌面，关掉开关后恢复实心；截图 `target/glass-window.png` / `target/glass-off.png`（仅本地）。
   - 2026-11-16 复验（Win11 25H2，Intel UHD）：日志 `cobdeck::backdrop: SystemBackdrop on`；同一窗口关掉 **毛玻璃窗口** 前后截图，侧栏平均亮度 (40,48,59) → (19,22,28)，放大可见壁纸被模糊成连续色块，确认 DWM system backdrop 生效而非半透明空窗。
 - [ ] Win10 掉帧：legacy accent policy 在 1803–21H2 掉帧明显，目前靠用户关 **毛玻璃窗口** 开关；仍没有按 build 号自动关闭（只做到"Win11 用更便宜的系统 backdrop"）。
+  - 2026-11-23：WARP 软件渲染（`Microsoft Basic Render Driver`）已由 `backdrop::material_support()` 自动判定为不支持，设置里的 **毛玻璃窗口** 开关置灰并显示原因；有 GPU 的 Win10 仍走 legacy accent，掉帧问题继续靠手动关闭。
 - [ ] 应用内浮层的 backdrop blur：GPUI 只能模糊窗口后面的桌面，命令面板仍是 95% 面板 + 顶部高光（`ui/material.rs`）。`design/glide/glass.html` 里“面板后面内容虚化”是 Chromium 能力，不是应用行为。
 
 ### P10 内容区材质（2026-11-10）
