@@ -332,6 +332,16 @@ impl CobDeckApp {
         theme::mix(self.theme.accent, self.theme.muted, 0.28)
     }
 
+    fn ignored_text_color(&self) -> u32 {
+        // Keep ignored rows readable over translucent chrome. `disabled` is
+        // reserved for unavailable controls and is too faint for file names.
+        theme::mix(self.theme.text_secondary, self.theme.muted, 0.35)
+    }
+
+    fn ignored_icon_color(&self, color: u32) -> u32 {
+        theme::mix(color, self.theme.muted, 0.55)
+    }
+
     fn file_icon_color(&self, kind: FileIconKind) -> u32 {
         match kind {
             FileIconKind::Rust | FileIconKind::JavaScript | FileIconKind::Html => self.theme.warn,
@@ -352,12 +362,13 @@ impl CobDeckApp {
     }
 
     fn file_icon_element(&self, kind: FileIconKind, ignored: bool) -> AnyElement {
+        let full_color = self.file_icon_color(kind);
         let color = if ignored {
-            self.theme.disabled
+            self.ignored_icon_color(full_color)
         } else {
-            self.file_icon_color(kind)
+            full_color
         };
-        let sheet = theme::mix(color, self.theme.panel, if ignored { 0.88 } else { 0.76 });
+        let sheet = theme::mix(color, self.theme.panel, if ignored { 0.82 } else { 0.76 });
         let symbol = file_icon_symbol(kind);
         div()
             .relative()
@@ -2580,7 +2591,7 @@ impl CobDeckApp {
             svg_path_icon(
                 FILES_FOLDER_CLOSED_ICON,
                 if ignored {
-                    self.theme.disabled
+                    self.ignored_icon_color(self.folder_icon_color())
                 } else {
                     self.folder_icon_color()
                 },
@@ -2646,7 +2657,7 @@ impl CobDeckApp {
             FILES_CHEVRON_RIGHT_ICON
         };
         let folder_color = if ignored {
-            self.theme.disabled
+            self.ignored_icon_color(self.folder_icon_color())
         } else {
             self.folder_icon_color()
         };
@@ -2689,7 +2700,7 @@ impl CobDeckApp {
                 .text_ellipsis()
                 .text_sm()
                 .text_color(rgba(if ignored {
-                    self.theme.disabled
+                    self.ignored_text_color()
                 } else {
                     self.theme.text_secondary
                 }))
@@ -2715,7 +2726,7 @@ impl CobDeckApp {
             // The row model carries a tone, not a colour: resolve it here so a
             // theme switch repaints the cached rows as-is.
             let mut color = if ignored {
-                self.theme.disabled
+                self.ignored_text_color()
             } else {
                 self.theme.tone(badge.tone)
             };
