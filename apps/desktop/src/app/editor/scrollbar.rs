@@ -660,12 +660,6 @@ impl CobDeckApp {
 
         let canvas = canvas(
             move |bounds, _window, _cx| {
-                if !visible {
-                    return ScrollbarPaint {
-                        thumb: None,
-                        marks: Vec::new(),
-                    };
-                }
                 let metrics = if let Some(view) = diff_view.as_ref() {
                     diff_horizontal_metrics(view, bounds, char_width, ui_scale, min_thumb_height)
                 } else {
@@ -678,7 +672,7 @@ impl CobDeckApp {
                     };
                 };
                 let track_extent = metrics.track_extent;
-                let thumb = metrics.scrollable.then(|| {
+                let thumb = (visible && metrics.scrollable).then(|| {
                     let thickness = match (axis, dragging) {
                         (EditorScrollbarAxis::Vertical, true) => vertical_active_thumb_width,
                         (EditorScrollbarAxis::Vertical, false) => vertical_thumb_width,
@@ -712,6 +706,9 @@ impl CobDeckApp {
                     let color = if dragging { theme.muted } else { theme.faint };
                     (rect, color)
                 });
+                // Diff and quick-diff marks are navigation metadata rather
+                // than part of the interactive scrollbar. Keep them visible
+                // while the track and thumb wait for hover.
                 let marks = if axis == EditorScrollbarAxis::Vertical {
                     marks
                         .into_iter()
@@ -739,7 +736,7 @@ impl CobDeckApp {
                 ScrollbarPaint { thumb, marks }
             },
             move |bounds, paint, window, _cx| {
-                if axis == EditorScrollbarAxis::Vertical {
+                if visible && axis == EditorScrollbarAxis::Vertical {
                     let alpha = if dragging { 0x3c } else { 0x28 };
                     window.paint_quad(
                         gpui::fill(
