@@ -1107,6 +1107,11 @@ impl CobDeckApp {
                     &self.theme,
                     false,
                 )
+                // The button sits on the sidebar's bottom edge, above the
+                // border-top rule: a rounded top would cut into the rule and
+                // read as a floating chip in the collapsed rail.
+                .rounded_tl(px(0.0))
+                .rounded_tr(px(0.0))
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.sidebar_open = true;
                     cx.notify();
