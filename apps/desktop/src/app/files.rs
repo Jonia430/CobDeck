@@ -3555,7 +3555,9 @@ mod tests {
 
     #[test]
     fn ignored_colors_are_neutral_gray() {
-        let gray = neutral_gray(0x12a6ff);
+        // Use a theme colour rather than a literal: the scanner in theme.rs
+        // rejects colour literals anywhere outside theme.rs.
+        let gray = neutral_gray(theme::snapshot().accent);
         assert_eq!(gray & 0xff, (gray >> 8) & 0xff);
         assert_eq!(gray & 0xff, (gray >> 16) & 0xff);
     }
