@@ -15,7 +15,7 @@
 //! ```
 //!
 //! `COBDECK_AGENT_UI_SCENARIO` narrows the run to one scenario (`idle`,
-//! `working`, `permission`, `transcript`, `btw`, `narrow`, `exit`).
+//! `cursor`, `working`, `permission`, `transcript`, `btw`, `narrow`, `exit`).
 //! `COBDECK_AGENT_UI_ARGS` overrides the CLI arguments passed to `claude`
 //! (default: `--permission-mode manual` plus a session settings file that asks
 //! for Bash/Write/Edit approval, so approvals are actually shown).
@@ -46,12 +46,17 @@ struct Capture {
 
 impl Capture {
     fn new(dir: PathBuf) -> Self {
+        // A scratch workspace keeps the capture (and any file the agent tries
+        // to write) inside the build directory. `COBDECK_AGENT_UI_CWD` points
+        // the shell at a trusted workspace instead, which is required for
+        // settings that are gated on workspace trust (statusLine, hooks).
+        let cwd = std::env::var("COBDECK_AGENT_UI_CWD")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| dir.clone());
         let handle = spawn_local(SessionConfig {
             program: Some("powershell.exe".into()),
             args: vec!["-NoLogo".into(), "-NoProfile".into()],
-            // A scratch workspace keeps the capture (and any file the agent
-            // tries to write) inside the build directory.
-            cwd: Some(dir.clone()),
+            cwd: Some(cwd),
             cols: 100,
             rows: 32,
             scrollback: 4_000,
@@ -116,6 +121,17 @@ impl Capture {
         let mut report = String::new();
         report.push_str(&format!("label: {label}\n"));
         report.push_str(&format!("title: {title:?}\n"));
+        // The cursor is what the IME anchors on. Agent TUIs hide the real
+        // cursor and draw their own caret, so this row/column shows whether
+        // the ConPTY host forwarded the hidden position (OpenConsole does,
+        // the inbox host does not).
+        match self.frame() {
+            Some(frame) => report.push_str(&format!(
+                "cursor: row={} col={} visible={} display_offset={}\n",
+                frame.cursor.row, frame.cursor.col, frame.cursor.visible, frame.display_offset,
+            )),
+            None => report.push_str("cursor: none\n"),
+        }
         report.push_str(&format!(
             "agent: {:?} source: {:?} status: {:?} reason: {:?}\n",
             meta.agent.as_ref().map(|agent| agent.id.as_str()),
@@ -224,11 +240,24 @@ fn artifact_dir() -> PathBuf {
 
 /// A session-scoped settings file that forces approval prompts. The user's own
 /// settings may allow Bash/Write outright, which would hide the UI under test.
+///
+/// `COBDECK_AGENT_UI_STATUSLINE=1` adds a repeating command status line, which
+/// rewrites the bottom row after the input caret. That is the state in which
+/// the IME anchor regression shows up: the inbox ConPTY host drops cursor
+/// moves made while the cursor is hidden, so the frame cursor ends up on the
+/// status line instead of the input caret.
 fn approval_settings(dir: &std::path::Path) -> PathBuf {
     let path = dir.join("settings.json");
+    let statusline = if std::env::var("COBDECK_AGENT_UI_STATUSLINE").as_deref() == Ok("1") {
+        r#","statusLine":{"type":"command","command":"cmd /c echo DeepSeek-frame-status"}"#
+    } else {
+        ""
+    };
     fs::write(
         &path,
-        r#"{"permissions":{"ask":["Bash","Write","Edit"],"defaultMode":"manual"}}"#,
+        format!(
+            r#"{{"permissions":{{"ask":["Bash","Write","Edit"],"defaultMode":"manual"}}{statusline}}}"#
+        ),
     )
     .expect("write settings");
     path
@@ -298,6 +327,86 @@ fn capture_claude_code_ui() {
 
     if scenario == "all" || scenario == "idle" {
         capture.settle_and_save("idle", Duration::from_millis(800), Duration::from_secs(10));
+    }
+
+    // The IME composition anchors on the actor's cursor. Agent TUIs hide the
+    // real cursor and draw their own caret, so type + Backspace is the moment
+    // the ConPTY host must still forward the hidden position.
+    if scenario == "all" || scenario == "cursor" {
+        // CobDeck reports pane focus as a DECSET 1004 focus event. An agent
+        // that re-renders on focus must not leave the real cursor parked at
+        // the end of its frame, or the IME anchor drifts there.
+        capture.handle.write(b"\x1b[I");
+        thread::sleep(Duration::from_millis(400));
+        capture.settle_and_save(
+            "focus-in",
+            Duration::from_millis(500),
+            Duration::from_secs(5),
+        );
+        // Shift+Tab rewrites the footer (permission mode). The frame then
+        // ends its writes away from the input caret; only a ConPTY host that
+        // forwards the hidden cursor keeps the IME anchored at the caret.
+        capture.handle.write(b"\x1b[Z");
+        thread::sleep(Duration::from_millis(400));
+        capture.settle_and_save(
+            "footer-change",
+            Duration::from_millis(500),
+            Duration::from_secs(5),
+        );
+        // A finished turn keeps the transcript above the input box and makes
+        // the footer change twice ("esc to interrupt" on and off); that is the
+        // state the live repro was captured in.
+        capture.type_line("Reply with exactly OK.");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline && capture.text().contains("esc to interrupt") {
+            thread::sleep(Duration::from_millis(150));
+        }
+        thread::sleep(Duration::from_millis(1200));
+        capture.settle_and_save(
+            "after-turn",
+            Duration::from_millis(800),
+            Duration::from_secs(10),
+        );
+        capture.type_text("abc");
+        thread::sleep(Duration::from_millis(400));
+        capture.settle_and_save(
+            "typed",
+            Duration::from_millis(500),
+            Duration::from_secs(5),
+        );
+        capture.handle.write(b"\x7f");
+        thread::sleep(Duration::from_millis(300));
+        capture.settle_and_save(
+            "after-backspace",
+            Duration::from_millis(500),
+            Duration::from_secs(5),
+        );
+        for _ in 0..4 {
+            capture.handle.write(b"\x7f");
+            thread::sleep(Duration::from_millis(120));
+        }
+        capture.settle_and_save(
+            "cleared",
+            Duration::from_millis(500),
+            Duration::from_secs(5),
+        );
+        // A slash menu rewrites rows above the input while the caret stays
+        // put; a ConPTY host that drops the hidden cursor leaves the anchor
+        // at whatever was written last.
+        capture.type_text("/");
+        thread::sleep(Duration::from_millis(600));
+        capture.settle_and_save(
+            "slash-menu",
+            Duration::from_millis(500),
+            Duration::from_secs(5),
+        );
+        capture.handle.write(b"\x1b");
+        thread::sleep(Duration::from_millis(600));
+        capture.settle_and_save(
+            "slash-closed",
+            Duration::from_millis(500),
+            Duration::from_secs(5),
+        );
     }
 
     if scenario == "all" || scenario == "working" {

@@ -92,9 +92,14 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#RepoRoot}\target\release\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+; Vendored ConPTY host (Microsoft, MIT): portable-pty prefers it over the
+; inbox host, which drops cursor moves made while a program hides the cursor.
+Source: "{#RepoRoot}\vendor\conpty\1.25.261109001\x64\conpty.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RepoRoot}\vendor\conpty\1.25.261109001\x64\OpenConsole.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "{#RepoRoot}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\apps\desktop\resources\fonts\LICENSE"; DestDir: "{app}\LICENSES"; DestName: "CaskaydiaMono.txt"; Flags: ignoreversion
+Source: "{#RepoRoot}\vendor\conpty\1.25.261109001\LICENSE"; DestDir: "{app}\LICENSES"; DestName: "conpty.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"

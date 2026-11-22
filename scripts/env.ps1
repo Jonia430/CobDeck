@@ -137,3 +137,22 @@ New-Item -ItemType Directory -Force $tmp | Out-Null
 $env:TEMP = $tmp
 $env:TMP = $tmp
 $env:TMPDIR = $tmp
+
+# Stage the vendored ConPTY runtime next to a CobDeck binary. portable-pty
+# loads a `conpty.dll` beside the executable in preference to the inbox
+# kernel32 host; the inbox host does not forward cursor moves made while the
+# program has hidden the cursor, which leaves the IME composition anchored at
+# the wrong cell in agent TUIs (see vendor/conpty/README.md).
+function Install-ConPtyRuntime([string]$TargetDir) {
+    $conptyVersion = '1.25.261109001'
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
+    $source = Join-Path $root "vendor\conpty\$conptyVersion\$arch"
+    if (-not (Test-Path $source)) {
+        Write-Warning "no vendored ConPTY runtime for $arch; the inbox one will be used."
+        return
+    }
+    New-Item -ItemType Directory -Force $TargetDir | Out-Null
+    foreach ($name in @('conpty.dll', 'OpenConsole.exe')) {
+        Copy-Item (Join-Path $source $name) (Join-Path $TargetDir $name) -Force
+    }
+}

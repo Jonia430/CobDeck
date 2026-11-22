@@ -152,17 +152,22 @@ cargo test --workspace
 ```powershell
 .\scripts\build.ps1 -Release
 # 产物：target\release\cobdeck.exe
+# 同时复制：target\release\conpty.dll、target\release\OpenConsole.exe
 ```
 
 `-Release` 使用 `debug-assertions = false`：GPUI 在**构建时**编译 HLSL，并把字节码嵌入 exe，运行时不再读取 `shaders.hlsl`，也不依赖构建机的 Cargo registry 路径。`scripts/env.ps1` 会优先使用 `fxc.exe`（若 PATH 或 `GPUI_FXC_PATH` 已有），否则用 `scripts/fxc-shim.rs` 通过 Windows 自带的 `d3dcompiler_47.dll` 生成一个最小的 `target\tools\fxc.exe`；因此构建机不需要安装 Windows SDK 或 Visual Studio。
 
-单文件发布：
+便携发布：
 
 ```powershell
 .\scripts\build.ps1 -Release -Package
 # target\dist\CobDeck-win64\CobDeck.exe
+# target\dist\CobDeck-win64\conpty.dll
+# target\dist\CobDeck-win64\OpenConsole.exe
 # target\dist\CobDeck-win64.zip
 ```
+
+`conpty.dll` / `OpenConsole.exe` 是微软官方的 ConPTY 主机（`Microsoft.Windows.Console.ConPTY` 1.25.261109001，MIT，微软签名；见 `vendor/conpty/`）。`portable-pty` 会优先加载 exe 同目录的 `conpty.dll`。必须带这两个文件的原因：**系统内置的 ConPTY 不转发“程序隐藏光标之后的光标移动”**，而 Claude Code / Codex 这类 agent TUI 会先隐藏真实光标、再把它移到输入框插入点——用系统 ConPTY 时终端永远收不到那个位置，输入法合成文本和候选框就停在上一帧末尾（输入框最后的位置）。实测字节流：系统 ConPTY 在 `ESC[?25l` 之后不再输出 `CUP`，OpenConsole 版本会输出。`scripts/build.ps1` / `dev.ps1` 会把这两个文件复制到构建产物旁边；不使用这些脚本的裸 `cargo run` 仍会回落到系统 ConPTY（输入法锚点问题依旧存在）。
 
 实验内核（libghostty-vt）：
 
@@ -179,7 +184,7 @@ cargo test --workspace
 
 `vendor/libghostty-vt/1.0.1/x86_64-windows-gnu/` 是官方预编译的 Windows GNU 静态库（MIT，`SHA256SUMS` 锁定）。**libghostty-vt 现在是默认内核**（`apps/desktop` 的 `default` feature）；打包默认复制 `LICENSES\libghostty-vt.txt` 并在 `PORTABLE.txt` 里注明。`-Alacritty`（或 `--no-default-features`）切回 alacritty_terminal。其他目标（MSVC、Linux、macOS）没有 vendored 库时，`build.rs` 会打一条构建警告并自动回退 alacritty；要让它们也用 Ghostty，用 Zig 构建库并设置 `COBDECK_GHOSTTY_LIB_DIR`。背景与已知差距见 [LIBGHOSTTY-VT.md](LIBGHOSTTY-VT.md)、[LIBGHOSTTY-VT-TODO.md](LIBGHOSTTY-VT-TODO.md)。
 
-`-Package` 会调用 `scripts/verify-portable.ps1` 检查导入表：只允许 Windows 10/11 自带的系统 DLL，出现 `libgcc_s_seh-1.dll`、`libstdc++-6.dll`、`libwinpthread-1.dll`、`VCRUNTIME140.dll` 等非系统依赖时直接失败；同时检查 exe 中没有泄漏 `src/platform/windows/shaders.hlsl` 构建路径。目标机器只需要 Windows 10/11 x64 和可用的 Direct3D 11 显卡驱动，不需要安装 VC++ 运行库、.NET、WebView2、MinGW 运行时或本项目的构建输出。可选工具只有 `git.exe`（GIT 面板）和 PowerShell/CMD（本地 shell）。
+`-Package` 会调用 `scripts/verify-portable.ps1` 检查导入表：只允许 Windows 10/11 自带的系统 DLL，出现 `libgcc_s_seh-1.dll`、`libstdc++-6.dll`、`libwinpthread-1.dll`、`VCRUNTIME140.dll` 等非系统依赖时直接失败；同时检查 exe 中没有泄漏 `src/platform/windows/shaders.hlsl` 构建路径。`conpty.dll` 是运行时按名字加载的（不在导入表里），由发布脚本单独复制。目标机器只需要 Windows 10/11 x64 和可用的 Direct3D 11 显卡驱动，不需要安装 VC++ 运行库、.NET、WebView2、MinGW 运行时或本项目的构建输出。可选工具只有 `git.exe`（GIT 面板）和 PowerShell/CMD（本地 shell）。
 
 安装包：
 

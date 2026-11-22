@@ -341,6 +341,27 @@ pub struct TerminalView {
     /// A failed Tab in this pane has already been logged; the flag clears on
     /// a successful completion.
     completion_block_logged: bool,
+    /// Focus/activation listeners kept alive for the lifetime of the pane,
+    /// tagged with the window that owns them. A pop-out handover moves the
+    /// view into a new window, where these callbacks are dead and the
+    /// listeners must be registered again.
+    focus_watch: Option<(gpui::WindowId, FocusWatch)>,
+    /// Focus state last reported to the session actor. Transitions send one
+    /// DECSET 1004 event each instead of repeating the current state.
+    reported_focus: Option<bool>,
+    /// Whether this pane currently has keyboard focus in an active window.
+    view_focused: bool,
+    /// Last observed DECSET 1004 state. A program that starts asking for focus
+    /// reporting after the pane already gained focus still needs focus-in
+    /// once; the actor dropped the report it received before the mode was on.
+    focus_events_on: bool,
+}
+
+/// Keeps the focus listeners alive; dropping them removes the callbacks.
+struct FocusWatch {
+    _focus: gpui::Subscription,
+    _blur: gpui::Subscription,
+    _activation: gpui::Subscription,
 }
 
 impl TerminalView {
@@ -364,6 +385,7 @@ impl TerminalView {
                     continue;
                 };
                 let result = this.update(cx, |this, cx| {
+                    this.note_focus_mode(frame.modes.focus_events);
                     this.frame = Some(frame);
                     this.last_frame_at = std::time::Instant::now();
                     // Output shifts scrollback line numbers; refresh an
@@ -492,7 +514,38 @@ impl TerminalView {
             completion: None,
             last_frame_at: std::time::Instant::now(),
             completion_block_logged: false,
+            focus_watch: None,
+            reported_focus: None,
+            view_focused: false,
+            focus_events_on: false,
         }
+    }
+
+    /// Report pane/window focus changes to the program as DECSET 1004 focus
+    /// events. Agent TUIs (Claude Code, Codex, ...) hide their real cursor
+    /// while they believe the terminal is unfocused and draw their own caret
+    /// instead; ConPTY then never reports where that hidden cursor went, and
+    /// the IME composition is anchored at a stale cell (the end of the input
+    /// box). Following every transition — click, keyboard focus change,
+    /// window activation — keeps the program's idea of focus truthful.
+    fn sync_session_focus(&mut self, window: &Window) {
+        let focused = self.focus_handle.is_focused(window) && window.is_window_active();
+        self.view_focused = focused;
+        if self.reported_focus != Some(focused) {
+            self.reported_focus = Some(focused);
+            self.session.focus(focused);
+        }
+    }
+
+    /// The program started (or stopped) asking for focus events. The report
+    /// queued before DECSET 1004 was on never reached it, so replay the
+    /// current state once when the mode turns on and the pane is focused.
+    fn note_focus_mode(&mut self, enabled: bool) {
+        if enabled && !self.focus_events_on && self.view_focused {
+            self.reported_focus = Some(true);
+            self.session.focus(true);
+        }
+        self.focus_events_on = enabled;
     }
 
     /// Cell metrics for the current font, shaped once per font instead of once
@@ -1476,7 +1529,9 @@ impl TerminalView {
         }
         self.suppress_click_move = !self.focus_handle.is_focused(window);
         window.focus(&self.focus_handle);
-        self.session.focus(true);
+        // The focus listener (`FocusWatch`) reports the transition to the
+        // program as DECSET 1004 focus-in; a click into an already focused
+        // pane is not a transition and stays silent.
         // A click moves the shell's caret somewhere this mirror cannot track;
         // the menu would be highlighting the wrong line.
         if self.completion.take().is_some() {
@@ -1785,7 +1840,7 @@ impl TerminalView {
             return;
         }
         window.focus(&self.focus_handle);
-        self.session.focus(true);
+        // Focus-in is reported by the `FocusWatch` listeners, not here.
         let modes = self
             .frame
             .as_ref()
@@ -2138,6 +2193,30 @@ impl EntityInputHandler for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Focus reporting is registered once and then reconciled on every
+        // paint, so a pane focused before its first render still tells the
+        // program, and a transition that happened without a repaint is not
+        // lost. See `sync_session_focus`.
+        let window_id = window.window_handle().window_id();
+        if self.focus_watch.as_ref().map(|(id, _)| *id) != Some(window_id) {
+            let handle = self.focus_handle.clone();
+            self.focus_watch = Some((
+                window_id,
+                FocusWatch {
+                    _focus: cx.on_focus(&handle, window, |this, window, _cx| {
+                        this.sync_session_focus(window);
+                    }),
+                    _blur: cx.on_blur(&handle, window, |this, window, _cx| {
+                        this.sync_session_focus(window);
+                    }),
+                    _activation: cx.observe_window_activation(window, |this, window, _cx| {
+                        this.sync_session_focus(window);
+                    }),
+                },
+            ));
+        }
+        self.sync_session_focus(window);
+
         let theme = crate::theme::snapshot();
         let palette = self.palette();
         let font: Font = crate::fonts::code_font(self.style.font_family.clone());

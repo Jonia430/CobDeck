@@ -55,6 +55,11 @@ Write-Host "cargo $($cargoArgs -join ' ')"
 & cargo @cargoArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+# portable-pty prefers a conpty.dll beside the executable; keep the vendored
+# runtime next to the binary this script produced.
+$exeDir = Join-Path $root $(if ($Release) { 'target\release' } else { 'target\debug' })
+Install-ConPtyRuntime $exeDir
+
 if ($Sign) {
     $exe = if ($Release) { 'target\release\cobdeck.exe' } else { 'target\debug\cobdeck.exe' }
     $signArgs = @{ Path = (Join-Path $root $exe) }
@@ -89,12 +94,19 @@ if ($Package) {
     if (Test-Path $zip) { Remove-Item -Force $zip }
     New-Item -ItemType Directory -Force $dist | Out-Null
     Copy-Item $exe (Join-Path $dist 'CobDeck.exe')
+    # The vendored ConPTY host runs beside the exe; without it the inbox host
+    # drops hidden-cursor moves and agent TUIs lose their IME anchor.
+    $conptySource = Join-Path $root 'vendor\conpty\1.25.261109001\x64'
+    foreach ($name in @('conpty.dll', 'OpenConsole.exe')) {
+        Copy-Item (Join-Path $conptySource $name) (Join-Path $dist $name)
+    }
     Copy-Item (Join-Path $root 'README.md') (Join-Path $dist 'README.md')
     Copy-Item (Join-Path $root 'LICENSE') (Join-Path $dist 'LICENSE')
     Copy-Item (Join-Path $root 'docs') (Join-Path $dist 'docs') -Recurse
     $licenses = Join-Path $dist 'LICENSES'
     New-Item -ItemType Directory -Force $licenses | Out-Null
     Copy-Item (Join-Path $root 'apps\desktop\resources\fonts\LICENSE') (Join-Path $licenses 'CaskaydiaMono.txt')
+    Copy-Item (Join-Path $root 'vendor\conpty\1.25.261109001\LICENSE') (Join-Path $licenses 'conpty.txt')
     if ($useGhostty) {
         Copy-Item (Join-Path $root 'vendor\libghostty-vt\1.0.1\x86_64-windows-gnu\LICENSE') (Join-Path $licenses 'libghostty-vt.txt')
     }
@@ -105,10 +117,17 @@ CobDeck portable build
 
 Requirements: Windows 10/11 x64 with a Direct3D 11 capable GPU.
 
-This is a single executable. It does not need an installer, Visual C++
-redistributable, .NET, WebView2, MinGW runtime DLLs, or the Cargo/Windows SDK
-used to build it. Every import is a Windows system DLL; fonts, icons and the
-GPUI shader bytecode are embedded in the exe.
+The folder is a single executable plus the ConPTY runtime (`conpty.dll` and
+`OpenConsole.exe`). It does not need an installer, Visual C++ redistributable,
+.NET, WebView2, MinGW runtime DLLs, or the Cargo/Windows SDK used to build it.
+Every import is a Windows system DLL; fonts, icons and the GPUI shader
+bytecode are embedded in the exe.
+
+`conpty.dll`/`OpenConsole.exe` are Microsoft's official ConPTY host
+(MIT, signed by Microsoft Corporation; see LICENSES\conpty.txt). CobDeck
+prefers them over the inbox host because the inbox host does not report
+cursor moves made while a program hides the cursor, which would leave the
+IME composition at the end of the input box in agent TUIs.
 
 Optional integrations:
   - local shell: PowerShell or cmd.exe (already part of Windows)

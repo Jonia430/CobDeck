@@ -28,6 +28,10 @@ Set-Location $root
 
 $exe = Join-Path $root $(if ($Release) { 'target\release\cobdeck.exe' } else { 'target\debug\cobdeck.exe' })
 
+# Keep the vendored ConPTY runtime beside the binary `cargo run` launches;
+# portable-pty only prefers it when it sits next to the executable.
+Install-ConPtyRuntime (Split-Path $exe)
+
 if ($NoBuild) {
     if (-not (Test-Path $exe)) {
         throw "no binary at $exe. Run .\scripts\dev.ps1 once without -NoBuild."
