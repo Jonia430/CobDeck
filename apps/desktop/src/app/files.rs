@@ -135,6 +135,27 @@ enum FileIconKind {
     Other,
 }
 
+/// The disclosure gutter for one FILES row. Directories always advertise that
+/// they can be expanded; files only do so when file nesting gives them a real
+/// child group. Every other row keeps the same width as a blank gutter so the
+/// file icons stay aligned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowDisclosure {
+    Blank,
+    Directory,
+    NestedFile,
+}
+
+fn row_disclosure(kind: ExplorerKind, has_nested: bool) -> RowDisclosure {
+    if kind.is_dir() {
+        RowDisclosure::Directory
+    } else if has_nested {
+        RowDisclosure::NestedFile
+    } else {
+        RowDisclosure::Blank
+    }
+}
+
 #[derive(Clone, Copy)]
 enum FileIconSymbol {
     Text(&'static str),
@@ -2921,8 +2942,8 @@ impl CobDeckApp {
                 cx.notify();
             }))
             .child({
-                if has_nested && !is_dir {
-                    kit::disclosure(div(), &self.theme)
+                match row_disclosure(kind, has_nested) {
+                    RowDisclosure::NestedFile => kit::disclosure(div(), &self.theme)
                         .id(SharedString::from(format!("{child_id_prefix}-nested")))
                         .text_color(rgba(self.theme.muted))
                         .child(svg_path_icon(disclosure_icon, self.theme.muted, 10.0))
@@ -2931,15 +2952,15 @@ impl CobDeckApp {
                             this.toggle_nested_row(&nested_path, remote);
                             cx.notify();
                         }))
-                        .into_any_element()
-                } else {
-                    div()
+                        .into_any_element(),
+                    RowDisclosure::Directory => div()
                         .w(px(12.0))
                         .flex()
                         .items_center()
                         .justify_center()
                         .child(svg_path_icon(disclosure_icon, self.theme.faint, 10.0))
-                        .into_any_element()
+                        .into_any_element(),
+                    RowDisclosure::Blank => div().w(px(12.0)).into_any_element(),
                 }
             })
             .child(
@@ -3551,6 +3572,30 @@ mod tests {
         assert_eq!(file_icon_kind("release.tar.gz"), FileIconKind::Archive);
         assert_eq!(file_icon_kind("main.c"), FileIconKind::Code);
         assert_eq!(file_icon_kind("blob.bin"), FileIconKind::Other);
+    }
+
+    #[test]
+    fn only_expandable_rows_show_a_disclosure_gutter_icon() {
+        assert_eq!(
+            row_disclosure(ExplorerKind::Dir, false),
+            RowDisclosure::Directory
+        );
+        assert_eq!(
+            row_disclosure(ExplorerKind::File, true),
+            RowDisclosure::NestedFile
+        );
+        assert_eq!(
+            row_disclosure(ExplorerKind::File, false),
+            RowDisclosure::Blank
+        );
+        assert_eq!(
+            row_disclosure(ExplorerKind::Symlink, false),
+            RowDisclosure::Blank
+        );
+        assert_eq!(
+            row_disclosure(ExplorerKind::Other, false),
+            RowDisclosure::Blank
+        );
     }
 
     #[test]
