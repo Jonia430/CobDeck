@@ -1678,7 +1678,7 @@ impl CobDeckApp {
             "window-material",
             self.tr("Frosted window", "毛玻璃窗口"),
             !material_available,
-            self.settings.window_material,
+            material_on,
             SettingsToggle::WindowMaterial,
             cx,
         );
@@ -1702,7 +1702,7 @@ impl CobDeckApp {
                     "clear-acrylic",
                     self.tr("Clear acrylic (legacy)", "清透 Acrylic（legacy）"),
                     !material_on,
-                    self.settings.clear_acrylic,
+                    material_on && self.settings.clear_acrylic,
                     SettingsToggle::ClearAcrylic,
                     cx,
                 )
@@ -1796,7 +1796,7 @@ impl CobDeckApp {
             "frosted-panes",
             self.tr("Frosted terminal", "毛玻璃终端"),
             !material_on,
-            self.settings.frosted_panes,
+            material_on && self.settings.frosted_panes,
             SettingsToggle::FrostedPanes,
             cx,
         );
@@ -1804,7 +1804,7 @@ impl CobDeckApp {
             "frosted-editor",
             self.tr("Frosted editor", "毛玻璃编辑器"),
             !material_on,
-            self.settings.frosted_editor,
+            material_on && self.settings.frosted_editor,
             SettingsToggle::FrostedEditor,
             cx,
         );
