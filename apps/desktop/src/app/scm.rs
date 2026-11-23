@@ -1838,9 +1838,9 @@ impl CobDeckApp {
             self.set_git_status(None);
             self.git_error = None;
             self.sync_scm_snapshot();
-            if self.git_panel_visible() {
-                self.refresh_remote_git(cx);
-            }
+            // The dock rail's change badge is visible even while the GIT panel
+            // is closed, so status has to refresh independently of its details.
+            self.refresh_remote_git(cx);
             return;
         }
         self.remote_git = None;
@@ -2124,6 +2124,7 @@ impl CobDeckApp {
         let Some(remote) = self.remote_git.clone() else {
             return;
         };
+        let details = self.git_panel_visible();
         self.remote_git_generation += 1;
         let generation = self.remote_git_generation;
         let root = remote.root.clone();
@@ -2138,14 +2139,26 @@ impl CobDeckApp {
                 .control
                 .exec(&status_command, Duration::from_secs(8), 2 * 1024 * 1024)
                 .await;
-            let branches = remote
-                .control
-                .exec(&branch_command, Duration::from_secs(8), 512 * 1024)
-                .await;
-            let log = remote
-                .control
-                .exec(&log_command, Duration::from_secs(8), 1024 * 1024)
-                .await;
+            let branches = if details {
+                Some(
+                    remote
+                        .control
+                        .exec(&branch_command, Duration::from_secs(8), 512 * 1024)
+                        .await,
+                )
+            } else {
+                None
+            };
+            let log = if details {
+                Some(
+                    remote
+                        .control
+                        .exec(&log_command, Duration::from_secs(8), 1024 * 1024)
+                        .await,
+                )
+            } else {
+                None
+            };
             let _ = tx.send((status, branches, log)).await;
         });
         cx.spawn(async move |this, cx| {
@@ -2191,14 +2204,18 @@ impl CobDeckApp {
                 }
                 // A non-Git directory exits non-zero with a message on stderr.
                 // Parsing that empty stdout would show a clean repository.
-                if let Ok(output) = branches {
-                    if output.exit_status == Some(0) && !output.rejected && !output.timed_out {
-                        this.git_branches = parse_branches(&output.stdout_text());
+                if let Some(branches) = branches {
+                    if let Ok(output) = branches {
+                        if output.exit_status == Some(0) && !output.rejected && !output.timed_out {
+                            this.git_branches = parse_branches(&output.stdout_text());
+                        }
                     }
                 }
-                if let Ok(output) = log {
-                    if output.exit_status == Some(0) && !output.rejected && !output.timed_out {
-                        this.git_log = parse_log(&output.stdout_text());
+                if let Some(log) = log {
+                    if let Ok(output) = log {
+                        if output.exit_status == Some(0) && !output.rejected && !output.timed_out {
+                            this.git_log = parse_log(&output.stdout_text());
+                        }
                     }
                 }
                 if status_refreshed {

@@ -9,6 +9,29 @@ use super::pane_icons::{
 };
 use super::*;
 
+/// Number of paths reported by Git status. `GitFile` is one entry per changed
+/// path, even when both its index and working-tree flags are set.
+fn git_changed_file_count(status: Option<&GitStatus>) -> usize {
+    status.map_or(0, |status| status.files.len())
+}
+
+/// Keep the change badge circular while leaving room for larger repositories.
+fn git_change_badge_diameter(count: usize) -> f32 {
+    match count.to_string().len() {
+        0..=2 => 16.0,
+        3 => 20.0,
+        _ => 24.0,
+    }
+}
+
+fn git_change_badge_text_size(count: usize) -> f32 {
+    match count.to_string().len() {
+        0..=2 => 10.0,
+        3 => 9.0,
+        _ => 8.0,
+    }
+}
+
 impl CobDeckApp {
     /// Show `tab` in the right dock, or hide the dock when that tab is already
     /// showing. The rail buttons, the command palette and the shortcut all go
@@ -177,6 +200,7 @@ impl CobDeckApp {
             kit::rail_button(
                 div()
                     .id(id)
+                    .relative()
                     .w(px(38.0))
                     .h(px(38.0))
                     .rounded(px(self.theme.metrics().radius_md))
@@ -278,14 +302,47 @@ impl CobDeckApp {
             DockTab::Search,
             cx,
         );
+        let git_change_count = git_changed_file_count(self.git_status.as_ref());
+        let git_tooltip = if git_change_count > 0 {
+            format!(
+                "{} · {} {}",
+                self.tr("Git", "Git"),
+                git_change_count,
+                self.tr("changed files", "个文件更改")
+            )
+        } else {
+            self.tr("Git", "Git").to_string()
+        };
         let git_button = rail_button(
             "rail-git",
             RAIL_GIT_ICON,
-            "Git",
+            &git_tooltip,
             git_active,
             DockTab::Git,
             cx,
-        );
+        )
+        .when(git_change_count > 0, |this| {
+            let diameter = git_change_badge_diameter(git_change_count);
+            this.child(
+                div()
+                    .id("rail-git-change-count")
+                    .absolute()
+                    .top(px(-1.0))
+                    .right(px(-1.0))
+                    .size(px(diameter))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgba(self.theme.info))
+                    .text_size(crate::ui::ui_size(git_change_badge_text_size(
+                        git_change_count,
+                    )))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xffffff))
+                    .child(git_change_count.to_string()),
+            )
+        });
 
         // Application actions sit below the workspace tools, separated by a
         // hairline. The rail is the only chrome that is always on screen
@@ -373,5 +430,53 @@ impl CobDeckApp {
             )
             .children(resizer_handle)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_badge_count_uses_the_changed_path_count() {
+        let mut status = GitStatus {
+            is_repo: true,
+            root: PathBuf::from("."),
+            branch: "main".to_string(),
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            operation: GitOperation::None,
+            files: Vec::new(),
+            ignored: vec!["target/".to_string()],
+            error: None,
+        };
+        assert_eq!(git_changed_file_count(None), 0);
+        assert_eq!(git_changed_file_count(Some(&status)), 0);
+
+        for path in ["src/main.rs", "src/lib.rs"] {
+            status.files.push(GitFile {
+                path: path.to_string(),
+                orig_path: None,
+                index: 'M',
+                worktree: 'M',
+                staged: true,
+                unstaged: true,
+                kind: "modified".to_string(),
+                label: "M".to_string(),
+            });
+        }
+        assert_eq!(git_changed_file_count(Some(&status)), 2);
+    }
+
+    #[test]
+    fn larger_counts_keep_a_circular_badge() {
+        assert_eq!(git_change_badge_diameter(9), 16.0);
+        assert_eq!(git_change_badge_diameter(99), 16.0);
+        assert_eq!(git_change_badge_diameter(100), 20.0);
+        assert_eq!(git_change_badge_diameter(1000), 24.0);
+        assert_eq!(git_change_badge_text_size(9), 10.0);
+        assert_eq!(git_change_badge_text_size(100), 9.0);
+        assert_eq!(git_change_badge_text_size(1000), 8.0);
     }
 }
