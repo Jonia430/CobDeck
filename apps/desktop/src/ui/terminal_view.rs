@@ -306,6 +306,11 @@ pub struct TerminalView {
     /// shell cursor but never written to the PTY: the shell must receive only
     /// the final selected characters.
     ime_preedit: String,
+    /// The platform IME still owns input. Some Windows IMEs, including Sogou,
+    /// draw the pinyin in their own popup and report an empty composition
+    /// string here. The empty string must not end the composition, or Backspace
+    /// is forwarded to the shell and deletes already committed text.
+    ime_composition_active: bool,
     /// UTF-16 caret range inside `ime_preedit`, as reported by the platform.
     ime_preedit_selection: Option<Range<usize>>,
     /// Ctrl+F search input; `Some` while the box is open. It keeps its own
@@ -501,6 +506,7 @@ impl TerminalView {
             search_generation: 0,
             search_requested: std::time::Instant::now(),
             ime_preedit: String::new(),
+            ime_composition_active: false,
             ime_preedit_selection: None,
             search_field: None,
             search_placeholder: search_placeholder.into(),
@@ -569,10 +575,11 @@ impl TerminalView {
     }
 
     fn ime_composing(&self) -> bool {
-        !self.ime_preedit.is_empty()
+        self.ime_composition_active || !self.ime_preedit.is_empty()
     }
 
-    fn clear_ime_preedit(&mut self) {
+    fn clear_ime_composition(&mut self) {
+        self.ime_composition_active = false;
         self.ime_preedit.clear();
         self.ime_preedit_selection = None;
     }
@@ -695,7 +702,7 @@ impl TerminalView {
         if self.exit.is_some() {
             return Some("the process exited");
         }
-        if !self.ime_preedit.is_empty() {
+        if self.ime_composing() {
             return Some("an IME composition is active");
         }
         let Some(frame) = self.frame.as_ref() else {
@@ -973,7 +980,7 @@ impl TerminalView {
         // arrows never reach the text input path, so dropping them would make
         // the terminal ignore key repeat entirely. Printable characters still
         // fall through to WM_CHAR below, so repeats are not inserted twice.
-        if !self.ime_preedit.is_empty() {
+        if self.ime_composing() {
             return;
         }
         let keystroke = &event.keystroke;
@@ -1736,7 +1743,7 @@ impl TerminalView {
             && !event.modifiers.shift
             && !event.modifiers.platform
             && !self.suppress_click_move
-            && self.ime_preedit.is_empty()
+            && !self.ime_composing()
             && self.exit.is_none();
         self.suppress_click_move = false;
         if click_moved {
@@ -2042,7 +2049,7 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        if self.ime_preedit.is_empty() {
+        if !self.ime_composing() {
             return None;
         }
         let start = utf16_to_byte(&self.ime_preedit, range_utf16.start)?;
@@ -2073,12 +2080,11 @@ impl EntityInputHandler for TerminalView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        self.ime_composing()
-            .then(|| 0..self.ime_preedit.encode_utf16().count())
+        ime_marked_range(self.ime_composing(), &self.ime_preedit)
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_ime_preedit();
+        self.clear_ime_composition();
         cx.notify();
     }
 
@@ -2119,7 +2125,7 @@ impl EntityInputHandler for TerminalView {
                 self.refresh_suggestions();
             }
         }
-        self.clear_ime_preedit();
+        self.clear_ime_composition();
         cx.notify();
     }
 
@@ -2138,6 +2144,10 @@ impl EntityInputHandler for TerminalView {
         {
             self.session.scroll_to_bottom();
         }
+        // An empty composition string is still a live composition. Sogou and
+        // similar IMEs can keep the pinyin in their own popup, leaving this
+        // text empty while they still own Backspace, Enter and Escape.
+        self.ime_composition_active = true;
         if self.ime_preedit.is_empty() {
             // A completion list left open before the IME started would cover
             // the new inline preedit and point at a prefix the user is about
@@ -2256,7 +2266,7 @@ impl Render for TerminalView {
             frosted: self.style.frosted_panes,
             behind: self.style.behind,
             cache: self.paint_cache.clone(),
-            ime_preedit: self.ime_composing().then(|| self.ime_preedit.clone()),
+            ime_preedit: (!self.ime_preedit.is_empty()).then(|| self.ime_preedit.clone()),
         };
 
         // The history completion menu hangs below the shell's caret and flips
@@ -2632,6 +2642,12 @@ fn translate_mouse_button(button: gpui::MouseButton) -> Option<cob_term::MouseBu
         MouseButton::Right => Some(cob_term::MouseButton::Right),
         _ => None,
     }
+}
+
+/// The range GPUI reports to the native IME. A live composition is marked even
+/// when its preedit is empty, so Windows keeps editing keys in the IME.
+fn ime_marked_range(composing: bool, preedit: &str) -> Option<Range<usize>> {
+    composing.then(|| 0..preedit.encode_utf16().count())
 }
 
 /// Convert a UTF-16 offset from the platform input handler to a UTF-8 byte
@@ -3398,6 +3414,18 @@ mod tests {
         assert_eq!(utf16_to_byte(text, 5), Some(text.len()));
         assert_eq!(utf16_to_byte(text, 4), None, "inside a surrogate pair");
         assert_eq!(utf16_to_byte(text, 6), None, "past the preedit");
+    }
+
+    #[test]
+    fn an_empty_ime_composition_keeps_editing_and_commit_keys_marked() {
+        // Sogou can own the pinyin in its own popup and leave the application
+        // preedit empty. Reporting no marked range here sends Backspace to the
+        // shell and lets Enter submit the agent prompt instead of committing
+        // the pinyin through the IME.
+        assert_eq!(ime_marked_range(true, ""), Some(0..0));
+        assert_eq!(ime_marked_range(true, "shijie"), Some(0..6));
+        assert_eq!(ime_marked_range(false, ""), None);
+        assert_eq!(ime_marked_range(false, "shijie"), None);
     }
 
     /// P4-5: the style splits into "push the palette" and "invalidate the

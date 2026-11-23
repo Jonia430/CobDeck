@@ -37,6 +37,16 @@ powershell -ExecutionPolicy Bypass -File ./scripts/smoke.ps1 -Phases preview,big
 
 ## 待验证
 
+### Windows VM + 搜狗输入法逐键延迟（2026-11-23）
+
+用户报告：在 Windows 虚拟机中使用搜狗输入法时，CobDeck 连普通输入都明显卡顿；同一虚拟机里的 VS Code 输入流畅。当前尚未定位到 GPUI 重绘、终端 paint、输入法回调、ConPTY 或虚拟机渲染中的哪一层，先记录复现与优化验收，不能视为已修复。
+
+- [ ] 记录环境：宿主与 VM 软件/版本、Windows 版本、vCPU/内存、虚拟显卡模式、窗口尺寸与缩放比例、搜狗版本及候选窗口模式。
+- [ ] 在同一 VM、同一窗口尺寸下对比 CobDeck 与 VS Code：分别输入英文、搜狗中文组合拼音（例如连续输入 `shijie`）、候选切换、`Backspace` 和 `Enter` commit；记录可感知延迟、丢键、乱序以及候选窗口跟随延迟。
+- [ ] 开启 `RUST_LOG=cobdeck=debug`、`COBDECK_FRAME_BUDGET=1`、`COBDECK_FRAME_TRACE=1`，记录 `renderer`、frame interval、render/UI CPU、terminal paint，以及一次按键触发多少帧。
+- [ ] 分别关闭/开启窗口毛玻璃与候选窗口，并在能用硬件渲染时对比软渲染，确认卡顿是否来自整窗合成、终端重绘或输入法组合回调。
+- [ ] 验收：连续输入几十个拼音字符时无肉眼停顿，候选窗口紧跟文本光标，按键顺序不丢不乱；frame trace 不应显示每个输入字符触发额外的整窗重绘风暴。定位后补对应回归测试或可重复基准。
+
 ### 动图播放（P0-03）
 
 关联提交：`4faf26e`（`image_model.rs` 改为每帧一个定时器，不再每帧请求动画帧）
