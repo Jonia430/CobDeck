@@ -572,9 +572,20 @@ impl SshControl {
     pub async fn probe_shell_cwd(&self, timeout: Duration, max_output: usize) -> Option<String> {
         let output = self.exec(PS_COMMAND, timeout, max_output).await.ok()?;
         if output.timed_out || output.rejected || output.truncated || output.stdout.is_empty() {
+            log::warn!(
+                "remote shell cwd: process probe failed \
+                 (timed_out={}, rejected={}, truncated={}, empty={})",
+                output.timed_out,
+                output.rejected,
+                output.truncated,
+                output.stdout.is_empty()
+            );
             return None;
         }
-        let shell_pid = interactive_shell_pid_from_ps(&output.stdout_text())?;
+        let Some(shell_pid) = interactive_shell_pid_from_ps(&output.stdout_text()) else {
+            log::warn!("remote shell cwd: could not identify the pane's interactive shell");
+            return None;
+        };
         let command = format!(
             "sh -c 'readlink /proc/{shell_pid}/cwd 2>/dev/null || \
              lsof -a -p {shell_pid} -d cwd -Fn 2>/dev/null || \
@@ -582,9 +593,20 @@ impl SshControl {
         );
         let output = self.exec(&command, timeout, max_output).await.ok()?;
         if output.timed_out || output.rejected || output.truncated {
+            log::warn!(
+                "remote shell cwd: cwd lookup for pid {shell_pid} failed \
+                 (timed_out={}, rejected={}, truncated={})",
+                output.timed_out,
+                output.rejected,
+                output.truncated
+            );
             return None;
         }
-        parse_shell_cwd_output(&output.stdout_text())
+        let cwd = parse_shell_cwd_output(&output.stdout_text());
+        if cwd.is_none() {
+            log::warn!("remote shell cwd: pid {shell_pid} did not return an absolute path");
+        }
+        cwd
     }
 
     /// Lazily open an SFTP subsystem over the shared connection.

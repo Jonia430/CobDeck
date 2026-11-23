@@ -48,6 +48,23 @@ pub(super) async fn probe_remote_shell(control: &SshControl) -> String {
     shell_basename(path)
 }
 
+/// Read the source pane's live directory for a split or quick-open.
+///
+/// The probe makes two exec round trips (process tree, then cwd), and its
+/// individual steps are already bounded. The outer deadline is deliberately
+/// larger than either one: the old one-second split timeout frequently expired
+/// before the second round trip and silently made the new pane start at the
+/// workspace root.
+pub(super) async fn probe_remote_shell_cwd(control: &SshControl) -> Option<String> {
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        control.probe_shell_cwd(Duration::from_secs(4), 512 * 1024),
+    )
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Whether a new authenticated connection should join the window it was made
 /// from. A local window never merges (local and SSH panes are never mixed); a
 /// remote window merges when the setting asks for it, or when the host is
@@ -631,6 +648,7 @@ impl CobDeckApp {
                 && !dir.contains('\n')
                 && !dir.contains('\r')
         }) else {
+            log::warn!("remote start directory was missing or invalid: {dir:?}");
             return;
         };
         if self
@@ -638,8 +656,10 @@ impl CobDeckApp {
             .as_ref()
             .is_some_and(|remote| remote.home == dir)
         {
+            log::info!("remote start directory is the login directory: {dir}");
             return;
         }
+        log::info!("remote start directory: {dir}");
         pane.session.write_text(format!("cd -- {}\r", shq(dir)));
     }
 
@@ -825,21 +845,15 @@ impl CobDeckApp {
             return;
         };
         // A split starts where this pane's shell is now, including a manual
-        // `cd`. The probe is best-effort and capped at one second. It runs at
-        // the same time as the new connection, so a slow shell delays neither
-        // the connection nor the frame: the split appears as soon as both are
-        // ready instead of waiting for probe + connect one after the other.
+        // `cd`. The probe runs at the same time as the new connection, so it
+        // adds no round trip to a normal split. It gets the same bounded budget
+        // as quick-open; a one-second wrapper used to expire between its two
+        // exec requests and silently fall back to the workspace root.
         let split_started = Instant::now();
         let (probe_tx, probe_rx) = async_channel::bounded(1);
         runtime::runtime().spawn(async move {
             let started = Instant::now();
-            let cwd = tokio::time::timeout(
-                Duration::from_secs(1),
-                control.probe_shell_cwd(Duration::from_secs(4), 512 * 1024),
-            )
-            .await
-            .ok()
-            .flatten();
+            let cwd = probe_remote_shell_cwd(&control).await;
             log::info!(
                 "remote split: cwd probe {:?} in {:?}",
                 cwd,
@@ -863,6 +877,7 @@ impl CobDeckApp {
             };
             let _ = this.update(cx, |this, cx| match result {
                 Ok((session, probed)) => {
+                    let cwd_missing = probed.is_none();
                     let start = probed.or_else(|| root.clone());
                     this.finish_remote_connection(
                         &host_id,
@@ -873,6 +888,20 @@ impl CobDeckApp {
                         target,
                         cx,
                     );
+                    if cwd_missing
+                        && this.active_host_id().as_deref() == Some(host_id.as_str())
+                        && this.workspaces.active_id() == Some(workspace_id.as_str())
+                    {
+                        this.error = Some(
+                            this.tr(
+                                "Could not read the source pane's current directory; \
+                                 the split started at the workspace root.",
+                                "无法读取源窗格的当前目录，分屏已回退到工作区根目录。",
+                            )
+                            .to_string(),
+                        );
+                        cx.notify();
+                    }
                     log::info!("remote split: ready in {:?}", split_started.elapsed());
                 }
                 Err(error) => {

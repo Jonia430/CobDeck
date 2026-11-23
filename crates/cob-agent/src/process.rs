@@ -247,21 +247,64 @@ pub fn observe_processes_from_ps(
     })
 }
 
-/// PID of the pane's interactive login shell, read from the same snapshot as
+/// PID of the pane's interactive shell, read from the same snapshot as
 /// [`identify_agent_from_ps`]. Used to ask the kernel for the shell's current
-/// directory before a split. Returns `None` for the same layouts as
-/// `Unavailable`: without a trustworthy root or sibling shell there is no safe
-/// directory to inherit.
+/// directory before a split or quick-open.
+///
+/// The login shell is usually a direct child of the connection's sshd. Managed
+/// servers and containers can put it behind a non-shell wrapper (`ForceCommand`,
+/// a login script, `screen`, …), so when there is no direct shell sibling we
+/// follow the single child branch that contains one. Multiple shell branches
+/// remain ambiguous and return `None`; probing a guessed pane would be worse
+/// than reporting an unavailable directory.
 pub fn interactive_shell_pid_from_ps(output: &str) -> Option<u32> {
     let (shell_pid, processes) = parse_probe(output)?;
     if !processes.iter().any(|entry| entry.pid == shell_pid) {
         return None;
     }
     let (root, probe_branch) = probe_root(shell_pid, &processes)?;
-    processes
+    if let Some(direct) = processes
         .iter()
         .find(|entry| entry.parent == root && entry.pid != probe_branch && is_shell_process(entry))
+    {
+        return Some(direct.pid);
+    }
+
+    // Exclude the probe process and anything it launched. Everything else
+    // below the connection root belongs to the pane.
+    let probe_descendants: HashSet<u32> = descendant_pids(probe_branch, &processes)
+        .into_iter()
+        .chain([probe_branch])
+        .collect();
+    let shell_pids: HashSet<u32> = processes
+        .iter()
+        .filter(|entry| is_shell_process(entry))
         .map(|entry| entry.pid)
+        .collect();
+    let mut shell_branches = Vec::new();
+    for branch in processes
+        .iter()
+        .filter(|entry| entry.parent == root && !probe_descendants.contains(&entry.pid))
+    {
+        let mut branch_processes = descendant_pids(branch.pid, &processes);
+        branch_processes.push(branch.pid);
+        if branch_processes.iter().any(|pid| shell_pids.contains(pid)) {
+            shell_branches.push(branch.pid);
+        }
+    }
+    let [branch] = shell_branches.as_slice() else {
+        return None;
+    };
+
+    // A wrapper can itself be a shell and launch the real interactive shell.
+    // The deepest shell in the branch is the one the user is typing into.
+    let depths = depths(*branch, &processes);
+    processes
+        .iter()
+        .filter(|entry| is_shell_process(entry))
+        .filter_map(|entry| depths.get(&entry.pid).map(|depth| (*depth, entry.pid)))
+        .max_by_key(|(depth, pid)| (*depth, *pid))
+        .map(|(_, pid)| pid)
 }
 
 /// Split the probe output into the `echo $$` pid and the `ps` rows.
@@ -916,6 +959,49 @@ mod tests {
              911 910 sh -c echo $$; ps\n"
         );
         assert_eq!(interactive_shell_pid_from_ps(&output), Some(901));
+    }
+
+    #[test]
+    fn interactive_shell_pid_finds_a_shell_behind_a_login_wrapper() {
+        // Managed SSH configurations can put the interactive shell behind a
+        // ForceCommand or a wrapper process. That shell is not a direct child
+        // of sshd, but it is still the only shell branch in this connection.
+        let output = format!(
+            "910\n{REMOTE_HEADER}\n\
+             900 700 sshd: me@pts/4\n\
+             901 900 /usr/local/bin/session-wrapper\n\
+             920 901 -bash\n\
+             930 901 sftp-server\n\
+             910 900 sh -c echo $$; ps\n"
+        );
+        assert_eq!(interactive_shell_pid_from_ps(&output), Some(920));
+    }
+
+    #[test]
+    fn interactive_shell_pid_uses_the_deepest_shell_in_one_wrapper_branch() {
+        let output = format!(
+            "910\n{REMOTE_HEADER}\n\
+             900 700 sshd: me@pts/4\n\
+             901 900 screen -S work\n\
+             920 901 -bash\n\
+             930 920 bash\n\
+             910 900 sh -c echo $$; ps\n"
+        );
+        assert_eq!(interactive_shell_pid_from_ps(&output), Some(930));
+    }
+
+    #[test]
+    fn interactive_shell_pid_rejects_ambiguous_shell_branches() {
+        let output = format!(
+            "910\n{REMOTE_HEADER}\n\
+             900 700 sshd: me@pts/4\n\
+             901 900 wrapper-a\n\
+             920 901 -bash\n\
+             902 900 wrapper-b\n\
+             921 902 -zsh\n\
+             910 900 sh -c echo $$; ps\n"
+        );
+        assert_eq!(interactive_shell_pid_from_ps(&output), None);
     }
 
     #[test]

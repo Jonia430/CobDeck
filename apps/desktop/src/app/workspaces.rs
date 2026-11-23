@@ -834,8 +834,7 @@ impl CobDeckApp {
     /// A local shell reports its cwd from the OS (a manual `cd` counts;
     /// PowerShell keeps its location in the runspace and its injected prompt
     /// reports it over OSC, so `cd` counts there too); an SSH pane asks its own
-    /// control channel, exactly like a split does, and falls back to the
-    /// pane's remote root when the probe fails.
+    /// control channel, exactly like a split does.
     ///
     /// Clicking while the shell already sits in the active workspace is a
     /// no-op. Any other directory becomes the active workspace: an existing
@@ -854,32 +853,41 @@ impl CobDeckApp {
             let Some(control) = pane.ssh_control.clone() else {
                 return;
             };
-            let fallback = pane.remote_root.clone();
             let host_id = self.active_host_id();
             // The probe is a remote exec channel, so it runs on the SSH
             // runtime, never on GPUI's foreground executor: `tokio::time`
             // panics there ("no reactor running"), and that panic aborts the
             // whole app. The answer comes back through a channel, like the
-            // split path. It is two exec round trips (`ps`, then `readlink`),
-            // and a click is deliberate, so it gets 3 s: the split path's 1 s
-            // cap timed out on an ordinary link and made this button a silent
-            // no-op.
+            // split path. Both call sites use the same bounded helper so their
+            // timeouts cannot drift apart.
             let (probe_tx, probe_rx) = async_channel::bounded(1);
             runtime::runtime().spawn(async move {
-                let probed = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    control.probe_shell_cwd(Duration::from_secs(4), 512 * 1024),
-                )
-                .await
-                .ok()
-                .flatten();
-                let _ = probe_tx.send(probed.or(fallback)).await;
+                let probed = super::remote::probe_remote_shell_cwd(&control).await;
+                let _ = probe_tx.send(probed).await;
             });
             cx.spawn_in(window, async move |this, cx| {
                 let Ok(root) = probe_rx.recv().await else {
                     return;
                 };
                 let Some(root) = root else {
+                    log::warn!(
+                        "remote quick-open: could not read the pane shell's cwd; \
+                         refusing to fall back to the workspace root"
+                    );
+                    let _ = this.update_in(cx, |this, _window, cx| {
+                        if this.active_host_id() != host_id {
+                            return;
+                        }
+                        this.error = Some(
+                            this.tr(
+                                "Could not read this SSH pane's current directory. \
+                                 Check that the remote shell is still running and try again.",
+                                "无法读取该 SSH 窗格的当前目录。请确认远端 shell 仍在运行后重试。",
+                            )
+                            .to_string(),
+                        );
+                        cx.notify();
+                    });
                     return;
                 };
                 let _ = this.update_in(cx, |this, window, cx| {
