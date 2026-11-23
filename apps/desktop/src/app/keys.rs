@@ -862,7 +862,7 @@ impl CobDeckApp {
     }
 
     pub(super) fn single_shortcut_action(&self, keystroke: &gpui::Keystroke) -> Option<String> {
-        configured_single_shortcut(&self.settings.shortcuts, keystroke)
+        resolved_single_shortcut(&self.settings.shortcuts, keystroke)
     }
 
     pub(super) fn prefix_hint(&self) -> String {
@@ -970,6 +970,26 @@ fn configured_single_shortcut(
         }
     }
     None
+}
+
+/// Resolve a single chord to an action. Explicit profile bindings win; the
+/// built-in aliases only fill gaps, so adding one never steals a chord a user
+/// has already assigned to another action.
+fn resolved_single_shortcut(
+    shortcuts: &BTreeMap<String, String>,
+    keystroke: &gpui::Keystroke,
+) -> Option<String> {
+    configured_single_shortcut(shortcuts, keystroke).or_else(|| builtin_single_shortcut(keystroke))
+}
+
+/// Common terminal chords that do not occupy the configurable primary binding.
+fn builtin_single_shortcut(keystroke: &gpui::Keystroke) -> Option<String> {
+    let shift_insert = keystroke.key.eq_ignore_ascii_case("insert")
+        && keystroke.modifiers.shift
+        && !keystroke.modifiers.control
+        && !keystroke.modifiers.alt
+        && !keystroke.modifiers.platform;
+    shift_insert.then(|| "terminal_paste".to_string())
 }
 
 fn editor_only_shortcut(action: &str) -> bool {
@@ -1112,6 +1132,39 @@ mod tests {
         assert_eq!(
             configured_single_shortcut(&shortcuts, &keystroke(true, true, false, "p")).as_deref(),
             Some("palette")
+        );
+    }
+
+    #[test]
+    fn shift_insert_is_an_additional_terminal_paste_chord() {
+        let shortcuts = cob_config::default_shortcuts();
+        let shift_insert = keystroke(false, false, true, "insert");
+
+        assert_eq!(
+            configured_single_shortcut(&shortcuts, &shift_insert),
+            None,
+            "the built-in alias does not replace the configurable primary binding"
+        );
+        assert_eq!(
+            resolved_single_shortcut(&shortcuts, &shift_insert).as_deref(),
+            Some("terminal_paste")
+        );
+        assert_eq!(
+            resolved_single_shortcut(&shortcuts, &keystroke(true, false, false, "v")).as_deref(),
+            Some("terminal_paste"),
+            "the existing Ctrl+V binding remains active"
+        );
+    }
+
+    #[test]
+    fn explicit_profile_binding_wins_over_a_builtin_alias() {
+        let mut shortcuts = cob_config::default_shortcuts();
+        shortcuts.insert("save".to_string(), "Shift+Insert".to_string());
+
+        assert_eq!(
+            resolved_single_shortcut(&shortcuts, &keystroke(false, false, true, "insert"))
+                .as_deref(),
+            Some("save")
         );
     }
 
